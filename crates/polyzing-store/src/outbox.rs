@@ -37,10 +37,11 @@ use crate::error::StoreResult;
 /// The row takes its tenant, alert, `seq` and priority from its transition, which must be
 /// committed first (in the same item) and must be the transition the row is committed with:
 /// higher severities are claimed first. A `Digested` decision must carry its window; the row
-/// joins it, opening it if needed. A digested row of a later transition joins the open window
-/// holding an earlier transition of its alert instead, whatever routed it to a digest, and a row
-/// for a window that has closed joins the next window that window's close named, so a
-/// correction never overtakes what it corrects (A §7.7).
+/// joins it, opening it if needed. A digested or sendable (`Pending`) row of a later transition
+/// joins the open window holding an earlier transition of its alert instead (a sendable one as a
+/// `Correction` member), whatever its decision, and a row for a window that has closed joins the
+/// next window that window's close named. So a correction never overtakes what it corrects, and
+/// a digest never waits for a row that waits for it (A §7.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewDelivery {
     /// The row's id, `delivery_id(transition, destination)`: the `webhook-id`.

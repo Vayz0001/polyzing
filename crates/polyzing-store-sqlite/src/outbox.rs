@@ -15,7 +15,9 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::event::alert::AlertTransition;
 use polyzing_core::ids::{AlertId, DeliveryId, DestinationId, DigestId, MuteId, TenantId, fact_id};
-use polyzing_core::rules::policy::{DigestWindow, Notify, RouteDecision, RouteOutcome};
+use polyzing_core::rules::policy::{
+    DigestCause, DigestWindow, Notify, RouteDecision, RouteOutcome,
+};
 use polyzing_core::severity::Severity;
 use polyzing_core::usage::UsageMetric;
 use polyzing_store::error::{StoreError, StoreResult};
@@ -77,10 +79,12 @@ const MAX_HAND_ON: usize = 16;
 /// Inserts the delivery rows of one transition, opening the digest windows that digested rows
 /// join. `TxError::Conflict` when a row with the same `(transition_id, destination_id)` exists.
 ///
-/// A digested row of a later transition (n > 1) joins the open window that holds an earlier
-/// transition of its alert at the same destination, whatever routed it to a digest, so a
-/// correction never leaves ahead of the state it corrects (A §7.7). A row for a window that has
-/// closed joins the next window the closer recorded for it.
+/// A digested or sendable (`Pending`) row of a later transition (n > 1) joins the open window
+/// that holds an earlier transition of its alert at the same destination, the sendable one as a
+/// `Correction` member, so a correction never leaves ahead of the state it corrects and no
+/// window's members straddle an unfinished row of their alert, which would leave the digest and
+/// that row waiting for each other (A §7.7). A row for a window that has closed joins the next
+/// window the closer recorded for it.
 ///
 /// # Errors
 ///
@@ -129,20 +133,28 @@ fn insert_delivery(tx: &Transaction<'_>, delivery: &NewDelivery) -> Result<(), T
         })
         .optional()?
         .ok_or_else(|| col::invalid("a delivery row needs its transition committed first"))?;
-    let columns = Outcome::of(&delivery.decision)?;
-    let digest = match (delivery.decision.outcome, columns.window) {
-        (RouteOutcome::Digested { .. }, Some(window)) => {
-            // A later transition never overtakes an earlier one of its alert: while a window
-            // holding one is still open, even past its close time, it joins that window.
-            let earlier = open_earlier_window(tx, &parent.alert, delivery.destination, parent.n)?;
-            Some(join_window(
-                tx,
-                parent.tenant,
-                delivery.destination,
-                earlier.unwrap_or(window),
-            )?)
+    let mut columns = Outcome::of(&delivery.decision)?;
+    // A later transition never overtakes an earlier one of its alert, and no window's members
+    // straddle an unfinished row of their alert (the digest would wait for the row and the row
+    // for the digest): while a window holding an earlier transition is still open, even past its
+    // close time, a digested or sendable row of a later one joins that window.
+    let earlier = match delivery.decision.outcome {
+        RouteOutcome::Digested { .. } | RouteOutcome::Pending(_) if parent.n > 1 => {
+            open_earlier_window(tx, &parent.alert, delivery.destination, parent.n)?
         }
         _ => None,
+    };
+    if let (RouteOutcome::Pending(_), Some(window)) = (delivery.decision.outcome, earlier) {
+        columns = Outcome::correction(window);
+    }
+    let digest = match columns.window {
+        Some(window) => Some(join_window(
+            tx,
+            parent.tenant,
+            delivery.destination,
+            earlier.unwrap_or(window),
+        )?),
+        None => None,
     };
     let inserted = tx
         .prepare_cached(
@@ -186,6 +198,16 @@ struct Outcome {
 }
 
 impl Outcome {
+    /// A member of `window` that follows an earlier transition of its alert there.
+    fn correction(window: DigestWindow) -> Self {
+        Self {
+            status: "digested",
+            reason: Some(col::digest_cause_name(DigestCause::Correction).to_owned()),
+            notify: None,
+            window: Some(window),
+        }
+    }
+
     fn of(decision: &RouteDecision) -> Result<Self, TxError> {
         let plain = |status, reason| Self {
             status,

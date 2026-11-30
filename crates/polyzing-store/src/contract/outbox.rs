@@ -1,5 +1,6 @@
 //! The outbox contract suite: the delivery queue and digest windows (U08).
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
@@ -230,14 +231,14 @@ async fn complete_all<S: DeliveryQueue>(
     Ok(())
 }
 
-/// Commits `transition` n of `fired`'s alert with one row decided `decision`, and returns the
-/// row.
+/// Commits transition `kind.0` of `fired`'s alert, of kind `kind.1` at severity `kind.2`, with
+/// one row decided `decision`, and returns the row.
 async fn correct<S: BatchCommitter>(
     suite: &Suite,
     store: &S,
     target: &Target,
     fired: &Fired,
-    kind: (TransitionKind, Severity),
+    kind: (NonZeroU32, TransitionKind, Severity),
     decision: RouteDecision,
     at: UtcMillis,
 ) -> Result<DeliveryId, ContractFailure> {
@@ -245,10 +246,10 @@ async fn correct<S: BatchCommitter>(
         target.tenant,
         target.rule,
         &fired.fact,
-        nth(2),
         kind.0,
-        at,
         kind.1,
+        at,
+        kind.2,
     );
     let rows = deliveries(&fix, &[(target.destination, decision)], at);
     let row = rows
@@ -266,6 +267,48 @@ async fn correct<S: BatchCommitter>(
     )
     .await?;
     Ok(row)
+}
+
+/// Drives an actor whose receiver accepts everything until the destination has nothing queued:
+/// whenever `next_due` names a time, a claim then returns at least one row. Returns the rows
+/// sent, in order.
+async fn drain<S: DeliveryQueue>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    token: &ClaimToken,
+    from: UtcMillis,
+) -> Result<Vec<DeliveryId>, ContractFailure> {
+    let mut now = from;
+    let mut sent = Vec::new();
+    for _ in 0..32 {
+        let due = suite.ok(
+            "next_due",
+            store.next_due(target.tenant, target.destination).await,
+        )?;
+        let Some(due) = due else {
+            return Ok(sent);
+        };
+        now = now.max(due);
+        let claimed = claim_ids(suite, store, target, token, now).await?;
+        if claimed.is_empty() {
+            return Err(suite.failure(
+                format_args!("a row claimable at next_due {}", due.as_millis()),
+                "none",
+            ));
+        }
+        for row in claimed {
+            lease_outcome(
+                suite,
+                "mark_sent",
+                LeaseOutcome::Applied,
+                store.mark_sent(target.tenant, row, token, now).await,
+            )?;
+            complete_all(suite, store, target.tenant, &[row], token, now).await?;
+            sent.push(row);
+        }
+    }
+    Err(suite.failure("the queue to drain", "rows still due after 32 claims"))
 }
 
 /// Commits `items` and expects the store to refuse them as invalid, writing nothing.
@@ -1170,7 +1213,7 @@ where
         &store,
         &t1,
         &firing,
-        (TransitionKind::Retracted, Severity::Critical),
+        (nth(2), TransitionKind::Retracted, Severity::Critical),
         digested(w2, DigestCause::Correction),
         at(21_000),
     )
@@ -1244,7 +1287,7 @@ where
         &store,
         &t2,
         &firing,
-        (TransitionKind::Updated, Severity::Critical),
+        (nth(2), TransitionKind::Updated, Severity::Critical),
         digested(flood, DigestCause::Flood),
         at(41_500),
     )
@@ -1338,7 +1381,7 @@ where
         &store,
         &t3,
         &firing,
-        (TransitionKind::Retracted, Severity::Critical),
+        (nth(2), TransitionKind::Retracted, Severity::Critical),
         critical,
         at(61_000),
     )
@@ -1391,7 +1434,7 @@ where
         &store,
         &t4,
         &firing,
-        (TransitionKind::Updated, Severity::Warn),
+        (nth(2), TransitionKind::Updated, Severity::Warn),
         digested(later, DigestCause::Quiet),
         at(79_500),
     )
@@ -1562,6 +1605,176 @@ where
         &replayed,
     )?;
     complete_all(&suite, &store, a, &[old.delivery], &token, at(100_003)).await?;
+
+    suite.case("a sendable later transition joins the open window holding an earlier one");
+    let t8 = Target {
+        destination: DestinationId::new(T0),
+        ..ta
+    };
+    let token = ClaimToken::new(at(130_000));
+    let x1 = fire(&suite, &store, &t8, PUSH, at(130_000), at(130_000)).await?;
+    let sent = claim_ids(&suite, &store, &t8, &token, at(130_000)).await?;
+    complete_all(&suite, &store, a, &sent, &token, at(130_000)).await?;
+    let w = DigestWindow::closing(t8.destination, at(130_600));
+    correct(
+        &suite,
+        &store,
+        &t8,
+        &x1,
+        (nth(2), TransitionKind::Updated, Severity::Warn),
+        digested(w, DigestCause::Flood),
+        at(130_100),
+    )
+    .await?;
+    // Sendable at once, but its alert's transition 2 waits in the open window W.
+    let x3 = correct(
+        &suite,
+        &store,
+        &t8,
+        &x1,
+        (nth(3), TransitionKind::Updated, Severity::Warn),
+        PUSH,
+        at(130_200),
+    )
+    .await?;
+    suite.eq(
+        "transition 3",
+        &Some((
+            DeliveryStatus::Digested {
+                digest: w.id,
+                cause: DigestCause::Correction,
+            },
+            0,
+        )),
+        &status(&suite, &store, a, &x1, x3).await?,
+    )?;
+    // A receiver answering 503: whatever is claimable now is retried in 5 minutes.
+    for row in claim_ids(&suite, &store, &t8, &token, at(130_200)).await? {
+        lease_outcome(
+            &suite,
+            "mark_sent",
+            LeaseOutcome::Applied,
+            store.mark_sent(a, row, &token, at(130_200)).await,
+        )?;
+        lease_outcome(
+            &suite,
+            "retry_at",
+            LeaseOutcome::Applied,
+            store
+                .retry_at(a, row, &token, at(130_500), &DeliveryError::Http(503))
+                .await,
+        )?;
+    }
+    let later = DigestWindow::closing(t8.destination, at(131_200));
+    correct(
+        &suite,
+        &store,
+        &t8,
+        &x1,
+        (nth(4), TransitionKind::Updated, Severity::Warn),
+        digested(later, DigestCause::Flood),
+        at(130_300),
+    )
+    .await?;
+    let read: Vec<_> = suite
+        .ok("digest_members", store.digest_members(a, w.id).await)?
+        .into_iter()
+        .map(|member| member.delivery)
+        .collect();
+    let digest_row = suite.ok(
+        "close_digest",
+        store
+            .close_digest(
+                a,
+                w.id,
+                &close(successor(t8.destination, w), read, Vec::new()),
+                w.closes_at,
+            )
+            .await,
+    )?;
+    let Some(digest_row) = digest_row else {
+        return Err(suite.failure("a digest row", "None"));
+    };
+    let sent = drain(&suite, &store, &t8, &token, w.closes_at).await?;
+    suite.eq("sent after the close", &vec![digest_row], &sent)?;
+    let detail = suite.ok("alert", store.alert(a, x1.transition.alert_id).await)?;
+    let unfinished: Vec<_> = detail
+        .map(|detail| detail.deliveries)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.status.is_unfinished())
+        .map(|row| row.id)
+        .collect();
+    suite.eq(
+        "rows left unfinished",
+        &Vec::<DeliveryId>::new(),
+        &unfinished,
+    )?;
+
+    suite.case("a close naming another destination's window, or one not after it, is refused");
+    let t9 = Target {
+        destination: DestinationId::new(T0),
+        ..ta
+    };
+    let w = DigestWindow::closing(t9.destination, at(140_000));
+    let member = fire(
+        &suite,
+        &store,
+        &t9,
+        digested(w, DigestCause::Route),
+        at(139_000),
+        at(139_000),
+    )
+    .await?;
+    let read = vec![member.delivery];
+    let wrong = [
+        successor(DestinationId::new(T0), w),
+        w,
+        DigestWindow::closing(t9.destination, at(139_500)),
+    ];
+    for next in wrong {
+        match store
+            .close_digest(a, w.id, &close(next, read.clone(), Vec::new()), w.closes_at)
+            .await
+        {
+            Err(StoreError::Backend(_)) => {}
+            other => {
+                return Err(suite.failure(
+                    "a refused close",
+                    format_args!("{other:?} for next {next:?}"),
+                ));
+            }
+        }
+    }
+    let due: Vec<_> = suite
+        .ok("due_digests", store.due_digests(w.closes_at).await)?
+        .into_iter()
+        .map(|due| due.digest)
+        .collect();
+    suite.eq("still open", &true, &due.contains(&w.id))?;
+    let members: Vec<_> = suite
+        .ok("digest_members", store.digest_members(a, w.id).await)?
+        .into_iter()
+        .map(|member| member.delivery)
+        .collect();
+    suite.eq("members untouched", &read, &members)?;
+    suite.eq(
+        "no digest row",
+        &Vec::<DeliveryId>::new(),
+        &claim_ids(&suite, &store, &t9, &token, w.closes_at).await?,
+    )?;
+    let sent = suite.ok(
+        "close_digest",
+        store
+            .close_digest(
+                a,
+                w.id,
+                &close(successor(t9.destination, w), read, Vec::new()),
+                w.closes_at,
+            )
+            .await,
+    )?;
+    suite.eq("a valid next window closes it", &true, &sent.is_some())?;
 
     suite.case("each tenant reads and fences only its own rows");
     let token = ClaimToken::new(at(9_000));

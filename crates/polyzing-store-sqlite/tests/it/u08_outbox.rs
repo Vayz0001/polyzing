@@ -1,24 +1,30 @@
 //! U08: the outbox contract suite on SQLite, fake delivery actors against the real queue, and the
 //! queue signal that wakes them.
 
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::event::alert::TransitionKind;
-use polyzing_core::ids::{DestinationId, RuleId};
-use polyzing_core::rules::policy::{DigestCause, DigestWindow, Notify};
+use polyzing_core::event::fact::FactKey;
+use polyzing_core::ids::{DeliveryId, DestinationId, RuleId, TenantId};
+use polyzing_core::rules::policy::{DigestCause, DigestWindow, Notify, RouteDecision};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertOrigin, AlertStore};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::contract::alerts::{
-    GENERATION, PUSH, T0, at, deliveries, digested, fact, new_alert, nth, transition,
+    GENERATION, PUSH, T0, at, deliveries, digested, fact, new_alert, new_transition, nth,
+    transition,
 };
 use polyzing_store::contract::{self, Backend, SuiteReport};
+use polyzing_store::error::StoreError;
 use polyzing_store::outbox::{
     ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose, LeaseOutcome, SkipReason,
 };
 use polyzing_store::tenancy::TenantStore;
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_testkit::prng::XorShift64;
 
 use crate::u06b_tenancy::SqliteBackend;
 
@@ -29,7 +35,7 @@ async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 20,
+        cases: 22,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -315,4 +321,283 @@ async fn an_idle_waiter_wakes_when_rows_become_due_without_a_new_seq() {
         !high_water.has_changed().unwrap(),
         "no new seq was committed"
     );
+}
+
+/// One simulated destination: alerts whose transitions are sent now or digested (route, flood,
+/// quiet), a receiver that answers 503 now and then, and a closer that sometimes sees a
+/// transition commit between its read and its close.
+struct Simulation {
+    store: SqliteStore,
+    tenant: TenantId,
+    destination: DestinationId,
+    rule: RuleId,
+    random: XorShift64,
+    now: UtcMillis,
+    /// Each alert's fact and its latest transition number.
+    alerts: Vec<(FactKey, u32)>,
+    token: ClaimToken,
+    /// Digest rows the closer made, and every row the receiver accepted.
+    digests: Vec<DeliveryId>,
+    accepted: Vec<DeliveryId>,
+}
+
+type SimResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const CADENCE: Duration = Duration::from_secs(600);
+
+/// `n` as a bound; `n` is a non-zero constant in every caller.
+const fn bound(n: u64) -> NonZeroU64 {
+    match NonZeroU64::new(n) {
+        Some(n) => n,
+        None => NonZeroU64::MIN,
+    }
+}
+
+impl Simulation {
+    fn chance(&mut self, percent: u64) -> bool {
+        self.random.below(bound(100)) < percent
+    }
+
+    fn pick(&mut self, len: usize) -> usize {
+        NonZeroUsize::new(len).map_or(0, |len| self.random.index_below(len))
+    }
+
+    fn later(&mut self, min_seconds: u64, spread: u64) -> UtcMillis {
+        let seconds = min_seconds + self.random.below(bound(spread));
+        self.now.saturating_add(Duration::from_secs(seconds))
+    }
+
+    /// Sent now, or digested into this destination's aligned window or a quiet window.
+    fn decision(&mut self) -> RouteDecision {
+        let aligned = DigestWindow::aligned(self.destination, CADENCE, self.now);
+        match self.pick(4) {
+            0 => PUSH,
+            1 => digested(aligned, DigestCause::Route),
+            2 => digested(aligned, DigestCause::Flood),
+            _ => {
+                let quiet = self.later(60, 1_800);
+                digested(
+                    DigestWindow::closing(self.destination, quiet),
+                    DigestCause::Quiet,
+                )
+            }
+        }
+    }
+
+    /// A new alert, or the next transition of one.
+    async fn commit_transition(&mut self) -> SimResult {
+        let decision = self.decision();
+        let index = self.pick(self.alerts.len());
+        let fresh = self.chance(30);
+        let next = self.alerts.get(index).filter(|_| !fresh).cloned();
+        let item = if let Some((fact, last)) = next {
+            let n = nth(last + 1);
+            if let Some(alert) = self.alerts.get_mut(index) {
+                alert.1 = n.get();
+            }
+            let next = transition(
+                self.tenant,
+                self.rule,
+                &fact,
+                n,
+                TransitionKind::Updated,
+                self.now,
+                Severity::Warn,
+            );
+            let rows = deliveries(&next, &[(self.destination, decision)], self.now);
+            BatchItem::Transition(new_transition(self.tenant, next, rows))
+        } else {
+            let fact = fact(self.now);
+            let fired = transition(
+                self.tenant,
+                self.rule,
+                &fact,
+                nth(1),
+                TransitionKind::Fired,
+                self.now,
+                Severity::Warn,
+            );
+            let rows = deliveries(&fired, &[(self.destination, decision)], self.now);
+            self.alerts.push((fact.clone(), 1));
+            BatchItem::Alert(new_alert(
+                self.tenant,
+                &fact,
+                fired,
+                AlertOrigin::Rule,
+                rows,
+            ))
+        };
+        self.store
+            .commit_batch(Batch {
+                items: vec![item],
+                lane: BatchLane::Facts,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The actor: whenever `next_due` says a row is due, a claim returns one; each claimed row is
+    /// accepted or, unless `always_accept`, sometimes retried after a 503.
+    async fn deliver(&mut self, always_accept: bool) -> SimResult {
+        let Some(due) = self.store.next_due(self.tenant, self.destination).await? else {
+            return Ok(());
+        };
+        if due > self.now {
+            return Ok(());
+        }
+        let claimed = self
+            .store
+            .claim(
+                self.tenant,
+                self.destination,
+                &self.token,
+                self.now,
+                LEASE,
+                nth(8),
+            )
+            .await?;
+        assert!(
+            !claimed.is_empty(),
+            "next_due said {} with nothing claimable at {}",
+            due.as_millis(),
+            self.now.as_millis()
+        );
+        for row in claimed {
+            let sent = self
+                .store
+                .mark_sent(self.tenant, row.id, &self.token, self.now)
+                .await?;
+            assert_eq!(sent, LeaseOutcome::Applied);
+            let outcome = if always_accept || self.chance(70) {
+                self.accepted.push(row.id);
+                self.store
+                    .complete(self.tenant, row.id, &self.token, None, self.now)
+                    .await?
+            } else {
+                let at = self.later(30, 400);
+                let error = DeliveryError::Http(503);
+                self.store
+                    .retry_at(self.tenant, row.id, &self.token, at, &error)
+                    .await?
+            };
+            assert_eq!(outcome, LeaseOutcome::Applied);
+        }
+        Ok(())
+    }
+
+    /// The closer: every due window of the destination closes into the next aligned window,
+    /// sometimes with a transition committed between its read and its close.
+    async fn close_due(&mut self) -> SimResult {
+        let due = self.store.due_digests(self.now).await?;
+        let destination = self.destination;
+        for window in due.into_iter().filter(|due| due.destination == destination) {
+            let next = DigestWindow::aligned(self.destination, CADENCE, self.now);
+            for attempt in 0..3 {
+                let read: Vec<DeliveryId> = self
+                    .store
+                    .digest_members(self.tenant, window.digest)
+                    .await?
+                    .into_iter()
+                    .map(|member| member.delivery)
+                    .collect();
+                if attempt == 0 && self.chance(30) {
+                    self.commit_transition().await?;
+                }
+                let decision = DigestClose {
+                    members: read,
+                    excluded: Vec::new(),
+                    next,
+                    destination_kind: DestinationKind::DiscordWebhook,
+                    destination_generation: GENERATION,
+                    render_spec: serde_json::json!({"class": "human"}),
+                    notify: Notify::Push,
+                };
+                match self
+                    .store
+                    .close_digest(self.tenant, window.digest, &decision, self.now)
+                    .await
+                {
+                    Ok(row) => {
+                        self.digests.extend(row);
+                        break;
+                    }
+                    Err(StoreError::Conflict) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Random interleavings of sends, digests, 503s and closes never strand a row: whenever
+/// `next_due` says a row is due, a claim returns one, and once commits stop and every window has
+/// closed, the queue drains with every row finished and every digest sent.
+#[tokio::test]
+async fn claim_and_next_due_never_strand_a_row() {
+    for seed in 0..24 {
+        let backend = SqliteBackend::default();
+        let store = backend.open().await.unwrap();
+        let tenant = store.ensure_default_tenant(T0).await.unwrap();
+        let mut sim = Simulation {
+            store,
+            tenant,
+            destination: DestinationId::new(T0),
+            rule: RuleId::new(T0),
+            random: XorShift64::new(seed),
+            now: T0,
+            alerts: Vec::new(),
+            token: ClaimToken::new(T0),
+            digests: Vec::new(),
+            accepted: Vec::new(),
+        };
+        for _ in 0..60 {
+            match sim.pick(3) {
+                0 => sim.commit_transition().await.unwrap(),
+                1 => sim.deliver(false).await.unwrap(),
+                _ => sim.close_due().await.unwrap(),
+            }
+            sim.now = sim
+                .now
+                .saturating_add(Duration::from_secs(10 + sim.random.below(bound(240))));
+        }
+        // No more commits: close every window and deliver everything.
+        for _ in 0..200 {
+            sim.close_due().await.unwrap();
+            sim.deliver(true).await.unwrap();
+            let open = sim
+                .store
+                .due_digests(UtcMillis::from_millis(i64::MAX))
+                .await
+                .unwrap();
+            let due = sim.store.next_due(tenant, sim.destination).await.unwrap();
+            match (due, open.first()) {
+                (None, None) => break,
+                (Some(due), _) if due > sim.now => sim.now = due,
+                (None, Some(window)) if window.closes_at > sim.now => sim.now = window.closes_at,
+                _ => sim.now = sim.now.saturating_add(Duration::from_secs(1)),
+            }
+        }
+        assert_eq!(
+            sim.store.next_due(tenant, sim.destination).await.unwrap(),
+            None,
+            "seed {seed}"
+        );
+        for (fact, _) in &sim.alerts {
+            let id = polyzing_core::event::alert::alert_id(tenant, sim.rule, fact);
+            let detail = sim.store.alert(tenant, id).await.unwrap().unwrap();
+            let stuck: Vec<_> = detail
+                .deliveries
+                .iter()
+                .filter(|row| row.status.is_unfinished())
+                .collect();
+            assert!(stuck.is_empty(), "seed {seed}: unfinished rows {stuck:?}");
+        }
+        for digest in &sim.digests {
+            assert!(
+                sim.accepted.contains(digest),
+                "seed {seed}: digest {digest:?} never sent"
+            );
+        }
+    }
 }
