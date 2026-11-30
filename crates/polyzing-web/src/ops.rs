@@ -20,6 +20,7 @@ use polyzing_core::crypto::SessionToken;
 use crate::ctx::{AppCtx, WebStore, WriterState};
 use crate::openapi::SPEC;
 use crate::problem::{Problem, about_blank};
+use crate::session::SESSION_COOKIE;
 
 /// This module's routes:
 /// - `GET /healthz`
@@ -42,9 +43,6 @@ const TEXT: &str = "text/plain; charset=utf-8";
 
 /// Health answers describe this moment; no cache may keep them.
 const NO_STORE: &str = "no-store";
-
-/// The session cookie (A §9). U11a's session module owns sessions; `/metrics` only looks one up.
-const SESSION_COOKIE: &str = "__Host-pz_session";
 
 /// Headers a reverse proxy adds. A request carrying one came from elsewhere through a proxy on
 /// loopback, so it is not a loopback client.
