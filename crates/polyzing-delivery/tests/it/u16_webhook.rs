@@ -1176,9 +1176,14 @@ async fn secrets_never_show_in_debug_output_or_the_public_config() {
         .webhooks
         .public_config_for(h.tenant, &destination)
         .unwrap();
+    let origin = url.trim_end_matches("/hook");
     assert_eq!(
         public,
-        json!({"url": url, "secret": "whsec_********", "previous_secret_expires_at": null})
+        json!({
+            "url": format!("{origin}/\u{2026}"),
+            "secret": "whsec_********",
+            "previous_secret_expires_at": null,
+        })
     );
     assert_eq!(prepared.public, public);
     let rotated = h.change(&destination, json!({"rotate_secret": true})).await;
@@ -1204,7 +1209,7 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
     let token = "T0123456789ABCDEFtokentoken";
     let url = |token: &str| {
         format!(
-            "https://hooks.example.com:8443/services/{token}/fifteen-chars-x/sixteen-chars-xy\
+            "https://hooks.example.com:8443/services/{token}/hook/a8Qk4Vn2\
              ?key=s3cr3t-in-query#fragment"
         )
     };
@@ -1219,7 +1224,7 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
     let prepared = prepare(url(token)).await;
     assert_eq!(
         prepared.public["url"],
-        "https://hooks.example.com:8443/services/\u{2026}/fifteen-chars-x/\u{2026}?\u{2026}"
+        "https://hooks.example.com:8443/\u{2026}?\u{2026}"
     );
     let id = DestinationId::new(T0);
     let sealed_for = webhooks
@@ -1239,7 +1244,7 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
         prepared.target.clone(),
         prepared.public.to_string(),
     ] {
-        for hidden in [token, "s3cr3t-in-query", "sixteen-chars-xy", "fragment"] {
+        for hidden in [token, "a8Qk4Vn2", "services", "s3cr3t-in-query", "fragment"] {
             assert!(!shown.contains(hidden), "{hidden} in {shown}");
         }
     }
@@ -1250,9 +1255,11 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
         prepare(url("another-token-of-some-length")).await.target,
         prepared.target
     );
-    // A default port, no query and short segments show as they are.
-    let plain = prepare("https://hooks.example.com/a/b".to_owned()).await;
-    assert_eq!(plain.public["url"], "https://hooks.example.com/a/b");
+    // Only the origin shows, with a mark where a path or a query was.
+    let short = prepare("https://hooks.example.com/a".to_owned()).await;
+    assert_eq!(short.public["url"], "https://hooks.example.com/\u{2026}");
+    let query = prepare("https://hooks.example.com/?k=v".to_owned()).await;
+    assert_eq!(query.public["url"], "https://hooks.example.com?\u{2026}");
     let ipv6 = prepare("https://[2606:4700::1111]/".to_owned()).await;
-    assert_eq!(ipv6.public["url"], "https://[2606:4700::1111]/");
+    assert_eq!(ipv6.public["url"], "https://[2606:4700::1111]");
 }

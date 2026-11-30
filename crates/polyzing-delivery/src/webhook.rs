@@ -15,9 +15,9 @@
 //!
 //! A URL can hold the receiver's own credential in its path or query, so the URL appears only in
 //! the sealed config. The `target` is its SHA-256: a rotation keeps it, so queued rows stay
-//! sendable, and a new URL changes it, so they are skipped (A §7.1). The public config shows the
-//! URL with its query and every long path segment masked, a masked secret, and when the replaced
-//! secret stops signing.
+//! sendable, and a new URL changes it, so they are skipped (A §7.1). The public config shows only
+//! the URL's origin, marking where a path or a query was (`polyzing_net::egress::masked_url`), a
+//! masked secret, and when the replaced secret stops signing.
 //!
 //! **Sealing.** A sealed config is bound to its tenant and destination (`SealContext`), so a blob
 //! copied to another row does not open. [`WebhookSender::prepare_for`] and
@@ -52,7 +52,7 @@ use polyzing_core::ids::{DestinationId, EventId, TenantId};
 use polyzing_core::render::format::{MachineFormat, RenderError, RenderSpec};
 use polyzing_core::render::json::alert_payload;
 use polyzing_core::time::format_rfc3339;
-use polyzing_net::egress::{EgressError, EgressPolicy};
+use polyzing_net::egress::{EgressError, EgressPolicy, masked_url};
 use polyzing_net::http::{ClientKind, HttpClient, HttpError, Request, Response, TransportError};
 use polyzing_store::outbox::{ClaimedDelivery, DeliveryContent, DeliveryError};
 use polyzing_store::rules::StoredDestination;
@@ -81,13 +81,6 @@ pub const MAX_URL_LEN: usize = 2_048;
 
 /// The config member that asks for a new signing secret.
 pub const ROTATE_SECRET: &str = "rotate_secret";
-
-/// The public URL masks every path segment at least this many characters long: long enough to
-/// be a token.
-pub const MASKED_SEGMENT_LEN: usize = 16;
-
-/// What the public URL shows in place of a masked part.
-const MASK: &str = "\u{2026}";
 
 /// The shortest wait a receiver's `Retry-After` can ask for: a 429 uses none of a row's tries,
 /// so `Retry-After: 0` would otherwise have the actor resend in a tight loop.
@@ -563,30 +556,6 @@ fn target(url: &Url) -> String {
     ContentHash::of_json(&Value::from(url.as_str())).to_string()
 }
 
-/// `url` as the public config shows it: scheme, host, port and path, with every path segment of
-/// [`MASKED_SEGMENT_LEN`] or more characters and the whole query masked, since either can hold
-/// the receiver's credential. The fragment, which is never sent, is left out.
-fn shown_url(url: &Url) -> String {
-    let mut shown = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
-    if let Some(port) = url.port() {
-        shown.push(':');
-        shown.push_str(&port.to_string());
-    }
-    for segment in url.path_segments().into_iter().flatten() {
-        shown.push('/');
-        if segment.chars().count() >= MASKED_SEGMENT_LEN {
-            shown.push_str(MASK);
-        } else {
-            shown.push_str(segment);
-        }
-    }
-    if url.query().is_some() {
-        shown.push('?');
-        shown.push_str(MASK);
-    }
-    shown
-}
-
 fn problem(pointer: &str, detail: impl Into<String>) -> ConfigProblem {
     ConfigProblem {
         pointer: pointer.to_owned(),
@@ -687,7 +656,7 @@ impl WebhookConfig {
             _ => Value::Null,
         };
         let mut public = Map::new();
-        public.insert("url".to_owned(), shown_url(&self.url).into());
+        public.insert("url".to_owned(), masked_url(&self.url).into());
         public.insert("secret".to_owned(), MASKED_SECRET.into());
         public.insert(PREVIOUS_EXPIRES.to_owned(), previous);
         Ok(Value::Object(public))
