@@ -91,14 +91,17 @@ pub trait UserStore: Send + Sync {
         tenant: TenantId,
     ) -> impl Future<Output = StoreResult<Option<OwnerCredentials>>> + Send;
 
-    /// Replaces a user's password hash. Revoking their sessions is a separate call.
+    /// Replaces a user's password hash and, in the same transaction, deletes every session of
+    /// that user, returning how many it deleted. No old session outlives a password change, even
+    /// across a crash or restart; the caller then creates the session the change is made from
+    /// anew (A §9: a new id on password change).
     fn set_password(
         &self,
         tenant: TenantId,
         user: UserId,
         password: &PasswordHash,
         now: UtcMillis,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
 
     /// One user of the tenant.
     fn user(
@@ -147,7 +150,8 @@ pub trait SessionStore: Send + Sync {
         token: &SessionTokenHash,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
-    /// Deletes every session of a user (password change) and counts them.
+    /// Deletes every session of a user ("log out everywhere") and counts them. A password
+    /// change does this itself (`UserStore::set_password`).
     fn delete_user_sessions(
         &self,
         tenant: TenantId,

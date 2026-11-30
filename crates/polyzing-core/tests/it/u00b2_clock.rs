@@ -255,6 +255,17 @@ async fn periods_are_whole_milliseconds_and_at_least_one() {
 }
 
 #[tokio::test]
+async fn a_grid_from_the_start_of_time_lands_exactly_on_its_points() {
+    // start = i64::MIN + 5; the latest grid point at or before 1_000 is start + k * 100 = 997.
+    // The distance from start to now does not fit an i64, so this needs exact arithmetic.
+    let clock = ScriptedClock::at(i64::MIN + 5);
+    let mut interval = clock.interval(Duration::from_millis(100));
+    clock.set(1_000);
+    assert_eq!(interval.tick().await, ms(997));
+    assert_eq!(interval.tick().await, ms(1_097));
+}
+
+#[tokio::test]
 async fn the_grid_saturates_at_the_end_of_time() {
     let clock = ScriptedClock::at(i64::MAX - 10);
     let mut interval = clock.interval(Duration::from_millis(100));

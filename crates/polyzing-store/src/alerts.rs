@@ -54,6 +54,12 @@ pub struct AlertDetail {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransitionRow {}
 
+/// A flood-guard trip of one Human destination, read from its durable `system.flood` alert:
+/// tenant, destination, the alert's id, the trip time and `acknowledged_at` (A §6.5).
+/// Fields: U08.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloodTrip {}
+
 /// Reads of alerts, and acknowledgement.
 pub trait AlertStore: Send + Sync {
     /// Every alert on any of `keys`, across tenants, in one query on the engine's reader
@@ -64,12 +70,28 @@ pub trait AlertStore: Send + Sync {
         keys: &[FactKey],
     ) -> impl Future<Output = StoreResult<Vec<AlertMatch>>> + Send;
 
+    /// Every flood-guard trip at or after `since`, across tenants, read from the durable
+    /// `system.flood` alerts. The engine rebuilds each Human destination's flood hold from them
+    /// at start and after an acknowledgement (a third trip in 24 h holds until acknowledged,
+    /// A §6.5), so the guard needs no table or batch item of its own. The acknowledgement
+    /// reaches the engine through a U00b3 `EngineHandle` seam.
+    fn flood_trips_since(
+        &self,
+        since: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<FloodTrip>>> + Send;
+
     /// Every detector alert, across tenants, that has fired and not cleared or been retracted.
     /// On restart the engine clears them with reason `restart` (A §6.4).
     fn open_signal_alerts(&self) -> impl Future<Output = StoreResult<Vec<AlertMatch>>> + Send;
 
     /// The tenant's transitions with `seq` greater than `after` that pass `filter`, in `seq`
     /// order, at most `limit` (pull and SSE, A §7.6).
+    ///
+    /// A caller that merges both topics into one cursor (SSE, U18) must not skip a row committed
+    /// between its reads of the two topics: it reads the writer's high-water `seq` first, drops
+    /// rows above it, and advances the cursor only to the lowest of that high-water mark and the
+    /// last `seq` of any topic that returned a full page. U18's acceptance covers event 11 and
+    /// transition 12 committing between the two reads while one topic returns a full page.
     fn transitions_after(
         &self,
         tenant: TenantId,
@@ -105,7 +127,9 @@ pub trait AlertStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<AlertDetail>>> + Send;
 
     /// Marks the alert acknowledged at `now` (system alerts and flood trips, A §7.3, §6.5).
-    /// Acknowledging twice keeps the first time.
+    /// Acknowledging twice keeps the first time. For a `system.flood` alert the caller then
+    /// signals the engine through a U00b3 `EngineHandle` seam, and the engine rebuilds its flood
+    /// holds from `flood_trips_since`.
     fn acknowledge(
         &self,
         tenant: TenantId,

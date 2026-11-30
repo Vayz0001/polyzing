@@ -69,8 +69,12 @@ fn millis_of(duration: Duration) -> i128 {
 
 /// `millis` moved by `delta` milliseconds, saturating at the ends of the `i64` range.
 fn shift(millis: i64, delta: i128) -> i64 {
-    let moved = i128::from(millis).saturating_add(delta);
-    i64::try_from(moved).unwrap_or(if moved < 0 { i64::MIN } else { i64::MAX })
+    saturate(i128::from(millis).saturating_add(delta))
+}
+
+/// `value` clamped to the `i64` range.
+fn saturate(value: i128) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// `duration` in whole milliseconds, saturating at `i64::MAX`.
@@ -164,6 +168,11 @@ impl Clock for SystemClock {
 /// in a burst; the next tick is the following grid point. If the clock reads earlier than the
 /// tick it just waited for (a host clock stepping back), the tick still completes, once.
 ///
+/// The grid arithmetic is exact across the whole `i64` range, so an interval started near the
+/// earliest representable time still lands on its own grid points. At the other end the grid
+/// saturates: a point past the latest representable time becomes that time, and every later
+/// tick returns it again.
+///
 /// [`Interval::tick`] is cancel safe: dropping its future before it completes loses no tick.
 #[derive(Debug)]
 pub struct Interval {
@@ -198,12 +207,12 @@ impl Interval {
     /// Waits for the next tick and returns its grid point.
     pub async fn tick(&mut self) -> UtcMillis {
         self.clock.sleep_until(self.next).await;
-        let late_by = self.clock.now().0.saturating_sub(self.next.0).max(0);
-        let fired = self
-            .next
-            .0
-            .saturating_add((late_by / self.period).saturating_mul(self.period));
-        self.next = UtcMillis(fired.saturating_add(self.period));
+        // In i128: the clock and the grid can be up to 2^64 ms apart.
+        let due = i128::from(self.next.0);
+        let period = i128::from(self.period);
+        let late_by = (i128::from(self.clock.now().0) - due).max(0);
+        let fired = saturate(due + late_by / period * period);
+        self.next = UtcMillis(saturate(i128::from(fired) + period));
         UtcMillis(fired)
     }
 }

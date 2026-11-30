@@ -50,6 +50,17 @@ pub struct SkipReason {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DueDigest {}
 
+/// One member of an open digest window: its delivery row, alert and transition, and the facts
+/// mutes match on. Fields: U08.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestMember {}
+
+/// The closer's decision for one digest window: the member set it read with
+/// `DeliveryQueue::digest_members`, and the outcome of each member its re-check excluded, such
+/// as `RouteOutcome::Muted(MuteId)`. Fields: U08.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestClose {}
+
 /// Whether a fenced write applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LeaseOutcome {
@@ -162,13 +173,30 @@ pub trait DeliveryQueue: Send + Sync {
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<Vec<DueDigest>>> + Send;
 
-    /// Closes a digest window in one transaction: freezes its membership and inserts its one
-    /// delivery row with a stable id (A §7.7). `None` when the window was already closed or has
-    /// no members, so an empty window sends nothing.
+    /// The members of an open digest window as they stand, for the closer to re-check against
+    /// current mutes and quiet hours before it closes the window (A §7.1, §7.7).
+    fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> impl Future<Output = StoreResult<Vec<DigestMember>>> + Send;
+
+    /// Closes a digest window in one transaction (A §7.7).
+    ///
+    /// `decision` lists the members the closer read and the outcome of each one its re-check
+    /// excluded. The close freezes exactly those members: excluded ones keep their outcome, and
+    /// the rest go into the window's one delivery row, which gets a stable id. Members that
+    /// joined after the read are not frozen and carry over to the next window. Returns `None`,
+    /// sending nothing, when the window was already closed or the re-check left no member.
+    ///
+    /// A window still covered by quiet hours is deferred by not calling this yet. U23 tests a
+    /// member muted after it was assigned, quiet hours extended while a window waits, and a
+    /// digest emptied by the re-check.
     fn close_digest(
         &self,
         tenant: TenantId,
         digest: DigestId,
+        decision: &DigestClose,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send;
 

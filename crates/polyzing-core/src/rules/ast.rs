@@ -6,6 +6,7 @@
 //! target and `spare_at` (`MuteSubject`, `MuteTarget`, `MuteBody`).
 
 use crate::clock::UtcMillis;
+use crate::event::envelope::SourceKind;
 use crate::event::kinds::Tag;
 use crate::ids::{ConditionId, DestinationId, RuleId, SourceId, Wallet};
 use crate::money::Usdc;
@@ -88,8 +89,10 @@ pub enum MuteSubject {
     Tag(Tag),
     /// Alerts of rules carrying this label.
     Label(Label),
-    /// Alerts on events from this connector source.
+    /// Alerts on events from this one connector source.
     Source(SourceId),
+    /// Alerts on events from every source of this kind, such as all chain facts.
+    SourceKind(SourceKind),
     /// Alerts whose notional is below this amount.
     BelowUsd(Usdc),
 }

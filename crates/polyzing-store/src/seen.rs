@@ -19,6 +19,10 @@ pub struct SeenFact {}
 
 /// One change to `seen_facts` in a batch: a first sighting, a new revision, a retraction or a
 /// reinstatement. Fields: U08.
+///
+/// A first sighting carries the batch time. It replaces a row seen before that time minus 2 h,
+/// which `SeenFacts::lookup` no longer returns although the pruner may not have removed it yet,
+/// and it conflicts only with a live row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeenFactWrite {}
 

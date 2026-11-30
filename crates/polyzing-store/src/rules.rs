@@ -39,7 +39,9 @@ pub struct RuleStatusChange {}
 
 /// Everything a tenant's rule set compiles from, read in one transaction at one config
 /// revision: active and shadow rules at their current versions, lists with members,
-/// destinations, unexpired mutes, schedules and tenant settings (A §6.3 step 2). Fields: U12.
+/// destinations, mutes with their expiry, schedules and tenant settings (A §6.3 step 2).
+/// Mutes are not filtered by time here: route policy compares `expires_at` with the batch
+/// time, which U10's `RouteCtx` carries. Fields: U12.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigSnapshot {}
 

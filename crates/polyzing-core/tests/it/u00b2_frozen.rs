@@ -7,6 +7,7 @@
 //! change needs owner approval, and then an edit here.
 
 use polyzing_core::event::connector::ItemOutcome;
+use polyzing_core::event::envelope::SourceKind;
 use polyzing_core::event::kinds::MarketLink;
 use polyzing_core::rules::ast::{MuteSubject, MuteTarget, RuleStatus};
 use polyzing_core::rules::policy::{DigestCause, Notify, RouteOutcome};
@@ -92,7 +93,19 @@ fn mute_subject(subject: &MuteSubject) -> &'static str {
         MuteSubject::Tag(_) => "tag",
         MuteSubject::Label(_) => "label",
         MuteSubject::Source(_) => "source",
+        MuteSubject::SourceKind(_) => "source_kind",
         MuteSubject::BelowUsd(_) => "below_usd",
+    }
+}
+
+fn source_kind(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Chain => "chain",
+        SourceKind::DataApi => "data_api",
+        SourceKind::Gamma => "gamma",
+        SourceKind::Clob => "clob",
+        SourceKind::Connector => "connector",
+        SourceKind::System => "system",
     }
 }
 
@@ -139,6 +152,27 @@ fn variants_with_payloads_are_pinned() {
     ] {
         assert_eq!(route_outcome(&outcome), name);
     }
+}
+
+#[test]
+fn source_kinds_are_pinned_with_their_serde_names() {
+    let kinds = [
+        SourceKind::Chain,
+        SourceKind::DataApi,
+        SourceKind::Gamma,
+        SourceKind::Clob,
+        SourceKind::Connector,
+        SourceKind::System,
+    ];
+    for kind in kinds {
+        let name = source_kind(kind);
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<SourceKind>(name.into()).unwrap(),
+            kind
+        );
+    }
+    assert!(serde_json::from_value::<SourceKind>("DataApi".into()).is_err());
 }
 
 #[test]

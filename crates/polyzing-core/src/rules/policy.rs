@@ -12,8 +12,9 @@ use crate::ids::{DigestId, MuteId};
 
 /// What route policy reads for one destination of one transition: the route (or, for a
 /// correction, the firing's delivery row), the destination's class, state and flood state,
-/// the alert's severity and facts for mute subjects, the tenant's mutes, the quiet window and
-/// delivery limits. Borrowed from the compiled snapshot and the batch overlay. Fields: U10.
+/// the alert's severity and facts for mute subjects, the tenant's mutes, the quiet window,
+/// delivery limits, and the batch time that mute expiry is compared with. Borrowed from the
+/// compiled snapshot and the batch overlay. Fields: U10.
 #[derive(Debug)]
 pub struct RouteCtx<'a> {
     _borrows: PhantomData<&'a ()>,

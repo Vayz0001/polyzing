@@ -70,6 +70,10 @@ pub enum CommitError {
 pub trait BatchCommitter: Send + Sync {
     /// Commits every item of `batch` in one writer job, all or nothing, and resolves after
     /// COMMIT. The writer then publishes its new high-water `seq` (A §6.7).
+    ///
+    /// The job runs on the writer's control lane when the batch carries an ingest reply, and on
+    /// the facts lane otherwise; U08 adds that to `Batch` as a field or derives it from the
+    /// items.
     fn commit_batch(
         &self,
         batch: Batch,

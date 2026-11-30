@@ -59,6 +59,12 @@ pub trait EventStore: Send + Sync {
     /// The tenant's events with `seq` greater than `after` that pass `filter`, in `seq` order,
     /// at most `limit`. A cursor never skips a row however control and facts commits interleave
     /// (A §7.6).
+    ///
+    /// A caller that merges both topics into one cursor (SSE, U18) must not skip a row committed
+    /// between its reads of the two topics: it reads the writer's high-water `seq` first, drops
+    /// rows above it, and advances the cursor only to the lowest of that high-water mark and the
+    /// last `seq` of any topic that returned a full page. U18's acceptance covers event 11 and
+    /// transition 12 committing between the two reads while one topic returns a full page.
     fn events_after(
         &self,
         tenant: TenantId,
