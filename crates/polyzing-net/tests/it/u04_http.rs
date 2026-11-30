@@ -641,6 +641,60 @@ async fn pooled_connections_are_reused_without_waiting() {
 }
 
 #[tokio::test]
+async fn a_burst_of_fresh_connects_queues_for_turns_and_never_fails() {
+    let server = keep_alive_server().await;
+    let clock = manual_clock();
+    let dns =
+        Arc::new(FakeDns::default().with("hook.test", Answer::Addresses(vec![ip("127.0.0.1")])));
+    let allowlist = vec!["127.0.0.1/32".parse().unwrap()];
+    let policy = EgressPolicy::with_lookup(allowlist, Arc::new(clock.clone()), dns.clone());
+    let client = Arc::new(egress_client(policy, &clock));
+    let target = Url::parse(&format!("http://hook.test:{}/", server.addr().port())).unwrap();
+    let requests = 40;
+    let unfinished = Arc::new(AtomicUsize::new(requests));
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let tasks: Vec<_> = (0..requests)
+        .map(|_| {
+            let (client, target) = (Arc::clone(&client), target.clone());
+            let (unfinished, finished) = (Arc::clone(&unfinished), Arc::clone(&finished));
+            tokio::spawn(async move {
+                let sent = client.send(Request::get(target)).await;
+                unfinished.fetch_sub(1, Ordering::SeqCst);
+                finished.notify_one();
+                sent
+            })
+        })
+        .collect();
+
+    // Time moves only once every unfinished request waits on the clock: its deadline and its turn.
+    let mut first_moment = true;
+    while unfinished.load(Ordering::SeqCst) > 0 {
+        let waiting = 2 * unfinished.load(Ordering::SeqCst);
+        tokio::select! {
+            () = finished.notified() => {}
+            () = clock.wait_for_sleepers(waiting) => {
+                if first_moment {
+                    // One connect started; the rest queued without even resolving the host.
+                    assert_eq!(dns.lookups(), 1);
+                    first_moment = false;
+                }
+                clock.advance(STAGGER);
+            }
+        }
+    }
+
+    for task in tasks {
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+    }
+    assert_eq!(
+        client.host_failures("hook.test"),
+        0,
+        "queueing is not failing"
+    );
+}
+
+#[tokio::test]
 async fn a_hosts_connect_failures_hold_back_the_next_request() {
     let server = RawServer::spawn(|_, stream| reset(stream)).await;
     let clock = manual_clock();

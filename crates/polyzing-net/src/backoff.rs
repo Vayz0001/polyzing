@@ -126,41 +126,63 @@ impl Stagger {
 
     /// Waits until a fresh connect to `host` may start, and takes that start.
     pub async fn wait_turn(&self, host: &str) {
-        loop {
-            let free_at = {
-                let mut next_start = lock(&self.next_start);
-                let now = self.clock.now();
-                next_start.retain(|_, start| *start > now);
-                match next_start.get(host) {
-                    Some(start) => *start,
-                    None => {
-                        next_start.insert(host.to_owned(), now.saturating_add(self.gap));
-                        return;
-                    }
-                }
-            };
+        while let Err(free_at) = self.try_turn(host) {
             self.clock.sleep_until(free_at).await;
+        }
+    }
+
+    /// Takes the start of a fresh connect to `host` if one is free now.
+    ///
+    /// # Errors
+    ///
+    /// When the host's next start is still ahead, that time; nothing is reserved.
+    pub fn try_turn(&self, host: &str) -> Result<(), UtcMillis> {
+        let mut next_start = lock(&self.next_start);
+        let now = self.clock.now();
+        next_start.retain(|_, start| *start > now);
+        match next_start.get(host) {
+            Some(start) => Err(*start),
+            None => {
+                next_start.insert(host.to_owned(), now.saturating_add(self.gap));
+                Ok(())
+            }
         }
     }
 }
 
 /// The connect failures of each host, counted across every request and socket that reaches it,
 /// and when each failing host may be tried again (A §3.11).
+///
+/// Failures less than `debounce` after the last counted one are one event: requests in flight
+/// together fail together when the host does, and a single outage must not count once per
+/// request. They still hold the host back until `debounce` after that failure.
 #[derive(Debug)]
 pub struct HostBackoff {
     clock: Arc<dyn Clock>,
     policy: BackoffPolicy,
-    /// Hosts with failures since their last success, and when each may be tried again.
-    failing: Mutex<HashMap<String, (Backoff, UtcMillis)>>,
+    debounce: Duration,
+    /// Hosts with failures since their last success.
+    failing: Mutex<HashMap<String, Failing>>,
+}
+
+#[derive(Debug)]
+struct Failing {
+    backoff: Backoff,
+    /// When the host may be tried again.
+    retry_at: UtcMillis,
+    /// When the last counted failure happened.
+    counted_at: UtcMillis,
 }
 
 impl HostBackoff {
-    /// Per-host backoff by `policy`, timed by `clock`.
+    /// Per-host backoff by `policy`, timed by `clock`, counting failures at most once per
+    /// `debounce`.
     #[must_use]
-    pub fn new(clock: Arc<dyn Clock>, policy: BackoffPolicy) -> Self {
+    pub fn new(clock: Arc<dyn Clock>, policy: BackoffPolicy, debounce: Duration) -> Self {
         Self {
             clock,
             policy,
+            debounce,
             failing: Mutex::new(HashMap::new()),
         }
     }
@@ -172,8 +194,16 @@ impl HostBackoff {
         let now = self.clock.now();
         failing
             .get(host)
-            .map(|(_, retry_at)| *retry_at)
+            .map(|state| state.retry_at)
             .filter(|retry_at| *retry_at > now)
+    }
+
+    /// The failures counted at `host` since its last success.
+    #[must_use]
+    pub fn failures(&self, host: &str) -> u32 {
+        lock(&self.failing)
+            .get(host)
+            .map_or(0, |state| state.backoff.failures())
     }
 
     /// Whether `host` has failed `down_after` times since its last success.
@@ -181,18 +211,32 @@ impl HostBackoff {
     pub fn is_down(&self, host: &str) -> bool {
         lock(&self.failing)
             .get(host)
-            .is_some_and(|(backoff, _)| backoff.is_down())
+            .is_some_and(|state| state.backoff.is_down())
     }
 
     /// Records a failed attempt at `host`: its next attempt waits out the backoff.
     pub fn failed(&self, host: &str) {
         let mut failing = lock(&self.failing);
         let now = self.clock.now();
-        let (backoff, retry_at) = failing
-            .entry(host.to_owned())
-            .or_insert_with(|| (Backoff::full_jitter(self.policy), now));
-        let resume = now.saturating_add(backoff.next_delay());
-        *retry_at = (*retry_at).max(resume);
+        let Some(state) = failing.get_mut(host) else {
+            let mut backoff = Backoff::full_jitter(self.policy);
+            let retry_at = now.saturating_add(backoff.next_delay());
+            let state = Failing {
+                backoff,
+                retry_at,
+                counted_at: now,
+            };
+            failing.insert(host.to_owned(), state);
+            return;
+        };
+        let since_counted = now.saturating_duration_since(state.counted_at);
+        let resume = if since_counted < self.debounce {
+            state.counted_at.saturating_add(self.debounce)
+        } else {
+            state.counted_at = now;
+            now.saturating_add(state.backoff.next_delay())
+        };
+        state.retry_at = state.retry_at.max(resume);
     }
 
     /// Records a success at `host`: its failures are forgotten.
@@ -257,7 +301,7 @@ mod tests {
             down_after: 2,
             down_every: Duration::from_secs(30),
         };
-        let hosts = HostBackoff::new(Arc::new(clock.clone()), policy);
+        let hosts = HostBackoff::new(Arc::new(clock.clone()), policy, Duration::ZERO);
         assert_eq!(hosts.retry_at("a"), None);
 
         hosts.failed("a");
@@ -289,6 +333,37 @@ mod tests {
     }
 
     #[test]
+    fn failures_at_one_moment_count_once() {
+        let clock = ManualClock::new(START);
+        let hosts = HostBackoff::new(Arc::new(clock.clone()), CONNECT, STAGGER);
+        // Twenty requests in flight fail together.
+        for _ in 0..20 {
+            hosts.failed("a");
+        }
+        assert_eq!(hosts.failures("a"), 1);
+        assert!(!hosts.is_down("a"));
+        // They all wait at least until the moment has passed.
+        assert!(
+            hosts
+                .retry_at("a")
+                .is_some_and(|at| at >= START.saturating_add(STAGGER))
+        );
+
+        clock.advance(STAGGER - Duration::from_millis(1));
+        hosts.failed("a");
+        assert_eq!(hosts.failures("a"), 1);
+        clock.advance(Duration::from_millis(1));
+        hosts.failed("a");
+        assert_eq!(hosts.failures("a"), 2);
+        // A failure that does not count never pulls the next try earlier.
+        let held = hosts.retry_at("a");
+        hosts.failed("a");
+        assert_eq!(hosts.failures("a"), 2);
+        assert!(hosts.retry_at("a") >= held);
+        assert_eq!(hosts.failures("b"), 0);
+    }
+
+    #[test]
     fn a_turn_is_taken_only_when_a_connect_starts() {
         let clock = ManualClock::new(START);
         let stagger = Stagger::new(Arc::new(clock.clone()), STAGGER);
@@ -301,6 +376,10 @@ mod tests {
         clock.advance(STAGGER);
         assert_eq!(stagger.wait_turn("a").now_or_never(), Some(()));
         assert_eq!(stagger.wait_turn("a").now_or_never(), None);
+        assert_eq!(
+            stagger.try_turn("a"),
+            Err(START.saturating_add(STAGGER * 2))
+        );
     }
 
     #[test]

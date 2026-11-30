@@ -168,6 +168,11 @@ impl FakeDns {
         self.answers.insert(name.to_owned(), answer);
         self
     }
+
+    /// How many lookups it has answered.
+    pub(crate) fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
 }
 
 impl Lookup for FakeDns {

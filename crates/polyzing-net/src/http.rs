@@ -5,11 +5,15 @@
 //! waiting for the host, connecting, retries, the response and its body.
 //!
 //! Connect pacing is per host and shared by every request through one client (A §3.11). Fresh
-//! connects to a host start at least [`STAGGER`] apart, and a host whose attempts fail is tried
-//! again only when its backoff allows, so successive requests keep to its cadence, one try every
-//! 30 s once it counts as down. Requests on pooled connections never wait for a turn. The
-//! stagger works in the resolver, so hosts given as literal addresses, which reqwest connects to
-//! without resolving, share the backoff but are not staggered.
+//! connects to a host start at least [`STAGGER`] apart: reqwest asks the resolver only to open a
+//! fresh connection, and when it is not the host's turn the resolver refuses at once, before
+//! DNS, so the send waits for the turn on the `Clock`, outside reqwest's real-time connect
+//! timeout, and tries again; a pooled connection may be free by then. Waiting for a turn is
+//! queueing, never a failure. A host whose attempts fail is tried again only when its backoff
+//! allows, so successive requests keep to its cadence, one try every 30 s once it counts as down;
+//! failures within one stagger of each other count once, so requests failing together in one
+//! outage are one failure. Hosts given as literal addresses, which reqwest connects to without
+//! resolving, share the backoff but are not staggered.
 //!
 //! A failure before anything was sent (connect, TLS, connect timeout) is retried for every
 //! method. A connection reset or closed after the request may have been written is retried only
@@ -69,9 +73,9 @@ pub enum ClientKind {
 /// A kind's timeouts.
 ///
 /// `total` runs on the client's `Clock`. `connect` is the one wait in this crate that does
-/// not: reqwest enforces it on tokio's real-time timer and has no hook for another clock. The
-/// `total` deadline bounds it in tests, and when it fires the send sees
-/// [`TransportError::Timeout`].
+/// not: reqwest enforces it on tokio's real-time timer and has no hook for another clock. It
+/// covers DNS, TCP and TLS only, never the wait for a host's turn. The `total` deadline bounds
+/// it in tests, and when it fires the send sees [`TransportError::Timeout`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
     /// One connect: DNS, TCP and TLS.
@@ -298,7 +302,7 @@ impl HttpClient {
                 (build(https)?, plain)
             }
         };
-        let backoff = Arc::new(HostBackoff::new(Arc::clone(&clock), CONNECT));
+        let backoff = Arc::new(HostBackoff::new(Arc::clone(&clock), CONNECT, STAGGER));
         Ok(Self {
             kind,
             clock,
@@ -312,6 +316,13 @@ impl HttpClient {
     #[must_use]
     pub const fn kind(&self) -> &ClientKind {
         &self.kind
+    }
+
+    /// The failed attempts at `host` (as a URL names it) since its last success, as this
+    /// client's connect pacing counts them; for health reporting.
+    #[must_use]
+    pub fn host_failures(&self, host: &str) -> u32 {
+        self.backoff.failures(host)
     }
 
     /// Sends `request` and reads the response, all within the kind's total timeout.
@@ -372,6 +383,11 @@ impl HttpClient {
                     return Ok(response);
                 }
                 Err(Failure::Final(err)) => return Err(err),
+                Err(Failure::NotYourTurn(free_at)) => {
+                    // Queueing for the host's next fresh connect: nothing failed.
+                    self.clock.sleep_until(free_at).await;
+                    continue;
+                }
                 Err(Failure::Transport(failure)) => failure,
             };
             let retry = failure.before_sending()
@@ -454,16 +470,24 @@ impl HttpClient {
 
 /// How one attempt failed.
 enum Failure {
+    /// It needed a fresh connection and the host's next turn is at this time.
+    NotYourTurn(UtcMillis),
     /// On the wire, in a way another attempt may get past.
     Transport(TransportError),
     /// For good.
     Final(HttpError),
 }
 
-/// Sorts a failed send into an egress refusal or a wire failure, keeping nothing of the error
-/// itself.
+/// Sorts a failed send into a wait for the host's turn, an egress refusal or a wire failure,
+/// keeping nothing of the error itself.
 fn classify(err: &reqwest::Error) -> Failure {
     let causes = causes(err);
+    if let Some(NotYourTurn(free_at)) = causes
+        .iter()
+        .find_map(|cause| cause.downcast_ref::<NotYourTurn>())
+    {
+        return Failure::NotYourTurn(*free_at);
+    }
     if let Some(refused) = causes
         .iter()
         .find_map(|cause| cause.downcast_ref::<EgressError>())
@@ -536,8 +560,14 @@ impl Resolve for SystemResolver {
     }
 }
 
-/// Resolves through `inner`, then waits for the host's turn: reqwest resolves only to open a
-/// fresh connection, so pooled ones never wait.
+/// The resolver's answer when a fresh connect to the host is not its turn yet: the send waits
+/// until this time, outside reqwest, and tries again.
+#[derive(Debug, thiserror::Error)]
+#[error("a fresh connect to the host must wait for its turn")]
+struct NotYourTurn(UtcMillis);
+
+/// Takes the host's turn, then resolves through `inner`; refuses at once when it is not the
+/// host's turn. reqwest resolves only to open a fresh connection, so pooled ones never queue.
 struct StaggeredResolver {
     inner: Arc<dyn Resolve>,
     stagger: Arc<Stagger>,
@@ -545,14 +575,10 @@ struct StaggeredResolver {
 
 impl Resolve for StaggeredResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        let resolving = self.inner.resolve(name);
-        let stagger = Arc::clone(&self.stagger);
-        Box::pin(async move {
-            let addrs = resolving.await?;
-            stagger.wait_turn(&host).await;
-            Ok(addrs)
-        })
+        match self.stagger.try_turn(name.as_str()) {
+            Ok(()) => self.inner.resolve(name),
+            Err(free_at) => Box::pin(async move { Err(NotYourTurn(free_at).into()) }),
+        }
     }
 }
 
