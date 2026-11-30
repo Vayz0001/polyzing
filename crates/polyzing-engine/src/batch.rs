@@ -1012,6 +1012,7 @@ impl<'a> Planner<'a> {
             state: AlertState::Open,
             origin,
             last_n: NonZeroU32::MIN,
+            latest_facts: fired.facts.clone(),
             firing,
         };
         self.lookups.record_alert(alert, &fired.facts);
