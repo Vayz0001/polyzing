@@ -1343,11 +1343,12 @@ async fn a_rule_test_fires_a_test_alert_through_the_real_routes() {
     let running = world.start();
     let webhook = world.destination(DestinationKind::Webhook, "webhook").await;
     let routes = json!([{"destination": webhook.to_string()}]);
-    let (rule, revision) = world.rule(whale_rule(every_time())).await;
-    let (connector, _) = world
+    let (rule, _) = world.rule(whale_rule(every_time())).await;
+    // The engine's start may save the system rule between the two: activate what the second
+    // save returned.
+    let (connector, revision) = world
         .rule(connector_rule(world.source, every_time(), routes))
         .await;
-    let revision = revision.checked_next().unwrap();
     running.activate(world.tenant, revision).await;
 
     let test = timeout(PATIENCE, running.handle.test_rule(world.tenant, connector))
@@ -1610,9 +1611,11 @@ struct Faults {
     commits: Mutex<VecDeque<Fault>>,
     /// Whether recording first activations answers a full writer queue.
     activation_saturated: AtomicBool,
-    /// How many times first activations were recorded or refused, and a wake-up for each.
-    activation_attempts: Mutex<usize>,
-    attempted: tokio::sync::Notify,
+    /// How many times each counted store method was called, and a wake-up for each call.
+    calls: Mutex<std::collections::HashMap<&'static str, usize>>,
+    called: tokio::sync::Notify,
+    /// The events each commit carried, in commit order, for commits that carried any.
+    events_per_commit: Mutex<Vec<usize>>,
 }
 
 /// A store over a world's SQLite store that fails on cue: commits as `Faults::commits` says,
@@ -1629,21 +1632,53 @@ impl Faulty {
         self.faults.commits.lock().unwrap().extend(faults);
     }
 
-    /// Waits until first activations were recorded or refused `count` times in all.
-    async fn activation_attempts(&self, count: usize) {
+    /// Records a call of `method`.
+    fn count(&self, method: &'static str) {
+        *self.faults.calls.lock().unwrap().entry(method).or_default() += 1;
+        self.faults.called.notify_waiters();
+    }
+
+    /// How many times `method` was called so far.
+    fn calls(&self, method: &'static str) -> usize {
+        self.faults
+            .calls
+            .lock()
+            .unwrap()
+            .get(method)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Waits until `method` was called `count` times in all.
+    async fn called(&self, method: &'static str, count: usize) {
         timeout(PATIENCE, async {
             loop {
-                let attempted = self.faults.attempted.notified();
-                tokio::pin!(attempted);
-                attempted.as_mut().enable();
-                if *self.faults.activation_attempts.lock().unwrap() >= count {
+                let called = self.faults.called.notified();
+                tokio::pin!(called);
+                called.as_mut().enable();
+                if self.calls(method) >= count {
                     return;
                 }
-                attempted.await;
+                called.await;
             }
         })
         .await
         .unwrap();
+    }
+
+    /// Waits until first activations were recorded or refused `count` times in all.
+    async fn activation_attempts(&self, count: usize) {
+        self.called("record_activation", count).await;
+    }
+
+    /// How many times first activations were recorded or refused so far.
+    fn attempts(&self) -> usize {
+        self.calls("record_activation")
+    }
+
+    /// The events each commit so far carried, leaving out commits without events.
+    fn events_per_commit(&self) -> Vec<usize> {
+        self.faults.events_per_commit.lock().unwrap().clone()
     }
 
     fn saturate_activations(&self, saturated: bool) {
@@ -1669,12 +1704,21 @@ impl Faulty {
     }
 }
 
+#[cfg(test)]
 impl BatchCommitter for Faulty {
     async fn commit_batch(&self, batch: Batch) -> Result<Committed, CommitError> {
-        match self.fault_for(&batch) {
-            Some(error) => Err(error),
-            None => self.inner.commit_batch(batch).await,
+        if let Some(error) = self.fault_for(&batch) {
+            return Err(error);
         }
+        let events = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item, BatchItem::Event(_)))
+            .count();
+        if events > 0 {
+            self.faults.events_per_commit.lock().unwrap().push(events);
+        }
+        self.inner.commit_batch(batch).await
     }
 }
 
@@ -1870,13 +1914,14 @@ impl RuleStore for Faulty {
         } else {
             self.inner.record_activation(tenant, versions, at).await
         };
-        *self.faults.activation_attempts.lock().unwrap() += 1;
-        self.faults.attempted.notify_waiters();
+        self.count("record_activation");
         recorded
     }
 
     async fn snapshot(&self, tenant: TenantId) -> StoreResult<ConfigSnapshot> {
-        self.inner.snapshot(tenant).await
+        let snapshot = self.inner.snapshot(tenant).await;
+        self.count("snapshot");
+        snapshot
     }
 }
 
@@ -2392,5 +2437,159 @@ async fn a_replayed_older_finality_never_downgrades_an_alert() {
         transitions(&world.detail(alert).await.unwrap()),
         vec![TransitionKind::Fired]
     );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_late_edge_of_a_superseded_version_leaves_the_new_versions_alert_alone() {
+    let world = World::new().await;
+    let running = world.start();
+    let token = TokenId::from_be_bytes([0x9d; 32]);
+    let mut body = price_move_rule(&token);
+    let (rule, revision) = world.rule(body.clone()).await;
+    running.activate(world.tenant, revision).await;
+    body["trigger"]["delta"] = json!("0.06");
+    let body: RuleBody = serde_json::from_value(body).unwrap();
+    let saved = world
+        .store
+        .save_rule(world.tenant, rule, &body, &Limits::default(), world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, saved.revision).await;
+    let crossing = versioned_edge(rule, 2, &token, Edge::Crossed, 1, world.now());
+    let alert = alert_id(world.tenant, rule, &crossing.fact_key());
+    running.handle.try_send(crossing).unwrap();
+    world.flush(&running.handle).await;
+
+    // Version 1's detector state is gone; its late edges must not touch version 2's incident.
+    for (kind, incident) in [(Edge::Cleared, 7), (Edge::Crossed, 9)] {
+        world.clock.advance(Duration::from_secs(5));
+        let late = versioned_edge(rule, 1, &token, kind, incident, world.now());
+        running.handle.try_send(late).unwrap();
+    }
+    world.flush(&running.handle).await;
+    let detail = world.detail(alert).await.unwrap();
+    assert_eq!(transitions(&detail), vec![TransitionKind::Fired]);
+    assert_eq!(world.alert_count().await, 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn queued_requests_are_cut_into_batches_of_about_256_events() {
+    let world = World::new().await;
+    world
+        .rule(connector_rule(world.source, every_time(), json!([])))
+        .await;
+    let store = world.faulty();
+    let (engine, handle) = Engine::new();
+    let mut requests = Vec::new();
+    for _ in 0..10 {
+        let events = (0..100)
+            .map(|_| world.event(json!({"kind": "app.deploy", "title": "Deployed"})))
+            .collect();
+        let mut request = handle.submit(world.batch(events));
+        poll_once(&mut request);
+        requests.push(request);
+    }
+    let running = world.run(engine, handle.clone(), store.clone());
+    for request in requests {
+        assert!(timeout(PATIENCE, request).await.unwrap().is_ok());
+    }
+    // A batch stops draining once it holds 256 events (BATCH_EVENTS): three requests of 100.
+    assert_eq!(store.events_per_commit(), vec![300, 300, 300, 100]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn an_engine_that_cannot_record_first_activations_at_start_fails() {
+    let world = World::new().await;
+    world
+        .rule(connector_rule(world.source, every_time(), json!([])))
+        .await;
+    let store = world.faulty();
+    store.saturate_activations(true);
+    let running = world.start_on(store);
+    let ended = timeout(PATIENCE, running.task).await.unwrap().unwrap();
+    assert!(
+        matches!(ended, Err(EngineError::Failed(StoreError::Saturated))),
+        "{ended:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_activation_that_keeps_failing_stops_retrying_until_asked_again() {
+    let world = World::new().await;
+    let store = world.faulty();
+    let body = connector_rule(world.source, every_time(), json!([]));
+    let (rule, _) = world.rule(body.clone()).await;
+    let running = world.start_on(store.clone());
+    store.activation_attempts(1).await;
+    let mut renamed: RuleBody = serde_json::from_value(body).unwrap();
+    renamed.name = "Renamed".parse().unwrap();
+    let saved = world
+        .store
+        .save_rule(
+            world.tenant,
+            rule,
+            &renamed,
+            &Limits::default(),
+            world.now(),
+        )
+        .await
+        .unwrap();
+    store.saturate_activations(true);
+    let waiting = tokio::spawn({
+        let (handle, tenant, revision) = (running.handle.clone(), world.tenant, saved.revision);
+        async move { handle.activate(tenant, revision).await }
+    });
+    // 24 failed tries in a row, about ten minutes of backing off, then no more.
+    for failures in 1..24 {
+        store.activation_attempts(1 + failures).await;
+        timeout(PATIENCE, world.clock.wait_for_sleepers(1))
+            .await
+            .unwrap();
+        world.clock.advance(Duration::from_secs(30));
+    }
+    store.activation_attempts(25).await;
+    assert!(matches!(
+        timeout(PATIENCE, waiting).await.unwrap().unwrap(),
+        Ok(Activation::Pending { .. })
+    ));
+    world.clock.advance(Duration::from_secs(3_600));
+    world.flush(&running.handle).await;
+    assert_eq!(store.attempts(), 25);
+    assert_eq!(world.clock.pending_sleepers(), 0);
+
+    // Asking again starts over.
+    store.saturate_activations(false);
+    running.activate(world.tenant, saved.revision).await;
+    assert_eq!(store.attempts(), 26);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn an_activation_for_a_tenant_that_is_gone_is_not_retried() {
+    let world = World::new().await;
+    let store = world.faulty();
+    let running = world.start_on(store.clone());
+    running.activate(world.tenant, ConfigRevision::new(0)).await;
+    let snapshots = store.calls("snapshot");
+    let gone = TenantId::new(world.now());
+    let waiting = tokio::spawn({
+        let handle = running.handle.clone();
+        async move { handle.activate(gone, ConfigRevision::new(1)).await }
+    });
+    // Its snapshot read is done before the clock moves: reads are timed on the same clock.
+    store.called("snapshot", snapshots + 1).await;
+    timeout(PATIENCE, world.clock.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    world.clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        timeout(PATIENCE, waiting).await.unwrap().unwrap(),
+        Ok(Activation::Pending { active: None })
+    );
+    world.flush(&running.handle).await;
+    assert_eq!(world.clock.pending_sleepers(), 0);
     running.stop().await;
 }

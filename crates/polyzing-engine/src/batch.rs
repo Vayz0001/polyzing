@@ -65,7 +65,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::activate::{Activations, Installed, VersionInfo, prepare};
+use crate::activate::{Activations, Installed, VersionCache, prepare};
 use crate::dedup::{
     Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, seen_state,
 };
@@ -159,7 +159,7 @@ pub(crate) struct Core<S> {
     /// a plan with a daily cap, and self-host is unlimited by default.
     delivered: HashMap<TenantId, (UtcDay, u32)>,
     /// What corrections read of each rule version seen: its trigger kind, labels and routes.
-    pub(crate) versions: HashMap<(RuleId, RuleVersion), VersionInfo>,
+    pub(crate) versions: VersionCache,
     scratch: Scratch,
 }
 
@@ -183,7 +183,7 @@ impl<S: EngineStore> Core<S> {
             signals: HashMap::new(),
             newest_block: None,
             delivered: HashMap::new(),
-            versions: HashMap::new(),
+            versions: VersionCache::default(),
             scratch: Scratch::new(),
         };
         let tenants = core.store.tenants().await.map_err(EngineError::Failed)?;
@@ -545,7 +545,7 @@ pub(crate) struct Planner<'a> {
     pub(crate) tenants: &'a HashMap<TenantId, Installed>,
     pub(crate) firing: &'a FiringState,
     groups: &'a Groups,
-    pub(crate) versions: &'a HashMap<(RuleId, RuleVersion), VersionInfo>,
+    pub(crate) versions: &'a VersionCache,
     pub(crate) base_signals: &'a HashMap<SignalKey, OpenSignal>,
     scratch: &'a mut Scratch,
     excluded: &'a HashSet<Origin>,

@@ -12,16 +12,26 @@
 //! after [`ACTIVATION_RETRY`], doubling up to [`ACTIVATION_RETRY_MAX`]. Installing a set retires
 //! the open detector incidents of rule versions it no longer runs.
 //!
-//! Each compile also describes every stored version of the tenant's rules not seen before (trigger
-//! kind, labels, routes), read off the batch path, so a correction routes by the version that
-//! fired its alert even after the rule was edited, paused or deleted.
+//! Each compile also describes the newest [`RECENT_VERSIONS`] stored versions of every rule of the
+//! tenant whose current version is not described yet (trigger kind, labels, routes), read off the
+//! batch path, so a correction routes by the version that fired its alert even after the rule was
+//! edited, paused or deleted. The descriptions are bounded: at most [`MAX_DESCRIBED_VERSIONS`],
+//! dropping the longest-held first but never an installed version. Corrections reach alerts that
+//! fired recently (revisions within the seen horizon, retractions within finality, clears of open
+//! incidents), whose versions are among the newest; an alert of an older or dropped version is
+//! corrected with route defaults: `notify_clear` on, the trigger kind read from its fact, and the
+//! labels of the rule's installed version.
+//!
+//! A tenant whose activation fails [`MAX_ACTIVATION_FAILURES`] times in a row (about ten minutes
+//! of backing off) is not tried again until the next request, and a tenant that no longer exists
+//! is dropped without retrying.
 //!
 //! A stored rule that no longer compiles only because of some of its routes (U12 does not re-check
 //! rules when a destination is deleted or changes class) is installed without those routes; one
 //! that fails anywhere else is left out. Both are logged as warnings, and one bad rule never
 //! stops the others.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +58,7 @@ use polyzing_core::severity::Severity;
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{ConfigSnapshot, RuleStateRow, StoredDestination, StoredList};
 use tokio::task::{Id, JoinSet};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::batch::{Core, Item};
 use crate::dedup::SignalKey;
@@ -60,6 +70,12 @@ pub(crate) const ACTIVATION_WAIT: Duration = Duration::from_secs(2);
 const ACTIVATION_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between tries of a failed activation.
 const ACTIVATION_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Failed activations of a tenant in a row after which it is not tried again until asked.
+const MAX_ACTIVATION_FAILURES: u32 = 24;
+/// How many of a rule's newest versions a compile describes.
+const RECENT_VERSIONS: u32 = 8;
+/// The most rule versions described at once.
+const MAX_DESCRIBED_VERSIONS: usize = 10_000;
 
 /// What corrections read of one rule version: the trigger kind its alerts render as, its labels
 /// for mutes, and its routes, whose `notify_clear` a `cleared` transition follows (A §7.1).
@@ -69,6 +85,51 @@ pub(crate) struct VersionInfo {
     pub(crate) kind: TriggerKind,
     pub(crate) labels: Vec<Label>,
     pub(crate) routes: Vec<CompiledRoute>,
+}
+
+/// The described rule versions, oldest description first.
+#[derive(Debug, Default)]
+pub(crate) struct VersionCache {
+    entries: HashMap<(RuleId, RuleVersion), VersionInfo>,
+    order: VecDeque<(RuleId, RuleVersion)>,
+}
+
+impl VersionCache {
+    /// The description of one version.
+    pub(crate) fn get(&self, key: &(RuleId, RuleVersion)) -> Option<&VersionInfo> {
+        self.entries.get(key)
+    }
+
+    /// The versions described.
+    fn keys(&self) -> HashSet<(RuleId, RuleVersion)> {
+        self.entries.keys().copied().collect()
+    }
+
+    /// Adds a description; one already held keeps its place.
+    fn insert(&mut self, key: (RuleId, RuleVersion), info: VersionInfo) {
+        if self.entries.insert(key, info).is_none() {
+            self.order.push_back(key);
+        }
+    }
+
+    /// Drops the longest-held descriptions until at most `cap` are left, except those `keep`
+    /// accepts, which stay even past the cap.
+    fn evict(&mut self, cap: usize, keep: impl Fn(&(RuleId, RuleVersion)) -> bool) {
+        let mut kept = Vec::new();
+        while self.entries.len() > cap {
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
+            if keep(&key) {
+                kept.push(key);
+            } else {
+                self.entries.remove(&key);
+            }
+        }
+        for key in kept.into_iter().rev() {
+            self.order.push_front(key);
+        }
+    }
 }
 
 /// What deliveries need of a destination besides route policy: its kind, class,
@@ -166,8 +227,9 @@ async fn prepare_tenant<S: EngineStore>(
     Ok(compiled)
 }
 
-/// The stored versions of the tenant's rules, of any status, not in `known`: one read for the
-/// rules, and one more per rule with an older version not yet described.
+/// The newest [`RECENT_VERSIONS`] stored versions, not in `known`, of each of the tenant's rules
+/// (of any status) whose current version is not in `known`: one read for the rules, and one
+/// more per such rule past its first version.
 async fn undescribed_versions<S: EngineStore>(
     store: &S,
     tenant: TenantId,
@@ -176,17 +238,19 @@ async fn undescribed_versions<S: EngineStore>(
     let mut undescribed = Vec::new();
     for rule in store.rules(tenant).await? {
         let current = &rule.current;
-        let older_known = (1..current.version.get())
-            .filter_map(RuleVersion::new)
-            .all(|version| known.contains(&(rule.id, version)));
-        if older_known {
-            if !known.contains(&(rule.id, current.version)) {
-                undescribed.push((rule.id, current.version, current.body.clone()));
-            }
+        if known.contains(&(rule.id, current.version)) {
             continue;
         }
+        if current.version.get() == 1 {
+            undescribed.push((rule.id, current.version, current.body.clone()));
+            continue;
+        }
+        let oldest = current
+            .version
+            .get()
+            .saturating_sub(RECENT_VERSIONS.saturating_sub(1));
         for stored in store.rule_versions(tenant, rule.id).await? {
-            if !known.contains(&(rule.id, stored.version)) {
+            if stored.version.get() >= oldest && !known.contains(&(rule.id, stored.version)) {
                 undescribed.push((rule.id, stored.version, stored.body));
             }
         }
@@ -572,7 +636,7 @@ impl<S: EngineStore> Core<S> {
 
     /// The rule versions described so far.
     pub(crate) fn known_versions(&self) -> HashSet<(RuleId, RuleVersion)> {
-        self.versions.keys().copied().collect()
+        self.versions.keys()
     }
 
     /// Installs a finished compile, retires the open incidents it supersedes, answers the
@@ -595,20 +659,33 @@ impl<S: EngineStore> Core<S> {
                 self.activations.retries.remove(&tenant);
                 self.retire_superseded(tenant).await?;
             }
+            Err(StoreError::NotFound) => {
+                // The tenant is gone: nothing of it runs any more, and nothing is tried again.
+                self.activations.retries.remove(&tenant);
+                if self.tenants.remove(&tenant).is_some() {
+                    self.publish_interest();
+                }
+                warn!(%tenant, "activation of a tenant that no longer exists; dropped");
+            }
             Err(error) => {
                 let failures = self
                     .activations
                     .retries
                     .get(&tenant)
                     .map_or(1, |retry| retry.failures.saturating_add(1));
-                let wait = ACTIVATION_RETRY
-                    .saturating_mul(2_u32.saturating_pow(failures - 1))
-                    .min(ACTIVATION_RETRY_MAX);
-                let at = Some(self.clock.now().saturating_add(wait));
-                self.activations
-                    .retries
-                    .insert(tenant, Retry { at, failures });
-                warn!(%tenant, %error, failures, "activation failed; the installed rules keep running");
+                if failures >= MAX_ACTIVATION_FAILURES {
+                    self.activations.retries.remove(&tenant);
+                    error!(%tenant, %error, failures, "activation keeps failing; not tried again until the next request");
+                } else {
+                    let wait = ACTIVATION_RETRY
+                        .saturating_mul(2_u32.saturating_pow(failures.saturating_sub(1)))
+                        .min(ACTIVATION_RETRY_MAX);
+                    let at = Some(self.clock.now().saturating_add(wait));
+                    self.activations
+                        .retries
+                        .insert(tenant, Retry { at, failures });
+                    warn!(%tenant, %error, failures, "activation failed; the installed rules keep running");
+                }
             }
         }
         let active = self.active_revision(tenant);
@@ -669,7 +746,19 @@ impl<S: EngineStore> Core<S> {
             limits,
             described,
         } = compiled;
-        self.versions.extend(described);
+        // Installed versions, the old and the new set's, are never dropped from the descriptions.
+        let installed: HashSet<(RuleId, RuleVersion)> = self
+            .tenants
+            .values()
+            .map(|installed| &installed.set)
+            .chain(std::iter::once(&set))
+            .flat_map(|set| set.rules().iter().map(|rule| (rule.id, rule.version)))
+            .collect();
+        for (key, info) in described {
+            self.versions.insert(key, info);
+        }
+        self.versions
+            .evict(MAX_DESCRIBED_VERSIONS, |key| installed.contains(key));
         if self
             .active_revision(tenant)
             .is_some_and(|active| active >= set.revision())
@@ -838,6 +927,38 @@ mod tests {
             "routes": [],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_version_cache_keeps_its_cap_and_never_drops_an_installed_version() {
+        let rule = RuleId::new(START);
+        let key = |version| (rule, RuleVersion::new(version).unwrap());
+        let info = || VersionInfo {
+            kind: TriggerKind::Connector,
+            labels: Vec::new(),
+            routes: Vec::new(),
+        };
+        let mut cache = VersionCache::default();
+        for version in 1..=4 {
+            cache.insert(key(version), info());
+        }
+        // Described again, version 2 keeps its place.
+        cache.insert(key(2), info());
+        // Version 1 is installed; 2 and 3 are the longest held of the others.
+        cache.evict(2, |held| *held == key(1));
+        let held = |version| cache.get(&key(version)).is_some();
+        assert_eq!(
+            [held(1), held(2), held(3), held(4)],
+            [true, false, false, true]
+        );
+        // At the cap nothing goes; with every entry installed the cap gives way.
+        cache.evict(2, |_| false);
+        assert_eq!(cache.keys().len(), 2);
+        cache.evict(0, |_| true);
+        assert_eq!(cache.keys().len(), 2);
+        cache.insert(key(5), info());
+        cache.evict(0, |held| *held == key(5));
+        assert_eq!(cache.keys(), HashSet::from([key(5)]));
     }
 
     #[test]
