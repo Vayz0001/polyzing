@@ -114,8 +114,8 @@ pub struct DeliveryFatal(#[source] pub StoreError);
 ///
 /// `stop` admits no more work: no actor claims, or starts a request, once it is requested, and
 /// this returns once every request already started has been answered and recorded. Run it after
-/// `release_all_leases`. The rows of a deleted destination are not found after a restart: the
-/// store's API cannot list them (store follow-up).
+/// `release_all_leases`. A deleted destination leaves no rows to find: its deletion finalized
+/// them as `skipped(destination_off)`.
 ///
 /// # Errors
 ///
@@ -404,11 +404,12 @@ struct Attempt {
 enum Outcome {
     /// The receiver accepted the row.
     Accepted,
-    /// The receiver answered 429: the row waits for its time, which is neither a failure of the
-    /// destination nor one of the row's tries.
-    RateLimited,
-    /// The request failed at `at` and the row retries or failed for good: one more failure of
-    /// the destination, counted at the time it happened however late the actor gets to it.
+    /// The receiver answered 429 to the request sent at `at`: the row waits for its time, which
+    /// uses none of its tries, while the destination's failure streak counts the attempt as
+    /// failed, as the store records it.
+    RateLimited { at: UtcMillis },
+    /// The request sent at `at` failed and the row retries or failed for good: one more failure
+    /// of the destination, counted at the time it was sent however late the actor gets to it.
     Failed { error: DeliveryError, at: UtcMillis },
     /// The receiver refused the destination itself, such as Discord's 401, 403 or 404.
     Refused(DeliveryError),
@@ -458,7 +459,7 @@ fn verdict(
 ) -> Verdict {
     match skip_reason(row, destination) {
         Some(reason) => Verdict::Skip(reason),
-        None if policy.is_expired(row.created_at, now) => Verdict::Expire,
+        None if policy.is_expired(row.queued_at, now) => Verdict::Expire,
         None => Verdict::Send,
     }
 }
@@ -494,8 +495,9 @@ struct Actor<S> {
     /// The 429s of rows waiting for another request, which use none of their tries (A §7.3).
     /// Kept in memory: after a restart a row's earlier 429s count as tries (store follow-up).
     limited: HashMap<DeliveryId, u32>,
-    /// The destination's failures in a row, at `streak_generation`: failures of an earlier
-    /// target do not count against a new one.
+    /// The destination's failures in a row at `streak_generation`, so failures of an earlier
+    /// target do not count against a new one: the store's streak as of the last claim made with
+    /// no request outstanding, extended by the outcomes counted since (A §7.3).
     streak: FailureStreak,
     streak_generation: Option<u64>,
     expired: ExpiryReport,
@@ -601,6 +603,9 @@ where
             if self.stops.is_stopped() {
                 return Ok(Queue::Stopped);
             }
+            // With no request outstanding, the claim's streak holds every outcome recorded so far
+            // and none the actor has yet to count.
+            let idle = self.in_flight.is_empty();
             let token = ClaimToken::new(now);
             let rows = self
                 .store
@@ -614,6 +619,9 @@ where
                 .store
                 .destination(self.tenant, self.destination)
                 .await?;
+            if idle {
+                self.seed_streak(&rows, destination.as_ref());
+            }
             // Read after the store answered, which may have been late.
             let now = self.shared.clock.now();
             if self.disabled
@@ -621,9 +629,9 @@ where
                     .as_ref()
                     .is_some_and(|destination| destination.status == DestinationStatus::Active)
             {
-                // Its owner turned it back on: count failures afresh.
+                // Its owner turned it back on, so it can be disabled again. Its failure streak is
+                // the store's, which turning it back on does not reset.
                 self.disabled = false;
-                self.streak.succeeded();
             }
             for row in rows {
                 match verdict(&row, destination.as_ref(), &self.policy, now) {
@@ -666,6 +674,57 @@ where
         }
     }
 
+    /// Takes the destination's failure streak from `rows` claimed with no request outstanding:
+    /// a row committed for the destination's current generation carries the store's streak at
+    /// that generation, `None` once its latest outcome was a success.
+    fn seed_streak(&mut self, rows: &[ClaimedDelivery], destination: Option<&StoredDestination>) {
+        let Some(generation) = destination.map(|destination| destination.config_generation) else {
+            return;
+        };
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.destination_generation == generation)
+        {
+            self.streak = FailureStreak::from(row.failure_streak);
+            self.streak_generation = Some(generation);
+        }
+    }
+
+    /// The streak an outcome at `generation` counts toward, as the store records outcomes: the
+    /// first one at a newer generation starts it over, and one at an older generation counts
+    /// nothing.
+    fn streak_at(&mut self, generation: u64) -> Option<&mut FailureStreak> {
+        match self.streak_generation {
+            Some(tracked) if generation < tracked => None,
+            Some(tracked) if generation == tracked => Some(&mut self.streak),
+            _ => {
+                self.streak = FailureStreak::default();
+                self.streak_generation = Some(generation);
+                Some(&mut self.streak)
+            }
+        }
+    }
+
+    /// Counts a failed attempt sent at `at` to `generation`, and disables the destination once
+    /// its streak reaches the kind's limit.
+    async fn failed(
+        &mut self,
+        error: DeliveryError,
+        at: UtcMillis,
+        generation: u64,
+    ) -> Result<(), DeliveryFatal> {
+        let limit = self.policy.disable_after;
+        let Some(streak) = self.streak_at(generation) else {
+            return Ok(());
+        };
+        streak.failed(at);
+        let failures = streak.failures();
+        if limit.is_some_and(|limit| streak.reached(limit, at)) {
+            return self.disable(error, Some(failures), generation).await;
+        }
+        Ok(())
+    }
+
     /// Counts what a finished request came to, disabling the destination when it says so.
     async fn settle(&mut self, joined: Result<Attempt, JoinError>) -> Result<(), DeliveryFatal> {
         let attempt = match joined {
@@ -684,26 +743,22 @@ where
             self.limited.insert(attempt.delivery, limited);
         }
         match attempt.outcome {
-            Outcome::Accepted => self.streak.succeeded(),
-            Outcome::RateLimited | Outcome::Uncounted => {}
+            Outcome::Accepted => {
+                if let Some(streak) = self.streak_at(attempt.generation) {
+                    streak.succeeded();
+                }
+            }
+            Outcome::Uncounted => {}
+            Outcome::RateLimited { at } => {
+                let error = DeliveryError::Http(429);
+                return self.failed(error, at, attempt.generation).await;
+            }
             Outcome::Expired => {
                 self.expired.add();
                 metrics::counter!("deliveries_expired_total").increment(1);
             }
             Outcome::Failed { error, at } => {
-                if self.streak_generation != Some(attempt.generation) {
-                    self.streak = FailureStreak::default();
-                    self.streak_generation = Some(attempt.generation);
-                }
-                self.streak.failed(at);
-                if let Some(limit) = self.policy.disable_after
-                    && self.streak.reached(limit, at)
-                {
-                    let failures = self.streak.failures();
-                    return self
-                        .disable(error, Some(failures), attempt.generation)
-                        .await;
-                }
+                return self.failed(error, at, attempt.generation).await;
             }
             Outcome::Refused(error) => return self.disable(error, None, attempt.generation).await,
             Outcome::Store(StoreError::Fatal(error)) => {
@@ -901,7 +956,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
             }
         };
         let now = self.clock.now();
-        if self.policy.is_expired(self.row.created_at, now) {
+        if self.policy.is_expired(self.row.queued_at, now) {
             return match self.store.expire(tenant, id, token, now).await {
                 Ok(LeaseOutcome::Applied) => (Outcome::Expired, None),
                 Ok(LeaseOutcome::Lost) => (Outcome::Uncounted, None),
@@ -921,11 +976,8 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         if self.stops.is_stopped() {
             return (self.release().await, again);
         }
-        match self
-            .store
-            .mark_sent(tenant, id, token, self.clock.now())
-            .await
-        {
+        let sent_at = self.clock.now();
+        match self.store.mark_sent(tenant, id, token, sent_at).await {
             Ok(LeaseOutcome::Applied) => {}
             Ok(LeaseOutcome::Lost) => return (Outcome::Uncounted, None),
             Err(error) => return (Outcome::Store(error), again),
@@ -954,7 +1006,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                 error: DeliveryError::Timeout,
             },
         };
-        self.record(sent).await
+        self.record(sent, sent_at).await
     }
 
     /// Gives the row back unsent: its lease ends now, so it is claimable at once, and a restart
@@ -987,11 +1039,12 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
     /// Records what the request came to, releasing the lease: `sent`; `retrying` at the
     /// receiver's `Retry-After` or the schedule's next time, but never past the row's expiry,
     /// where it expires instead; or `failed` once the row has had its tries. A 429 uses none of
-    /// them. A write that finds the lease taken changes nothing and is not acted on.
-    async fn record(&self, sent: SendOutcome) -> (Outcome, Option<u32>) {
+    /// them. A write that finds the lease taken changes nothing and is not acted on. A failure
+    /// counts at `sent_at`, when the request was recorded as sent.
+    async fn record(&self, sent: SendOutcome, sent_at: UtcMillis) -> (Outcome, Option<u32>) {
         let (tenant, id, token) = (self.row.tenant, self.row.id, &self.token);
         let now = self.clock.now();
-        let expires_at = self.policy.expires_at(self.row.created_at);
+        let expires_at = self.policy.expires_at(self.row.queued_at);
         let retry = |wait: Duration| now.saturating_add(wait).min(expires_at);
         let (written, outcome, rate_limited) = match sent {
             SendOutcome::Sent(external) => {
@@ -1012,7 +1065,8 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                 let wait =
                     after.unwrap_or_else(|| self.policy.retries.after_rate_limit(id, limited));
                 let written = self.store.retry_at(tenant, id, token, retry(wait), &error);
-                (written.await, Outcome::RateLimited, Some(limited))
+                let outcome = Outcome::RateLimited { at: sent_at };
+                (written.await, outcome, Some(limited))
             }
             SendOutcome::Retry { after, error } => {
                 let tried = self
@@ -1028,7 +1082,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                         let written = self.store.retry_at(tenant, id, token, at, &error).await;
                         (
                             written,
-                            Outcome::Failed { error, at: now },
+                            Outcome::Failed { error, at: sent_at },
                             Some(self.rate_limited),
                         )
                     }
@@ -1036,7 +1090,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                         metrics::counter!("delivery_requests_total", "outcome" => "failed")
                             .increment(1);
                         let written = self.store.fail(tenant, id, token, &error, now).await;
-                        (written, Outcome::Failed { error, at: now }, None)
+                        (written, Outcome::Failed { error, at: sent_at }, None)
                     }
                 }
             }
@@ -1051,7 +1105,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                         );
                         Outcome::Uncounted
                     }
-                    (FailureScope::Delivery, _) => Outcome::Failed { error, at: now },
+                    (FailureScope::Delivery, _) => Outcome::Failed { error, at: sent_at },
                 };
                 let written = self.store.fail(tenant, id, token, &error, now).await;
                 (written, outcome, None)

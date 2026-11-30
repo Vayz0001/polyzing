@@ -12,14 +12,15 @@ use std::time::Duration;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::ids::DeliveryId;
+use polyzing_store::outbox::FailureStreak as StoredStreak;
 
 /// How deliveries to destinations of one kind are paced, retried, expired and given up on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KindPolicy {
     /// Requests one destination may have in flight at once.
     pub in_flight: NonZeroU32,
-    /// How long after commit a row may still be sent (`max_delivery_delay`); an older one
-    /// expires.
+    /// How long after it was queued (committed, or replayed) a row may still be sent
+    /// (`max_delivery_delay`); an older one expires.
     pub max_delivery_delay: Duration,
     /// When a row is tried again after a failed attempt.
     pub retries: RetrySchedule,
@@ -87,18 +88,19 @@ impl KindPolicy {
         }
     }
 
-    /// When a row committed at `created_at` expires: `max_delivery_delay` later.
+    /// When a row queued at `queued_at` (`ClaimedDelivery::queued_at`) expires:
+    /// `max_delivery_delay` later.
     #[must_use]
-    pub fn expires_at(&self, created_at: UtcMillis) -> UtcMillis {
-        created_at.saturating_add(self.max_delivery_delay)
+    pub fn expires_at(&self, queued_at: UtcMillis) -> UtcMillis {
+        queued_at.saturating_add(self.max_delivery_delay)
     }
 
-    /// Whether a row committed at `created_at` has expired at `now`: from its expiry instant on,
-    /// so a retry the actor schedules at that instant (when the receiver's or the schedule's time
+    /// Whether a row queued at `queued_at` has expired at `now`: from its expiry instant on, so
+    /// a retry the actor schedules at that instant (when the receiver's or the schedule's time
     /// lands later) expires then.
     #[must_use]
-    pub fn is_expired(&self, created_at: UtcMillis, now: UtcMillis) -> bool {
-        now >= self.expires_at(created_at)
+    pub fn is_expired(&self, queued_at: UtcMillis, now: UtcMillis) -> bool {
+        now >= self.expires_at(queued_at)
     }
 }
 
@@ -170,39 +172,54 @@ pub struct FailureLimit {
     pub failing_for: Duration,
 }
 
-/// A destination's failed attempts since its last accepted one.
+/// A destination's failed attempts since its last accepted one: the store's durable streak as a
+/// claim handed it over (`ClaimedDelivery::failure_streak`), extended the way the store extends
+/// it by the outcomes recorded since.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FailureStreak {
-    /// When the first failure of the streak happened.
-    since: Option<UtcMillis>,
-    /// Failures in the streak.
-    failures: u32,
+pub struct FailureStreak(Option<StoredStreak>);
+
+impl From<Option<StoredStreak>> for FailureStreak {
+    fn from(stored: Option<StoredStreak>) -> Self {
+        Self(stored)
+    }
 }
 
 impl FailureStreak {
-    /// Records a failed attempt at `at`.
+    /// Records a failed attempt sent at `at`: the streak runs from its earliest failed attempt,
+    /// whatever order their outcomes come in.
     pub fn failed(&mut self, at: UtcMillis) {
-        self.since.get_or_insert(at);
-        self.failures = self.failures.saturating_add(1);
+        self.0 = Some(match self.0 {
+            None => StoredStreak {
+                since: at,
+                failures: NonZeroU32::MIN,
+            },
+            Some(streak) => StoredStreak {
+                since: streak.since.min(at),
+                failures: streak.failures.saturating_add(1),
+            },
+        });
     }
 
     /// Records an accepted attempt: the streak ends.
     pub fn succeeded(&mut self) {
-        *self = Self::default();
+        self.0 = None;
     }
 
     /// Failures in the streak.
     #[must_use]
     pub const fn failures(&self) -> u32 {
-        self.failures
+        match self.0 {
+            Some(streak) => streak.failures.get(),
+            None => 0,
+        }
     }
 
     /// Whether the streak has reached `limit` at `now`.
     #[must_use]
     pub fn reached(&self, limit: FailureLimit, now: UtcMillis) -> bool {
-        self.since.is_some_and(|since| {
-            self.failures >= limit.failures
-                && now.saturating_duration_since(since) >= limit.failing_for
+        self.0.is_some_and(|streak| {
+            streak.failures.get() >= limit.failures
+                && now.saturating_duration_since(streak.since) >= limit.failing_for
         })
     }
 }
@@ -344,6 +361,30 @@ mod tests {
         streak.succeeded();
         assert_eq!(streak, FailureStreak::default());
         assert!(!streak.reached(limit, day_later));
+    }
+
+    #[test]
+    fn a_streak_continues_the_stored_one_from_its_earliest_failure() {
+        let limit = WEBHOOK.disable_after.unwrap();
+        let day_later = T0.saturating_add(secs(24 * 3_600));
+        let stored = StoredStreak {
+            since: T0.saturating_add(secs(60)),
+            failures: NonZeroU32::new(19).unwrap(),
+        };
+        let mut streak = FailureStreak::from(Some(stored));
+        assert_eq!(streak.failures(), 19);
+        assert!(!streak.reached(limit, day_later.saturating_add(secs(60))));
+        // An outcome of an earlier request that arrives late moves the start back.
+        streak.failed(T0);
+        assert_eq!(streak.failures(), 20);
+        assert!(streak.reached(limit, day_later));
+        assert_eq!(FailureStreak::from(None), FailureStreak::default());
+        let mut most = FailureStreak::from(Some(StoredStreak {
+            since: T0,
+            failures: NonZeroU32::MAX,
+        }));
+        most.failed(day_later);
+        assert_eq!(most.failures(), u32::MAX);
     }
 
     #[test]
