@@ -38,6 +38,12 @@ pub enum CsrfError {
     /// `Origin` or `Sec-Fetch-Site` names another site.
     #[error("the request came from another site")]
     CrossOrigin,
+    /// `Origin` is not direct loopback access and no public URL is set to compare it with: a
+    /// browser on another machine, which needs `POLYZING_PUBLIC_URL`, or another site.
+    #[error(
+        "the request came from another site or machine; remote access needs POLYZING_PUBLIC_URL"
+    )]
+    NoPublicUrl,
     /// The session's token is missing.
     #[error("the CSRF token is missing")]
     MissingToken,
@@ -68,7 +74,8 @@ pub fn is_safe(method: &Method) -> bool {
 /// # Errors
 ///
 /// [`CsrfError::UnknownOrigin`] when neither header is sent, [`CsrfError::CrossOrigin`] when
-/// one names another site or a null origin has no fetch metadata to vouch for it.
+/// one names another site or a null origin has no fetch metadata to vouch for it, and
+/// [`CsrfError::NoPublicUrl`] for any other origin than loopback while no public URL is set.
 pub fn check_origin(headers: &HeaderMap, public_url: Option<&Url>) -> Result<(), CsrfError> {
     let same_origin_fetch = match headers.get(SEC_FETCH_SITE) {
         None => false,
@@ -79,7 +86,9 @@ pub fn check_origin(headers: &HeaderMap, public_url: Option<&Url>) -> Result<(),
         None if same_origin_fetch => Ok(()),
         None => Err(CsrfError::UnknownOrigin),
         Some(origin) if origin == "null" && same_origin_fetch => Ok(()),
+        Some(origin) if origin == "null" => Err(CsrfError::CrossOrigin),
         Some(origin) if is_own_origin(origin, headers.get(HOST), public_url) => Ok(()),
+        Some(_) if public_url.is_none() => Err(CsrfError::NoPublicUrl),
         Some(_) => Err(CsrfError::CrossOrigin),
     }
 }
@@ -208,6 +217,14 @@ mod tests {
     /// Request headers, the public URL, and what the case is about.
     type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a Url>, &'a str);
 
+    /// A refused case: its headers, the public URL, the error expected, and what it is about.
+    type Refused<'a> = (
+        &'a [(&'a str, &'a str)],
+        Option<&'a Url>,
+        CsrfError,
+        &'a str,
+    );
+
     #[test]
     fn the_origin_must_be_this_site() {
         let public = Url::parse("https://alerts.example.com/").unwrap();
@@ -280,35 +297,49 @@ mod tests {
 
         assert_eq!(check(&[loopback], None), Err(CsrfError::UnknownOrigin));
         assert_eq!(check(&[], Some(&public)), Err(CsrfError::UnknownOrigin));
-        let refused: [Case<'_>; 20] = [
+        let cross = CsrfError::CrossOrigin;
+        let unset = CsrfError::NoPublicUrl;
+        let refused: [Refused<'_>; 20] = [
             (
                 &[proxied, ("origin", "http://alerts.example.com")],
                 Some(&public),
+                cross,
                 "http on https",
             ),
             (
                 &[loopback, ("origin", "http://alerts.example.com")],
                 Some(&public),
+                cross,
                 "http, Host rewritten",
             ),
             (
                 &[proxied, ("origin", "https://alerts.example.com:8443")],
                 Some(&public),
+                cross,
                 "another port",
+            ),
+            (
+                &[loopback, ("origin", "https://evil.example")],
+                Some(&public),
+                cross,
+                "another site",
             ),
             (
                 &[proxied, ("origin", "https://alerts.example.com")],
                 None,
+                unset,
                 "no public URL set",
             ),
             (
                 &[proxied, ("origin", "http://alerts.example.com")],
                 None,
+                unset,
                 "plain LAN host",
             ),
             (
                 &[loopback, ("origin", "https://127.0.0.1:18080")],
                 None,
+                unset,
                 "https on loopback",
             ),
             (
@@ -317,40 +348,52 @@ mod tests {
                     ("origin", "http://evil.example:18080"),
                 ],
                 None,
+                unset,
                 "rebound",
             ),
             (
                 &[("host", "a.localhost"), ("origin", "http://a.localhost")],
                 None,
+                unset,
                 "a localhost subdomain",
             ),
             (
                 &[("host", "x@127.0.0.1"), ("origin", "http://x@127.0.0.1")],
                 None,
+                unset,
                 "userinfo",
             ),
             (
                 &[("host", "127.0.0.1/x"), ("origin", "http://127.0.0.1/x")],
                 None,
+                unset,
                 "a path",
-            ),
-            (
-                &[loopback, ("origin", "https://evil.example")],
-                Some(&public),
-                "another site",
             ),
             (
                 &[loopback, ("origin", "http://127.0.0.1:18081")],
                 None,
-                "another port",
+                unset,
+                "another loopback port",
             ),
-            (&[loopback, ("origin", "http://127.0.0.1")], None, "no port"),
+            (
+                &[loopback, ("origin", "http://127.0.0.1")],
+                None,
+                unset,
+                "no port",
+            ),
             (
                 &[loopback, ("origin", "http://127.0.0.1:18080/")],
                 None,
+                unset,
                 "a trailing slash",
             ),
-            (&[loopback, ("origin", "null")], None, "null alone"),
+            (
+                &[("origin", "http://127.0.0.1:18080")],
+                None,
+                unset,
+                "no Host to compare with",
+            ),
+            (&[loopback, ("origin", "null")], None, cross, "null alone"),
             (
                 &[
                     loopback,
@@ -358,31 +401,25 @@ mod tests {
                     ("sec-fetch-site", "cross-site"),
                 ],
                 None,
+                cross,
                 "null, cross-site",
             ),
             (
                 &[loopback, ("sec-fetch-site", "cross-site")],
                 None,
+                cross,
                 "cross-site",
             ),
             (
                 &[loopback, ("sec-fetch-site", "same-site")],
                 None,
+                cross,
                 "same-site",
             ),
-            (&[loopback, ("sec-fetch-site", "none")], None, "none"),
-            (
-                &[("origin", "http://127.0.0.1:18080")],
-                None,
-                "no Host to compare with",
-            ),
+            (&[loopback, ("sec-fetch-site", "none")], None, cross, "none"),
         ];
-        for (pairs, public_url, case) in refused {
-            assert_eq!(
-                check(pairs, public_url),
-                Err(CsrfError::CrossOrigin),
-                "{case}"
-            );
+        for (pairs, public_url, error, case) in refused {
+            assert_eq!(check(pairs, public_url), Err(error), "{case}");
         }
         assert_eq!(
             check(
@@ -396,6 +433,29 @@ mod tests {
             Err(CsrfError::CrossOrigin),
             "both are checked"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_missing_public_url_refusal_names_it() {
+        let detail = |error: CsrfError| async move {
+            let body = axum::body::to_bytes(error.into_response().into_body(), 4096)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let hint = "remote access needs POLYZING_PUBLIC_URL";
+        assert!(detail(CsrfError::NoPublicUrl).await.contains(hint));
+        for error in [
+            CsrfError::UnknownOrigin,
+            CsrfError::CrossOrigin,
+            CsrfError::MissingToken,
+            CsrfError::WrongToken,
+        ] {
+            assert!(
+                !detail(error).await.contains("POLYZING_PUBLIC_URL"),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

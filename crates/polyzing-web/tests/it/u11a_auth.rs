@@ -1503,6 +1503,11 @@ async fn an_https_deployment_refuses_its_http_origin() -> TestResult {
         StatusCode::FORBIDDEN,
         "http is another origin"
     );
+    assert!(
+        !downgraded.text().contains("POLYZING_PUBLIC_URL"),
+        "the public URL is set: {}",
+        downgraded.text()
+    );
     let rewritten = h
         .send(form_from(
             "/login",
@@ -1559,6 +1564,13 @@ async fn without_a_public_url_only_loopback_origins_are_this_site() -> TestResul
             .send(form_from("/login", &login, host, origin, None)?)
             .await?;
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{origin} to {host}");
+        assert!(
+            answer
+                .text()
+                .contains("remote access needs POLYZING_PUBLIC_URL"),
+            "{origin} to {host}: {}",
+            answer.text()
+        );
     }
     for (host, origin) in [
         ("localhost:18080", "http://localhost:18080"),
@@ -1721,5 +1733,28 @@ async fn setup_refuses_a_token_file_others_can_read_or_a_symlink() -> TestResult
     std::os::unix::fs::symlink(&target, &h.token_path)?;
     let answer = h.send(get(&link)?).await?;
     assert_eq!(answer.status, StatusCode::FORBIDDEN, "a symlink");
+    Ok(())
+}
+
+#[tokio::test]
+async fn logging_in_with_the_cookie_of_an_ended_session_starts_a_new_one() -> TestResult {
+    let h = harness().await?;
+    h.owner(PASSWORD).await?;
+    let browser = h.browser().await?;
+    let logout = request(Method::POST, "/logout").body(Body::empty())?;
+    let answer = h.send(with_csrf(logout, &browser, &browser.csrf)?).await?;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER);
+
+    let again = with_session(form("/login", &[("password", PASSWORD)])?, &browser.session)?;
+    let answer = h.send(again).await?;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.text());
+    let session = answer.session_cookie().ok_or("no new session cookie")?;
+    assert_ne!(session, browser.session);
+    let me = h.send(with_session(get("/whoami")?, &session)?).await?;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(
+        h.audit().await?,
+        [AuditAction::Login, AuditAction::Logout, AuditAction::Login]
+    );
     Ok(())
 }
