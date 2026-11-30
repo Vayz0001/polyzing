@@ -26,15 +26,18 @@ use axum::http::header::CACHE_CONTROL;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationKind;
-use polyzing_core::ids::{DestinationId, TenantId};
+use polyzing_core::ids::{ConfigRevision, DestinationId, TenantId};
 use polyzing_delivery::kinds::PrepareError;
 use polyzing_delivery::webhook::ROTATE_SECRET;
 use polyzing_store::auth::ApiScope;
-use polyzing_store::rules::{DestinationPatch, SealedConfig};
+use polyzing_store::error::StoreResult;
+use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig};
 use secrecy::ExposeSecret as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinError;
 
 use super::rules::{
     ApiError, activation, allow, conflict, internal, not_found, parse_id, store_error, with,
@@ -90,12 +93,11 @@ async fn rotate<S: WebStore>(
         }),
         ..DestinationPatch::default()
     };
-    let revision = ctx
-        .store
-        .update_destination(tenant, id, &patch, ctx.clock.now())
+    let now = ctx.clock.now();
+    let revision = write_under(Arc::clone(&ctx.store), held, tenant, id, patch, now)
         .await
+        .map_err(|error| internal(format!("the rotation's write failed to finish: {error}")))?
         .map_err(store_error)?;
-    drop(held);
     let activation = activation(&ctx, tenant, revision).await;
     let body = json!({
         "id": id.to_string(),
@@ -133,8 +135,39 @@ fn prepare_error(error: PrepareError) -> ApiError {
     }
 }
 
+/// Writes `patch` to `tenant`'s `destination` in a task of its own that releases `held` once
+/// the store has answered. The SQLite writer commits a queued job whether or not anyone still
+/// awaits it, so the lock must outlive a request dropped mid-write (its client gone): otherwise
+/// the next change would read the config this write is about to replace.
+///
+/// # Errors
+///
+/// [`JoinError`] when the task panicked.
+async fn write_under<S>(
+    store: Arc<S>,
+    held: DestinationLock,
+    tenant: TenantId,
+    destination: DestinationId,
+    patch: DestinationPatch,
+    now: UtcMillis,
+) -> Result<StoreResult<ConfigRevision>, JoinError>
+where
+    S: DestinationStore + 'static,
+{
+    let write = tokio::spawn(async move {
+        let written = store
+            .update_destination(tenant, destination, &patch, now)
+            .await;
+        drop(held);
+        written
+    });
+    write.await
+}
+
 /// This process's destination locks by tenant and destination. An entry is live while a request
-/// holds or waits for its lock; dead entries are dropped when a lock is released or created.
+/// holds or waits for its lock; dead entries are dropped when a lock is released or created. A
+/// waiter that gives up after the holder's release leaves its dead entry until the next lock is
+/// created: harmless, and bounded by the waiters that gave up.
 static LOCKS: LazyLock<Locks> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// What a destination lock is keyed by.
@@ -194,11 +227,145 @@ impl Drop for DestinationLock {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::time::Duration;
 
-    use polyzing_core::clock::UtcMillis;
+    use polyzing_core::entitlements::Limits;
+    use polyzing_store::error::StoreError;
+    use polyzing_store::rules::{
+        ActiveDestination, DestinationStatusChange, NewDestination, StoredDestination,
+    };
+    use tokio::sync::{Notify, watch};
 
     use super::*;
+
+    /// How long a test waits, in real time, for what it expects.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// A destinations store holding one config, whose writes wait, once started, until the test
+    /// releases them: a write queued at the writer.
+    struct HeldWrites {
+        config: Mutex<Vec<u8>>,
+        started: watch::Sender<bool>,
+        release: Notify,
+    }
+
+    impl DestinationStore for HeldWrites {
+        async fn create_destination(
+            &self,
+            _: TenantId,
+            _: &NewDestination,
+            _: &Limits,
+            _: UtcMillis,
+        ) -> StoreResult<(DestinationId, ConfigRevision)> {
+            Err(StoreError::Closed)
+        }
+
+        async fn update_destination(
+            &self,
+            _: TenantId,
+            _: DestinationId,
+            patch: &DestinationPatch,
+            _: UtcMillis,
+        ) -> StoreResult<ConfigRevision> {
+            self.started.send_replace(true);
+            self.release.notified().await;
+            if let Some(config) = &patch.config {
+                config
+                    .sealed
+                    .clone_into(&mut self.config.lock().unwrap_or_else(PoisonError::into_inner));
+            }
+            Ok(ConfigRevision::new(2))
+        }
+
+        async fn set_destination_status(
+            &self,
+            _: TenantId,
+            _: DestinationId,
+            _: &DestinationStatusChange,
+            _: UtcMillis,
+        ) -> StoreResult<ConfigRevision> {
+            Err(StoreError::Closed)
+        }
+
+        async fn delete_destination(
+            &self,
+            _: TenantId,
+            _: DestinationId,
+            _: UtcMillis,
+        ) -> StoreResult<ConfigRevision> {
+            Err(StoreError::Closed)
+        }
+
+        async fn destination(
+            &self,
+            _: TenantId,
+            _: DestinationId,
+        ) -> StoreResult<Option<StoredDestination>> {
+            Err(StoreError::Closed)
+        }
+
+        async fn destinations(&self, _: TenantId) -> StoreResult<Vec<StoredDestination>> {
+            Err(StoreError::Closed)
+        }
+
+        async fn active_destinations(&self) -> StoreResult<Vec<ActiveDestination>> {
+            Err(StoreError::Closed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_keeps_the_lock_until_its_write_is_done() {
+        let store = Arc::new(HeldWrites {
+            config: Mutex::new(b"before".to_vec()),
+            started: watch::Sender::new(false),
+            release: Notify::new(),
+        });
+        let (tenant, destination) = (
+            TenantId::new(UtcMillis::UNIX_EPOCH),
+            DestinationId::new(UtcMillis::UNIX_EPOCH),
+        );
+        let held = lock_destination(tenant, destination).await;
+        let patch = DestinationPatch {
+            config: Some(SealedConfig {
+                sealed: b"first".to_vec(),
+                target: "first".to_owned(),
+            }),
+            ..DestinationPatch::default()
+        };
+        let write = write_under(
+            Arc::clone(&store),
+            held,
+            tenant,
+            destination,
+            patch,
+            UtcMillis::UNIX_EPOCH,
+        );
+        // The request waits while its write is under way, and then its client goes away.
+        let mut started = store.started.subscribe();
+        let request = async {
+            tokio::select! {
+                _ = write => false,
+                started = started.wait_for(|started| *started) => started.is_ok(),
+            }
+        };
+        let under_way = tokio::time::timeout(PATIENCE, request).await.unwrap();
+        assert!(under_way, "the write finished before it was released");
+
+        let mut second = pin!(lock_destination(tenant, destination));
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+        assert!(
+            early.is_err(),
+            "the lock was released with the write still under way"
+        );
+        store.release.notify_one();
+        let _second = tokio::time::timeout(PATIENCE, second).await.unwrap();
+        assert_eq!(
+            *store.config.lock().unwrap_or_else(PoisonError::into_inner),
+            b"first",
+            "the next holder sees the first write"
+        );
+    }
 
     fn tracked(key: LockKey) -> bool {
         LOCKS
