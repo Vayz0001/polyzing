@@ -21,18 +21,19 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::{ConfigRevision, RuleId, TenantId};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::summary::summary;
-use polyzing_core::seams::Activation;
 use polyzing_core::severity::Severity;
 use polyzing_core::time::format_rfc3339;
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{RuleCounters, StoredMute, StoredRule};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::login::page;
 use super::presets::{self, PresetsView};
+use crate::api::rules::{activation, store_error};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
-use crate::problem::{Problem, about_blank};
+use crate::problem::about_blank;
 
 /// The counters on the page cover this many days, today included.
 const COUNTER_DAYS: u64 = 7;
@@ -105,6 +106,7 @@ impl SnoozeFor {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnoozeForm {
     duration: String,
 }
@@ -174,37 +176,66 @@ pub(super) fn page_csrf(principal: &Principal) -> Result<String, Stop> {
         .map_err(|problem| Stop::from(problem.into_response()))
 }
 
-/// A store failure as the response a page gives.
+/// A store failure as the response a page gives: the API's own answer for it.
 pub(super) fn store_failure(error: StoreError) -> Stop {
-    Stop::from(match error {
-        StoreError::NotFound => about_blank(StatusCode::NOT_FOUND, None),
-        StoreError::Saturated | StoreError::Closed | StoreError::TimedOut => {
-            Problem::Unavailable { retry_after: None }.into_response()
-        }
-        StoreError::Conflict
-        | StoreError::Limit(_)
-        | StoreError::Fatal(_)
-        | StoreError::Backend(_) => {
-            tracing::error!(%error, "page: the store refused a request");
-            about_blank(StatusCode::INTERNAL_SERVER_ERROR, None)
-        }
-    })
+    Stop::from(store_error(error).into_response())
 }
 
-/// Asks the engine to activate `revision`; false when it did not take the request. The change
-/// is saved either way.
-pub(super) async fn activate<S: WebStore>(
+/// How far a saved change got, from the activation the API reports (A §6.3).
+pub(super) enum Applied {
+    /// The engine compiled it: it is in effect.
+    Active,
+    /// Saved, and the engine has not activated it yet.
+    Pending { saved: String, active: String },
+    /// The engine did not take the request.
+    Unavailable,
+}
+
+/// Asks the engine to activate `revision` and says how that went.
+pub(super) async fn apply<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
     revision: ConfigRevision,
-) -> bool {
-    match ctx.engine.activate(tenant, revision).await {
-        Ok(Activation::Active(_) | Activation::Pending { .. }) => true,
-        Err(error) => {
-            tracing::warn!(%error, %tenant, "page: a saved config was not activated");
-            false
+) -> Applied {
+    let fields = activation(ctx, tenant, revision).await;
+    let revision_text = |name: &str| match fields.get(name) {
+        Some(Value::Null) | None => "none".to_owned(),
+        Some(value) => value.to_string(),
+    };
+    match fields.get("activation").and_then(Value::as_str) {
+        Some("active") => Applied::Active,
+        Some("pending") => Applied::Pending {
+            saved: revision_text("saved_revision"),
+            active: revision_text("active_revision"),
+        },
+        _ => Applied::Unavailable,
+    }
+}
+
+impl Applied {
+    /// The notice for a change: `done` only when the change is in effect, else what is true.
+    pub(super) fn notice(&self, done: impl Into<String>) -> Notice {
+        match self {
+            Self::Active => Notice::ok(done),
+            Self::Pending { saved, active } => Notice::ok(format!(
+                "Saved, but not active yet: revision {saved} is saved and {active} is active. \
+                 It takes effect once the engine has loaded it."
+            )),
+            Self::Unavailable => Notice::error(
+                "Saved, but the engine did not take the change, so it is not active. \
+                 It takes effect when the engine next loads the config.",
+            ),
         }
     }
+}
+
+/// UTC midnight `COUNTER_DAYS - 1` days before the day of `now`. `rule_counters` returns whole
+/// days overlapping its range, so starting mid-day would count one day too many.
+fn counters_start(now: UtcMillis) -> UtcMillis {
+    const DAY_MS: i64 = 86_400_000;
+    let midnight = now.as_millis().div_euclid(DAY_MS) * DAY_MS;
+    let days = i64::try_from(COUNTER_DAYS - 1).unwrap_or(0);
+    UtcMillis::from_millis(midnight - days * DAY_MS)
 }
 
 fn time_text(at: UtcMillis) -> String {
@@ -228,10 +259,13 @@ async fn snooze<S: WebStore>(
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let rule = rule_of(&ctx, tenant, &id).await?;
-    let Some(length) = form
-        .ok()
-        .and_then(|form| SnoozeFor::parse(&form.0.duration))
-    else {
+    let axum::Form(input) = form.map_err(|_| {
+        Stop::from(about_blank(
+            StatusCode::BAD_REQUEST,
+            Some("The form could not be read."),
+        ))
+    })?;
+    let Some(length) = SnoozeFor::parse(&input.duration) else {
         let notice = Notice::error(
             "Choose how long to snooze: 1 hour, 4 hours, 24 hours, 7 days or forever.",
         );
@@ -244,6 +278,9 @@ async fn snooze<S: WebStore>(
         spare_at: SNOOZE_SPARE_AT,
         expires_at: length.ends(now),
     };
+    // Replacing a snooze is two writes (create the new mute, delete the old ones): the store has
+    // no call that does both. The new mute goes first, so a crash between them leaves both
+    // snoozes in force until the old ones expire or the person unsnoozes, never none.
     let earlier = snoozes_of(&ctx, tenant, rule.id, now).await?;
     let (_, mut revision) = ctx
         .store
@@ -257,18 +294,13 @@ async fn snooze<S: WebStore>(
             .await
             .map_err(store_failure)?;
     }
-    let activated = activate(&ctx, tenant, revision).await;
+    let applied = apply(&ctx, tenant, revision).await;
     let until = mute.expires_at.map_or_else(
         || "forever".to_owned(),
         |at| format!("until {}", time_text(at)),
     );
-    let mut text = format!("Snoozed {} {until}.", rule.current.body.name);
-    if !activated {
-        text.push_str(
-            " The engine is not taking changes right now; the snooze applies when it is.",
-        );
-    }
-    render(&ctx, tenant, csrf, Some(Notice::ok(text))).await
+    let notice = applied.notice(format!("Snoozed {} {until}.", rule.current.body.name));
+    render(&ctx, tenant, csrf, Some(notice)).await
 }
 
 /// `POST /rules/{id}/unsnooze`: ends the rule's snoozes.
@@ -291,10 +323,9 @@ async fn unsnooze<S: WebStore>(
         );
     }
     let notice = match revision {
-        Some(revision) => {
-            activate(&ctx, tenant, revision).await;
-            Notice::ok(format!("{} is no longer snoozed.", rule.current.body.name))
-        }
+        Some(revision) => apply(&ctx, tenant, revision)
+            .await
+            .notice(format!("{} is no longer snoozed.", rule.current.body.name)),
         None => Notice::ok(format!("{} was not snoozed.", rule.current.body.name)),
     };
     render(&ctx, tenant, csrf, Some(notice)).await
@@ -342,7 +373,7 @@ async fn render<S: WebStore>(
     notice: Option<Notice>,
 ) -> PageReply {
     let now = ctx.clock.now();
-    let since = now.saturating_sub(Duration::from_secs(COUNTER_DAYS * 24 * 3600));
+    let since = counters_start(now);
     let until = now.saturating_add(Duration::from_millis(1));
     let (rules, mutes, sources) = tokio::try_join!(
         ctx.store.rules(tenant),

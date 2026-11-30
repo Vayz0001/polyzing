@@ -146,7 +146,8 @@ impl Preset {
 const fn parts_for(kind: TriggerKind) -> &'static [SourcePart] {
     match kind {
         TriggerKind::Connector | TriggerKind::System => &[],
-        TriggerKind::Trade => &[SourcePart::ChainTrades, SourcePart::ChainWalletFills],
+        // Wallet fills cover followed wallets only; an any-market trade rule needs every taker trade.
+        TriggerKind::Trade => &[SourcePart::ChainTrades],
         TriggerKind::PositionChanged => &[SourcePart::ChainWalletTransfers, SourcePart::Positions],
         TriggerKind::BookPriceMove | TriggerKind::BookDepthChange => &[SourcePart::ClobBooks],
         TriggerKind::MarketCreated => &[SourcePart::GammaCatalogue, SourcePart::ClobLifecycle],
@@ -297,7 +298,10 @@ mod tests {
         }
         let fills =
             SourceHealth::Running(vec![part(SourcePart::ChainWalletFills, PartState::Idle)]);
-        assert!(available(&fills).contains(&Preset::WhaleTrades));
+        assert!(
+            !available(&fills).contains(&Preset::WhaleTrades),
+            "any-market trades need the market-wide part"
+        );
     }
 
     #[test]

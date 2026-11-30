@@ -28,7 +28,7 @@
 </table>
   {%- endif %}
 <h2>New list</h2>
-<form hx-post="/lists" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+<form method="post" action="/lists" hx-post="/lists" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
   {%- if !index.form.errors.is_empty() %}
   <ul role="alert">
     {%- for error in index.form.errors %}
@@ -65,7 +65,7 @@
       </td>
       <td>{% if let Some(label) = member.label %}{{ label }}{% endif %}</td>
       <td>
-        <form hx-post="/lists/{{ detail.list.id }}/members/remove" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+        <form method="post" action="/lists/{{ detail.list.id }}/members/remove" hx-post="/lists/{{ detail.list.id }}/members/remove" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
           <input type="hidden" name="member" value="{{ member.text }}">
           <button type="submit">Remove</button>
         </form>
@@ -76,7 +76,7 @@
 </table>
   {%- endif %}
 <h2>Add members</h2>
-<form hx-post="/lists/{{ detail.list.id }}/members" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+<form method="post" action="/lists/{{ detail.list.id }}/members" hx-post="/lists/{{ detail.list.id }}/members" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
   {%- if !detail.errors.is_empty() %}
   <ul role="alert">
     {%- for error in detail.errors %}
@@ -89,7 +89,7 @@
   <button type="submit">Add</button>
 </form>
 <h2>Delete list</h2>
-<form hx-post="/lists/{{ detail.list.id }}/delete" hx-confirm="Delete this list?">
+<form method="post" action="/lists/{{ detail.list.id }}/delete" hx-post="/lists/{{ detail.list.id }}/delete" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-confirm="Delete this list?">
   <button type="submit">Delete list</button>
 </form>
 {%- endmatch %}

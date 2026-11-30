@@ -2,6 +2,7 @@
 //! real SQLite store, with a browser session and its CSRF token as the credential.
 
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
@@ -11,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::PasswordHash;
-use polyzing_core::entitlements::{ConfigEntitlements, Limits};
+use polyzing_core::entitlements::{Cap, ConfigEntitlements, Limits};
 use polyzing_core::ids::{AlertId, ConditionId, ConfigRevision, RuleId, SourceId, TenantId};
 use polyzing_core::seams::{
     Activation, EngineControl, EngineUnavailable, HealthView, MarketHit, MarketQuery, MarketSearch,
@@ -39,13 +40,30 @@ const WALLET_B: &str = "0x2222222222222222222222222222222222222222";
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-/// Records activations; every one is active at once.
+/// How the fake engine answers activations.
+#[derive(Clone, Copy, Debug, Default)]
+enum Mode {
+    /// The saved revision is active at once.
+    #[default]
+    Active,
+    /// The engine is still compiling: nothing newer is active.
+    Pending,
+    /// The engine has stopped.
+    Stopped,
+}
+
+/// Records activations and answers as its mode says.
 #[derive(Default)]
 struct FakeEngine {
     activations: Mutex<Vec<ConfigRevision>>,
+    mode: Mutex<Mode>,
 }
 
 impl FakeEngine {
+    fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+    }
+
     fn count(&self) -> usize {
         self.activations
             .lock()
@@ -64,7 +82,14 @@ impl EngineControl for FakeEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(saved);
-        Box::pin(async move { Ok(Activation::Active(saved)) })
+        let mode = *self.mode.lock().unwrap_or_else(PoisonError::into_inner);
+        Box::pin(async move {
+            match mode {
+                Mode::Active => Ok(Activation::Active(saved)),
+                Mode::Pending => Ok(Activation::Pending { active: None }),
+                Mode::Stopped => Err(EngineUnavailable::Stopped),
+            }
+        })
     }
 
     fn test_rule(
@@ -160,6 +185,15 @@ async fn harness() -> TestResult<Harness> {
 }
 
 async fn harness_with(health: Arc<dyn HealthView>, catalogue: bool) -> TestResult<Harness> {
+    let catalogue: Option<Arc<dyn MarketSearch>> = catalogue.then(|| Arc::new(FakeCatalogue) as _);
+    harness_full(health, catalogue, Limits::default()).await
+}
+
+async fn harness_full(
+    health: Arc<dyn HealthView>,
+    catalogue: Option<Arc<dyn MarketSearch>>,
+    limits: Limits,
+) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock = ManualClock::new(NOW);
     let store = Arc::new(
@@ -170,15 +204,11 @@ async fn harness_with(health: Arc<dyn HealthView>, catalogue: bool) -> TestResul
     store.create_owner(tenant, &hash, NOW).await?;
     let engine = Arc::new(FakeEngine::default());
     let base = support::app_ctx()?;
-    let market_search: Arc<dyn MarketSearch> = if catalogue {
-        Arc::new(FakeCatalogue)
-    } else {
-        base.market_search
-    };
+    let market_search = catalogue.unwrap_or(base.market_search);
     let ctx = AppCtx {
         store: Arc::clone(&store),
         clock: Arc::new(clock),
-        entitlements: Arc::new(ConfigEntitlements::new(Limits::default())),
+        entitlements: Arc::new(ConfigEntitlements::new(limits)),
         ingest: base.ingest,
         engine: Arc::clone(&engine) as Arc<dyn EngineControl>,
         committed: base.committed,
@@ -845,5 +875,314 @@ async fn another_tenants_list_is_not_found() -> TestResult {
     );
     let page = h.post(&format!("/lists/{id}/delete"), &[]).await?;
     assert_eq!(page.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+// --- Review round 1 ----------------------------------------------------------------------------
+
+/// The opening tags of every `<form` in `html`.
+fn form_tags(html: &str) -> Vec<&str> {
+    html.split("<form")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('>').map(|(tag, _)| tag))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_form_swaps_the_page_and_falls_back_to_a_post() -> TestResult {
+    let h = harness().await?;
+    let rule = h.rule("Checkout errors").await?;
+    // A snoozed rule shows the unsnooze form too.
+    h.post(&format!("/rules/{rule}/snooze"), &[("duration", "1h")])
+        .await?;
+    let created = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", WALLET_A)],
+        )
+        .await?;
+    let to = created.hx_redirect.ok_or("no redirect")?;
+    let pages = [
+        h.get("/rules").await?,
+        h.get("/lists").await?,
+        h.get(&to).await?,
+    ];
+    let mut total = 0;
+    for page in &pages {
+        for tag in form_tags(&page.html) {
+            total += 1;
+            let target = r##"hx-target="#main" hx-select="#main" hx-swap="outerHTML""##;
+            assert!(tag.contains(target), "no swap: {tag}");
+            assert!(tag.contains(r#" method="post""#), "no method: {tag}");
+            let posted = tag
+                .split(r#"hx-post=""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .ok_or("no hx-post")?;
+            assert!(
+                tag.contains(&format!(r#" action="{posted}""#)),
+                "action differs from hx-post: {tag}"
+            );
+        }
+    }
+    assert!(total >= 6, "{total} forms seen");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_delete_answers_the_page_shape_the_swap_selects() -> TestResult {
+    let h = harness().await?;
+    let created = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", WALLET_A)],
+        )
+        .await?;
+    let to = created.hx_redirect.ok_or("no redirect")?;
+    let id = to.trim_start_matches("/lists/").to_owned();
+    let rule = polyzing_core::rules::compile::parse_json(&json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Uses the list",
+        "trigger": {"kind": "trade", "wallets": {"list": id}},
+        "routes": [],
+    }))?;
+    h.store
+        .create_rule(
+            h.tenant,
+            &rule,
+            polyzing_core::rules::ast::RuleStatus::Active,
+            &Limits::default(),
+            NOW,
+        )
+        .await?;
+    let refused = h.post(&format!("/lists/{id}/delete"), &[]).await?;
+    assert_eq!(refused.html.matches("<main id=\"main\">").count(), 1);
+    assert!(refused.html.contains("A rule references this list"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn counters_cover_today_and_the_six_days_before_it_only() -> TestResult {
+    use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+    use polyzing_store::rules::RuleCountersIncrement;
+    const DAY: i64 = 86_400_000;
+    let h = harness().await?;
+    let id = h.rule("Checkout errors").await?;
+    let rule: RuleId = id.parse()?;
+    // NOW is 16:00 UTC; today began 16 hours earlier.
+    let midnight = NOW.as_millis() - 16 * 3_600_000;
+    let seeds = [
+        (NOW.as_millis(), 1, 2, 3),
+        (midnight - 6 * DAY + 3_600_000, 10, 20, 30),
+        (midnight - 7 * DAY + 3_600_000, 100, 200, 300),
+    ];
+    let items = seeds
+        .into_iter()
+        .map(|(at, matches, fires, suppressions)| {
+            BatchItem::RuleCounters(RuleCountersIncrement {
+                tenant: h.tenant,
+                rule,
+                at: UtcMillis::from_millis(at),
+                matches,
+                fires,
+                suppressions,
+            })
+        })
+        .collect();
+    h.store
+        .commit_batch(Batch {
+            items,
+            lane: BatchLane::Facts,
+        })
+        .await?;
+    let page = h.get("/rules").await?;
+    assert!(
+        page.html.contains("<td>11</td><td>22</td><td>33</td>"),
+        "{}",
+        page.html
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_activation_is_not_reported_as_a_snooze_being_set_or_lifted() -> TestResult {
+    let h = harness().await?;
+    let id = h.rule("Checkout errors").await?;
+    h.engine.set_mode(Mode::Pending);
+    let set = h
+        .post(&format!("/rules/{id}/snooze"), &[("duration", "1h")])
+        .await?;
+    assert!(set.html.contains("not active yet"), "{}", set.html);
+    assert!(
+        !set.html.contains("Snoozed Checkout errors"),
+        "{}",
+        set.html
+    );
+    assert!(set.html.contains("role=\"status\""));
+    let lifted = h.post(&format!("/rules/{id}/unsnooze"), &[]).await?;
+    assert!(lifted.html.contains("not active yet"), "{}", lifted.html);
+    assert!(
+        !lifted.html.contains("no longer snoozed"),
+        "{}",
+        lifted.html
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_engine_is_reported_for_snooze_unsnooze_and_member_changes() -> TestResult {
+    let h = harness().await?;
+    let id = h.rule("Checkout errors").await?;
+    let created = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", WALLET_A)],
+        )
+        .await?;
+    let list = created.hx_redirect.ok_or("no redirect")?;
+    h.engine.set_mode(Mode::Stopped);
+    let set = h
+        .post(&format!("/rules/{id}/snooze"), &[("duration", "1h")])
+        .await?;
+    assert!(set.html.contains("did not take"), "{}", set.html);
+    assert!(set.html.contains("role=\"alert\""));
+    assert!(!set.html.contains("Snoozed Checkout errors"));
+    let lifted = h.post(&format!("/rules/{id}/unsnooze"), &[]).await?;
+    assert!(lifted.html.contains("did not take"), "{}", lifted.html);
+    assert!(!lifted.html.contains("no longer snoozed"));
+    let added = h
+        .post(&format!("{list}/members"), &[("paste", WALLET_B)])
+        .await?;
+    assert!(added.html.contains("did not take"), "{}", added.html);
+    assert!(!added.html.contains("Added 1 member"));
+    let removed = h
+        .post(&format!("{list}/members/remove"), &[("member", WALLET_B)])
+        .await?;
+    assert!(removed.html.contains("did not take"), "{}", removed.html);
+    assert!(!removed.html.contains("Removed."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_form_fields_are_refused() -> TestResult {
+    let h = harness().await?;
+    let id = h.rule("Checkout errors").await?;
+    let created = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", WALLET_A)],
+        )
+        .await?;
+    let list = created.hx_redirect.ok_or("no redirect")?;
+    let cases: [(String, Vec<(&str, &str)>); 4] = [
+        (
+            format!("/rules/{id}/snooze"),
+            vec![("duration", "1h"), ("extra", "1")],
+        ),
+        (
+            "/lists".to_owned(),
+            vec![("name", "N"), ("kind", "wallets"), ("extra", "1")],
+        ),
+        (
+            format!("{list}/members"),
+            vec![("paste", WALLET_B), ("extra", "1")],
+        ),
+        (
+            format!("{list}/members/remove"),
+            vec![("member", WALLET_A), ("extra", "1")],
+        ),
+    ];
+    for (path, fields) in &cases {
+        let page = h.post(path, fields).await?;
+        assert_eq!(page.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert!(h.mutes().await?.is_empty());
+    let page = h.get(&list).await?;
+    assert!(page.html.contains(WALLET_A) && !page.html.contains(WALLET_B));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_paste_over_the_plan_limit_leaves_no_list_behind() -> TestResult {
+    let limits = Limits {
+        wallets: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let h = harness_full(
+        Arc::new(FakeHealth(SourceHealth::NotConfigured)),
+        None,
+        limits,
+    )
+    .await?;
+    let text = format!("{WALLET_A}\n{WALLET_B}");
+    let page = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", &text)],
+        )
+        .await?;
+    assert!(page.hx_redirect.is_none());
+    assert!(page.html.contains("<code>/paste</code>"), "{}", page.html);
+    let lists = polyzing_store::rules::ListStore::lists(&*h.store, h.tenant).await?;
+    assert!(lists.is_empty(), "{lists:?}");
+    Ok(())
+}
+
+/// A catalogue that counts lookups in flight at once.
+#[derive(Default)]
+struct CountingCatalogue {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl MarketSearch for CountingCatalogue {
+    fn search<'a>(
+        &'a self,
+        _query: &'a MarketQuery,
+        _limit: std::num::NonZeroU32,
+    ) -> BoxFuture<'a, Result<Vec<MarketHit>, MarketSearchError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn by_slug<'a>(
+        &'a self,
+        _slug: &'a MarketSlug,
+    ) -> BoxFuture<'a, Result<Option<MarketHit>, MarketSearchError>> {
+        Box::pin(async move {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        })
+    }
+}
+
+#[tokio::test]
+async fn market_url_lookups_run_at_most_eight_at_a_time() -> TestResult {
+    let catalogue = Arc::new(CountingCatalogue::default());
+    let h = harness_full(
+        Arc::new(FakeHealth(SourceHealth::NotConfigured)),
+        Some(Arc::clone(&catalogue) as Arc<dyn MarketSearch>),
+        Limits::default(),
+    )
+    .await?;
+    let text: String = (0..40)
+        .map(|n| format!("https://polymarket.com/event/market-{n}\n"))
+        .collect();
+    let page = h
+        .post(
+            "/lists",
+            &[("name", "Markets"), ("kind", "markets"), ("paste", &text)],
+        )
+        .await?;
+    assert!(
+        page.html.contains("<code>/paste/39</code>"),
+        "all were looked up"
+    );
+    let peak = catalogue.peak.load(Ordering::SeqCst);
+    assert!((2..=8).contains(&peak), "peak {peak}");
     Ok(())
 }

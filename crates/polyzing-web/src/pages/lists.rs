@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::future::join_all;
 use polyzing_core::entitlements::LimitExceeded;
-use polyzing_core::ids::{ConditionId, ListId, TenantId, Wallet};
+use polyzing_core::ids::{ListId, TenantId};
 use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember, ListName, MemberLabel};
 use polyzing_core::rules::compile::MAX_LIST_VALUES;
 use polyzing_core::seams::{MarketSearchError, MarketSlug};
@@ -29,10 +29,15 @@ use serde::Deserialize;
 use url::Url;
 
 use super::login::page;
-use super::rules::{Notice, PageReply, Stop, activate, page_csrf, store_failure};
+use super::rules::{Notice, PageReply, Stop, apply, page_csrf, store_failure};
+use crate::api::lists::parse_item as api_parse_item;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::about_blank;
+
+/// Catalogue lookups in flight at once; the catalogue is a network service in milestone 2 and a
+/// paste holds up to `MAX_LIST_VALUES` lines.
+const LOOKUPS_AT_ONCE: usize = 8;
 
 const HX_REDIRECT: HeaderName = HeaderName::from_static("hx-redirect");
 
@@ -82,26 +87,19 @@ fn line_error(line: usize, detail: impl std::fmt::Display) -> PasteError {
     }
 }
 
-/// One member's text as an item of a `kind` list.
+/// One member's text as an item of a `kind` list, or what was expected instead.
 fn parse_item(kind: ListKind, text: &str) -> Result<ListItem, String> {
-    let bad = |what: &str| format!("{text:?} is not {what}");
-    match kind {
-        ListKind::Wallets => text
-            .parse::<Wallet>()
-            .map(ListItem::Wallet)
-            .map_err(|_| bad("a wallet address (0x and 40 hex digits)")),
-        ListKind::Markets => text
-            .parse::<ConditionId>()
-            .map(ListItem::Market)
-            .map_err(|_| {
-                bad("a market condition id (0x and 64 hex digits) or a polymarket.com market URL")
-            }),
-        ListKind::Tokens => text
-            .parse()
-            .map(ListItem::Token)
-            .map_err(|_| bad("a token id")),
-        ListKind::Tags => text.parse().map(ListItem::Tag).map_err(|_| bad("a tag")),
-    }
+    api_parse_item(kind, text).ok_or_else(|| {
+        let expected = match kind {
+            ListKind::Wallets => "a wallet address (0x and 40 hex digits)",
+            ListKind::Markets => {
+                "a market condition id (0x and 64 hex digits) or a polymarket.com market URL"
+            }
+            ListKind::Tokens => "a token id",
+            ListKind::Tags => "a tag",
+        };
+        format!("{text:?} is not {expected}")
+    })
 }
 
 /// The market slug in a `polymarket.com` URL: the last path segment of `/event/...` or
@@ -202,13 +200,18 @@ async fn resolve<S: WebStore>(
     ctx: &AppCtx<S>,
     pending: Vec<Pending>,
 ) -> Result<Vec<ListMember>, Vec<PasteError>> {
-    let lookups = join_all(pending.iter().map(|entry| async move {
-        match entry {
-            Pending::Ready(_) => None,
-            Pending::Slug { slug, .. } => Some(ctx.market_search.by_slug(slug).await),
-        }
-    }))
-    .await;
+    // Waves of at most LOOKUPS_AT_ONCE, so the catalogue is never asked 500 things at once.
+    let mut lookups = Vec::with_capacity(pending.len());
+    for wave in pending.chunks(LOOKUPS_AT_ONCE) {
+        let answers = join_all(wave.iter().map(|entry| async move {
+            match entry {
+                Pending::Ready(_) => None,
+                Pending::Slug { slug, .. } => Some(ctx.market_search.by_slug(slug).await),
+            }
+        }))
+        .await;
+        lookups.extend(answers);
+    }
     let mut members = Vec::new();
     let mut errors = Vec::new();
     for (entry, lookup) in pending.into_iter().zip(lookups) {
@@ -408,6 +411,7 @@ async fn detail<S: WebStore>(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateIn {
     name: String,
     kind: String,
@@ -477,6 +481,9 @@ async fn create<S: WebStore>(
         };
         return index_page(&ctx, tenant, csrf, form, None).await;
     };
+    // Creating the list and adding its members are two writes: the store has no call that does
+    // both. A crash between them leaves an empty list with the chosen name, which the person can
+    // fill or delete; a failed add is undone below.
     let now = ctx.clock.now();
     let body = ListBody { name, kind };
     let (id, mut revision) = ctx
@@ -519,7 +526,7 @@ async fn create<S: WebStore>(
             }
         }
     }
-    activate(&ctx, tenant, revision).await;
+    apply(&ctx, tenant, revision).await;
     Ok(redirect(&format!("/lists/{id}")))
 }
 
@@ -532,6 +539,7 @@ fn redirect(to: &str) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PasteIn {
     #[serde(default)]
     paste: String,
@@ -581,22 +589,20 @@ async fn add<S: WebStore>(
         }
         Err(error) => return Err(store_failure(error)),
     };
-    let activated = activate(&ctx, tenant, revision).await;
+    let applied = apply(&ctx, tenant, revision).await;
     let list = stored_list(&ctx, tenant, &id).await?;
-    let mut text = format!("Added {} member(s).", members.len());
-    if !activated {
-        text.push_str(" The engine is not taking changes right now; they apply when it is.");
-    }
+    let notice = applied.notice(format!("Added {} member(s).", members.len()));
     Ok(detail_page(
         csrf,
         &list,
         String::new(),
         Vec::new(),
-        Some(Notice::ok(text)),
+        Some(notice),
     ))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MemberIn {
     member: String,
 }
@@ -619,14 +625,14 @@ async fn remove<S: WebStore>(
         .remove_members(tenant, list.id, &[member], ctx.clock.now())
         .await
         .map_err(store_failure)?;
-    activate(&ctx, tenant, revision).await;
+    let applied = apply(&ctx, tenant, revision).await;
     let list = stored_list(&ctx, tenant, &id).await?;
     Ok(detail_page(
         csrf,
         &list,
         String::new(),
         Vec::new(),
-        Some(Notice::ok("Removed.")),
+        Some(applied.notice("Removed.")),
     ))
 }
 
@@ -645,7 +651,7 @@ async fn delete<S: WebStore>(
         .await
     {
         Ok(revision) => {
-            activate(&ctx, tenant, revision).await;
+            apply(&ctx, tenant, revision).await;
             Ok(redirect("/lists"))
         }
         Err(StoreError::Conflict) => {

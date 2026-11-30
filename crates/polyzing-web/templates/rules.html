@@ -45,7 +45,7 @@
         Snoozed forever
         {%- when Snoozed::No %}
         {%- endmatch %}
-        <form hx-post="/rules/{{ rule.id }}/snooze" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+        <form method="post" action="/rules/{{ rule.id }}/snooze" hx-post="/rules/{{ rule.id }}/snooze" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
           <label for="snooze-{{ rule.id }}">Snooze for</label>
           <select id="snooze-{{ rule.id }}" name="duration">
             <option value="1h">1 hour</option>
@@ -59,7 +59,7 @@
         {%- match rule.snoozed %}
         {%- when Snoozed::No %}
         {%- else %}
-        <form hx-post="/rules/{{ rule.id }}/unsnooze" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+        <form method="post" action="/rules/{{ rule.id }}/unsnooze" hx-post="/rules/{{ rule.id }}/unsnooze" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
           <button type="submit">Unsnooze</button>
         </form>
         {%- endmatch %}
