@@ -10,6 +10,94 @@ license = "MIT"
 publish = false
 repository = "https://github.com/Vayz0001/polyzing"
 
+# Every external dependency is declared here once, exact-pinned, and vetted in the
+# planning folder (research/r1/vet-deps-a.md, vet-deps-b.md, research/vet-u00b1/report.md;
+# BUILD-PLAN 0.4). Crates take what they need with `workspace = true`; changing a
+# pin or a feature needs owner approval.
+[workspace.dependencies]
+# Workspace crates. The version keeps cargo-deny from reading a bare path as a wildcard.
+polyzing-app = { path = "crates/polyzing-app", version = "=0.0.0" }
+polyzing-core = { path = "crates/polyzing-core", version = "=0.0.0" }
+polyzing-delivery = { path = "crates/polyzing-delivery", version = "=0.0.0" }
+polyzing-discord = { path = "crates/polyzing-discord", version = "=0.0.0" }
+polyzing-e2e = { path = "crates/polyzing-e2e", version = "=0.0.0" }
+polyzing-engine = { path = "crates/polyzing-engine", version = "=0.0.0" }
+polyzing-net = { path = "crates/polyzing-net", version = "=0.0.0" }
+polyzing-sources = { path = "crates/polyzing-sources", version = "=0.0.0" }
+polyzing-store = { path = "crates/polyzing-store", version = "=0.0.0" }
+polyzing-store-sqlite = { path = "crates/polyzing-store-sqlite", version = "=0.0.0" }
+polyzing-testkit = { path = "crates/polyzing-testkit", version = "=0.0.0" }
+polyzing-web = { path = "crates/polyzing-web", version = "=0.0.0" }
+
+# Async runtime and HTTP server. No tokio test-util: ManualClock drives virtual time.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+axum = { version = "=0.8.9", default-features = false, features = ["form", "http1", "json", "matched-path", "query", "tokio", "tracing"] }
+tower = { version = "=0.5.3", default-features = false, features = ["timeout", "limit", "util"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+
+# TLS and clients. ring is the only crypto provider (polyzing_net::tls::ensure_provider)
+# and rustls-platform-verifier the only root store; never enable aws-lc, webpki-roots or
+# rustls-platform-verifier's ffi-testing.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = { version = "=0.7.1", default-features = false }
+ring = "=0.17.14"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "json", "http2"] }
+tokio-websockets = { version = "=0.13.3", default-features = false, features = ["client", "rustls-platform-verifier", "ring", "getrandom"] }
+url = "=2.5.9"
+ipnet = { version = "=2.12.2", default-features = false, features = ["std"] }
+
+# Discord. zlib only: twilight-gateway's default zstd is a C build with advisories.
+twilight-gateway = { version = "=0.18.0", default-features = false, features = ["rustls-platform-verifier", "zlib"] }
+twilight-http = { version = "=0.18.0", default-features = false, features = ["rustls-platform-verifier"] }
+twilight-model = "=0.18.0"
+twilight-util = { version = "=0.18.0", default-features = false, features = ["builder"] }
+
+# Data. serde_json raw_value, never arbitrary_precision (it breaks internally tagged enums).
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+uuid = { version = "=1.29.3", features = ["v7", "v8", "serde"] }
+thiserror = "=2.0.21"
+
+# Time: UTC only through time (no local-offset); IANA zones only from jiff's bundled
+# database (never tz-system, tzdb-zoneinfo, tzdb-concatenated or static).
+time = { version = "=0.3.55", features = ["formatting", "parsing", "macros", "serde"] }
+jiff = { version = "=1.0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+# Secrets and hashing. ring also covers AEAD, HMAC, SHA-256, HKDF and random bytes.
+argon2 = "=0.6.0"
+base64 = "=0.22.1"
+secrecy = "=0.10.3"
+zeroize = "=1.9.2"
+
+# Web UI templates. The |safe filter is banned by ./check.
+askama = "=0.16.1"
+
+# Observability. The exporter's defaults bring a second HTTP server and aws-lc.
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "fmt", "json", "env-filter"] }
+metrics = "=0.24.6"
+metrics-exporter-prometheus = { version = "=0.18.3", default-features = false }
+
+# Dev only.
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Memory-hard password hashing is unbearably slow unoptimised; every auth test pays it.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 # Every crate must inherit these with `[lints] workspace = true`; ./check enforces it.
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -22,6 +22,12 @@ allow = [
     "MPL-2.0",
 ]
 
+# rustls-platform-verifier depends on webpki-root-certs only on wasm32, which we never build;
+# the root store we ship is the OS one. Narrowed to this crate rather than allowed globally.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [licenses.private]
 # Workspace crates are publish = false and covered by the repo's MIT licence.
 ignore = true

@@ -1,9 +1,12 @@
 name: CI
 
-# Pull requests only: each PR is rebased on main before it opens, so main is always a
-# tested tree, and the free Actions minutes are not spent twice per merge.
+# ./check runs on pull requests only: each PR is rebased on main before it opens, so main
+# is always a tested tree, and the free Actions minutes are not spent twice per merge.
+# The weekly schedule only re-runs cargo-deny, to catch advisories published since.
 on:
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
 
 permissions:
   contents: read
@@ -13,6 +16,7 @@ env:
 
 jobs:
   check:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -38,4 +42,23 @@ jobs:
       - name: Allow user namespaces for network-isolated tests
         if: runner.environment == 'github-hosted'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # shellcheck comes preinstalled on ubuntu-latest; ./check fails if it is missing.
+      # cache-bin off: a restored ~/.cargo/bin must never replace the checksummed tools.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
       - run: ./check
+
+  advisories:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # v2.1.3 bundles cargo-deny 0.22.0, the version ./check pins. v2.1.4 (cargo-deny
+      # 0.22.1) is younger than the 7-day rule until 2026-12-01.
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          arguments: --locked

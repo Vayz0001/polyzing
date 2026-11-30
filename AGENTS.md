@@ -21,7 +21,7 @@ Design: the architecture and build plan live outside this repo for now (ARCHITEC
 - **Deliberate traps:**
   - Dependencies are exact-pinned (`=x.y.z`), and `.cargo/config.toml` refuses versions younger than 7 days.
   - `deny.toml` bans aws-lc, openssl, zstd, arc-swap, hickory, chrono and serenity on purpose; see its reasons.
-  - The clippy `disallowed-methods` entries for tokio carry `allow-invalid = true` only until tokio is a dependency.
+  - clippy `disallowed-methods` also bans jiff's `now` and system time-zone calls; every path in that list must resolve, so a renamed API fails clippy instead of silently unbanning it.
 
 ## Stop and ask before
 - Adding or changing a dependency, or a feature of one.
