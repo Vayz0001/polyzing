@@ -672,11 +672,25 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
     let r3 = fire_to(&store, tenant, to, at(50)).await;
     let (token, seen) = claim_streaks(&store, tenant, hook, at(50)).await;
     assert_eq!(seen, vec![(r3, streak(at(1), 2))], "a render failure");
-    applied(store.complete(tenant, r3, &token, None, at(51)).await);
+    applied(store.mark_sent(tenant, r3, &token, at(51)).await);
+    applied(store.fail(tenant, r3, &token, &broken, at(52)).await);
+
+    let after_fail = fire_to(&store, tenant, to, at(55)).await;
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(55)).await;
+    assert_eq!(
+        seen,
+        vec![(after_fail, streak(at(1), 3))],
+        "a sent failure adds one and keeps the start"
+    );
+    applied(
+        store
+            .complete(tenant, after_fail, &token, None, at(56))
+            .await,
+    );
 
     let r4 = fire_to(&store, tenant, to, at(60)).await;
     let (token, seen) = claim_streaks(&store, tenant, hook, at(60)).await;
-    assert_eq!(seen, vec![(r4, streak(at(1), 2))], "an unsent completion");
+    assert_eq!(seen, vec![(r4, streak(at(1), 3))], "an unsent completion");
     applied(store.mark_sent(tenant, r4, &token, at(61)).await);
     applied(store.complete(tenant, r4, &token, None, at(62)).await);
 
@@ -756,6 +770,82 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
     applied(store.retry_at(tenant, r3, &token, at(120), &late).await);
     let (_, seen) = claim_streaks(&store, tenant, hook, at(120)).await;
     assert_eq!(seen, vec![(r3, streak(at(111), 1))], "generation 2");
+
+    store
+        .delete_destination(tenant, hook, at(130))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        None,
+        "delete_destination removes the streak"
+    );
+}
+
+/// A batch routed from a snapshot read before its destination was deleted commits its rows as
+/// `skipped(destination_off)`: none is queued or digested and no window opens again, so the close
+/// the closer read for before the deletion finds nothing; a replay requeues nothing either.
+#[tokio::test]
+async fn a_stale_batch_after_a_destination_deletion_queues_nothing() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let to = (hook, DestinationKind::Webhook, GENERATION);
+    let window = DigestWindow::closing(hook, at(300));
+    let digest = digested(window, DigestCause::Route);
+    let early = commit_row(&store, tenant, to, digest, at(0)).await;
+    let changed = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let edited = SkipReason::DestinationChanged {
+        current: GENERATION + 1,
+    };
+    applied(store.skip(tenant, changed.1, &token, &edited, at(1)).await);
+    let read: Vec<_> = store
+        .digest_members(tenant, window.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|member| member.delivery)
+        .collect();
+    assert_eq!(read, vec![early.1]);
+
+    store.delete_destination(tenant, hook, at(2)).await.unwrap();
+
+    // The engine commits a batch it routed before it saw the deletion.
+    let late_member = commit_row(&store, tenant, to, digest, at(3)).await;
+    let late_push = commit_row(&store, tenant, to, PUSH, at(3)).await;
+    let decision = DigestClose {
+        members: read,
+        excluded: Vec::new(),
+        next: DigestWindow::closing(hook, at(1_000)),
+        destination_kind: DestinationKind::Webhook,
+        destination_generation: GENERATION,
+        render_spec: serde_json::json!({"digest": true}),
+        notify: Notify::Push,
+    };
+    let closed = store
+        .close_digest(tenant, window.id, &decision, at(300))
+        .await;
+    assert!(matches!(closed, Err(StoreError::NotFound)), "{closed:?}");
+    let far = UtcMillis::from_millis(i64::MAX);
+    let due = store.due_digests(far).await.unwrap();
+    assert!(due.iter().all(|due| due.destination != hook), "{due:?}");
+    assert_eq!(store.next_due(tenant, hook).await.unwrap(), None);
+    let off = DeliveryStatus::Skipped(SkipReason::DestinationOff);
+    for (what, (alert, row)) in [
+        ("the member read before", early),
+        ("a late member", late_member),
+        ("a late sendable row", late_push),
+    ] {
+        assert_eq!(status_of(&store, tenant, alert, row).await, off, "{what}");
+    }
+    assert_eq!(
+        store.requeue_skipped(tenant, hook, at(301)).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        status_of(&store, tenant, changed.0, changed.1).await,
+        DeliveryStatus::Skipped(edited)
+    );
 }
 
 /// A digest close that spans the deletion of its destination sends nothing: the deletion skipped

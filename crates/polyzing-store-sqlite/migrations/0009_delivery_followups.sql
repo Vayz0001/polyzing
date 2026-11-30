@@ -24,3 +24,13 @@ CREATE TABLE delivery_failure_streaks (
     PRIMARY KEY (tenant_id, destination_id),
     CHECK ((failures = 0) = (since IS NULL))
 ) STRICT;
+
+-- Destinations deleted from U12's table, kept so a batch the engine routed before it saw the
+-- deletion commits its rows for the destination as skipped(destination_off) instead of queueing
+-- them or opening a digest window again, and so a replay requeues nothing for it.
+CREATE TABLE deleted_destinations (
+    tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
+    destination_id BLOB NOT NULL CHECK (length(destination_id) = 16),
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, destination_id)
+) STRICT;

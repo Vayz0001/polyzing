@@ -337,7 +337,7 @@ impl DestinationStore for SqliteStore {
         &self,
         tenant: TenantId,
         id: DestinationId,
-        _now: UtcMillis,
+        now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
@@ -347,7 +347,7 @@ impl DestinationStore for SqliteStore {
             )?)?;
             // In the same transaction: it invalidates every outstanding lease on the destination's
             // rows, so no new request starts; a request already in flight cannot be recalled.
-            finalize_deleted_destination(tx, tenant, id)?;
+            finalize_deleted_destination(tx, tenant, id, now)?;
             Ok(revision)
         })
         .await

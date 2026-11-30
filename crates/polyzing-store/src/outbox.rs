@@ -578,7 +578,7 @@ pub trait DeliveryQueue: Send + Sync {
     /// counts them (`POST /v1/destinations/{id}/replay`, U21c). Each is pinned to the newest
     /// destination generation the store has seen (committed rows, skips, closes), so an edit
     /// after the replay skips it again, and is queued at `now` (`ClaimedDelivery::queued_at`),
-    /// so `max_delivery_delay` counts from the replay.
+    /// so `max_delivery_delay` counts from the replay. A deleted destination's rows stay skipped.
     fn requeue_skipped(
         &self,
         tenant: TenantId,

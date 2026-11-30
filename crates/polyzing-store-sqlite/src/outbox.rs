@@ -1,7 +1,7 @@
 //! The delivery outbox on SQLite: the claim of A §7.2, fenced row updates and digest windows
 //! (the `deliveries` and `digests` tables of migration 0002, `deliveries.replayed_at`,
-//! `deliveries.claim_sent_at` and `delivery_failure_streaks` of migration 0009, and
-//! `DeliveryQueue` on `SqliteStore`).
+//! `deliveries.claim_sent_at`, `delivery_failure_streaks` and `deleted_destinations` of migration
+//! 0009, and `DeliveryQueue` on `SqliteStore`).
 //!
 //! Every fenced update matches the row's tenant, `status = 'leased'` and claim token, so a
 //! holder whose lease was reclaimed changes nothing. Claims skip a suspended tenant's rows
@@ -136,12 +136,18 @@ fn insert_delivery(tx: &Transaction<'_>, delivery: &NewDelivery) -> Result<(), T
         .optional()?
         .ok_or_else(|| col::invalid("a delivery row needs its transition committed first"))?;
     let mut columns = Outcome::of(&delivery.decision)?;
+    // The engine routed this batch before it saw the destination's deletion: the row is
+    // skipped, so nothing is queued or digested for the destination and no window opens again.
+    let deleted = destination_deleted(tx, parent.tenant, delivery.destination)?;
+    if deleted {
+        columns = Outcome::destination_off();
+    }
     // A later transition never overtakes an earlier one of its alert, and no window's members
     // straddle an unfinished row of their alert (the digest would wait for the row and the row
     // for the digest): while a window holding an earlier transition is still open, even past its
     // close time, a digested or sendable row of a later one joins that window.
     let earlier = match delivery.decision.outcome {
-        RouteOutcome::Digested { .. } | RouteOutcome::Pending(_) if parent.n > 1 => {
+        RouteOutcome::Digested { .. } | RouteOutcome::Pending(_) if parent.n > 1 && !deleted => {
             open_earlier_window(tx, &parent.alert, delivery.destination, parent.n)?
         }
         _ => None,
@@ -200,6 +206,16 @@ struct Outcome {
 }
 
 impl Outcome {
+    /// A row of a deleted destination: `skipped(destination_off)`.
+    fn destination_off() -> Self {
+        Self {
+            status: "skipped",
+            reason: Some(SkipReason::DestinationOff.as_str().to_owned()),
+            notify: None,
+            window: None,
+        }
+    }
+
     /// A member of `window` that follows an earlier transition of its alert there.
     fn correction(window: DigestWindow) -> Self {
         Self {
@@ -246,6 +262,22 @@ impl Outcome {
             },
         })
     }
+}
+
+/// Whether the tenant deleted `destination` (`finalize_deleted_destination`).
+fn destination_deleted(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    destination: DestinationId,
+) -> rusqlite::Result<bool> {
+    tx.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM deleted_destinations
+                        WHERE tenant_id = ?1 AND destination_id = ?2)",
+    )?
+    .query_row(
+        params![tenant_key(tenant), destination.as_uuid().as_bytes()],
+        |row| row.get(0),
+    )
 }
 
 /// The columns [`status`] decodes, in order, aliased `d` for `deliveries`.
@@ -721,7 +753,9 @@ const RELEASE: &str = "claim_token = NULL, lease_until = NULL";
 /// (A §7.1): its unfinished rows (pending, leased or retrying, a closed window's digest row
 /// included) and the members of its open digest windows become `skipped(destination_off)`, its
 /// open windows are removed, so no close of one makes a new row, and its failure streak is
-/// forgotten. Closed windows and their members stay as they were.
+/// forgotten. Closed windows and their members stay as they were. The deletion is recorded, so a
+/// batch the engine routed before it saw it commits its rows for the destination as
+/// `skipped(destination_off)` and a replay requeues nothing.
 ///
 /// Every outstanding lease on its rows is invalidated: a holder's fenced writes return `Lost`, so
 /// it starts no new request; a request already in flight cannot be recalled.
@@ -733,10 +767,16 @@ pub(crate) fn finalize_deleted_destination(
     tx: &Transaction<'_>,
     tenant: TenantId,
     destination: DestinationId,
+    now: UtcMillis,
 ) -> rusqlite::Result<()> {
     let tenant = tenant_key(tenant);
     let destination = *destination.as_uuid().as_bytes();
     let off = SkipReason::DestinationOff.as_str();
+    tx.prepare_cached(
+        "INSERT INTO deleted_destinations (tenant_id, destination_id, deleted_at)
+         VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+    )?
+    .execute(params![tenant, destination, now.as_millis()])?;
     tx.prepare_cached(&format!(
         "UPDATE deliveries SET status = 'skipped', reason = ?3, next_attempt_at = NULL, {RELEASE}
          WHERE tenant_id = ?1 AND destination_id = ?2
@@ -955,7 +995,8 @@ fn exclude(
 /// committed with or an actor reported when it skipped one. U12's destinations table is not read
 /// here, so a destination edited again after its last commit and skip is sent at the older
 /// generation and skipped again at send, never sent to a config the replay did not cover.
-/// `max_delivery_delay` counts from `now` for them (`replayed_at`).
+/// `max_delivery_delay` counts from `now` for them (`replayed_at`). A deleted destination's rows
+/// stay skipped.
 fn requeue_skipped(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -970,7 +1011,9 @@ fn requeue_skipped(
                      SELECT max(max(destination_generation), coalesce(max(skipped_generation), 0))
                      FROM deliveries WHERE tenant_id = ?2 AND destination_id = ?3)
              WHERE tenant_id = ?2 AND destination_id = ?3 AND status = 'skipped'
-               AND reason = 'destination_changed'",
+               AND reason = 'destination_changed'
+               AND NOT EXISTS (SELECT 1 FROM deleted_destinations
+                               WHERE tenant_id = ?2 AND destination_id = ?3)",
         )?
         .execute(params![
             now.as_millis(),
