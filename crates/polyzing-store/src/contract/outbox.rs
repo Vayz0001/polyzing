@@ -370,8 +370,8 @@ fn body(suite: &Suite, row: &ClaimedDelivery) -> Result<Vec<u8>, ContractFailure
 /// Runs the outbox suite against `backend`: claims take due rows and expired leases only; a stale
 /// holder's writes are `Lost` and change nothing; a correction is not claimable while its firing is
 /// unfinished; `attempts` counts only `mark_sent`; `release_all_leases` makes leased rows due now;
-/// a digest closes once and an empty window yields no row; skipped rows re-queue; two-tenant
-/// isolation of every read.
+/// a digest closes once and an empty window yields no row; skipped rows re-queue, and
+/// `max_delivery_delay` counts from the replay; two-tenant isolation of every read.
 ///
 /// # Errors
 ///
@@ -2024,6 +2024,67 @@ where
         return Err(suite.failure("one row", format_args!("{claimed:?}")));
     };
     suite.eq("the same bytes", &before, &body(&suite, row)?)?;
+
+    suite.case("a replay counts max_delivery_delay from the replay");
+    let t8 = Target {
+        destination: DestinationId::new(T0),
+        ..ta
+    };
+    let committed_at = at(130_000);
+    let token = ClaimToken::new(committed_at);
+    let old = fire(&suite, &store, &t8, PUSH, committed_at, committed_at).await?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t8.destination, &token, committed_at, LEASE, max)
+            .await,
+    )?;
+    let queued: Vec<_> = claimed
+        .iter()
+        .map(|row| (row.id, row.created_at, row.queued_at))
+        .collect();
+    suite.eq(
+        "a committed row is queued at its commit",
+        &vec![(old.delivery, committed_at, committed_at)],
+        &queued,
+    )?;
+    lease_outcome(
+        &suite,
+        "skip",
+        LeaseOutcome::Applied,
+        store
+            .skip(
+                a,
+                old.delivery,
+                &token,
+                &SkipReason::DestinationChanged {
+                    current: GENERATION + 1,
+                },
+                at(130_001),
+            )
+            .await,
+    )?;
+    let replayed_at = at(130_000 + 2 * 86_400);
+    suite.ok(
+        "requeue_skipped",
+        store.requeue_skipped(a, t8.destination, replayed_at).await,
+    )?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t8.destination, &token, replayed_at, LEASE, max)
+            .await,
+    )?;
+    let queued: Vec<_> = claimed
+        .iter()
+        .map(|row| (row.id, row.created_at, row.queued_at))
+        .collect();
+    suite.eq(
+        "a replayed row is queued at its replay",
+        &vec![(old.delivery, committed_at, replayed_at)],
+        &queued,
+    )?;
+    complete_all(&suite, &store, a, &[old.delivery], &token, replayed_at).await?;
 
     Ok(suite.passed())
 }

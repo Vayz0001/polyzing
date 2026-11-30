@@ -251,7 +251,8 @@ async fn alerts_created<S: UsageStore>(
 /// Runs the alerts suite against `backend`: alerts are found by every fact key in one lookup;
 /// transitions read back in `seq` order with their `facts_json`; a finality change writes no
 /// transition; duplicates within a batch, across batches and after a reopen leave alerts,
-/// deliveries and usage unchanged; acknowledging is idempotent; two-tenant isolation of every read.
+/// deliveries and usage unchanged; acknowledging is idempotent; alert lookups carry their latest
+/// transition's facts; two-tenant isolation of every read.
 ///
 /// # Errors
 ///
@@ -845,6 +846,57 @@ where
         .map(|alert| alert.tenant)
         .collect();
     suite.eq("tenant of every alert", &vec![b, b], &theirs)?;
+
+    suite.case("alert lookups carry the facts of the latest transition");
+    let found = suite.ok(
+        "alerts_for_facts",
+        store.alerts_for_facts(std::slice::from_ref(&f1)).await,
+    )?;
+    let facts_of = |id| {
+        found
+            .iter()
+            .find(|found| found.id == id)
+            .map(|found| found.latest_facts.clone())
+    };
+    suite.eq(
+        "facts after the retraction",
+        &Some(next.facts.clone()),
+        &facts_of(fired.alert_id),
+    )?;
+    suite.eq(
+        "facts of an alert that only fired",
+        &Some(other_rule.facts.clone()),
+        &facts_of(other_rule.alert_id),
+    )?;
+    let updated_signal = transition(
+        a,
+        r1,
+        &s1,
+        nth(2),
+        TransitionKind::Updated,
+        at(60),
+        Severity::Critical,
+    );
+    commit(
+        &suite,
+        &store,
+        vec![BatchItem::Transition(new_transition(
+            a,
+            updated_signal.clone(),
+            Vec::new(),
+        ))],
+    )
+    .await?;
+    let latest = suite
+        .ok("open_signal_alerts", store.open_signal_alerts().await)?
+        .into_iter()
+        .find(|found| found.id == open.alert_id)
+        .map(|found| found.latest_facts);
+    suite.eq(
+        "open signal facts after an update",
+        &Some(updated_signal.facts),
+        &latest,
+    )?;
 
     Ok(suite.passed())
 }

@@ -1,6 +1,7 @@
 //! The delivery outbox on SQLite: the claim of A §7.2, fenced row updates and digest windows
-//! (the `deliveries` and `digests` tables of migration 0002, and `DeliveryQueue` on
-//! `SqliteStore`).
+//! (the `deliveries` and `digests` tables of migration 0002, `deliveries.replayed_at`,
+//! `deliveries.claim_sent_at`, `delivery_failure_streaks` and `deleted_destinations` of migration
+//! 0009, and `DeliveryQueue` on `SqliteStore`).
 //!
 //! Every fenced update matches the row's tenant, `status = 'leased'` and claim token, so a
 //! holder whose lease was reclaimed changes nothing. Claims skip a suspended tenant's rows
@@ -23,7 +24,8 @@ use polyzing_core::usage::UsageMetric;
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
     ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue, DeliveryStatus,
-    DigestClose, DigestMember, DueDigest, ExternalId, LeaseOutcome, NewDelivery, SkipReason,
+    DigestClose, DigestMember, DueDigest, ExternalId, FailureStreak, LeaseOutcome, NewDelivery,
+    SkipReason,
 };
 use polyzing_store::usage::UtcDay;
 use rusqlite::{OptionalExtension, Row, Transaction, named_params, params};
@@ -134,12 +136,18 @@ fn insert_delivery(tx: &Transaction<'_>, delivery: &NewDelivery) -> Result<(), T
         .optional()?
         .ok_or_else(|| col::invalid("a delivery row needs its transition committed first"))?;
     let mut columns = Outcome::of(&delivery.decision)?;
+    // The engine routed this batch before it saw the destination's deletion: the row is
+    // skipped, so nothing is queued or digested for the destination and no window opens again.
+    let deleted = destination_deleted(tx, parent.tenant, delivery.destination)?;
+    if deleted {
+        columns = Outcome::destination_off();
+    }
     // A later transition never overtakes an earlier one of its alert, and no window's members
     // straddle an unfinished row of their alert (the digest would wait for the row and the row
     // for the digest): while a window holding an earlier transition is still open, even past its
     // close time, a digested or sendable row of a later one joins that window.
     let earlier = match delivery.decision.outcome {
-        RouteOutcome::Digested { .. } | RouteOutcome::Pending(_) if parent.n > 1 => {
+        RouteOutcome::Digested { .. } | RouteOutcome::Pending(_) if parent.n > 1 && !deleted => {
             open_earlier_window(tx, &parent.alert, delivery.destination, parent.n)?
         }
         _ => None,
@@ -198,6 +206,16 @@ struct Outcome {
 }
 
 impl Outcome {
+    /// A row of a deleted destination: `skipped(destination_off)`.
+    fn destination_off() -> Self {
+        Self {
+            status: "skipped",
+            reason: Some(SkipReason::DestinationOff.as_str().to_owned()),
+            notify: None,
+            window: None,
+        }
+    }
+
     /// A member of `window` that follows an earlier transition of its alert there.
     fn correction(window: DigestWindow) -> Self {
         Self {
@@ -244,6 +262,22 @@ impl Outcome {
             },
         })
     }
+}
+
+/// Whether the tenant deleted `destination` (`finalize_deleted_destination`).
+fn destination_deleted(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    destination: DestinationId,
+) -> rusqlite::Result<bool> {
+    tx.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM deleted_destinations
+                        WHERE tenant_id = ?1 AND destination_id = ?2)",
+    )?
+    .query_row(
+        params![tenant_key(tenant), destination.as_uuid().as_bytes()],
+        |row| row.get(0),
+    )
 }
 
 /// The columns [`status`] decodes, in order, aliased `d` for `deliveries`.
@@ -365,16 +399,25 @@ fn join_window(
 }
 
 /// The columns `load_claimed` selects: the row, then [`TRANSITION_COLUMNS`] (null for a digest
-/// row), then the committed event's payload.
+/// row), then the committed event's payload, when the row was last queued, and the failure streak
+/// of a webhook row's destination generation while that is the destination's current one.
 fn claimed_columns() -> String {
     format!(
         "SELECT d.tenant_id, d.id, d.destination_id, d.destination_generation, d.render_spec,
              d.notify, d.attempts, d.created_at, d.lease_until, d.digest_id, d.transition_id,
-             {TRANSITION_COLUMNS}, coalesce(e.payload_json, pe.payload_json)
+             {TRANSITION_COLUMNS}, coalesce(e.payload_json, pe.payload_json),
+             coalesce(d.replayed_at, d.created_at), s.since, s.failures
          FROM deliveries d LEFT JOIN alert_transitions t ON t.id = d.transition_id
              LEFT JOIN alerts a ON a.id = t.alert_id
              LEFT JOIN events e ON e.id = t.event_id
-             LEFT JOIN public_events pe ON pe.id = t.event_id"
+             LEFT JOIN public_events pe ON pe.id = t.event_id
+             LEFT JOIN destinations cfg ON cfg.tenant_id = d.tenant_id
+                 AND cfg.id = d.destination_id
+             LEFT JOIN delivery_failure_streaks s ON s.tenant_id = d.tenant_id
+                 AND s.destination_id = d.destination_id
+                 AND s.generation = d.destination_generation
+                 AND cfg.config_generation = d.destination_generation
+                 AND d.destination_kind = 'webhook'"
     )
 }
 
@@ -388,6 +431,8 @@ struct Head {
     notify: Notify,
     attempts: u32,
     created_at: UtcMillis,
+    queued_at: UtcMillis,
+    failure_streak: Option<FailureStreak>,
     lease_until: UtcMillis,
     event: Option<serde_json::Value>,
     transition: Option<AlertTransition>,
@@ -405,6 +450,8 @@ impl Head {
             notify: self.notify,
             attempts: self.attempts,
             created_at: self.created_at,
+            queued_at: self.queued_at,
+            failure_streak: self.failure_streak,
             lease_until: self.lease_until,
             event: self.event,
             content,
@@ -444,6 +491,14 @@ fn load_claimed(tx: &Transaction<'_>, ids: &[[u8; 16]]) -> rusqlite::Result<Vec<
                     serde_json::from_str(&text).map_err(|error| col::undecodable(21, error))
                 })
                 .transpose()?,
+            queued_at: col::millis(row, 22)?,
+            failure_streak: match (
+                col::opt_millis(row, 23)?,
+                col::opt_int::<u32>(row, 24)?.and_then(NonZeroU32::new),
+            ) {
+                (Some(since), Some(failures)) => Some(FailureStreak { since, failures }),
+                _ => None,
+            },
             transition,
             digest,
         })
@@ -547,7 +602,7 @@ fn claim(
     let ids: Vec<[u8; 16]> = tx
         .prepare_cached(&format!(
             "UPDATE deliveries SET status = 'leased', claim_token = :token, lease_until = :until,
-                 next_attempt_at = NULL
+                 next_attempt_at = NULL, claim_sent_at = NULL
              WHERE id IN (SELECT d.id FROM deliveries d WHERE {CLAIMABLE}
                           ORDER BY d.priority, d.seq, d.id LIMIT :max)
              RETURNING id"
@@ -567,8 +622,17 @@ fn claim(
     load_claimed(tx, &ids)
 }
 
+/// A row a fenced update applied to, as the update left it.
+struct Fenced {
+    kind: DestinationKind,
+    destination: [u8; 16],
+    generation: i64,
+    /// When a request was last sent (`mark_sent`) under the row's current claim, if one was.
+    sent_at: Option<i64>,
+}
+
 /// One fenced update: `set` applies to the tenant's row `delivery` only while `token` holds its
-/// lease (and `extra` holds). Returns the row's destination kind when it applied.
+/// lease (and `extra` holds). Returns the row when it applied.
 fn fenced(
     tx: &Transaction<'_>,
     set: &str,
@@ -577,11 +641,11 @@ fn fenced(
     delivery: DeliveryId,
     token: &ClaimToken,
     values: &[(&str, &dyn rusqlite::ToSql)],
-) -> rusqlite::Result<Option<DestinationKind>> {
+) -> rusqlite::Result<Option<Fenced>> {
     let sql = format!(
         "UPDATE deliveries SET {set}
          WHERE id = :id AND tenant_id = :tenant AND status = 'leased' AND claim_token = :token{extra}
-         RETURNING destination_kind"
+         RETURNING destination_kind, destination_id, destination_generation, claim_sent_at"
     );
     let id = delivery.as_uuid();
     let tenant = tenant_key(tenant);
@@ -593,7 +657,12 @@ fn fenced(
     params.extend_from_slice(values);
     tx.prepare_cached(&sql)?
         .query_row(params.as_slice(), |row| {
-            col::name_of(row, 0, &DESTINATION_KINDS, col::destination_kind_name)
+            Ok(Fenced {
+                kind: col::name_of(row, 0, &DESTINATION_KINDS, col::destination_kind_name)?,
+                destination: row.get(1)?,
+                generation: row.get(2)?,
+                sent_at: row.get(3)?,
+            })
         })
         .optional()
 }
@@ -602,7 +671,7 @@ fn fenced(
 /// applied.
 fn counted(
     tx: &Transaction<'_>,
-    applied: Option<DestinationKind>,
+    applied: Option<&Fenced>,
     tenant: TenantId,
     metric: Option<UsageMetric>,
     now: UtcMillis,
@@ -616,8 +685,121 @@ fn counted(
     Ok(LeaseOutcome::Applied)
 }
 
+/// What an attempt came to, for the webhook failure streak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    Accepted,
+    Failed,
+}
+
+impl Attempt {
+    /// A failed attempt, unless `error` is a render failure: a bug of ours that reached no
+    /// receiver, so it says nothing about the destination.
+    fn failed(error: &DeliveryError) -> Option<Self> {
+        (*error != DeliveryError::Render).then_some(Self::Failed)
+    }
+}
+
+/// Extends or resets the failure streak of the webhook destination of the row a fenced update
+/// `applied` to with `attempt` (A §7.3). Only a request sent under the claim being finalized is
+/// an attempt, so a reclaimed row's outcome without a new `mark_sent` changes nothing. Only an
+/// outcome at the destination's current `config_generation` is recorded: the first one at a newer
+/// generation starts the streak over, and one at an older generation, or for a destination that
+/// no longer exists, changes nothing. The streak starts when its first failed request was sent.
+fn record_attempt(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    applied: Option<&Fenced>,
+    attempt: Option<Attempt>,
+) -> rusqlite::Result<()> {
+    let (Some(row), Some(attempt)) = (applied, attempt) else {
+        return Ok(());
+    };
+    let (DestinationKind::Webhook, Some(sent_at)) = (row.kind, row.sent_at) else {
+        return Ok(());
+    };
+    let (failures, since) = match attempt {
+        Attempt::Accepted => (0, None),
+        Attempt::Failed => (1, Some(sent_at)),
+    };
+    tx.prepare_cached(
+        "INSERT INTO delivery_failure_streaks (tenant_id, destination_id, generation, failures,
+             since)
+         SELECT tenant_id, id, config_generation, ?4, ?5 FROM destinations
+         WHERE tenant_id = ?1 AND id = ?2 AND config_generation = ?3
+         ON CONFLICT (tenant_id, destination_id) DO UPDATE SET
+             failures = CASE WHEN excluded.generation > generation OR excluded.failures = 0
+                             THEN excluded.failures ELSE failures + 1 END,
+             since = CASE WHEN excluded.generation > generation OR excluded.failures = 0
+                          THEN excluded.since ELSE coalesce(min(since, excluded.since), excluded.since)
+                     END,
+             generation = excluded.generation
+         WHERE excluded.generation >= generation",
+    )?
+    .execute(params![
+        tenant_key(tenant),
+        row.destination,
+        row.generation,
+        failures,
+        since
+    ])?;
+    Ok(())
+}
+
 /// The statement releasing a lease, shared by every final or retry update.
 const RELEASE: &str = "claim_token = NULL, lease_until = NULL";
+
+/// Finalizes what the tenant's `destination` still had queued, in the transaction that deletes it
+/// (A §7.1): its unfinished rows (pending, leased or retrying, a closed window's digest row
+/// included) and the members of its open digest windows become `skipped(destination_off)`, its
+/// open windows are removed, so no close of one makes a new row, and its failure streak is
+/// forgotten. Closed windows and their members stay as they were. The deletion is recorded, so a
+/// batch the engine routed before it saw it commits its rows for the destination as
+/// `skipped(destination_off)` and a replay requeues nothing.
+///
+/// Every outstanding lease on its rows is invalidated: a holder's fenced writes return `Lost`, so
+/// it starts no new request; a request already in flight cannot be recalled.
+///
+/// # Errors
+///
+/// Any SQLite failure.
+pub(crate) fn finalize_deleted_destination(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    destination: DestinationId,
+    now: UtcMillis,
+) -> rusqlite::Result<()> {
+    let tenant = tenant_key(tenant);
+    let destination = *destination.as_uuid().as_bytes();
+    let off = SkipReason::DestinationOff.as_str();
+    tx.prepare_cached(
+        "INSERT INTO deleted_destinations (tenant_id, destination_id, deleted_at)
+         VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+    )?
+    .execute(params![tenant, destination, now.as_millis()])?;
+    tx.prepare_cached(&format!(
+        "UPDATE deliveries SET status = 'skipped', reason = ?3, next_attempt_at = NULL, {RELEASE}
+         WHERE tenant_id = ?1 AND destination_id = ?2
+           AND status IN ('pending', 'leased', 'retrying')"
+    ))?
+    .execute(params![tenant, destination, off])?;
+    tx.prepare_cached(
+        "UPDATE deliveries SET status = 'skipped', reason = ?3, digest_id = NULL
+         WHERE tenant_id = ?1 AND destination_id = ?2 AND status = 'digested'
+           AND digest_id IN (SELECT id FROM digests
+                             WHERE tenant_id = ?1 AND destination_id = ?2 AND closed_at IS NULL)",
+    )?
+    .execute(params![tenant, destination, off])?;
+    tx.prepare_cached(
+        "DELETE FROM digests WHERE tenant_id = ?1 AND destination_id = ?2 AND closed_at IS NULL",
+    )?
+    .execute(params![tenant, destination])?;
+    tx.prepare_cached(
+        "DELETE FROM delivery_failure_streaks WHERE tenant_id = ?1 AND destination_id = ?2",
+    )?
+    .execute(params![tenant, destination])?;
+    Ok(())
+}
 
 /// Closes the tenant's window `digest` as the closer decided (`DeliveryQueue::close_digest`).
 ///
@@ -813,6 +995,8 @@ fn exclude(
 /// committed with or an actor reported when it skipped one. U12's destinations table is not read
 /// here, so a destination edited again after its last commit and skip is sent at the older
 /// generation and skipped again at send, never sent to a config the replay did not cover.
+/// `max_delivery_delay` counts from `now` for them (`replayed_at`). A deleted destination's rows
+/// stay skipped.
 fn requeue_skipped(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -821,13 +1005,15 @@ fn requeue_skipped(
 ) -> rusqlite::Result<u64> {
     let requeued = tx
         .prepare_cached(
-            "UPDATE deliveries SET status = 'pending', next_attempt_at = ?1, reason = NULL,
-                 skipped_generation = NULL, notify = coalesce(notify, 'push'),
+            "UPDATE deliveries SET status = 'pending', next_attempt_at = ?1, replayed_at = ?1,
+                 reason = NULL, skipped_generation = NULL, notify = coalesce(notify, 'push'),
                  destination_generation = (
                      SELECT max(max(destination_generation), coalesce(max(skipped_generation), 0))
                      FROM deliveries WHERE tenant_id = ?2 AND destination_id = ?3)
              WHERE tenant_id = ?2 AND destination_id = ?3 AND status = 'skipped'
-               AND reason = 'destination_changed'",
+               AND reason = 'destination_changed'
+               AND NOT EXISTS (SELECT 1 FROM deleted_destinations
+                               WHERE tenant_id = ?2 AND destination_id = ?3)",
         )?
         .execute(params![
             now.as_millis(),
@@ -890,16 +1076,18 @@ impl DeliveryQueue for SqliteStore {
             let now_ms = now.as_millis();
             let applied = fenced(
                 tx,
-                "attempts = attempts + 1, last_attempt_at = :now",
+                "attempts = attempts + 1, last_attempt_at = :now, claim_sent_at = :now",
                 " AND lease_until > :now",
                 tenant,
                 delivery,
                 &token,
                 &[(":now", &now_ms)],
             )?;
-            let metric =
-                (applied == Some(DestinationKind::Webhook)).then_some(UsageMetric::WebhookAttempts);
-            counted(tx, applied, tenant, metric, now)
+            let webhook = applied
+                .as_ref()
+                .is_some_and(|row| row.kind == DestinationKind::Webhook);
+            let metric = webhook.then_some(UsageMetric::WebhookAttempts);
+            counted(tx, applied.as_ref(), tenant, metric, now)
         })
         .await
     }
@@ -924,7 +1112,14 @@ impl DeliveryQueue for SqliteStore {
                 &token,
                 &[(":external", &external)],
             )?;
-            counted(tx, applied, tenant, Some(UsageMetric::DeliveriesOk), now)
+            record_attempt(tx, tenant, applied.as_ref(), Some(Attempt::Accepted))?;
+            counted(
+                tx,
+                applied.as_ref(),
+                tenant,
+                Some(UsageMetric::DeliveriesOk),
+                now,
+            )
         })
         .await
     }
@@ -938,6 +1133,7 @@ impl DeliveryQueue for SqliteStore {
         error: &DeliveryError,
     ) -> StoreResult<LeaseOutcome> {
         let token = token.clone();
+        let attempt = Attempt::failed(error);
         let error = error.to_string();
         self.fence(move |tx| {
             let at = at.as_millis();
@@ -950,6 +1146,7 @@ impl DeliveryQueue for SqliteStore {
                 &token,
                 &[(":at", &at), (":error", &error)],
             )?;
+            record_attempt(tx, tenant, applied.as_ref(), attempt)?;
             Ok(if applied.is_some() {
                 LeaseOutcome::Applied
             } else {
@@ -968,6 +1165,7 @@ impl DeliveryQueue for SqliteStore {
         now: UtcMillis,
     ) -> StoreResult<LeaseOutcome> {
         let token = token.clone();
+        let attempt = Attempt::failed(error);
         let error = error.to_string();
         self.fence(move |tx| {
             let applied = fenced(
@@ -979,9 +1177,10 @@ impl DeliveryQueue for SqliteStore {
                 &token,
                 &[(":error", &error)],
             )?;
+            record_attempt(tx, tenant, applied.as_ref(), attempt)?;
             counted(
                 tx,
-                applied,
+                applied.as_ref(),
                 tenant,
                 Some(UsageMetric::DeliveriesFailed),
                 now,
@@ -1010,7 +1209,7 @@ impl DeliveryQueue for SqliteStore {
             )?;
             counted(
                 tx,
-                applied,
+                applied.as_ref(),
                 tenant,
                 Some(UsageMetric::DeliveriesFailed),
                 now,
@@ -1046,7 +1245,7 @@ impl DeliveryQueue for SqliteStore {
                 &token,
                 &[(":reason", &name), (":seen", &seen)],
             )?;
-            counted(tx, applied, tenant, None, now)
+            counted(tx, applied.as_ref(), tenant, None, now)
         })
         .await
     }

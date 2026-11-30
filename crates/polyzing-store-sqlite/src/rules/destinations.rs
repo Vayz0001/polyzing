@@ -21,6 +21,7 @@ use super::{
     Fail, bump, control, count, found, invalid, json_at, millis_at, on_foreign_key, opt_json_at,
     opt_parsed_at, opt_uuid_at, parsed_at, to_json, u64_at, uuid_at, uuid_key,
 };
+use crate::outbox::finalize_deleted_destination;
 use crate::store::SqliteStore;
 use crate::tenancy::tenant_key;
 
@@ -336,7 +337,7 @@ impl DestinationStore for SqliteStore {
         &self,
         tenant: TenantId,
         id: DestinationId,
-        _now: UtcMillis,
+        now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
@@ -344,6 +345,9 @@ impl DestinationStore for SqliteStore {
                 "DELETE FROM destinations WHERE tenant_id = ?1 AND id = ?2",
                 (tenant_key(tenant), uuid_key(id.as_uuid())),
             )?)?;
+            // In the same transaction: it invalidates every outstanding lease on the destination's
+            // rows, so no new request starts; a request already in flight cannot be recalled.
+            finalize_deleted_destination(tx, tenant, id, now)?;
             Ok(revision)
         })
         .await

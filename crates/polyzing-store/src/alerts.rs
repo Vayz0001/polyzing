@@ -13,6 +13,7 @@ use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::ids::{AlertId, DestinationId, EventId, RuleId, RuleVersion, Seq, TenantId};
 use polyzing_core::rules::policy::DigestWindow;
 use polyzing_core::severity::Severity;
+use serde_json::{Map, Value};
 
 use crate::error::StoreResult;
 use crate::outbox::{DeliveryRecord, DeliveryStatus, NewDelivery};
@@ -125,8 +126,8 @@ impl AlertState {
 }
 
 /// An existing alert found for a fact key: tenant, rule and version, fact revision, content
-/// hash, finality, whether it is open or retracted, and the destinations and outcomes of its
-/// firing, which corrections follow (A §6.7 step 3, §7.1).
+/// hash, finality, whether it is open or retracted, the facts of its latest transition, and the
+/// destinations and outcomes of its firing, which corrections follow (A §6.7 step 3, §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlertMatch {
     /// The tenant.
@@ -153,6 +154,9 @@ pub struct AlertMatch {
     pub origin: AlertOrigin,
     /// The number of its latest transition; the next one is `last_n + 1`.
     pub last_n: NonZeroU32,
+    /// The facts of its latest transition (`last_n`) as committed, such as a retraction's, read
+    /// on the same connection as the rest of the match.
+    pub latest_facts: Map<String, Value>,
     /// Its firing.
     pub firing: Firing,
 }
@@ -277,8 +281,8 @@ pub struct FloodTrip {
 /// Reads of alerts, and acknowledgement.
 pub trait AlertStore: Send + Sync {
     /// Every alert on any of `keys`, across tenants, in one query on the engine's reader
-    /// (A §6.7 step 3). Alerts are found by fact key, not through current candidates, so a
-    /// revision below every threshold still reaches them.
+    /// (A §6.7 step 3), each with its latest transition's facts. Alerts are found by fact key, not
+    /// through current candidates, so a revision below every threshold still reaches them.
     fn alerts_for_facts(
         &self,
         keys: &[FactKey],

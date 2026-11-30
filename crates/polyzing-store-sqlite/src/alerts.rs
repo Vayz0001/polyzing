@@ -292,9 +292,12 @@ fn filter_alerts(query: &mut Query, filter: &AlertFilter, severity_column: &str)
 
 const MATCH_COLUMNS: &str = "a.tenant_id, a.id, a.rule_id, a.rule_version, a.fact_key, \
     a.fact_revision, a.content_hash, a.finality, a.severity, a.state, a.origin, \
-    a.flood_destination_id, a.flood_latched, a.last_n, f.rule_version, f.severity, f.at";
+    a.flood_destination_id, a.flood_latched, a.last_n, f.rule_version, f.severity, f.at, \
+    l.facts_json";
 
-const MATCH_FROM: &str = "FROM alerts a JOIN alert_transitions f ON f.alert_id = a.id AND f.n = 1";
+/// An alert with its firing `f` and its latest transition `l`.
+const MATCH_FROM: &str = "FROM alerts a JOIN alert_transitions f ON f.alert_id = a.id AND f.n = 1 \
+    JOIN alert_transitions l ON l.alert_id = a.id AND l.n = a.last_n";
 
 /// A row of `MATCH_COLUMNS`, its firing's deliveries still to be added.
 fn alert_match(row: &Row<'_>) -> rusqlite::Result<AlertMatch> {
@@ -311,6 +314,7 @@ fn alert_match(row: &Row<'_>) -> rusqlite::Result<AlertMatch> {
         state: col::name_of(row, 9, &STATES, state_name)?,
         origin: origin(row, 10)?,
         last_n: col::nonzero(row, 13)?,
+        latest_facts: col::object(row, 17)?,
         firing: Firing {
             rule_version: col::rule_version(row, 14)?,
             severity: col::parsed(row, 15)?,
