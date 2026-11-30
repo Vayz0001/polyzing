@@ -3,7 +3,9 @@
 //!
 //! - [`PasswordHash`]: argon2id (m = 19,456 KiB, t = 2, p = 1) in PHC string form (A §9).
 //! - [`MasterKey`]: the instance's 32-byte root secret. HKDF-SHA256 derives from it the
-//!   [`SecretCipher`] key and the [`ApiKeyPepper`] (A §13).
+//!   [`SecretCipher`] key and the [`ApiKeyPepper`] (A §13), either as ready types or as 32-byte
+//!   subkeys that [`SecretCipher::from_bytes`] and [`ApiKeyPepper::from_bytes`] turn into the
+//!   same types later.
 //! - [`SecretCipher`]: ChaCha20-Poly1305 with a random nonce, sealing destination secrets into
 //!   a versioned [`SealedSecret`] bound to its row by a [`SealContext`].
 //! - [`ApiKey`]: `pzk_<key id>_<secret>` connector keys, stored as an [`ApiKeyMac`] (A §8.3).
@@ -33,7 +35,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::{aead, digest, hkdf, hmac};
-use secrecy::{ExposeSecret as _, SecretBox, SecretSlice, SecretString};
+use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox, SecretSlice, SecretString};
 use zeroize::Zeroizing;
 
 use crate::ids::{ApiKeyId, DestinationId, TenantId};
@@ -67,7 +69,7 @@ pub enum CryptoError {
     /// argon2 could not run, typically because it could not allocate its memory.
     #[error("password hashing failed")]
     PasswordHashing,
-    /// HKDF could not derive a subkey.
+    /// HKDF could not derive a subkey, or ring refused a subkey's bytes as a key.
     #[error("key derivation failed")]
     KeyDerivation,
     /// ChaCha20-Poly1305 refused the plaintext as too long.
@@ -371,36 +373,72 @@ impl MasterKey {
         self.0.expose_secret()
     }
 
-    /// The cipher for destination secrets.
+    /// The cipher for destination secrets: [`SecretCipher::from_bytes`] of
+    /// [`secret_cipher_subkey`](Self::secret_cipher_subkey).
     ///
     /// # Errors
     ///
     /// [`CryptoError::KeyDerivation`] when HKDF fails, which it cannot for this key length.
     pub fn secret_cipher(&self) -> Result<SecretCipher, CryptoError> {
-        let prk = self.prk();
-        let okm = prk
-            .expand(&[SECRET_CIPHER_LABEL], &aead::CHACHA20_POLY1305)
-            .map_err(|_| CryptoError::KeyDerivation)?;
-        Ok(SecretCipher {
-            key: aead::LessSafeKey::new(aead::UnboundKey::from(okm)),
-        })
+        SecretCipher::from_bytes(&self.secret_cipher_subkey()?)
     }
 
-    /// The pepper API key secrets are MAC'd with.
+    /// The pepper API key secrets are MAC'd with: [`ApiKeyPepper::from_bytes`] of
+    /// [`api_key_pepper_subkey`](Self::api_key_pepper_subkey).
     ///
     /// # Errors
     ///
     /// [`CryptoError::KeyDerivation`] when HKDF fails, which it cannot for this key length.
     pub fn api_key_pepper(&self) -> Result<ApiKeyPepper, CryptoError> {
-        let prk = self.prk();
-        let okm = prk
-            .expand(&[API_KEY_PEPPER_LABEL], hmac::HMAC_SHA256)
-            .map_err(|_| CryptoError::KeyDerivation)?;
-        Ok(ApiKeyPepper(hmac::Key::from(okm)))
+        Ok(ApiKeyPepper::from_bytes(&self.api_key_pepper_subkey()?))
     }
 
-    fn prk(&self) -> hkdf::Prk {
-        hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(self.0.expose_secret())
+    /// The 32 bytes of the [`SecretCipher`] key: HKDF-SHA256 of this key, no salt, label
+    /// `polyzing/v1/secret-cipher`. For a process that holds subkeys rather than the master key;
+    /// [`SecretCipher::from_bytes`] turns them into the cipher [`secret_cipher`](Self::secret_cipher)
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::KeyDerivation`] when HKDF fails, which it cannot for this key length.
+    pub fn secret_cipher_subkey(&self) -> Result<SecretBox<[u8; KEY_LEN]>, CryptoError> {
+        self.subkey(SECRET_CIPHER_LABEL)
+    }
+
+    /// The 32 bytes of the [`ApiKeyPepper`]: HKDF-SHA256 of this key, no salt, label
+    /// `polyzing/v1/api-key-pepper`. For a process that holds subkeys rather than the master
+    /// key; [`ApiKeyPepper::from_bytes`] turns them into the pepper
+    /// [`api_key_pepper`](Self::api_key_pepper) returns.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::KeyDerivation`] when HKDF fails, which it cannot for this key length.
+    pub fn api_key_pepper_subkey(&self) -> Result<SecretBox<[u8; KEY_LEN]>, CryptoError> {
+        self.subkey(API_KEY_PEPPER_LABEL)
+    }
+
+    /// HKDF-SHA256 expansion of this key under `label`, written straight into a secret box.
+    fn subkey(&self, label: &'static [u8]) -> Result<SecretBox<[u8; KEY_LEN]>, CryptoError> {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(self.0.expose_secret());
+        let info = [label];
+        let okm = prk
+            .expand(&info, SubkeyLen)
+            .map_err(|_| CryptoError::KeyDerivation)?;
+        let mut subkey = SecretBox::new(Box::new([0u8; KEY_LEN]));
+        okm.fill(subkey.expose_secret_mut())
+            .map_err(|_| CryptoError::KeyDerivation)?;
+        Ok(subkey)
+    }
+}
+
+/// The HKDF output length of every subkey. HKDF's output does not depend on the length asked
+/// for beyond truncation, so 32 bytes here equal what ring derives for a ChaCha20-Poly1305 key
+/// or an HMAC-SHA256 key directly.
+struct SubkeyLen;
+
+impl hkdf::KeyType for SubkeyLen {
+    fn len(&self) -> usize {
+        KEY_LEN
     }
 }
 
@@ -453,6 +491,20 @@ pub struct SecretCipher {
 }
 
 impl SecretCipher {
+    /// The cipher keyed by `subkey`, the bytes [`MasterKey::secret_cipher_subkey`] derives.
+    /// The result seals and opens exactly as [`MasterKey::secret_cipher`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::KeyDerivation`] when ring refuses the key, which it cannot for 32 bytes.
+    pub fn from_bytes(subkey: &SecretBox<[u8; KEY_LEN]>) -> Result<Self, CryptoError> {
+        let key = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, subkey.expose_secret())
+            .map_err(|_| CryptoError::KeyDerivation)?;
+        Ok(Self {
+            key: aead::LessSafeKey::new(key),
+        })
+    }
+
     /// Seals `plaintext` for the row `context` into `01 || nonce || ciphertext || tag`,
     /// authenticating the version byte and the context as associated data.
     ///
@@ -562,6 +614,15 @@ impl fmt::Debug for SealedSecret {
 /// The HMAC-SHA256 key API key secrets are MAC'd with, derived from the [`MasterKey`]. A
 /// database leak alone does not let anyone test guesses against stored MACs.
 pub struct ApiKeyPepper(hmac::Key);
+
+impl ApiKeyPepper {
+    /// The pepper keyed by `subkey`, the bytes [`MasterKey::api_key_pepper_subkey`] derives.
+    /// The result MACs exactly as [`MasterKey::api_key_pepper`] does.
+    #[must_use]
+    pub fn from_bytes(subkey: &SecretBox<[u8; KEY_LEN]>) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, subkey.expose_secret()))
+    }
+}
 
 impl fmt::Debug for ApiKeyPepper {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
