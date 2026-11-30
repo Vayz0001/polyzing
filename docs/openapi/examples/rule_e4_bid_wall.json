@@ -1,0 +1,30 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "T bid wall building",
+  "trigger": {
+    "kind": "book.depth_change",
+    "tokens": {
+      "ids": [
+        "71321045679252212594626385532706912750332728571942532289631379312455583992563"
+      ]
+    },
+    "side": "bid",
+    "band": {
+      "from": "best",
+      "width": "0.02"
+    },
+    "direction": "grow",
+    "delta_usd": "20000",
+    "window": "10s"
+  },
+  "frequency": {
+    "mode": "cooldown",
+    "window": "2m"
+  },
+  "severity": "warn",
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001"
+    }
+  ]
+}

@@ -1,1 +1,9 @@
-{"stub":"U07"}
+{
+  "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "market_end_date": "2025-12-02T00:00:00.000Z",
+  "market_question": "Will it rain in Lisbon on 1 December?",
+  "market_tags": [
+    "weather",
+    "europe"
+  ]
+}

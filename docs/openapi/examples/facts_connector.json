@@ -1,1 +1,22 @@
-{"stub":"U07"}
+{
+  "amounts": {
+    "notional": "12000.000000"
+  },
+  "body": null,
+  "kind": "app.fill",
+  "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "market_end_date": null,
+  "market_outcome": null,
+  "market_question": null,
+  "market_tags": null,
+  "occurred_at": "2025-11-30T11:59:58.250Z",
+  "severity": "warn",
+  "source": "src_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "tags": [
+    "prod"
+  ],
+  "title": "Filled 12,000 YES",
+  "token": null,
+  "url": "https://app.example.com/fills/42",
+  "wallet": "0x1111111111111111111111111111111111111111"
+}

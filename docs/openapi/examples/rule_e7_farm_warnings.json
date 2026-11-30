@@ -1,0 +1,34 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "Farm warnings",
+  "trigger": {
+    "kind": "connector",
+    "sources": {
+      "ids": [
+        "src_0190f0e4b9a87c3d8e2f1a2b3c4d0012"
+      ]
+    },
+    "event_kinds": [
+      "polyfarmer.*"
+    ]
+  },
+  "where": {
+    "field": "event.severity",
+    "op": "gte",
+    "value": "warn"
+  },
+  "severity": "from_event",
+  "frequency": {
+    "mode": "cooldown",
+    "window": "10m",
+    "group_by": [
+      "event.kind",
+      "market"
+    ]
+  },
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001"
+    }
+  ]
+}

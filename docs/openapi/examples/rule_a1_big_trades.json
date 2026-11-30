@@ -1,0 +1,53 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "Big trades in M",
+  "trigger": {
+    "kind": "trade",
+    "markets": {
+      "ids": [
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ]
+    },
+    "role": "taker"
+  },
+  "where": {
+    "field": "trade.notional_usd",
+    "op": "gt",
+    "value": "50000"
+  },
+  "severity": {
+    "default": "info",
+    "tiers": [
+      {
+        "when": {
+          "field": "trade.notional_usd",
+          "op": "gt",
+          "value": "1000000"
+        },
+        "level": "critical"
+      }
+    ]
+  },
+  "frequency": {
+    "mode": "cooldown",
+    "window": "5m",
+    "group_by": [
+      "wallet"
+    ]
+  },
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001",
+      "silent_below": "critical",
+      "format": {
+        "style": "compact"
+      },
+      "mention": {
+        "roles": [
+          "123456789012345678"
+        ],
+        "min_severity": "critical"
+      }
+    }
+  ]
+}

@@ -1,1 +1,8 @@
-{"stub":"U07"}
+{
+  "details": {
+    "destination_id": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f"
+  },
+  "kind": "system.destination_disabled",
+  "severity": "warn",
+  "title": "Destination disabled after repeated failures"
+}
