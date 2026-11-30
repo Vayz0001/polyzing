@@ -407,11 +407,13 @@ enum Outcome {
     /// The receiver answered 429: the row waits for its time, which is neither a failure of the
     /// destination nor one of the row's tries.
     RateLimited,
-    /// The request failed and the row retries or failed for good: one more failure of the
-    /// destination.
-    Failed(DeliveryError),
+    /// The request failed at `at` and the row retries or failed for good: one more failure of
+    /// the destination, counted at the time it happened however late the actor gets to it.
+    Failed { error: DeliveryError, at: UtcMillis },
     /// The receiver refused the destination itself, such as Discord's 401, 403 or 404.
     Refused(DeliveryError),
+    /// The row reached its expiry before its request could start, and expired unsent.
+    Expired,
     /// Nothing about the destination: no request went out, the row could not be rendered, or
     /// another holder took the row before its outcome was recorded.
     Uncounted,
@@ -612,6 +614,8 @@ where
                 .store
                 .destination(self.tenant, self.destination)
                 .await?;
+            // Read after the store answered, which may have been late.
+            let now = self.shared.clock.now();
             if self.disabled
                 && destination
                     .as_ref()
@@ -649,6 +653,7 @@ where
                             store: self.store.clone(),
                             clock: Arc::clone(&self.shared.clock),
                             sender: Arc::clone(&self.sender),
+                            stops: self.stops.clone(),
                             policy: self.policy,
                             rate_limited: self.limited.remove(&row.id).unwrap_or(0),
                             row,
@@ -678,18 +683,21 @@ where
         if let Some(limited) = attempt.rate_limited.filter(|limited| *limited > 0) {
             self.limited.insert(attempt.delivery, limited);
         }
-        let now = self.shared.clock.now();
         match attempt.outcome {
             Outcome::Accepted => self.streak.succeeded(),
             Outcome::RateLimited | Outcome::Uncounted => {}
-            Outcome::Failed(error) => {
+            Outcome::Expired => {
+                self.expired.add();
+                metrics::counter!("deliveries_expired_total").increment(1);
+            }
+            Outcome::Failed { error, at } => {
                 if self.streak_generation != Some(attempt.generation) {
                     self.streak = FailureStreak::default();
                     self.streak_generation = Some(attempt.generation);
                 }
-                self.streak.failed(now);
+                self.streak.failed(at);
                 if let Some(limit) = self.policy.disable_after
-                    && self.streak.reached(limit, now)
+                    && self.streak.reached(limit, at)
                 {
                     let failures = self.streak.failures();
                     return self
@@ -847,6 +855,8 @@ struct Request<S> {
     store: S,
     clock: Arc<dyn Clock>,
     sender: Arc<dyn Sender>,
+    /// A stop keeps a request that has not gone out from starting.
+    stops: Stops,
     policy: KindPolicy,
     /// The row's 429s so far, which use none of its tries.
     rate_limited: u32,
@@ -865,8 +875,9 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         }
     }
 
-    /// Checks the destination as it stands, makes sure the lease outlasts the request, records
-    /// the attempt, sends the row once and records what came of it (A §7.2, §7.3).
+    /// Checks the destination as it stands and the row's expiry, makes sure the lease outlasts
+    /// the request, records the attempt, sends the row once and records what came of it
+    /// (A §7.2, §7.3).
     async fn outcome(&self) -> (Outcome, Option<u32>) {
         let (tenant, id, token) = (self.row.tenant, self.row.id, &self.token);
         let again = Some(self.rate_limited);
@@ -889,8 +900,15 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                 };
             }
         };
-        let mut lease_until = self.row.lease_until;
         let now = self.clock.now();
+        if self.policy.is_expired(self.row.created_at, now) {
+            return match self.store.expire(tenant, id, token, now).await {
+                Ok(LeaseOutcome::Applied) => (Outcome::Expired, None),
+                Ok(LeaseOutcome::Lost) => (Outcome::Uncounted, None),
+                Err(error) => (Outcome::Store(error), again),
+            };
+        }
+        let mut lease_until = self.row.lease_until;
         if lease_until.saturating_duration_since(now) < SEND_LIMIT + LEASE_MARGIN {
             let until = now.saturating_add(LEASE);
             match self.store.renew(tenant, id, token, until).await {
@@ -898,6 +916,10 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                 Ok(LeaseOutcome::Lost) => return (Outcome::Uncounted, None),
                 Err(error) => return (Outcome::Store(error), again),
             }
+        }
+        // A stop admits no more work: a request not yet recorded gives its row back uncounted.
+        if self.stops.is_stopped() {
+            return (self.release().await, again);
         }
         match self
             .store
@@ -911,13 +933,11 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         // Read after the writer answered, which may have been late.
         let started = self.clock.now();
         let cutoff = lease_until.saturating_sub(LEASE_MARGIN);
-        if cutoff <= started {
-            // Too little lease is left for a request: give the row back unsent. `attempts`
-            // counts this one although no request went out.
-            return match self.store.renew(tenant, id, token, started).await {
-                Ok(_) => (Outcome::Uncounted, again),
-                Err(error) => (Outcome::Store(error), again),
-            };
+        if cutoff <= started || self.stops.is_stopped() {
+            // Too little lease is left for a request, or a stop came while the attempt was
+            // recorded: give the row back unsent. `attempts` counts this one although no request
+            // went out.
+            return (self.release().await, again);
         }
         let deadline = cutoff.min(started.saturating_add(SEND_LIMIT));
         let request = SendRequest {
@@ -937,23 +957,30 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         self.record(sent).await
     }
 
+    /// Gives the row back unsent: its lease ends now, so it is claimable at once, and a restart
+    /// makes it due again (`release_all_leases`).
+    async fn release(&self) -> Outcome {
+        let now = self.clock.now();
+        match self
+            .store
+            .renew(self.row.tenant, self.row.id, &self.token, now)
+            .await
+        {
+            Ok(_) => Outcome::Uncounted,
+            Err(error) => Outcome::Store(error),
+        }
+    }
+
     /// Gives the row back, claimable at once, after `error` kept its request from starting.
     async fn give_back(&self, error: StoreError) -> Outcome {
         if matches!(error, StoreError::Fatal(_) | StoreError::Closed) {
             return Outcome::Store(error);
         }
-        let now = self.clock.now();
-        if let Err(renewing) = self
-            .store
-            .renew(self.row.tenant, self.row.id, &self.token, now)
-            .await
-        {
-            return Outcome::Store(renewing);
-        }
-        match error {
+        match (self.release().await, error) {
+            (Outcome::Store(releasing), _) => Outcome::Store(releasing),
             // The read already took its whole time limit, or the clock jumped past it.
-            StoreError::TimedOut => Outcome::Uncounted,
-            error => Outcome::Store(error),
+            (_, StoreError::TimedOut) => Outcome::Uncounted,
+            (_, error) => Outcome::Store(error),
         }
     }
 
@@ -999,13 +1026,17 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                             .increment(1);
                         let at = retry(after.unwrap_or(wait));
                         let written = self.store.retry_at(tenant, id, token, at, &error).await;
-                        (written, Outcome::Failed(error), Some(self.rate_limited))
+                        (
+                            written,
+                            Outcome::Failed { error, at: now },
+                            Some(self.rate_limited),
+                        )
                     }
                     None => {
                         metrics::counter!("delivery_requests_total", "outcome" => "failed")
                             .increment(1);
                         let written = self.store.fail(tenant, id, token, &error, now).await;
-                        (written, Outcome::Failed(error), None)
+                        (written, Outcome::Failed { error, at: now }, None)
                     }
                 }
             }
@@ -1020,7 +1051,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                         );
                         Outcome::Uncounted
                     }
-                    (FailureScope::Delivery, _) => Outcome::Failed(error),
+                    (FailureScope::Delivery, _) => Outcome::Failed { error, at: now },
                 };
                 let written = self.store.fail(tenant, id, token, &error, now).await;
                 (written, outcome, None)

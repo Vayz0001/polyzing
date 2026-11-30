@@ -415,6 +415,11 @@ impl Gated {
         hold
     }
 
+    /// The calls made to `point` so far.
+    fn calls(&self, point: Point) -> u32 {
+        lock(&self.points).get(&point).map_or(0, |calls| calls.made)
+    }
+
     async fn pass(&self, point: Point) {
         let held = {
             let mut points = lock(&self.points);
@@ -1675,6 +1680,316 @@ async fn stopping_within_the_hour_reports_no_expiries_early() {
         .await;
     h.stop().await.unwrap();
     assert_eq!(h.facts.raised().len(), 1);
+}
+
+/// A stop requested while a started request is still checking its destination keeps the request
+/// from going out: the row is given back unsent, and no attempt is counted.
+#[tokio::test]
+async fn a_stop_before_mark_sent_sends_nothing_and_counts_nothing() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (row, item) = h.alert(hook);
+    h.commit(item).await;
+    let store = h.gated();
+    // The first read checks the claimed batch; the second is the request's own.
+    let reading = store.hold(Point::Destination, 2);
+    h.start_with(store);
+
+    reading.arrived().await;
+    let (trigger, task) = h.running.take().unwrap();
+    trigger.stop();
+    reading.release();
+    let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
+    assert!(ended.is_ok());
+    assert!(h.sender.log().is_empty());
+    let record = h.record(&row).await;
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Leased, 0)
+    );
+    // Given back: claimable again at once.
+    let due = h.store.next_due(h.tenant, hook.id).await.unwrap();
+    assert!(due.is_some_and(|due| due <= h.clock.now()), "{due:?}");
+}
+
+/// A stop requested while the writer records an attempt keeps the request from going out: the
+/// row is given back unsent, its attempt counted.
+#[tokio::test]
+async fn a_stop_during_mark_sent_sends_nothing() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (row, item) = h.alert(hook);
+    h.commit(item).await;
+    let store = h.gated();
+    let recording = store.hold(Point::MarkSent, 1);
+    h.start_with(store);
+
+    recording.arrived().await;
+    let (trigger, task) = h.running.take().unwrap();
+    trigger.stop();
+    recording.release();
+    let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
+    assert!(ended.is_ok());
+    assert!(h.sender.log().is_empty());
+    let record = h.record(&row).await;
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Leased, 1)
+    );
+    let due = h.store.next_due(h.tenant, hook.id).await.unwrap();
+    assert!(due.is_some_and(|due| due <= h.clock.now()), "{due:?}");
+}
+
+/// A stop requested while the actor checks a claimed batch admits none of it: no request starts
+/// (none even reads the destination), the rows are given back, and the actor looks for no more.
+#[tokio::test]
+async fn a_stop_while_checking_a_claimed_batch_admits_none_of_it() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        let (row, item) = h.alert(hook);
+        h.commit(item).await;
+        rows.push(row);
+    }
+    let store = h.gated();
+    let checking = store.hold(Point::Destination, 1);
+    h.start_with(store.clone());
+
+    checking.arrived().await;
+    let (trigger, task) = h.running.take().unwrap();
+    trigger.stop();
+    checking.release();
+    let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
+    assert!(ended.is_ok());
+    assert!(h.sender.log().is_empty());
+    assert_eq!(
+        store.calls(Point::Destination),
+        1,
+        "a request started after the stop"
+    );
+    assert_eq!(
+        store.calls(Point::NextDue),
+        1,
+        "the actor looked for more after the stop"
+    );
+    for row in &rows {
+        let record = h.record(row).await;
+        assert_eq!(
+            (record.status, record.attempts),
+            (DeliveryStatus::Leased, 0)
+        );
+    }
+    let due = h.store.next_due(h.tenant, hook.id).await.unwrap();
+    assert!(due.is_some_and(|due| due <= h.clock.now()), "{due:?}");
+}
+
+/// A request is cut off before its lease ends, though the sender would have waited longer: the
+/// writer recorded the attempt 20 s into the lease, so the request has until 55 s.
+#[tokio::test]
+async fn a_request_is_cut_off_before_its_lease_ends() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let gate = Arc::new(Gate::new());
+    let (row, item) = h.alert(hook);
+    h.sender.script(
+        row.delivery,
+        [Answer::Held(Arc::clone(&gate), SendOutcome::Sent(None))],
+    );
+    h.commit(item).await;
+    let store = h.gated();
+    let late = store.hold(Point::MarkSent, 1);
+    h.start_with(store);
+
+    late.arrived().await;
+    h.advance_to(at(20));
+    late.release();
+    let sent = h.sender.wait_for(1).await;
+    assert_eq!(sent[0].at, at(20));
+    h.advance_to(at(56));
+    let record = h.settled(&row, is_retrying).await;
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Retrying(Some(DeliveryError::Timeout)), 1)
+    );
+    gate.notify_one();
+    h.stop().await.unwrap();
+}
+
+/// A request that starts with less than a whole request of lease left renews the lease first:
+/// started at 15 s, its lease runs to 75 s, and it is still out at 57 s.
+#[tokio::test]
+async fn a_short_lease_is_renewed_before_the_request() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let gate = Arc::new(Gate::new());
+    let (row, item) = h.alert(hook);
+    h.sender.script(
+        row.delivery,
+        [Answer::Held(Arc::clone(&gate), SendOutcome::Sent(None))],
+    );
+    h.commit(item).await;
+    let store = h.gated();
+    // The request's own read of the destination answers 15 s after the claim.
+    let slow = store.hold(Point::Destination, 2);
+    h.start_with(store);
+
+    slow.arrived().await;
+    h.advance_to(at(15));
+    slow.release();
+    let sent = h.sender.wait_for(1).await;
+    assert_eq!(sent[0].at, at(15));
+    let lease_end = h.store.next_due(h.tenant, hook.id).await.unwrap();
+    assert_eq!(lease_end, Some(at(75)));
+    h.advance_to(at(57));
+    assert_eq!(h.record(&row).await.status, DeliveryStatus::Leased);
+    gate.notify_one();
+    h.settled(&row, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    h.stop().await.unwrap();
+}
+
+/// Failures sent to an earlier URL do not count against a new one: twenty failures at the old
+/// URL and one at the new URL a day later disable nothing.
+#[tokio::test]
+async fn failures_of_an_old_url_do_not_count_against_a_new_one() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let mut old = Vec::new();
+    for _ in 0..20 {
+        let (row, item) = h.alert(hook);
+        h.sender.script(row.delivery, [failed_with(503)]);
+        h.commit(item).await;
+        old.push(row);
+    }
+    h.start();
+    h.sender.wait_for(20).await;
+    for row in &old {
+        h.settled(row, is_retrying).await;
+    }
+    let moved = h.move_to(hook, "https://moved.example/").await;
+    h.advance_to(at(24 * 3_600 + 1));
+    for row in &old {
+        h.settled(row, |record| {
+            matches!(record.status, DeliveryStatus::Skipped(_))
+        })
+        .await;
+    }
+
+    // Three requests held keep one slot free, so the last row below is claimed only after the
+    // failure before it was counted.
+    let gate = Arc::new(Gate::new());
+    for _ in 0..3 {
+        let (row, item) = h.alert(moved);
+        h.sender.script(
+            row.delivery,
+            [Answer::Held(Arc::clone(&gate), SendOutcome::Sent(None))],
+        );
+        h.commit(item).await;
+    }
+    h.sender.wait_for(23).await;
+    let (failing, item) = h.alert(moved);
+    h.sender.script(failing.delivery, [failed_with(503)]);
+    h.commit(item).await;
+    h.settled(&failing, is_retrying).await;
+    let (next, item) = h.alert(moved);
+    h.commit(item).await;
+    let record = h
+        .settled(&next, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(record.status, DeliveryStatus::Sent);
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
+    assert!(h.facts.raised().is_empty());
+    for _ in 0..3 {
+        gate.notify_one();
+    }
+    h.stop().await.unwrap();
+}
+
+/// A failure counts toward the disable rule at the time it happened, not when the actor got to
+/// it: twenty failures at the start, the last of them counted only after a day has passed,
+/// disable nothing.
+#[tokio::test]
+async fn a_failure_counts_at_the_time_it_happened() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let gate = Arc::new(Gate::new());
+    let failed = || SendOutcome::Retry {
+        after: None,
+        error: DeliveryError::Http(503),
+    };
+    let mut rows = Vec::new();
+    for n in 0..20 {
+        let (row, item) = h.alert(hook);
+        let answer = if n == 19 {
+            Answer::Held(Arc::clone(&gate), failed())
+        } else {
+            Answer::Now(failed())
+        };
+        h.sender.script(row.delivery, [answer]);
+        h.commit(item).await;
+        rows.push(row);
+    }
+    let store = h.gated();
+    h.start_with(store.clone());
+    h.sender.wait_for(20).await;
+    for row in &rows[..19] {
+        h.settled(row, is_retrying).await;
+    }
+
+    // The actor is busy checking a new row's batch while the last failure comes back, and gets to
+    // it only a day later.
+    let busy = store.hold(Point::Destination, store.calls(Point::Destination) + 1);
+    let (late, item) = h.alert(hook);
+    h.commit(item).await;
+    busy.arrived().await;
+    gate.notify_one();
+    h.settled(&rows[19], is_retrying).await;
+    h.advance_to(at(24 * 3_600 + 1));
+    busy.release();
+    let raised = h.facts.wait_for(1).await;
+    assert_eq!(system(&raised[0], h.tenant).details["expired"], 21);
+    h.settled(&late, |record| record.status == DeliveryStatus::Expired)
+        .await;
+
+    let (next, item) = h.alert(hook);
+    h.commit(item).await;
+    let record = h
+        .settled(&next, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(record.status, DeliveryStatus::Sent);
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
+    assert_eq!(h.facts.raised().len(), 1);
+    h.stop().await.unwrap();
+}
+
+/// A row that reaches its expiry while its request is still being prepared expires instead of
+/// going out, and is reported.
+#[tokio::test]
+async fn a_row_that_expires_before_its_request_starts_is_not_sent() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let (row, item) = h.alert(discord);
+    h.commit(item).await;
+    let store = h.gated();
+    // The request's own read of the destination answers only once the row is ten minutes old.
+    let slow = store.hold(Point::Destination, 2);
+    h.start_with(store);
+
+    slow.arrived().await;
+    h.advance_to(at(600));
+    slow.release();
+    let record = h
+        .settled(&row, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Expired, 0)
+    );
+    assert!(h.sender.log().is_empty());
+    let raised = h.facts.wait_for(1).await;
+    assert_eq!(system(&raised[0], h.tenant).details["expired"], 1);
+    h.stop().await.unwrap();
 }
 
 /// A row leased by an actor that crashed is claimed again once the lease ends, and the crashed
