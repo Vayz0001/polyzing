@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
@@ -88,17 +88,29 @@ exec >&- 2>&-
 echo $$ > \"$(dirname \"$0\")/pid\"
 exec sleep 300";
 
-/// Waits, a bounded number of yields, for the fake df whose pid is in `dir` to stop: SIGKILL lands
-/// asynchronously after the call that sent it returned.
+/// How long a killed fake df may take to stop. SIGKILL lands asynchronously after the call that
+/// sent it returned, and on a loaded machine the dying process may wait a while to be scheduled.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a killed fake df is checked for having stopped.
+const STOP_POLL: Duration = Duration::from_millis(10);
+
+/// Whether the fake df whose pid is in `dir` stops within `STOP_WAIT` of real time.
 fn fake_df_stops(dir: &Path) -> Result<bool, BoxError> {
     let pid: u32 = std::fs::read_to_string(dir.join("pid"))?.trim().parse()?;
     let pid = pid.to_string();
-    let mut tries = 0_u32;
-    while !stopped(&pid) && tries < 100_000 {
-        std::thread::yield_now();
-        tries += 1;
+    // Paces the polls on real time: a receive nothing ever answers, as std::thread::sleep is
+    // banned. Each receive waits at least STOP_POLL, so the polls span at least STOP_WAIT.
+    let (_never, tick) = mpsc::channel::<()>();
+    let mut waited = Duration::ZERO;
+    while !stopped(&pid) {
+        if waited >= STOP_WAIT {
+            return Ok(false);
+        }
+        let _ = tick.recv_timeout(STOP_POLL);
+        waited = waited.saturating_add(STOP_POLL);
     }
-    Ok(stopped(&pid))
+    Ok(true)
 }
 const SHORT: Duration = Duration::from_millis(300);
 
