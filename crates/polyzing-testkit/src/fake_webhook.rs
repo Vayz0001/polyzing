@@ -5,7 +5,9 @@
 //! the three Standard Webhooks headers, the content type and the body. It verifies each signature
 //! with `polyzing_core`'s verifier against the secrets it trusts, at its clock's time, and answers
 //! as a receiver would: 204 when a trusted secret verifies the request, 401 otherwise. A test can
-//! script the next answers instead: a status with headers, a body that never ends, or no answer.
+//! script the next answers instead: a status with headers, a body that stalls after some bytes,
+//! or no answer. [`FakeWebhook::hold`] keeps every answer back until [`FakeWebhook::release`], so a
+//! test can move its clock between a request and its answer.
 //!
 //! A server holding a [`Reply::Hang`] request never finishes it, so a test that used one drops
 //! the fake instead of calling [`FakeWebhook::shutdown`], which waits for requests in flight.
@@ -32,11 +34,7 @@ use crate::loopback::{LoopbackError, LoopbackServer, spawn_loopback_http};
 /// The most of a request body the fake reads.
 pub const BODY_LIMIT: usize = 1024 * 1024;
 
-/// The bytes an [`Reply::EndlessBody`] sends before it stalls for ever: more than any client
-/// that caps what it reads should take.
-pub const ENDLESS_PREFIX: usize = 4 * 32 * 1024;
-
-/// One chunk of an endless body.
+/// The largest chunk of a stalled body.
 const CHUNK: usize = 32 * 1024;
 
 /// How the fake answers one request.
@@ -49,8 +47,11 @@ pub enum Reply {
         /// Header names and values.
         headers: Vec<(String, String)>,
     },
-    /// 200 with a chunked body that sends [`ENDLESS_PREFIX`] bytes and then never ends.
-    EndlessBody,
+    /// 200 with a body of unknown length (chunked) that sends `bytes` bytes and then never ends.
+    StalledBody {
+        /// What is sent before the stall.
+        bytes: usize,
+    },
     /// No answer at all: the request stays open until the client gives up.
     Hang,
 }
@@ -167,6 +168,8 @@ struct Shared {
     script: Mutex<VecDeque<Reply>>,
     received: watch::Sender<Vec<Received>>,
     load: watch::Sender<Load>,
+    /// Whether answers wait for [`FakeWebhook::release`].
+    held: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -196,6 +199,7 @@ impl FakeWebhook {
             script: Mutex::new(VecDeque::new()),
             received: watch::Sender::new(Vec::new()),
             load: watch::Sender::new(Load::default()),
+            held: watch::Sender::new(false),
         });
         let router = Router::new()
             .fallback(receive)
@@ -267,6 +271,16 @@ impl FakeWebhook {
         let mut load = self.shared.load.subscribe();
         // The sender lives as long as the fake, so the wait ends only by the condition.
         drop(load.wait_for(|load| load.now >= count).await);
+    }
+
+    /// Keeps every answer back, the request recorded and in flight, until [`release`](Self::release).
+    pub fn hold(&self) {
+        self.shared.held.send_replace(true);
+    }
+
+    /// Lets the answers kept back by [`hold`](Self::hold) go, and every later one at once.
+    pub fn release(&self) {
+        self.shared.held.send_replace(false);
     }
 
     /// Stops the server and waits for it, finishing requests in flight first.
@@ -357,11 +371,15 @@ async fn receive(State(shared): State<Arc<Shared>>, request: Request) -> Respons
         .received
         .send_modify(|received_so_far| received_so_far.push(received));
     let scripted = lock(&shared.script).pop_front();
+    let mut held = shared.held.subscribe();
+    // The sender lives as long as `shared`, which this request holds, so the wait ends only by
+    // a release.
+    drop(held.wait_for(|held| !*held).await);
     match scripted {
         None if verdict == Verdict::Verified => StatusCode::NO_CONTENT.into_response(),
         None => StatusCode::UNAUTHORIZED.into_response(),
         Some(Reply::Status { status, headers }) => status_reply(status, &headers),
-        Some(Reply::EndlessBody) => endless_body(),
+        Some(Reply::StalledBody { bytes }) => stalled_body(bytes),
         Some(Reply::Hang) => std::future::pending().await,
     }
 }
@@ -384,10 +402,10 @@ fn status_reply(status: u16, headers: &[(String, String)]) -> Response {
     response
 }
 
-/// 200 with [`ENDLESS_PREFIX`] bytes in chunks, then a body that never ends.
-fn endless_body() -> Response {
-    let chunks =
-        (0..ENDLESS_PREFIX / CHUNK).map(|_| Ok::<_, Infallible>(Bytes::from(vec![b'x'; CHUNK])));
+/// 200 with `bytes` bytes in chunks of at most [`CHUNK`], then a body that never ends.
+fn stalled_body(bytes: usize) -> Response {
+    let sizes = (0..bytes.div_ceil(CHUNK)).map(move |n| CHUNK.min(bytes - n * CHUNK));
+    let chunks = sizes.map(|size| Ok::<_, Infallible>(Bytes::from(vec![b'x'; size])));
     let body = stream::iter(chunks).chain(stream::pending());
     Response::new(Body::from_stream(body))
 }

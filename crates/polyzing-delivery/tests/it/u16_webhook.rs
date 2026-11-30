@@ -583,9 +583,16 @@ async fn a_response_body_is_read_no_further_than_64_kib() {
     let h = harness(&[LOOPBACK]).await;
     let (destination, _) = h.create_trusted().await;
     let row = row_for(h.tenant, &destination);
-    // The body sends 128 KiB and then never ends: a client that read it all would wait for ever.
-    h.fake.reply([Reply::EndlessBody]);
-    assert_eq!(h.send(&destination, &row).await, SendOutcome::Sent(None));
+    // Each body stalls after its bytes, its length unknown: a client that read on past
+    // 64 KiB, or polled again at exactly 64 KiB, would wait for ever.
+    for bytes in [128 * 1024, 64 * 1024 + 1, 64 * 1024] {
+        h.fake.reply([Reply::StalledBody { bytes }]);
+        assert_eq!(
+            h.send(&destination, &row).await,
+            SendOutcome::Sent(None),
+            "{bytes}"
+        );
+    }
     assert_eq!(
         h.clock.now(),
         T0,
@@ -622,6 +629,43 @@ async fn a_receiver_that_never_answers_times_out_after_15_s() {
     h.clock.advance(Duration::from_millis(1));
     let outcome = tokio::time::timeout(PATIENCE, &mut send).await.unwrap();
     assert_eq!(outcome, retry(None, DeliveryError::Timeout));
+}
+
+#[tokio::test]
+async fn a_retry_after_date_counts_from_when_the_answer_came() {
+    let h = harness(&[LOOPBACK]).await;
+    let (destination, _) = h.create_trusted().await;
+    let row = row_for(h.tenant, &destination);
+    h.fake.hold();
+    h.fake.reply([Reply::with_header(
+        429,
+        "retry-after",
+        "Mon, 24 Nov 2025 16:02:00 GMT",
+    )]);
+    let request = SendRequest {
+        tenant: h.tenant,
+        destination: &destination,
+        delivery: &row,
+        now: h.clock.now(),
+    };
+    let mut send = pin!(h.webhooks.send(request));
+    let early = tokio::time::timeout(PATIENCE, async {
+        tokio::select! {
+            outcome = &mut send => Some(outcome),
+            () = h.fake.wait_in_flight(1) => None,
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(early, None, "answered before the receiver held the answer");
+    // The answer comes 10 s after the request: the date is 110 s after that, not 120 s.
+    h.clock.advance(Duration::from_secs(10));
+    h.fake.release();
+    let outcome = tokio::time::timeout(PATIENCE, &mut send).await.unwrap();
+    assert_eq!(
+        outcome,
+        retry(Some(Duration::from_secs(110)), DeliveryError::Http(429))
+    );
 }
 
 // --- Egress ------------------------------------------------------------------------------------
@@ -665,7 +709,11 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
             .webhooks
             .prepare_for(h.tenant, id, &json!({"url": url}), None)
             .await;
-        assert_eq!(prepared.unwrap().target, url, "{url}");
+        let target = prepared.unwrap().target;
+        assert!(
+            !target.contains("hook"),
+            "{url}: the target is no URL: {target}"
+        );
     }
     // A name that does not resolve now may later: not the config's fault.
     let unresolved = h
@@ -689,7 +737,7 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
     let admitted = allowing
         .prepare_for(h.tenant, id, &json!({"url": fake_url}), None)
         .await;
-    assert_eq!(admitted.unwrap().target, fake_url);
+    assert!(admitted.is_ok(), "{admitted:?}");
     let private = allowing
         .prepare_for(h.tenant, id, &json!({"url": "https://10.0.0.1/hook"}), None)
         .await;
@@ -810,12 +858,12 @@ async fn a_rotation_signs_with_both_secrets_for_24_hours() {
     let (destination, old) = h.create_trusted().await;
     h.fake.trust_only(&old).unwrap();
 
+    let unchanged = h.change(&destination, json!({})).await;
     let rotated = h.change(&destination, json!({"rotate_secret": true})).await;
     let new = rotated.reveal.as_ref().unwrap().expose_secret().to_owned();
     assert_ne!(new, old);
     assert_eq!(
-        rotated.target,
-        h.fake.url("/hook"),
+        rotated.target, unchanged.target,
         "the target stays, so queued rows stay sendable"
     );
     assert_eq!(
@@ -860,22 +908,52 @@ async fn a_rotation_signs_with_both_secrets_for_24_hours() {
 }
 
 #[tokio::test]
-async fn a_second_rotation_keeps_only_the_secret_it_replaced() {
+async fn a_rotation_during_the_overlap_is_refused_and_one_after_it_replaces_its_secret() {
     let h = harness(&[LOOPBACK]).await;
     let (destination, first) = h.create_trusted().await;
     let rotated = h.change(&destination, json!({"rotate_secret": true})).await;
     let second = rotated.reveal.as_ref().unwrap().expose_secret().to_owned();
     let destination = changed(&destination, &rotated);
-    h.clock.advance(Duration::from_secs(3_600));
+
+    // The first rotation promised the old secret 24 h: a second one may not cut that short.
+    for wait in [
+        Duration::from_secs(3_600),
+        ROTATION_OVERLAP - Duration::from_secs(3_601),
+    ] {
+        h.clock.advance(wait);
+        let refused = DestinationKindOps::prepare(
+            &h.webhooks,
+            h.tenant,
+            &json!({"rotate_secret": true}),
+            Some(&destination),
+        )
+        .await;
+        let Err(PrepareError::Invalid(problems)) = &refused else {
+            unreachable!("not refused: {refused:?}")
+        };
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].pointer, "/rotate_secret");
+        assert!(
+            problems[0].detail.contains("2025-11-25T16:00:00.000Z"),
+            "{}",
+            problems[0].detail
+        );
+    }
+    h.fake.trust(&second).unwrap();
+    let row = row_for(h.tenant, &destination);
+    assert_eq!(h.send(&destination, &row).await, SendOutcome::Sent(None));
+    let request = h.fake.received().pop().unwrap();
+    assert_eq!(request.signature_count(), 2, "the refusal changed nothing");
+
+    // Once the overlap is over, a rotation replaces the secret that signs alone by then.
+    h.clock.advance(Duration::from_millis(1_000));
     let rotated = h.change(&destination, json!({"rotate_secret": true})).await;
     let third = rotated.reveal.as_ref().unwrap().expose_secret().to_owned();
     assert_eq!(
         rotated.public["previous_secret_expires_at"],
-        "2025-11-25T17:00:00.000Z"
+        "2025-11-26T16:00:00.000Z"
     );
     let destination = changed(&destination, &rotated);
-
-    h.fake.trust(&third).unwrap();
     let row = row_for(h.tenant, &destination);
     assert_eq!(h.send(&destination, &row).await, SendOutcome::Sent(None));
     let request = h.fake.received().pop().unwrap();
@@ -895,21 +973,47 @@ async fn a_second_rotation_keeps_only_the_secret_it_replaced() {
 }
 
 #[tokio::test]
+async fn a_stored_destination_of_another_id_is_refused_before_it_is_opened() {
+    let h = harness(&[LOOPBACK]).await;
+    let (destination, _) = h.create_trusted().await;
+    let other = DestinationId::new(T0);
+    let config = json!({"rotate_secret": true});
+    let mismatched = h
+        .webhooks
+        .prepare_for(h.tenant, other, &config, Some(&destination))
+        .await;
+    assert_eq!(pointers(mismatched), [""]);
+    // Refused before opening: a config that would not open gives the same answer.
+    let unreadable = StoredDestination {
+        config_enc: b"not a sealed config".to_vec(),
+        ..destination.clone()
+    };
+    let refused = h
+        .webhooks
+        .prepare_for(h.tenant, other, &config, Some(&unreadable))
+        .await;
+    assert_eq!(pointers(refused), [""]);
+    let matched = h
+        .webhooks
+        .prepare_for(h.tenant, destination.id, &config, Some(&destination))
+        .await;
+    assert!(matched.is_ok(), "{matched:?}");
+}
+
+#[tokio::test]
 async fn a_change_keeps_the_secrets_and_admits_a_new_url_again() {
     let h = harness(&[LOOPBACK]).await;
     let (destination, secret) = h.create_trusted().await;
 
     let unchanged = h.change(&destination, json!({})).await;
     assert!(unchanged.reveal.is_none(), "no new secret to show");
-    assert_eq!(unchanged.target, h.fake.url("/hook"));
 
     let moved = h
         .change(&destination, json!({"url": h.fake.url("/moved")}))
         .await;
     assert!(moved.reveal.is_none());
-    assert_eq!(
-        moved.target,
-        h.fake.url("/moved"),
+    assert_ne!(
+        moved.target, unchanged.target,
         "a new target, so a new generation"
     );
     let destination = changed(&destination, &moved);
@@ -931,6 +1035,10 @@ async fn a_change_keeps_the_secrets_and_admits_a_new_url_again() {
     assert_eq!(
         back.public["previous_secret_expires_at"],
         "2025-11-25T16:00:00.000Z"
+    );
+    assert_eq!(
+        back.target, unchanged.target,
+        "the same URL, the same target"
     );
     let destination = changed(&destination, &back);
     let again = row_for(h.tenant, &destination);
@@ -1087,4 +1195,64 @@ async fn secrets_never_show_in_debug_output_or_the_public_config() {
         assert!(!shown.contains(&new), "{shown}");
         assert!(!shown.contains(&secret["whsec_".len()..]), "{shown}");
     }
+}
+
+#[tokio::test]
+async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
+    let h = harness(&[]).await;
+    h.dns.point("hooks.example.com", &[PUBLIC_IP]);
+    let token = "T0123456789ABCDEFtokentoken";
+    let url = |token: &str| {
+        format!(
+            "https://hooks.example.com:8443/services/{token}/fifteen-chars-x/sixteen-chars-xy\
+             ?key=s3cr3t-in-query#fragment"
+        )
+    };
+    let (webhooks, tenant) = (&h.webhooks, h.tenant);
+    let prepare = move |url: String| async move {
+        let config = json!({ "url": url });
+        webhooks
+            .prepare_for(tenant, DestinationId::new(T0), &config, None)
+            .await
+            .unwrap()
+    };
+    let prepared = prepare(url(token)).await;
+    assert_eq!(
+        prepared.public["url"],
+        "https://hooks.example.com:8443/services/\u{2026}/fifteen-chars-x/\u{2026}?\u{2026}"
+    );
+    let id = DestinationId::new(T0);
+    let sealed_for = webhooks
+        .prepare_for(tenant, id, &json!({ "url": url(token) }), None)
+        .await
+        .unwrap();
+    let destination = stored(id, &sealed_for);
+    assert_eq!(
+        h.webhooks
+            .public_config_for(h.tenant, &destination)
+            .unwrap(),
+        prepared.public
+    );
+    for shown in [
+        format!("{prepared:?}"),
+        format!("{:?}", h.webhooks),
+        prepared.target.clone(),
+        prepared.public.to_string(),
+    ] {
+        for hidden in [token, "s3cr3t-in-query", "sixteen-chars-xy", "fragment"] {
+            assert!(!shown.contains(hidden), "{hidden} in {shown}");
+        }
+    }
+    // The target still follows the whole URL: the same URL, the same target; another token,
+    // another target.
+    assert_eq!(prepare(url(token)).await.target, prepared.target);
+    assert_ne!(
+        prepare(url("another-token-of-some-length")).await.target,
+        prepared.target
+    );
+    // A default port, no query and short segments show as they are.
+    let plain = prepare("https://hooks.example.com/a/b".to_owned()).await;
+    assert_eq!(plain.public["url"], "https://hooks.example.com/a/b");
+    let ipv6 = prepare("https://[2606:4700::1111]/".to_owned()).await;
+    assert_eq!(ipv6.public["url"], "https://[2606:4700::1111]/");
 }

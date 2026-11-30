@@ -458,6 +458,19 @@ impl HttpClient {
                 });
             }
             body.extend_from_slice(&chunk);
+            // Without a declared length, a body that fills the cap may go on, and asking for more
+            // could wait as long as the peer stalls: it counts as over the cap.
+            if declared.is_none() && body.len() >= limit {
+                if !truncates {
+                    return Err(too_large);
+                }
+                return Ok(Response {
+                    status,
+                    headers,
+                    body,
+                    truncated: true,
+                });
+            }
         }
         Ok(Response {
             status,

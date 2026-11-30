@@ -8,11 +8,16 @@
 //!
 //! **Config.** The API gives a webhook's config as `{"url": <URL>}`, unknown members refused. A
 //! change may leave `url` out to keep it, and `"rotate_secret": true` makes a new signing secret
-//! while the one it replaces keeps signing for [`ROTATION_OVERLAP`]. The signing secret is always
-//! made here, never supplied. The sealed config holds the URL, the `whsec_` secret and, during a
-//! rotation, the replaced secret and when it stops signing. The `target` is the URL, so a rotation
-//! keeps queued rows sendable and a new URL skips them (A §7.1). The public config shows the URL,
-//! a masked secret and when the replaced secret stops signing.
+//! while the one it replaces keeps signing for [`ROTATION_OVERLAP`]; while it does, another
+//! rotation is refused, so no receiver loses the overlap it was promised. The signing secret is
+//! always made here, never supplied. The sealed config holds the URL, the `whsec_` secret and,
+//! during a rotation, the replaced secret and when it stops signing.
+//!
+//! A URL can hold the receiver's own credential in its path or query, so the URL appears only in
+//! the sealed config. The `target` is its SHA-256: a rotation keeps it, so queued rows stay
+//! sendable, and a new URL changes it, so they are skipped (A §7.1). The public config shows the
+//! URL with its query and every long path segment masked, a masked secret, and when the replaced
+//! secret stops signing.
 //!
 //! **Sealing.** A sealed config is bound to its tenant and destination (`SealContext`), so a blob
 //! copied to another row does not open. [`WebhookSender::prepare_for`] and
@@ -26,8 +31,9 @@
 //! `webhook-timestamp` is the attempt's time. A 2xx is accepted; any other answer (a redirect
 //! included), a timeout, a network error or an egress refusal is a retry, and the actor's
 //! schedule, expiry and disable rule decide what follows (A §7.3). Only a 429's `Retry-After` is
-//! passed on, as a 429 uses none of a row's tries; any other failure keeps to the schedule. A row
-//! that cannot be rendered, or a config that cannot be opened, is `failed(render)`.
+//! passed on, as a 429 uses none of a row's tries; any other failure keeps to the schedule. A
+//! `Retry-After` date counts from when the answer came. A row that cannot be rendered, or a
+//! config that cannot be opened, is `failed(render)`.
 //!
 //! **Verify.** `verify` sends the signed [`PING_BODY`] with a fresh `webhook-id` and reports
 //! the answer.
@@ -40,6 +46,7 @@ use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::crypto::standard_webhooks::{self, WebhookId, WebhookSecret, WebhookTimestamp};
 use polyzing_core::crypto::{SealContext, SealedSecret, SecretCipher};
+use polyzing_core::event::fact::ContentHash;
 use polyzing_core::event::json::canonical;
 use polyzing_core::ids::{DestinationId, EventId, TenantId};
 use polyzing_core::render::format::{MachineFormat, RenderError, RenderSpec};
@@ -71,6 +78,16 @@ pub const PING_BODY: &[u8] = br#"{"type":"ping"}"#;
 
 /// The longest webhook URL, in bytes, after normalisation.
 pub const MAX_URL_LEN: usize = 2_048;
+
+/// The config member that asks for a new signing secret.
+pub const ROTATE_SECRET: &str = "rotate_secret";
+
+/// The public URL masks every path segment at least this many characters long: long enough to
+/// be a token.
+pub const MASKED_SEGMENT_LEN: usize = 16;
+
+/// What the public URL shows in place of a masked part.
+const MASK: &str = "\u{2026}";
 
 /// The shortest wait a receiver's `Retry-After` can ask for: a 429 uses none of a row's tries,
 /// so `Retry-After: 0` would otherwise have the actor resend in a tight loop.
@@ -140,6 +157,12 @@ impl WebhookSender {
         config: &Value,
         current: Option<&StoredDestination>,
     ) -> Result<PreparedConfig, PrepareError> {
+        if current.is_some_and(|current| current.id != destination) {
+            return Err(invalid(
+                "",
+                "the stored destination is not the destination being prepared",
+            ));
+        }
         let request = ConfigRequest::parse(config)?;
         let stored = match current {
             Some(current) => Some(self.open(tenant, current).map_err(|ConfigUnreadable| {
@@ -158,16 +181,20 @@ impl WebhookSender {
                 let previous = stored.previous.filter(|previous| previous.signs_at(now));
                 (stored.secret, previous, None)
             }
-            stored => {
-                let secret = WebhookSecret::generate().map_err(|error| {
-                    PrepareError::Unavailable(format!("no new secret: {error}"))
-                })?;
-                let reveal = SecretString::from(secret.expose_secret());
-                let previous = stored.map(|stored| Previous {
+            Some(stored) => {
+                if let Some(previous) = stored.previous.filter(|previous| previous.signs_at(now)) {
+                    return Err(rotation_in_progress(previous.until));
+                }
+                let (secret, reveal) = new_secret()?;
+                let previous = Previous {
                     secret: stored.secret,
                     until: now.saturating_add(ROTATION_OVERLAP),
-                });
-                (secret, previous, Some(reveal))
+                };
+                (secret, Some(previous), Some(reveal))
+            }
+            None => {
+                let (secret, reveal) = new_secret()?;
+                (secret, None, Some(reveal))
             }
         };
         let config = WebhookConfig {
@@ -190,7 +217,7 @@ impl WebhookSender {
         })?;
         Ok(PreparedConfig {
             sealed: sealed.as_bytes().to_vec(),
-            target: config.url.into(),
+            target: target(&config.url),
             public,
             reveal,
         })
@@ -291,7 +318,7 @@ impl Sender for WebhookSender {
             };
             let id = WebhookId::from(delivery);
             match self.post(&config, &id, request.now, body).await {
-                Ok(sent) => outcome(sent, request.now, destination),
+                Ok(sent) => outcome(sent, self.clock.now(), destination),
                 Err(error) => {
                     tracing::error!(%error, %destination, %delivery, "a webhook header is invalid");
                     RENDER_FAILURE
@@ -373,10 +400,10 @@ fn ping_id(now: UtcMillis) -> Result<WebhookId, standard_webhooks::InvalidWebhoo
     WebhookId::parse(&format!("ping_{}", EventId::new(now).as_uuid().simple()))
 }
 
-/// What one attempt came to.
+/// What one attempt came to; `answered` is when the answer came.
 fn outcome(
     sent: Result<Response, HttpError>,
-    now: UtcMillis,
+    answered: UtcMillis,
     destination: DestinationId,
 ) -> SendOutcome {
     let response = match sent {
@@ -404,7 +431,7 @@ fn outcome(
         return SendOutcome::Sent(None);
     }
     let after = if response.status == StatusCode::TOO_MANY_REQUESTS {
-        retry_after(&response.headers, now)
+        retry_after(&response.headers, answered)
     } else {
         None
     };
@@ -490,9 +517,9 @@ impl<'a> ConfigRequest<'a> {
             match (name.as_str(), value) {
                 ("url", Value::String(url)) => request.url = Some(url),
                 ("url", _) => problems.push(problem("/url", "must be a string")),
-                ("rotate_secret", Value::Bool(rotate)) => request.rotate_secret = *rotate,
-                ("rotate_secret", _) => {
-                    problems.push(problem("/rotate_secret", "must be true or false"));
+                (ROTATE_SECRET, Value::Bool(rotate)) => request.rotate_secret = *rotate,
+                (ROTATE_SECRET, _) => {
+                    problems.push(problem(&pointer(ROTATE_SECRET), "must be true or false"));
                 }
                 (other, _) => problems.push(problem(&pointer(other), "unknown field")),
             }
@@ -503,6 +530,61 @@ impl<'a> ConfigRequest<'a> {
             Err(PrepareError::Invalid(problems))
         }
     }
+}
+
+/// A new signing secret and its text, to reveal once.
+fn new_secret() -> Result<(WebhookSecret, SecretString), PrepareError> {
+    let secret = WebhookSecret::generate()
+        .map_err(|error| PrepareError::Unavailable(format!("no new secret: {error}")))?;
+    let reveal = SecretString::from(secret.expose_secret());
+    Ok((secret, reveal))
+}
+
+/// The refusal of a rotation while the secret the last one replaced signs until `until`.
+fn rotation_in_progress(until: UtcMillis) -> PrepareError {
+    match format_rfc3339(until) {
+        Ok(until) => invalid(
+            &pointer(ROTATE_SECRET),
+            format!(
+                "A rotation is in progress: the replaced secret signs until {until}; rotate again \
+                 after that."
+            ),
+        ),
+        Err(error) => {
+            PrepareError::Unavailable(format!("the rotation in progress cannot be shown: {error}"))
+        }
+    }
+}
+
+/// A destination's target: the SHA-256 of its URL as a canonical JSON string. The store compares
+/// targets only by digest, so a new URL still makes a new generation, and a credential in the URL
+/// stays out of `PreparedConfig` and `SealedConfig`, whose `Debug` prints the target.
+fn target(url: &Url) -> String {
+    ContentHash::of_json(&Value::from(url.as_str())).to_string()
+}
+
+/// `url` as the public config shows it: scheme, host, port and path, with every path segment of
+/// [`MASKED_SEGMENT_LEN`] or more characters and the whole query masked, since either can hold
+/// the receiver's credential. The fragment, which is never sent, is left out.
+fn shown_url(url: &Url) -> String {
+    let mut shown = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        shown.push(':');
+        shown.push_str(&port.to_string());
+    }
+    for segment in url.path_segments().into_iter().flatten() {
+        shown.push('/');
+        if segment.chars().count() >= MASKED_SEGMENT_LEN {
+            shown.push_str(MASK);
+        } else {
+            shown.push_str(segment);
+        }
+    }
+    if url.query().is_some() {
+        shown.push('?');
+        shown.push_str(MASK);
+    }
+    shown
 }
 
 fn problem(pointer: &str, detail: impl Into<String>) -> ConfigProblem {
@@ -605,7 +687,7 @@ impl WebhookConfig {
             _ => Value::Null,
         };
         let mut public = Map::new();
-        public.insert("url".to_owned(), self.url.as_str().into());
+        public.insert("url".to_owned(), shown_url(&self.url).into());
         public.insert("secret".to_owned(), MASKED_SECRET.into());
         public.insert(PREVIOUS_EXPIRES.to_owned(), previous);
         Ok(Value::Object(public))
