@@ -1,1 +1,7 @@
-{"stub":"U14"}
+{
+  "kind": "sources",
+  "max": 1,
+  "status": 403,
+  "title": "A limit was reached",
+  "type": "/limit-exceeded"
+}

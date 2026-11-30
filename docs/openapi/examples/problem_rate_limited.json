@@ -1,1 +1,6 @@
-{"stub":"U14"}
+{
+  "detail": "The key is over its rate of 50 requests a second, burst 100.",
+  "status": 429,
+  "title": "Too many requests",
+  "type": "/rate-limited"
+}

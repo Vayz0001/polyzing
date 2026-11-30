@@ -1,1 +1,5 @@
-{"stub":"U14"}
+{
+  "status": 401,
+  "title": "Authentication required",
+  "type": "/unauthenticated"
+}

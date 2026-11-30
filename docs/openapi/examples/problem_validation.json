@@ -1,1 +1,15 @@
-{"stub":"U14"}
+{
+  "errors": [
+    {
+      "detail": "unknown field",
+      "pointer": "/events/1/colour"
+    },
+    {
+      "detail": "must be dot-separated segments of a-z, 0-9, _ and -",
+      "pointer": "/events/1/kind"
+    }
+  ],
+  "status": 422,
+  "title": "The request is invalid",
+  "type": "/validation"
+}
