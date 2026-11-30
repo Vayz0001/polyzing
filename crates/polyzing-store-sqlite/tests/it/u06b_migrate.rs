@@ -4,13 +4,15 @@
 use std::sync::Arc;
 
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::ids::Seq;
 use polyzing_store::error::StoreError;
 use polyzing_store_sqlite::migrate::{self, MIGRATIONS, MigrateError, Migration};
 use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
 use rusqlite::Connection;
 
-use crate::u06a_writer::database;
+use crate::u06a_writer::{JobResult, database};
 
 const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
 
@@ -239,4 +241,48 @@ async fn a_store_whose_applied_migration_changed_fails_to_open() {
         ),
         "{source:?}"
     );
+}
+
+/// Opens the store at `path` and returns its writer's high-water mark and the next `seq` it hands
+/// out.
+async fn start_of(path: &std::path::Path) -> Result<(Seq, Seq), Box<dyn std::error::Error>> {
+    let store = SqliteStore::open(path, Arc::new(ManualClock::new(NOW))).await?;
+    let high = *store.writer().high_water().borrow();
+    let next = store
+        .writer()
+        .run(WriteLane::Control, |_, seqs| -> JobResult<Seq> {
+            Ok(seqs.next_seq()?)
+        })
+        .await?;
+    store.close().await?;
+    Ok((high, next))
+}
+
+// Migration 0002 (U08) creates these tables; until it has content, the test makes stand-ins with
+// only the seq columns. Once 0002 lands, this test must insert through U08's real columns.
+#[tokio::test]
+async fn a_reopened_store_hands_out_seqs_above_every_committed_one() {
+    let (_dir, path) = database().unwrap();
+    let seq = |n| Seq::new(n).unwrap();
+    assert_eq!(start_of(&path).await.unwrap(), (Seq::ZERO, seq(1)));
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events (seq INTEGER NOT NULL) STRICT;
+         CREATE TABLE alert_transitions (seq INTEGER NOT NULL) STRICT;
+         CREATE TABLE retention_marks (pruned_through_seq INTEGER NOT NULL) STRICT;
+         INSERT INTO events VALUES (3), (7);
+         INSERT INTO alert_transitions VALUES (41), (5);
+         INSERT INTO retention_marks VALUES (12);",
+    )
+    .unwrap();
+    assert_eq!(start_of(&path).await.unwrap(), (seq(41), seq(42)));
+
+    // Every row up to 50 pruned: the mark alone keeps seq from going back.
+    conn.execute_batch(
+        "DELETE FROM events; DELETE FROM alert_transitions;
+         UPDATE retention_marks SET pruned_through_seq = 50;",
+    )
+    .unwrap();
+    assert_eq!(start_of(&path).await.unwrap(), (seq(50), seq(51)));
 }

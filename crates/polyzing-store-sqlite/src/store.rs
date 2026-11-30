@@ -65,7 +65,7 @@ impl SqliteStore {
         let writer = Writer::spawn(&path, start)?;
         let reads = ReadPool::open(&path, clock, READ_TIME_LIMIT)?;
         let engine = EngineReader::open(&path)?;
-        let maintenance = Maintenance::spawn(&path, Arc::new(DfFreeSpace))?;
+        let maintenance = Maintenance::spawn(&path, Arc::new(DfFreeSpace::default()))?;
         Ok(Self {
             path: Arc::new(path),
             writer: writer.handle(),

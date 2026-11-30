@@ -13,8 +13,9 @@
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -45,12 +46,41 @@ pub trait FreeSpace: Send + Sync + fmt::Debug {
 /// [`FreeSpace`] from POSIX `df -P -k`. Without a `statvfs` binding (no `libc` dependency and
 /// no unsafe code), the `df` of the host or image answers; where it is missing, backups are
 /// refused with the error.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DfFreeSpace;
+#[derive(Clone, Debug)]
+pub struct DfFreeSpace {
+    program: PathBuf,
+    timeout: Duration,
+}
+
+impl Default for DfFreeSpace {
+    fn default() -> Self {
+        Self::new("df", DF_TIMEOUT)
+    }
+}
+
+impl DfFreeSpace {
+    /// Runs `program` as `df`, killing it after `timeout`.
+    #[must_use]
+    pub fn new(program: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            program: program.into(),
+            timeout,
+        }
+    }
+}
+
+/// How long `df` may run before it is killed and the backup refused.
+pub const DF_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl FreeSpace for DfFreeSpace {
+    /// # Errors
+    ///
+    /// `TimedOut` once `df` has run for the timeout (it is killed), `NotFound` when it is
+    /// missing, and any failure or unexpected output.
     fn available_bytes(&self, dir: &Path) -> io::Result<u64> {
-        let output = Command::new("df").arg("-P").arg("-k").arg(dir).output()?;
+        let mut command = Command::new(&self.program);
+        command.arg("-P").arg("-k").arg(dir);
+        let output = run_with_deadline(command, self.timeout)?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "df failed with {}: {}",
@@ -66,6 +96,89 @@ impl FreeSpace for DfFreeSpace {
             )
         })
     }
+}
+
+/// Runs `command` with no stdin and returns its output, or kills it once `timeout` has passed
+/// without its output ending, so a hung `df` (a stuck network mount) never stalls the
+/// maintenance thread.
+///
+/// A reader thread collects stdout, then stderr (`df` writes a few hundred bytes, far below a
+/// pipe's buffer). Both ending means the process is exiting, and a waiter thread reaps it; that
+/// wait has its own `timeout`, so even a process that closes its output and lives on cannot block
+/// the caller. A killed process is reaped by its waiter thread whenever it ends: one in
+/// uninterruptible sleep may take that long.
+fn run_with_deadline(mut command: Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (sent, output) = mpsc::channel();
+    let reader = thread::Builder::new()
+        .name("polyzing-df-output".to_owned())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let read = read_to_end(stdout, &mut out).and_then(|()| read_to_end(stderr, &mut err));
+            // The caller may have given up.
+            let _ = sent.send(read.map(|()| (out, err)));
+        });
+    if let Err(error) = reader {
+        abandon(child);
+        return Err(error);
+    }
+    let (stdout, stderr) = match output.recv_timeout(timeout) {
+        Ok(read) => read?,
+        Err(_) => {
+            abandon(child);
+            return Err(timed_out(timeout));
+        }
+    };
+    let status = reap(child)?
+        .recv_timeout(timeout)
+        .map_err(|_| timed_out(timeout))??;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_to_end(pipe: Option<impl Read>, into: &mut Vec<u8>) -> io::Result<()> {
+    match pipe {
+        Some(mut pipe) => pipe.read_to_end(into).map(drop),
+        None => Ok(()),
+    }
+}
+
+fn timed_out(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("df did not finish within {timeout:?}; it was killed"),
+    )
+}
+
+/// Kills `child` and leaves it to a waiter thread to reap.
+fn abandon(mut child: Child) {
+    if let Err(error) = child.kill() {
+        tracing::warn!(%error, "killing df");
+    }
+    if let Err(error) = reap(child) {
+        tracing::warn!(%error, "starting a thread to reap df");
+    }
+}
+
+/// Waits for `child` on a thread of its own; the receiver gets its exit status.
+fn reap(mut child: Child) -> io::Result<mpsc::Receiver<io::Result<ExitStatus>>> {
+    let (done, status) = mpsc::channel();
+    thread::Builder::new()
+        .name("polyzing-df-wait".to_owned())
+        .spawn(move || {
+            // Nobody may be waiting any more.
+            let _ = done.send(child.wait());
+        })?;
+    Ok(status)
 }
 
 /// The available bytes in `df -P -k` output: a header, then one line whose fields end with
@@ -349,8 +462,8 @@ fn backup(conn: &Connection, space: &dyn FreeSpace, target: &Path) -> Result<Bac
     })
 }
 
-/// `VACUUM INTO` does not sync its output, so the copy is synced before the rename makes it the
-/// backup, and the directory after.
+/// `VACUUM INTO` does not sync its output, so the copy is synced before it becomes the backup, and
+/// the directory after.
 fn write_copy(
     conn: &Connection,
     partial: &Path,
@@ -362,9 +475,33 @@ fn write_copy(
     })?;
     conn.execute("VACUUM INTO ?1", [into])?;
     File::open(partial)?.sync_all()?;
-    fs::rename(partial, target)?;
+    publish(partial, target)?;
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// Makes `partial` the backup at `target` without ever replacing what is there: a hard link
+/// fails atomically when `target` exists, unlike a rename. On a file system without hard links
+/// it checks again and renames, so a file created at `target` in between would be replaced.
+fn publish(partial: &Path, target: &Path) -> Result<(), BackupError> {
+    match fs::hard_link(partial, target) {
+        Ok(()) => Ok(fs::remove_file(partial)?),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(BackupError::TargetExists(target.to_owned()))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if exists(target)? {
+                return Err(BackupError::TargetExists(target.to_owned()));
+            }
+            Ok(fs::rename(partial, target)?)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The database's size as this connection sees it, WAL frames included.

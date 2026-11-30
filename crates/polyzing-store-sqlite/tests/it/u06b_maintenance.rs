@@ -2,9 +2,11 @@
 //! committing.
 
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_store::error::StoreError;
@@ -23,11 +25,13 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
 
-/// Free space the test sets, or a failing check.
+/// Free space the test sets, or a failing check. It can also create a file while it checks,
+/// as another process could between a backup's own checks.
 #[derive(Debug)]
 struct Space {
     available: AtomicU64,
     fails: AtomicBool,
+    creates: Mutex<Option<PathBuf>>,
 }
 
 impl Space {
@@ -35,18 +39,47 @@ impl Space {
         Arc::new(Self {
             available: AtomicU64::new(available),
             fails: AtomicBool::new(false),
+            creates: Mutex::new(None),
         })
     }
 }
 
 impl FreeSpace for Space {
     fn available_bytes(&self, _dir: &Path) -> io::Result<u64> {
+        if let Some(path) = self
+            .creates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            std::fs::write(path, b"someone else's")?;
+        }
         if self.fails.load(Ordering::Relaxed) {
             return Err(io::Error::other("injected failure"));
         }
         Ok(self.available.load(Ordering::Relaxed))
     }
 }
+
+/// Writes an executable shell script standing in for `df`.
+fn fake_df(dir: &Path, body: &str) -> io::Result<PathBuf> {
+    let path = dir.join("fake-df");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(path)
+}
+
+/// Whether process `pid` has stopped running: gone, or a zombie waiting to be reaped.
+fn stopped(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit(')')
+            .next()
+            .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+    })
+}
+
+const HANG: &str = "echo $ > \"$(dirname \"$0\")/pid\"; exec sleep 30";
+const SHORT: Duration = Duration::from_millis(300);
 
 struct Fixture {
     dir: TempDir,
@@ -243,7 +276,89 @@ async fn a_closed_maintenance_thread_refuses_jobs() {
 #[test]
 fn df_reports_free_space_of_a_real_directory() {
     let dir = TempDir::new().unwrap();
-    assert!(DfFreeSpace.available_bytes(dir.path()).unwrap() > 0);
+    let available = DfFreeSpace::default().available_bytes(dir.path());
+    assert!(available.unwrap() > 0);
+}
+
+#[test]
+fn the_configured_df_is_the_one_run() {
+    let dir = TempDir::new().unwrap();
+    let df = fake_df(
+        dir.path(),
+        "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'; echo 'fake 100 90 10 90% /'",
+    )
+    .unwrap();
+    let available = DfFreeSpace::new(df, SHORT).available_bytes(dir.path());
+    assert_eq!(available.unwrap(), 10 * 1024);
+}
+
+#[test]
+fn a_hanging_df_is_killed_and_the_check_times_out() {
+    let dir = TempDir::new().unwrap();
+    let df = fake_df(dir.path(), HANG).unwrap();
+    let error = DfFreeSpace::new(df, SHORT)
+        .available_bytes(dir.path())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+    // SIGKILL lands asynchronously; it is sent before the call returns.
+    let mut tries = 0_u32;
+    while !stopped(pid.trim()) && tries < 1_000_000 {
+        std::thread::yield_now();
+        tries += 1;
+    }
+    assert!(stopped(pid.trim()), "df {} still runs", pid.trim());
+}
+
+#[test]
+fn a_missing_df_fails_the_check() {
+    let dir = TempDir::new().unwrap();
+    let error = DfFreeSpace::new(dir.path().join("no-such-df"), SHORT)
+        .available_bytes(dir.path())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+}
+
+#[test]
+fn a_failing_df_fails_the_check_with_its_message() {
+    let dir = TempDir::new().unwrap();
+    let df = fake_df(dir.path(), "echo boom >&2; exit 1").unwrap();
+    let error = DfFreeSpace::new(df, SHORT)
+        .available_bytes(dir.path())
+        .unwrap_err();
+    assert!(error.to_string().contains("boom"), "{error}");
+}
+
+#[tokio::test]
+async fn a_hanging_df_refuses_the_backup_and_maintenance_goes_on() {
+    let fx = Fixture::new().await.unwrap();
+    let df = fake_df(fx.dir.path(), HANG).unwrap();
+    let maintenance =
+        Maintenance::spawn(fx.store.path(), Arc::new(DfFreeSpace::new(df, SHORT))).unwrap();
+    let target = fx.target("stuck.db");
+    let error = maintenance.backup(&target).await.unwrap_err();
+    assert!(
+        matches!(&error, BackupError::SpaceCheck(e) if e.kind() == io::ErrorKind::TimedOut),
+        "{error:?}"
+    );
+    assert!(!target.exists());
+    assert!(frames(maintenance.checkpoint().await.unwrap()).is_some());
+    maintenance.close().await;
+}
+
+#[tokio::test]
+async fn a_target_created_during_the_backup_is_never_overwritten() {
+    let fx = Fixture::new().await.unwrap();
+    fill(fx.store.writer(), 3, 100).await.unwrap();
+    let target = fx.target("raced.db");
+    *fx.space.creates.lock().unwrap() = Some(target.clone());
+    let error = fx.maintenance.backup(&target).await.unwrap_err();
+    assert!(
+        matches!(error, BackupError::TargetExists(ref p) if *p == target),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"someone else's");
+    assert!(!fx.target("raced.db.partial").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
