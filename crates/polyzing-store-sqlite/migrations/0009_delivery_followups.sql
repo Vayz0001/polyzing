@@ -1,0 +1,21 @@
+-- U08b: delivery follow-ups to migration 0002 (A §7.2, §7.3).
+--
+-- Ids are the 16 bytes of a UUID, times Unix milliseconds.
+
+-- When /replay last re-queued a skipped row: max_delivery_delay counts from it when set, and from
+-- created_at otherwise, so a replayed row is sent, not expired at once.
+ALTER TABLE deliveries ADD COLUMN replayed_at INTEGER;
+
+-- Each webhook destination's failure streak at the newest config generation an attempt outcome
+-- was recorded for: when the streak's first failed attempt was sent and how many attempts failed
+-- in a row since. A success, or an outcome at a newer generation, starts it over; the actor
+-- disables the destination after 24 h failing and 20 consecutive failures.
+CREATE TABLE delivery_failure_streaks (
+    tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
+    destination_id BLOB NOT NULL CHECK (length(destination_id) = 16),
+    generation INTEGER NOT NULL CHECK (generation >= 0),
+    failures INTEGER NOT NULL CHECK (failures >= 0),
+    since INTEGER,
+    PRIMARY KEY (tenant_id, destination_id),
+    CHECK ((failures = 0) = (since IS NULL))
+) STRICT;

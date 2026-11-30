@@ -6,7 +6,8 @@
 //! has expired, so a holder that overran its lease never sends while another may have claimed
 //! the row. The queue counts usage as it goes: `deliveries_ok` on `complete`,
 //! `deliveries_failed` on `fail` and `expire`, and `webhook_attempts` on a webhook row's
-//! `mark_sent`.
+//! `mark_sent`. In the same transaction, `complete`, `retry_at` and `fail` of a webhook row
+//! extend or reset its destination's [`FailureStreak`], which claims hand back to the actor.
 
 use std::fmt;
 use std::future::Future;
@@ -96,7 +97,8 @@ impl ClaimToken {
 
 /// A leased row with everything needed to render and send it the same way on every retry: the
 /// transition's `facts_json`, the rule version, `render_spec`, `destination_generation`,
-/// attempts, transition kind and, for a digest row, its members.
+/// attempts, transition kind and, for a digest row, its members; and what the actor's expiry and
+/// disable rules read: when the row was last queued and its destination's failure streak.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedDelivery {
     /// The tenant.
@@ -115,8 +117,17 @@ pub struct ClaimedDelivery {
     pub notify: Notify,
     /// Requests sent so far.
     pub attempts: u32,
-    /// When the row was committed; `max_delivery_delay` counts from here (A §7.3).
+    /// When the row was committed.
     pub created_at: UtcMillis,
+    /// When the row was last queued to send: its commit, or the latest replay
+    /// (`requeue_skipped`). `max_delivery_delay` counts from here, so a replayed row is sent,
+    /// not expired at once (A §7.3).
+    pub queued_at: UtcMillis,
+    /// The destination's failure streak at the row's `destination_generation` when the row was
+    /// claimed, for a webhook row: `None` when the latest attempt outcome recorded there was a
+    /// success, or none was recorded, and always for other kinds. The store extends or resets it
+    /// with every outcome; the actor adds the outcomes it records after the claim (A §7.3).
+    pub failure_streak: Option<FailureStreak>,
     /// When this lease ends.
     pub lease_until: UtcMillis,
     /// The `polyzing.event/v1` payload of the event the transition reflects, exactly as
@@ -125,6 +136,21 @@ pub struct ClaimedDelivery {
     pub event: Option<Value>,
     /// What to send.
     pub content: DeliveryContent,
+}
+
+/// A webhook destination's run of failed attempts at one config generation (A §7.3): the actor
+/// disables the destination once it has failed for 24 h and 20 attempts in a row.
+///
+/// `retry_at` and `fail` of a row that was sent (`mark_sent`) extend it, except for
+/// `DeliveryError::Render`, which is a bug of ours and reaches no receiver; `complete` resets it,
+/// and so does an outcome at a newer generation, which starts the streak over there. An outcome
+/// at an older generation than the streak's changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FailureStreak {
+    /// When the streak's first failed attempt was sent.
+    pub since: UtcMillis,
+    /// Attempts that failed in a row since.
+    pub failures: NonZeroU32,
 }
 
 /// What a delivery row sends.
@@ -425,7 +451,8 @@ pub trait DeliveryQueue: Send + Sync {
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 
-    /// The receiver accepted the row: `sent`, with its external id when it gave one.
+    /// The receiver accepted the row: `sent`, with its external id when it gave one. A webhook
+    /// row's success resets its destination's [`FailureStreak`].
     fn complete(
         &self,
         tenant: TenantId,
@@ -436,7 +463,8 @@ pub trait DeliveryQueue: Send + Sync {
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 
     /// The attempt failed and may succeed later: `retrying` at `at`, lease released (on 429, `at`
-    /// honours `retry_after`; an actor never sleeps holding a lease).
+    /// honours `retry_after`; an actor never sleeps holding a lease). A webhook row's failure
+    /// extends its destination's [`FailureStreak`].
     fn retry_at(
         &self,
         tenant: TenantId,
@@ -446,7 +474,8 @@ pub trait DeliveryQueue: Send + Sync {
         error: &DeliveryError,
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 
-    /// The row failed for good: `failed(error)`.
+    /// The row failed for good: `failed(error)`. A webhook row's failure extends its
+    /// destination's [`FailureStreak`].
     fn fail(
         &self,
         tenant: TenantId,
@@ -540,7 +569,8 @@ pub trait DeliveryQueue: Send + Sync {
     /// Re-queues the destination's `skipped(destination_changed)` rows as due at `now` and
     /// counts them (`POST /v1/destinations/{id}/replay`, U21c). Each is pinned to the newest
     /// destination generation the store has seen (committed rows, skips, closes), so an edit
-    /// after the replay skips it again.
+    /// after the replay skips it again, and is queued at `now` (`ClaimedDelivery::queued_at`),
+    /// so `max_delivery_delay` counts from the replay.
     fn requeue_skipped(
         &self,
         tenant: TenantId,

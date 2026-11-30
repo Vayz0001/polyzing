@@ -27,7 +27,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::events::{EventOrigin, NewEvent};
 use crate::outbox::{
     ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue, DeliveryStatus,
-    DigestClose, LeaseOutcome, SkipReason,
+    DigestClose, FailureStreak, LeaseOutcome, SkipReason,
 };
 use crate::tenancy::TenantStore;
 use crate::usage::UsageStore;
@@ -76,6 +76,21 @@ async fn fire_with<S: BatchCommitter>(
     due: UtcMillis,
 ) -> Result<Fired, ContractFailure> {
     let (decision, generation) = decision;
+    let row = (decision, generation, DestinationKind::Webhook);
+    fire_row(suite, store, target, row, fired_at, due).await
+}
+
+/// [`fire`] with the row committed for destination generation `row.1` of a destination of kind
+/// `row.2`.
+async fn fire_row<S: BatchCommitter>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    row: (RouteDecision, u64, DestinationKind),
+    fired_at: UtcMillis,
+    due: UtcMillis,
+) -> Result<Fired, ContractFailure> {
+    let (decision, generation, kind) = row;
     let Target {
         tenant,
         rule,
@@ -94,6 +109,7 @@ async fn fire_with<S: BatchCommitter>(
     let mut rows = deliveries(&fired, &[(destination, decision)], due);
     for row in &mut rows {
         row.destination_generation = generation;
+        row.destination_kind = kind;
     }
     let delivery = rows
         .first()
@@ -370,8 +386,9 @@ fn body(suite: &Suite, row: &ClaimedDelivery) -> Result<Vec<u8>, ContractFailure
 /// Runs the outbox suite against `backend`: claims take due rows and expired leases only; a stale
 /// holder's writes are `Lost` and change nothing; a correction is not claimable while its firing is
 /// unfinished; `attempts` counts only `mark_sent`; `release_all_leases` makes leased rows due now;
-/// a digest closes once and an empty window yields no row; skipped rows re-queue; two-tenant
-/// isolation of every read.
+/// a digest closes once and an empty window yields no row; skipped rows re-queue, and
+/// `max_delivery_delay` counts from the replay; a webhook failure streak counts failed attempts per
+/// destination generation; two-tenant isolation of every read.
 ///
 /// # Errors
 ///
@@ -2024,6 +2041,286 @@ where
         return Err(suite.failure("one row", format_args!("{claimed:?}")));
     };
     suite.eq("the same bytes", &before, &body(&suite, row)?)?;
+
+    suite.case("a replay counts max_delivery_delay from the replay");
+    let t8 = Target {
+        destination: DestinationId::new(T0),
+        ..ta
+    };
+    let committed_at = at(130_000);
+    let token = ClaimToken::new(committed_at);
+    let old = fire(&suite, &store, &t8, PUSH, committed_at, committed_at).await?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t8.destination, &token, committed_at, LEASE, max)
+            .await,
+    )?;
+    let queued: Vec<_> = claimed
+        .iter()
+        .map(|row| (row.id, row.created_at, row.queued_at))
+        .collect();
+    suite.eq(
+        "a committed row is queued at its commit",
+        &vec![(old.delivery, committed_at, committed_at)],
+        &queued,
+    )?;
+    lease_outcome(
+        &suite,
+        "skip",
+        LeaseOutcome::Applied,
+        store
+            .skip(
+                a,
+                old.delivery,
+                &token,
+                &SkipReason::DestinationChanged {
+                    current: GENERATION + 1,
+                },
+                at(130_001),
+            )
+            .await,
+    )?;
+    let replayed_at = at(130_000 + 2 * 86_400);
+    suite.ok(
+        "requeue_skipped",
+        store.requeue_skipped(a, t8.destination, replayed_at).await,
+    )?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t8.destination, &token, replayed_at, LEASE, max)
+            .await,
+    )?;
+    let queued: Vec<_> = claimed
+        .iter()
+        .map(|row| (row.id, row.created_at, row.queued_at))
+        .collect();
+    suite.eq(
+        "a replayed row is queued at its replay",
+        &vec![(old.delivery, committed_at, replayed_at)],
+        &queued,
+    )?;
+    complete_all(&suite, &store, a, &[old.delivery], &token, replayed_at).await?;
+
+    suite.case("a webhook failure streak counts failed attempts per generation");
+    let t9 = Target {
+        destination: DestinationId::new(T0),
+        ..ta
+    };
+    let s0 = at(140_000);
+    let later = |seconds| s0.saturating_add(Duration::from_secs(seconds));
+    let token = ClaimToken::new(s0);
+    let streaks = |claimed: &[ClaimedDelivery]| -> Vec<_> {
+        claimed
+            .iter()
+            .map(|row| (row.id, row.failure_streak))
+            .collect()
+    };
+    let r1 = fire(&suite, &store, &t9, PUSH, s0, s0).await?;
+    let r2 = fire(&suite, &store, &t9, PUSH, s0, s0).await?;
+    let claimed = suite.ok(
+        "claim",
+        store.claim(a, t9.destination, &token, s0, LEASE, max).await,
+    )?;
+    suite.eq(
+        "streaks before any outcome",
+        &vec![(r1.delivery, None), (r2.delivery, None)],
+        &streaks(&claimed),
+    )?;
+    for (row, sent) in [(r1.delivery, later(1)), (r2.delivery, later(2))] {
+        lease_outcome(
+            &suite,
+            "mark_sent",
+            LeaseOutcome::Applied,
+            store.mark_sent(a, row, &token, sent).await,
+        )?;
+    }
+    lease_outcome(
+        &suite,
+        "retry_at",
+        LeaseOutcome::Applied,
+        store
+            .retry_at(a, r1.delivery, &token, later(10), &DeliveryError::Http(503))
+            .await,
+    )?;
+    lease_outcome(
+        &suite,
+        "fail",
+        LeaseOutcome::Applied,
+        store
+            .fail(a, r2.delivery, &token, &DeliveryError::Http(500), later(3))
+            .await,
+    )?;
+    let two = Some(FailureStreak {
+        since: later(1),
+        failures: nth(2),
+    });
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t9.destination, &token, later(10), LEASE, max)
+            .await,
+    )?;
+    suite.eq(
+        "the streak after two failed attempts",
+        &vec![(r1.delivery, two)],
+        &streaks(&claimed),
+    )?;
+    let t9b = Target { tenant: b, ..t9 };
+    let theirs = fire(&suite, &store, &t9b, PUSH, later(10), later(10)).await?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(b, t9.destination, &token, later(10), LEASE, max)
+            .await,
+    )?;
+    suite.eq(
+        "another tenant's streak",
+        &vec![(theirs.delivery, None)],
+        &streaks(&claimed),
+    )?;
+    lease_outcome(
+        &suite,
+        "mark_sent",
+        LeaseOutcome::Applied,
+        store.mark_sent(a, r1.delivery, &token, later(11)).await,
+    )?;
+    lease_outcome(
+        &suite,
+        "fail",
+        LeaseOutcome::Applied,
+        store
+            .fail(a, r1.delivery, &token, &DeliveryError::Render, later(12))
+            .await,
+    )?;
+    let r3 = fire(&suite, &store, &t9, PUSH, later(20), later(20)).await?;
+    let r4 = fire_with(
+        &suite,
+        &store,
+        &t9,
+        (PUSH, GENERATION + 1),
+        later(20),
+        later(20),
+    )
+    .await?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t9.destination, &token, later(20), LEASE, max)
+            .await,
+    )?;
+    suite.eq(
+        "a render failure is not the receiver's; a newer generation has no streak yet",
+        &vec![(r3.delivery, two), (r4.delivery, None)],
+        &streaks(&claimed),
+    )?;
+    for (row, sent) in [(r4.delivery, later(21)), (r3.delivery, later(22))] {
+        lease_outcome(
+            &suite,
+            "mark_sent",
+            LeaseOutcome::Applied,
+            store.mark_sent(a, row, &token, sent).await,
+        )?;
+        lease_outcome(
+            &suite,
+            "retry_at",
+            LeaseOutcome::Applied,
+            store
+                .retry_at(a, row, &token, later(30), &DeliveryError::Timeout)
+                .await,
+        )?;
+    }
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t9.destination, &token, later(30), LEASE, max)
+            .await,
+    )?;
+    let one = Some(FailureStreak {
+        since: later(21),
+        failures: nth(1),
+    });
+    suite.eq(
+        "a newer generation starts over and an older one's outcome changes nothing",
+        &vec![(r3.delivery, None), (r4.delivery, one)],
+        &streaks(&claimed),
+    )?;
+    lease_outcome(
+        &suite,
+        "mark_sent",
+        LeaseOutcome::Applied,
+        store.mark_sent(a, r4.delivery, &token, later(31)).await,
+    )?;
+    complete_all(
+        &suite,
+        &store,
+        a,
+        &[r4.delivery, r3.delivery],
+        &token,
+        later(32),
+    )
+    .await?;
+    let r5 = fire_with(
+        &suite,
+        &store,
+        &t9,
+        (PUSH, GENERATION + 1),
+        later(40),
+        later(40),
+    )
+    .await?;
+    let discord = Target {
+        destination: DestinationId::new(T0),
+        ..ta
+    };
+    let r6 = fire_row(
+        &suite,
+        &store,
+        &discord,
+        (PUSH, GENERATION, DestinationKind::DiscordWebhook),
+        later(40),
+        later(40),
+    )
+    .await?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, t9.destination, &token, later(40), LEASE, max)
+            .await,
+    )?;
+    suite.eq(
+        "the streak after a success",
+        &vec![(r5.delivery, None)],
+        &streaks(&claimed),
+    )?;
+    complete_all(&suite, &store, a, &[r5.delivery], &token, later(40)).await?;
+    claim_ids(&suite, &store, &discord, &token, later(40)).await?;
+    lease_outcome(
+        &suite,
+        "mark_sent",
+        LeaseOutcome::Applied,
+        store.mark_sent(a, r6.delivery, &token, later(41)).await,
+    )?;
+    lease_outcome(
+        &suite,
+        "retry_at",
+        LeaseOutcome::Applied,
+        store
+            .retry_at(a, r6.delivery, &token, later(50), &DeliveryError::Network)
+            .await,
+    )?;
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, discord.destination, &token, later(50), LEASE, max)
+            .await,
+    )?;
+    suite.eq(
+        "a Discord row has no webhook streak",
+        &vec![(r6.delivery, None)],
+        &streaks(&claimed),
+    )?;
 
     Ok(suite.passed())
 }

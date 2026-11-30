@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationKind;
+use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::TransitionKind;
 use polyzing_core::event::fact::FactKey;
-use polyzing_core::ids::{DeliveryId, DestinationId, RuleId, TenantId};
+use polyzing_core::ids::{AlertId, DeliveryId, DestinationId, RuleId, TenantId};
 use polyzing_core::rules::policy::{DigestCause, DigestWindow, Notify, RouteDecision};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertOrigin, AlertStore};
@@ -22,6 +23,7 @@ use polyzing_store::error::StoreError;
 use polyzing_store::outbox::{
     ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose, LeaseOutcome, SkipReason,
 };
+use polyzing_store::rules::DestinationStore;
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::prng::XorShift64;
@@ -35,7 +37,7 @@ async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 22,
+        cases: 24,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -320,6 +322,171 @@ async fn an_idle_waiter_wakes_when_rows_become_due_without_a_new_seq() {
     assert!(
         !high_water.has_changed().unwrap(),
         "no new seq was committed"
+    );
+}
+
+/// The status of the tenant's delivery row `row` of `alert`.
+#[cfg(test)]
+async fn status_of(
+    store: &SqliteStore,
+    tenant: TenantId,
+    alert: AlertId,
+    row: DeliveryId,
+) -> DeliveryStatus {
+    let detail = store.alert(tenant, alert).await.unwrap().unwrap();
+    detail
+        .deliveries
+        .iter()
+        .find(|delivery| delivery.id == row)
+        .map(|delivery| delivery.status)
+        .unwrap()
+}
+
+/// Deleting a destination finalizes its unfinished rows (pending, leased, retrying) as
+/// `skipped(destination_off)` in the same transaction and releases their leases, so no actor sends
+/// to it again; its finished rows and another destination's rows stay as they were.
+#[tokio::test]
+async fn deleting_a_destination_skips_its_unfinished_rows() {
+    let backend = SqliteBackend::default();
+    let store = backend.open().await.unwrap();
+    let tenant = store.ensure_default_tenant(T0).await.unwrap();
+    let config =
+        crate::u12_destinations::destination(DestinationKind::Webhook, "https://hooks.test/a");
+    let (gone, _) = store
+        .create_destination(tenant, &config, &Limits::default(), T0)
+        .await
+        .unwrap();
+    let (kept, _) = store
+        .create_destination(tenant, &config, &Limits::default(), T0)
+        .await
+        .unwrap();
+    let rule = RuleId::new(T0);
+    // Four alerts with a row to `gone` each, the last one not due yet; the first also goes to
+    // `kept`.
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    for n in 0..4 {
+        let f = fact(at(n));
+        let fired = transition(
+            tenant,
+            rule,
+            &f,
+            nth(1),
+            TransitionKind::Fired,
+            at(0),
+            Severity::Info,
+        );
+        let due = if n == 3 { at(500) } else { at(0) };
+        let to = if n == 0 {
+            vec![(gone, PUSH), (kept, PUSH)]
+        } else {
+            vec![(gone, PUSH)]
+        };
+        let new_rows = deliveries(&fired, &to, due);
+        rows.push((
+            fired.alert_id,
+            new_rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        ));
+        items.push(BatchItem::Alert(new_alert(
+            tenant,
+            &f,
+            fired,
+            AlertOrigin::Rule,
+            new_rows,
+        )));
+    }
+    store
+        .commit_batch(Batch {
+            items,
+            lane: BatchLane::Facts,
+        })
+        .await
+        .unwrap();
+    let sent = (rows[0].0, rows[0].1[0]);
+    let other = (rows[0].0, rows[0].1[1]);
+    let leased = (rows[1].0, rows[1].1[0]);
+    let retrying = (rows[2].0, rows[2].1[0]);
+    let pending = (rows[3].0, rows[3].1[0]);
+    let token = ClaimToken::new(at(0));
+    let claimed: Vec<_> = store
+        .claim(tenant, gone, &token, at(0), LEASE, nth(4))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(claimed, vec![sent.1, leased.1, retrying.1]);
+    for row in [sent.1, leased.1, retrying.1] {
+        assert_eq!(
+            store.mark_sent(tenant, row, &token, at(1)).await.unwrap(),
+            LeaseOutcome::Applied
+        );
+    }
+    assert_eq!(
+        store
+            .complete(tenant, sent.1, &token, None, at(2))
+            .await
+            .unwrap(),
+        LeaseOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .retry_at(
+                tenant,
+                retrying.1,
+                &token,
+                at(100),
+                &DeliveryError::Http(503)
+            )
+            .await
+            .unwrap(),
+        LeaseOutcome::Applied
+    );
+
+    store.delete_destination(tenant, gone, at(3)).await.unwrap();
+
+    let off = DeliveryStatus::Skipped(SkipReason::DestinationOff);
+    for (what, (alert, row), expected) in [
+        ("sent", sent, DeliveryStatus::Sent),
+        ("leased", leased, off),
+        ("retrying", retrying, off),
+        ("pending", pending, off),
+        ("another destination's", other, DeliveryStatus::Pending),
+    ] {
+        assert_eq!(
+            status_of(&store, tenant, alert, row).await,
+            expected,
+            "{what} row"
+        );
+    }
+    assert_eq!(
+        store
+            .complete(tenant, leased.1, &token, None, at(4))
+            .await
+            .unwrap(),
+        LeaseOutcome::Lost,
+        "the holder of a row of the deleted destination is fenced"
+    );
+    assert_eq!(store.next_due(tenant, gone).await.unwrap(), None);
+    assert_eq!(
+        store
+            .claim(
+                tenant,
+                gone,
+                &ClaimToken::new(at(600)),
+                at(600),
+                LEASE,
+                nth(4)
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(store.next_due(tenant, kept).await.unwrap(), Some(at(0)));
+    assert_eq!(
+        store.requeue_skipped(tenant, gone, at(601)).await.unwrap(),
+        0
     );
 }
 

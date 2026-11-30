@@ -21,6 +21,7 @@ use super::{
     Fail, bump, control, count, found, invalid, json_at, millis_at, on_foreign_key, opt_json_at,
     opt_parsed_at, opt_uuid_at, parsed_at, to_json, u64_at, uuid_at, uuid_key,
 };
+use crate::outbox::finalize_deleted_destination;
 use crate::store::SqliteStore;
 use crate::tenancy::tenant_key;
 
@@ -344,6 +345,8 @@ impl DestinationStore for SqliteStore {
                 "DELETE FROM destinations WHERE tenant_id = ?1 AND id = ?2",
                 (tenant_key(tenant), uuid_key(id.as_uuid())),
             )?)?;
+            // In the same transaction, so no actor ever sends a row of a deleted destination.
+            finalize_deleted_destination(tx, tenant, id)?;
             Ok(revision)
         })
         .await

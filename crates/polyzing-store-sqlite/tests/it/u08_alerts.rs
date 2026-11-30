@@ -18,7 +18,7 @@ async fn the_alerts_suite_passes() {
     let report = contract::run_alerts(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "alerts",
-        cases: 10,
+        cases: 11,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
