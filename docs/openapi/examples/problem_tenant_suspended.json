@@ -1,1 +1,5 @@
-{"stub":"U14"}
+{
+  "status": 403,
+  "title": "The tenant is suspended",
+  "type": "/tenant-suspended"
+}

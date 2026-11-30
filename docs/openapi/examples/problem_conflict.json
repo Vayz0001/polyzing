@@ -1,1 +1,6 @@
-{"stub":"U14"}
+{
+  "detail": "The dedup_key belongs to event evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f, which has other content; nothing was stored.",
+  "status": 409,
+  "title": "The request conflicts with stored data",
+  "type": "/conflict"
+}

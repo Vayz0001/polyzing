@@ -1,1 +1,6 @@
-{"stub":"U14"}
+{
+  "detail": "The ingest queue is full; nothing was stored. Retry with the same dedup_key.",
+  "status": 503,
+  "title": "The service is unavailable",
+  "type": "/unavailable"
+}

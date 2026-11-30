@@ -1,17 +1,15 @@
 //! U11a: login lockout, session ids, CSRF, API keys skipping CSRF, and the setup token flow.
 //!
-//! The flows run through the real router and layers over a real SQLite auth store. SQLite does
-//! not implement the other store traits yet, so [`AuthStore`] forwards the auth traits to it
-//! and answers "closed" for the rest, as `support::NullStore` does.
+//! The flows run through the real router and layers over the real SQLite store, through
+//! `support::TestStore` so a test can make the tenant suspended or session deletes fail.
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
-use std::future::{Future, ready};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -26,43 +24,14 @@ use axum::{Router, routing};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::crypto::{
-    ApiKey, ApiKeyPepper, MasterKey, PasswordHash, SessionTokenHash, SetupToken,
-};
+use polyzing_core::crypto::{ApiKey, ApiKeyPepper, MasterKey, PasswordHash, SetupToken};
 use polyzing_core::entitlements::Limits;
-use polyzing_core::event::fact::FactKey;
-use polyzing_core::ids::{
-    AlertId, ApiKeyId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, ListId,
-    MuteId, RuleId, RuleVersion, ScheduleId, Seq, SourceId, StateGeneration, TenantId, UserId,
-};
-use polyzing_core::rules::ast::{ListBody, ListMember, MuteBody, RuleBody, RuleStatus};
-use polyzing_store::alerts::{
-    AlertDetail, AlertFilter, AlertMatch, AlertStore, AlertSummary, FloodTrip, TransitionRow,
-};
+use polyzing_core::ids::{TenantId, UserId};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiKeySummary, ApiScope, ApiScopes, AuditAction, AuditEntry, AuditLog, KeyGrant,
-    KeyUse, NewApiKey, NewSession, NewSource, OwnerCredentials, Role, SessionStore, SourceName,
-    SourcePatch, SourceStore, StoredApiKey, StoredAuditEntry, StoredSession, StoredSource,
-    StoredUser, UserStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditAction, AuditLog, KeyGrant, NewApiKey, NewSource,
+    SourceName, SourceStore, UserStore,
 };
-use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store::events::{
-    DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StreamTopic,
-};
-use polyzing_store::outbox::{
-    ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DigestClose, DigestMember,
-    DueDigest, ExternalId, LeaseOutcome, SkipReason,
-};
-use polyzing_store::rules::{
-    ActiveDestination, ConfigSnapshot, DestinationPatch, DestinationStatusChange, DestinationStore,
-    ListStore, MuteStore, NewDestination, NewSchedule, RuleCounters, RuleStateRow, RuleStateStore,
-    RuleStatusChange, RuleStore, SavedRule, ScheduleStore, StoredDestination, StoredList,
-    StoredMute, StoredRule, StoredRuleVersion, StoredSchedule, SuppressionRow, TenantSettings,
-    TenantSettingsPatch, TenantSettingsStore,
-};
-use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStatus, TenantStore};
-use polyzing_store::usage::{UsageIncrement, UsageRow, UsageStore};
-use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store::tenancy::TenantStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
 use polyzing_web::ctx::{AppCtx, WebSettings};
@@ -76,7 +45,7 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 use url::Url;
 
-use crate::support;
+use crate::support::{self, TestStore};
 
 const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -88,357 +57,12 @@ const SITE: &str = "http://localhost:18080";
 /// What a helper failed on, outside the assertions.
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-// --- The store --------------------------------------------------------------------------------
-
-/// SQLite for the auth traits, "closed" for the others; `suspended` makes every tenant read as
-/// suspended, and `refuse_deletes` makes every session delete fail as a full writer would.
-struct AuthStore {
-    sqlite: SqliteStore,
-    suspended: AtomicBool,
-    refuse_deletes: AtomicBool,
-}
-
-impl AuthStore {
-    fn as_seen(&self, row: Tenant) -> Tenant {
-        if self.suspended.load(Ordering::SeqCst) {
-            Tenant {
-                status: TenantStatus::Suspended,
-                ..row
-            }
-        } else {
-            row
-        }
-    }
-}
-
-/// Forwards the listed trait methods to SQLite.
-macro_rules! forward {
-    ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $out:ty;)*) => {
-        $(
-            fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = StoreResult<$out>> + Send {
-                self.sqlite.$name($($arg),*)
-            }
-        )*
-    };
-}
-
-/// Implements the listed trait methods as "the store is closed".
-macro_rules! closed {
-    ($(fn $name:ident(&self $(, $arg:ty)*) -> $out:ty;)*) => {
-        $(
-            fn $name(&self $(, _: $arg)*) -> impl Future<Output = StoreResult<$out>> + Send {
-                ready(Err(StoreError::Closed))
-            }
-        )*
-    };
-}
-
-impl TenantStore for AuthStore {
-    forward! {
-        fn ensure_default_tenant(&self, now: UtcMillis) -> TenantId;
-        fn create_tenant(&self, slug: &TenantSlug, now: UtcMillis) -> TenantId;
-        fn config_revision(&self, tenant: TenantId) -> ConfigRevision;
-    }
-
-    async fn tenant(&self, tenant: TenantId) -> StoreResult<Option<Tenant>> {
-        Ok(self
-            .sqlite
-            .tenant(tenant)
-            .await?
-            .map(|row| self.as_seen(row)))
-    }
-
-    async fn tenants(&self) -> StoreResult<Vec<Tenant>> {
-        let rows = self.sqlite.tenants().await?;
-        Ok(rows.into_iter().map(|row| self.as_seen(row)).collect())
-    }
-}
-
-impl UserStore for AuthStore {
-    forward! {
-        fn create_owner(&self, tenant: TenantId, password: &PasswordHash, now: UtcMillis) -> UserId;
-        fn owner_credentials(&self, tenant: TenantId) -> Option<OwnerCredentials>;
-        fn set_password(
-            &self,
-            tenant: TenantId,
-            user: UserId,
-            password: &PasswordHash,
-            now: UtcMillis
-        ) -> u64;
-        fn user(&self, tenant: TenantId, user: UserId) -> Option<StoredUser>;
-        fn role(&self, tenant: TenantId, user: UserId) -> Option<Role>;
-    }
-}
-
-impl SessionStore for AuthStore {
-    forward! {
-        fn create_session(&self, tenant: TenantId, session: &NewSession) -> ();
-        fn session(&self, token: &SessionTokenHash, now: UtcMillis) -> Option<StoredSession>;
-        fn touch_session(&self, tenant: TenantId, token: &SessionTokenHash, now: UtcMillis) -> ();
-        fn delete_user_sessions(&self, tenant: TenantId, user: UserId) -> u64;
-    }
-
-    fn delete_session(
-        &self,
-        tenant: TenantId,
-        token: &SessionTokenHash,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.delete_or_refuse(tenant, token)
-    }
-}
-
-impl AuthStore {
-    async fn delete_or_refuse(
-        &self,
-        tenant: TenantId,
-        token: &SessionTokenHash,
-    ) -> StoreResult<()> {
-        if self.refuse_deletes.load(Ordering::SeqCst) {
-            return Err(StoreError::Saturated);
-        }
-        self.sqlite.delete_session(tenant, token).await
-    }
-}
-
-impl SourceStore for AuthStore {
-    forward! {
-        fn create_source(
-            &self,
-            tenant: TenantId,
-            source: &NewSource,
-            limits: &Limits,
-            now: UtcMillis
-        ) -> SourceId;
-        fn update_source(
-            &self,
-            tenant: TenantId,
-            id: SourceId,
-            patch: &SourcePatch,
-            now: UtcMillis
-        ) -> ();
-        fn delete_source(&self, tenant: TenantId, id: SourceId) -> ();
-        fn source(&self, tenant: TenantId, id: SourceId) -> Option<StoredSource>;
-        fn sources(&self, tenant: TenantId) -> Vec<StoredSource>;
-    }
-}
-
-impl ApiKeyStore for AuthStore {
-    forward! {
-        fn create_api_key(&self, tenant: TenantId, key: &NewApiKey, now: UtcMillis) -> ();
-        fn api_key(&self, id: ApiKeyId, now: UtcMillis) -> Option<StoredApiKey>;
-        fn api_keys(&self, tenant: TenantId) -> Vec<ApiKeySummary>;
-        fn revoke_api_key(&self, tenant: TenantId, id: ApiKeyId, now: UtcMillis) -> ();
-        fn record_key_uses(&self, uses: &[KeyUse]) -> ();
-    }
-}
-
-impl AuditLog for AuthStore {
-    forward! {
-        fn append_audit(&self, tenant: TenantId, entry: &AuditEntry) -> ();
-        fn audit_entries(&self, tenant: TenantId, limit: NonZeroU32) -> Vec<StoredAuditEntry>;
-    }
-}
-
-impl RuleStore for AuthStore {
-    closed! {
-        fn create_rule(&self, TenantId, &RuleBody, RuleStatus, &Limits, UtcMillis) -> SavedRule;
-        fn save_rule(&self, TenantId, RuleId, &RuleBody, &Limits, UtcMillis) -> SavedRule;
-        fn set_rule_status(&self, TenantId, RuleId, &RuleStatusChange, UtcMillis) -> ConfigRevision;
-        fn delete_rule(&self, TenantId, RuleId, UtcMillis) -> ConfigRevision;
-        fn rule(&self, TenantId, RuleId) -> Option<StoredRule>;
-        fn rules(&self, TenantId) -> Vec<StoredRule>;
-        fn rule_versions(&self, TenantId, RuleId) -> Vec<StoredRuleVersion>;
-        fn rule_version(&self, TenantId, RuleId, RuleVersion) -> Option<StoredRuleVersion>;
-        fn ensure_system_rule(&self, TenantId, UtcMillis) -> RuleId;
-        fn record_activation(&self, TenantId, &[(RuleId, RuleVersion)], UtcMillis) -> ();
-        fn snapshot(&self, TenantId) -> ConfigSnapshot;
-    }
-}
-
-impl RuleStateStore for AuthStore {
-    closed! {
-        fn load_rule_state(&self, TenantId, &[(RuleId, StateGeneration)]) -> Vec<RuleStateRow>;
-        fn prune_rule_state(&self, UtcMillis) -> u64;
-        fn rule_counters(&self, TenantId, RuleId, UtcMillis, UtcMillis) -> Vec<RuleCounters>;
-        fn suppressions(&self, TenantId, RuleId, NonZeroU32) -> Vec<SuppressionRow>;
-        fn suppressions_for_fact(&self, TenantId, RuleId, &FactKey) -> Vec<SuppressionRow>;
-    }
-}
-
-impl ListStore for AuthStore {
-    closed! {
-        fn create_list(&self, TenantId, &ListBody, UtcMillis) -> (ListId, ConfigRevision);
-        fn update_list(&self, TenantId, ListId, &ListBody, UtcMillis) -> ConfigRevision;
-        fn delete_list(&self, TenantId, ListId, UtcMillis) -> ConfigRevision;
-        fn list(&self, TenantId, ListId) -> Option<StoredList>;
-        fn lists(&self, TenantId) -> Vec<StoredList>;
-        fn add_members(
-            &self,
-            TenantId,
-            ListId,
-            &[ListMember],
-            &Limits,
-            UtcMillis
-        ) -> ConfigRevision;
-        fn remove_members(&self, TenantId, ListId, &[ListMember], UtcMillis) -> ConfigRevision;
-    }
-}
-
-impl DestinationStore for AuthStore {
-    closed! {
-        fn create_destination(
-            &self,
-            TenantId,
-            &NewDestination,
-            &Limits,
-            UtcMillis
-        ) -> (DestinationId, ConfigRevision);
-        fn update_destination(
-            &self,
-            TenantId,
-            DestinationId,
-            &DestinationPatch,
-            UtcMillis
-        ) -> ConfigRevision;
-        fn set_destination_status(
-            &self,
-            TenantId,
-            DestinationId,
-            &DestinationStatusChange,
-            UtcMillis
-        ) -> ConfigRevision;
-        fn delete_destination(&self, TenantId, DestinationId, UtcMillis) -> ConfigRevision;
-        fn destination(&self, TenantId, DestinationId) -> Option<StoredDestination>;
-        fn destinations(&self, TenantId) -> Vec<StoredDestination>;
-        fn active_destinations(&self) -> Vec<ActiveDestination>;
-    }
-}
-
-impl MuteStore for AuthStore {
-    closed! {
-        fn create_mute(&self, TenantId, &MuteBody, UtcMillis) -> (MuteId, ConfigRevision);
-        fn delete_mute(&self, TenantId, MuteId, UtcMillis) -> ConfigRevision;
-        fn mutes(&self, TenantId, UtcMillis) -> Vec<StoredMute>;
-    }
-}
-
-impl ScheduleStore for AuthStore {
-    closed! {
-        fn create_schedule(
-            &self,
-            TenantId,
-            &NewSchedule,
-            UtcMillis
-        ) -> (ScheduleId, ConfigRevision);
-        fn update_schedule(&self, TenantId, ScheduleId, &NewSchedule, UtcMillis) -> ConfigRevision;
-        fn delete_schedule(&self, TenantId, ScheduleId, UtcMillis) -> ConfigRevision;
-        fn schedule(&self, TenantId, ScheduleId) -> Option<StoredSchedule>;
-        fn schedules(&self, TenantId) -> Vec<StoredSchedule>;
-    }
-}
-
-impl TenantSettingsStore for AuthStore {
-    closed! {
-        fn tenant_settings(&self, TenantId) -> TenantSettings;
-        fn update_tenant_settings(
-            &self,
-            TenantId,
-            &TenantSettingsPatch,
-            UtcMillis
-        ) -> ConfigRevision;
-    }
-}
-
-impl AlertStore for AuthStore {
-    closed! {
-        fn alerts_for_facts(&self, &[FactKey]) -> Vec<AlertMatch>;
-        fn flood_trips_since(&self, UtcMillis) -> Vec<FloodTrip>;
-        fn open_signal_alerts(&self) -> Vec<AlertMatch>;
-        fn transitions_after(&self, TenantId, Seq, &AlertFilter, NonZeroU32) -> Vec<TransitionRow>;
-        fn recent_alerts(
-            &self,
-            TenantId,
-            Option<Seq>,
-            &AlertFilter,
-            NonZeroU32
-        ) -> Vec<AlertSummary>;
-        fn alert(&self, TenantId, AlertId) -> Option<AlertDetail>;
-        fn alert_for_fact(&self, TenantId, RuleId, &FactKey) -> Option<AlertDetail>;
-        fn acknowledge(&self, TenantId, AlertId, UtcMillis) -> ();
-    }
-}
-
-impl EventStore for AuthStore {
-    closed! {
-        fn lookup_dedup(&self, &[DedupLookup]) -> Vec<DedupHit>;
-        fn events_after(&self, TenantId, Seq, &EventFilter, NonZeroU32) -> Vec<StoredEvent>;
-        fn events_between(&self, TenantId, UtcMillis, UtcMillis, NonZeroU32) -> Vec<StoredEvent>;
-        fn event(&self, TenantId, EventId) -> Option<StoredEvent>;
-        fn pruned_through(&self, TenantId, StreamTopic) -> Option<Seq>;
-    }
-}
-
-impl DeliveryQueue for AuthStore {
-    closed! {
-        fn claim(
-            &self,
-            TenantId,
-            DestinationId,
-            &ClaimToken,
-            UtcMillis,
-            Duration,
-            NonZeroU32
-        ) -> Vec<ClaimedDelivery>;
-        fn mark_sent(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
-        fn complete(
-            &self,
-            TenantId,
-            DeliveryId,
-            &ClaimToken,
-            Option<&ExternalId>,
-            UtcMillis
-        ) -> LeaseOutcome;
-        fn retry_at(
-            &self,
-            TenantId,
-            DeliveryId,
-            &ClaimToken,
-            UtcMillis,
-            &DeliveryError
-        ) -> LeaseOutcome;
-        fn fail(
-            &self,
-            TenantId,
-            DeliveryId,
-            &ClaimToken,
-            &DeliveryError,
-            UtcMillis
-        ) -> LeaseOutcome;
-        fn expire(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
-        fn skip(&self, TenantId, DeliveryId, &ClaimToken, &SkipReason, UtcMillis) -> LeaseOutcome;
-        fn renew(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
-        fn next_due(&self, TenantId, DestinationId) -> Option<UtcMillis>;
-        fn release_all_leases(&self, UtcMillis) -> u64;
-        fn due_digests(&self, UtcMillis) -> Vec<DueDigest>;
-        fn digest_members(&self, TenantId, DigestId) -> Vec<DigestMember>;
-        fn close_digest(&self, TenantId, DigestId, &DigestClose, UtcMillis) -> Option<DeliveryId>;
-        fn requeue_skipped(&self, TenantId, DestinationId, UtcMillis) -> u64;
-    }
-}
-
-impl UsageStore for AuthStore {
-    closed! {
-        fn add(&self, &[UsageIncrement]) -> ();
-        fn usage(&self, TenantId, UtcMillis, UtcMillis) -> Vec<UsageRow>;
-    }
-}
-
 // --- The app ----------------------------------------------------------------------------------
 
 /// The app over a fresh database with the default tenant, and what the tests reach into.
 struct Harness {
     app: Router,
-    store: Arc<AuthStore>,
+    store: Arc<TestStore>,
     clock: ManualClock,
     tenant: TenantId,
     token_path: PathBuf,
@@ -458,14 +82,8 @@ async fn harness() -> TestResult<Harness> {
 async fn harness_at(public_url: Option<&str>) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock = ManualClock::new(NOW);
-    let sqlite =
-        SqliteStore::open(&dir.path().join("polyzing.db"), Arc::new(clock.clone())).await?;
-    let tenant = sqlite.ensure_default_tenant(NOW).await?;
-    let store = Arc::new(AuthStore {
-        sqlite,
-        suspended: AtomicBool::new(false),
-        refuse_deletes: AtomicBool::new(false),
-    });
+    let store = Arc::new(TestStore::open(dir.path(), Arc::new(clock.clone())).await?);
+    let tenant = store.ensure_default_tenant(NOW).await?;
     let token_path = dir.path().join("setup-token");
     let settings = Arc::new(WebSettings {
         public_url: public_url.map(Url::parse).transpose()?,

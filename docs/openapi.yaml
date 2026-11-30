@@ -159,7 +159,7 @@ paths:
     post:
       operationId: ingestEvents
       summary: 'Ingest 1 to 100 connector events'
-      description: 'Scope: events:write.'
+      description: 'Scope: events:write. Numbers in `data` are kept as 64-bit integers or double-precision floats, so an integer beyond the 64-bit range loses precision; send such values as strings.'
       tags: [events]
       x-polyzing-unit: U14
       x-polyzing-milestone: 1
@@ -2339,25 +2339,124 @@ components:
       description: Defined by U16 when it builds the endpoint.
     SourceList:
       type: object
-      description: Defined by U14 when it builds the endpoint.
+      required: [sources]
+      properties:
+        sources:
+          type: array
+          description: Oldest first.
+          items:
+            $ref: '#/components/schemas/Source'
     SourceBody:
       type: object
-      description: Defined by U14 when it builds the endpoint.
+      description: A new source, which starts active. Unknown fields are rejected.
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: 1 to 64 characters, no control characters or surrounding whitespace; unique within the tenant, so a taken name is 409.
+          minLength: 1
+          maxLength: 64
     Source:
       type: object
-      description: Defined by U14 when it builds the endpoint.
+      required: [id, name, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          description: The prefixed id, such as `src_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f`. A test event's kind is `<id>.test`.
+        name:
+          type: string
+        status:
+          type: string
+          enum: [active, paused]
+          description: A paused source keeps its keys and rules; ingest refuses its events with /forbidden-scope and its test event with 409.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     SourcePatch:
       type: object
-      description: Defined by U14 when it builds the endpoint.
+      description: A member left out or null keeps its value. Unknown fields are rejected.
+      additionalProperties: false
+      properties:
+        name:
+          type: [string, 'null']
+          description: As in SourceBody.
+          minLength: 1
+          maxLength: 64
+        status:
+          type: [string, 'null']
+          enum: [active, paused, null]
+    ApiKey:
+      type: object
+      description: An API key as listed, never its secret or MAC. Revoked and expired keys are listed too.
+      required: [id, scopes, source, created_at, expires_at, revoked_at, last_used_at]
+      properties:
+        id:
+          type: string
+          description: The key id, the 16 lowercase base32 characters after `pzk_` (A §8.3).
+          pattern: '^[a-z2-7]{16}$'
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: ['events:write', 'events:read', 'alerts:read', 'rules:read', 'rules:write', 'destinations:manage']
+        source:
+          type: [string, 'null']
+          description: The source events are written to; present exactly with events:write.
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+        last_used_at:
+          type: [string, 'null']
+          format: date-time
     ApiKeyList:
       type: object
-      description: Defined by U14 when it builds the endpoint.
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApiKey'
     ApiKeyBody:
       type: object
-      description: Defined by U14 when it builds the endpoint.
+      description: A new key. Unknown fields are rejected.
+      additionalProperties: false
+      required: [scopes]
+      properties:
+        scopes:
+          type: array
+          description: Each scope once.
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            enum: ['events:write', 'events:read', 'alerts:read', 'rules:read', 'rules:write', 'destinations:manage']
+        source:
+          type: [string, 'null']
+          description: One of the tenant's source ids; required with events:write and allowed only with it.
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          description: RFC 3339 with an offset, in the future; without it the key never expires.
     CreatedApiKey:
-      type: object
-      description: Defined by U14 when it builds the endpoint.
+      description: 'The new key''s summary and, this once, the key itself. Sent with `Cache-Control: no-store`.'
+      allOf:
+        - $ref: '#/components/schemas/ApiKey'
+        - type: object
+          required: [key]
+          properties:
+            key:
+              type: string
+              description: The whole key, `pzk_<key id>_<secret>`; no later response shows it.
     MarketList:
       type: object
       description: Defined by U37 when it builds the endpoint.

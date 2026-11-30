@@ -1,1 +1,6 @@
-{"stub":"U14"}
+{
+  "detail": "Ingest needs an API key with the events:write scope.",
+  "status": 403,
+  "title": "The key lacks the required scope",
+  "type": "/forbidden-scope"
+}

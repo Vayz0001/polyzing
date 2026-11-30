@@ -1,1 +1,6 @@
-{"stub":"U14"}
+{
+  "detail": "The body is larger than 256 KiB.",
+  "status": 413,
+  "title": "The request body is too large",
+  "type": "/payload-too-large"
+}
