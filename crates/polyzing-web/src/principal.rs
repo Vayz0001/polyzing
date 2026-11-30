@@ -15,16 +15,13 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::crypto::{
-    ApiKey, ApiKeyPepper, CryptoError, MasterKey, SessionTokenHash, Verdict,
-};
+use polyzing_core::crypto::{ApiKey, ApiKeyPepper, SessionTokenHash, Verdict};
 use polyzing_core::ids::{ApiKeyId, TenantId, UserId};
 use polyzing_store::auth::{
     ApiKeyStore, ApiScope, AuditActor, CsrfToken, KeyGrant, Role, SessionStore, UserStore,
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::tenancy::{Tenant, TenantStatus, TenantStore};
-use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::csrf::{self, CsrfError};
 use crate::ctx::AppCtx;
@@ -232,11 +229,7 @@ where
         .await
         .map_err(unavailable)?
         .ok_or(AuthRejection::Unauthenticated)?;
-    let pepper = api_key_pepper(&ctx.api_key_pepper).map_err(|error| {
-        tracing::error!(%error, "auth: the API key pepper could not be derived");
-        AuthRejection::Unavailable
-    })?;
-    match key.verify(&pepper, &stored.mac) {
+    match key.verify(&ApiKeyPepper::from_bytes(&ctx.api_key_pepper), &stored.mac) {
         Verdict::Match => {}
         Verdict::Mismatch => return Err(AuthRejection::Unauthenticated),
     }
@@ -346,21 +339,6 @@ fn unavailable(error: StoreError) -> AuthRejection {
     AuthRejection::Unavailable
 }
 
-/// The key API-key secrets are MAC'd and verified with, from the pepper subkey `AppCtx`
-/// carries. Key creation uses it too, so the MACs it stores are the ones requests are checked
-/// against.
-///
-/// # Errors
-///
-/// [`CryptoError::KeyDerivation`] when HKDF fails, which it cannot for 32 bytes.
-pub fn api_key_pepper(subkey: &SecretBox<[u8; 32]>) -> Result<ApiKeyPepper, CryptoError> {
-    // Core builds an `ApiKeyPepper` only through `MasterKey`'s HKDF, so the subkey goes through
-    // it once more, under the pepper's label.
-    MasterKey::from_bytes(subkey.expose_secret())
-        .map_err(|_| CryptoError::KeyDerivation)?
-        .api_key_pepper()
-}
-
 #[cfg(test)]
 mod tests {
     use polyzing_store::auth::ApiScopes;
@@ -456,22 +434,6 @@ mod tests {
         }
         let twice = format!("Bearer {text}");
         assert_eq!(read(&[twice.clone(), twice]), None);
-    }
-
-    #[test]
-    fn the_pepper_is_one_key_per_subkey() {
-        let subkey = SecretBox::new(Box::new([7; 32]));
-        let other = SecretBox::new(Box::new([8; 32]));
-        let api_key = ApiKey::generate().unwrap();
-        let mac = api_key.mac(&api_key_pepper(&subkey).unwrap());
-        assert_eq!(
-            api_key.verify(&api_key_pepper(&subkey).unwrap(), &mac),
-            Verdict::Match
-        );
-        assert_eq!(
-            api_key.verify(&api_key_pepper(&other).unwrap(), &mac),
-            Verdict::Mismatch
-        );
     }
 
     #[tokio::test]

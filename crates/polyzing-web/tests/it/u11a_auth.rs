@@ -7,6 +7,7 @@
 use std::error::Error;
 use std::fmt::{self, Write as _};
 use std::future::{Future, ready};
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, RETRY_AFTER,
     SET_COOKIE, WWW_AUTHENTICATE,
@@ -21,7 +23,9 @@ use axum::http::header::{
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::{Extension, Router, routing};
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::crypto::{ApiKey, PasswordHash, SessionTokenHash, SetupToken};
+use polyzing_core::crypto::{
+    ApiKey, ApiKeyPepper, MasterKey, PasswordHash, SessionTokenHash, SetupToken,
+};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
@@ -60,7 +64,7 @@ use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
 use polyzing_web::auth::LoginLimiter;
 use polyzing_web::ctx::{AppCtx, WebSettings};
-use polyzing_web::principal::{Actor, Principal, api_key_pepper};
+use polyzing_web::principal::{Actor, Principal};
 use polyzing_web::problem::Problem;
 use polyzing_web::server::with_layers;
 use secrecy::SecretBox;
@@ -402,7 +406,10 @@ struct Harness {
     clock: ManualClock,
     tenant: TenantId,
     token_path: PathBuf,
-    pepper: [u8; 32],
+    /// The instance's master key; stored key MACs come from its pepper.
+    master: MasterKey,
+    /// Its pepper subkey, the bytes `AppCtx::api_key_pepper` holds.
+    pepper_subkey: Arc<SecretBox<[u8; 32]>>,
     _dir: TempDir,
 }
 
@@ -421,7 +428,8 @@ async fn harness() -> TestResult<Harness> {
         public_url: None,
         setup_token_path: token_path.clone(),
     });
-    let pepper = [9; 32];
+    let master = MasterKey::generate()?;
+    let pepper_subkey = Arc::new(master.api_key_pepper_subkey()?);
     let base = support::app_ctx()?;
     let ctx = AppCtx {
         store: Arc::clone(&store),
@@ -438,7 +446,7 @@ async fn harness() -> TestResult<Harness> {
         wallet_status: base.wallet_status,
         public_replay: base.public_replay,
         destination_kinds: base.destination_kinds,
-        api_key_pepper: Arc::new(SecretBox::new(Box::new(pepper))),
+        api_key_pepper: Arc::clone(&pepper_subkey),
         settings: Arc::clone(&settings),
         metrics: base.metrics,
     };
@@ -455,7 +463,8 @@ async fn harness() -> TestResult<Harness> {
         clock,
         tenant,
         token_path,
-        pepper,
+        master,
+        pepper_subkey,
         _dir: dir,
     })
 }
@@ -555,10 +564,9 @@ impl Harness {
         } else {
             None
         };
-        let pepper = api_key_pepper(&SecretBox::new(Box::new(self.pepper)))?;
         let new = NewApiKey {
             id: key.id(),
-            mac: key.mac(&pepper),
+            mac: key.mac(&self.master.api_key_pepper()?),
             grant: KeyGrant::new(scopes, source)?,
             expires_at: None,
         };
@@ -579,6 +587,13 @@ fn with_key(mut request: Request<Body>, key: &str) -> TestResult<Request<Body>> 
     request
         .headers_mut()
         .insert(AUTHORIZATION, format!("Bearer {key}").parse()?);
+    Ok(request)
+}
+
+/// `request` as if it came over a connection from `peer`.
+fn from_peer(peer: &str, mut request: Request<Body>) -> TestResult<Request<Body>> {
+    let address: SocketAddr = peer.parse()?;
+    request.extensions_mut().insert(ConnectInfo(address));
     Ok(request)
 }
 
@@ -1239,6 +1254,101 @@ async fn a_suspended_tenant_is_refused_with_its_problem() -> TestResult {
             "{}",
             answer.text()
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_made_with_the_master_keys_pepper_verify_through_the_subkey() -> TestResult {
+    let h = harness().await?;
+    let key = ApiKey::generate()?;
+    assert_eq!(
+        key.mac(&ApiKeyPepper::from_bytes(&h.pepper_subkey)),
+        key.mac(&h.master.api_key_pepper()?),
+        "the web's pepper is the master key's"
+    );
+    let stored = h.key(&[ApiScope::AlertsRead]).await?;
+    let answer = h
+        .send(with_key(get("/v1/whoami")?, stored.expose_secret())?)
+        .await?;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+
+    let other_master = MasterKey::generate()?;
+    let foreign = ApiKey::generate()?;
+    let new = NewApiKey {
+        id: foreign.id(),
+        mac: foreign.mac(&other_master.api_key_pepper()?),
+        grant: KeyGrant::new(ApiScopes::empty().with(ApiScope::AlertsRead), None)?,
+        expires_at: None,
+    };
+    h.store.create_api_key(h.tenant, &new, NOW).await?;
+    let answer = h
+        .send(with_key(get("/v1/whoami")?, foreign.expose_secret())?)
+        .await?;
+    assert_eq!(
+        answer.status,
+        StatusCode::UNAUTHORIZED,
+        "another instance's pepper"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_need_the_owner_unless_the_client_is_on_loopback() -> TestResult {
+    let h = harness().await?;
+    h.owner(PASSWORD).await?;
+    let browser = h.browser().await?;
+    let key = h.key(ApiScope::ALL).await?;
+    let remote = |request: Request<Body>| from_peer("192.0.2.1:443", request);
+    let is_metrics = |answer: &Answer| {
+        answer.header(CONTENT_TYPE) == Some("text/plain; version=0.0.4; charset=utf-8")
+    };
+
+    let local = h
+        .send(from_peer("127.0.0.1:50000", get("/metrics")?)?)
+        .await?;
+    assert_eq!(local.status, StatusCode::OK);
+    assert!(is_metrics(&local));
+
+    let owner = h
+        .send(remote(with_session(get("/metrics")?, &browser.session)?)?)
+        .await?;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.text());
+    assert!(is_metrics(&owner));
+
+    let with_key_only = h
+        .send(remote(with_key(get("/metrics")?, key.expose_secret())?)?)
+        .await?;
+    assert_eq!(
+        with_key_only.status,
+        StatusCode::FORBIDDEN,
+        "a key is not the Owner"
+    );
+    assert!(
+        with_key_only.text().contains("/forbidden-scope"),
+        "{}",
+        with_key_only.text()
+    );
+
+    let nobody = h.send(remote(get("/metrics")?)?).await?;
+    assert_eq!(
+        nobody.status,
+        StatusCode::UNAUTHORIZED,
+        "no redirect to the login page"
+    );
+    assert!(
+        nobody.text().contains("/unauthenticated"),
+        "{}",
+        nobody.text()
+    );
+
+    h.clock.advance(8 * HOUR);
+    let expired = h
+        .send(remote(with_session(get("/metrics")?, &browser.session)?)?)
+        .await?;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED);
+    for answer in [&with_key_only, &nobody, &expired] {
+        assert!(!is_metrics(answer));
     }
     Ok(())
 }
