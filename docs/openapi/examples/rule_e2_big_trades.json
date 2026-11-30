@@ -1,0 +1,23 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "Big trades in M",
+  "trigger": {
+    "kind": "trade",
+    "markets": {
+      "ids": [
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ]
+    },
+    "role": "taker"
+  },
+  "where": {
+    "field": "trade.notional_usd",
+    "op": "gt",
+    "value": "50000"
+  },
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001"
+    }
+  ]
+}

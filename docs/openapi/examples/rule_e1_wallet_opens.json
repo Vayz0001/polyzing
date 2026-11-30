@@ -1,0 +1,40 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "Whale X new Politics positions",
+  "trigger": {
+    "kind": "position.changed",
+    "wallets": {
+      "ids": [
+        "0x1111111111111111111111111111111111111111"
+      ]
+    },
+    "actions": [
+      "open"
+    ]
+  },
+  "where": {
+    "all": [
+      {
+        "field": "fill.notional_usd",
+        "op": "gt",
+        "value": "5000"
+      },
+      {
+        "field": "market.tags",
+        "op": "contains_any",
+        "value": [
+          "politics"
+        ]
+      }
+    ]
+  },
+  "frequency": {
+    "mode": "every_time"
+  },
+  "severity": "info",
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001"
+    }
+  ]
+}

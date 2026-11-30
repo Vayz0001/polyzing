@@ -1734,13 +1734,13 @@ components:
       externalValue: openapi/examples/event_out_retraction.json
     rule_big_trades:
       summary: 'Taker trades over $50k in one market (A §6.2). Owned by U07.'
-      externalValue: openapi/examples/rule_big_trades.json
+      externalValue: openapi/examples/rule_a1_big_trades.json
     rule_bid_wall:
       summary: 'Bid wall building (A §6.2). Owned by U07.'
-      externalValue: openapi/examples/rule_bid_wall.json
+      externalValue: openapi/examples/rule_a2_bid_wall.json
     rule_app_warnings:
       summary: 'App warnings from production (A §6.2). Owned by U07.'
-      externalValue: openapi/examples/rule_app_warnings.json
+      externalValue: openapi/examples/rule_a3_app_warnings.json
     facts_trade:
       summary: 'Facts of a trade alert. Owned by U07.'
       externalValue: openapi/examples/facts_trade.json

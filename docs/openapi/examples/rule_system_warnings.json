@@ -1,0 +1,22 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "System warnings",
+  "trigger": {
+    "kind": "system"
+  },
+  "where": {
+    "field": "event.severity",
+    "op": "gte",
+    "value": "warn"
+  },
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001",
+      "mention": {
+        "roles": [
+          "123456789012345678"
+        ]
+      }
+    }
+  ]
+}

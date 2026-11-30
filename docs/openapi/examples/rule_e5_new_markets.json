@@ -1,0 +1,27 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "New politics markets",
+  "trigger": {
+    "kind": "market.created",
+    "tags": {
+      "ids": [
+        "politics"
+      ]
+    }
+  },
+  "where": {
+    "not": {
+      "field": "market.question",
+      "op": "contains_text",
+      "value": "up or down"
+    }
+  },
+  "routes": [
+    {
+      "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001",
+      "delivery": {
+        "mode": "digest"
+      }
+    }
+  ]
+}

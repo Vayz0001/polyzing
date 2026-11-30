@@ -1,0 +1,14 @@
+{
+  "schema": "polyzing.rule/v1",
+  "name": "Every event from my app",
+  "trigger": {
+    "kind": "connector",
+    "sources": {
+      "ids": [
+        "src_0190f0e4b9a87c3d8e2f1a2b3c4d0011"
+      ]
+    }
+  },
+  "severity": "from_event",
+  "routes": []
+}

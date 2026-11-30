@@ -1,7 +1,712 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "rule.schema.json",
   "title": "polyzing.rule/v1",
-  "$comment": "Stub: U07 writes the normative rule grammar here (A §6.1).",
-  "type": "object"
+  "description": "The normative grammar of PolyZing rule documents (A §6.1). Every object refuses unknown fields, a named object is never a positional array, and an explicit null is an error: omit the field instead. The compiler also enforces what this schema cannot say: which fields and operators each trigger kind takes, operand types, references to the tenant's destinations, lists and sources, and the limits of A §6.5 (where depth 4, 32 leaves, 16 children, 500 list values, 200-character strings; 0 to 10 routes, 10 labels, 5 tiers).",
+  "type": "object",
+  "required": [
+    "schema",
+    "name",
+    "trigger"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "enum": [
+        "polyzing.rule/v1"
+      ]
+    },
+    "name": {
+      "type": "string",
+      "description": "1 to 100 characters, no control characters."
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "Default true; false saves the rule paused."
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Label"
+      },
+      "description": "At most 10."
+    },
+    "trigger": {
+      "$ref": "#/$defs/Trigger"
+    },
+    "where": {
+      "$ref": "#/$defs/Condition"
+    },
+    "frequency": {
+      "$ref": "#/$defs/Frequency"
+    },
+    "severity": {
+      "$ref": "#/$defs/Severity"
+    },
+    "on_unknown": {
+      "enum": [
+        "skip",
+        "fire"
+      ],
+      "description": "Default skip."
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Route"
+      },
+      "description": "0 to 10. Absent means the destinations flagged auto_route; [] means inbox, SSE and pull only."
+    }
+  },
+  "$defs": {
+    "Label": {
+      "type": "string",
+      "description": "1 to 32 of a-z, 0-9, _ and -."
+    },
+    "Decimal": {
+      "type": "string",
+      "description": "A plain decimal with at most 6 places and no exponent, such as \"50000\" or \"0.05\". Money is always a string."
+    },
+    "Duration": {
+      "type": "string",
+      "description": "1 to 6 digits and a unit s, m, h or d, such as \"10s\" or \"5m\"."
+    },
+    "SeverityLevel": {
+      "enum": [
+        "info",
+        "warn",
+        "error",
+        "critical"
+      ]
+    },
+    "Subjects": {
+      "description": "\"any\", explicit ids (1 to 500) or a list of the matching kind.",
+      "oneOf": [
+        {
+          "enum": [
+            "any"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "ids"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "list"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "list": {
+              "type": "string",
+              "description": "A list id, lst_..."
+            }
+          }
+        }
+      ]
+    },
+    "Trigger": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TradeTrigger"
+        },
+        {
+          "$ref": "#/$defs/PositionTrigger"
+        },
+        {
+          "$ref": "#/$defs/PriceMoveTrigger"
+        },
+        {
+          "$ref": "#/$defs/DepthChangeTrigger"
+        },
+        {
+          "$ref": "#/$defs/MarketCreatedTrigger"
+        },
+        {
+          "$ref": "#/$defs/MarketResolutionTrigger"
+        },
+        {
+          "$ref": "#/$defs/ConnectorTrigger"
+        },
+        {
+          "$ref": "#/$defs/SystemTrigger"
+        }
+      ]
+    },
+    "TradeTrigger": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "trade"
+          ]
+        },
+        "wallets": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "markets": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "tokens": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "tags": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "side": {
+          "enum": [
+            "buy",
+            "sell",
+            "either"
+          ]
+        },
+        "role": {
+          "enum": [
+            "taker",
+            "maker",
+            "either"
+          ]
+        }
+      },
+      "description": "Needs an id or list subject, or a top-level trade.notional_usd floor above zero: every trade is refused."
+    },
+    "PositionTrigger": {
+      "type": "object",
+      "required": [
+        "kind",
+        "wallets"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "position.changed"
+          ]
+        },
+        "wallets": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "open",
+              "add",
+              "reduce",
+              "close",
+              "redeem",
+              "merge",
+              "split",
+              "convert",
+              "transfer_in",
+              "transfer_out"
+            ]
+          }
+        }
+      },
+      "description": "wallets takes ids or a list."
+    },
+    "PriceMoveTrigger": {
+      "type": "object",
+      "required": [
+        "kind",
+        "tokens",
+        "price",
+        "direction",
+        "delta",
+        "window"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "book.price_move"
+          ]
+        },
+        "tokens": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "price": {
+          "enum": [
+            "best_bid",
+            "best_ask"
+          ]
+        },
+        "direction": {
+          "enum": [
+            "up",
+            "down",
+            "either"
+          ]
+        },
+        "delta": {
+          "$ref": "#/$defs/Decimal"
+        },
+        "window": {
+          "$ref": "#/$defs/Duration",
+          "description": "10s, 30s, 1m, 5m, 15m or 1h: the fixed set both detectors share."
+        }
+      },
+      "description": "tokens takes ids or a list."
+    },
+    "DepthChangeTrigger": {
+      "type": "object",
+      "required": [
+        "kind",
+        "tokens",
+        "side",
+        "band",
+        "direction",
+        "delta_usd",
+        "window"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "book.depth_change"
+          ]
+        },
+        "tokens": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "side": {
+          "enum": [
+            "bid",
+            "ask"
+          ]
+        },
+        "band": {
+          "type": "object",
+          "required": [
+            "from",
+            "width"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "enum": [
+                "best"
+              ]
+            },
+            "width": {
+              "$ref": "#/$defs/Decimal"
+            }
+          }
+        },
+        "direction": {
+          "enum": [
+            "grow",
+            "shrink"
+          ]
+        },
+        "delta_usd": {
+          "$ref": "#/$defs/Decimal"
+        },
+        "window": {
+          "$ref": "#/$defs/Duration",
+          "description": "10s, 30s, 1m, 5m, 15m or 1h: the fixed set both detectors share."
+        }
+      },
+      "description": "tokens takes ids or a list."
+    },
+    "MarketCreatedTrigger": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "market.created"
+          ]
+        },
+        "tags": {
+          "$ref": "#/$defs/Subjects"
+        }
+      }
+    },
+    "MarketResolutionTrigger": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "market.resolution"
+          ]
+        },
+        "markets": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "tags": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "proposed",
+              "disputed",
+              "resolved"
+            ]
+          }
+        }
+      }
+    },
+    "ConnectorTrigger": {
+      "type": "object",
+      "required": [
+        "kind",
+        "sources"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "connector"
+          ]
+        },
+        "sources": {
+          "$ref": "#/$defs/Subjects",
+          "description": "Source ids or \"any\"."
+        },
+        "event_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "An event kind, or one followed by .* such as app.*."
+          }
+        },
+        "wallets": {
+          "$ref": "#/$defs/Subjects"
+        },
+        "markets": {
+          "$ref": "#/$defs/Subjects"
+        }
+      }
+    },
+    "SystemTrigger": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "system"
+          ]
+        },
+        "event_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "A system kind such as system.flood."
+          }
+        }
+      }
+    },
+    "Condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "all"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "all": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Condition"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "any"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "any": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Condition"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "not"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/Condition"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "field",
+            "op"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "A catalog field of the trigger kind, such as trade.notional_usd, position.change_pct, market.neg_risk or event.amount.<name>."
+            },
+            "op": {
+              "enum": [
+                "eq",
+                "ne",
+                "gt",
+                "gte",
+                "lt",
+                "lte",
+                "between",
+                "crosses_above",
+                "crosses_below",
+                "in",
+                "not_in",
+                "contains_any",
+                "contains_all",
+                "contains_none",
+                "contains_text",
+                "starts_with",
+                "glob",
+                "before",
+                "after",
+                "within",
+                "is_true",
+                "is_false"
+              ]
+            },
+            "value": {
+              "description": "Required by every operator but is_true and is_false, which take none. A string, or a list for between, in, not_in and the contains_* set operators. Decimals and percentages are strings."
+            }
+          }
+        }
+      ]
+    },
+    "Frequency": {
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "every_time",
+            "once",
+            "cooldown"
+          ]
+        },
+        "window": {
+          "$ref": "#/$defs/Duration",
+          "description": "Cooldown only, 1s to 7d."
+        },
+        "group_by": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "wallet",
+              "market",
+              "token",
+              "side",
+              "event.kind",
+              "source"
+            ]
+          }
+        },
+        "max_fires": {
+          "type": "integer",
+          "description": "At least 1."
+        },
+        "max_age": {
+          "$ref": "#/$defs/Duration",
+          "description": "10s to 1h; default 2m for trade and position triggers, none otherwise."
+        },
+        "clear_after": {
+          "$ref": "#/$defs/Duration",
+          "description": "Detector triggers, 1s to 1h; default the window."
+        },
+        "clear_ratio": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Detector triggers, strictly between 0 and 1; default 0.8."
+        }
+      }
+    },
+    "Severity": {
+      "oneOf": [
+        {
+          "enum": [
+            "info",
+            "warn",
+            "error",
+            "critical",
+            "from_event"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "default",
+            "tiers"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "$ref": "#/$defs/SeverityLevel"
+            },
+            "tiers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SeverityTier"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "SeverityTier": {
+      "type": "object",
+      "required": [
+        "when",
+        "level"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/Condition"
+        },
+        "level": {
+          "$ref": "#/$defs/SeverityLevel"
+        }
+      }
+    },
+    "Route": {
+      "type": "object",
+      "required": [
+        "destination"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "destination": {
+          "type": "string",
+          "description": "A destination id of the tenant, dst_..."
+        },
+        "min_severity": {
+          "$ref": "#/$defs/SeverityLevel"
+        },
+        "delivery": {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "enum": [
+                "immediate",
+                "digest"
+              ]
+            }
+          },
+          "description": "Machine-class destinations refuse digest; the cadence belongs to the destination."
+        },
+        "quiet": {
+          "enum": [
+            "inherit",
+            "ignore",
+            "skip",
+            "digest",
+            "silent"
+          ]
+        },
+        "silent_below": {
+          "$ref": "#/$defs/SeverityLevel"
+        },
+        "notify_clear": {
+          "type": "boolean"
+        },
+        "mention": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "roles": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "description": "A Discord id the destination allows."
+              }
+            },
+            "users": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "description": "A Discord id the destination allows."
+              }
+            },
+            "min_severity": {
+              "$ref": "#/$defs/SeverityLevel"
+            }
+          }
+        },
+        "format": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "style": {
+              "enum": [
+                "compact",
+                "detailed"
+              ]
+            },
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "description": "A catalog field of the trigger kind."
+              }
+            },
+            "include_event": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "description": "Routes to Machine-class destinations take no silent_below, format.style or format.fields (Machine payloads read only format.include_event), no digest delivery, and no quiet setting that resolves to digest, inherit included."
+    }
+  }
 }

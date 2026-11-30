@@ -1,1 +1,6 @@
-{"stub":"U07"}
+{
+  "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "market_outcome": "Yes",
+  "revision": 0,
+  "stage": "proposed"
+}
