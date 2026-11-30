@@ -83,6 +83,8 @@ CREATE TABLE alert_transitions (
     severity TEXT NOT NULL CHECK (severity IN ('info', 'warn', 'error', 'critical')),
     facts_json TEXT NOT NULL,
     corrects BLOB CHECK (corrects IS NULL OR length(corrects) = 16),
+    -- The events or public_events row the transition reflects, for include_event.
+    event_id BLOB CHECK (event_id IS NULL OR length(event_id) = 16),
     UNIQUE (alert_id, n),
     CHECK ((n = 1) = (kind = 'fired'))
 ) STRICT;
@@ -90,14 +92,19 @@ CREATE TABLE alert_transitions (
 CREATE INDEX alert_transitions_tenant_seq ON alert_transitions (tenant_id, seq);
 
 -- A digest window of one destination. Open while closed_at is NULL; closing it freezes its
--- members and names the one delivery row that sends them.
+-- members, names the one delivery row that sends them, and records the destination's next window
+-- (next_id, next_closes_at), which takes members that arrive for this window after it closed.
 CREATE TABLE digests (
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     destination_id BLOB NOT NULL CHECK (length(destination_id) = 16),
     closes_at INTEGER NOT NULL,
     closed_at INTEGER,
-    delivery_id BLOB CHECK (delivery_id IS NULL OR closed_at IS NOT NULL)
+    delivery_id BLOB CHECK (delivery_id IS NULL OR closed_at IS NOT NULL),
+    next_id BLOB CHECK (next_id IS NULL OR length(next_id) = 16),
+    next_closes_at INTEGER,
+    CHECK ((closed_at IS NULL) = (next_id IS NULL)),
+    CHECK ((next_id IS NULL) = (next_closes_at IS NULL))
 ) STRICT;
 
 CREATE INDEX digests_open ON digests (closes_at) WHERE closed_at IS NULL;
@@ -105,13 +112,16 @@ CREATE INDEX digests_open ON digests (closes_at) WHERE closed_at IS NULL;
 -- The outbox: one row per transition and destination, with the route outcome and the render
 -- inputs fixed at commit, or one row per closed digest window (transition_id NULL). A digested
 -- transition row is a member of the window digest_id names. priority 0 is claimed first.
+-- destination_generation is the destination config the row may be sent to; skipped_generation is
+-- the newer one an actor saw when it skipped the row as destination_changed.
 CREATE TABLE deliveries (
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     destination_id BLOB NOT NULL CHECK (length(destination_id) = 16),
     destination_kind TEXT NOT NULL
         CHECK (destination_kind IN ('webhook', 'discord_webhook', 'discord_bot_channel')),
-    destination_generation INTEGER CHECK (destination_generation >= 0),
+    destination_generation INTEGER NOT NULL CHECK (destination_generation >= 0),
+    skipped_generation INTEGER CHECK (skipped_generation >= 0),
     transition_id BLOB REFERENCES alert_transitions (id) ON DELETE CASCADE,
     alert_id BLOB REFERENCES alerts (id) ON DELETE CASCADE,
     transition_n INTEGER CHECK (transition_n >= 1),
@@ -137,7 +147,9 @@ CREATE TABLE deliveries (
     CHECK ((status = 'digested') = (transition_id IS NOT NULL AND digest_id IS NOT NULL)),
     CHECK ((status = 'leased') = (claim_token IS NOT NULL)),
     CHECK ((status = 'leased') = (lease_until IS NOT NULL)),
-    CHECK ((status IN ('pending', 'retrying')) = (next_attempt_at IS NOT NULL))
+    CHECK ((status IN ('pending', 'retrying')) = (next_attempt_at IS NOT NULL)),
+    CHECK ((skipped_generation IS NOT NULL)
+        = (status = 'skipped' AND coalesce(reason, '') = 'destination_changed'))
 ) STRICT;
 
 CREATE INDEX deliveries_claim ON deliveries (tenant_id, destination_id, status, next_attempt_at);

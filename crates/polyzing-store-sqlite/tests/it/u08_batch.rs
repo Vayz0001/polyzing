@@ -2,6 +2,7 @@
 //! item, the seqs it took are handed out again, both lanes commit, and a cursor never skips a row
 //! while control and facts batches commit concurrently.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use polyzing_core::event::alert::TransitionKind;
@@ -237,4 +238,105 @@ async fn a_cursor_never_skips_a_row_under_interleaved_control_and_facts_commits(
         .collect();
     every.sort_unstable();
     assert_eq!(every, (1..=2 * PER_LANE).collect::<Vec<_>>());
+}
+
+/// One page of the merged alerts and events stream, read as U18 must (the rule on
+/// `EventStore::events_after`): the high-water mark first, then each topic after the cursor with
+/// `between` run between the two reads, rows above the mark dropped, and the cursor advanced to
+/// the lowest of the mark and the last `seq` of each topic that returned a full page. Returns the
+/// rows emitted, in `seq` order, and the next cursor.
+async fn merged_page<F: std::future::Future<Output = ()>>(
+    store: &SqliteStore,
+    tenant: TenantId,
+    cursor: Seq,
+    limit: NonZeroU32,
+    between: F,
+) -> StoreResult<(Vec<Seq>, Seq)> {
+    let high = *store.writer().high_water().borrow();
+    let events = store
+        .events_after(tenant, cursor, &EventFilter::default(), limit)
+        .await?;
+    between.await;
+    let transitions = store
+        .transitions_after(tenant, cursor, &AlertFilter::default(), limit)
+        .await?;
+    let full = |len: usize| usize::try_from(limit.get()).ok() == Some(len);
+    let mut next = high;
+    if let Some(last) = events.last().filter(|_| full(events.len())) {
+        next = next.min(last.seq);
+    }
+    if let Some(last) = transitions.last().filter(|_| full(transitions.len())) {
+        next = next.min(last.seq);
+    }
+    let mut emitted: Vec<Seq> = events
+        .iter()
+        .map(|event| event.seq)
+        .chain(transitions.iter().map(|row| row.seq))
+        .filter(|seq| *seq > cursor && *seq <= next)
+        .collect();
+    emitted.sort_unstable();
+    Ok((emitted, next))
+}
+
+#[tokio::test]
+async fn one_cursor_over_both_topics_skips_nothing_when_a_commit_lands_between_the_reads() {
+    let (_backend, store, tenant) = open().await.unwrap();
+    let source = SourceId::new(T0);
+    let rule = RuleId::new(T0);
+    let alert = |seconds: i64| {
+        let f = fact(at(seconds));
+        let fired = transition(
+            tenant,
+            rule,
+            &f,
+            nth(1),
+            TransitionKind::Fired,
+            at(seconds),
+            Severity::Info,
+        );
+        BatchItem::Alert(new_alert(tenant, &f, fired, AlertOrigin::Rule, Vec::new()))
+    };
+    // Events at seq 1, 2, 3 and 5; a transition at 4.
+    for item in [
+        BatchItem::Event(event(tenant, source, "e1", 1).unwrap()),
+        BatchItem::Event(event(tenant, source, "e2", 2).unwrap()),
+        BatchItem::Event(event(tenant, source, "e3", 3).unwrap()),
+        alert(4),
+        BatchItem::Event(event(tenant, source, "e5", 5).unwrap()),
+    ] {
+        store
+            .commit_batch(batch(BatchLane::Control, vec![item]))
+            .await
+            .unwrap();
+    }
+
+    // Event 6 and transition 7 commit after the events page was read and before the transitions
+    // page: the events page is full, and the transitions page sees 7 above the high-water mark.
+    let late = batch(
+        BatchLane::Facts,
+        vec![
+            BatchItem::Event(event(tenant, source, "e6", 6).unwrap()),
+            alert(7),
+        ],
+    );
+    let commit_late = async {
+        let committed = store.commit_batch(late).await.unwrap();
+        assert_eq!(committed.last_seq, Some(seq(7)));
+    };
+    let (first, cursor) = merged_page(&store, tenant, Seq::ZERO, nth(2), commit_late)
+        .await
+        .unwrap();
+    assert_eq!((first, cursor), (vec![seq(1), seq(2)], seq(2)));
+    let (second, cursor) = merged_page(&store, tenant, cursor, nth(2), async {})
+        .await
+        .unwrap();
+    assert_eq!((second, cursor), (vec![seq(3), seq(4), seq(5)], seq(5)));
+    let (third, cursor) = merged_page(&store, tenant, cursor, nth(2), async {})
+        .await
+        .unwrap();
+    assert_eq!((third, cursor), (vec![seq(6), seq(7)], seq(7)));
+    let (fourth, cursor) = merged_page(&store, tenant, cursor, nth(2), async {})
+        .await
+        .unwrap();
+    assert_eq!((fourth, cursor), (Vec::new(), seq(7)));
 }

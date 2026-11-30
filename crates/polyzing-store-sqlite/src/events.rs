@@ -1,6 +1,7 @@
 //! Events and connector dedup on SQLite: the `events` and `public_events` tables of migration
 //! 0002, `retention_marks` reads and `EventStore` on `SqliteStore`.
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
@@ -113,9 +114,12 @@ fn stored_event(row: &Row<'_>) -> rusqlite::Result<StoredEvent> {
 /// The retained events under the client keys among `keys`; a server-assigned key matches
 /// nothing.
 fn lookup_dedup(tx: &Transaction<'_>, keys: &[DedupLookup]) -> rusqlite::Result<Vec<DedupHit>> {
+    // A key asked for twice would otherwise be found twice when the copies land in two chunks.
+    let mut seen = HashSet::new();
     let client: Vec<(&DedupLookup, &str)> = keys
         .iter()
         .filter_map(|lookup| lookup.key.client().map(|key| (lookup, key)))
+        .filter(|(lookup, key)| seen.insert((lookup.tenant, lookup.source, *key)))
         .collect();
     let mut hits = Vec::new();
     for chunk in client.chunks(CHUNK) {

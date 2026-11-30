@@ -21,7 +21,8 @@ async fn the_events_suite_passes() {
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
 
-/// A dedup lookup larger than one statement finds every retained key once, and only client keys.
+/// A dedup lookup larger than one statement finds every retained key once, and only client keys,
+/// even when one key is asked for in two chunks.
 #[tokio::test]
 async fn a_dedup_lookup_larger_than_one_statement_finds_every_key_once() {
     let backend = SqliteBackend::default();
@@ -58,6 +59,8 @@ async fn a_dedup_lookup_larger_than_one_statement_finds_every_key_once() {
         source,
         key: DedupKey::assigned(EventId::new(T0)),
     });
+    // The same key in the first and the last chunk is still one hit.
+    keys.push(keys[0].clone());
     let mut found: Vec<EventId> = store
         .lookup_dedup(&keys)
         .await

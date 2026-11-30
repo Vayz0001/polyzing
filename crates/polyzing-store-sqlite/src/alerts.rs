@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::event::alert::{AlertTransition, TransitionKind};
+use polyzing_core::event::alert::{AlertTransition, TransitionKind, delivery_id};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
-    AlertId, DeliveryId, DestinationId, DigestId, RuleId, Seq, TenantId, TransitionId,
+    AlertId, DeliveryId, DestinationId, DigestId, EventId, RuleId, Seq, TenantId, TransitionId,
 };
 use polyzing_core::rules::policy::DigestWindow;
 use polyzing_core::severity::Severity;
@@ -17,25 +17,27 @@ use polyzing_store::alerts::{
     AlertSummary, Firing, FiringDelivery, FloodTrip, NewAlert, NewTransition, TransitionRow,
 };
 use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store::outbox::DeliveryRecord;
+use polyzing_store::outbox::{DeliveryRecord, NewDelivery};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
 
 use crate::batch::TxError;
 use crate::batch::col::{self, CHUNK, FINALITIES, Query, TRANSITION_COLUMNS};
-use crate::outbox;
+use crate::outbox::{self, STATUS_COLUMNS};
 use crate::store::{SqliteStore, store_error};
 use crate::tenancy::tenant_key;
 use crate::writer::{SeqAlloc, WriteLane};
 
 /// Inserts a new alert of a batch (`BatchItem::Alert`): the alert row, its `fired` transition
-/// with the next `seq`, and its delivery rows through `outbox::insert_deliveries`.
-/// `TxError::Conflict` when the alert, transition or a delivery row exists.
+/// with the next `seq` and the event it reflects, and its delivery rows through
+/// `outbox::insert_deliveries`. `TxError::Conflict` when the alert, transition or a delivery row
+/// exists.
 ///
 /// # Errors
 ///
-/// [`TxError::Conflict`] as above, and [`TxError::Sqlite`] for any SQLite failure or a firing
-/// that is not transition 1 of kind `fired`.
+/// [`TxError::Conflict`] as above, and [`TxError::Sqlite`] for any SQLite failure, a firing
+/// that is not transition 1 of kind `fired`, a delivery row of another transition or with
+/// another id than its natural key, or an event that is neither the tenant's nor public.
 pub fn insert_alert(
     tx: &Transaction<'_>,
     seq: &mut SeqAlloc,
@@ -85,8 +87,8 @@ pub fn insert_alert(
     if inserted == 0 {
         return Err(TxError::Conflict);
     }
-    insert_transition_row(tx, alert.tenant, fired, seq)?;
-    outbox::insert_deliveries(tx, &alert.deliveries)
+    insert_transition_row(tx, alert.tenant, fired, seq, alert.event)?;
+    insert_bound_deliveries(tx, fired, &alert.deliveries)
 }
 
 /// Inserts a later transition of a batch (`BatchItem::Transition`) with the next `seq`, updates
@@ -98,8 +100,9 @@ pub fn insert_alert(
 ///
 /// # Errors
 ///
-/// [`TxError::Conflict`] as above, and [`TxError::Sqlite`] for any SQLite failure or a
-/// transition of kind `fired`.
+/// [`TxError::Conflict`] as above, and [`TxError::Sqlite`] for any SQLite failure, a
+/// transition of kind `fired`, or a delivery row or event that does not belong to it (as for
+/// [`insert_alert`]).
 pub fn insert_transition(
     tx: &Transaction<'_>,
     seq: &mut SeqAlloc,
@@ -132,8 +135,27 @@ pub fn insert_transition(
     if updated == 0 {
         return Err(TxError::Conflict);
     }
-    insert_transition_row(tx, transition.tenant, t, seq)?;
-    outbox::insert_deliveries(tx, &transition.deliveries)
+    insert_transition_row(tx, transition.tenant, t, seq, transition.event)?;
+    insert_bound_deliveries(tx, t, &transition.deliveries)
+}
+
+/// Inserts the delivery rows of `transition`, refusing any row that names another transition or
+/// does not carry the natural-key id of its destination, so an item never writes a row for
+/// another alert or tenant.
+fn insert_bound_deliveries(
+    tx: &Transaction<'_>,
+    transition: &AlertTransition,
+    deliveries: &[NewDelivery],
+) -> Result<(), TxError> {
+    let bound = deliveries.iter().all(|row| {
+        row.transition == transition.id && row.id == delivery_id(transition.id, row.destination)
+    });
+    if !bound {
+        return Err(col::invalid(
+            "a delivery row belongs to the transition it is committed with",
+        ));
+    }
+    outbox::insert_deliveries(tx, deliveries)
 }
 
 fn insert_transition_row(
@@ -141,12 +163,30 @@ fn insert_transition_row(
     tenant: TenantId,
     t: &AlertTransition,
     seq: Seq,
+    event: Option<EventId>,
 ) -> Result<(), TxError> {
+    if let Some(event) = event {
+        // The tenant's own event, or a public fact; never another tenant's event.
+        let stored: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1 AND tenant_id = ?2)
+                     OR EXISTS (SELECT 1 FROM public_events WHERE id = ?1)",
+            )?
+            .query_row(
+                params![event.as_uuid().as_bytes(), tenant_key(tenant)],
+                |row| row.get(0),
+            )?;
+        if !stored {
+            return Err(col::invalid(
+                "a transition's event is the tenant's or public, committed first",
+            ));
+        }
+    }
     let inserted = tx
         .prepare_cached(
             "INSERT INTO alert_transitions (tenant_id, id, alert_id, n, kind, seq, at,
-                 rule_version, severity, facts_json, corrects)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
+                 rule_version, severity, facts_json, corrects, event_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT DO NOTHING",
         )?
         .execute(params![
             tenant_key(tenant),
@@ -160,6 +200,7 @@ fn insert_transition_row(
             t.severity.as_str(),
             col::json_text(&t.facts)?,
             t.corrects.map(|corrected| *corrected.as_uuid().as_bytes()),
+            event.map(|event| *event.as_uuid().as_bytes()),
         ])?;
     if inserted == 0 {
         return Err(TxError::Conflict);
@@ -286,11 +327,11 @@ fn with_firings(
 ) -> rusqlite::Result<Vec<AlertMatch>> {
     let mut rows: HashMap<Uuid, Vec<FiringDelivery>> = HashMap::new();
     for chunk in matches.chunks(CHUNK) {
-        let mut query = Query::new(
-            "SELECT d.alert_id, d.destination_id, d.status, d.reason, d.digest_id, g.closes_at
-             FROM deliveries d LEFT JOIN digests g ON g.id = d.digest_id
-             WHERE d.transition_n = 1",
-        );
+        let mut query = Query::new(&format!(
+            "SELECT d.alert_id, d.destination_id, {STATUS_COLUMNS}, g.closes_at
+                 FROM deliveries d LEFT JOIN digests g ON g.id = d.digest_id
+                 WHERE d.transition_n = 1"
+        ));
         query.any_of(
             "d.alert_id",
             chunk
@@ -300,7 +341,7 @@ fn with_firings(
         query.sql(" ORDER BY d.alert_id, d.destination_id");
         for (alert, delivery) in query.rows(tx, |row| {
             let status = outbox::status(row, 2)?;
-            let digest = match (col::opt_uuid(row, 4)?, col::opt_millis(row, 5)?) {
+            let digest = match (col::opt_uuid(row, 4)?, col::opt_millis(row, 6)?) {
                 (Some(id), Some(closes_at)) => Some(DigestWindow {
                     id: DigestId::from_uuid(id),
                     closes_at,
@@ -449,23 +490,23 @@ fn detail(
         .query_map(params![tenant, id], transition_row)?
         .collect::<rusqlite::Result<_>>()?;
     let deliveries = tx
-        .prepare_cached(
-            "SELECT d.id, d.transition_id, d.destination_id, d.status, d.reason, d.digest_id,
-                 d.attempts, d.external_id, d.created_at, d.last_attempt_at, d.next_attempt_at
-             FROM deliveries d WHERE d.tenant_id = ?1 AND d.alert_id = ?2
-             ORDER BY d.transition_n, d.destination_id",
-        )?
+        .prepare_cached(&format!(
+            "SELECT d.id, d.transition_id, d.destination_id, {STATUS_COLUMNS},
+                     d.attempts, d.external_id, d.created_at, d.last_attempt_at, d.next_attempt_at
+                 FROM deliveries d WHERE d.tenant_id = ?1 AND d.alert_id = ?2
+                 ORDER BY d.transition_n, d.destination_id"
+        ))?
         .query_map(params![tenant, id], |row| {
             Ok(DeliveryRecord {
                 id: DeliveryId::from_uuid(col::uuid(row, 0)?),
                 transition: TransitionId::from_uuid(col::uuid(row, 1)?),
                 destination: DestinationId::from_uuid(col::uuid(row, 2)?),
                 status: outbox::status(row, 3)?,
-                attempts: col::int(row, 6)?,
-                external_id: col::opt_parsed(row, 7)?,
-                created_at: col::millis(row, 8)?,
-                last_attempt_at: col::opt_millis(row, 9)?,
-                next_attempt_at: col::opt_millis(row, 10)?,
+                attempts: col::int(row, 7)?,
+                external_id: col::opt_parsed(row, 8)?,
+                created_at: col::millis(row, 9)?,
+                last_attempt_at: col::opt_millis(row, 10)?,
+                next_attempt_at: col::opt_millis(row, 11)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

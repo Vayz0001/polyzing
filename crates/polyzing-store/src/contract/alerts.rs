@@ -205,6 +205,7 @@ pub fn new_alert(
         finality: Finality::NotApplicable,
         origin,
         fired,
+        event: None,
         deliveries,
     }
 }
@@ -222,6 +223,7 @@ pub fn new_transition(
         content_hash: ContentHash::of_json(&json!({"n": transition.n.get()})),
         finality: Finality::NotApplicable,
         transition,
+        event: None,
         deliveries,
     }
 }

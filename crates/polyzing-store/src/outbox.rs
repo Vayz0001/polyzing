@@ -22,7 +22,9 @@ use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
     DeliveryId, DestinationId, DigestId, MuteId, Seq, TenantId, TransitionId,
 };
-use polyzing_core::rules::policy::{DigestCause, Notify, RouteDecision, RouteOutcome};
+use polyzing_core::rules::policy::{
+    DigestCause, DigestWindow, Notify, RouteDecision, RouteOutcome,
+};
 use serde_json::Value;
 use uuid::{Timestamp, Uuid};
 
@@ -33,11 +35,12 @@ use crate::error::StoreResult;
 /// attempt time. Unique per `(transition_id, destination_id)`.
 ///
 /// The row takes its tenant, alert, `seq` and priority from its transition, which must be
-/// committed first (in the same item): higher severities are claimed first. A `Digested`
-/// decision must carry its window; the row joins it, opening it if needed. A digested
-/// correction joins its firing's window instead while that window is still open, and a window
-/// closed meanwhile hands its late members to the next one, so a correction never overtakes
-/// its firing (A §7.7).
+/// committed first (in the same item) and must be the transition the row is committed with:
+/// higher severities are claimed first. A `Digested` decision must carry its window; the row
+/// joins it, opening it if needed. A digested row of a later transition joins the open window
+/// holding an earlier transition of its alert instead, whatever routed it to a digest, and a row
+/// for a window that has closed joins the next window that window's close named, so a
+/// correction never overtakes what it corrects (A §7.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewDelivery {
     /// The row's id, `delivery_id(transition, destination)`: the `webhook-id`.
@@ -101,9 +104,10 @@ pub struct ClaimedDelivery {
     pub id: DeliveryId,
     /// The destination.
     pub destination: DestinationId,
-    /// The destination's `config_generation` at commit, or `None` after a replay
-    /// (`requeue_skipped`), which sends to the destination as it is now.
-    pub destination_generation: Option<u64>,
+    /// The destination's `config_generation` the row may be sent to: the one at commit (at
+    /// close for a digest), or the one pinned by a replay (`requeue_skipped`). A different
+    /// generation at send skips the row as `destination_changed` (A §7.1).
+    pub destination_generation: u64,
     /// The format resolved at commit.
     pub render_spec: Value,
     /// Whether the message raises a push notification.
@@ -114,6 +118,10 @@ pub struct ClaimedDelivery {
     pub created_at: UtcMillis,
     /// When this lease ends.
     pub lease_until: UtcMillis,
+    /// The `polyzing.event/v1` payload of the event the transition reflects, exactly as
+    /// committed, for `include_event` (A §7.5); `None` for a digest or a transition without
+    /// one.
+    pub event: Option<Value>,
     /// What to send.
     pub content: DeliveryContent,
 }
@@ -226,30 +234,24 @@ impl FromStr for DeliveryError {
 pub enum SkipReason {
     /// The destination was disabled, suspended or deleted.
     DestinationOff,
-    /// The destination's `config_generation` changed since commit (a new URL or channel);
-    /// `/replay` can resend it.
-    DestinationChanged,
+    /// The destination's `config_generation` changed since the row was committed (a new URL or
+    /// channel); `/replay` can resend it.
+    DestinationChanged {
+        /// The destination's generation when the row was skipped. A replay pins the newest
+        /// generation the store has seen for the destination, so an edit after the replay skips
+        /// the row again.
+        current: u64,
+    },
 }
 
 impl SkipReason {
-    /// The stored name.
+    /// The stored name: `destination_off` or `destination_changed`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DestinationOff => "destination_off",
-            Self::DestinationChanged => "destination_changed",
+            Self::DestinationChanged { .. } => "destination_changed",
         }
-    }
-}
-
-impl FromStr for SkipReason {
-    type Err = UnknownOutboxName;
-
-    fn from_str(text: &str) -> Result<Self, UnknownOutboxName> {
-        [Self::DestinationOff, Self::DestinationChanged]
-            .into_iter()
-            .find(|reason| reason.as_str() == text)
-            .ok_or_else(|| UnknownOutboxName(text.to_owned()))
     }
 }
 
@@ -362,12 +364,15 @@ pub struct DigestMember {
 }
 
 /// The closer's decision for one digest window: the member set it read with
-/// `DeliveryQueue::digest_members`, and the outcome of each member its re-check excluded, such
-/// as `RouteOutcome::Muted(MuteId)`.
+/// `DeliveryQueue::digest_members`, the outcome of each member its re-check excluded, such
+/// as `RouteOutcome::Muted(MuteId)`, and the window that takes members joining after the read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DigestClose {
     /// The members read, by delivery row.
     pub members: Vec<DeliveryId>,
+    /// The destination's next window by its policy, closing after this one: members that joined
+    /// after the read go there, and so do rows committed later for this closed window.
+    pub next: DigestWindow,
     /// Members the re-check excluded, each with a final outcome: `Filtered`, `Skipped`,
     /// `Held`, `Muted` or `QuietSkipped`.
     pub excluded: Vec<(DeliveryId, RouteOutcome)>,
@@ -395,6 +400,11 @@ pub trait DeliveryQueue: Send + Sync {
     /// Leases up to `max` rows of the destination with `token` until `now + lease`: rows due by
     /// `now` and rows whose lease expired, by priority then `seq`, skipping any row whose alert
     /// has an earlier unfinished transition to the same destination (A §7.2).
+    ///
+    /// A digest row carries every member's transition, so it waits like them, and also waits for
+    /// every earlier (lower `seq`) unfinished digest row of the destination; a transition row
+    /// waits for an unfinished digest row holding an earlier transition of its alert. Unfinished
+    /// means pending, retrying or leased; priority never lets a row overtake what it waits for.
     fn claim(
         &self,
         tenant: TenantId,
@@ -474,8 +484,8 @@ pub trait DeliveryQueue: Send + Sync {
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 
     /// The earliest time a row of the destination becomes claimable (a due time or a lease
-    /// expiry), or `None` when it has nothing queued. Actors sleep until then or a commit wakes
-    /// them.
+    /// expiry) without waiting for another row, or `None` when it has nothing queued. Actors
+    /// sleep until then or a commit wakes them.
     fn next_due(
         &self,
         tenant: TenantId,
@@ -504,10 +514,16 @@ pub trait DeliveryQueue: Send + Sync {
     /// Closes a digest window in one transaction (A §7.7).
     ///
     /// `decision` lists the members the closer read and the outcome of each one its re-check
-    /// excluded. The close freezes exactly those members: excluded ones keep their outcome, and
-    /// the rest go into the window's one delivery row, which gets a stable id. Members that
-    /// joined after the read are not frozen and carry over to the next window. Returns `None`,
-    /// sending nothing, when the window was already closed or the re-check left no member.
+    /// excluded. The close freezes exactly those members: excluded ones keep their outcome, read
+    /// members committed for another destination generation than `decision`'s are skipped as
+    /// `destination_changed` (which `requeue_skipped` can replay), and the rest go into the
+    /// window's one delivery row, which gets a stable id. Members that joined after the read
+    /// carry over to `decision.next`, which the close records for rows committed later for this
+    /// window. Returns `None`, sending nothing, when the window was already closed or the
+    /// re-check left no member.
+    ///
+    /// `StoreError::Conflict`, changing nothing, when a member joined after the read for an
+    /// alert the read holds: its newer state was not re-checked, so the closer reads again.
     ///
     /// A window still covered by quiet hours is deferred by not calling this yet. U23 tests a
     /// member muted after it was assigned, quiet hours extended while a window waits, and a
@@ -521,7 +537,9 @@ pub trait DeliveryQueue: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send;
 
     /// Re-queues the destination's `skipped(destination_changed)` rows as due at `now` and
-    /// counts them (`POST /v1/destinations/{id}/replay`, U21c).
+    /// counts them (`POST /v1/destinations/{id}/replay`, U21c). Each is pinned to the newest
+    /// destination generation the store has seen (committed rows, skips, closes), so an edit
+    /// after the replay skips it again.
     fn requeue_skipped(
         &self,
         tenant: TenantId,
@@ -564,14 +582,10 @@ mod tests {
     }
 
     #[test]
-    fn skip_reasons_round_trip_and_unknown_names_are_refused() {
-        for reason in [SkipReason::DestinationOff, SkipReason::DestinationChanged] {
-            assert_eq!(reason.as_str().parse(), Ok(reason));
-        }
-        assert_eq!(
-            "destination_gone".parse::<SkipReason>(),
-            Err(UnknownOutboxName("destination_gone".to_owned()))
-        );
+    fn skip_reasons_have_stored_names() {
+        assert_eq!(SkipReason::DestinationOff.as_str(), "destination_off");
+        let changed = SkipReason::DestinationChanged { current: 3 };
+        assert_eq!(changed.as_str(), "destination_changed");
     }
 
     #[test]
@@ -612,7 +626,7 @@ mod tests {
             DeliveryStatus::Sent,
             DeliveryStatus::Expired,
             DeliveryStatus::Failed(DeliveryError::Render),
-            DeliveryStatus::Skipped(SkipReason::DestinationChanged),
+            DeliveryStatus::Skipped(SkipReason::DestinationChanged { current: 2 }),
         ];
         for status in finished {
             assert!(!status.is_unfinished(), "{status:?}");

@@ -1,35 +1,38 @@
-//! U08: the outbox contract suite on SQLite, and fake delivery actors against the real queue.
+//! U08: the outbox contract suite on SQLite, fake delivery actors against the real queue, and the
+//! queue signal that wakes them.
 
-use polyzing_store::contract::{self, SuiteReport};
 use std::time::Duration;
 
-use crate::u06b_tenancy::SqliteBackend;
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::destination::DestinationKind;
 use polyzing_core::event::alert::TransitionKind;
 use polyzing_core::ids::{DestinationId, RuleId};
+use polyzing_core::rules::policy::{DigestCause, DigestWindow, Notify};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertOrigin, AlertStore};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
-use polyzing_store::contract::Backend;
 use polyzing_store::contract::alerts::{
-    PUSH, T0, at, deliveries, fact, new_alert, nth, transition,
+    GENERATION, PUSH, T0, at, deliveries, digested, fact, new_alert, nth, transition,
 };
+use polyzing_store::contract::{self, Backend, SuiteReport};
 use polyzing_store::outbox::{
-    ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, LeaseOutcome,
+    ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose, LeaseOutcome, SkipReason,
 };
 use polyzing_store::tenancy::TenantStore;
+
+use crate::u06b_tenancy::SqliteBackend;
+
+const LEASE: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 13,
+        cases: 20,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
-
-const LEASE: Duration = Duration::from_secs(60);
 
 /// Two fake delivery actors take turns every 10 s for 10 min against a receiver that answers the
 /// first request with 429 and a `Retry-After` of 5 min, longer than the lease. Each actor does
@@ -187,5 +190,129 @@ async fn a_holder_past_its_lease_never_sends_beside_the_next_one() {
             .await
             .unwrap(),
         LeaseOutcome::Applied
+    );
+}
+
+/// `requeue_skipped`, `close_digest` and `release_all_leases` make rows due without committing a
+/// new `seq`, so the high-water mark stays put; an idle actor waiting on the queue signal wakes
+/// after each of them commits.
+#[tokio::test]
+async fn an_idle_waiter_wakes_when_rows_become_due_without_a_new_seq() {
+    let backend = SqliteBackend::default();
+    let store = backend.open().await.unwrap();
+    let tenant = store.ensure_default_tenant(T0).await.unwrap();
+    let destination = DestinationId::new(T0);
+    let rule = RuleId::new(T0);
+    let window = DigestWindow::closing(destination, at(100));
+    let (pushed, digested_fact) = (fact(T0), fact(T0));
+    let now = transition(
+        tenant,
+        rule,
+        &pushed,
+        nth(1),
+        TransitionKind::Fired,
+        at(0),
+        Severity::Info,
+    );
+    let later = transition(
+        tenant,
+        rule,
+        &digested_fact,
+        nth(1),
+        TransitionKind::Fired,
+        at(0),
+        Severity::Info,
+    );
+    let now_rows = deliveries(&now, &[(destination, PUSH)], at(0));
+    let later_rows = deliveries(
+        &later,
+        &[(destination, digested(window, DigestCause::Route))],
+        at(0),
+    );
+    let (pushed_row, member) = (now_rows[0].id, later_rows[0].id);
+    store
+        .commit_batch(Batch {
+            items: vec![
+                BatchItem::Alert(new_alert(tenant, &pushed, now, AlertOrigin::Rule, now_rows)),
+                BatchItem::Alert(new_alert(
+                    tenant,
+                    &digested_fact,
+                    later,
+                    AlertOrigin::Rule,
+                    later_rows,
+                )),
+            ],
+            lane: BatchLane::Facts,
+        })
+        .await
+        .unwrap();
+    let token = ClaimToken::new(at(0));
+    store
+        .claim(tenant, destination, &token, at(0), LEASE, nth(4))
+        .await
+        .unwrap();
+    let skipped = SkipReason::DestinationChanged { current: 8 };
+    store
+        .skip(tenant, pushed_row, &token, &skipped, at(1))
+        .await
+        .unwrap();
+
+    let high_water = store.writer().high_water();
+    let mut idle = store.queue_changes().subscribe();
+    let waiter = tokio::spawn(async move { idle.changed().await.is_ok() });
+    let mut changes = store.queue_changes().subscribe();
+
+    assert_eq!(
+        store
+            .requeue_skipped(tenant, destination, at(2))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        changes.has_changed().unwrap(),
+        "requeue_skipped published no change"
+    );
+    assert!(waiter.await.unwrap(), "the idle waiter did not wake");
+    changes.mark_unchanged();
+
+    let decision = DigestClose {
+        members: vec![member],
+        excluded: Vec::new(),
+        next: DigestWindow::closing(destination, at(3_700)),
+        destination_kind: DestinationKind::DiscordWebhook,
+        destination_generation: GENERATION,
+        render_spec: serde_json::json!({"class": "machine", "include_event": false}),
+        notify: Notify::Push,
+    };
+    assert!(
+        store
+            .close_digest(tenant, window.id, &decision, at(100))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        changes.has_changed().unwrap(),
+        "close_digest published no change"
+    );
+    changes.mark_unchanged();
+
+    assert_eq!(
+        store
+            .claim(tenant, destination, &token, at(100), LEASE, nth(4))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(store.release_all_leases(at(101)).await.unwrap(), 2);
+    assert!(
+        changes.has_changed().unwrap(),
+        "release_all_leases published no change"
+    );
+    assert!(
+        !high_water.has_changed().unwrap(),
+        "no new seq was committed"
     );
 }

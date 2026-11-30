@@ -10,7 +10,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::alert::{AlertTransition, TransitionKind};
 use polyzing_core::event::envelope::Finality;
 use polyzing_core::event::fact::{ContentHash, FactKey};
-use polyzing_core::ids::{AlertId, DestinationId, RuleId, RuleVersion, Seq, TenantId};
+use polyzing_core::ids::{AlertId, DestinationId, EventId, RuleId, RuleVersion, Seq, TenantId};
 use polyzing_core::rules::policy::DigestWindow;
 use polyzing_core::severity::Severity;
 
@@ -39,7 +39,12 @@ pub struct NewAlert {
     pub origin: AlertOrigin,
     /// Its firing: n = 1, kind `Fired`.
     pub fired: AlertTransition,
-    /// The firing's delivery rows.
+    /// The stored event the firing reflects (a tenant event of the same tenant, or a public
+    /// fact at the revision it fired on), committed in this batch or an earlier one. A delivery
+    /// with `include_event` sends exactly this event on every retry, whatever revision comes
+    /// later (A §7.2, §7.5).
+    pub event: Option<EventId>,
+    /// The firing's delivery rows, each for this transition.
     pub deliveries: Vec<NewDelivery>,
 }
 
@@ -78,7 +83,9 @@ pub struct NewTransition {
     pub finality: Finality,
     /// The transition; its severity and rule version become the alert's.
     pub transition: AlertTransition,
-    /// Its delivery rows.
+    /// The stored event this transition reflects, as for [`NewAlert::event`].
+    pub event: Option<EventId>,
+    /// Its delivery rows, each for this transition.
     pub deliveries: Vec<NewDelivery>,
 }
 
