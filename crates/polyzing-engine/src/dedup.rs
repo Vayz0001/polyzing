@@ -6,7 +6,7 @@
 //! it, so a later item of the same batch sees an earlier one's dedup key, sighting and alerts.
 //! A batch that does not commit is planned again from fresh lookups.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::connector::DedupKey;
@@ -14,13 +14,13 @@ use polyzing_core::event::envelope::Envelope;
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::{JsonError, event_v1};
 use polyzing_core::event::kinds::{EventKind, GroupKey};
-use polyzing_core::ids::{AlertId, EventId, RuleId, SourceId, TenantId};
+use polyzing_core::ids::{EventId, RuleId, SourceId, TenantId};
 use polyzing_core::severity::Scope;
-use polyzing_store::alerts::{AlertMatch, AlertState};
+use polyzing_store::alerts::AlertMatch;
 use polyzing_store::error::StoreResult;
 use polyzing_store::events::DedupLookup;
 use polyzing_store::seen::{SeenBlock, SeenState};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::batch::{Item, OpenSignal};
 use crate::engine::EngineStore;
@@ -57,9 +57,6 @@ pub(crate) struct Lookups {
     seen: HashMap<FactKey, Seen>,
     dedup: HashMap<DedupLookup, (EventId, ContentHash)>,
     alerts: HashMap<FactKey, Vec<AlertMatch>>,
-    /// The facts of the latest transition of each alert a retraction in the batch may name:
-    /// read for the alerts on retracted facts, and kept for every transition the batch adds.
-    latest_facts: HashMap<AlertId, Map<String, Value>>,
 }
 
 impl Lookups {
@@ -73,7 +70,6 @@ impl Lookups {
         now: UtcMillis,
     ) -> StoreResult<Self> {
         let mut keys = Vec::new();
-        let mut retractions = HashSet::new();
         let mut dedup = Vec::new();
         for (_, item) in items {
             match item {
@@ -91,10 +87,7 @@ impl Lookups {
                     );
                 }
                 Item::Fact(envelope) if envelope.scope == Scope::Public => match &envelope.kind {
-                    EventKind::Retraction { of, .. } => {
-                        keys.push(of.clone());
-                        retractions.insert(of.clone());
-                    }
+                    EventKind::Retraction { of, .. } => keys.push(of.clone()),
                     EventKind::SignalEdge(edge) => {
                         keys.push(envelope.fact_key.clone());
                         let open = signals.get(&(edge.rule_id, edge.group.clone()));
@@ -105,7 +98,7 @@ impl Lookups {
                 Item::Retire(key) => {
                     keys.extend(signals.get(key).map(|open| open.fact_key.clone()));
                 }
-                Item::Fact(_) | Item::TestRule { .. } | Item::RestartClear { .. } => {}
+                Item::Fact(_) | Item::TestRule { .. } | Item::RestartClear(_) => {}
             }
         }
         keys.sort_unstable();
@@ -140,29 +133,6 @@ impl Lookups {
                     .entry(alert.fact_key.clone())
                     .or_default()
                     .push(alert);
-            }
-        }
-        // A retraction keeps the facts of what it retracts (U07), which only the alert's own
-        // transitions hold. `AlertMatch` carries none, so they are read through the alert's
-        // detail, which is served by the web read pool; retractions are rare (reorgs, failover
-        // recovery), so the common path never waits on it.
-        let retracted = lookups
-            .alerts
-            .iter()
-            .filter(|(key, _)| retractions.contains(*key))
-            .flat_map(|(_, alerts)| alerts)
-            .filter(|alert| alert.state != AlertState::Retracted)
-            .map(|alert| (alert.tenant, alert.id))
-            .collect::<Vec<_>>();
-        for (tenant, id) in retracted {
-            let facts = store.alert(tenant, id).await?.and_then(|detail| {
-                detail
-                    .transitions
-                    .last()
-                    .map(|row| row.transition.facts.clone())
-            });
-            if let Some(facts) = facts {
-                lookups.latest_facts.insert(id, facts);
             }
         }
         Ok(lookups)
@@ -213,20 +183,15 @@ impl Lookups {
         self.alerts.get(key).cloned().unwrap_or_default()
     }
 
-    /// Records a new alert of the batch, or the state a correction left an alert in, with the
-    /// facts of the transition it just got.
-    pub(crate) fn record_alert(&mut self, alert: AlertMatch, facts: &Map<String, Value>) {
-        self.latest_facts.insert(alert.id, facts.clone());
+    /// Records a new alert of the batch, or the state a correction left an alert in; its
+    /// `latest_facts` are those of the transition it just got, which a later retraction in the
+    /// batch keeps.
+    pub(crate) fn record_alert(&mut self, alert: AlertMatch) {
         let alerts = self.alerts.entry(alert.fact_key.clone()).or_default();
         match alerts.iter_mut().find(|known| known.id == alert.id) {
             Some(known) => *known = alert,
             None => alerts.push(alert),
         }
-    }
-
-    /// The facts of the latest transition of an alert a retraction in the batch names.
-    pub(crate) fn latest_facts(&self, id: AlertId) -> Option<Map<String, Value>> {
-        self.latest_facts.get(&id).cloned()
     }
 }
 

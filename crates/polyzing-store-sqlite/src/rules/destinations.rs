@@ -317,6 +317,20 @@ impl DestinationStore for SqliteStore {
         let change = change.clone();
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
+            if change.status == DestinationStatus::Active {
+                // Turned back on, it counts failed attempts afresh (A §7.3), in the transaction
+                // that turns it on.
+                tx.execute(
+                    "DELETE FROM delivery_failure_streaks WHERE tenant_id = ?1 AND destination_id = ?2
+                       AND EXISTS (SELECT 1 FROM destinations WHERE tenant_id = ?1 AND id = ?2
+                                     AND status <> ?3)",
+                    (
+                        tenant_key(tenant),
+                        uuid_key(id.as_uuid()),
+                        status_name(DestinationStatus::Active),
+                    ),
+                )?;
+            }
             found(tx.execute(
                 "UPDATE destinations SET status = ?3, status_reason = ?4, updated_at = ?5
                  WHERE tenant_id = ?1 AND id = ?2",
