@@ -1,4 +1,87 @@
 //! Connection pragmas: WAL, `synchronous=FULL` on the writer, foreign keys, `busy_timeout`,
 //! `journal_size_limit` (A §10.1).
 //!
-//! Stub: U06a.
+//! The writer switches the database to WAL when it opens, and a reader refuses a database that is
+//! not in WAL, so no reader can ever block the writer. STRICT is a table option rather than a
+//! pragma: [`non_strict_tables`] lists the tables created without it.
+
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+/// How long a connection waits on another's lock before SQLite answers `SQLITE_BUSY`.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The size a WAL is cut back to when it restarts after a checkpoint: 64 MiB (A §10.1).
+pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Why a connection could not be configured.
+#[derive(Debug, thiserror::Error)]
+pub enum PragmaError {
+    /// SQLite refused a pragma.
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    /// The database is in another journal mode, which SQLite reports in lower case: an in-memory
+    /// database, or a reader opened before the writer.
+    #[error("journal_mode is {0}, not wal")]
+    NotWal(String),
+}
+
+/// Configures the write connection: `busy_timeout`, WAL, `synchronous=FULL` (in WAL, NORMAL can
+/// lose acknowledged commits on power loss), foreign keys and `journal_size_limit`.
+///
+/// # Errors
+///
+/// [`PragmaError::NotWal`] when SQLite keeps another journal mode, or any SQLite error.
+pub fn configure_writer(conn: &Connection, busy_timeout: Duration) -> Result<(), PragmaError> {
+    // First, so that switching to WAL waits for a lock held elsewhere instead of failing.
+    set_busy_timeout(conn, busy_timeout)?;
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
+    ensure_wal(mode)?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
+    Ok(())
+}
+
+/// Configures a read connection: `busy_timeout`, after checking that the database is in WAL.
+///
+/// # Errors
+///
+/// [`PragmaError::NotWal`] when the database is not in WAL, or any SQLite error.
+pub fn configure_reader(conn: &Connection, busy_timeout: Duration) -> Result<(), PragmaError> {
+    let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    ensure_wal(mode)?;
+    set_busy_timeout(conn, busy_timeout)?;
+    Ok(())
+}
+
+/// The ordinary tables of the main schema that are not STRICT, in name order. SQLite's own
+/// `sqlite_*` tables are left out; they are never STRICT.
+///
+/// # Errors
+///
+/// Any SQLite error.
+pub fn non_strict_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut tables = conn.prepare(
+        "SELECT name FROM pragma_table_list
+         WHERE schema = 'main' AND type = 'table' AND strict = 0 AND name NOT GLOB 'sqlite_*'
+         ORDER BY name",
+    )?;
+    tables.query_map([], |row| row.get(0))?.collect()
+}
+
+/// Sets `busy_timeout` in whole milliseconds, saturating at SQLite's largest (`i32::MAX` ms).
+fn set_busy_timeout(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    conn.pragma_update(None, "busy_timeout", millis)
+}
+
+fn ensure_wal(mode: String) -> Result<(), PragmaError> {
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(PragmaError::NotWal(mode))
+    }
+}
