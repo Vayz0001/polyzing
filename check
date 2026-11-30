@@ -63,7 +63,9 @@ fi
 step "shell scripts (shellcheck)"
 git ls-files -z '*.sh' check | xargs -0 -r shellcheck
 
-step "secrets (gitleaks)"; gitleaks git --redact .
+# Only this branch's history: all worktrees share one repository, so scanning every ref would
+# fail this branch for a commit on someone else's unmerged branch.
+step "secrets (gitleaks)"; gitleaks git --redact --log-opts=HEAD .
 
 step "remaining stubs"
 stubs=$(grep -rn 'reason = "stub:' crates 2>/dev/null || true)
