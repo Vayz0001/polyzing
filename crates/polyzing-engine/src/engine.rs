@@ -1,23 +1,29 @@
 //! The engine task and its handle (A §2, §6.7).
 //!
-//! Stub: U13 fills `Engine`, `EngineHandle` and the engine loop: lanes control, edges and facts
-//! drained in that order, batches of 256 items or 5 ms, the batch sequence of A §6.7 on the
-//! engine's own reader, activation, edges with incident numbers, system events and exit on fatal
-//! commit errors. Frozen by U00b3: the names, `Engine::new` and `Engine::run`, `EngineDeps`,
-//! `EngineStore`, `EngineHandle::source_interest`, and `EngineHandle` implementing every engine
-//! seam of `polyzing_core::seams`.
+//! [`Engine::new`] makes the three lanes and the first [`EngineHandle`]; [`Engine::run`]
+//! activates every tenant, rebuilds flood holds and clears open detector alerts, then loops:
+//! between batches it installs compiled rule sets and answers activations; then it takes what is
+//! queued, control first, then edges, then facts, at most [`BATCH_ITEMS`], and runs that batch
+//! to its commit before taking more. It never waits to fill a batch: whatever arrives while one
+//! commits forms the next, so the single outstanding batch groups commits without a timer and an
+//! item waits at most one commit.
+//!
+//! Frozen by U00b3: the names, `Engine::new` and `Engine::run`, `EngineDeps`, `EngineStore`,
+//! `EngineHandle::source_interest`, and `EngineHandle` implementing every engine seam of
+//! `polyzing_core::seams`.
 
+use std::future::pending;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use polyzing_core::clock::Clock;
+use polyzing_core::clock::{Clock, Sleep};
 use polyzing_core::entitlements::Entitlements;
 use polyzing_core::event::kinds::SignalEdge;
 use polyzing_core::ids::{AlertId, ConfigRevision, RuleId, TenantId};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::seams::{
     Activation, EdgeRefused, EdgeSink, EngineControl, EngineStopped, EngineUnavailable, FactSink,
-    FactsItem, IngestBatch, IngestSink, RuleTest, StopSignal, SubmitOutcome,
+    FactsItem, IngestBatch, IngestSink, Lane, RuleTest, StopSignal, SubmitOutcome,
 };
 use polyzing_store::alerts::AlertStore;
 use polyzing_store::batch::BatchCommitter;
@@ -26,7 +32,19 @@ use polyzing_store::events::EventStore;
 use polyzing_store::rules::{RuleStateStore, RuleStore};
 use polyzing_store::seen::SeenFacts;
 use polyzing_store::tenancy::TenantStore;
-use tokio::sync::watch;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::batch::{Core, Item};
+
+/// The control lane's capacity (A §2).
+const CONTROL_CAPACITY: usize = 1_024;
+/// The edges lane's capacity (A §2).
+const EDGES_CAPACITY: usize = 256;
+/// The facts lane's capacity (A §2).
+const FACTS_CAPACITY: usize = 4_096;
+/// The most lane items one batch takes (A §6.7).
+pub(crate) const BATCH_ITEMS: usize = 256;
 
 /// The store traits the engine uses. Blanket-implemented: any store that implements them all is
 /// an `EngineStore`.
@@ -54,11 +72,47 @@ impl<T> EngineStore for T where
 {
 }
 
+/// The answer to one control request.
+pub(crate) type Reply<T> = oneshot::Sender<Result<T, EngineUnavailable>>;
+
+/// A request on the control lane.
+#[derive(Debug)]
+pub(crate) enum Request {
+    /// Connector ingest, answered after COMMIT.
+    Ingest {
+        batch: IngestBatch,
+        reply: Reply<SubmitOutcome>,
+    },
+    /// Install the tenant's rules once `saved` is stored.
+    Activate {
+        tenant: TenantId,
+        saved: ConfigRevision,
+        reply: Reply<Activation>,
+    },
+    /// A synthetic test alert of one rule.
+    TestRule {
+        tenant: TenantId,
+        rule: RuleId,
+        reply: Reply<RuleTest>,
+    },
+    /// Rebuild the flood holds after a `system.flood` acknowledgement.
+    AcknowledgeFlood {
+        tenant: TenantId,
+        alert: AlertId,
+        reply: Reply<()>,
+    },
+}
+
 /// The engine before it runs: the receiving ends of its lanes. Made together with its
 /// [`EngineHandle`], so every component can hold a handle before the engine task starts; items
-/// sent meanwhile wait in the lanes. Fields: U13.
+/// sent meanwhile wait in the lanes.
 #[derive(Debug)]
-pub struct Engine {}
+pub struct Engine {
+    control: mpsc::Receiver<Request>,
+    edges: mpsc::Receiver<SignalEdge>,
+    facts: mpsc::Receiver<FactsItem>,
+    interest: watch::Sender<Arc<SourceInterest>>,
+}
 
 /// What the engine runs with.
 pub struct EngineDeps<S> {
@@ -91,17 +145,37 @@ pub enum EngineError {
 }
 
 /// Sends to the engine: implements [`IngestSink`], [`EngineControl`], [`FactSink`] and
-/// [`EdgeSink`]. Cheap to clone. Fields: U13.
+/// [`EdgeSink`]. Cheap to clone.
 #[derive(Clone, Debug)]
-pub struct EngineHandle {}
+pub struct EngineHandle {
+    control: mpsc::Sender<Request>,
+    edges: mpsc::Sender<SignalEdge>,
+    facts: mpsc::Sender<FactsItem>,
+    interest: watch::Receiver<Arc<SourceInterest>>,
+}
 
 impl Engine {
     /// A new engine and the first handle to it, with the lanes of A §2: control 1,024, edges 256,
     /// facts 4,096.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U13")]
     pub fn new() -> (Self, EngineHandle) {
-        todo!()
+        let (control_tx, control) = mpsc::channel(CONTROL_CAPACITY);
+        let (edges_tx, edges) = mpsc::channel(EDGES_CAPACITY);
+        let (facts_tx, facts) = mpsc::channel(FACTS_CAPACITY);
+        let (interest, interest_rx) = watch::channel(Arc::new(SourceInterest::default()));
+        let engine = Self {
+            control,
+            edges,
+            facts,
+            interest,
+        };
+        let handle = EngineHandle {
+            control: control_tx,
+            edges: edges_tx,
+            facts: facts_tx,
+            interest: interest_rx,
+        };
+        (engine, handle)
     }
 
     /// Runs the engine until `deps.stop` fires, then drains its lanes and returns.
@@ -113,9 +187,97 @@ impl Engine {
     /// # Errors
     ///
     /// [`EngineError::Fatal`] after a fatal commit error, which the app turns into exit code 75.
-    #[expect(clippy::todo, reason = "stub: U13")]
-    pub async fn run<S: EngineStore>(self, _deps: EngineDeps<S>) -> Result<(), EngineError> {
-        todo!()
+    pub async fn run<S: EngineStore>(self, deps: EngineDeps<S>) -> Result<(), EngineError> {
+        let Self {
+            mut control,
+            mut edges,
+            mut facts,
+            interest,
+        } = self;
+        let mut core = Core::start(deps.store, deps.clock, deps.entitlements, interest).await?;
+        let stopped = deps.stop.stopped();
+        tokio::pin!(stopped);
+        loop {
+            let wake = core.next_deadline().map(|at| core.clock().sleep_until(at));
+            let woke = tokio::select! {
+                biased;
+                () = &mut stopped => break,
+                Some(done) = core.next_compiled() => Woke::Compiled(done),
+                () = until(wake) => Woke::Deadline,
+                Some(request) = control.recv() => Woke::Lane(Taken::Request(request)),
+                Some(edge) = edges.recv() => Woke::Lane(Taken::Edge(edge)),
+                Some(item) = facts.recv() => Woke::Lane(Taken::Fact(Box::new(item))),
+            };
+            match woke {
+                Woke::Compiled(done) => core.install(done).await,
+                Woke::Deadline => core.expire_activations(),
+                Woke::Lane(first) => {
+                    let mut items = Vec::new();
+                    core.take(first, &mut items).await;
+                    drain(&mut core, &mut control, &mut edges, &mut facts, &mut items).await;
+                    core.run_batch(items).await?;
+                }
+            }
+        }
+        control.close();
+        edges.close();
+        facts.close();
+        loop {
+            let mut items = Vec::new();
+            drain(&mut core, &mut control, &mut edges, &mut facts, &mut items).await;
+            if items.is_empty() {
+                break;
+            }
+            core.run_batch(items).await?;
+        }
+        core.stop_activations();
+        Ok(())
+    }
+}
+
+/// What woke the engine loop.
+enum Woke {
+    Compiled(crate::activate::CompileDone),
+    Deadline,
+    Lane(Taken),
+}
+
+/// One item taken from a lane.
+pub(crate) enum Taken {
+    Request(Request),
+    Edge(SignalEdge),
+    Fact(Box<FactsItem>),
+}
+
+/// Completes when `wake` does, or never without one.
+async fn until(wake: Option<Sleep>) {
+    match wake {
+        Some(sleep) => sleep.await,
+        None => pending().await,
+    }
+}
+
+/// Takes queued items without waiting, control first, then edges, then facts, until the batch
+/// holds [`BATCH_ITEMS`] or every lane is empty.
+async fn drain<S: EngineStore>(
+    core: &mut Core<S>,
+    control: &mut mpsc::Receiver<Request>,
+    edges: &mut mpsc::Receiver<SignalEdge>,
+    facts: &mut mpsc::Receiver<FactsItem>,
+    items: &mut Vec<Item>,
+) {
+    while items.len() < BATCH_ITEMS {
+        let next = match control.try_recv() {
+            Ok(request) => Taken::Request(request),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => match edges.try_recv() {
+                Ok(edge) => Taken::Edge(edge),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => match facts.try_recv() {
+                    Ok(item) => Taken::Fact(Box::new(item)),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                },
+            },
+        };
+        core.take(next, items).await;
     }
 }
 
@@ -124,66 +286,95 @@ impl EngineHandle {
     /// sets, updated after each activation (A §3.12). The demand-driven controller (U45) starts
     /// and stops source parts from it.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U13")]
     pub fn source_interest(&self) -> watch::Receiver<Arc<SourceInterest>> {
-        todo!()
+        self.interest.clone()
+    }
+
+    /// Puts a request on the control lane without waiting and awaits its answer.
+    async fn request<T>(
+        &self,
+        make: impl FnOnce(Reply<T>) -> Request,
+    ) -> Result<T, EngineUnavailable> {
+        let (reply, answer) = oneshot::channel();
+        self.control
+            .try_send(make(reply))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => EngineUnavailable::Saturated(Lane::Control),
+                TrySendError::Closed(_) => EngineUnavailable::Stopped,
+            })?;
+        answer.await.map_err(|_| EngineUnavailable::Stopped)?
     }
 }
 
 impl IngestSink for EngineHandle {
-    #[expect(clippy::todo, reason = "stub: U13")]
     fn submit(
         &self,
-        _batch: IngestBatch,
+        batch: IngestBatch,
     ) -> BoxFuture<'_, Result<SubmitOutcome, EngineUnavailable>> {
-        todo!()
+        Box::pin(self.request(|reply| Request::Ingest { batch, reply }))
     }
 }
 
 impl EngineControl for EngineHandle {
-    #[expect(clippy::todo, reason = "stub: U13")]
     fn activate(
         &self,
-        _tenant: TenantId,
-        _saved: ConfigRevision,
+        tenant: TenantId,
+        saved: ConfigRevision,
     ) -> BoxFuture<'_, Result<Activation, EngineUnavailable>> {
-        todo!()
+        Box::pin(self.request(move |reply| Request::Activate {
+            tenant,
+            saved,
+            reply,
+        }))
     }
 
-    #[expect(clippy::todo, reason = "stub: U13")]
     fn test_rule(
         &self,
-        _tenant: TenantId,
-        _rule: RuleId,
+        tenant: TenantId,
+        rule: RuleId,
     ) -> BoxFuture<'_, Result<RuleTest, EngineUnavailable>> {
-        todo!()
+        Box::pin(self.request(move |reply| Request::TestRule {
+            tenant,
+            rule,
+            reply,
+        }))
     }
 
-    #[expect(clippy::todo, reason = "stub: U13")]
     fn acknowledge_flood(
         &self,
-        _tenant: TenantId,
-        _alert: AlertId,
+        tenant: TenantId,
+        alert: AlertId,
     ) -> BoxFuture<'_, Result<(), EngineUnavailable>> {
-        todo!()
+        Box::pin(self.request(move |reply| Request::AcknowledgeFlood {
+            tenant,
+            alert,
+            reply,
+        }))
     }
 }
 
 impl FactSink for EngineHandle {
-    #[expect(clippy::todo, reason = "stub: U13")]
-    fn send(&self, _item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        todo!()
+    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
+        Box::pin(async move { self.facts.send(item).await.map_err(|_| EngineStopped) })
     }
 }
 
 impl EdgeSink for EngineHandle {
-    #[expect(clippy::todo, reason = "stub: U13")]
-    fn try_send(&self, _edge: SignalEdge) -> Result<(), EdgeRefused> {
-        todo!()
+    fn try_send(&self, edge: SignalEdge) -> Result<(), EdgeRefused> {
+        self.edges.try_send(edge).map_err(|error| match error {
+            TrySendError::Full(edge) => EdgeRefused::Full(edge),
+            TrySendError::Closed(edge) => EdgeRefused::Stopped(edge),
+        })
     }
 
-    #[expect(clippy::todo, reason = "stub: U13")]
     fn ready(&self) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        todo!()
+        Box::pin(async move {
+            // The permit is only a hint: it is released at once, and the shard offers again.
+            self.edges
+                .reserve()
+                .await
+                .map(drop)
+                .map_err(|_| EngineStopped)
+        })
     }
 }
