@@ -6,8 +6,9 @@
 //! has expired, so a holder that overran its lease never sends while another may have claimed
 //! the row. The queue counts usage as it goes: `deliveries_ok` on `complete`,
 //! `deliveries_failed` on `fail` and `expire`, and `webhook_attempts` on a webhook row's
-//! `mark_sent`. In the same transaction, `complete`, `retry_at` and `fail` of a webhook row
-//! extend or reset its destination's [`FailureStreak`], which claims hand back to the actor.
+//! `mark_sent`. In the same transaction, `complete`, `retry_at` and `fail` of a webhook row sent
+//! under the claim being finalized extend or reset its destination's [`FailureStreak`], which
+//! claims hand back to the actor.
 
 use std::fmt;
 use std::future::Future;
@@ -123,10 +124,12 @@ pub struct ClaimedDelivery {
     /// (`requeue_skipped`). `max_delivery_delay` counts from here, so a replayed row is sent,
     /// not expired at once (A §7.3).
     pub queued_at: UtcMillis,
-    /// The destination's failure streak at the row's `destination_generation` when the row was
-    /// claimed, for a webhook row: `None` when the latest attempt outcome recorded there was a
-    /// success, or none was recorded, and always for other kinds. The store extends or resets it
-    /// with every outcome; the actor adds the outcomes it records after the claim (A §7.3).
+    /// The destination's failure streak when the row was claimed, for a webhook row whose
+    /// `destination_generation` is still the destination's current `config_generation`: `None`
+    /// when the latest attempt outcome recorded at that generation was a success, or none was
+    /// recorded, and always for a row of an older generation or another kind. The store extends or
+    /// resets it with every attempt's outcome; the actor adds the outcomes it records after the
+    /// claim (A §7.3).
     pub failure_streak: Option<FailureStreak>,
     /// When this lease ends.
     pub lease_until: UtcMillis,
@@ -141,10 +144,12 @@ pub struct ClaimedDelivery {
 /// A webhook destination's run of failed attempts at one config generation (A §7.3): the actor
 /// disables the destination once it has failed for 24 h and 20 attempts in a row.
 ///
-/// `retry_at` and `fail` of a row that was sent (`mark_sent`) extend it, except for
-/// `DeliveryError::Render`, which is a bug of ours and reaches no receiver; `complete` resets it,
-/// and so does an outcome at a newer generation, which starts the streak over there. An outcome
-/// at an older generation than the streak's changes nothing.
+/// Only an attempt counts: an outcome of a row for which a request was sent (`mark_sent`) under
+/// the claim being finalized, so a reclaimed row's outcome without a new `mark_sent` changes
+/// nothing. `retry_at` and `fail` extend it, except for `DeliveryError::Render`, which is a bug
+/// of ours and reaches no receiver; `complete` resets it. Only an outcome at the destination's
+/// current `config_generation` is recorded: the first one after an edit starts the streak over,
+/// and a late one at an older generation changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FailureStreak {
     /// When the streak's first failed attempt was sent.
@@ -554,6 +559,9 @@ pub trait DeliveryQueue: Send + Sync {
     ///
     /// `StoreError::Conflict`, changing nothing, when a member joined after the read for an
     /// alert the read holds: its newer state was not re-checked, so the closer reads again.
+    /// `StoreError::NotFound` when the tenant has no such window, as once its destination was
+    /// deleted: the deletion skips the members of the destination's open windows as
+    /// `destination_off` and removes those windows, so no close spanning it makes a row.
     ///
     /// A window still covered by quiet hours is deferred by not calling this yet. U23 tests a
     /// member muted after it was assigned, quiet hours extended while a window waits, and a

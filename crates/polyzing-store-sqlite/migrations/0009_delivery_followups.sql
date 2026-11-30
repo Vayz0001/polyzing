@@ -6,9 +6,14 @@
 -- created_at otherwise, so a replayed row is sent, not expired at once.
 ALTER TABLE deliveries ADD COLUMN replayed_at INTEGER;
 
--- Each webhook destination's failure streak at the newest config generation an attempt outcome
--- was recorded for: when the streak's first failed attempt was sent and how many attempts failed
--- in a row since. A success, or an outcome at a newer generation, starts it over; the actor
+-- When a request for the row was last sent under its current claim: every claim clears it, so an
+-- outcome counts toward the failure streak only for a request its own claim sent.
+ALTER TABLE deliveries ADD COLUMN claim_sent_at INTEGER;
+
+-- Each webhook destination's failure streak at the config generation it had when an attempt
+-- outcome was last recorded: when the streak's first failed attempt was sent and how many
+-- attempts failed in a row since. Only outcomes at the destination's current generation are
+-- recorded; a success, or the first outcome at a newer generation, starts it over. The actor
 -- disables the destination after 24 h failing and 20 consecutive failures.
 CREATE TABLE delivery_failure_streaks (
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,

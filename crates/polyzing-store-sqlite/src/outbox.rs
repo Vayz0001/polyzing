@@ -1,6 +1,7 @@
 //! The delivery outbox on SQLite: the claim of A §7.2, fenced row updates and digest windows
-//! (the `deliveries` and `digests` tables of migration 0002, `deliveries.replayed_at` and
-//! `delivery_failure_streaks` of migration 0009, and `DeliveryQueue` on `SqliteStore`).
+//! (the `deliveries` and `digests` tables of migration 0002, `deliveries.replayed_at`,
+//! `deliveries.claim_sent_at` and `delivery_failure_streaks` of migration 0009, and
+//! `DeliveryQueue` on `SqliteStore`).
 //!
 //! Every fenced update matches the row's tenant, `status = 'leased'` and claim token, so a
 //! holder whose lease was reclaimed changes nothing. Claims skip a suspended tenant's rows
@@ -367,7 +368,7 @@ fn join_window(
 
 /// The columns `load_claimed` selects: the row, then [`TRANSITION_COLUMNS`] (null for a digest
 /// row), then the committed event's payload, when the row was last queued, and the failure streak
-/// of a webhook row's destination generation.
+/// of a webhook row's destination generation while that is the destination's current one.
 fn claimed_columns() -> String {
     format!(
         "SELECT d.tenant_id, d.id, d.destination_id, d.destination_generation, d.render_spec,
@@ -378,9 +379,12 @@ fn claimed_columns() -> String {
              LEFT JOIN alerts a ON a.id = t.alert_id
              LEFT JOIN events e ON e.id = t.event_id
              LEFT JOIN public_events pe ON pe.id = t.event_id
+             LEFT JOIN destinations cfg ON cfg.tenant_id = d.tenant_id
+                 AND cfg.id = d.destination_id
              LEFT JOIN delivery_failure_streaks s ON s.tenant_id = d.tenant_id
                  AND s.destination_id = d.destination_id
                  AND s.generation = d.destination_generation
+                 AND cfg.config_generation = d.destination_generation
                  AND d.destination_kind = 'webhook'"
     )
 }
@@ -566,7 +570,7 @@ fn claim(
     let ids: Vec<[u8; 16]> = tx
         .prepare_cached(&format!(
             "UPDATE deliveries SET status = 'leased', claim_token = :token, lease_until = :until,
-                 next_attempt_at = NULL
+                 next_attempt_at = NULL, claim_sent_at = NULL
              WHERE id IN (SELECT d.id FROM deliveries d WHERE {CLAIMABLE}
                           ORDER BY d.priority, d.seq, d.id LIMIT :max)
              RETURNING id"
@@ -591,7 +595,7 @@ struct Fenced {
     kind: DestinationKind,
     destination: [u8; 16],
     generation: i64,
-    /// When its latest request was sent (`mark_sent`), if ever.
+    /// When a request was last sent (`mark_sent`) under the row's current claim, if one was.
     sent_at: Option<i64>,
 }
 
@@ -609,7 +613,7 @@ fn fenced(
     let sql = format!(
         "UPDATE deliveries SET {set}
          WHERE id = :id AND tenant_id = :tenant AND status = 'leased' AND claim_token = :token{extra}
-         RETURNING destination_kind, destination_id, destination_generation, last_attempt_at"
+         RETURNING destination_kind, destination_id, destination_generation, claim_sent_at"
     );
     let id = delivery.as_uuid();
     let tenant = tenant_key(tenant);
@@ -665,10 +669,11 @@ impl Attempt {
 }
 
 /// Extends or resets the failure streak of the webhook destination of the row a fenced update
-/// `applied` to with `attempt`, at the row's destination generation: a newer generation starts
-/// the streak over and an older one changes nothing (A §7.3). A failure of a row never sent
-/// reached no receiver and is not counted; the streak starts when its first failed request was
-/// sent.
+/// `applied` to with `attempt` (A §7.3). Only a request sent under the claim being finalized is
+/// an attempt, so a reclaimed row's outcome without a new `mark_sent` changes nothing. Only an
+/// outcome at the destination's current `config_generation` is recorded: the first one at a newer
+/// generation starts the streak over, and one at an older generation, or for a destination that
+/// no longer exists, changes nothing. The streak starts when its first failed request was sent.
 fn record_attempt(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -678,18 +683,18 @@ fn record_attempt(
     let (Some(row), Some(attempt)) = (applied, attempt) else {
         return Ok(());
     };
-    if row.kind != DestinationKind::Webhook {
+    let (DestinationKind::Webhook, Some(sent_at)) = (row.kind, row.sent_at) else {
         return Ok(());
-    }
-    let (failures, since) = match (attempt, row.sent_at) {
-        (Attempt::Accepted, _) => (0, None),
-        (Attempt::Failed, Some(sent_at)) => (1, Some(sent_at)),
-        (Attempt::Failed, None) => return Ok(()),
+    };
+    let (failures, since) = match attempt {
+        Attempt::Accepted => (0, None),
+        Attempt::Failed => (1, Some(sent_at)),
     };
     tx.prepare_cached(
         "INSERT INTO delivery_failure_streaks (tenant_id, destination_id, generation, failures,
              since)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+         SELECT tenant_id, id, config_generation, ?4, ?5 FROM destinations
+         WHERE tenant_id = ?1 AND id = ?2 AND config_generation = ?3
          ON CONFLICT (tenant_id, destination_id) DO UPDATE SET
              failures = CASE WHEN excluded.generation > generation OR excluded.failures = 0
                              THEN excluded.failures ELSE failures + 1 END,
@@ -712,10 +717,14 @@ fn record_attempt(
 /// The statement releasing a lease, shared by every final or retry update.
 const RELEASE: &str = "claim_token = NULL, lease_until = NULL";
 
-/// Finalizes the tenant's destination's unfinished rows (pending, leased or retrying) as
-/// `skipped(destination_off)`, releasing their leases, and forgets its failure streak: the
-/// destination is being deleted in the same transaction (A §7.1). A holder of one of its leases
-/// then finds every fenced write `Lost`, so nothing is sent to it again.
+/// Finalizes what the tenant's `destination` still had queued, in the transaction that deletes it
+/// (A §7.1): its unfinished rows (pending, leased or retrying, a closed window's digest row
+/// included) and the members of its open digest windows become `skipped(destination_off)`, its
+/// open windows are removed, so no close of one makes a new row, and its failure streak is
+/// forgotten. Closed windows and their members stay as they were.
+///
+/// Every outstanding lease on its rows is invalidated: a holder's fenced writes return `Lost`, so
+/// it starts no new request; a request already in flight cannot be recalled.
 ///
 /// # Errors
 ///
@@ -727,16 +736,24 @@ pub(crate) fn finalize_deleted_destination(
 ) -> rusqlite::Result<()> {
     let tenant = tenant_key(tenant);
     let destination = *destination.as_uuid().as_bytes();
+    let off = SkipReason::DestinationOff.as_str();
     tx.prepare_cached(&format!(
         "UPDATE deliveries SET status = 'skipped', reason = ?3, next_attempt_at = NULL, {RELEASE}
          WHERE tenant_id = ?1 AND destination_id = ?2
            AND status IN ('pending', 'leased', 'retrying')"
     ))?
-    .execute(params![
-        tenant,
-        destination,
-        SkipReason::DestinationOff.as_str()
-    ])?;
+    .execute(params![tenant, destination, off])?;
+    tx.prepare_cached(
+        "UPDATE deliveries SET status = 'skipped', reason = ?3, digest_id = NULL
+         WHERE tenant_id = ?1 AND destination_id = ?2 AND status = 'digested'
+           AND digest_id IN (SELECT id FROM digests
+                             WHERE tenant_id = ?1 AND destination_id = ?2 AND closed_at IS NULL)",
+    )?
+    .execute(params![tenant, destination, off])?;
+    tx.prepare_cached(
+        "DELETE FROM digests WHERE tenant_id = ?1 AND destination_id = ?2 AND closed_at IS NULL",
+    )?
+    .execute(params![tenant, destination])?;
     tx.prepare_cached(
         "DELETE FROM delivery_failure_streaks WHERE tenant_id = ?1 AND destination_id = ?2",
     )?
@@ -1016,7 +1033,7 @@ impl DeliveryQueue for SqliteStore {
             let now_ms = now.as_millis();
             let applied = fenced(
                 tx,
-                "attempts = attempts + 1, last_attempt_at = :now",
+                "attempts = attempts + 1, last_attempt_at = :now, claim_sent_at = :now",
                 " AND lease_until > :now",
                 tenant,
                 delivery,

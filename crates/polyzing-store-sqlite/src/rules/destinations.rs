@@ -345,7 +345,8 @@ impl DestinationStore for SqliteStore {
                 "DELETE FROM destinations WHERE tenant_id = ?1 AND id = ?2",
                 (tenant_key(tenant), uuid_key(id.as_uuid())),
             )?)?;
-            // In the same transaction, so no actor ever sends a row of a deleted destination.
+            // In the same transaction: it invalidates every outstanding lease on the destination's
+            // rows, so no new request starts; a request already in flight cannot be recalled.
             finalize_deleted_destination(tx, tenant, id)?;
             Ok(revision)
         })

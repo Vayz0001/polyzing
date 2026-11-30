@@ -19,14 +19,17 @@ use polyzing_store::contract::alerts::{
     transition,
 };
 use polyzing_store::contract::{self, Backend, SuiteReport};
-use polyzing_store::error::StoreError;
+use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
-    ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose, LeaseOutcome, SkipReason,
+    ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose, FailureStreak,
+    LeaseOutcome, SkipReason,
 };
-use polyzing_store::rules::DestinationStore;
+use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig};
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::prng::XorShift64;
+use rusqlite::OptionalExtension;
 
 use crate::u06b_tenancy::SqliteBackend;
 
@@ -37,7 +40,7 @@ async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 24,
+        cases: 23,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -487,6 +490,404 @@ async fn deleting_a_destination_skips_its_unfinished_rows() {
     assert_eq!(
         store.requeue_skipped(tenant, gone, at(601)).await.unwrap(),
         0
+    );
+}
+
+/// A webhook destination of the tenant, created at `T0` with config generation 1.
+#[cfg(test)]
+async fn webhook(store: &SqliteStore, tenant: TenantId) -> DestinationId {
+    let config =
+        crate::u12_destinations::destination(DestinationKind::Webhook, "https://hooks.test/a");
+    let (id, _) = store
+        .create_destination(tenant, &config, &Limits::default(), T0)
+        .await
+        .unwrap();
+    id
+}
+
+/// Commits a fresh alert fired at `at` with one row to `to.0`, a destination of kind `to.1`,
+/// committed for its generation `to.2` and decided `decision` (due at `at` when pending).
+#[cfg(test)]
+async fn commit_row(
+    store: &SqliteStore,
+    tenant: TenantId,
+    to: (DestinationId, DestinationKind, u64),
+    decision: RouteDecision,
+    at: UtcMillis,
+) -> (AlertId, DeliveryId) {
+    let f = fact(at);
+    let fired = transition(
+        tenant,
+        RuleId::new(T0),
+        &f,
+        nth(1),
+        TransitionKind::Fired,
+        at,
+        Severity::Info,
+    );
+    let mut rows = deliveries(&fired, &[(to.0, decision)], at);
+    for row in &mut rows {
+        row.destination_kind = to.1;
+        row.destination_generation = to.2;
+    }
+    let ids = (fired.alert_id, rows[0].id);
+    store
+        .commit_batch(Batch {
+            items: vec![BatchItem::Alert(new_alert(
+                tenant,
+                &f,
+                fired,
+                AlertOrigin::Rule,
+                rows,
+            ))],
+            lane: BatchLane::Facts,
+        })
+        .await
+        .unwrap();
+    ids
+}
+
+/// Commits a fresh alert fired at `at` with one row to `to`, sent now, and returns the row.
+#[cfg(test)]
+async fn fire_to(
+    store: &SqliteStore,
+    tenant: TenantId,
+    to: (DestinationId, DestinationKind, u64),
+    at: UtcMillis,
+) -> DeliveryId {
+    commit_row(store, tenant, to, PUSH, at).await.1
+}
+
+/// Claims the destination's due rows at `now` under a fresh token: the token, and each row with
+/// the failure streak it carries.
+#[cfg(test)]
+async fn claim_streaks(
+    store: &SqliteStore,
+    tenant: TenantId,
+    destination: DestinationId,
+    now: UtcMillis,
+) -> (ClaimToken, Vec<(DeliveryId, Option<FailureStreak>)>) {
+    let token = ClaimToken::new(now);
+    let claimed = store
+        .claim(tenant, destination, &token, now, LEASE, nth(8))
+        .await
+        .unwrap();
+    let seen = claimed
+        .into_iter()
+        .map(|row| (row.id, row.failure_streak))
+        .collect();
+    (token, seen)
+}
+
+/// Asserts that a fenced write applied.
+#[cfg(test)]
+fn applied(outcome: StoreResult<LeaseOutcome>) {
+    assert_eq!(outcome.unwrap(), LeaseOutcome::Applied);
+}
+
+/// A streak that started at `since` with `failures` failed attempts.
+const fn streak(since: UtcMillis, failures: u32) -> Option<FailureStreak> {
+    Some(FailureStreak {
+        since,
+        failures: nth(failures),
+    })
+}
+
+/// The stored streak row of the tenant's destination: generation, failures and start.
+#[cfg(test)]
+async fn stored_streak(
+    store: &SqliteStore,
+    tenant: TenantId,
+    destination: DestinationId,
+) -> Option<(i64, i64, Option<i64>)> {
+    store
+        .writer()
+        .run(WriteLane::Control, move |tx, _| {
+            tx.query_row(
+                "SELECT generation, failures, since FROM delivery_failure_streaks
+                 WHERE tenant_id = ?1 AND destination_id = ?2",
+                (
+                    tenant.as_uuid().as_bytes(),
+                    destination.as_uuid().as_bytes(),
+                ),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap()
+}
+
+/// A destination's failure streak changes only for a request sent under the claim being
+/// finalized: a reclaimed row's outcome without a new `mark_sent`, an unsent failure or
+/// completion and a render failure leave it as it was; a 429 after `mark_sent` adds one failure;
+/// a sent success resets it; a Discord row carries none.
+#[tokio::test]
+async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let to = (hook, DestinationKind::Webhook, 1);
+
+    let r1 = fire_to(&store, tenant, to, at(0)).await;
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(0)).await;
+    assert_eq!(seen, vec![(r1, None)]);
+    applied(store.mark_sent(tenant, r1, &token, at(1)).await);
+    let busy = DeliveryError::Http(503);
+    applied(store.retry_at(tenant, r1, &token, at(10), &busy).await);
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(10)).await;
+    assert_eq!(seen, vec![(r1, streak(at(1), 1))]);
+
+    applied(store.mark_sent(tenant, r1, &token, at(11)).await);
+    let limited = DeliveryError::Http(429);
+    applied(store.retry_at(tenant, r1, &token, at(20), &limited).await);
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(20)).await;
+    assert_eq!(
+        seen,
+        vec![(r1, streak(at(1), 2))],
+        "a 429 after mark_sent adds one failure"
+    );
+
+    // Reclaimed and not sent again under this claim: neither outcome is an attempt.
+    applied(store.retry_at(tenant, r1, &token, at(30), &busy).await);
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(30)).await;
+    assert_eq!(
+        seen,
+        vec![(r1, streak(at(1), 2))],
+        "an unsent retry after a reclaim"
+    );
+    let broken = DeliveryError::Http(500);
+    applied(store.fail(tenant, r1, &token, &broken, at(31)).await);
+
+    let r2 = fire_to(&store, tenant, to, at(40)).await;
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(40)).await;
+    assert_eq!(seen, vec![(r2, streak(at(1), 2))], "an unsent failure");
+    applied(store.mark_sent(tenant, r2, &token, at(41)).await);
+    applied(
+        store
+            .fail(tenant, r2, &token, &DeliveryError::Render, at(42))
+            .await,
+    );
+
+    let r3 = fire_to(&store, tenant, to, at(50)).await;
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(50)).await;
+    assert_eq!(seen, vec![(r3, streak(at(1), 2))], "a render failure");
+    applied(store.complete(tenant, r3, &token, None, at(51)).await);
+
+    let r4 = fire_to(&store, tenant, to, at(60)).await;
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(60)).await;
+    assert_eq!(seen, vec![(r4, streak(at(1), 2))], "an unsent completion");
+    applied(store.mark_sent(tenant, r4, &token, at(61)).await);
+    applied(store.complete(tenant, r4, &token, None, at(62)).await);
+
+    let r5 = fire_to(&store, tenant, to, at(70)).await;
+    let (_, seen) = claim_streaks(&store, tenant, hook, at(70)).await;
+    assert_eq!(seen, vec![(r5, None)], "a sent success resets the streak");
+
+    let config = crate::u12_destinations::destination(DestinationKind::DiscordWebhook, "discord/1");
+    let (discord, _) = store
+        .create_destination(tenant, &config, &Limits::default(), T0)
+        .await
+        .unwrap();
+    let q = fire_to(
+        &store,
+        tenant,
+        (discord, DestinationKind::DiscordWebhook, 1),
+        at(80),
+    )
+    .await;
+    let (token, _) = claim_streaks(&store, tenant, discord, at(80)).await;
+    applied(store.mark_sent(tenant, q, &token, at(81)).await);
+    let lost = DeliveryError::Network;
+    applied(store.retry_at(tenant, q, &token, at(90), &lost).await);
+    let (_, seen) = claim_streaks(&store, tenant, discord, at(90)).await;
+    assert_eq!(seen, vec![(q, None)], "a Discord row");
+}
+
+/// The streak follows the destination's current `config_generation`: after an edit, a late outcome
+/// of the old generation leaves the stored streak alone and a row of the old generation reads
+/// none, and the new generation's first failure starts a streak of its own.
+#[tokio::test]
+async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let old = (hook, DestinationKind::Webhook, 1);
+    let r1 = fire_to(&store, tenant, old, at(0)).await;
+    let r2 = fire_to(&store, tenant, old, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    applied(store.mark_sent(tenant, r1, &token, at(1)).await);
+    let busy = DeliveryError::Http(503);
+    applied(store.retry_at(tenant, r1, &token, at(100), &busy).await);
+    applied(store.mark_sent(tenant, r2, &token, at(2)).await);
+    let first = Some((1, 1, Some(at(1).as_millis())));
+    assert_eq!(stored_streak(&store, tenant, hook).await, first);
+
+    let edit = DestinationPatch {
+        config: Some(SealedConfig {
+            sealed: b"opaque ciphertext".to_vec(),
+            target: "https://hooks.test/b".to_owned(),
+        }),
+        ..DestinationPatch::default()
+    };
+    store
+        .update_destination(tenant, hook, &edit, at(3))
+        .await
+        .unwrap();
+    let current = store.destination(tenant, hook).await.unwrap().unwrap();
+    assert_eq!(current.config_generation, 2);
+
+    let broken = DeliveryError::Http(500);
+    applied(store.fail(tenant, r2, &token, &broken, at(4)).await);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        first,
+        "a late failure of generation 1"
+    );
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(100)).await;
+    assert_eq!(seen, vec![(r1, None)], "a row of generation 1");
+    let changed = SkipReason::DestinationChanged { current: 2 };
+    applied(store.skip(tenant, r1, &token, &changed, at(100)).await);
+
+    let r3 = fire_to(&store, tenant, (hook, DestinationKind::Webhook, 2), at(110)).await;
+    let (token, seen) = claim_streaks(&store, tenant, hook, at(110)).await;
+    assert_eq!(seen, vec![(r3, None)]);
+    applied(store.mark_sent(tenant, r3, &token, at(111)).await);
+    let late = DeliveryError::Timeout;
+    applied(store.retry_at(tenant, r3, &token, at(120), &late).await);
+    let (_, seen) = claim_streaks(&store, tenant, hook, at(120)).await;
+    assert_eq!(seen, vec![(r3, streak(at(111), 1))], "generation 2");
+}
+
+/// A digest close that spans the deletion of its destination sends nothing: the deletion skipped
+/// the open window's members and removed the window, so the close finds it gone. Closed windows
+/// keep their members; a closed window's unsent digest row is skipped like any unfinished row.
+#[tokio::test]
+async fn a_digest_close_spanning_a_destination_deletion_sends_nothing() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let to = (hook, DestinationKind::Webhook, GENERATION);
+    let windows =
+        [at(100), at(200), at(300)].map(|closes_at| DigestWindow::closing(hook, closes_at));
+    let [sent_window, waiting_window, open_window] = windows;
+    let mut members = Vec::new();
+    for window in windows {
+        let decision = digested(window, DigestCause::Route);
+        members.push(commit_row(&store, tenant, to, decision, at(0)).await);
+    }
+    let [sent_member, waiting_member, open_member] = [members[0], members[1], members[2]];
+    let close = |members: Vec<DeliveryId>| DigestClose {
+        members,
+        excluded: Vec::new(),
+        next: DigestWindow::closing(hook, at(1_000)),
+        destination_kind: DestinationKind::Webhook,
+        destination_generation: GENERATION,
+        render_spec: serde_json::json!({"digest": true}),
+        notify: Notify::Push,
+    };
+    let sent_row = store
+        .close_digest(tenant, sent_window.id, &close(vec![sent_member.1]), at(100))
+        .await
+        .unwrap()
+        .unwrap();
+    let (token, _) = claim_streaks(&store, tenant, hook, at(100)).await;
+    applied(store.mark_sent(tenant, sent_row, &token, at(101)).await);
+    applied(
+        store
+            .complete(tenant, sent_row, &token, None, at(102))
+            .await,
+    );
+    let waiting_row = store
+        .close_digest(
+            tenant,
+            waiting_window.id,
+            &close(vec![waiting_member.1]),
+            at(200),
+        )
+        .await
+        .unwrap();
+    assert!(waiting_row.is_some());
+    let read: Vec<_> = store
+        .digest_members(tenant, open_window.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|member| member.delivery)
+        .collect();
+    assert_eq!(read, vec![open_member.1]);
+
+    store
+        .delete_destination(tenant, hook, at(301))
+        .await
+        .unwrap();
+
+    let closed = store
+        .close_digest(tenant, open_window.id, &close(read), at(302))
+        .await;
+    assert!(matches!(closed, Err(StoreError::NotFound)), "{closed:?}");
+    assert_eq!(store.next_due(tenant, hook).await.unwrap(), None);
+    let off = DeliveryStatus::Skipped(SkipReason::DestinationOff);
+    assert_eq!(
+        status_of(&store, tenant, open_member.0, open_member.1).await,
+        off
+    );
+    let far = UtcMillis::from_millis(i64::MAX);
+    let due = store.due_digests(far).await.unwrap();
+    assert!(
+        due.iter().all(|window| window.destination != hook),
+        "{due:?}"
+    );
+    for (window, (alert, member)) in [(sent_window, sent_member), (waiting_window, waiting_member)]
+    {
+        let kept = DeliveryStatus::Digested {
+            digest: window.id,
+            cause: DigestCause::Route,
+        };
+        assert_eq!(status_of(&store, tenant, alert, member).await, kept);
+        let frozen: Vec<_> = store
+            .digest_members(tenant, window.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|member| member.delivery)
+            .collect();
+        assert_eq!(frozen, vec![member]);
+    }
+}
+
+/// Deleting a destination finalizes only its own tenant's rows and windows: another tenant's rows
+/// and open window for a destination of the same id stay as they were.
+#[tokio::test]
+async fn deleting_a_destination_leaves_another_tenants_rows_alone() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let other = crate::u12_rules::other_tenant(&store).await;
+    let to = (hook, DestinationKind::Webhook, 1);
+    let theirs = fire_to(&store, other, to, at(0)).await;
+    let window = DigestWindow::closing(hook, at(300));
+    let member = commit_row(
+        &store,
+        other,
+        to,
+        digested(window, DigestCause::Route),
+        at(0),
+    )
+    .await;
+
+    store.delete_destination(tenant, hook, at(1)).await.unwrap();
+
+    assert_eq!(store.next_due(other, hook).await.unwrap(), Some(at(0)));
+    let (_, seen) = claim_streaks(&store, other, hook, at(0)).await;
+    assert_eq!(seen, vec![(theirs, None)]);
+    let kept = DeliveryStatus::Digested {
+        digest: window.id,
+        cause: DigestCause::Route,
+    };
+    assert_eq!(status_of(&store, other, member.0, member.1).await, kept);
+    let due = store.due_digests(at(300)).await.unwrap();
+    assert!(
+        due.iter()
+            .any(|due| due.tenant == other && due.digest == window.id),
+        "{due:?}"
     );
 }
 
