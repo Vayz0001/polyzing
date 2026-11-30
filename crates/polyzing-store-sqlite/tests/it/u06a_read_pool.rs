@@ -202,6 +202,33 @@ async fn a_pool_read_past_its_time_limit_stops_with_timed_out() {
 }
 
 #[tokio::test]
+async fn a_pool_read_that_finishes_past_its_limit_is_timed_out() {
+    let (_dir, path, writer) = database_with_table().await.unwrap();
+    let clock = ManualClock::new(START);
+    let pool = pool(&path, &clock, LIMIT).unwrap();
+
+    // SELECT 1 is too short for the progress handler ever to run.
+    let inside = clock.clone();
+    let late = pool
+        .with(move |tx| {
+            inside.advance(LIMIT);
+            tx.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+        })
+        .await;
+    assert!(matches!(late, Err(StoreError::TimedOut)), "{late:?}");
+
+    let inside = clock.clone();
+    let on_time = pool
+        .with(move |tx| {
+            inside.advance(LIMIT - Duration::from_millis(1));
+            tx.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+        })
+        .await;
+    assert_eq!(on_time.unwrap(), 1, "a millisecond inside the limit");
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_zero_time_limit_stops_a_long_read_at_once() {
     let (_dir, path, writer) = database_with_table().await.unwrap();
     let clock = ManualClock::new(START);

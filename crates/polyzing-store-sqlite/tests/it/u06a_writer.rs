@@ -2,19 +2,20 @@
 //! control first, a full lane, SQLITE_BUSY retry, fatal classification, ManualClock unchanged by a
 //! round trip.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::ids::Seq;
 use polyzing_store::error::StoreError;
-use polyzing_store_sqlite::pragmas;
+use polyzing_store_sqlite::pragmas::{self, PragmaError};
 use polyzing_store_sqlite::writer::{
     ErrorClass, SeqAlloc, WriteLane, Writer, WriterHandle, WriterOptions, classify,
 };
@@ -45,11 +46,9 @@ pub(crate) fn database() -> io::Result<(TempDir, PathBuf)> {
     Ok((dir, path))
 }
 
-/// Groups of at most `max_group` jobs and room for `capacity` jobs in each lane; `None` for a
-/// zero.
-fn options(max_group: usize, capacity: usize) -> Option<WriterOptions> {
+/// Room for `capacity` jobs in each lane; `None` for zero.
+fn options(capacity: usize) -> Option<WriterOptions> {
     Some(WriterOptions {
-        max_group: NonZeroUsize::new(max_group)?,
         control_capacity: NonZeroUsize::new(capacity)?,
         facts_capacity: NonZeroUsize::new(capacity)?,
         ..WriterOptions::default()
@@ -130,9 +129,38 @@ pub(crate) fn queue<'a, T>(
     job
 }
 
-/// How many times the busy test checks for a retry before it gives up: far more than a passing
-/// run needs.
+/// How many times a busy test checks for a retry before it gives up: far more than a passing run
+/// needs.
 const SPINS: u32 = 10_000_000;
+
+/// Spins until the writer has retried a busy statement at least once, while `blocked`, the job
+/// waiting on the lock, stays pending.
+fn wait_for_a_busy_retry<T: std::fmt::Debug>(
+    writer: &WriterHandle,
+    blocked: &mut Pin<Box<dyn Future<Output = T> + '_>>,
+) {
+    let mut spins = 0_u32;
+    while writer.stats().busy_retries == 0 {
+        let early = blocked
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            early.is_pending(),
+            "the job ended under the lock: {early:?}"
+        );
+        spins += 1;
+        assert!(spins < SPINS, "the writer never retried");
+        std::thread::yield_now();
+    }
+}
+
+/// How long shutdown may take while another connection holds the lock: a hang guard, far above
+/// the few busy timeouts of 1 ms a passing run needs.
+const SHUTDOWN_GUARD: Duration = Duration::from_secs(10);
+
+/// Control jobs a fairness test commits while a fact waits; the fact must commit before they
+/// run out.
+const CONTROL_ROUNDS: usize = 20;
 
 #[tokio::test]
 async fn the_write_connection_runs_wal_full_with_foreign_keys() {
@@ -149,12 +177,24 @@ async fn the_write_connection_runs_wal_full_with_foreign_keys() {
                 tx.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
             let journal_limit: i64 =
                 tx.pragma_query_value(None, "journal_size_limit", |row| row.get(0))?;
-            Ok((mode, synchronous, foreign_keys, busy_timeout, journal_limit))
+            let autocheckpoint: i64 =
+                tx.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))?;
+            Ok((
+                mode,
+                synchronous,
+                foreign_keys,
+                busy_timeout,
+                journal_limit,
+                autocheckpoint,
+            ))
         })
         .await
         .unwrap();
-    // synchronous 2 is FULL.
-    assert_eq!(settings, ("wal".to_owned(), 2, 1, 5_000, 64 * 1024 * 1024));
+    // synchronous 2 is FULL; the maintenance connection does every checkpoint.
+    assert_eq!(
+        settings,
+        ("wal".to_owned(), 2, 1, 5_000, 64 * 1024 * 1024, 0)
+    );
     writer.shutdown().await.unwrap();
 }
 
@@ -189,37 +229,38 @@ async fn non_strict_tables_names_every_table_created_without_strict() {
 #[tokio::test]
 async fn seq_rises_in_commit_order_across_lanes_and_groups() {
     let (_dir, path) = database().unwrap();
-    let writer = Writer::spawn_with(&path, Seq::new(41).unwrap(), options(3, 16).unwrap()).unwrap();
+    let writer = Writer::spawn(&path, Seq::new(41).unwrap()).unwrap();
     let handle = writer.handle();
     create_log(&handle).await.unwrap();
     let mut high_water = handle.high_water();
     assert_eq!(*high_water.borrow(), Seq::new(41).unwrap());
 
-    let (release, held) = hold(&handle).await.unwrap();
-    // Queued out of lane order on purpose.
-    let queued = ["f1", "c1", "f2", "c2", "f3", "c3", "f4"];
-    let jobs: Vec<_> = queued
-        .iter()
-        .map(|&label| {
-            let lane = if label.starts_with('c') {
-                WriteLane::Control
-            } else {
-                WriteLane::Facts
-            };
-            queue(handle.run(lane, insert(label)))
-        })
-        .collect();
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap();
+    // Two groups, each queued out of lane order on purpose.
     let mut seqs = Vec::new();
-    for job in jobs {
-        seqs.push(job.await.unwrap().get());
+    for queued in [["f1", "c1", "f2", "c2"].as_slice(), &["f3", "c3", "f4"]] {
+        let (release, held) = hold(&handle).await.unwrap();
+        let jobs: Vec<_> = queued
+            .iter()
+            .map(|&label| {
+                let lane = if label.starts_with('c') {
+                    WriteLane::Control
+                } else {
+                    WriteLane::Facts
+                };
+                queue(handle.run(lane, insert(label)))
+            })
+            .collect();
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        for job in jobs {
+            seqs.push(job.await.unwrap().get());
+        }
     }
 
-    // Groups of three, control first: c1 c2 c3 | f1 f2 f3 | f4.
-    assert_eq!(seqs, [45, 42, 46, 43, 47, 44, 48]);
+    // Control first in each group: c1 c2 f1 f2 | c3 f3 f4.
+    assert_eq!(seqs, [44, 42, 45, 43, 47, 46, 48]);
     let rows = committed(&path).unwrap();
-    assert_eq!(labels(&rows), ["c1", "c2", "c3", "f1", "f2", "f3", "f4"]);
+    assert_eq!(labels(&rows), ["c1", "c2", "f1", "f2", "c3", "f3", "f4"]);
     let in_commit_order: Vec<i64> = rows.iter().map(|&(seq, _)| seq).collect();
     assert_eq!(in_commit_order, (42..=48).collect::<Vec<_>>());
     assert!(high_water.has_changed().unwrap());
@@ -274,7 +315,7 @@ async fn seq_past_the_maximum_fails_the_job_not_the_writer() {
 #[tokio::test]
 async fn jobs_queued_together_share_one_commit_per_group() {
     let (_dir, path) = database().unwrap();
-    let writer = Writer::spawn_with(&path, Seq::ZERO, options(4, 16).unwrap()).unwrap();
+    let writer = Writer::spawn_with(&path, Seq::ZERO, options(16).unwrap()).unwrap();
     let handle = writer.handle();
     create_log(&handle).await.unwrap();
 
@@ -282,25 +323,28 @@ async fn jobs_queued_together_share_one_commit_per_group() {
     handle.run(WriteLane::Facts, insert("alone")).await.unwrap();
     assert_eq!(handle.stats().commits - before, 1, "one job, one commit");
 
-    for jobs in [10_u64, 4, 3] {
+    // Up to both lanes full: 16 facts and 16 control jobs.
+    for (facts, control) in [(16, 16), (10, 0), (0, 3), (1, 1)] {
         let (release, held) = hold(&handle).await.unwrap();
         let before = handle.stats().commits;
-        let queued: Vec<_> = (0..jobs)
-            .map(|_| queue(handle.run(WriteLane::Facts, insert("grouped"))))
+        let queued: Vec<_> = (0..facts)
+            .map(|_| WriteLane::Facts)
+            .chain((0..control).map(|_| WriteLane::Control))
+            .map(|lane| queue(handle.run(lane, insert("grouped"))))
             .collect();
         release.send(()).unwrap();
         held.await.unwrap().unwrap();
         for job in queued {
             job.await.unwrap();
         }
-        // The held job's own group, then ceil(jobs / 4).
+        // The held job's own group, then one group for everything queued meanwhile.
         assert_eq!(
             handle.stats().commits - before,
-            1 + jobs.div_ceil(4),
-            "{jobs} jobs"
+            2,
+            "{facts} facts and {control} control jobs"
         );
     }
-    assert_eq!(committed(&path).unwrap().len(), 1 + 10 + 4 + 3);
+    assert_eq!(committed(&path).unwrap().len(), 1 + 32 + 10 + 3 + 2);
     writer.shutdown().await.unwrap();
 }
 
@@ -385,7 +429,7 @@ async fn control_jobs_run_before_facts_jobs_queued_earlier() {
 #[tokio::test]
 async fn a_full_lane_answers_saturated_at_once() {
     let (_dir, path) = database().unwrap();
-    let writer = Writer::spawn_with(&path, Seq::ZERO, options(64, 2).unwrap()).unwrap();
+    let writer = Writer::spawn_with(&path, Seq::ZERO, options(2).unwrap()).unwrap();
     let handle = writer.handle();
     create_log(&handle).await.unwrap();
 
@@ -520,19 +564,7 @@ async fn busy_from_a_second_connection_is_retried_not_fatal() {
     let other = Connection::open(&path).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     let mut blocked = queue(handle.run(WriteLane::Facts, insert("blocked")));
-    let mut spins = 0_u32;
-    while handle.stats().busy_retries == 0 {
-        let early = blocked
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        assert!(
-            early.is_pending(),
-            "the job ended under the lock: {early:?}"
-        );
-        spins += 1;
-        assert!(spins < SPINS, "the writer never retried");
-        std::thread::yield_now();
-    }
+    wait_for_a_busy_retry(&handle, &mut blocked);
     other.execute_batch("COMMIT").unwrap();
 
     assert_eq!(blocked.await.unwrap(), Seq::new(1).unwrap());
@@ -542,6 +574,183 @@ async fn busy_from_a_second_connection_is_retried_not_fatal() {
     );
     assert_eq!(labels(&committed(&path).unwrap()), ["blocked", "next"]);
     writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_on_a_lock_another_connection_keeps() {
+    let (_dir, path) = database().unwrap();
+    let options = WriterOptions {
+        busy_timeout: Duration::from_millis(1),
+        ..WriterOptions::default()
+    };
+    let writer = Writer::spawn_with(&path, Seq::ZERO, options).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut blocked = queue(handle.run(WriteLane::Facts, insert("blocked")));
+    wait_for_a_busy_retry(&handle, &mut blocked);
+    let stopped = tokio::time::timeout(SHUTDOWN_GUARD, writer.shutdown()).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    let blocked = blocked.await;
+    assert!(
+        matches!(blocked, Err(JobError::Store(StoreError::Closed))),
+        "{blocked:?}"
+    );
+    let late = handle.run(WriteLane::Facts, insert("late")).await;
+    assert!(matches!(late, Err(JobError::Store(StoreError::Closed))));
+
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(committed(&path).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_fact_commits_while_control_jobs_keep_arriving() {
+    let (_dir, path) = database().unwrap();
+    let writer = Writer::spawn_with(&path, Seq::ZERO, options(4).unwrap()).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+
+    let (release, held) = hold(&handle).await.unwrap();
+    let mut fact = queue(handle.run(WriteLane::Facts, insert("fact")));
+    let mut control: VecDeque<_> = (0..4)
+        .map(|_| queue(handle.run(WriteLane::Control, insert("control"))))
+        .collect();
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+
+    let mut fact_committed = None;
+    for _ in 0..CONTROL_ROUNDS {
+        if let Poll::Ready(result) = fact.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            fact_committed = Some(result);
+            break;
+        }
+        // Keeps the control lane busy: each commit of a control job queues another.
+        control.pop_front().unwrap().await.unwrap();
+        control.push_back(queue(handle.run(WriteLane::Control, insert("control"))));
+    }
+    let fact_seq = fact_committed
+        .expect("the fact never committed while control jobs kept arriving")
+        .unwrap();
+    assert_eq!(
+        fact_seq.get(),
+        5,
+        "it commits in the first group, after the four control jobs queued with it"
+    );
+    for job in control {
+        job.await.unwrap();
+    }
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_job_cannot_end_the_transaction_or_touch_savepoints() {
+    let (_dir, path) = database().unwrap();
+    let writer = Writer::spawn(&path, Seq::ZERO).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+
+    let attempts = [
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "BEGIN",
+        "SAVEPOINT inner",
+        "RELEASE polyzing_writer_job",
+        "ROLLBACK TO polyzing_writer_job",
+    ];
+    let answers = handle
+        .run(WriteLane::Facts, move |tx, seqs| -> JobResult<_> {
+            insert("inside")(tx, seqs)?;
+            Ok(attempts
+                .iter()
+                .map(|sql| {
+                    tx.execute_batch(sql)
+                        .err()
+                        .and_then(|error| error.sqlite_error_code())
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        answers,
+        [Some(ErrorCode::AuthorizationForStatementDenied); 7]
+    );
+    assert_eq!(
+        handle.run(WriteLane::Facts, insert("after")).await.unwrap(),
+        Seq::new(2).unwrap(),
+        "the writer's own transaction control still works"
+    );
+    assert_eq!(labels(&committed(&path).unwrap()), ["inside", "after"]);
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_inner_commit_cannot_make_a_failed_group_durable() {
+    let (_dir, path) = database().unwrap();
+    let writer = Writer::spawn(&path, Seq::ZERO).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+    handle
+        .run(WriteLane::Control, |tx, _| -> JobResult<()> {
+            tx.execute_batch(
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
+                 CREATE TABLE child (id INTEGER PRIMARY KEY,
+                     parent INTEGER NOT NULL REFERENCES parent DEFERRABLE INITIALLY DEFERRED) STRICT;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (release, held) = hold(&handle).await.unwrap();
+    let sneaky = queue(handle.run(WriteLane::Facts, |tx, seqs| -> JobResult<Seq> {
+        let seq = insert("sneaky")(tx, seqs)?;
+        // Ignores the refusal and reports success, as a careless job might.
+        let _ = tx.execute_batch("COMMIT");
+        Ok(seq)
+    }));
+    let orphan = queue(handle.run(WriteLane::Facts, |tx, _| -> JobResult<()> {
+        tx.execute("INSERT INTO child (parent) VALUES (7)", [])?;
+        Ok(())
+    }));
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    let sneaky = sneaky.await;
+    assert!(
+        matches!(sneaky, Err(JobError::Store(StoreError::Backend(_)))),
+        "{sneaky:?}"
+    );
+    let orphan = orphan.await;
+    assert!(
+        matches!(orphan, Err(JobError::Store(StoreError::Backend(_)))),
+        "{orphan:?}"
+    );
+    assert!(
+        committed(&path).unwrap().is_empty(),
+        "nothing of the failed group is durable"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+#[test]
+fn spawn_reports_a_database_it_cannot_open() {
+    let (dir, _) = database().unwrap();
+    let missing = dir.path().join("no such directory").join("polyzing.db");
+    let refused = Writer::spawn(&missing, Seq::ZERO).unwrap_err();
+    assert!(matches!(refused, StoreError::Backend(_)), "{refused:?}");
+
+    let in_memory = Writer::spawn(Path::new(":memory:"), Seq::ZERO).unwrap_err();
+    let not_wal = match &in_memory {
+        StoreError::Backend(source) => source.downcast_ref::<PragmaError>(),
+        _ => None,
+    };
+    assert!(
+        matches!(not_wal, Some(PragmaError::NotWal(mode)) if mode == "memory"),
+        "{in_memory:?}"
+    );
 }
 
 fn failure(code: i32) -> rusqlite::Error {

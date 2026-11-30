@@ -1,16 +1,23 @@
 //! The writer thread: the one connection that writes (A §10.1).
 //!
-//! [`Writer::spawn`] opens the write connection and starts its thread; callers send jobs through a
-//! [`WriterHandle`] on one of two bounded lanes. Each loop iteration takes every queued job, up to
-//! [`WriterOptions::max_group`] and the control lane first, and runs them in one `BEGIN IMMEDIATE`
-//! transaction with one savepoint per job: a failing job rolls back alone, and one COMMIT, which
-//! under `synchronous=FULL` is one WAL fsync, covers the whole group. The high-water `seq` is
-//! published after COMMIT, then the jobs get their results.
+//! [`Writer::spawn`] starts the writer thread, which opens the write connection; callers send jobs
+//! through a [`WriterHandle`] on one of two bounded lanes. Each loop iteration takes every job
+//! queued at that moment, the control lane's before the facts lane's, and runs them in one
+//! `BEGIN IMMEDIATE` transaction with one savepoint per job: a failing job rolls back alone, and
+//! one COMMIT, which under `synchronous=FULL` is one WAL fsync, covers the whole group. A facts job
+//! therefore waits at most one group however much control work keeps arriving, and a group is
+//! never larger than the two lanes' capacities. The high-water `seq` is published after COMMIT,
+//! then the jobs get their results.
+//!
+//! Only the writer controls the transaction: while a job's SQL runs, an authorizer refuses every
+//! transaction and savepoint statement, so a job cannot commit, roll back or release anything but
+//! through its result.
 //!
 //! The writer retries its own statements (BEGIN, SAVEPOINT, RELEASE, ROLLBACK TO, COMMIT) on
-//! `SQLITE_BUSY`, each attempt having waited `busy_timeout` inside SQLite. Any other failure of
-//! them fails the whole group; when [`classify`] calls it fatal, the writer also stops, and the
-//! process is expected to exit with code 75 (A §6.7).
+//! `SQLITE_BUSY`, each attempt having waited `busy_timeout` inside SQLite, until it has been shut
+//! down: then it rolls back and answers the work left with [`StoreError::Closed`]. Any other
+//! failure of them fails the whole group; when [`classify`] calls it fatal, the writer also stops,
+//! and the process is expected to exit with code 75 (A §6.7).
 //!
 //! Frozen by U00b2: `WriteLane`'s variants, `SeqAlloc` and the job signature of
 //! `WriterHandle::run`.
@@ -20,14 +27,15 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 use std::vec;
 
 use polyzing_core::ids::Seq;
 use polyzing_store::error::{BackendError, StoreError, StoreResult};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, ffi};
 use tokio::sync::{oneshot, watch};
 
@@ -44,11 +52,9 @@ const ROLLBACK_TO: &str = "ROLLBACK TO polyzing_writer_job";
 const MIN_BUSY_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// Default room in each lane. Callers keep few jobs in flight (the engine has one batch
-/// outstanding), so a lane this full means the writer has fallen far behind.
+/// outstanding), so a lane this full means the writer has fallen far behind. The two capacities
+/// together also bound a group.
 const LANE_CAPACITY: NonZeroUsize = nonzero(1_024);
-
-/// Default largest group: bounds how much one transaction holds while still covering bursts.
-const MAX_GROUP: NonZeroUsize = nonzero(64);
 
 /// `n` as a `NonZeroUsize`, for the constant defaults above, none of which is zero.
 const fn nonzero(n: usize) -> NonZeroUsize {
@@ -113,6 +119,12 @@ pub enum ErrorClass {
 
 /// Classifies `error`: only `SQLITE_IOERR`, `SQLITE_FULL` and `SQLITE_CORRUPT` (with their
 /// extended codes) are fatal, and only `SQLITE_BUSY` is retried.
+///
+/// The writer applies this to its own statements only. An error from a job's statement comes back
+/// to the job's caller as the job's own error, and the writer keeps running: a full disk or I/O
+/// error there rolls back the job, or the whole group when SQLite has already ended the
+/// transaction. So the engine must pass its own job errors through `classify` to decide on exit
+/// code 75.
 #[must_use]
 pub fn classify(error: &rusqlite::Error) -> ErrorClass {
     match error.sqlite_error_code() {
@@ -131,9 +143,6 @@ pub struct WriterOptions {
     pub control_capacity: NonZeroUsize,
     /// Jobs the facts lane holds before `run` answers [`StoreError::Saturated`].
     pub facts_capacity: NonZeroUsize,
-    /// The most jobs one group transaction runs, so N jobs queued together commit with
-    /// ceil(N / `max_group`) fsyncs.
-    pub max_group: NonZeroUsize,
     /// How long one attempt waits on another connection's lock before the writer tries again;
     /// raised to 1 ms when shorter.
     pub busy_timeout: Duration,
@@ -144,7 +153,6 @@ impl Default for WriterOptions {
         Self {
             control_capacity: LANE_CAPACITY,
             facts_capacity: LANE_CAPACITY,
-            max_group: MAX_GROUP,
             busy_timeout: pragmas::BUSY_TIMEOUT,
         }
     }
@@ -177,11 +185,12 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Opens the write connection at `path`, creating the database if needed, and starts the
-    /// writer thread with the default [`WriterOptions`].
+    /// Starts the writer thread with the default [`WriterOptions`]; the thread opens and
+    /// configures the write connection at `path`, creating the database if needed.
     ///
     /// `start` is the highest `seq` already committed in the database; the first value handed
-    /// out is one above it.
+    /// out is one above it. Blocks the calling thread until the writer thread reports that the
+    /// connection is ready, which touches the database only from the writer thread.
     ///
     /// # Errors
     ///
@@ -198,27 +207,48 @@ impl Writer {
     /// As [`Writer::spawn`].
     pub fn spawn_with(path: &Path, start: Seq, options: WriterOptions) -> StoreResult<Self> {
         let counters = Arc::new(Counters::default());
-        let conn = open(path, options.busy_timeout, &counters)
-            .map_err(|error| StoreError::Backend(error.into()))?;
         let queue = Arc::new(Queue::new(options));
         let (publish, high_water) = watch::channel(start);
         let (report, stopped) = oneshot::channel();
-        let writer = WriterThread {
-            conn,
-            queue: Arc::clone(&queue),
-            seqs: SeqAlloc { last: start },
-            high_water: publish,
-            counters: Arc::clone(&counters),
-            max_group: options.max_group.get(),
-        };
+        let (opened, open_outcome) = mpsc::sync_channel(1);
+        let path = path.to_owned();
+        let thread_queue = Arc::clone(&queue);
+        let thread_counters = Arc::clone(&counters);
         // Detached: shutdown learns the outcome from `report`, sent after the connection closed.
         thread::Builder::new()
             .name("polyzing-writer".to_owned())
             .spawn(move || {
+                let in_job = Arc::new(AtomicBool::new(false));
+                let conn = match open(&path, options.busy_timeout, &thread_counters, &in_job) {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        // spawn waits for this answer, so the send cannot fail.
+                        let _ = opened.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = opened.send(Ok(()));
+                let writer = WriterThread {
+                    conn,
+                    queue: thread_queue,
+                    seqs: SeqAlloc { last: start },
+                    high_water: publish,
+                    counters: thread_counters,
+                    in_job,
+                };
                 // Nobody may be waiting for the outcome; the thread is done either way.
                 let _ = report.send(writer.run());
             })
             .map_err(|error| StoreError::Backend(error.into()))?;
+        match open_outcome.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(StoreError::Backend(error.into())),
+            Err(_) => {
+                return Err(StoreError::Backend(
+                    "the writer thread ended before opening the database".into(),
+                ));
+            }
+        }
         Ok(Self {
             handle: WriterHandle {
                 sender: Arc::new(Sender { queue }),
@@ -237,6 +267,10 @@ impl Writer {
 
     /// Stops taking jobs, lets the writer finish every job already queued, and waits until its
     /// thread has closed the connection. Every handle answers [`StoreError::Closed`] from then on.
+    ///
+    /// If another connection keeps the database locked, the writer gives up after its next busy
+    /// timeout instead of finishing: it rolls back, and the jobs it could not commit get
+    /// [`StoreError::Closed`].
     ///
     /// # Errors
     ///
@@ -372,21 +406,23 @@ impl Queue {
         Ok(())
     }
 
-    /// Waits for a job, then takes up to `max` jobs, control lane first. `None` once the queue is
-    /// closed and empty.
-    fn take(&self, max: usize) -> Option<Vec<Box<dyn Queued>>> {
+    /// Waits for a job, then takes every queued job, the control lane's first. `None` once the
+    /// queue is closed and empty.
+    fn take(&self) -> Option<Vec<Box<dyn Queued>>> {
         let mut guard = self
             .arrived
             .wait_while(self.lock(), |lanes| lanes.is_empty() && !lanes.closed)
             .unwrap_or_else(PoisonError::into_inner);
-        let lanes = &mut *guard;
-        let from_control = lanes.control.len().min(max);
-        let from_facts = lanes.facts.len().min(max.saturating_sub(from_control));
-        if from_control == 0 && from_facts == 0 {
+        if guard.is_empty() {
             return None;
         }
-        let control = lanes.control.drain(..from_control);
-        Some(control.chain(lanes.facts.drain(..from_facts)).collect())
+        let lanes = &mut *guard;
+        let control = lanes.control.drain(..);
+        Some(control.chain(lanes.facts.drain(..)).collect())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// Takes no more jobs; the writer finishes the queued ones.
@@ -509,11 +545,12 @@ struct WriterThread {
     seqs: SeqAlloc,
     high_water: watch::Sender<Seq>,
     counters: Arc<Counters>,
-    max_group: usize,
+    /// Set while a job's own code runs, for the authorizer installed by [`open`].
+    in_job: Arc<AtomicBool>,
 }
 
 impl WriterThread {
-    /// Commits groups until the queue is closed and empty or a fatal error stops the writer, then
+    /// Commits groups until the queue is closed and empty or something stops the writer, then
     /// closes the connection.
     fn run(self) -> StoreResult<()> {
         let Self {
@@ -522,18 +559,24 @@ impl WriterThread {
             mut seqs,
             high_water,
             counters,
-            max_group,
+            in_job,
         } = self;
         let db = Db {
             conn: &conn,
             counters: &counters,
+            queue: &queue,
+            in_job: &in_job,
         };
         let mut outcome = Ok(());
-        while let Some(group) = queue.take(max_group) {
-            if let Err(fatal) = commit_group(db, &mut seqs, &high_water, group) {
-                tracing::error!(%fatal, "the writer stopped on a fatal storage error");
+        while let Some(group) = queue.take() {
+            if let Err(stop) = commit_group(db, &mut seqs, &high_water, group) {
                 queue.close_and_refuse();
-                outcome = Err(fatal.to_store_error());
+                if stop.severity == Severity::Fatal {
+                    tracing::error!(%stop, "the writer stopped on a fatal storage error");
+                    outcome = Err(stop.to_store_error());
+                } else {
+                    tracing::warn!(%stop, "the writer shut down with the database still locked");
+                }
                 break;
             }
         }
@@ -544,8 +587,8 @@ impl WriterThread {
     }
 }
 
-/// Runs `group` in one transaction and answers every job in it. `Err` only for a fatal failure,
-/// after which the writer must stop.
+/// Runs `group` in one transaction and answers every job in it. `Err` only when the writer must
+/// stop: a fatal failure, or a shutdown while the database stayed locked.
 fn commit_group(
     db: Db<'_>,
     seqs: &mut SeqAlloc,
@@ -559,7 +602,7 @@ fn commit_group(
         Ok(tx) => tx,
         Err(error) => {
             refuse_all(group, &error);
-            return stop_if_fatal(error);
+            return stop_if_needed(error);
         }
     };
     let before = seqs.last;
@@ -576,12 +619,12 @@ fn commit_group(
         refuse_all(pending, &error);
         if let Err(rollback) = rollback {
             let rollback = StatementError::new("ROLLBACK", &rollback);
-            if rollback.is_fatal() && !error.is_fatal() {
+            if rollback.severity == Severity::Fatal && error.severity != Severity::Fatal {
                 return Err(rollback);
             }
             tracing::warn!(%rollback, "rolling back a failed group");
         }
-        return stop_if_fatal(error);
+        return stop_if_needed(error);
     }
     let last = seqs.last;
     high_water.send_if_modified(|high| {
@@ -612,7 +655,10 @@ fn run_jobs(
             return Err(error);
         }
         let before = seqs.last;
-        match job.run(tx, seqs) {
+        db.in_job.store(true, Ordering::Relaxed);
+        let ran = job.run(tx, seqs);
+        db.in_job.store(false, Ordering::Relaxed);
+        match ran {
             Some(succeeded) => {
                 if let Err(error) = db.exec(RELEASE) {
                     succeeded.refuse(error.to_store_error());
@@ -637,12 +683,24 @@ fn refuse_all(jobs: impl IntoIterator<Item = Box<dyn Queued>>, error: &Statement
 }
 
 /// `Err` when `error` must stop the writer; any other failure ends only its group.
-fn stop_if_fatal(error: StatementError) -> Result<(), StatementError> {
-    if error.is_fatal() {
-        return Err(error);
+fn stop_if_needed(error: StatementError) -> Result<(), StatementError> {
+    if error.severity == Severity::Group {
+        tracing::warn!(%error, "a writer group failed; each of its jobs gets the error");
+        return Ok(());
     }
-    tracing::warn!(%error, "a writer group failed; each of its jobs gets the error");
-    Ok(())
+    Err(error)
+}
+
+/// What a failed writer statement ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Severity {
+    /// Only its group: every job in it gets [`StoreError::Backend`].
+    Group,
+    /// The writer: an I/O, full-disk or corruption error ([`StoreError::Fatal`]).
+    Fatal,
+    /// The writer: it was shut down while another connection kept the database locked
+    /// ([`StoreError::Closed`]).
+    ShutDown,
 }
 
 /// One of the writer's own statements failed. Every job of the group gets a copy.
@@ -650,29 +708,29 @@ fn stop_if_fatal(error: StatementError) -> Result<(), StatementError> {
 #[error("{statement} failed: {message}")]
 struct StatementError {
     statement: &'static str,
-    class: ErrorClass,
+    severity: Severity,
     message: String,
 }
 
 impl StatementError {
     fn new(statement: &'static str, error: &rusqlite::Error) -> Self {
+        let severity = match classify(error) {
+            ErrorClass::Fatal => Severity::Fatal,
+            ErrorClass::Busy | ErrorClass::Other => Severity::Group,
+        };
         Self {
             statement,
-            class: classify(error),
+            severity,
             message: error.to_string(),
         }
     }
 
-    fn is_fatal(&self) -> bool {
-        self.class == ErrorClass::Fatal
-    }
-
     fn to_store_error(&self) -> StoreError {
         let source: BackendError = Box::new(self.clone());
-        if self.is_fatal() {
-            StoreError::Fatal(source)
-        } else {
-            StoreError::Backend(source)
+        match self.severity {
+            Severity::Group => StoreError::Backend(source),
+            Severity::Fatal => StoreError::Fatal(source),
+            Severity::ShutDown => StoreError::Closed,
         }
     }
 }
@@ -682,11 +740,13 @@ impl StatementError {
 struct Db<'c> {
     conn: &'c Connection,
     counters: &'c Counters,
+    queue: &'c Queue,
+    in_job: &'c AtomicBool,
 }
 
 impl<'c> Db<'c> {
-    /// Calls `attempt` until it stops failing with `SQLITE_BUSY`. Each failed attempt has already
-    /// waited `busy_timeout` inside SQLite.
+    /// Calls `attempt` until it stops failing with `SQLITE_BUSY`, or until the writer has been shut
+    /// down. Each failed attempt has already waited `busy_timeout` inside SQLite.
     fn retrying<T>(
         self,
         statement: &'static str,
@@ -701,6 +761,13 @@ impl<'c> Db<'c> {
                 return Err(StatementError::new(statement, &error));
             }
             self.counters.busy_retries.fetch_add(1, Ordering::Relaxed);
+            if self.queue.is_closed() {
+                return Err(StatementError {
+                    statement,
+                    severity: Severity::ShutDown,
+                    message: error.to_string(),
+                });
+            }
             tracing::warn!(statement, %error, "another connection holds the lock; retrying");
         }
     }
@@ -710,11 +777,13 @@ impl<'c> Db<'c> {
     }
 }
 
-/// Opens and configures the write connection, with a commit hook that counts its commits.
+/// Opens and configures the write connection, with a commit hook that counts its commits and an
+/// authorizer that refuses transaction control while `in_job` is set.
 fn open(
     path: &Path,
     busy_timeout: Duration,
     counters: &Arc<Counters>,
+    in_job: &Arc<AtomicBool>,
 ) -> Result<Connection, PragmaError> {
     let mut conn = Connection::open(path)?;
     pragmas::configure_writer(&conn, busy_timeout.max(MIN_BUSY_TIMEOUT))?;
@@ -723,6 +792,18 @@ fn open(
         counters.commits.fetch_add(1, Ordering::Relaxed);
         // false lets the commit go ahead.
         false
+    }))?;
+    let in_job = Arc::clone(in_job);
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        let controls_transaction = matches!(
+            context.action,
+            AuthAction::Transaction { .. } | AuthAction::Savepoint { .. }
+        );
+        if controls_transaction && in_job.load(Ordering::Relaxed) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
     }))?;
     Ok(conn)
 }

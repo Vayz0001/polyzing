@@ -30,8 +30,8 @@ const STEPS_PER_CHECK: c_int = 1_000;
 /// The web and API's read connections. Cheap to clone.
 ///
 /// A call waits for a free connection, then reads under a time limit counted on the pool's
-/// [`Clock`]: once the clock reaches the limit, SQLite stops the query and the call answers
-/// [`StoreError::TimedOut`].
+/// [`Clock`]: once the clock reaches the limit, SQLite stops the query, and a read that finishes
+/// at or past the limit is discarded too; either way the call answers [`StoreError::TimedOut`].
 #[derive(Clone, Debug)]
 pub struct ReadPool {
     pool: Arc<Pool>,
@@ -123,8 +123,10 @@ impl Pool {
         let outcome = in_read_transaction(&conn, read);
         conn.progress_handler(STEPS_PER_CHECK, None::<fn() -> bool>)
             .map_err(|error| StoreError::Backend(error.into()))?;
-        // Whatever `read` made of the interruption, the read did not finish.
-        if stopped.load(Ordering::Relaxed) {
+        // The handler runs only every STEPS_PER_CHECK steps, so a short read can end past the
+        // deadline without it ever running; and whatever `read` made of an interruption, the read
+        // did not finish.
+        if stopped.load(Ordering::Relaxed) || self.clock.now() >= deadline {
             return Err(StoreError::TimedOut);
         }
         outcome.map_err(|error| StoreError::Backend(error.into()))

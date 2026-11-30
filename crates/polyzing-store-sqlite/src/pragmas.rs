@@ -28,7 +28,11 @@ pub enum PragmaError {
 }
 
 /// Configures the write connection: `busy_timeout`, WAL, `synchronous=FULL` (in WAL, NORMAL can
-/// lose acknowledged commits on power loss), foreign keys and `journal_size_limit`.
+/// lose acknowledged commits on power loss), foreign keys, `journal_size_limit` and
+/// `wal_autocheckpoint=0`.
+///
+/// The writer never checkpoints, so no commit pays for one: checkpoints belong to the maintenance
+/// connection (U06b, A §10.1), and without it the WAL grows until the last connection closes.
 ///
 /// # Errors
 ///
@@ -42,6 +46,7 @@ pub fn configure_writer(conn: &Connection, busy_timeout: Duration) -> Result<(),
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     Ok(())
 }
 
