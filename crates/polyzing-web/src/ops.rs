@@ -1,5 +1,5 @@
 //! Operations endpoints: `/healthz` (alive), `/readyz` (migrations done, writer accepting,
-//! needed source parts healthy), `/metrics` (loopback or session), the OpenAPI document and the
+//! needed source parts healthy), `/metrics` (loopback or the Owner), the OpenAPI document and the
 //! files under `docs/openapi/` it refers to (A §8.1, §12). The document's relative `$ref`s and
 //! `externalValue`s, such as `openapi/rule.schema.json`, resolve against
 //! `/v1/openapi.yaml` to `/v1/openapi/...`, which this module serves from the embedded files.
@@ -8,17 +8,17 @@
 
 use std::net::SocketAddr;
 
-use axum::Extension;
 use axum::Router;
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE};
+use axum::extract::{ConnectInfo, FromRequestParts as _, Path, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use polyzing_core::crypto::SessionToken;
 
 use crate::ctx::{AppCtx, WebStore, WriterState};
 use crate::openapi::SPEC;
+use crate::principal::{AuthRejection, Principal};
 use crate::problem::{Problem, about_blank};
 
 /// This module's routes:
@@ -42,9 +42,6 @@ const TEXT: &str = "text/plain; charset=utf-8";
 
 /// Health answers describe this moment; no cache may keep them.
 const NO_STORE: &str = "no-store";
-
-/// The session cookie (A §9). U11a's session module owns sessions; `/metrics` only looks one up.
-const SESSION_COOKIE: &str = "__Host-pz_session";
 
 /// Headers a reverse proxy adds. A request carrying one came from elsewhere through a proxy on
 /// loopback, so it is not a loopback client.
@@ -88,26 +85,18 @@ const fn writer_name(writer: WriterState) -> &'static str {
     }
 }
 
-/// Prometheus metrics, to a loopback client or a request with a live session (A §12).
-async fn metrics<S: WebStore>(
-    State(ctx): State<AppCtx<S>>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-) -> Response {
-    let peer = peer.map(|Extension(ConnectInfo(address))| address);
-    if !is_loopback_client(peer, &headers) {
-        let Some(token) = session_token(&headers) else {
-            return Problem::Unauthenticated.into_response();
-        };
-        match ctx.store.session(&token.hash(), ctx.clock.now()).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return Problem::Unauthenticated.into_response(),
-            Err(error) => {
-                tracing::warn!(%error, "metrics: the session could not be checked");
-                return Problem::Unavailable { retry_after: None }
-                    .response(Some("The session could not be checked."));
-            }
-        }
+/// Prometheus metrics, to a loopback client or the tenant's Owner (A §12). Credentials are
+/// checked only for other clients, so a local scraper never reaches the session store.
+async fn metrics<S: WebStore>(State(ctx): State<AppCtx<S>>, request: Request) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| *address);
+    if !is_loopback_client(peer, &parts.headers)
+        && let Some(denial) = owner_denial(&mut parts, &ctx).await
+    {
+        return denial;
     }
     (
         [
@@ -129,16 +118,16 @@ fn is_loopback_client(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
             .any(|name| headers.contains_key(*name))
 }
 
-/// The session token from the `Cookie` headers, when one is present and well-formed.
-fn session_token(headers: &HeaderMap) -> Option<SessionToken> {
-    headers
-        .get_all(COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
-        .and_then(|(_, value)| SessionToken::parse(value).ok())
+/// Why the request may not read metrics, or `None` when it is the Owner's: the `Principal` of
+/// the session cookie (`crate::session::token_from`), then `Principal::owner`. Without a
+/// session the answer is `/unauthenticated`, not the login page, since a scraper reads this; an
+/// API key gets `/forbidden-scope`, and a session that could not be checked `/unavailable`.
+async fn owner_denial<S: WebStore>(parts: &mut Parts, ctx: &AppCtx<S>) -> Option<Response> {
+    match Principal::from_request_parts(parts, ctx).await {
+        Ok(principal) => principal.owner().err().map(IntoResponse::into_response),
+        Err(AuthRejection::LoginRequired) => Some(Problem::Unauthenticated.into_response()),
+        Err(rejection) => Some(rejection.into_response()),
+    }
 }
 
 /// `docs/openapi.yaml`. Clients revalidate, so a new build's document is seen at once.

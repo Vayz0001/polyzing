@@ -1,0 +1,21 @@
+{#- The login page (U11a): the Owner's password, or a pointer to the setup link before setup ran.
+    The form is a plain post: login has no session yet, so it carries no CSRF token, and the
+    server checks Origin instead. -#}
+{%- extends "base.html" -%}
+{%- block title %}Log in · PolyZing{% endblock -%}
+{%- block content %}
+<h1>Log in</h1>
+{%- if let Some(message) = message %}
+<p role="alert">{{ message }}</p>
+{%- endif %}
+{%- match state %}
+{%- when LoginState::SetUp %}
+<form method="post" action="/login">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+  <button type="submit">Log in</button>
+</form>
+{%- when LoginState::NotSetUp %}
+<p>PolyZing is not set up yet. Open the setup link that <code>polyzing admin setup-url</code> prints on the server.</p>
+{%- endmatch %}
+{%- endblock %}

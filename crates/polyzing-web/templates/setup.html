@@ -1,0 +1,23 @@
+{#- First-boot setup (U11a): the Owner's password, posted with the one-time token from the setup
+    link. Without a usable token the page only says why setup is refused. -#}
+{%- extends "base.html" -%}
+{%- block title %}Set up · PolyZing{% endblock -%}
+{%- block content %}
+<h1>Set up PolyZing</h1>
+{%- if let Some(message) = message %}
+<p role="alert">{{ message }}</p>
+{%- endif %}
+{%- if let Some(token) = token %}
+<p>Choose the password of this instance's Owner, at least {{ min_chars }} characters long.</p>
+<form method="post" action="/setup">
+  <input type="hidden" name="token" value="{{ token }}">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="new-password" minlength="{{ min_chars }}" required autofocus>
+  <label for="password_confirm">Password again</label>
+  <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="{{ min_chars }}" required>
+  <button type="submit">Set the password</button>
+</form>
+{%- else %}
+<p><a href="/login">Go to the login page</a></p>
+{%- endif %}
+{%- endblock %}
