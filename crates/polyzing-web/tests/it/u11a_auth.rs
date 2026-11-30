@@ -9,6 +9,7 @@ use std::fmt::{self, Write as _};
 use std::future::{Future, ready};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,7 +22,9 @@ use axum::http::header::{
     SET_COOKIE, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::{Extension, Router, routing};
+use axum::{Router, routing};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::{
     ApiKey, ApiKeyPepper, MasterKey, PasswordHash, SessionTokenHash, SetupToken,
@@ -62,16 +65,16 @@ use polyzing_store::usage::{UsageIncrement, UsageRow, UsageStore};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
-use polyzing_web::auth::LoginLimiter;
 use polyzing_web::ctx::{AppCtx, WebSettings};
 use polyzing_web::principal::{Actor, Principal};
 use polyzing_web::problem::Problem;
-use polyzing_web::server::with_layers;
+use polyzing_web::server::{self, with_layers};
 use secrecy::SecretBox;
 use tower::ServiceExt as _;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
+use url::Url;
 
 use crate::support;
 
@@ -88,10 +91,24 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 // --- The store --------------------------------------------------------------------------------
 
 /// SQLite for the auth traits, "closed" for the others; `suspended` makes every tenant read as
-/// suspended.
+/// suspended, and `refuse_deletes` makes every session delete fail as a full writer would.
 struct AuthStore {
     sqlite: SqliteStore,
     suspended: AtomicBool,
+    refuse_deletes: AtomicBool,
+}
+
+impl AuthStore {
+    fn as_seen(&self, row: Tenant) -> Tenant {
+        if self.suspended.load(Ordering::SeqCst) {
+            Tenant {
+                status: TenantStatus::Suspended,
+                ..row
+            }
+        } else {
+            row
+        }
+    }
 }
 
 /// Forwards the listed trait methods to SQLite.
@@ -120,21 +137,20 @@ impl TenantStore for AuthStore {
     forward! {
         fn ensure_default_tenant(&self, now: UtcMillis) -> TenantId;
         fn create_tenant(&self, slug: &TenantSlug, now: UtcMillis) -> TenantId;
-        fn tenants(&self) -> Vec<Tenant>;
         fn config_revision(&self, tenant: TenantId) -> ConfigRevision;
     }
 
     async fn tenant(&self, tenant: TenantId) -> StoreResult<Option<Tenant>> {
-        let found = self.sqlite.tenant(tenant).await?;
-        let suspended = self.suspended.load(Ordering::SeqCst);
-        Ok(found.map(|row| Tenant {
-            status: if suspended {
-                TenantStatus::Suspended
-            } else {
-                row.status
-            },
-            ..row
-        }))
+        Ok(self
+            .sqlite
+            .tenant(tenant)
+            .await?
+            .map(|row| self.as_seen(row)))
+    }
+
+    async fn tenants(&self) -> StoreResult<Vec<Tenant>> {
+        let rows = self.sqlite.tenants().await?;
+        Ok(rows.into_iter().map(|row| self.as_seen(row)).collect())
     }
 }
 
@@ -159,8 +175,28 @@ impl SessionStore for AuthStore {
         fn create_session(&self, tenant: TenantId, session: &NewSession) -> ();
         fn session(&self, token: &SessionTokenHash, now: UtcMillis) -> Option<StoredSession>;
         fn touch_session(&self, tenant: TenantId, token: &SessionTokenHash, now: UtcMillis) -> ();
-        fn delete_session(&self, tenant: TenantId, token: &SessionTokenHash) -> ();
         fn delete_user_sessions(&self, tenant: TenantId, user: UserId) -> u64;
+    }
+
+    fn delete_session(
+        &self,
+        tenant: TenantId,
+        token: &SessionTokenHash,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        self.delete_or_refuse(tenant, token)
+    }
+}
+
+impl AuthStore {
+    async fn delete_or_refuse(
+        &self,
+        tenant: TenantId,
+        token: &SessionTokenHash,
+    ) -> StoreResult<()> {
+        if self.refuse_deletes.load(Ordering::SeqCst) {
+            return Err(StoreError::Saturated);
+        }
+        self.sqlite.delete_session(tenant, token).await
     }
 }
 
@@ -414,6 +450,12 @@ struct Harness {
 }
 
 async fn harness() -> TestResult<Harness> {
+    harness_at(None).await
+}
+
+/// The production app, `server::app` with nothing injected, deployed at `public_url`, plus the
+/// test routes below, over a fresh database with the default tenant.
+async fn harness_at(public_url: Option<&str>) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock = ManualClock::new(NOW);
     let sqlite =
@@ -422,10 +464,11 @@ async fn harness() -> TestResult<Harness> {
     let store = Arc::new(AuthStore {
         sqlite,
         suspended: AtomicBool::new(false),
+        refuse_deletes: AtomicBool::new(false),
     });
     let token_path = dir.path().join("setup-token");
     let settings = Arc::new(WebSettings {
-        public_url: None,
+        public_url: public_url.map(Url::parse).transpose()?,
         setup_token_path: token_path.clone(),
     });
     let master = MasterKey::generate()?;
@@ -450,13 +493,13 @@ async fn harness() -> TestResult<Harness> {
         settings: Arc::clone(&settings),
         metrics: base.metrics,
     };
-    let routes = polyzing_web::router::routes::<AuthStore>()
+    let test_routes = Router::new()
         .route("/whoami", routing::get(whoami).post(whoami))
         .route("/v1/whoami", routing::get(whoami).post(whoami))
         .route("/v1/rules-write", routing::post(rules_write))
         .route("/v1/owner-only", routing::get(owner_only))
-        .with_state(ctx);
-    let app = with_layers(routes, &settings).layer(Extension(Arc::new(LoginLimiter::new())));
+        .with_state(ctx.clone());
+    let app = server::app(ctx).merge(with_layers(test_routes, &settings));
     Ok(Harness {
         app,
         store,
@@ -503,7 +546,7 @@ impl Harness {
 
     fn write_setup_token(&self) -> TestResult<String> {
         let token = SetupToken::generate()?;
-        std::fs::write(&self.token_path, token.expose_secret())?;
+        write_private(&self.token_path, token.expose_secret())?;
         Ok(token.expose_secret().to_owned())
     }
 }
@@ -602,6 +645,13 @@ fn bare_post(path: &str) -> TestResult<Request<Body>> {
     Ok(Request::post(path)
         .header(HOST, "localhost:18080")
         .body(Body::empty())?)
+}
+
+/// Writes `contents` to `path` with mode 0600, as first boot writes the setup token.
+fn write_private(path: &std::path::Path, contents: &str) -> TestResult {
+    std::fs::write(path, contents)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 /// An answer, read whole.
@@ -732,6 +782,11 @@ impl Subscriber for Captured {
 async fn setup_needs_the_token_sets_the_password_and_deletes_the_token() -> TestResult {
     let logs = Captured::default();
     let _logging = tracing::subscriber::set_default(logs.clone());
+    // tracing-core caches each callsite's interest when the callsite is first hit. While a single
+    // dispatcher is registered it asks only the hitting thread's default, so a log line another
+    // test hits first would be cached as unwanted and never reach this thread's subscriber. A
+    // second live dispatcher makes it ask every registered one.
+    let _second_dispatcher = tracing::Dispatch::new(logs.clone());
     let h = harness().await?;
     let token = h.write_setup_token()?;
 
@@ -819,13 +874,13 @@ async fn setup_refuses_a_token_file_it_cannot_use() -> TestResult {
         StatusCode::FORBIDDEN,
         "no file"
     );
-    std::fs::write(&h.token_path, "not a token")?;
+    write_private(&h.token_path, "not a token")?;
     assert_eq!(
         h.send(get(&link)?).await?.status,
         StatusCode::FORBIDDEN,
         "malformed"
     );
-    std::fs::write(&h.token_path, format!("{}\n", token.expose_secret()))?;
+    write_private(&h.token_path, &format!("{}\n", token.expose_secret()))?;
     assert_eq!(
         h.send(get(&link)?).await?.status,
         StatusCode::OK,
@@ -1106,15 +1161,14 @@ async fn api_keys_skip_csrf_and_never_read_cookies() -> TestResult {
     );
 
     let other = ApiKey::generate()?;
-    let wrong_secret = format!(
-        "pzk_{}_{}",
+    let wrong_secret = format!("pzk_{}_{}", reader.id(), URL_SAFE_NO_PAD.encode([0x5a; 32]));
+    let parsed = ApiKey::parse(&wrong_secret)?;
+    assert_eq!(
+        parsed.id(),
         reader.id(),
-        other
-            .expose_secret()
-            .rsplit('_')
-            .next()
-            .ok_or("no secret")?
+        "the fixture names the reader's key"
     );
+    assert_ne!(wrong_secret, reader.expose_secret(), "with another secret");
     for bad in [wrong_secret.as_str(), "pzk_nope", other.expose_secret()] {
         let request = with_csrf(
             request(Method::POST, "/v1/whoami").body(Body::empty())?,
@@ -1350,5 +1404,322 @@ async fn metrics_need_the_owner_unless_the_client_is_on_loopback() -> TestResult
     for answer in [&with_key_only, &nobody, &expired] {
         assert!(!is_metrics(answer));
     }
+    Ok(())
+}
+
+// --- Review round 1 -----------------------------------------------------------------------------
+
+/// A same-site form post to `path` from `host` with `origin` and, when given, `Sec-Fetch-Site`.
+fn form_from(
+    path: &str,
+    fields: &[(&str, &str)],
+    host: &str,
+    origin: &str,
+    fetch_site: Option<&str>,
+) -> TestResult<Request<Body>> {
+    let mut request = form(path, fields)?;
+    let headers = request.headers_mut();
+    headers.insert(HOST, host.parse()?);
+    headers.insert(ORIGIN, origin.parse()?);
+    if let Some(site) = fetch_site {
+        headers.insert("sec-fetch-site", site.parse()?);
+    }
+    Ok(request)
+}
+
+#[tokio::test]
+async fn native_form_posts_with_a_null_origin_need_same_origin_fetch_metadata() -> TestResult {
+    let h = harness().await?;
+    let token = h.write_setup_token()?;
+    let setup = [
+        ("token", token.as_str()),
+        ("password", PASSWORD),
+        ("password_confirm", PASSWORD),
+    ];
+    let host = "localhost:18080";
+    for fetch_site in [None, Some("cross-site"), Some("same-site"), Some("none")] {
+        let answer = h
+            .send(form_from("/setup", &setup, host, "null", fetch_site)?)
+            .await?;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{fetch_site:?}");
+    }
+    let done = h
+        .send(form_from(
+            "/setup",
+            &setup,
+            host,
+            "null",
+            Some("same-origin"),
+        )?)
+        .await?;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.text());
+
+    let login = [("password", PASSWORD)];
+    let refused = h
+        .send(form_from("/login", &login, host, "null", None)?)
+        .await?;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "a null origin alone");
+    let cross = h
+        .send(form_from(
+            "/login",
+            &login,
+            host,
+            "https://evil.example",
+            Some("cross-site"),
+        )?)
+        .await?;
+    assert_eq!(cross.status, StatusCode::FORBIDDEN);
+    let answer = h
+        .send(form_from(
+            "/login",
+            &login,
+            host,
+            "null",
+            Some("same-origin"),
+        )?)
+        .await?;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.text());
+    assert!(answer.session_cookie().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_https_deployment_refuses_its_http_origin() -> TestResult {
+    let h = harness_at(Some("https://alerts.example.com/")).await?;
+    h.owner(PASSWORD).await?;
+    let login = [("password", PASSWORD)];
+    let public_host = "alerts.example.com";
+    let downgraded = h
+        .send(form_from(
+            "/login",
+            &login,
+            public_host,
+            "http://alerts.example.com",
+            None,
+        )?)
+        .await?;
+    assert_eq!(
+        downgraded.status,
+        StatusCode::FORBIDDEN,
+        "http is another origin"
+    );
+    let rewritten = h
+        .send(form_from(
+            "/login",
+            &login,
+            "127.0.0.1:18080",
+            "http://alerts.example.com",
+            None,
+        )?)
+        .await?;
+    assert_eq!(rewritten.status, StatusCode::FORBIDDEN);
+    let public = h
+        .send(form_from(
+            "/login",
+            &login,
+            "127.0.0.1:18080",
+            "https://alerts.example.com",
+            None,
+        )?)
+        .await?;
+    assert_eq!(
+        public.status,
+        StatusCode::SEE_OTHER,
+        "the public origin, Host rewritten"
+    );
+    let local = h
+        .send(form_from(
+            "/login",
+            &login,
+            "127.0.0.1:18080",
+            "http://127.0.0.1:18080",
+            None,
+        )?)
+        .await?;
+    assert_eq!(
+        local.status,
+        StatusCode::SEE_OTHER,
+        "direct loopback access"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_a_public_url_only_loopback_origins_are_this_site() -> TestResult {
+    let h = harness().await?;
+    h.owner(PASSWORD).await?;
+    let login = [("password", PASSWORD)];
+    for (host, origin) in [
+        ("alerts.example.com", "https://alerts.example.com"),
+        ("alerts.example.com", "http://alerts.example.com"),
+        ("127.0.0.1:18080", "https://127.0.0.1:18080"),
+        ("evil.example:18080", "http://evil.example:18080"),
+    ] {
+        let answer = h
+            .send(form_from("/login", &login, host, origin, None)?)
+            .await?;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{origin} to {host}");
+    }
+    for (host, origin) in [
+        ("localhost:18080", "http://localhost:18080"),
+        ("127.0.0.1:18080", "http://127.0.0.1:18080"),
+        ("[::1]:18080", "http://[::1]:18080"),
+    ] {
+        let answer = h
+            .send(form_from("/login", &login, host, origin, None)?)
+            .await?;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{origin} to {host}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_deleted_is_not_reported_as_ended() -> TestResult {
+    let h = harness().await?;
+    h.owner(PASSWORD).await?;
+    let browser = h.browser().await?;
+    h.store.refuse_deletes.store(true, Ordering::SeqCst);
+
+    let logout = request(Method::POST, "/logout").body(Body::empty())?;
+    let answer = h.send(with_csrf(logout, &browser, &browser.csrf)?).await?;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.header(SET_COOKIE), None, "the cookie is kept");
+    let still = h
+        .send(with_session(get("/whoami")?, &browser.session)?)
+        .await?;
+    assert_eq!(still.status, StatusCode::OK);
+
+    let rotation = with_session(form("/login", &[("password", PASSWORD)])?, &browser.session)?;
+    let answer = h.send(rotation).await?;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        answer.session_cookie(),
+        None,
+        "no new session beside the old one"
+    );
+    assert_eq!(
+        h.audit().await?,
+        [AuditAction::Login],
+        "only the first login"
+    );
+
+    h.store.refuse_deletes.store(false, Ordering::SeqCst);
+    let logout = request(Method::POST, "/logout").body(Body::empty())?;
+    let answer = h.send(with_csrf(logout, &browser, &browser.csrf)?).await?;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER);
+    assert_eq!(h.audit().await?, [AuditAction::Login, AuditAction::Logout]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_authorization_header_never_touches_the_session_cookie() -> TestResult {
+    let h = harness().await?;
+    h.owner(PASSWORD).await?;
+    let browser = h.browser().await?;
+    let key = h.key(&[ApiScope::AlertsRead]).await?;
+    let bad = "pzk_nope";
+
+    let logout = request(Method::POST, "/logout").body(Body::empty())?;
+    let answer = h
+        .send(with_key(with_csrf(logout, &browser, &browser.csrf)?, bad)?)
+        .await?;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(answer.header(SET_COOKIE), None);
+    let logout = request(Method::POST, "/logout").body(Body::empty())?;
+    let answer = h
+        .send(with_key(
+            with_csrf(logout, &browser, &browser.csrf)?,
+            key.expose_secret(),
+        )?)
+        .await?;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.header(SET_COOKIE), None);
+
+    let page = h
+        .send(with_key(
+            with_session(get("/login")?, &browser.session)?,
+            bad,
+        )?)
+        .await?;
+    assert_eq!(
+        page.status,
+        StatusCode::UNAUTHORIZED,
+        "not a redirect from the cookie"
+    );
+    assert_eq!(page.header(LOCATION), None);
+    assert_eq!(page.header(SET_COOKIE), None);
+
+    let login = with_session(form("/login", &[("password", PASSWORD)])?, &browser.session)?;
+    let answer = h.send(with_key(login, bad)?).await?;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(answer.header(SET_COOKIE), None);
+
+    let still = h
+        .send(with_session(get("/whoami")?, &browser.session)?)
+        .await?;
+    assert_eq!(still.status, StatusCode::OK, "the session is untouched");
+    assert_eq!(h.audit().await?, [AuditAction::Login]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_suspended_tenant_cannot_log_in() -> TestResult {
+    let h = harness().await?;
+    h.owner(PASSWORD).await?;
+    h.store.suspended.store(true, Ordering::SeqCst);
+    let answer = h.login(PASSWORD).await?;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.session_cookie(), None);
+    assert_eq!(h.audit().await?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_suspended_tenant_cannot_be_set_up() -> TestResult {
+    let h = harness().await?;
+    let token = h.write_setup_token()?;
+    h.store.suspended.store(true, Ordering::SeqCst);
+    let page = h.send(get(&format!("/setup?token={token}"))?).await?;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    let fields = [
+        ("token", token.as_str()),
+        ("password", PASSWORD),
+        ("password_confirm", PASSWORD),
+    ];
+    let answer = h.send(form("/setup", &fields)?).await?;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert!(
+        h.store.owner_credentials(h.tenant).await?.is_none(),
+        "no Owner"
+    );
+    assert!(h.token_path.exists(), "the token is kept for later");
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_refuses_a_token_file_others_can_read_or_a_symlink() -> TestResult {
+    let h = harness().await?;
+    let token = h.write_setup_token()?;
+    let link = format!("/setup?token={token}");
+    assert_eq!(h.send(get(&link)?).await?.status, StatusCode::OK, "0600");
+
+    for mode in [0o640, 0o604, 0o700, 0o660] {
+        std::fs::set_permissions(&h.token_path, std::fs::Permissions::from_mode(mode))?;
+        let answer = h.send(get(&link)?).await?;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{mode:o}");
+    }
+    std::fs::set_permissions(&h.token_path, std::fs::Permissions::from_mode(0o400))?;
+    assert_eq!(
+        h.send(get(&link)?).await?.status,
+        StatusCode::OK,
+        "0400 is stricter"
+    );
+
+    let target = h.token_path.with_file_name("elsewhere");
+    std::fs::rename(&h.token_path, &target)?;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+    std::os::unix::fs::symlink(&target, &h.token_path)?;
+    let answer = h.send(get(&link)?).await?;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "a symlink");
     Ok(())
 }

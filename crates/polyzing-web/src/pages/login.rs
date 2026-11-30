@@ -1,6 +1,7 @@
 //! The login page (A §9): the password form once the Owner exists, and a pointer to the setup
-//! link before. A browser with a live session goes straight to the inbox. `POST /login`
-//! (`crate::auth`) renders this page again with what went wrong.
+//! link before. A browser with a live session goes straight to the inbox. A request with an
+//! `Authorization` header is answered as an API-key request, without reading the cookie.
+//! `POST /login` (`crate::auth`) renders this page again with what went wrong.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
@@ -13,7 +14,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use polyzing_store::error::StoreError;
 
-use crate::auth::default_tenant;
+use crate::auth::{default_tenant, refuse_api_key};
 use crate::ctx::{AppCtx, WebStore};
 use crate::problem::about_blank;
 use crate::session;
@@ -58,6 +59,9 @@ pub(crate) fn page(status: StatusCode, template: &impl Template) -> Response {
 
 /// `GET /login`.
 async fn show<S: WebStore>(State(ctx): State<AppCtx<S>>, headers: HeaderMap) -> Response {
+    if let Some(answer) = refuse_api_key(&ctx, &headers).await {
+        return answer;
+    }
     if let Some(token) = session::token_from(&headers) {
         match ctx.store.session(&token.hash(), ctx.clock.now()).await {
             Ok(Some(_)) => {
@@ -72,7 +76,7 @@ async fn show<S: WebStore>(State(ctx): State<AppCtx<S>>, headers: HeaderMap) -> 
         }
     }
     let state = match default_tenant(&*ctx.store).await {
-        Ok(Some(tenant)) => match ctx.store.owner_credentials(tenant).await {
+        Ok(Some(tenant)) => match ctx.store.owner_credentials(tenant.id).await {
             Ok(Some(_)) => LoginState::SetUp,
             Ok(None) => LoginState::NotSetUp,
             Err(error) => return unavailable(&error),

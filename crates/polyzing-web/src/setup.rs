@@ -2,15 +2,17 @@
 //! Owner's password and deletes the token (A §9).
 //!
 //! The link is `/setup?token=<token>`, as `polyzing admin setup-url` prints it. Every request
-//! reads the token from its file (written 0600 at first boot) and compares it in constant time;
-//! the token is never logged, only the file's path. Setup works once: when the Owner exists it is
-//! refused, and the token file is deleted as soon as the Owner is created. The form posts the
-//! token back in its body, and a cross-site post is refused by `crate::csrf::check_origin`.
-//! After setup the browser goes to the login page.
+//! reads the token from its file and compares it in constant time; the token is never logged,
+//! only the file's path. The file must be what first boot writes: a regular file, not a symlink,
+//! of mode 0600 or stricter, owned by the user PolyZing runs as. Setup works once: when the
+//! Owner exists, or the tenant is suspended, it is refused, and the token file is deleted as soon
+//! as the Owner is created. The form posts the token back in its body, and a cross-site post is
+//! refused by `crate::csrf::check_origin`. After setup the browser goes to the login page.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
-use std::io;
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use askama::Template;
@@ -25,6 +27,7 @@ use polyzing_core::crypto::{PasswordHash, SetupToken, Verdict};
 use polyzing_core::ids::TenantId;
 use polyzing_store::auth::{AuditAction, AuditActor, AuditEntry, AuditTarget};
 use polyzing_store::error::StoreError;
+use polyzing_store::tenancy::TenantStatus;
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
@@ -71,6 +74,8 @@ enum Refusal {
     BadToken,
     /// The Owner exists: 403.
     Done,
+    /// The default tenant is suspended: 403.
+    Suspended,
     /// The store could not be read, or the password could not be hashed: 503.
     Unavailable,
 }
@@ -84,6 +89,10 @@ impl IntoResponse for Refusal {
                 "This page needs the setup link that polyzing admin setup-url prints on the server.",
             ),
             Self::Done => (StatusCode::FORBIDDEN, "PolyZing is set up already."),
+            Self::Suspended => (
+                StatusCode::FORBIDDEN,
+                "This PolyZing instance is suspended.",
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "PolyZing cannot finish setup right now. Try again shortly.",
@@ -187,6 +196,10 @@ async fn admit<S: WebStore>(ctx: &AppCtx<S>, presented: &str) -> Result<TenantId
         .map_err(|error| unavailable(&error))?
         // First boot creates the tenant before the web starts; without it there is no setup yet.
         .ok_or(Refusal::Unavailable)?;
+    let tenant = match tenant.status {
+        TenantStatus::Active => tenant.id,
+        TenantStatus::Suspended => return Err(Refusal::Suspended),
+    };
     let owner = ctx
         .store
         .owner_credentials(tenant)
@@ -220,27 +233,73 @@ enum TokenFileError {
     Missing,
     #[error("the setup token file could not be read: {0}")]
     Unreadable(io::ErrorKind),
+    #[error("the setup token file is not a regular file")]
+    NotRegular,
+    #[error("other users may read or change the setup token file; it must be mode 0600")]
+    Exposed,
+    #[error("the setup token file belongs to another user")]
+    ForeignOwner,
+    #[error("the user PolyZing runs as could not be determined")]
+    UnknownUser,
+    #[error("the setup token file was replaced while it was read")]
+    Replaced,
     #[error("the setup token file does not hold a token")]
     Malformed,
 }
+
+impl From<io::Error> for TokenFileError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::Missing,
+            kind => Self::Unreadable(kind),
+        }
+    }
+}
+
+/// A token file is never longer than this: 43 characters and a newline, with room to spare.
+const MAX_TOKEN_FILE_BYTES: u64 = 64;
 
 /// The token in the file at `path`, read on a blocking thread. One trailing newline is
 /// allowed, as a file written by hand usually has one.
 async fn read_token(path: &Path) -> Result<SetupToken, TokenFileError> {
     let owned = path.to_owned();
-    let read =
-        tokio::task::spawn_blocking(move || std::fs::read_to_string(owned).map(Zeroizing::new))
-            .await;
-    let text = match read {
-        Ok(Ok(text)) => text,
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(TokenFileError::Missing);
-        }
-        Ok(Err(error)) => return Err(TokenFileError::Unreadable(error.kind())),
-        Err(_) => return Err(TokenFileError::Unreadable(io::ErrorKind::Other)),
-    };
+    let text = tokio::task::spawn_blocking(move || read_token_file(&owned))
+        .await
+        .map_err(|_| TokenFileError::Unreadable(io::ErrorKind::Other))??;
     SetupToken::parse(text.strip_suffix('\n').unwrap_or(&text))
         .map_err(|_| TokenFileError::Malformed)
+}
+
+/// Reads the token file after checking it without following a symlink: a regular file of mode
+/// 0600 or stricter, owned by this process's user. The file opened must be the one checked, so
+/// a swap between the check and the open is caught.
+fn read_token_file(path: &Path) -> Result<Zeroizing<String>, TokenFileError> {
+    let checked = std::fs::symlink_metadata(path)?;
+    if !checked.file_type().is_file() {
+        return Err(TokenFileError::NotRegular);
+    }
+    if checked.mode() & 0o7777 & !0o600 != 0 {
+        return Err(TokenFileError::Exposed);
+    }
+    if checked.uid() != process_uid()? {
+        return Err(TokenFileError::ForeignOwner);
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+        return Err(TokenFileError::Replaced);
+    }
+    let mut text = Zeroizing::new(String::new());
+    file.take(MAX_TOKEN_FILE_BYTES).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The user this process runs as: the owner of `/proc/self`, which Linux gives the process's
+/// effective user. Elsewhere there is no `/proc`, and setup through the link is refused.
+fn process_uid() -> Result<u32, TokenFileError> {
+    std::fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid())
+        .map_err(|_| TokenFileError::UnknownUser)
 }
 
 /// Deletes the token file once the Owner exists. A failure is logged: setup is refused from

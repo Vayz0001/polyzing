@@ -2,11 +2,14 @@
 //! account, a new session id on login (A §9).
 //!
 //! Self-host has one account, the default tenant's Owner, so the login form asks only for the
-//! password. [`LoginLimiter`] counts attempts before the password is checked, so concurrent
-//! guesses cannot slip past it, and the per-account limit also caps how many argon2 checks run
-//! a minute. Failed logins and lockouts are audited at most once a minute per account and once
-//! per lockout, never once per refused request. Login and logout answer the browser with pages
-//! and redirects; a cross-site post is refused by `crate::csrf::check_origin`.
+//! password, and a suspended tenant cannot log in. `routes` installs one `LoginLimiter` for the
+//! app; it counts attempts before the password is checked, so concurrent guesses cannot slip past
+//! it, and the per-account limit also caps how many argon2 checks run a minute. Failed logins and
+//! lockouts are audited at most once a minute per account and once per lockout, never once per
+//! refused request. Login and logout answer the browser with pages and redirects; a cross-site
+//! post is refused by `crate::csrf::check_origin`. A request with an `Authorization` header is
+//! an API-key request: these endpoints answer it without reading or changing the session cookie.
+//! A session that cannot be deleted is never reported as ended.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
@@ -16,8 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
-use axum::http::header::{CACHE_CONTROL, LOCATION, RETRY_AFTER, SET_COOKIE};
+use axum::extract::{ConnectInfo, FromRequestParts as _, Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, LOCATION, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -29,14 +32,14 @@ use polyzing_store::auth::{
     AuditAction, AuditActor, AuditEntry, AuditLog, AuditTarget, OwnerCredentials, SessionStore,
 };
 use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store::tenancy::{TenantSlug, TenantStore};
+use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStatus, TenantStore};
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 use crate::csrf;
 use crate::ctx::{AppCtx, WebStore};
 use crate::pages::login::{LoginState, login_page};
-use crate::principal::{Actor, AuthRejection, Principal};
+use crate::principal::{Actor, AuthRejection, Principal, key_principal};
 use crate::problem::Problem;
 use crate::session;
 
@@ -44,8 +47,9 @@ use crate::session;
 /// - `POST /login`
 /// - `POST /logout`
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
+    let limiter = Arc::new(LoginLimiter::new());
     Router::new()
-        .route("/login", post(login::<S>))
+        .route("/login", post(login::<S>).layer(Extension(limiter)))
         .route("/logout", post(logout::<S>))
 }
 
@@ -66,10 +70,9 @@ pub const MAX_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 /// the first time and twice as long each time after, up to [`MAX_LOCKOUT`]. A successful login
 /// forgets both. An IPv6 peer is counted by its /64, which one client usually holds whole.
 ///
-/// Per-process state: `polyzing-app`'s `start::web` creates one and attaches it to the app as
-/// `Extension<Arc<LoginLimiter>>`.
+/// Per-process state: [`routes`] creates one and hands it to `POST /login`.
 #[derive(Debug, Default)]
-pub struct LoginLimiter {
+pub(crate) struct LoginLimiter {
     state: Mutex<LimiterState>,
 }
 
@@ -175,7 +178,7 @@ pub(crate) enum Lockout {
 impl LoginLimiter {
     /// A limiter that has seen no attempt.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -259,6 +262,9 @@ async fn login<S: WebStore>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(answer) = refuse_api_key(&ctx, &headers).await {
+        return answer;
+    }
     if let Err(error) = csrf::check_origin(&headers, ctx.settings.public_url.as_ref()) {
         return error.into_response();
     }
@@ -272,7 +278,10 @@ async fn login<S: WebStore>(
     let password = SecretString::from(std::mem::take(&mut *password));
     let now = ctx.clock.now();
     let tenant = match default_tenant(&*ctx.store).await {
-        Ok(Some(tenant)) => tenant,
+        Ok(Some(tenant)) => match tenant.status {
+            TenantStatus::Active => tenant.id,
+            TenantStatus::Suspended => return suspended(),
+        },
         Ok(None) => return not_set_up(),
         Err(error) => return unavailable(&error),
     };
@@ -345,8 +354,11 @@ async fn start_session<S: WebStore>(
             return unavailable_page();
         }
     };
-    if let Some(old) = session::token_from(headers) {
-        end_session(&*ctx.store, tenant, &old.hash()).await;
+    if let Some(old) = session::token_from(headers)
+        && let Err(error) = end_session(&*ctx.store, tenant, &old.hash()).await
+    {
+        // The new session is not created beside an old one that may still work.
+        return unavailable(&error);
     }
     match ctx.store.create_session(tenant, &session).await {
         Ok(()) => {}
@@ -379,23 +391,28 @@ async fn start_session<S: WebStore>(
 }
 
 /// `POST /logout`: ends the session and clears its cookie. Without a live session there is
-/// nothing to end, and the cookie is cleared all the same.
-async fn logout<S: WebStore>(
-    State(ctx): State<AppCtx<S>>,
-    headers: HeaderMap,
-    principal: Result<Principal, AuthRejection>,
-) -> Response {
-    let principal = match principal {
+/// nothing to end, and the cookie is cleared all the same. When the session cannot be deleted
+/// the answer is 503 and the cookie stays, since the session still works.
+async fn logout<S: WebStore>(State(ctx): State<AppCtx<S>>, request: Request) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    if let Some(answer) = refuse_api_key(&ctx, &parts.headers).await {
+        return answer;
+    }
+    let principal = match Principal::from_request_parts(&mut parts, &ctx).await {
         Ok(principal) => principal,
         Err(AuthRejection::Unauthenticated | AuthRejection::LoginRequired) => {
-            return logged_out(&headers);
+            return logged_out(&parts.headers);
         }
         Err(rejection) => return rejection.into_response(),
     };
     let Actor::User(user) = principal.actor() else {
         return Problem::ForbiddenScope.response(Some("Only a session can log out."));
     };
-    end_session(&*ctx.store, principal.tenant(), user.session()).await;
+    if let Err(error) = end_session(&*ctx.store, principal.tenant(), user.session()).await {
+        tracing::warn!(%error, "logout: the session could not be deleted");
+        return Problem::Unavailable { retry_after: None }
+            .response(Some("The session could not be ended. Try again."));
+    }
     let entry = AuditEntry {
         actor: principal.audit_actor(),
         action: AuditAction::Logout,
@@ -403,15 +420,37 @@ async fn logout<S: WebStore>(
         at: ctx.clock.now(),
     };
     audit(&*ctx.store, principal.tenant(), &entry).await;
-    logged_out(&headers)
+    logged_out(&parts.headers)
 }
 
-/// Deletes a session; one already gone is fine.
-async fn end_session<S: SessionStore>(store: &S, tenant: TenantId, token: &SessionTokenHash) {
+/// Deletes a session; one already gone counts as deleted.
+async fn end_session<S: SessionStore>(
+    store: &S,
+    tenant: TenantId,
+    token: &SessionTokenHash,
+) -> StoreResult<()> {
     match store.delete_session(tenant, token).await {
-        Ok(()) | Err(StoreError::NotFound) => {}
-        Err(error) => tracing::warn!(%error, "auth: a session could not be deleted"),
+        Ok(()) | Err(StoreError::NotFound) => Ok(()),
+        Err(error) => Err(error),
     }
+}
+
+/// The answer to a request with an `Authorization` header on an endpoint only a browser uses
+/// (the login page, login, logout), or `None` without one. Such a request is an API-key
+/// request, so its session cookie is neither read nor changed: an invalid key gets its 401, a
+/// valid one 403.
+pub(crate) async fn refuse_api_key<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if !headers.contains_key(AUTHORIZATION) {
+        return None;
+    }
+    let answer = match key_principal(ctx, headers, ctx.clock.now()).await {
+        Ok(_) => Problem::ForbiddenScope.response(Some("API keys cannot use this endpoint.")),
+        Err(rejection) => rejection.into_response(),
+    };
+    Some(answer)
 }
 
 /// Clears the cookie and sends the browser to the login page. An htmx request gets
@@ -453,13 +492,12 @@ pub(crate) fn form_fields<const N: usize>(
 
 /// The instance's default tenant, the one self-host logins and setup are for; `None` until
 /// first boot creates it.
-pub(crate) async fn default_tenant<S: TenantStore>(store: &S) -> StoreResult<Option<TenantId>> {
+pub(crate) async fn default_tenant<S: TenantStore>(store: &S) -> StoreResult<Option<Tenant>> {
     Ok(store
         .tenants()
         .await?
         .into_iter()
-        .find(|tenant| tenant.slug.as_str() == TenantSlug::DEFAULT)
-        .map(|tenant| tenant.id))
+        .find(|tenant| tenant.slug.as_str() == TenantSlug::DEFAULT))
 }
 
 /// Appends an audit entry. A failure is logged and does not undo what it records.
@@ -481,6 +519,14 @@ const fn unauthenticated_entry(action: AuditAction, at: UtcMillis) -> AuditEntry
 
 fn not_set_up() -> Response {
     login_page(StatusCode::FORBIDDEN, LoginState::NotSetUp, None)
+}
+
+fn suspended() -> Response {
+    login_page(
+        StatusCode::FORBIDDEN,
+        LoginState::SetUp,
+        Some("This PolyZing instance is suspended."),
+    )
 }
 
 fn locked_out(retry_after: Duration) -> Response {

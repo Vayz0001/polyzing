@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use polyzing_core::crypto::{CryptoError, SessionToken};
 use polyzing_store::auth::CsrfToken;
-use url::Url;
+use url::{Host, Url};
 
 use crate::problem::about_blank;
 
@@ -58,34 +58,33 @@ pub fn is_safe(method: &Method) -> bool {
     *method == Method::GET || *method == Method::HEAD
 }
 
-/// Checks that the request came from one of this site's pages: `Sec-Fetch-Site`, when sent,
-/// is `same-origin`; `Origin`, when sent, is `public_url`'s origin or `Host` over http or
-/// https; and at least one of the two is sent, as every current browser does on a POST.
+/// Checks that the request came from one of this site's pages. `Sec-Fetch-Site`, when sent,
+/// must be `same-origin`. `Origin`, when sent, must be this site's: exactly `public_url`'s
+/// origin, scheme included, or direct loopback access (`http://` and a loopback `Host`, such
+/// as `http://127.0.0.1:18080`). `Origin: null`, which browsers send on their own form posts
+/// under `Referrer-Policy: no-referrer`, passes only with `Sec-Fetch-Site: same-origin`. At
+/// least one of the two headers must be sent, as every current browser does on a POST.
 ///
 /// # Errors
 ///
 /// [`CsrfError::UnknownOrigin`] when neither header is sent, [`CsrfError::CrossOrigin`] when
-/// one names another site.
+/// one names another site or a null origin has no fetch metadata to vouch for it.
 pub fn check_origin(headers: &HeaderMap, public_url: Option<&Url>) -> Result<(), CsrfError> {
-    let fetch_site = headers.get(SEC_FETCH_SITE);
-    let origin = headers.get(ORIGIN);
-    if fetch_site.is_none() && origin.is_none() {
-        return Err(CsrfError::UnknownOrigin);
-    }
-    if fetch_site.is_some_and(|site| site != "same-origin") {
-        return Err(CsrfError::CrossOrigin);
-    }
-    match origin {
-        Some(origin) if !is_own_origin(origin, headers.get(HOST), public_url) => {
-            Err(CsrfError::CrossOrigin)
-        }
-        _ => Ok(()),
+    let same_origin_fetch = match headers.get(SEC_FETCH_SITE) {
+        None => false,
+        Some(site) if site == "same-origin" => true,
+        Some(_) => return Err(CsrfError::CrossOrigin),
+    };
+    match headers.get(ORIGIN) {
+        None if same_origin_fetch => Ok(()),
+        None => Err(CsrfError::UnknownOrigin),
+        Some(origin) if origin == "null" && same_origin_fetch => Ok(()),
+        Some(origin) if is_own_origin(origin, headers.get(HOST), public_url) => Ok(()),
+        Some(_) => Err(CsrfError::CrossOrigin),
     }
 }
 
-/// Whether `origin` is `public_url`'s origin, or names the `Host` the request was sent to.
-/// The second covers loopback access and a proxy that keeps `Host`; the first covers a proxy
-/// that rewrites it.
+/// Whether `origin` is `public_url`'s origin exactly, or direct loopback access.
 fn is_own_origin(
     origin: &HeaderValue,
     host: Option<&HeaderValue>,
@@ -94,16 +93,32 @@ fn is_own_origin(
     let Ok(origin) = origin.to_str() else {
         return false;
     };
-    if public_url.is_some_and(|url| url.origin().ascii_serialization() == origin) {
-        return true;
-    }
+    public_url.is_some_and(|url| url.origin().ascii_serialization() == origin)
+        || is_loopback_origin(origin, host)
+}
+
+/// Whether `origin` is a browser on this machine reaching the server directly: `http://` and
+/// the very `Host` the request was sent to, which names localhost or a loopback address.
+/// PolyZing serves plain http, so that is how loopback access looks; any other origin must be
+/// the configured public one, so an http page cannot pass for an https deployment and a rebound
+/// hostname cannot pass for loopback.
+fn is_loopback_origin(origin: &str, host: Option<&HeaderValue>) -> bool {
     let Some(host) = host.and_then(|host| host.to_str().ok()) else {
         return false;
     };
-    origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .is_some_and(|authority| !authority.is_empty() && authority.eq_ignore_ascii_case(host))
+    let plain_authority = !host.is_empty() && !host.contains(['/', '\\', '@', '?', '#']);
+    if !plain_authority || origin.strip_prefix("http://") != Some(host) {
+        return false;
+    }
+    let Ok(url) = Url::parse(&format!("http://{host}/")) else {
+        return false;
+    };
+    match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// Checks that the request carries the session's token in [`CSRF_HEADER`], comparing in
@@ -190,75 +205,189 @@ mod tests {
         }
     }
 
+    /// Request headers, the public URL, and what the case is about.
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a Url>, &'a str);
+
     #[test]
     fn the_origin_must_be_this_site() {
         let public = Url::parse("https://alerts.example.com/").unwrap();
         let check = |pairs: &[(&str, &str)], public_url: Option<&Url>| {
             check_origin(&headers(pairs), public_url)
         };
-        let host = ("host", "127.0.0.1:18080");
-        assert_eq!(
-            check(&[host, ("origin", "http://127.0.0.1:18080")], None),
-            Ok(())
-        );
-        assert_eq!(
-            check(&[host, ("sec-fetch-site", "same-origin")], None),
-            Ok(())
-        );
-        assert_eq!(
-            check(
-                &[
-                    host,
-                    ("origin", "http://127.0.0.1:18080"),
-                    ("sec-fetch-site", "same-origin")
-                ],
-                None
-            ),
-            Ok(())
-        );
+        let loopback = ("host", "127.0.0.1:18080");
         let proxied = ("host", "alerts.example.com");
-        assert_eq!(
-            check(&[proxied, ("origin", "https://alerts.example.com")], None),
-            Ok(())
-        );
-        assert_eq!(
-            check(
-                &[host, ("origin", "https://alerts.example.com")],
-                Some(&public)
+        let accepted: [Case<'_>; 9] = [
+            (
+                &[loopback, ("origin", "http://127.0.0.1:18080")],
+                None,
+                "loopback",
             ),
-            Ok(()),
-            "a proxy that rewrites Host"
-        );
-        assert_eq!(
-            check(&[host, ("origin", "http://127.0.0.1:18080")], Some(&public)),
-            Ok(()),
-            "loopback access while a public URL is set"
-        );
+            (
+                &[
+                    ("host", "localhost:18080"),
+                    ("origin", "http://localhost:18080"),
+                ],
+                None,
+                "localhost",
+            ),
+            (
+                &[("host", "[::1]:18080"), ("origin", "http://[::1]:18080")],
+                None,
+                "IPv6 loopback",
+            ),
+            (
+                &[loopback, ("sec-fetch-site", "same-origin")],
+                None,
+                "fetch metadata alone",
+            ),
+            (
+                &[
+                    loopback,
+                    ("origin", "http://127.0.0.1:18080"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+                None,
+                "both",
+            ),
+            (
+                &[proxied, ("origin", "https://alerts.example.com")],
+                Some(&public),
+                "public",
+            ),
+            (
+                &[loopback, ("origin", "https://alerts.example.com")],
+                Some(&public),
+                "Host rewritten",
+            ),
+            (
+                &[loopback, ("origin", "http://127.0.0.1:18080")],
+                Some(&public),
+                "loopback too",
+            ),
+            (
+                &[
+                    proxied,
+                    ("origin", "null"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+                Some(&public),
+                "null vouched for",
+            ),
+        ];
+        for (pairs, public_url, case) in accepted {
+            assert_eq!(check(pairs, public_url), Ok(()), "{case}");
+        }
 
-        assert_eq!(check(&[host], None), Err(CsrfError::UnknownOrigin));
+        assert_eq!(check(&[loopback], None), Err(CsrfError::UnknownOrigin));
         assert_eq!(check(&[], Some(&public)), Err(CsrfError::UnknownOrigin));
-        for (name, value) in [
-            ("origin", "https://evil.example"),
-            ("origin", "http://127.0.0.1:18081"),
-            ("origin", "http://127.0.0.1"),
-            ("origin", "null"),
-            ("origin", "http://"),
-            ("origin", "ftp://127.0.0.1:18080"),
-            ("origin", "http://127.0.0.1:18080/"),
-            ("sec-fetch-site", "cross-site"),
-            ("sec-fetch-site", "same-site"),
-            ("sec-fetch-site", "none"),
-        ] {
+        let refused: [Case<'_>; 20] = [
+            (
+                &[proxied, ("origin", "http://alerts.example.com")],
+                Some(&public),
+                "http on https",
+            ),
+            (
+                &[loopback, ("origin", "http://alerts.example.com")],
+                Some(&public),
+                "http, Host rewritten",
+            ),
+            (
+                &[proxied, ("origin", "https://alerts.example.com:8443")],
+                Some(&public),
+                "another port",
+            ),
+            (
+                &[proxied, ("origin", "https://alerts.example.com")],
+                None,
+                "no public URL set",
+            ),
+            (
+                &[proxied, ("origin", "http://alerts.example.com")],
+                None,
+                "plain LAN host",
+            ),
+            (
+                &[loopback, ("origin", "https://127.0.0.1:18080")],
+                None,
+                "https on loopback",
+            ),
+            (
+                &[
+                    ("host", "evil.example:18080"),
+                    ("origin", "http://evil.example:18080"),
+                ],
+                None,
+                "rebound",
+            ),
+            (
+                &[("host", "a.localhost"), ("origin", "http://a.localhost")],
+                None,
+                "a localhost subdomain",
+            ),
+            (
+                &[("host", "x@127.0.0.1"), ("origin", "http://x@127.0.0.1")],
+                None,
+                "userinfo",
+            ),
+            (
+                &[("host", "127.0.0.1/x"), ("origin", "http://127.0.0.1/x")],
+                None,
+                "a path",
+            ),
+            (
+                &[loopback, ("origin", "https://evil.example")],
+                Some(&public),
+                "another site",
+            ),
+            (
+                &[loopback, ("origin", "http://127.0.0.1:18081")],
+                None,
+                "another port",
+            ),
+            (&[loopback, ("origin", "http://127.0.0.1")], None, "no port"),
+            (
+                &[loopback, ("origin", "http://127.0.0.1:18080/")],
+                None,
+                "a trailing slash",
+            ),
+            (&[loopback, ("origin", "null")], None, "null alone"),
+            (
+                &[
+                    loopback,
+                    ("origin", "null"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+                None,
+                "null, cross-site",
+            ),
+            (
+                &[loopback, ("sec-fetch-site", "cross-site")],
+                None,
+                "cross-site",
+            ),
+            (
+                &[loopback, ("sec-fetch-site", "same-site")],
+                None,
+                "same-site",
+            ),
+            (&[loopback, ("sec-fetch-site", "none")], None, "none"),
+            (
+                &[("origin", "http://127.0.0.1:18080")],
+                None,
+                "no Host to compare with",
+            ),
+        ];
+        for (pairs, public_url, case) in refused {
             assert_eq!(
-                check(&[host, (name, value)], Some(&public)),
+                check(pairs, public_url),
                 Err(CsrfError::CrossOrigin),
-                "{name}: {value}"
+                "{case}"
             );
         }
         assert_eq!(
             check(
                 &[
-                    host,
+                    loopback,
                     ("origin", "http://127.0.0.1:18080"),
                     ("sec-fetch-site", "cross-site")
                 ],
@@ -266,11 +395,6 @@ mod tests {
             ),
             Err(CsrfError::CrossOrigin),
             "both are checked"
-        );
-        assert_eq!(
-            check(&[("origin", "http://127.0.0.1:18080")], None),
-            Err(CsrfError::CrossOrigin),
-            "no Host to compare with"
         );
     }
 

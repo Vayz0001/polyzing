@@ -214,7 +214,7 @@ where
 }
 
 /// The principal of a request with an API key; nothing but `Authorization` is read.
-async fn key_principal<S>(
+pub(crate) async fn key_principal<S>(
     ctx: &AppCtx<S>,
     headers: &HeaderMap,
     now: UtcMillis,
