@@ -258,8 +258,8 @@ async fn start_of(path: &std::path::Path) -> Result<(Seq, Seq), Box<dyn std::err
     Ok((high, next))
 }
 
-// Migration 0002 (U08) creates these tables; until it has content, the test makes stand-ins with
-// only the seq columns. Once 0002 lands, this test must insert through U08's real columns.
+// Seqs live in events.seq, alert_transitions.seq and retention_marks.pruned_through_seq (migration
+// 0002); rows are written through their real columns.
 #[tokio::test]
 async fn a_reopened_store_hands_out_seqs_above_every_committed_one() {
     let (_dir, path) = database().unwrap();
@@ -268,19 +268,33 @@ async fn a_reopened_store_hands_out_seqs_above_every_committed_one() {
 
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
-        "CREATE TABLE events (seq INTEGER NOT NULL) STRICT;
-         CREATE TABLE alert_transitions (seq INTEGER NOT NULL) STRICT;
-         CREATE TABLE retention_marks (pruned_through_seq INTEGER NOT NULL) STRICT;
-         INSERT INTO events VALUES (3), (7);
-         INSERT INTO alert_transitions VALUES (41), (5);
-         INSERT INTO retention_marks VALUES (12);",
+        "INSERT INTO tenants (id, slug, status, created_at)
+             VALUES (x'00000000000000000000000000000001', 't', 'active', 0);
+         INSERT INTO events (tenant_id, id, seq, fact_key, kind, severity, occurred_at,
+                 observed_at, payload_json, content_hash)
+             SELECT x'00000000000000000000000000000001', randomblob(16), value,
+                 'evt:' || value, 'deploy.finished', 'info', 0, 0, '{}', zeroblob(32)
+             FROM (SELECT 3 AS value UNION ALL SELECT 7);
+         INSERT INTO alerts (tenant_id, id, rule_id, rule_version, fact_key, fact_revision,
+                 content_hash, finality, severity, state, origin, created_at, last_n, last_seq)
+             VALUES (x'00000000000000000000000000000001', x'000000000000000000000000000000a1',
+                 zeroblob(16), 1, 'evt:3', 0, zeroblob(32), 'not_applicable', 'info', 'open',
+                 'rule', 0, 2, 41);
+         INSERT INTO alert_transitions (tenant_id, id, alert_id, n, kind, seq, at, rule_version,
+                 severity, facts_json)
+             VALUES (x'00000000000000000000000000000001', randomblob(16),
+                     x'000000000000000000000000000000a1', 1, 'fired', 5, 0, 1, 'info', '{}'),
+                 (x'00000000000000000000000000000001', randomblob(16),
+                     x'000000000000000000000000000000a1', 2, 'updated', 41, 0, 1, 'info', '{}');
+         INSERT INTO retention_marks (tenant_id, topic, pruned_through_seq)
+             VALUES (x'00000000000000000000000000000001', 'events', 12);",
     )
     .unwrap();
     assert_eq!(start_of(&path).await.unwrap(), (seq(41), seq(42)));
 
     // Every row up to 50 pruned: the mark alone keeps seq from going back.
     conn.execute_batch(
-        "DELETE FROM events; DELETE FROM alert_transitions;
+        "DELETE FROM events; DELETE FROM alert_transitions; DELETE FROM alerts;
          UPDATE retention_marks SET pruned_through_seq = 50;",
     )
     .unwrap();

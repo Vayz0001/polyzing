@@ -15,6 +15,7 @@ use rusqlite::Connection;
 
 use crate::maintenance::{DfFreeSpace, Maintenance};
 use crate::migrate::{self, MIGRATIONS};
+use crate::outbox::QueueChanges;
 use crate::pragmas::{self, PragmaError};
 use crate::read_pool::{EngineReader, READ_TIME_LIMIT, ReadPool};
 use crate::writer::{ErrorClass, Writer, WriterHandle, classify};
@@ -37,6 +38,7 @@ pub struct SqliteStore {
     reads: ReadPool,
     engine: EngineReader,
     maintenance: Maintenance,
+    queue: QueueChanges,
     /// The writer's owning side, taken by [`SqliteStore::close`].
     owner: Arc<Mutex<Option<Writer>>>,
 }
@@ -72,6 +74,7 @@ impl SqliteStore {
             reads,
             engine,
             maintenance,
+            queue: QueueChanges::new(),
             owner: Arc::new(Mutex::new(Some(writer))),
         })
     }
@@ -98,6 +101,13 @@ impl SqliteStore {
     #[must_use]
     pub const fn engine_reader(&self) -> &EngineReader {
         &self.engine
+    }
+
+    /// Changes that make delivery rows due without a new `seq`; delivery actors wait on them
+    /// beside the writer's high-water mark (U08).
+    #[must_use]
+    pub const fn queue_changes(&self) -> &QueueChanges {
+        &self.queue
     }
 
     /// The maintenance thread: checkpoints and backups.

@@ -1,11 +1,13 @@
 //! `commit_batch`: the engine's one typed write (A §6.7).
 //!
-//! Stub: U08 fills `Committed` and the SQLite implementation, which runs one writer job calling
-//! the transaction function of each item's module in order. Frozen by U00b2: the names,
-//! `commit_batch`'s signature, `CommitError::Conflict` and `BatchItem`'s variants (BUILD-PLAN
-//! 0.1). U2C adds `BatchItem::FinalityCommit { through_block, positions }` for milestone 2.
+//! The SQLite implementation runs one writer job calling the transaction function of each item's
+//! module in order. Frozen by U00b2: the names, `commit_batch`'s signature, `CommitError::Conflict`
+//! and `BatchItem`'s variants (BUILD-PLAN 0.1). U2C adds `BatchItem::FinalityCommit { through_block,
+//! positions }` for milestone 2.
 
 use std::future::Future;
+
+use polyzing_core::ids::Seq;
 
 use crate::alerts::{AlertFinalityChange, NewAlert, NewTransition};
 use crate::error::StoreError;
@@ -23,6 +25,18 @@ use crate::usage::UsageIncrement;
 pub struct Batch {
     /// The items, in commit order. `CommitError::Conflict` indexes into this.
     pub items: Vec<BatchItem>,
+    /// The writer lane the batch waits in.
+    pub lane: BatchLane,
+}
+
+/// Which writer lane a batch waits in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BatchLane {
+    /// The batch carries an ingest reply someone is waiting on.
+    Control,
+    /// A batch of source facts.
+    #[default]
+    Facts,
 }
 
 /// One write of an engine batch. Variants frozen (BUILD-PLAN 0.1).
@@ -49,9 +63,14 @@ pub enum BatchItem {
     Usage(UsageIncrement),
 }
 
-/// What a committed batch reports back to the engine. Fields: U08.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Committed {}
+/// What a committed batch reports back to the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Committed {
+    /// The highest `seq` the batch assigned, or `None` when it assigned none (no tenant event
+    /// and no transition). The writer's high-water mark is at least this once the batch
+    /// resolves.
+    pub last_seq: Option<Seq>,
+}
 
 /// Why a batch did not commit. Nothing of it is written either way.
 #[derive(Debug, thiserror::Error)]
@@ -72,8 +91,7 @@ pub trait BatchCommitter: Send + Sync {
     /// COMMIT. The writer then publishes its new high-water `seq` (A §6.7).
     ///
     /// The job runs on the writer's control lane when the batch carries an ingest reply, and on
-    /// the facts lane otherwise; U08 adds that to `Batch` as a field or derives it from the
-    /// items.
+    /// the facts lane otherwise, as `Batch::lane` says.
     fn commit_batch(
         &self,
         batch: Batch,
