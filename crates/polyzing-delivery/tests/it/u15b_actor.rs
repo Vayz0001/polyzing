@@ -18,7 +18,8 @@ use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
 use polyzing_core::ids::{
-    AlertId, ConfigRevision, DeliveryId, DestinationId, EventId, RuleId, RuleVersion, TenantId,
+    AlertId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion,
+    TenantId,
 };
 use polyzing_core::render::format::{HumanAlert, RenderSpec};
 use polyzing_core::render::text;
@@ -37,15 +38,17 @@ use polyzing_delivery::kinds::KindRegistry;
 use polyzing_delivery::registry::{FailureScope, SendOutcome, SendRequest, Sender};
 use polyzing_store::alerts::{AlertOrigin, AlertStore, NewAlert, NewTransition};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::error::StoreResult;
 use polyzing_store::outbox::{
-    ClaimToken, DeliveryContent, DeliveryError, DeliveryQueue, DeliveryRecord, DeliveryStatus,
-    DigestClose, LeaseOutcome, NewDelivery, SkipReason,
+    ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue, DeliveryRecord,
+    DeliveryStatus, DigestClose, DigestMember, DueDigest, ExternalId, LeaseOutcome, NewDelivery,
+    SkipReason,
 };
 use polyzing_store::rules::{
-    AllowedMentions, DestinationPatch, DestinationStore, NewDestination, RuleStore, SealedConfig,
-    StoredDestination,
+    ActiveDestination, AllowedMentions, DestinationPatch, DestinationStatusChange,
+    DestinationStore, NewDestination, RuleStore, SealedConfig, StoredDestination,
 };
-use polyzing_store::tenancy::TenantStore;
+use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
@@ -357,6 +360,305 @@ fn is_retrying(record: &DeliveryRecord) -> bool {
     matches!(record.status, DeliveryStatus::Retrying(_))
 }
 
+/// Where a test can hold one of the actors' store calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Point {
+    Destination,
+    NextDue,
+    MarkSent,
+    Fail,
+}
+
+/// A held store call: the test learns when it arrived and lets it through.
+struct Hold {
+    arrived: watch::Sender<bool>,
+    release: Gate,
+}
+
+#[cfg(test)]
+impl Hold {
+    async fn arrived(&self) {
+        let mut arrived = self.arrived.subscribe();
+        let waited = tokio::time::timeout(PATIENCE, arrived.wait_for(|arrived| *arrived)).await;
+        waited.expect("timed out waiting for a held call").unwrap();
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// Calls made to one point, and the call number held there, if any.
+#[derive(Default)]
+struct Calls {
+    made: u32,
+    held: Option<(u32, Arc<Hold>)>,
+}
+
+/// The actors' store, whose calls at a [`Point`] the test can hold, as a writer or read pool
+/// that answers late would.
+#[derive(Clone)]
+struct Gated {
+    inner: SqliteStore,
+    points: Arc<Mutex<HashMap<Point, Calls>>>,
+}
+
+#[cfg(test)]
+impl Gated {
+    /// Holds call number `call` (from 1) to `point` until the test releases it.
+    fn hold(&self, point: Point, call: u32) -> Arc<Hold> {
+        let hold = Arc::new(Hold {
+            arrived: watch::Sender::new(false),
+            release: Gate::new(),
+        });
+        lock(&self.points).entry(point).or_default().held = Some((call, Arc::clone(&hold)));
+        hold
+    }
+
+    async fn pass(&self, point: Point) {
+        let held = {
+            let mut points = lock(&self.points);
+            let calls = points.entry(point).or_default();
+            calls.made += 1;
+            match &calls.held {
+                Some((call, hold)) if *call == calls.made => Some(Arc::clone(hold)),
+                _ => None,
+            }
+        };
+        if let Some(hold) = held {
+            hold.arrived.send_replace(true);
+            hold.release.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
+impl DeliveryQueue for Gated {
+    async fn claim(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+        token: &ClaimToken,
+        now: UtcMillis,
+        lease: Duration,
+        max: NonZeroU32,
+    ) -> StoreResult<Vec<ClaimedDelivery>> {
+        self.inner
+            .claim(tenant, destination, token, now, lease, max)
+            .await
+    }
+
+    async fn mark_sent(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.pass(Point::MarkSent).await;
+        self.inner.mark_sent(tenant, delivery, token, now).await
+    }
+
+    async fn complete(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        external: Option<&ExternalId>,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner
+            .complete(tenant, delivery, token, external, now)
+            .await
+    }
+
+    async fn retry_at(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        at: UtcMillis,
+        error: &DeliveryError,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner
+            .retry_at(tenant, delivery, token, at, error)
+            .await
+    }
+
+    async fn fail(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        error: &DeliveryError,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.pass(Point::Fail).await;
+        self.inner.fail(tenant, delivery, token, error, now).await
+    }
+
+    async fn expire(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.expire(tenant, delivery, token, now).await
+    }
+
+    async fn skip(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        reason: &SkipReason,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.skip(tenant, delivery, token, reason, now).await
+    }
+
+    async fn renew(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        until: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.renew(tenant, delivery, token, until).await
+    }
+
+    async fn next_due(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+    ) -> StoreResult<Option<UtcMillis>> {
+        self.pass(Point::NextDue).await;
+        self.inner.next_due(tenant, destination).await
+    }
+
+    async fn release_all_leases(&self, now: UtcMillis) -> StoreResult<u64> {
+        self.inner.release_all_leases(now).await
+    }
+
+    async fn due_digests(&self, now: UtcMillis) -> StoreResult<Vec<DueDigest>> {
+        self.inner.due_digests(now).await
+    }
+
+    async fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> StoreResult<Vec<DigestMember>> {
+        self.inner.digest_members(tenant, digest).await
+    }
+
+    async fn close_digest(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+        decision: &DigestClose,
+        now: UtcMillis,
+    ) -> StoreResult<Option<DeliveryId>> {
+        self.inner.close_digest(tenant, digest, decision, now).await
+    }
+
+    async fn requeue_skipped(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+        now: UtcMillis,
+    ) -> StoreResult<u64> {
+        self.inner.requeue_skipped(tenant, destination, now).await
+    }
+}
+
+#[cfg(test)]
+impl DestinationStore for Gated {
+    async fn create_destination(
+        &self,
+        tenant: TenantId,
+        destination: &NewDestination,
+        limits: &Limits,
+        now: UtcMillis,
+    ) -> StoreResult<(DestinationId, ConfigRevision)> {
+        self.inner
+            .create_destination(tenant, destination, limits, now)
+            .await
+    }
+
+    async fn update_destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        patch: &DestinationPatch,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner.update_destination(tenant, id, patch, now).await
+    }
+
+    async fn set_destination_status(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        change: &DestinationStatusChange,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner
+            .set_destination_status(tenant, id, change, now)
+            .await
+    }
+
+    async fn delete_destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner.delete_destination(tenant, id, now).await
+    }
+
+    async fn destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+    ) -> StoreResult<Option<StoredDestination>> {
+        self.pass(Point::Destination).await;
+        self.inner.destination(tenant, id).await
+    }
+
+    async fn destinations(&self, tenant: TenantId) -> StoreResult<Vec<StoredDestination>> {
+        self.inner.destinations(tenant).await
+    }
+
+    async fn active_destinations(&self) -> StoreResult<Vec<ActiveDestination>> {
+        self.inner.active_destinations().await
+    }
+}
+
+#[cfg(test)]
+impl TenantStore for Gated {
+    async fn ensure_default_tenant(&self, now: UtcMillis) -> StoreResult<TenantId> {
+        self.inner.ensure_default_tenant(now).await
+    }
+
+    async fn create_tenant(&self, slug: &TenantSlug, now: UtcMillis) -> StoreResult<TenantId> {
+        self.inner.create_tenant(slug, now).await
+    }
+
+    async fn tenant(&self, tenant: TenantId) -> StoreResult<Option<Tenant>> {
+        self.inner.tenant(tenant).await
+    }
+
+    async fn tenants(&self) -> StoreResult<Vec<Tenant>> {
+        self.inner.tenants().await
+    }
+
+    async fn config_revision(&self, tenant: TenantId) -> StoreResult<ConfigRevision> {
+        self.inner.config_revision(tenant).await
+    }
+}
+
 /// A store on a temp dir with the default tenant, the fakes, and delivery once started.
 struct Harness {
     store: SqliteStore,
@@ -395,13 +697,29 @@ impl Harness {
 
     /// Starts delivery with the fake sender for webhooks and Discord webhooks.
     fn start(&mut self) {
+        self.start_with(self.store.clone());
+    }
+
+    /// The store with calls a test can hold, for [`Harness::start_with`].
+    fn gated(&self) -> Gated {
+        Gated {
+            inner: self.store.clone(),
+            points: Arc::default(),
+        }
+    }
+
+    /// Starts delivery on `store`.
+    fn start_with<S>(&mut self, store: S)
+    where
+        S: DeliveryQueue + DestinationStore + TenantStore + Clone + Send + Sync + 'static,
+    {
         let kinds = [DestinationKind::Webhook, DestinationKind::DiscordWebhook];
         let sender: Arc<dyn Sender> = self.sender.clone();
         let senders =
             KindRegistry::from_contributions(kinds.map(|kind| (kind, Arc::clone(&sender))))
                 .unwrap();
         let deps = ActorDeps {
-            store: self.store.clone(),
+            store,
             clock: Arc::new(self.clock.clone()),
             senders,
             facts: self.facts.clone(),
@@ -462,6 +780,27 @@ impl Harness {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    /// Points `to` at a new URL, which bumps its `config_generation`, and returns it so.
+    async fn move_to(&self, to: Target, url: &str) -> Target {
+        let patch = DestinationPatch {
+            config: Some(SealedConfig {
+                sealed: b"sealed".to_vec(),
+                target: url.to_owned(),
+            }),
+            ..DestinationPatch::default()
+        };
+        self.store
+            .update_destination(self.tenant, to.id, &patch, self.clock.now())
+            .await
+            .unwrap();
+        let moved = Target {
+            generation: self.stored(to.id).await.config_generation,
+            ..to
+        };
+        assert_ne!(moved.generation, to.generation);
+        moved
     }
 
     /// A new alert of `rule` whose firing goes to `to` now, rendered with `spec`, not yet
@@ -903,9 +1242,11 @@ async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
         limited.push(row);
     }
     for row in &limited {
-        h.settled(row, is_retrying).await;
+        let record = h.settled(row, is_retrying).await;
+        // 15 min lands past the row's ten minutes: it is due at its expiry instead.
+        assert_eq!(record.next_attempt_at, Some(at(11 * 60 + 600)));
     }
-    h.advance_to(at(26 * 60));
+    h.advance_to(at(11 * 60 + 600));
     for row in &limited {
         h.settled(row, |record| record.status == DeliveryStatus::Expired)
             .await;
@@ -1018,6 +1359,324 @@ async fn digests_to_one_destination_go_out_in_order() {
     h.stop().await.unwrap();
 }
 
+/// A row whose request the writer lets start only 2 s before the claim's lease ends is never
+/// sent beside itself: the actor gives it back or renews it before the request, and bounds the
+/// request by the lease, so a claim after the old lease's end does not take the row again.
+#[tokio::test]
+async fn a_late_writer_answer_never_lets_a_row_be_sent_twice() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let gate = Arc::new(Gate::new());
+    let (row, item) = h.alert(hook);
+    h.sender.script(
+        row.delivery,
+        [Answer::Held(Arc::clone(&gate), SendOutcome::Sent(None))],
+    );
+    h.commit(item).await;
+    let store = h.gated();
+    let late = store.hold(Point::MarkSent, 1);
+    h.start_with(store);
+
+    late.arrived().await;
+    h.advance_to(at(58));
+    late.release();
+    h.sender.wait_for(1).await;
+
+    // Past the claim's lease, a new row wakes the actor while the first request is in flight.
+    h.advance_to(at(61));
+    let (next, item) = h.alert(hook);
+    h.commit(item).await;
+    h.settled(&next, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    let first = |log: &[Request]| {
+        log.iter()
+            .filter(|request| request.delivery == row.delivery)
+            .count()
+    };
+    assert_eq!(first(&h.sender.log()), 1);
+    assert_eq!(h.record(&row).await.status, DeliveryStatus::Leased);
+
+    gate.notify_one();
+    h.settled(&row, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    assert_eq!(first(&h.sender.log()), 1);
+    h.stop().await.unwrap();
+}
+
+/// 429s use none of a row's tries and follow their `Retry-After`; the row still gets all five
+/// tries for 5xx errors after them.
+#[tokio::test]
+async fn rate_limits_use_none_of_a_rows_tries() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let (row, item) = h.alert(discord);
+    let limited = (0..3).map(|_| rate_limited(Duration::from_secs(30)));
+    let failed = (0..4).map(|_| failed_with(503));
+    h.sender.script(row.delivery, limited.chain(failed));
+    h.commit(item).await;
+    h.start();
+
+    let times = [0, 30, 60, 90, 100, 130, 250, 550].map(at);
+    for (attempt, next) in (1_u32..).zip(times.iter().skip(1)) {
+        let record = h
+            .settled(&row, |record| {
+                record.attempts == attempt && is_retrying(record)
+            })
+            .await;
+        assert_eq!(
+            record.next_attempt_at,
+            Some(*next),
+            "after attempt {attempt}"
+        );
+        h.advance_to(*next);
+    }
+    let record = h
+        .settled(&row, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!((record.status, record.attempts), (DeliveryStatus::Sent, 8));
+    let sent: Vec<UtcMillis> = h.sender.log().iter().map(|request| request.at).collect();
+    assert_eq!(sent, times);
+    h.stop().await.unwrap();
+}
+
+/// A `Retry-After` past the row's ten minutes schedules the retry at its expiry instant, where
+/// the row expires and is reported, so the correction queued behind it goes out then.
+#[tokio::test]
+async fn a_retry_past_expiry_expires_the_row_at_its_expiry() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let (firing, item) = h.alert(discord);
+    h.sender.script(
+        firing.delivery,
+        [rate_limited(Duration::from_secs(15 * 60))],
+    );
+    h.commit(item).await;
+    h.start();
+
+    let record = h.settled(&firing, is_retrying).await;
+    assert_eq!(record.next_attempt_at, Some(at(600)));
+    h.advance_to(at(300));
+    let (correction, item) = h.update(&firing, 2, discord);
+    h.commit(item).await;
+
+    h.advance_to(at(600));
+    h.settled(&correction, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    let record = h.record(&firing).await;
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Expired, 1)
+    );
+    let raised = h.facts.wait_for(1).await;
+    let event = system(&raised[0], h.tenant);
+    assert_eq!(event.kind, SystemKind::DeliveriesExpired);
+    assert_eq!(event.details["expired"], 1);
+    h.stop().await.unwrap();
+}
+
+/// A stop requested while a backlog is being worked claims nothing more: the actor finishes what
+/// it had started, and the rest stays queued.
+#[tokio::test]
+async fn a_stop_during_a_backlog_claims_nothing_more() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let mut backlog = Vec::new();
+    for _ in 0..5 {
+        let (row, item) = h.alert(discord);
+        h.commit(item).await;
+        backlog.push(row);
+    }
+    let store = h.gated();
+    // The actor looks for its second row once the first is sent.
+    let looking = store.hold(Point::NextDue, 2);
+    h.start_with(store);
+
+    looking.arrived().await;
+    let (trigger, task) = h.running.take().unwrap();
+    trigger.stop();
+    looking.release();
+    let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
+    assert!(ended.is_ok());
+    assert_eq!(h.sender.log().len(), 1);
+    assert_eq!(h.record(&backlog[0]).await.status, DeliveryStatus::Sent);
+    for row in &backlog[1..] {
+        let record = h.record(row).await;
+        assert_eq!(
+            (record.status, record.attempts),
+            (DeliveryStatus::Pending, 0)
+        );
+    }
+}
+
+/// The actor checks the destination again right before each request: a URL edited after the
+/// claim skips the row as `destination_changed`, without a request.
+#[tokio::test]
+async fn a_destination_edited_after_the_claim_skips_the_row() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (row, item) = h.alert(hook);
+    h.commit(item).await;
+    let store = h.gated();
+    // The first read checks the claimed batch; the second is the request's own.
+    let checking = store.hold(Point::Destination, 2);
+    h.start_with(store);
+
+    checking.arrived().await;
+    let moved = h.move_to(hook, "https://moved.example/").await;
+    checking.release();
+    let record = h
+        .settled(&row, |record| !record.status.is_unfinished())
+        .await;
+    let changed = SkipReason::DestinationChanged {
+        current: moved.generation,
+    };
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Skipped(changed), 0)
+    );
+    assert!(h.sender.log().is_empty());
+    h.stop().await.unwrap();
+}
+
+/// A final write that finds its lease taken changes nothing and is not acted on: a refusal whose
+/// `fail` lost the lease to another holder disables nothing.
+#[tokio::test]
+async fn a_final_write_that_lost_its_lease_is_not_acted_on() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let (row, item) = h.alert(discord);
+    let refused = SendOutcome::Permanent {
+        error: DeliveryError::Http(404),
+        scope: FailureScope::Destination,
+    };
+    h.sender.script(row.delivery, [Answer::Now(refused)]);
+    h.commit(item).await;
+    let store = h.gated();
+    let failing = store.hold(Point::Fail, 1);
+    h.start_with(store);
+
+    failing.arrived().await;
+    // Meanwhile the lease ends and another holder claims the row.
+    h.advance_to(at(61));
+    let other = ClaimToken::new(at(61));
+    let taken = h
+        .store
+        .claim(h.tenant, discord.id, &other, at(61), LEASE, NonZeroU32::MIN)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    failing.release();
+
+    // The next row goes out once the actor has settled the first.
+    let (next, item) = h.alert(discord);
+    h.commit(item).await;
+    let record = h
+        .settled(&next, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(record.status, DeliveryStatus::Sent);
+    assert_eq!(h.stored(discord.id).await.status, DestinationStatus::Active);
+    assert!(h.facts.raised().is_empty());
+    assert!(lock(&h.engine.activations).is_empty());
+    assert_eq!(h.record(&row).await.status, DeliveryStatus::Leased);
+    h.stop().await.unwrap();
+}
+
+/// A refusal of the old URL does not disable a destination its owner pointed elsewhere while the
+/// request was out.
+#[tokio::test]
+async fn a_refusal_of_an_old_url_does_not_disable_the_new_one() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let gate = Arc::new(Gate::new());
+    let (row, item) = h.alert(discord);
+    let refused = SendOutcome::Permanent {
+        error: DeliveryError::Http(404),
+        scope: FailureScope::Destination,
+    };
+    h.sender
+        .script(row.delivery, [Answer::Held(Arc::clone(&gate), refused)]);
+    h.commit(item).await;
+    h.start();
+
+    h.sender.wait_for(1).await;
+    let moved = h.move_to(discord, "https://moved.example/").await;
+    gate.notify_one();
+    let record = h
+        .settled(&row, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(
+        record.status,
+        DeliveryStatus::Failed(DeliveryError::Http(404))
+    );
+
+    let (next, item) = h.alert(moved);
+    h.commit(item).await;
+    let record = h
+        .settled(&next, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(record.status, DeliveryStatus::Sent);
+    assert_eq!(h.stored(discord.id).await.status, DestinationStatus::Active);
+    assert!(h.facts.raised().is_empty());
+    h.stop().await.unwrap();
+}
+
+/// Rows queued for a destination that was disabled while delivery was down are finished as
+/// `skipped(destination_off)` without a request once delivery starts, not left queued.
+#[tokio::test]
+async fn rows_of_a_destination_disabled_while_down_are_not_stranded() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let (row, item) = h.alert(discord);
+    h.commit(item).await;
+    let off = DestinationStatusChange {
+        status: DestinationStatus::Disabled,
+        reason: None,
+    };
+    h.store
+        .set_destination_status(h.tenant, discord.id, &off, T0)
+        .await
+        .unwrap();
+    h.start();
+
+    let record = h
+        .settled(&row, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(
+        (record.status, record.attempts),
+        (DeliveryStatus::Skipped(SkipReason::DestinationOff), 0)
+    );
+    assert!(h.sender.log().is_empty());
+    h.stop().await.unwrap();
+}
+
+/// Stopping within the hour of an expiry report does not report the expiries since then early,
+/// so a restart cannot report twice in one hour.
+#[tokio::test]
+async fn stopping_within_the_hour_reports_no_expiries_early() {
+    let mut h = Harness::open().await;
+    let discord = h.destination(DestinationKind::DiscordWebhook, "chat").await;
+    let (old, item) = h.alert(discord);
+    h.commit(item).await;
+    h.advance_to(at(11 * 60));
+    h.start();
+    h.facts.wait_for(1).await;
+    h.settled(&old, |record| record.status == DeliveryStatus::Expired)
+        .await;
+
+    let (limited, item) = h.alert(discord);
+    h.sender.script(
+        limited.delivery,
+        [rate_limited(Duration::from_secs(15 * 60))],
+    );
+    h.commit(item).await;
+    let record = h.settled(&limited, is_retrying).await;
+    h.advance_to(record.next_attempt_at.unwrap());
+    h.settled(&limited, |record| record.status == DeliveryStatus::Expired)
+        .await;
+    h.stop().await.unwrap();
+    assert_eq!(h.facts.raised().len(), 1);
+}
+
 /// A row leased by an actor that crashed is claimed again once the lease ends, and the crashed
 /// holder can no longer finish it.
 #[tokio::test]
@@ -1088,22 +1747,7 @@ async fn a_destination_url_edit_skips_its_queued_rows() {
     let hook = h.destination(DestinationKind::Webhook, "hook").await;
     let (stale, item) = h.alert(hook);
     h.commit(item).await;
-    let patch = DestinationPatch {
-        config: Some(SealedConfig {
-            sealed: b"sealed".to_vec(),
-            target: "https://moved.example/".to_owned(),
-        }),
-        ..DestinationPatch::default()
-    };
-    h.store
-        .update_destination(h.tenant, hook.id, &patch, T0)
-        .await
-        .unwrap();
-    let moved = Target {
-        generation: h.stored(hook.id).await.config_generation,
-        ..hook
-    };
-    assert_ne!(moved.generation, hook.generation);
+    let moved = h.move_to(hook, "https://moved.example/").await;
     h.start();
 
     let record = h

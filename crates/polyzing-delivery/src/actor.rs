@@ -2,17 +2,28 @@
 //! with lease fencing, `max_delivery_delay` expiry, `skipped(destination_changed)` and wakes on
 //! commits, due times and lease expiry (A §7.2, §7.3).
 //!
-//! [`run_actors`] keeps one actor task per active destination whose kind has a sender. An actor
-//! claims only while its kind's in-flight limit has room and sends each claimed row in a task of
-//! its own, so a slow receiver holds up neither the actor nor another destination. Before a
-//! request it checks the destination as it stands: a row for a destination that is off is
-//! skipped as `destination_off`, one committed for another `config_generation` as
-//! `destination_changed`, and one older than `max_delivery_delay` expires. Every attempt ends
-//! with a fenced write that releases the lease (sent, retrying at its next time, or failed), so
-//! an idle actor holds no lease. It waits for a commit, a queue change, its next due time (a
-//! retry or another holder's expired lease), its hourly expiry report or a periodic look.
+//! [`run_actors`] keeps one actor task per active destination whose kind has a sender, and one
+//! for each inactive destination that still has rows queued, which it finishes as
+//! `skipped(destination_off)` without a request. An actor claims only while its kind's in-flight
+//! limit has room and sends each claimed row in a task of its own, so a slow receiver holds up
+//! neither the actor nor another destination. A claimed row is skipped as `destination_off` when
+//! its destination is gone or off, as `destination_changed` when it was committed for another
+//! `config_generation`, and expires from its `max_delivery_delay` on. Every attempt ends with a
+//! fenced write that releases the lease (sent, retrying at its next time, or failed), so an idle
+//! actor holds no lease. It waits for a commit, a queue change, its next due time (a retry or
+//! another holder's expired lease), its hourly expiry report or a periodic look.
+//!
+//! A request never outlives its lease: right before it the actor renews a lease with less than a
+//! whole request left, and once the writer has recorded the attempt it bounds the request by what
+//! is left, giving the row back unsent when too little is. So the actor never claims a row again
+//! while its request may still be answered.
+//!
+//! The destination is read again right before each request, and before a disable. An edit
+//! committed after that read can still race the request or the disable; closing that window
+//! needs a generation fence in the writer (store follow-up).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +33,7 @@ use polyzing_core::destination::{DestinationKind, DestinationStatus};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
-use polyzing_core::ids::{DestinationId, EventId, Seq, TenantId};
+use polyzing_core::ids::{DeliveryId, DestinationId, EventId, Seq, TenantId};
 use polyzing_core::seams::{
     EngineControl, FactSink, FactsItem, StopSignal, StopTrigger, stop_signal,
 };
@@ -34,6 +45,7 @@ use polyzing_store::outbox::{
 use polyzing_store::rules::{
     ActiveDestination, DestinationStatusChange, DestinationStore, StoredDestination,
 };
+use polyzing_store::tenancy::{TenantStatus, TenantStore};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
@@ -48,10 +60,12 @@ pub const LEASE: Duration = Duration::from_secs(60);
 pub const EXPIRY_REPORT_EVERY: Duration = Duration::from_secs(3_600);
 
 /// The longest an actor waits for a sender's answer before it counts the attempt as a timeout.
-/// Senders bound their own requests well below it (10 s for Discord, 15 s for webhooks). It stays
-/// under [`LEASE`] so a hung sender never outlives the lease, after which the row could be
-/// claimed and sent beside it.
+/// Senders bound their own requests well below it (10 s for Discord, 15 s for webhooks).
 const SEND_LIMIT: Duration = Duration::from_secs(45);
+
+/// How long before its lease ends a request is cut off, so its outcome is recorded before anyone
+/// may claim the row again.
+const LEASE_MARGIN: Duration = Duration::from_secs(5);
 
 /// How often an idle actor, and the supervisor, look again without a wake: a backstop for
 /// changes that wake nothing, such as a suspended tenant made active again.
@@ -72,7 +86,7 @@ pub struct Wakes {
 
 /// What delivery actors work with.
 pub struct ActorDeps<S> {
-    /// The delivery queue and the destinations.
+    /// The delivery queue, the destinations and the tenants.
     pub store: S,
     /// The clock every wait and lease time is read from.
     pub clock: Arc<dyn Clock>,
@@ -93,17 +107,22 @@ pub struct ActorDeps<S> {
 #[error("delivery stopped on a fatal storage failure: {0}")]
 pub struct DeliveryFatal(#[source] pub StoreError);
 
-/// Runs one actor per active destination whose kind has a sender until `stop`, starting actors
-/// for destinations that become active and letting the actor of one that is no longer active
-/// end once its queue is empty. On `stop` no actor claims again, and this returns once every
-/// request in flight has been answered and recorded. Run it after `release_all_leases`.
+/// Runs the delivery actors until `stop`: one per active destination whose kind has a sender,
+/// started as destinations become active, and one per inactive destination with rows still
+/// queued, which finishes them unsent. An actor whose destination is no longer active ends once
+/// its queue is empty.
+///
+/// `stop` admits no more work: no actor claims, or starts a request, once it is requested, and
+/// this returns once every request already started has been answered and recorded. Run it after
+/// `release_all_leases`. The rows of a deleted destination are not found after a restart: the
+/// store's API cannot list them (store follow-up).
 ///
 /// # Errors
 ///
 /// [`DeliveryFatal`] after a fatal storage failure, once the other actors have stopped.
 pub async fn run_actors<S>(deps: ActorDeps<S>, stop: StopSignal) -> Result<(), DeliveryFatal>
 where
-    S: DeliveryQueue + DestinationStore + Clone + Send + Sync + 'static,
+    S: DeliveryQueue + DestinationStore + TenantStore + Clone + Send + Sync + 'static,
 {
     let (halt, halted) = stop_signal();
     let mut actors = Supervisor {
@@ -115,15 +134,18 @@ where
         },
         senders: deps.senders,
         wakes: deps.wakes,
+        stops: Stops {
+            requested: stop,
+            halted,
+        },
         halt,
-        halted,
         tasks: JoinSet::new(),
         by_task: HashMap::new(),
         listed: HashMap::new(),
         cooling: HashMap::new(),
         unsupported: HashSet::new(),
     };
-    let outcome = actors.supervise(&stop).await;
+    let outcome = actors.supervise().await;
     actors.halt.stop();
     let mut stopped = Ok(());
     while let Some(joined) = actors.tasks.join_next_with_id().await {
@@ -142,15 +164,57 @@ struct Shared {
     engine: Arc<dyn EngineControl>,
 }
 
+/// What stops actors taking more work: the caller's stop, or the supervisor halting every actor
+/// after one failed fatally.
+#[derive(Clone, Debug)]
+struct Stops {
+    requested: StopSignal,
+    halted: StopSignal,
+}
+
+impl Stops {
+    fn is_stopped(&self) -> bool {
+        self.requested.is_stopped() || self.halted.is_stopped()
+    }
+
+    fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (requested, halted) = (self.requested.stopped(), self.halted.stopped());
+        async move {
+            tokio::select! {
+                () = requested => {}
+                () = halted => {}
+            }
+        }
+    }
+}
+
+/// The wait before a failed store call is tried again, `None` once the store has closed, or the
+/// fatal failure that ends delivery.
+fn after_store_failure(
+    error: StoreError,
+    backoff: &mut StoreBackoff,
+) -> Result<Option<Duration>, DeliveryFatal> {
+    match error {
+        StoreError::Closed => Ok(None),
+        StoreError::Fatal(error) => Err(DeliveryFatal(StoreError::Fatal(error))),
+        // The read already took its whole time limit, or the clock jumped past it.
+        StoreError::TimedOut => Ok(Some(Duration::ZERO)),
+        error => {
+            tracing::warn!(%error, "a delivery store call failed");
+            Ok(Some(backoff.failed()))
+        }
+    }
+}
+
 /// The actors, by destination.
 struct Supervisor<S> {
     store: S,
     shared: Shared,
     senders: SenderRegistry,
     wakes: Wakes,
-    /// Stops every actor: on `stop`, or after one failed fatally.
+    stops: Stops,
+    /// Halts every actor: on `stop`, or after one failed fatally.
     halt: StopTrigger,
-    halted: StopSignal,
     tasks: JoinSet<Result<(), DeliveryFatal>>,
     by_task: HashMap<TaskId, DestinationId>,
     /// Whether each running actor's destination is still active.
@@ -164,41 +228,50 @@ struct Supervisor<S> {
 
 impl<S> Supervisor<S>
 where
-    S: DeliveryQueue + DestinationStore + Clone + Send + Sync + 'static,
+    S: DeliveryQueue + DestinationStore + TenantStore + Clone + Send + Sync + 'static,
 {
-    /// Refreshes the actors on every commit, queue change and actor end until `stop`.
-    async fn supervise(&mut self, stop: &StopSignal) -> Result<(), DeliveryFatal> {
+    /// Refreshes the actors on every commit, queue change and actor end until `stop`, and looks
+    /// for inactive destinations with rows queued at the start, on queue changes and periodically.
+    async fn supervise(&mut self) -> Result<(), DeliveryFatal> {
         let mut backoff = StoreBackoff::default();
         let (mut commits_open, mut queue_open) = (true, true);
+        let mut sweep = true;
         loop {
-            let wait = match self.store.active_destinations().await {
+            if self.stops.is_stopped() {
+                return Ok(());
+            }
+            let mut wait = RECHECK;
+            match self.store.active_destinations().await {
                 Ok(active) => {
                     backoff.succeeded();
                     self.refresh(&active);
-                    RECHECK
                 }
-                Err(StoreError::Closed) => return Ok(()),
-                Err(StoreError::Fatal(error)) => {
-                    return Err(DeliveryFatal(StoreError::Fatal(error)));
+                Err(error) => match after_store_failure(error, &mut backoff)? {
+                    Some(retry) => wait = retry,
+                    None => return Ok(()),
+                },
+            }
+            if sweep {
+                match self.sweep().await {
+                    Ok(()) => sweep = false,
+                    Err(error) => match after_store_failure(error, &mut backoff)? {
+                        Some(retry) => wait = wait.min(retry),
+                        None => return Ok(()),
+                    },
                 }
-                // The read already took its whole time limit, or the clock jumped past it.
-                Err(StoreError::TimedOut) => Duration::ZERO,
-                Err(error) => {
-                    tracing::warn!(%error, "reading the active destinations failed");
-                    backoff.failed()
-                }
-            };
+            }
             tokio::select! {
                 biased;
-                () = stop.stopped() => return Ok(()),
+                () = self.stops.stopped() => return Ok(()),
                 Some(joined) = self.tasks.join_next_with_id() => self.ended(joined)?,
                 changed = self.wakes.commits.changed(), if commits_open => {
                     commits_open = changed.is_ok();
                 }
                 changed = self.wakes.queue.changed(), if queue_open => {
                     queue_open = changed.is_ok();
+                    sweep = true;
                 }
-                () = self.shared.clock.sleep(wait) => {}
+                () = self.shared.clock.sleep(wait) => sweep = true,
             }
         }
     }
@@ -215,13 +288,45 @@ where
         }
         for destination in active {
             if !self.listed.contains_key(&destination.id) {
-                self.start(destination);
+                self.start(destination, true);
             }
         }
     }
 
-    fn start(&mut self, destination: &ActiveDestination) {
-        if self.cooling.contains_key(&destination.id) {
+    /// Starts an actor for each inactive destination of an active tenant that still has rows
+    /// queued, such as one disabled while delivery was down, so they are finished as
+    /// `skipped(destination_off)` instead of waiting for ever.
+    async fn sweep(&mut self) -> StoreResult<()> {
+        for tenant in self.store.tenants().await? {
+            if tenant.status != TenantStatus::Active {
+                continue;
+            }
+            for destination in self.store.destinations(tenant.id).await? {
+                let inactive = destination.status != DestinationStatus::Active;
+                if !inactive || self.listed.contains_key(&destination.id) {
+                    continue;
+                }
+                if self
+                    .store
+                    .next_due(tenant.id, destination.id)
+                    .await?
+                    .is_some()
+                {
+                    let queued = ActiveDestination {
+                        tenant: tenant.id,
+                        id: destination.id,
+                        kind: destination.kind,
+                    };
+                    self.start(&queued, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the actor of `destination`, `listed` when it is active.
+    fn start(&mut self, destination: &ActiveDestination, listed: bool) {
+        if self.stops.is_stopped() || self.cooling.contains_key(&destination.id) {
             return;
         }
         let Some(sender) = self.senders.get(destination.kind) else {
@@ -233,7 +338,7 @@ where
             }
             return;
         };
-        let (listed, listening) = watch::channel(true);
+        let (listing, listened) = watch::channel(listed);
         let actor = Actor {
             tenant: destination.tenant,
             destination: destination.id,
@@ -243,17 +348,19 @@ where
             sender: Arc::clone(sender),
             shared: self.shared.clone(),
             wakes: self.wakes.clone(),
-            listed: listening,
-            halted: self.halted.clone(),
+            listed: listened,
+            stops: self.stops.clone(),
             in_flight: JoinSet::new(),
+            limited: HashMap::new(),
             streak: FailureStreak::default(),
+            streak_generation: None,
             expired: ExpiryReport::default(),
             disabled: false,
             backoff: StoreBackoff::default(),
         };
         let task = self.tasks.spawn(actor.run());
         self.by_task.insert(task.id(), destination.id);
-        self.listed.insert(destination.id, listed);
+        self.listed.insert(destination.id, listing);
     }
 
     /// Forgets an actor that ended, so a refresh starts a new one if its destination is still
@@ -280,51 +387,77 @@ where
     }
 }
 
-/// What one request came to, as its actor counts it.
+/// What one claimed row's request came to, as its actor counts it.
 #[derive(Debug)]
-enum Attempt {
+struct Attempt {
+    /// The row.
+    delivery: DeliveryId,
+    /// The `config_generation` the row was committed for, and sent to.
+    generation: u64,
+    outcome: Outcome,
+    /// The row's 429s so far, while it waits for another request from this actor.
+    rate_limited: Option<u32>,
+}
+
+/// What a request said about its destination.
+#[derive(Debug)]
+enum Outcome {
     /// The receiver accepted the row.
     Accepted,
+    /// The receiver answered 429: the row waits for its time, which is neither a failure of the
+    /// destination nor one of the row's tries.
+    RateLimited,
     /// The request failed and the row retries or failed for good: one more failure of the
     /// destination.
     Failed(DeliveryError),
     /// The receiver refused the destination itself, such as Discord's 401, 403 or 404.
     Refused(DeliveryError),
-    /// Nothing about the destination: the lease was gone before the request, or the row could
-    /// not be rendered.
+    /// Nothing about the destination: no request went out, the row could not be rendered, or
+    /// another holder took the row before its outcome was recorded.
     Uncounted,
     /// A store call failed; the row stays leased until its lease expires and is claimed again.
     Store(StoreError),
 }
 
-/// What happens to a claimed row.
-enum Verdict<'d> {
-    Skip(SkipReason),
-    Expire,
-    Send(&'d Arc<StoredDestination>),
-}
-
-/// The verdict on `row` at `now`, with `destination` as it stands: skipped when the destination
-/// is gone or off, or was committed for another `config_generation` (A §7.1); expired once older
-/// than the kind allows; sent otherwise.
-fn verdict<'d>(
+/// Why `row` may not go to `destination` as it stands: gone or off, or committed for another
+/// `config_generation` (A §7.1).
+fn skip_reason(
     row: &ClaimedDelivery,
-    destination: Option<&'d Arc<StoredDestination>>,
-    policy: &KindPolicy,
-    now: UtcMillis,
-) -> Verdict<'d> {
+    destination: Option<&StoredDestination>,
+) -> Option<SkipReason> {
     match destination {
-        None => Verdict::Skip(SkipReason::DestinationOff),
+        None => Some(SkipReason::DestinationOff),
         Some(destination) if destination.status != DestinationStatus::Active => {
-            Verdict::Skip(SkipReason::DestinationOff)
+            Some(SkipReason::DestinationOff)
         }
         Some(destination) if destination.config_generation != row.destination_generation => {
-            Verdict::Skip(SkipReason::DestinationChanged {
+            Some(SkipReason::DestinationChanged {
                 current: destination.config_generation,
             })
         }
-        Some(_) if policy.is_expired(row.created_at, now) => Verdict::Expire,
-        Some(destination) => Verdict::Send(destination),
+        Some(_) => None,
+    }
+}
+
+/// What happens to a claimed row.
+enum Verdict {
+    Skip(SkipReason),
+    Expire,
+    Send,
+}
+
+/// The verdict on `row` at `now`, with `destination` as it stands: skipped when it may not go
+/// there, expired from its expiry instant on, sent otherwise.
+fn verdict(
+    row: &ClaimedDelivery,
+    destination: Option<&StoredDestination>,
+    policy: &KindPolicy,
+    now: UtcMillis,
+) -> Verdict {
+    match skip_reason(row, destination) {
+        Some(reason) => Verdict::Skip(reason),
+        None if policy.is_expired(row.created_at, now) => Verdict::Expire,
+        None => Verdict::Send,
     }
 }
 
@@ -337,6 +470,8 @@ enum Queue {
     DueAt(UtcMillis),
     /// Every in-flight slot is taken.
     Full,
+    /// A stop was requested: no more work is admitted.
+    Stopped,
 }
 
 /// The delivery actor of one destination.
@@ -349,12 +484,18 @@ struct Actor<S> {
     sender: Arc<dyn Sender>,
     shared: Shared,
     wakes: Wakes,
-    /// Whether the destination is still active; the actor ends once it is not and nothing is
-    /// queued or in flight.
+    /// Whether the destination is active; the actor ends once it is not, nothing is queued or in
+    /// flight, and no expiry waits to be reported.
     listed: watch::Receiver<bool>,
-    halted: StopSignal,
+    stops: Stops,
     in_flight: JoinSet<Attempt>,
+    /// The 429s of rows waiting for another request, which use none of their tries (A §7.3).
+    /// Kept in memory: after a restart a row's earlier 429s count as tries (store follow-up).
+    limited: HashMap<DeliveryId, u32>,
+    /// The destination's failures in a row, at `streak_generation`: failures of an earlier
+    /// target do not count against a new one.
     streak: FailureStreak,
+    streak_generation: Option<u64>,
     expired: ExpiryReport,
     /// This actor disabled the destination, which raised its system event once.
     disabled: bool,
@@ -369,55 +510,45 @@ where
         let mut stopping = false;
         let (mut commits_open, mut queue_open, mut listed_open) = (true, true, true);
         loop {
+            stopping |= self.stops.is_stopped();
             let mut retry_at = None;
-            let queue = if stopping {
-                None
-            } else {
+            let mut queue = None;
+            if !stopping {
                 match self.fill().await {
-                    Ok(queue) => {
+                    Ok(Queue::Stopped) => stopping = true,
+                    Ok(filled) => {
                         self.backoff.succeeded();
-                        Some(queue)
+                        queue = Some(filled);
                     }
-                    Err(StoreError::Closed) => {
-                        stopping = true;
-                        None
-                    }
-                    Err(StoreError::Fatal(error)) => {
-                        return Err(DeliveryFatal(StoreError::Fatal(error)));
-                    }
-                    Err(StoreError::TimedOut) => {
-                        // The read already took its whole time limit, or the clock jumped past
-                        // it: try again at once.
-                        retry_at = Some(self.shared.clock.now());
-                        None
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            destination = %self.destination,
-                            "a delivery store call failed"
-                        );
-                        retry_at = Some(
-                            self.shared
-                                .clock
-                                .now()
-                                .saturating_add(self.backoff.failed()),
-                        );
-                        None
-                    }
+                    Err(error) => match after_store_failure(error, &mut self.backoff)? {
+                        Some(wait) => retry_at = Some(self.shared.clock.now().saturating_add(wait)),
+                        None => stopping = true,
+                    },
                 }
-            };
-            let idle = self.in_flight.is_empty();
-            let unlisted = matches!(queue, Some(Queue::Empty)) && !*self.listed.borrow();
-            if idle && (stopping || unlisted) {
-                self.report_expired(true).await;
-                return Ok(());
             }
-            self.report_expired(false).await;
+            self.report_expired().await;
+            if self.in_flight.is_empty() {
+                if stopping {
+                    if let Some(unreported) = self.expired.unreported() {
+                        // Reporting now could report twice within the hour after a restart.
+                        tracing::info!(
+                            destination = %self.destination,
+                            unreported,
+                            "delivery stopped within the hour of the last expiry report; these \
+                             expiries stay in the delivery log only"
+                        );
+                    }
+                    return Ok(());
+                }
+                let unlisted = matches!(queue, Some(Queue::Empty)) && !*self.listed.borrow();
+                if unlisted && self.expired.due_at().is_none() {
+                    return Ok(());
+                }
+            }
             let deadline = self.deadline(queue, retry_at);
             tokio::select! {
                 biased;
-                () = self.halted.stopped(), if !stopping => stopping = true,
+                () = self.stops.stopped(), if !stopping => stopping = true,
                 Some(joined) = self.in_flight.join_next() => self.settle(joined).await?,
                 changed = self.wakes.commits.changed(), if commits_open => {
                     commits_open = changed.is_ok();
@@ -435,7 +566,7 @@ where
     fn deadline(&self, queue: Option<Queue>, retry_at: Option<UtcMillis>) -> UtcMillis {
         let due = match queue {
             Some(Queue::DueAt(at)) => Some(at),
-            Some(Queue::Empty | Queue::Full) | None => retry_at,
+            Some(Queue::Empty | Queue::Full | Queue::Stopped) | None => retry_at,
         };
         [due, self.expired.due_at()].into_iter().flatten().fold(
             self.shared.clock.now().saturating_add(RECHECK),
@@ -449,10 +580,13 @@ where
         NonZeroU32::new(self.policy.in_flight.get().saturating_sub(busy))
     }
 
-    /// Claims due rows while there is room: skips and expires what may not be sent, and starts a
-    /// request for the rest.
+    /// Claims due rows while there is room and no stop was requested: skips and expires what may
+    /// not be sent, and starts a request for the rest.
     async fn fill(&mut self) -> StoreResult<Queue> {
         loop {
+            if self.stops.is_stopped() {
+                return Ok(Queue::Stopped);
+            }
             let Some(room) = self.room() else {
                 return Ok(Queue::Full);
             };
@@ -461,6 +595,9 @@ where
                 None => return Ok(Queue::Empty),
                 Some(due) if due > now => return Ok(Queue::DueAt(due)),
                 Some(_) => {}
+            }
+            if self.stops.is_stopped() {
+                return Ok(Queue::Stopped);
             }
             let token = ClaimToken::new(now);
             let rows = self
@@ -474,8 +611,7 @@ where
             let destination = self
                 .store
                 .destination(self.tenant, self.destination)
-                .await?
-                .map(Arc::new);
+                .await?;
             if self.disabled
                 && destination
                     .as_ref()
@@ -488,6 +624,7 @@ where
             for row in rows {
                 match verdict(&row, destination.as_ref(), &self.policy, now) {
                     Verdict::Skip(reason) => {
+                        self.limited.remove(&row.id);
                         self.store
                             .skip(self.tenant, row.id, &token, &reason, now)
                             .await?;
@@ -495,6 +632,7 @@ where
                             .increment(1);
                     }
                     Verdict::Expire => {
+                        self.limited.remove(&row.id);
                         if self.store.expire(self.tenant, row.id, &token, now).await?
                             == LeaseOutcome::Applied
                         {
@@ -502,13 +640,17 @@ where
                             metrics::counter!("deliveries_expired_total").increment(1);
                         }
                     }
-                    Verdict::Send(destination) => {
+                    Verdict::Send if self.stops.is_stopped() => {
+                        // Not admitted: give the row back, claimable at once.
+                        self.store.renew(self.tenant, row.id, &token, now).await?;
+                    }
+                    Verdict::Send => {
                         let request = Request {
                             store: self.store.clone(),
                             clock: Arc::clone(&self.shared.clock),
                             sender: Arc::clone(&self.sender),
                             policy: self.policy,
-                            destination: Arc::clone(destination),
+                            rate_limited: self.limited.remove(&row.id).unwrap_or(0),
                             row,
                             token: token.clone(),
                         };
@@ -521,31 +663,8 @@ where
 
     /// Counts what a finished request came to, disabling the destination when it says so.
     async fn settle(&mut self, joined: Result<Attempt, JoinError>) -> Result<(), DeliveryFatal> {
-        let now = self.shared.clock.now();
-        match joined {
-            Ok(Attempt::Accepted) => self.streak.succeeded(),
-            Ok(Attempt::Failed(error)) => {
-                self.streak.failed(now);
-                if let Some(limit) = self.policy.disable_after
-                    && self.streak.reached(limit, now)
-                {
-                    let failures = self.streak.failures();
-                    return self.disable(error, Some(failures)).await;
-                }
-            }
-            Ok(Attempt::Refused(error)) => return self.disable(error, None).await,
-            Ok(Attempt::Uncounted) => {}
-            Ok(Attempt::Store(StoreError::Fatal(error))) => {
-                return Err(DeliveryFatal(StoreError::Fatal(error)));
-            }
-            Ok(Attempt::Store(error)) => {
-                tracing::warn!(
-                    %error,
-                    destination = %self.destination,
-                    "recording a delivery attempt failed; the row is claimed again once its lease \
-                     expires"
-                );
-            }
+        let attempt = match joined {
+            Ok(attempt) => attempt,
             Err(error) => {
                 tracing::error!(
                     %error,
@@ -553,19 +672,76 @@ where
                     "a delivery request task failed; the row is claimed again once its lease \
                      expires"
                 );
+                return Ok(());
+            }
+        };
+        if let Some(limited) = attempt.rate_limited.filter(|limited| *limited > 0) {
+            self.limited.insert(attempt.delivery, limited);
+        }
+        let now = self.shared.clock.now();
+        match attempt.outcome {
+            Outcome::Accepted => self.streak.succeeded(),
+            Outcome::RateLimited | Outcome::Uncounted => {}
+            Outcome::Failed(error) => {
+                if self.streak_generation != Some(attempt.generation) {
+                    self.streak = FailureStreak::default();
+                    self.streak_generation = Some(attempt.generation);
+                }
+                self.streak.failed(now);
+                if let Some(limit) = self.policy.disable_after
+                    && self.streak.reached(limit, now)
+                {
+                    let failures = self.streak.failures();
+                    return self
+                        .disable(error, Some(failures), attempt.generation)
+                        .await;
+                }
+            }
+            Outcome::Refused(error) => return self.disable(error, None, attempt.generation).await,
+            Outcome::Store(StoreError::Fatal(error)) => {
+                return Err(DeliveryFatal(StoreError::Fatal(error)));
+            }
+            Outcome::Store(error) => {
+                tracing::warn!(
+                    %error,
+                    destination = %self.destination,
+                    "a delivery store call failed; the row is claimed again"
+                );
             }
         }
         Ok(())
     }
 
-    /// Disables the destination after `error` (or after `failures` in a row), re-activates the
-    /// tenant's rules and raises `system.destination_disabled`, once (A §7.3).
+    /// Disables the destination after `error` (or after `failures` in a row) of a request sent
+    /// to its `generation`, re-activates the tenant's rules and raises
+    /// `system.destination_disabled`, once (A §7.3). Nothing happens when the destination, read
+    /// again first, is no longer active at that generation: its owner pointed it elsewhere or
+    /// turned it off while the request was out.
     async fn disable(
         &mut self,
         error: DeliveryError,
         failures: Option<u32>,
+        generation: u64,
     ) -> Result<(), DeliveryFatal> {
         if self.disabled {
+            return Ok(());
+        }
+        let current = match self.store.destination(self.tenant, self.destination).await {
+            Ok(current) => current,
+            Err(StoreError::Fatal(error)) => return Err(DeliveryFatal(StoreError::Fatal(error))),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    destination = %self.destination,
+                    "reading a failing destination failed; the next failure tries again"
+                );
+                return Ok(());
+            }
+        };
+        let same = current.is_some_and(|current| {
+            current.status == DestinationStatus::Active && current.config_generation == generation
+        });
+        if !same {
             return Ok(());
         }
         let now = self.shared.clock.now();
@@ -621,15 +797,10 @@ where
         Ok(())
     }
 
-    /// Raises the expiries not reported yet: when an hour has passed since the last report, or
-    /// at once when `now_or_never` (the actor is ending).
-    async fn report_expired(&mut self, now_or_never: bool) {
+    /// Raises the expiries not reported yet once an hour has passed since the last report.
+    async fn report_expired(&mut self) {
         let now = self.shared.clock.now();
-        let due = self
-            .expired
-            .due_at()
-            .is_some_and(|due| now_or_never || due <= now);
-        if !due {
+        if !self.expired.due_at().is_some_and(|due| due <= now) {
             return;
         }
         let expired = self.expired.take(now);
@@ -677,86 +848,188 @@ struct Request<S> {
     clock: Arc<dyn Clock>,
     sender: Arc<dyn Sender>,
     policy: KindPolicy,
-    destination: Arc<StoredDestination>,
+    /// The row's 429s so far, which use none of its tries.
+    rate_limited: u32,
     row: ClaimedDelivery,
     token: ClaimToken,
 }
 
-impl<S: DeliveryQueue> Request<S> {
-    /// Records the attempt, sends the row once, and records what came of it, releasing the
-    /// lease: `sent`, `retrying` at the next time (the receiver's `Retry-After` when it gave
-    /// one) or `failed` once the row has had its tries (A §7.2, §7.3).
+impl<S: DeliveryQueue + DestinationStore> Request<S> {
     async fn attempt(self) -> Attempt {
-        let (tenant, id, token) = (self.row.tenant, self.row.id, &self.token);
-        let now = self.clock.now();
-        match self.store.mark_sent(tenant, id, token, now).await {
-            Ok(LeaseOutcome::Applied) => {}
-            Ok(LeaseOutcome::Lost) => return Attempt::Uncounted,
-            Err(error) => return Attempt::Store(error),
+        let (outcome, rate_limited) = self.outcome().await;
+        Attempt {
+            delivery: self.row.id,
+            generation: self.row.destination_generation,
+            outcome,
+            rate_limited,
         }
+    }
+
+    /// Checks the destination as it stands, makes sure the lease outlasts the request, records
+    /// the attempt, sends the row once and records what came of it (A §7.2, §7.3).
+    async fn outcome(&self) -> (Outcome, Option<u32>) {
+        let (tenant, id, token) = (self.row.tenant, self.row.id, &self.token);
+        let again = Some(self.rate_limited);
+        let destination = match self.store.destination(tenant, self.row.destination).await {
+            Ok(destination) => destination,
+            Err(error) => return (self.give_back(error).await, again),
+        };
+        let destination = match (skip_reason(&self.row, destination.as_ref()), destination) {
+            (None, Some(destination)) => destination,
+            (reason, _) => {
+                let reason = reason.unwrap_or(SkipReason::DestinationOff);
+                let now = self.clock.now();
+                return match self.store.skip(tenant, id, token, &reason, now).await {
+                    Ok(_) => {
+                        metrics::counter!("deliveries_skipped_total", "reason" => reason.as_str())
+                            .increment(1);
+                        (Outcome::Uncounted, None)
+                    }
+                    Err(error) => (Outcome::Store(error), again),
+                };
+            }
+        };
+        let mut lease_until = self.row.lease_until;
+        let now = self.clock.now();
+        if lease_until.saturating_duration_since(now) < SEND_LIMIT + LEASE_MARGIN {
+            let until = now.saturating_add(LEASE);
+            match self.store.renew(tenant, id, token, until).await {
+                Ok(LeaseOutcome::Applied) => lease_until = until,
+                Ok(LeaseOutcome::Lost) => return (Outcome::Uncounted, None),
+                Err(error) => return (Outcome::Store(error), again),
+            }
+        }
+        match self
+            .store
+            .mark_sent(tenant, id, token, self.clock.now())
+            .await
+        {
+            Ok(LeaseOutcome::Applied) => {}
+            Ok(LeaseOutcome::Lost) => return (Outcome::Uncounted, None),
+            Err(error) => return (Outcome::Store(error), again),
+        }
+        // Read after the writer answered, which may have been late.
+        let started = self.clock.now();
+        let cutoff = lease_until.saturating_sub(LEASE_MARGIN);
+        if cutoff <= started {
+            // Too little lease is left for a request: give the row back unsent. `attempts`
+            // counts this one although no request went out.
+            return match self.store.renew(tenant, id, token, started).await {
+                Ok(_) => (Outcome::Uncounted, again),
+                Err(error) => (Outcome::Store(error), again),
+            };
+        }
+        let deadline = cutoff.min(started.saturating_add(SEND_LIMIT));
         let request = SendRequest {
             tenant,
-            destination: &self.destination,
+            destination: &destination,
             delivery: &self.row,
-            now,
+            now: started,
         };
-        let outcome = tokio::select! {
+        let sent = tokio::select! {
             biased;
             outcome = self.sender.send(request) => outcome,
-            () = self.clock.sleep(SEND_LIMIT) => SendOutcome::Retry {
+            () = self.clock.sleep_until(deadline) => SendOutcome::Retry {
                 after: None,
                 error: DeliveryError::Timeout,
             },
         };
+        self.record(sent).await
+    }
+
+    /// Gives the row back, claimable at once, after `error` kept its request from starting.
+    async fn give_back(&self, error: StoreError) -> Outcome {
+        if matches!(error, StoreError::Fatal(_) | StoreError::Closed) {
+            return Outcome::Store(error);
+        }
         let now = self.clock.now();
-        let (written, attempt) = match outcome {
+        if let Err(renewing) = self
+            .store
+            .renew(self.row.tenant, self.row.id, &self.token, now)
+            .await
+        {
+            return Outcome::Store(renewing);
+        }
+        match error {
+            // The read already took its whole time limit, or the clock jumped past it.
+            StoreError::TimedOut => Outcome::Uncounted,
+            error => Outcome::Store(error),
+        }
+    }
+
+    /// Records what the request came to, releasing the lease: `sent`; `retrying` at the
+    /// receiver's `Retry-After` or the schedule's next time, but never past the row's expiry,
+    /// where it expires instead; or `failed` once the row has had its tries. A 429 uses none of
+    /// them. A write that finds the lease taken changes nothing and is not acted on.
+    async fn record(&self, sent: SendOutcome) -> (Outcome, Option<u32>) {
+        let (tenant, id, token) = (self.row.tenant, self.row.id, &self.token);
+        let now = self.clock.now();
+        let expires_at = self.policy.expires_at(self.row.created_at);
+        let retry = |wait: Duration| now.saturating_add(wait).min(expires_at);
+        let (written, outcome, rate_limited) = match sent {
             SendOutcome::Sent(external) => {
                 metrics::counter!("delivery_requests_total", "outcome" => "sent").increment(1);
                 let written = self
                     .store
                     .complete(tenant, id, token, external.as_ref(), now)
                     .await;
-                (written, Attempt::Accepted)
+                (written, Outcome::Accepted, None)
+            }
+            SendOutcome::Retry {
+                after,
+                error: error @ DeliveryError::Http(429),
+            } => {
+                metrics::counter!("delivery_requests_total", "outcome" => "rate_limited")
+                    .increment(1);
+                let limited = self.rate_limited.saturating_add(1);
+                let wait =
+                    after.unwrap_or_else(|| self.policy.retries.after_rate_limit(id, limited));
+                let written = self.store.retry_at(tenant, id, token, retry(wait), &error);
+                (written.await, Outcome::RateLimited, Some(limited))
             }
             SendOutcome::Retry { after, error } => {
-                let tried = self.row.attempts.saturating_add(1);
-                let written = match self.policy.retries.after_failure(id, tried) {
+                let tried = self
+                    .row
+                    .attempts
+                    .saturating_add(1)
+                    .saturating_sub(self.rate_limited);
+                match self.policy.retries.after_failure(id, tried) {
                     Some(wait) => {
                         metrics::counter!("delivery_requests_total", "outcome" => "retry")
                             .increment(1);
-                        let at = now.saturating_add(after.unwrap_or(wait));
-                        self.store.retry_at(tenant, id, token, at, &error).await
+                        let at = retry(after.unwrap_or(wait));
+                        let written = self.store.retry_at(tenant, id, token, at, &error).await;
+                        (written, Outcome::Failed(error), Some(self.rate_limited))
                     }
                     None => {
                         metrics::counter!("delivery_requests_total", "outcome" => "failed")
                             .increment(1);
-                        self.store.fail(tenant, id, token, &error, now).await
+                        let written = self.store.fail(tenant, id, token, &error, now).await;
+                        (written, Outcome::Failed(error), None)
                     }
-                };
-                (written, Attempt::Failed(error))
+                }
             }
             SendOutcome::Permanent { error, scope } => {
                 metrics::counter!("delivery_requests_total", "outcome" => "failed").increment(1);
-                let attempt = match (scope, error) {
-                    (FailureScope::Destination, _) => Attempt::Refused(error),
+                let outcome = match (scope, error) {
+                    (FailureScope::Destination, _) => Outcome::Refused(error),
                     (FailureScope::Delivery, DeliveryError::Render) => {
                         tracing::error!(
                             delivery = %id,
                             "a delivery could not be rendered, a bug: recorded as failed(render)"
                         );
-                        Attempt::Uncounted
+                        Outcome::Uncounted
                     }
-                    (FailureScope::Delivery, _) => Attempt::Failed(error),
+                    (FailureScope::Delivery, _) => Outcome::Failed(error),
                 };
-                (
-                    self.store.fail(tenant, id, token, &error, now).await,
-                    attempt,
-                )
+                let written = self.store.fail(tenant, id, token, &error, now).await;
+                (written, outcome, None)
             }
         };
         match written {
-            Ok(_) => attempt,
-            Err(error) => Attempt::Store(error),
+            Ok(LeaseOutcome::Applied) => (outcome, rate_limited),
+            Ok(LeaseOutcome::Lost) => (Outcome::Uncounted, None),
+            Err(error) => (Outcome::Store(error), Some(self.rate_limited)),
         }
     }
 }
@@ -781,6 +1054,11 @@ impl ExpiryReport {
                 last.saturating_add(EXPIRY_REPORT_EVERY)
             })
         })
+    }
+
+    /// The expiries not reported yet, if any.
+    fn unreported(&self) -> Option<u64> {
+        (self.unreported > 0).then_some(self.unreported)
     }
 
     /// The unreported count, now reported at `now`.

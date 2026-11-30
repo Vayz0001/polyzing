@@ -87,10 +87,18 @@ impl KindPolicy {
         }
     }
 
-    /// Whether a row committed at `created_at` is older than `max_delivery_delay` at `now`.
+    /// When a row committed at `created_at` expires: `max_delivery_delay` later.
+    #[must_use]
+    pub fn expires_at(&self, created_at: UtcMillis) -> UtcMillis {
+        created_at.saturating_add(self.max_delivery_delay)
+    }
+
+    /// Whether a row committed at `created_at` has expired at `now`: from its expiry instant on,
+    /// so a retry the actor schedules at that instant (when the receiver's or the schedule's time
+    /// lands later) expires then.
     #[must_use]
     pub fn is_expired(&self, created_at: UtcMillis, now: UtcMillis) -> bool {
-        now.saturating_duration_since(created_at) > self.max_delivery_delay
+        now >= self.expires_at(created_at)
     }
 }
 
@@ -122,6 +130,20 @@ impl RetrySchedule {
         let index = usize::try_from(attempt.checked_sub(1)?).ok()?;
         let wait = *self.waits.get(index)?;
         Some(self.jittered(wait, delivery, attempt))
+    }
+
+    /// How long `delivery` waits after its `limited`-th 429 (1 for the first) when the receiver
+    /// gave no `Retry-After`: the schedule's wait at that step, then its last wait for every later
+    /// one. A 429 uses none of the row's tries (A §7.3), so this never runs out.
+    #[must_use]
+    pub fn after_rate_limit(&self, delivery: DeliveryId, limited: u32) -> Duration {
+        let step = usize::try_from(limited.saturating_sub(1)).unwrap_or(usize::MAX);
+        let last = self.waits.len().saturating_sub(1);
+        self.waits
+            .get(step.min(last))
+            .map_or(Duration::ZERO, |wait| {
+                self.jittered(*wait, delivery, limited)
+            })
     }
 
     /// `wait` moved by up to `jitter_percent` either way, in whole milliseconds.
@@ -263,15 +285,46 @@ mod tests {
     }
 
     #[test]
-    fn rows_expire_once_older_than_the_kind_allows() {
+    fn rows_expire_at_the_end_of_their_delay() {
         let created = T0;
+        let end = created.saturating_add(secs(600));
+        assert_eq!(DISCORD.expires_at(created), end);
         assert!(!DISCORD.is_expired(created, created));
-        assert!(!DISCORD.is_expired(created, created.saturating_add(secs(600))));
-        assert!(DISCORD.is_expired(created, created.saturating_add(secs(601))));
-        assert!(!WEBHOOK.is_expired(created, created.saturating_add(secs(24 * 3_600))));
-        assert!(WEBHOOK.is_expired(created, created.saturating_add(secs(24 * 3_600 + 1))));
+        let just_before = end.saturating_sub(Duration::from_millis(1));
+        assert!(!DISCORD.is_expired(created, just_before));
+        assert!(DISCORD.is_expired(created, end));
+        let day = created.saturating_add(secs(24 * 3_600));
+        assert_eq!(WEBHOOK.expires_at(created), day);
+        assert!(!WEBHOOK.is_expired(created, day.saturating_sub(Duration::from_millis(1))));
+        assert!(WEBHOOK.is_expired(created, day));
         // A clock behind the commit time never expires a row.
         assert!(!DISCORD.is_expired(created, created.saturating_sub(secs(3_600))));
+        let latest = UtcMillis::from_millis(i64::MAX);
+        assert_eq!(DISCORD.expires_at(latest), latest);
+    }
+
+    #[test]
+    fn rate_limits_wait_longer_each_time_and_never_run_out() {
+        let waits: Vec<Duration> = (1..=7)
+            .map(|limited| DISCORD.retries.after_rate_limit(delivery(1), limited))
+            .collect();
+        let expected = [10, 30, 120, 300, 300, 300, 300].map(secs);
+        assert_eq!(waits, expected);
+        assert_eq!(
+            DISCORD.retries.after_rate_limit(delivery(1), u32::MAX),
+            secs(300)
+        );
+        // The first 429 waits like the first failure; 0 is read as the first.
+        assert_eq!(DISCORD.retries.after_rate_limit(delivery(1), 0), secs(10));
+        for n in 0..100 {
+            let wait = WEBHOOK.retries.after_rate_limit(delivery(n), 9);
+            assert!((secs(28_800)..=secs(43_200)).contains(&wait), "{wait:?}");
+        }
+        let none = RetrySchedule {
+            waits: &[],
+            jitter_percent: 20,
+        };
+        assert_eq!(none.after_rate_limit(delivery(1), 3), Duration::ZERO);
     }
 
     #[test]
