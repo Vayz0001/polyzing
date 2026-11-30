@@ -1,0 +1,31 @@
+{
+  "kind": "ci.build-failed",
+  "title": "Build 42 failed",
+  "dedup_key": "build-42",
+  "severity": "error",
+  "occurred_at": "2025-11-30T12:59:58.250+01:00",
+  "body": "Step `test` failed on main.",
+  "subject": {
+    "market": {
+      "condition_id": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "token_id": "71321045679252212594626385532706912750332728571942532289631379312455583992563"
+    },
+    "wallet": "0x1111111111111111111111111111111111111111",
+    "url": "https://ci.example.com/builds/42"
+  },
+  "tags": [
+    "ci",
+    "main"
+  ],
+  "amounts": {
+    "duration_s": "312.5",
+    "queue_s": "-0.25"
+  },
+  "data": {
+    "commit": "4f2a9c1",
+    "runner": {
+      "os": "linux",
+      "cores": 8
+    }
+  }
+}

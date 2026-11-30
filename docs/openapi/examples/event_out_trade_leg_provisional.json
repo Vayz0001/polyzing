@@ -1,0 +1,30 @@
+{
+  "delayed": false,
+  "fact_key": "leg:137:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0x1111111111111111111111111111111111111111:71321045679252212594626385532706912750332728571942532289631379312455583992563:buy:taker",
+  "finality": "provisional",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:59.000Z",
+  "payload": {
+    "block": 79000123,
+    "block_hash": null,
+    "exchange": "0xe0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+    "fills": 2,
+    "market": null,
+    "notional": "6.250000",
+    "price": "0.500000",
+    "protocol": "pm_v2",
+    "role": "maker",
+    "shares": "12.500000",
+    "side": "buy",
+    "token": "71321045679252212594626385532706912750332728571942532289631379312455583992563",
+    "tx": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wallet": "0x1111111111111111111111111111111111111111"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "data_api"
+  },
+  "type": "trade_leg"
+}

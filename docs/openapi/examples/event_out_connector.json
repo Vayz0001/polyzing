@@ -1,0 +1,47 @@
+{
+  "delayed": false,
+  "fact_key": "evt:evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "finality": "not_applicable",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:58.250Z",
+  "payload": {
+    "amounts": {
+      "duration_s": "312.500000",
+      "queue_s": "-0.250000"
+    },
+    "body": "Step `test` failed on main.",
+    "data": {
+      "commit": "4f2a9c1",
+      "runner": {
+        "cores": 8,
+        "os": "linux"
+      }
+    },
+    "dedup_key": "build-42",
+    "kind": "ci.build-failed",
+    "market": null,
+    "occurred_at": "2025-11-30T11:59:58.250Z",
+    "severity": "error",
+    "subject": {
+      "market": {
+        "condition_id": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "token_id": "71321045679252212594626385532706912750332728571942532289631379312455583992563"
+      },
+      "url": "https://ci.example.com/builds/42",
+      "wallet": "0x1111111111111111111111111111111111111111"
+    },
+    "tags": [
+      "ci",
+      "main"
+    ],
+    "title": "Build 42 failed"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "connector",
+    "source_id": "src_0190f0e4000070008000000000000001"
+  },
+  "type": "connector"
+}
