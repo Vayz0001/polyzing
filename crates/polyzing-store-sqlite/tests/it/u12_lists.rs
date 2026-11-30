@@ -394,3 +394,53 @@ async fn a_member_already_watched_is_free_even_over_the_plan() {
         }))
     ));
 }
+
+#[tokio::test]
+async fn a_deleted_detector_rule_frees_its_book_token() {
+    let (_backend, store, tenant) = open().await;
+    let one = Limits {
+        book_tokens: Cap::AtMost(1),
+        detectors_per_token: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let (first, _) = store
+        .create_list(tenant, &list(ListKind::Tokens), NOW)
+        .await
+        .unwrap();
+    store
+        .add_members(tenant, first, &tokens(1..=1), &one, NOW)
+        .await
+        .unwrap();
+    let deleted = store
+        .create_rule(
+            tenant,
+            &detector_on(first, "1m"),
+            RuleStatus::Active,
+            &one,
+            NOW,
+        )
+        .await
+        .unwrap();
+    store
+        .delete_rule(tenant, deleted.rule, at(1))
+        .await
+        .unwrap();
+    let (second, _) = store
+        .create_list(tenant, &list(ListKind::Tokens), at(2))
+        .await
+        .unwrap();
+    store
+        .add_members(tenant, second, &tokens(2..=2), &one, at(2))
+        .await
+        .unwrap();
+    store
+        .create_rule(
+            tenant,
+            &detector_on(second, "1m"),
+            RuleStatus::Active,
+            &one,
+            at(3),
+        )
+        .await
+        .unwrap();
+}
