@@ -1,0 +1,97 @@
+{#- The lists pages (U21b): the index with a create form that takes pasted wallets or market URLs,
+    and one list with its members. Forms post with htmx and the session's CSRF token; the answer is
+    this page again, of which #main is swapped in. Pasted text and names are escaped by default; no filter turns that off. -#}
+{%- extends "base.html" -%}
+{%- block title %}Lists · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+{%- match view %}
+{%- when View::Index with (index) %}
+<h1>Lists</h1>
+  {%- if index.lists.is_empty() %}
+<p>No lists yet.</p>
+  {%- else %}
+<table class="lists">
+  <thead><tr><th scope="col">List</th><th scope="col">Holds</th><th scope="col">Members</th></tr></thead>
+  <tbody>
+    {%- for list in index.lists %}
+    <tr><th scope="row"><a href="/lists/{{ list.id }}">{{ list.name }}</a></th><td>{{ list.kind }}</td><td>{{ list.members }}</td></tr>
+    {%- endfor %}
+  </tbody>
+</table>
+  {%- endif %}
+<h2>New list</h2>
+<form hx-post="/lists" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !index.form.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in index.form.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  <label for="list-name">Name</label>
+  <input id="list-name" name="name" maxlength="100" required value="{{ index.form.name }}">
+  <label for="list-kind">Holds</label>
+  <select id="list-kind" name="kind">
+    <option value="wallets" {% if index.form.kind == "wallets" %}selected{% endif %}>wallets</option>
+    <option value="markets" {% if index.form.kind == "markets" %}selected{% endif %}>markets</option>
+    <option value="tokens" {% if index.form.kind == "tokens" %}selected{% endif %}>tokens</option>
+    <option value="tags" {% if index.form.kind == "tags" %}selected{% endif %}>tags</option>
+  </select>
+  <label for="list-paste">Members, one a line: wallets (0x...), market URLs from polymarket.com or condition ids. Text after the first word is a label.</label>
+  <textarea id="list-paste" name="paste" rows="8">{{ index.form.paste }}</textarea>
+  <button type="submit">Create list</button>
+</form>
+{%- when View::Detail with (detail) %}
+<h1>{{ detail.list.name }}</h1>
+<p>A list of {{ detail.list.kind }}. <a href="/lists">All lists</a></p>
+  {%- if detail.list.members.is_empty() %}
+<p>No members yet.</p>
+  {%- else %}
+<table class="members">
+  <thead><tr><th scope="col">Member</th><th scope="col">Label</th><th scope="col"></th></tr></thead>
+  <tbody>
+    {%- for member in detail.list.members %}
+    <tr>
+      <td>
+        {%- if member.wallet_page %}<a href="/wallets/{{ member.text }}">{{ member.text }}</a>{% else %}{{ member.text }}{% endif %}
+      </td>
+      <td>{% if let Some(label) = member.label %}{{ label }}{% endif %}</td>
+      <td>
+        <form hx-post="/lists/{{ detail.list.id }}/members/remove" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+          <input type="hidden" name="member" value="{{ member.text }}">
+          <button type="submit">Remove</button>
+        </form>
+      </td>
+    </tr>
+    {%- endfor %}
+  </tbody>
+</table>
+  {%- endif %}
+<h2>Add members</h2>
+<form hx-post="/lists/{{ detail.list.id }}/members" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !detail.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in detail.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  <label for="members-paste">Members, one a line. Text after the first word is a label.</label>
+  <textarea id="members-paste" name="paste" rows="6">{{ detail.paste }}</textarea>
+  <button type="submit">Add</button>
+</form>
+<h2>Delete list</h2>
+<form hx-post="/lists/{{ detail.list.id }}/delete" hx-confirm="Delete this list?">
+  <button type="submit">Delete list</button>
+</form>
+{%- endmatch %}
+</div>
+{%- endblock %}

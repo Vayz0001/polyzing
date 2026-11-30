@@ -1,0 +1,28 @@
+{#- The presets the editor can start from (U21b): only those whose trigger kinds have a source in
+    this build. Included by rules.html, which provides `presets`. A preset that watches a connector
+    source is offered once per source. -#}
+<section aria-labelledby="presets-heading">
+  <h2 id="presets-heading">Start from a preset</h2>
+  <ul class="presets">
+  {%- for entry in presets.entries %}
+    <li>
+      <h3>{{ entry.name }}</h3>
+      <p>{{ entry.description }}</p>
+      {%- if entry.needs_source %}
+        {%- if presets.sources.is_empty() %}
+      <p>Add a connector source first: <a href="/connector">Connector</a>.</p>
+        {%- else %}
+      <ul>
+          {%- for source in presets.sources %}
+        <li><a href="/rules/new?preset={{ entry.id }}&amp;source={{ source.id }}">Use for {{ source.name }}</a></li>
+          {%- endfor %}
+      </ul>
+        {%- endif %}
+      {%- else %}
+      <p><a href="/rules/new?preset={{ entry.id }}">Use this preset</a></p>
+      {%- endif %}
+    </li>
+  {%- endfor %}
+  </ul>
+  <p><a href="/rules/new">Start from a blank rule</a></p>
+</section>
