@@ -15,11 +15,12 @@ use polyzing_core::crypto::standard_webhooks::{
     self, InvalidWebhookId, SignedHeaders, VerifyError, WebhookId, WebhookSecret, WebhookTimestamp,
 };
 use polyzing_core::crypto::{
-    ApiKey, ApiKeyMac, KeyFormatError, MasterKey, OpenError, PasswordHash, PasswordHashError,
-    SealContext, SealedSecret, SessionToken, SessionTokenHash, SetupToken, Verdict,
+    ApiKey, ApiKeyMac, ApiKeyPepper, KeyFormatError, MasterKey, OpenError, PasswordHash,
+    PasswordHashError, SealContext, SealedSecret, SecretCipher, SessionToken, SessionTokenHash,
+    SetupToken, Verdict,
 };
 use polyzing_core::ids::{ApiKeyId, DeliveryId, DestinationId, TenantId};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 use uuid::Uuid;
 
 /// The fixture master key: bytes 0 to 31.
@@ -1194,6 +1195,133 @@ fn webhook_timestamps_are_whole_seconds() {
     assert_eq!(at(-1).as_secs(), -1, "rounds down before the epoch");
     assert_eq!(at(1_614_265_330_999).to_string(), "1614265330");
     assert_eq!(WebhookTimestamp::from_secs(-5).to_string(), "-5");
+}
+
+// --- Subkey bytes ------------------------------------------------------------------------------
+
+/// Independent: HKDF-SHA256(master 0..=31, no salt, "polyzing/v1/secret-cipher"), 32 bytes.
+const SECRET_CIPHER_SUBKEY: &str =
+    "d63dc63ff03cc548174c915d026516bbe3a1eb688c6c0771bbb34658a72c4c05";
+/// Independent: HKDF-SHA256(master 0..=31, no salt, "polyzing/v1/api-key-pepper"), 32 bytes.
+const API_KEY_PEPPER_SUBKEY: &str =
+    "5cd605dad4812b032b6843f5ab9f07ec112189d00c282dcce5b9bb2c7084fc60";
+
+/// A subkey as a process that never saw the master key holds it.
+fn subkey_from_hex(text: &str) -> Result<SecretBox<[u8; 32]>, std::num::ParseIntError> {
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(&unhex(text)?);
+    Ok(SecretBox::new(Box::new(bytes)))
+}
+
+#[test]
+fn subkeys_match_an_independent_implementation() {
+    let master = fixture_master().unwrap();
+    assert_eq!(
+        hex(master.secret_cipher_subkey().unwrap().expose_secret()),
+        SECRET_CIPHER_SUBKEY
+    );
+    assert_eq!(
+        hex(master.api_key_pepper_subkey().unwrap().expose_secret()),
+        API_KEY_PEPPER_SUBKEY
+    );
+}
+
+#[test]
+fn subkeys_differ_per_label_and_per_master_key() {
+    let master = fixture_master().unwrap();
+    let other = MasterKey::generate().unwrap();
+    let subkeys = [
+        master.secret_cipher_subkey().unwrap(),
+        master.api_key_pepper_subkey().unwrap(),
+        other.secret_cipher_subkey().unwrap(),
+        other.api_key_pepper_subkey().unwrap(),
+    ];
+    for (i, a) in subkeys.iter().enumerate() {
+        assert_ne!(a.expose_secret(), master.expose_secret(), "subkey {i}");
+        for b in &subkeys[i + 1..] {
+            assert_ne!(a.expose_secret(), b.expose_secret(), "subkey {i}");
+        }
+    }
+    assert_eq!(
+        master.secret_cipher_subkey().unwrap().expose_secret(),
+        subkeys[0].expose_secret(),
+        "deterministic"
+    );
+}
+
+#[test]
+fn a_pepper_from_subkey_bytes_macs_like_the_master_key_pepper() {
+    let master = fixture_master().unwrap();
+    let key = ApiKey::parse(&fixture_api_key_text()).unwrap();
+    let from_master = master.api_key_pepper().unwrap();
+    let from_subkey = ApiKeyPepper::from_bytes(&master.api_key_pepper_subkey().unwrap());
+    let from_stored = ApiKeyPepper::from_bytes(&subkey_from_hex(API_KEY_PEPPER_SUBKEY).unwrap());
+    for pepper in [&from_master, &from_subkey, &from_stored] {
+        assert_eq!(hex(key.mac(pepper).as_bytes()), FIXTURE_MAC);
+    }
+    let mac = key.mac(&from_master);
+    assert_eq!(key.verify(&from_subkey, &mac), Verdict::Match);
+    assert_eq!(
+        key.verify(&from_master, &key.mac(&from_subkey)),
+        Verdict::Match
+    );
+    let generated = ApiKey::generate().unwrap();
+    assert_eq!(generated.mac(&from_subkey), generated.mac(&from_master));
+    let wrong_label = ApiKeyPepper::from_bytes(&master.secret_cipher_subkey().unwrap());
+    assert_eq!(key.verify(&wrong_label, &mac), Verdict::Mismatch);
+}
+
+#[test]
+fn a_cipher_from_subkey_bytes_interoperates_with_the_master_key_cipher() {
+    let master = fixture_master().unwrap();
+    let from_master = master.secret_cipher().unwrap();
+    let from_subkey = SecretCipher::from_bytes(&master.secret_cipher_subkey().unwrap()).unwrap();
+    let from_stored =
+        SecretCipher::from_bytes(&subkey_from_hex(SECRET_CIPHER_SUBKEY).unwrap()).unwrap();
+    let fixture = SealedSecret::from_bytes(unhex(SEALED_FIXTURE).unwrap());
+    for cipher in [&from_master, &from_subkey, &from_stored] {
+        assert_eq!(
+            cipher
+                .open(fixture_context(), &fixture)
+                .unwrap()
+                .expose_secret(),
+            PLAINTEXT
+        );
+    }
+    for (sealer, opener) in [(&from_master, &from_subkey), (&from_subkey, &from_master)] {
+        let sealed = sealer.seal(fixture_context(), PLAINTEXT).unwrap();
+        assert_eq!(
+            opener
+                .open(fixture_context(), &sealed)
+                .unwrap()
+                .expose_secret(),
+            PLAINTEXT
+        );
+    }
+    let wrong_label = SecretCipher::from_bytes(&master.api_key_pepper_subkey().unwrap()).unwrap();
+    assert_eq!(
+        wrong_label.open(fixture_context(), &fixture).err(),
+        Some(OpenError::Forged)
+    );
+}
+
+#[test]
+fn no_subkey_appears_in_debug_output() {
+    let master = fixture_master().unwrap();
+    let cipher_subkey = master.secret_cipher_subkey().unwrap();
+    let pepper_subkey = master.api_key_pepper_subkey().unwrap();
+    let secrets = [
+        SECRET_CIPHER_SUBKEY.to_owned(),
+        API_KEY_PEPPER_SUBKEY.to_owned(),
+        format!("{:?}", cipher_subkey.expose_secret()),
+        format!("{:?}", pepper_subkey.expose_secret()),
+        hex(master.expose_secret()),
+    ];
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    assert_redacted(&cipher_subkey, &secrets);
+    assert_redacted(&pepper_subkey, &secrets);
+    assert_redacted(&SecretCipher::from_bytes(&cipher_subkey).unwrap(), &secrets);
+    assert_redacted(&ApiKeyPepper::from_bytes(&pepper_subkey), &secrets);
 }
 
 // --- Debug output --------------------------------------------------------------------------
