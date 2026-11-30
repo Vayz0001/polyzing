@@ -108,6 +108,26 @@ pub struct StoredUser {
     pub password_changed_at: Option<UtcMillis>,
 }
 
+/// A user's credential revision: it changes whenever the user's password changes, so a login
+/// that checked an older password cannot mint a session after the change (see
+/// [`NewSession::credential_revision`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CredentialRevision(u64);
+
+impl CredentialRevision {
+    /// Revision `n`.
+    #[must_use]
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    /// The number.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// The tenant owner's user id and password hash, for login.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnerCredentials {
@@ -115,12 +135,15 @@ pub struct OwnerCredentials {
     pub user: UserId,
     /// The Owner's password hash, checked in core on a blocking thread (U03).
     pub password: PasswordHash,
+    /// The revision `password` belongs to; the session a login creates carries it.
+    pub revision: CredentialRevision,
 }
 
 /// A session's CSRF synchronizer token (A §9): 32 random bytes that every request other than
-/// GET must present, compared with the stored one in constant time by the web (U11a). It is
-/// stored in clear, since pages embed it, and is worth nothing without the session cookie.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// GET must present. It is stored in clear, since pages embed it, and is worth nothing without
+/// the session cookie. Equality is constant time, so comparing a presented token with the
+/// stored one leaks nothing through timing.
+#[derive(Clone, Copy, Eq)]
 pub struct CsrfToken([u8; Self::LEN]);
 
 impl CsrfToken {
@@ -137,6 +160,14 @@ impl CsrfToken {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
+    }
+}
+
+impl PartialEq for CsrfToken {
+    /// Through `ApiKeyMac`'s equality, core's constant-time comparison of 32 bytes (U03), so
+    /// this crate carries no comparison of its own.
+    fn eq(&self, other: &Self) -> bool {
+        ApiKeyMac::from_bytes(self.0) == ApiKeyMac::from_bytes(other.0)
     }
 }
 
@@ -166,6 +197,10 @@ pub struct NewSession {
     pub token: SessionTokenHash,
     /// The user it authenticates; a user of another tenant is `StoreError::NotFound`.
     pub user: UserId,
+    /// The revision of the credentials the login checked, from [`OwnerCredentials`]. Checked
+    /// in the creating transaction: once the user's password changed, the revision no longer
+    /// matches and the session is `StoreError::Conflict`, even within the same millisecond.
+    pub credential_revision: CredentialRevision,
     /// Its CSRF token.
     pub csrf: CsrfToken,
     /// When it was created.
@@ -521,6 +556,9 @@ pub enum AuditActor {
     ApiKey(ApiKeyId),
     /// PolyZing itself, or the operator through the CLI.
     System,
+    /// A request without a valid credential, such as a failed login. Nothing it presented is
+    /// stored.
+    Unauthenticated,
 }
 
 named_enum! {
@@ -530,6 +568,11 @@ named_enum! {
         Setup = "auth.setup",
         /// A login created a session.
         Login = "auth.login",
+        /// A login was refused. Written rate-limited by the web (U11a), never once per refused
+        /// request.
+        LoginFailed = "auth.login_failed",
+        /// Repeated failures locked logins out for a while (A §9).
+        LockedOut = "auth.locked_out",
         /// A logout deleted a session.
         Logout = "auth.logout",
         /// A password was changed; its user's sessions were deleted.
@@ -725,7 +768,8 @@ pub trait ApiKeyStore: Send + Sync {
 
     /// The key with this id if it is usable at `now`: neither revoked nor expired, and its
     /// source still exists. A credential lookup: the tenant comes from the row, and the caller
-    /// verifies the secret in constant time (U03).
+    /// verifies the secret in constant time (U03). A paused source's keys are still returned:
+    /// ingest (U14) must refuse their events.
     fn api_key(
         &self,
         id: ApiKeyId,
@@ -931,6 +975,17 @@ mod tests {
         );
         assert_eq!(idle_expiry(t0, Duration::ZERO, far), t0);
         assert_eq!(idle_expiry(t0, Duration::MAX, far), far);
+    }
+
+    #[test]
+    fn csrf_tokens_are_equal_only_byte_for_byte() {
+        let token = CsrfToken::from_bytes([7; CsrfToken::LEN]);
+        assert_eq!(token, CsrfToken::from_bytes([7; CsrfToken::LEN]));
+        for i in [0, CsrfToken::LEN / 2, CsrfToken::LEN - 1] {
+            let mut bytes = [7; CsrfToken::LEN];
+            bytes[i] ^= 1;
+            assert_ne!(token, CsrfToken::from_bytes(bytes), "byte {i}");
+        }
     }
 
     #[test]

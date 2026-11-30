@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::{ApiKey, MasterKey, PasswordHash, SessionTokenHash, Verdict};
-use polyzing_core::ids::{TenantId, UserId};
+use polyzing_core::ids::TenantId;
 use polyzing_store::auth::{
     ApiKeyStore, ApiScope, ApiScopes, CsrfToken, KeyGrant, NewApiKey, NewSession, NewSource,
-    SessionStore, SourceName, SourceStore, UserStore,
+    OwnerCredentials, SessionStore, SourceName, SourceStore, UserStore,
 };
 use polyzing_store::contract::{self, Backend, SuiteReport};
 use polyzing_store::error::{StoreError, StoreResult};
@@ -34,7 +34,7 @@ async fn the_auth_suite_passes() {
     let report = contract::run_auth(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "auth",
-        cases: 18,
+        cases: 19,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -97,14 +97,27 @@ fn password() -> StoreResult<PasswordHash> {
     PasswordHash::parse(PHC).map_err(|error| StoreError::Backend(error.into()))
 }
 
-async fn owner(store: &SqliteStore, tenant: TenantId) -> StoreResult<UserId> {
-    store.create_owner(tenant, &password()?, NOW).await
+/// Creates the tenant's Owner and returns its credentials.
+async fn owner(store: &SqliteStore, tenant: TenantId) -> StoreResult<OwnerCredentials> {
+    store.create_owner(tenant, &password()?, NOW).await?;
+    store
+        .owner_credentials(tenant)
+        .await?
+        .ok_or(StoreError::NotFound)
 }
 
-fn session(n: u8, user: UserId, created_at: UtcMillis, idle_timeout: Duration) -> NewSession {
+/// A session of `owner`, at its credential revision, whose token hash and CSRF token are made
+/// of `n`.
+fn session(
+    n: u8,
+    owner: &OwnerCredentials,
+    created_at: UtcMillis,
+    idle_timeout: Duration,
+) -> NewSession {
     NewSession {
         token: SessionTokenHash::from_bytes([n; 32]),
-        user,
+        user: owner.user,
+        credential_revision: owner.revision,
         csrf: CsrfToken::from_bytes([n; CsrfToken::LEN]),
         created_at,
         idle_timeout,
@@ -288,20 +301,20 @@ async fn a_new_session_clears_only_its_users_expired_ones() {
         owner(&store, b).await.unwrap(),
     );
     store
-        .create_session(a, &session(1, owner_a, NOW, HOUR))
+        .create_session(a, &session(1, &owner_a, NOW, HOUR))
         .await
         .unwrap();
     store
-        .create_session(a, &session(2, owner_a, NOW, HOUR * 3))
+        .create_session(a, &session(2, &owner_a, NOW, HOUR * 3))
         .await
         .unwrap();
     store
-        .create_session(b, &session(3, owner_b, NOW, HOUR))
+        .create_session(b, &session(3, &owner_b, NOW, HOUR))
         .await
         .unwrap();
     let later = NOW.saturating_add(HOUR * 2);
     store
-        .create_session(a, &session(4, owner_a, later, HOUR))
+        .create_session(a, &session(4, &owner_a, later, HOUR))
         .await
         .unwrap();
     let tokens = |n: u8| blob(&[n; 32]);
@@ -320,8 +333,8 @@ async fn a_new_session_clears_only_its_users_expired_ones() {
 #[tokio::test]
 async fn a_touch_never_moves_the_idle_expiry_back() {
     let (_backend, store, tenant) = open().await.unwrap();
-    let user = owner(&store, tenant).await.unwrap();
-    let new = session(1, user, NOW, HOUR);
+    let owner = owner(&store, tenant).await.unwrap();
+    let new = session(1, &owner, NOW, HOUR);
     store.create_session(tenant, &new).await.unwrap();
     let half = NOW.saturating_add(HOUR / 2);
     store.touch_session(tenant, &new.token, half).await.unwrap();
@@ -347,4 +360,54 @@ async fn a_tampered_password_hash_is_an_error_not_credentials() {
         store.owner_credentials(tenant).await,
         Err(StoreError::Backend(_))
     ));
+}
+
+#[tokio::test]
+async fn a_reused_token_hash_conflicts_even_after_its_session_expired() {
+    let (_backend, store, tenant) = open().await.unwrap();
+    let owner = owner(&store, tenant).await.unwrap();
+    let first = session(1, &owner, NOW, HOUR);
+    store.create_session(tenant, &first).await.unwrap();
+    let later = NOW.saturating_add(HOUR * 2);
+    let reused = session(1, &owner, later, HOUR);
+    assert!(store.session(&first.token, later).await.unwrap().is_none());
+    assert!(matches!(
+        store.create_session(tenant, &reused).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(store.session(&reused.token, later).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_password_change_whose_session_delete_fails_changes_nothing() {
+    let (backend, store, tenant) = open().await.unwrap();
+    let old = owner(&store, tenant).await.unwrap();
+    let live = session(1, &old, NOW, HOUR);
+    store.create_session(tenant, &live).await.unwrap();
+    execute(
+        &store,
+        "CREATE TRIGGER sessions_refuse_delete BEFORE DELETE ON sessions
+         BEGIN SELECT RAISE(ABORT, 'test: the session delete fails'); END",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let new = tokio::task::spawn_blocking(|| PasswordHash::hash(&"a new password".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    let changed = NOW.saturating_add(HOUR / 4);
+    assert!(matches!(
+        store.set_password(tenant, old.user, &new, changed).await,
+        Err(StoreError::Backend(_))
+    ));
+
+    let store = backend.reopen(store).await.unwrap();
+    let credentials = store.owner_credentials(tenant).await.unwrap().unwrap();
+    assert!(credentials.password == old.password, "the old hash remains");
+    assert_eq!(credentials.revision, old.revision);
+    let session = store.session(&live.token, changed).await.unwrap().unwrap();
+    assert_eq!(session.user, old.user);
+    let user = store.user(tenant, old.user).await.unwrap().unwrap();
+    assert_eq!(user.password_changed_at, Some(NOW));
 }

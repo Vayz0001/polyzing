@@ -7,8 +7,9 @@
 //! a user, a source) answers `StoreError::NotFound`, and a taken unique key
 //! `StoreError::Conflict`.
 //!
-//! Creating a session also deletes the user's sessions that have expired by then, so the table
-//! stays bounded without a pruner.
+//! Creating a session checks the user's credential revision in the same transaction, and also
+//! deletes the user's sessions that have expired by then, so the table stays bounded without a
+//! pruner.
 
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -21,10 +22,10 @@ use polyzing_core::entitlements::{self, Action, Growth, Limits};
 use polyzing_core::ids::{ApiKeyId, SourceId, TenantId, UserId};
 use polyzing_store::auth::{
     ApiKeyStore, ApiKeySummary, ApiScopes, AuditActor, AuditEntry, AuditLog, AuditTarget,
-    CsrfToken, IdentityProvider, KeyGrant, KeyUse, NewApiKey, NewSession, NewSource,
-    OwnerCredentials, Role, SessionStore, SourceName, SourcePatch, SourceStatus, SourceStore,
-    StoredApiKey, StoredAuditEntry, StoredSession, StoredSource, StoredUser, UnknownName,
-    UserStore, idle_expiry,
+    CredentialRevision, CsrfToken, IdentityProvider, KeyGrant, KeyUse, NewApiKey, NewSession,
+    NewSource, OwnerCredentials, Role, SessionStore, SourceName, SourcePatch, SourceStatus,
+    SourceStore, StoredApiKey, StoredAuditEntry, StoredSession, StoredSource, StoredUser,
+    UnknownName, UserStore, idle_expiry,
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use rusqlite::types::Type;
@@ -94,6 +95,13 @@ fn named_at<T: FromStr<Err = UnknownName>>(row: &Row<'_>, idx: usize) -> rusqlit
         .map_err(|error: UnknownName| invalid(idx, Type::Text, error))
 }
 
+fn revision_at(row: &Row<'_>, idx: usize) -> rusqlite::Result<CredentialRevision> {
+    let stored: i64 = row.get(idx)?;
+    u64::try_from(stored)
+        .map(CredentialRevision::new)
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, stored))
+}
+
 fn user_key(user: UserId) -> [u8; 16] {
     *user.as_uuid().as_bytes()
 }
@@ -147,6 +155,12 @@ fn replace_password(
         )
         .map_err(store_error)?;
     changed(updated)?;
+    tx.execute(
+        "UPDATE users SET credential_revision = credential_revision + 1
+         WHERE tenant_id = ?1 AND id = ?2",
+        (tenant, user),
+    )
+    .map_err(store_error)?;
     let deleted = tx
         .execute(
             "DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2",
@@ -175,9 +189,10 @@ impl UserStore for SqliteStore {
         self.reads()
             .with(move |tx| {
                 tx.query_row(
-                    "SELECT m.user_id, i.credential FROM memberships m
+                    "SELECT m.user_id, i.credential, u.credential_revision FROM memberships m
                      JOIN user_identities i ON i.tenant_id = m.tenant_id
                          AND i.user_id = m.user_id AND i.provider = ?3
+                     JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
                      WHERE m.tenant_id = ?1 AND m.role = ?2",
                     (tenant_key(tenant), Role::Owner.as_str(), LOCAL_PASSWORD),
                     |row| {
@@ -186,6 +201,7 @@ impl UserStore for SqliteStore {
                             user: UserId::from_uuid(uuid_at(row, 0)?),
                             password: PasswordHash::parse(&phc)
                                 .map_err(|error| invalid(1, Type::Text, error))?,
+                            revision: revision_at(row, 2)?,
                         })
                     },
                 )
@@ -247,13 +263,28 @@ impl UserStore for SqliteStore {
 
 // --- Sessions ---------------------------------------------------------------------------------
 
+/// Creates a session at the user's current credential revision: a login that checked a
+/// password changed since gets `Conflict`. Clears the user's expired sessions first, except one
+/// holding the same token hash, which stays to make a reused hash a `Conflict` too.
 fn insert_session(tx: &Transaction<'_>, tenant: TenantId, session: &NewSession) -> StoreResult<()> {
     let (tenant, user) = (tenant_key(tenant), user_key(session.user));
+    let current = tx
+        .query_row(
+            "SELECT credential_revision FROM users WHERE tenant_id = ?1 AND id = ?2",
+            (tenant, user),
+            |row| revision_at(row, 0),
+        )
+        .optional()
+        .map_err(store_error)?
+        .ok_or(StoreError::NotFound)?;
+    if current != session.credential_revision {
+        return Err(StoreError::Conflict);
+    }
     let created_at = session.created_at.as_millis();
     tx.execute(
-        "DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2
+        "DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 AND token_hash <> ?4
              AND (idle_expires_at <= ?3 OR absolute_expires_at <= ?3)",
-        (tenant, user, created_at),
+        (tenant, user, created_at, session.token.as_bytes()),
     )
     .map_err(store_error)?;
     tx.execute(
@@ -305,8 +336,8 @@ fn touch(
     let (timeout, idle_expires_at, absolute_expires_at) = live.ok_or(StoreError::NotFound)?;
     let next = idle_expiry(now, timeout, absolute_expires_at).max(idle_expires_at);
     tx.execute(
-        "UPDATE sessions SET idle_expires_at = ?2 WHERE token_hash = ?1",
-        (token.as_bytes(), next.as_millis()),
+        "UPDATE sessions SET idle_expires_at = ?3 WHERE token_hash = ?1 AND tenant_id = ?2",
+        (token.as_bytes(), tenant_key(tenant), next.as_millis()),
     )
     .map_err(store_error)?;
     Ok(())
@@ -686,6 +717,7 @@ impl ApiKeyStore for SqliteStore {
 const USER: &str = "user";
 const API_KEY: &str = "api_key";
 const SYSTEM: &str = "system";
+const UNAUTHENTICATED: &str = "unauthenticated";
 const SOURCE: &str = "source";
 
 fn actor_columns(actor: AuditActor) -> (&'static str, Option<Vec<u8>>) {
@@ -693,6 +725,7 @@ fn actor_columns(actor: AuditActor) -> (&'static str, Option<Vec<u8>>) {
         AuditActor::User(user) => (USER, Some(user_key(user).to_vec())),
         AuditActor::ApiKey(key) => (API_KEY, Some(key.as_bytes().to_vec())),
         AuditActor::System => (SYSTEM, None),
+        AuditActor::Unauthenticated => (UNAUTHENTICATED, None),
     }
 }
 
@@ -722,6 +755,7 @@ fn actor_at(row: &Row<'_>, kind: usize, id: usize) -> rusqlite::Result<AuditActo
             id, &bytes,
         )?))),
         (SYSTEM, None) => Ok(AuditActor::System),
+        (UNAUTHENTICATED, None) => Ok(AuditActor::Unauthenticated),
         _ => Err(invalid(
             kind,
             Type::Text,

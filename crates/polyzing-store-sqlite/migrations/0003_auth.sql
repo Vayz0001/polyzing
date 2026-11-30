@@ -5,9 +5,12 @@
 -- ever point at a row of the same tenant.
 
 -- A user belongs to one tenant; (tenant_id, id) is what other tables reference.
+-- credential_revision goes up with every password change; a session is created only at the
+-- user's current revision, so a login that checked the old password mints nothing afterwards.
 CREATE TABLE users (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
+    credential_revision INTEGER NOT NULL DEFAULT 0 CHECK (credential_revision >= 0),
     created_at INTEGER NOT NULL,
     UNIQUE (tenant_id, id)
 ) STRICT;
@@ -93,12 +96,13 @@ CREATE TABLE audit_log (
     id INTEGER PRIMARY KEY,
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
     at INTEGER NOT NULL,
-    actor_kind TEXT NOT NULL CHECK (actor_kind IN ('user', 'api_key', 'system')),
+    actor_kind TEXT NOT NULL
+        CHECK (actor_kind IN ('user', 'api_key', 'system', 'unauthenticated')),
     actor_id BLOB,
     action TEXT NOT NULL,
     target_kind TEXT CHECK (target_kind IN ('user', 'source', 'api_key')),
     target_id BLOB,
-    CHECK ((actor_kind = 'system') = (actor_id IS NULL)),
+    CHECK ((actor_kind IN ('system', 'unauthenticated')) = (actor_id IS NULL)),
     CHECK ((target_kind IS NULL) = (target_id IS NULL))
 ) STRICT;
 

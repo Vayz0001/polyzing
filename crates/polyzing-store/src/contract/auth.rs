@@ -10,9 +10,9 @@ use polyzing_core::ids::{ApiKeyId, SourceId, TenantId, UserId};
 
 use crate::auth::{
     ApiKeyStore, ApiKeySummary, ApiScope, ApiScopes, AuditAction, AuditActor, AuditEntry, AuditLog,
-    AuditTarget, CsrfToken, KeyGrant, KeyUse, NewApiKey, NewSession, NewSource, Role, SessionStore,
-    SourceName, SourcePatch, SourceStatus, SourceStore, StoredAuditEntry, StoredSession,
-    StoredSource, StoredUser, UserStore,
+    AuditTarget, CredentialRevision, CsrfToken, KeyGrant, KeyUse, NewApiKey, NewSession, NewSource,
+    Role, SessionStore, SourceName, SourcePatch, SourceStatus, SourceStore, StoredAuditEntry,
+    StoredSession, StoredSource, StoredUser, UserStore,
 };
 use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
 use crate::error::{StoreError, StoreResult};
@@ -74,11 +74,18 @@ fn grant(
     KeyGrant::new(scopes(list), source).map_err(|error| suite.failure("a valid grant", error))
 }
 
-/// A session of `user` whose token hash and CSRF token are made of `n`.
-fn new_session(n: u8, user: UserId, created_at: UtcMillis) -> NewSession {
+/// A session of `user` at credential revision `revision`, whose token hash and CSRF token are
+/// made of `n`.
+fn new_session(
+    n: u8,
+    user: UserId,
+    revision: CredentialRevision,
+    created_at: UtcMillis,
+) -> NewSession {
     NewSession {
         token: SessionTokenHash::from_bytes([n; 32]),
         user,
+        credential_revision: revision,
         csrf: CsrfToken::from_bytes([!n; CsrfToken::LEN]),
         created_at,
         idle_timeout: IDLE,
@@ -93,6 +100,18 @@ fn new_key(n: u8, grant: KeyGrant, expires_at: Option<UtcMillis>) -> NewApiKey {
         grant,
         expires_at,
     }
+}
+
+/// The credential revision of `tenant`'s Owner.
+async fn revision<S: UserStore>(
+    suite: &Suite,
+    store: &S,
+    tenant: TenantId,
+) -> Result<CredentialRevision, ContractFailure> {
+    suite
+        .ok("owner_credentials", store.owner_credentials(tenant).await)?
+        .map(|credentials| credentials.revision)
+        .ok_or_else(|| suite.failure("the owner's credentials", "None"))
 }
 
 /// Fails unless `result` is the error `expected` names and `matches` accepts.
@@ -266,9 +285,13 @@ where
         };
         suite.eq("owner", &Some(expected), &user)?;
     }
+    let (rev_a, rev_b) = (
+        revision(&suite, &store, a).await?,
+        revision(&suite, &store, b).await?,
+    );
 
     suite.case("a session is live until its idle expiry");
-    let s1 = new_session(1, owner_a, T0);
+    let s1 = new_session(1, owner_a, rev_a, T0);
     suite.ok("create_session", store.create_session(a, &s1).await)?;
     let session = live(&suite, &store, &s1.token, T0).await?;
     suite.eq("tenant", &a, &session.tenant)?;
@@ -287,7 +310,7 @@ where
     gone(&suite, &store, &s1.token, at(IDLE)).await?;
 
     suite.case("a touch moves the idle expiry forward");
-    let s2 = new_session(2, owner_a, T0);
+    let s2 = new_session(2, owner_a, rev_a, T0);
     suite.ok("create_session", store.create_session(a, &s2).await)?;
     let touched = just_before(at(IDLE));
     suite.ok(
@@ -313,7 +336,7 @@ where
     let absolute = at(IDLE + IDLE / 2);
     let s3 = NewSession {
         absolute_expires_at: absolute,
-        ..new_session(3, owner_a, T0)
+        ..new_session(3, owner_a, rev_a, T0)
     };
     suite.ok("create_session", store.create_session(a, &s3).await)?;
     let touched = at(IDLE / 2);
@@ -334,7 +357,7 @@ where
     let s4 = NewSession {
         idle_timeout: LIFETIME,
         absolute_expires_at: at(IDLE),
-        ..new_session(4, owner_a, T0)
+        ..new_session(4, owner_a, rev_a, T0)
     };
     suite.ok("create_session", store.create_session(a, &s4).await)?;
     let session = live(&suite, &store, &s4.token, T0).await?;
@@ -345,14 +368,14 @@ where
     )?;
     let s5 = NewSession {
         idle_timeout: Duration::ZERO,
-        ..new_session(5, owner_a, T0)
+        ..new_session(5, owner_a, rev_a, T0)
     };
     suite.ok("create_session", store.create_session(a, &s5).await)?;
     gone(&suite, &store, &s5.token, T0).await?;
 
     suite.case("logout deletes one session, log out everywhere the rest");
-    let s6 = new_session(6, owner_b, T0);
-    let s7 = new_session(7, owner_b, T0);
+    let s6 = new_session(6, owner_b, rev_b, T0);
+    let s7 = new_session(7, owner_b, rev_b, T0);
     for session in [&s6, &s7] {
         suite.ok("create_session", store.create_session(b, session).await)?;
     }
@@ -375,8 +398,8 @@ where
 
     suite.case("set_password deletes the user's sessions in its own transaction");
     let changed = at(MINUTE);
-    let s8 = new_session(8, owner_b, T0);
-    let s9 = new_session(9, owner_b, T0);
+    let s8 = new_session(8, owner_b, rev_b, T0);
+    let s9 = new_session(9, owner_b, rev_b, T0);
     for session in [&s8, &s9] {
         suite.ok("create_session", store.create_session(b, session).await)?;
     }
@@ -396,7 +419,21 @@ where
     let user = suite.ok("user", store.user(b, owner_b).await)?;
     let changed_at = user.and_then(|user| user.password_changed_at);
     suite.eq("password changed at", &Some(changed), &changed_at)?;
-    let s10 = new_session(10, owner_b, changed);
+
+    suite.case("a login that checked the password before it changed creates no session");
+    let before = revision(&suite, &store, b).await?;
+    suite.ok(
+        "set_password",
+        store.set_password(b, owner_b, &password_b, changed).await,
+    )?;
+    let stale = new_session(12, owner_b, before, changed);
+    conflict(&suite, store.create_session(b, &stale).await)?;
+    gone(&suite, &store, &stale.token, changed).await?;
+    let after = revision(&suite, &store, b).await?;
+    if after == before {
+        return Err(suite.failure("a new credential revision", format_args!("{after:?}")));
+    }
+    let s10 = new_session(10, owner_b, after, changed);
     suite.ok("create_session", store.create_session(b, &s10).await)?;
     live(&suite, &store, &s10.token, changed).await?;
 
@@ -662,6 +699,18 @@ where
             target: None,
             at: at(MINUTE),
         },
+        AuditEntry {
+            actor: AuditActor::Unauthenticated,
+            action: AuditAction::LoginFailed,
+            target: Some(AuditTarget::User(owner_a)),
+            at: at(MINUTE),
+        },
+        AuditEntry {
+            actor: AuditActor::Unauthenticated,
+            action: AuditAction::LockedOut,
+            target: None,
+            at: at(DAY),
+        },
     ];
     for entry in &entries {
         suite.ok("append_audit", store.append_audit(a, entry).await)?;
@@ -715,7 +764,7 @@ where
     not_found(
         &suite,
         store
-            .create_session(b, &new_session(11, owner_a, changed))
+            .create_session(b, &new_session(11, owner_a, rev_a, changed))
             .await,
     )?;
     gone(
