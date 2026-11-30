@@ -66,7 +66,7 @@ async fn the_rules_suite_passes() {
     .await;
     let expected = SuiteReport {
         suite: "rules",
-        cases: 18,
+        cases: 19,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -261,16 +261,30 @@ async fn writes_for_a_deleted_or_foreign_rule_change_nothing() {
 }
 
 #[tokio::test]
-async fn deleting_a_rule_deletes_its_versions_state_suppressions_and_counters() {
+async fn deleting_a_rule_keeps_its_versions_and_deletes_its_live_config() {
+    use polyzing_core::rules::ast::{ListBody, ListKind};
+    use polyzing_store::rules::{ListStore, RuleStatusChange};
+
     let (_backend, store, tenant) = open().await;
     let limits = Limits::default();
-    let rule = store
-        .create_rule(tenant, &wallet_rule(), RuleStatus::Active, &limits, NOW)
+    let wallets = ListBody {
+        name: "Whales".parse().unwrap(),
+        kind: ListKind::Wallets,
+    };
+    let (list, _) = store.create_list(tenant, &wallets, NOW).await.unwrap();
+    let listed = body(json!({"schema": "polyzing.rule/v1", "name": "listed",
+        "trigger": {"kind": "trade", "wallets": {"list": list}}, "routes": []}));
+    let v1 = store
+        .create_rule(tenant, &listed, RuleStatus::Active, &limits, NOW)
         .await
-        .unwrap()
-        .rule;
-    store
+        .unwrap();
+    let rule = v1.rule;
+    let v2 = store
         .save_rule(tenant, rule, &wallet_rule(), &limits, at(1))
+        .await
+        .unwrap();
+    store
+        .save_rule(tenant, rule, &listed, &limits, at(2))
         .await
         .unwrap();
     commit(
@@ -285,23 +299,87 @@ async fn deleting_a_rule_deletes_its_versions_state_suppressions_and_counters() 
                 fires: 0,
                 suppressions: 1,
             }),
+            BatchItem::Suppression(NewSuppression {
+                tenant,
+                rule,
+                version: v1.version,
+                fact: "evt:1".parse().unwrap(),
+                reason: Suppression::Cooldown,
+                at: NOW,
+            }),
         ],
     )
     .await;
-    store.delete_rule(tenant, rule, at(2)).await.unwrap();
+    store.delete_rule(tenant, rule, at(3)).await.unwrap();
+
     assert_eq!(store.rule(tenant, rule).await.unwrap(), None);
+    assert!(store.rules(tenant).await.unwrap().is_empty());
+    assert!(store.snapshot(tenant).await.unwrap().rules.is_empty());
+    let kept = store.rule_version(tenant, rule, v2.version).await.unwrap();
+    assert_eq!(kept.map(|version| version.body), Some(wallet_rule()));
+    assert_eq!(store.rule_versions(tenant, rule).await.unwrap().len(), 3);
+    assert_eq!(
+        query_i64(&store, "SELECT count(*) FROM rule_versions").await,
+        3
+    );
     for table in [
-        "SELECT count(*) FROM rule_versions",
         "SELECT count(*) FROM rule_state",
         "SELECT count(*) FROM rule_counters",
+        "SELECT count(*) FROM suppressions",
         "SELECT count(*) FROM rule_lists",
     ] {
         assert_eq!(query_i64(&store, table).await, 0, "{table}");
     }
-    assert!(matches!(
-        store.delete_rule(tenant, rule, at(3)).await,
-        Err(StoreError::NotFound)
+    let not_found = |result: Result<_, StoreError>| matches!(result, Err(StoreError::NotFound));
+    assert!(not_found(
+        store.delete_rule(tenant, rule, at(4)).await.map(drop)
     ));
+    assert!(not_found(
+        store
+            .save_rule(tenant, rule, &wallet_rule(), &limits, at(4))
+            .await
+            .map(drop)
+    ));
+    let pause = RuleStatusChange {
+        status: RuleStatus::Paused,
+        reason: None,
+    };
+    assert!(not_found(
+        store
+            .set_rule_status(tenant, rule, &pause, at(4))
+            .await
+            .map(drop)
+    ));
+    store.delete_list(tenant, list, at(5)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_rule_no_longer_counts_against_the_rule_limits() {
+    let (_backend, store, tenant) = open().await;
+    let any = body(json!({"schema": "polyzing.rule/v1", "name": "any",
+        "trigger": {"kind": "trade"},
+        "where": {"field": "trade.notional_usd", "op": "gt", "value": "1000000"},
+        "routes": []}));
+    let one = Limits {
+        rules: Cap::AtMost(1),
+        any_rules: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let first = store
+        .create_rule(tenant, &any, RuleStatus::Active, &one, NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_rule(tenant, &any, RuleStatus::Active, &one, NOW)
+            .await,
+        Err(StoreError::Limit(_))
+    ));
+    store.delete_rule(tenant, first.rule, at(1)).await.unwrap();
+    store
+        .create_rule(tenant, &any, RuleStatus::Active, &one, at(2))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

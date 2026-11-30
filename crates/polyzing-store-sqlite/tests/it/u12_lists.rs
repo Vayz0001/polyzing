@@ -1,12 +1,14 @@
 //! U12: lists and members.
 
 use polyzing_core::entitlements::{Cap, LimitExceeded, LimitKind, Limits};
-use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember};
+use polyzing_core::ids::ListId;
+use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember, RuleBody, RuleStatus};
 use polyzing_store::error::StoreError;
-use polyzing_store::rules::ListStore;
+use polyzing_store::rules::{ListStore, RuleStore};
 use polyzing_store::tenancy::TenantStore;
+use serde_json::json;
 
-use crate::u12_rules::{NOW, TOKEN, WALLET, at, open, query_i64};
+use crate::u12_rules::{NOW, TOKEN, WALLET, at, body, open, query_i64};
 
 const WALLET_2: &str = "0x2222222222222222222222222222222222222222";
 const WALLET_3: &str = "0x3333333333333333333333333333333333333333";
@@ -239,5 +241,156 @@ async fn an_unused_list_is_deleted_with_its_members_and_renames_keep_them() {
     assert!(matches!(
         store.remove_members(tenant, id, &[], at(4)).await,
         Err(StoreError::NotFound)
+    ));
+}
+
+/// A price-move detector on the tokens of `list` over `window`.
+fn detector_on(list: ListId, window: &str) -> RuleBody {
+    body(json!({"schema": "polyzing.rule/v1", "name": "move",
+        "trigger": {"kind": "book.price_move", "tokens": {"list": list}, "price": "best_ask",
+            "direction": "up", "delta": "0.05", "window": window},
+        "routes": []}))
+}
+
+#[cfg(test)]
+fn tokens(range: std::ops::RangeInclusive<u32>) -> Vec<ListMember> {
+    range
+        .map(|n| member(ListItem::Token(n.to_string().parse().unwrap()), None))
+        .collect()
+}
+
+#[tokio::test]
+async fn tokens_added_to_a_list_a_detector_selects_count_against_book_tokens() {
+    let (_backend, store, tenant) = open().await;
+    let one = Limits {
+        detectors_per_token: Cap::AtMost(1),
+        book_tokens: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let (id, _) = store
+        .create_list(tenant, &list(ListKind::Tokens), NOW)
+        .await
+        .unwrap();
+    store
+        .create_rule(
+            tenant,
+            &detector_on(id, "1m"),
+            RuleStatus::Paused,
+            &one,
+            NOW,
+        )
+        .await
+        .unwrap();
+    let before = store.config_revision(tenant).await.unwrap();
+    assert!(matches!(
+        store
+            .add_members(tenant, id, &tokens(1..=50), &one, at(1))
+            .await,
+        Err(StoreError::Limit(LimitExceeded {
+            kind: LimitKind::BookTokens,
+            max: 1
+        }))
+    ));
+    assert_eq!(
+        store.list(tenant, id).await.unwrap().unwrap().members,
+        Vec::new()
+    );
+    assert_eq!(store.config_revision(tenant).await.unwrap(), before);
+    store
+        .add_members(tenant, id, &tokens(1..=1), &one, at(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .add_members(tenant, id, &tokens(2..=2), &one, at(3))
+            .await,
+        Err(StoreError::Limit(LimitExceeded {
+            kind: LimitKind::BookTokens,
+            max: 1
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn two_detector_keys_on_one_list_count_against_detectors_per_token() {
+    let (_backend, store, tenant) = open().await;
+    let one = Limits {
+        detectors_per_token: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let (id, _) = store
+        .create_list(tenant, &list(ListKind::Tokens), NOW)
+        .await
+        .unwrap();
+    for window in ["1m", "5m"] {
+        store
+            .create_rule(
+                tenant,
+                &detector_on(id, window),
+                RuleStatus::Active,
+                &one,
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        store
+            .add_members(tenant, id, &tokens(7..=7), &one, at(1))
+            .await,
+        Err(StoreError::Limit(LimitExceeded {
+            kind: LimitKind::DetectorsPerToken,
+            max: 1
+        }))
+    ));
+    let (other, _) = store
+        .create_list(tenant, &list(ListKind::Tokens), NOW)
+        .await
+        .unwrap();
+    store
+        .add_members(tenant, other, &tokens(7..=9), &one, at(2))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_already_watched_is_free_even_over_the_plan() {
+    let (_backend, store, tenant) = open().await;
+    let (id, _) = store
+        .create_list(tenant, &list(ListKind::Tokens), NOW)
+        .await
+        .unwrap();
+    let unlimited = Limits::default();
+    store
+        .create_rule(
+            tenant,
+            &detector_on(id, "1m"),
+            RuleStatus::Active,
+            &unlimited,
+            NOW,
+        )
+        .await
+        .unwrap();
+    store
+        .add_members(tenant, id, &tokens(1..=3), &unlimited, at(1))
+        .await
+        .unwrap();
+    let downgraded = Limits {
+        book_tokens: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let relabelled = [member(ListItem::Token("2".parse().unwrap()), Some("two"))];
+    store
+        .add_members(tenant, id, &relabelled, &downgraded, at(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .add_members(tenant, id, &tokens(4..=4), &downgraded, at(3))
+            .await,
+        Err(StoreError::Limit(LimitExceeded {
+            kind: LimitKind::BookTokens,
+            max: 1
+        }))
     ));
 }

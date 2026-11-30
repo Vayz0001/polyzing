@@ -66,7 +66,8 @@ pub(super) fn create(
         Owner::User(limits) => {
             let existing = count(
                 tx,
-                "SELECT count(*) FROM rules WHERE tenant_id = ?1 AND built_in = 0",
+                "SELECT count(*) FROM rules
+                 WHERE tenant_id = ?1 AND built_in = 0 AND deleted_at IS NULL",
                 [tenant_key(tenant)],
             )?;
             check(
@@ -127,13 +128,13 @@ pub(super) fn save(
             "SELECT v.version, v.state_generation, v.body_json, v.saved_at, v.activated_at
              FROM rules r
              JOIN rule_versions v ON v.rule_id = r.id AND v.version = r.current_version
-             WHERE r.tenant_id = ?1 AND r.id = ?2",
+             WHERE r.tenant_id = ?1 AND r.id = ?2 AND r.deleted_at IS NULL",
             (tenant_key(tenant), uuid_key(rule.as_uuid())),
             |row| version_row(row, 0),
         )
         .optional()?
         .ok_or(Fail::Store(StoreError::NotFound))?;
-    let checked = checked_body(tx, tenant, Some(rule), body, limits)?;
+    let checked = checked_body(tx, tenant, Some((rule, &current.body)), body, limits)?;
     let generation = if state_generation_changes(&current.body, &checked.body) {
         current.generation.checked_next()
     } else {
@@ -171,17 +172,21 @@ struct Checked {
 fn checked_body(
     tx: &Transaction<'_>,
     tenant: TenantId,
-    rule: Option<RuleId>,
+    rule: Option<(RuleId, &RuleBody)>,
     body: &RuleBody,
     limits: &Limits,
 ) -> Result<Checked, Fail> {
+    let (previous, rule) = (
+        rule.map(|(_, previous)| previous),
+        rule.map(|(rule, _)| rule),
+    );
     let refs = SaveRefs::load(tx, tenant, rule)?;
     let mut body = body.clone();
     if body.routes.is_none() {
         body.routes = Some(refs.auto_route.iter().copied().map(Route::to).collect());
     }
     let compiled = compile(&body, &refs, limits).map_err(refusal)?;
-    check_detectors(tx, tenant, rule, &body, limits)?;
+    check_detectors(tx, tenant, rule, previous, &body, limits)?;
     Ok(Checked { body, compiled })
 }
 
@@ -287,7 +292,8 @@ impl SaveRefs {
         let other = rule.map(|rule| uuid_key(rule.as_uuid()));
         let any = "SELECT count(*) FROM rules r
             JOIN rule_versions v ON v.rule_id = r.id AND v.version = r.current_version
-            WHERE v.any_subject = 1 AND r.id IS NOT ?2 AND (?1 IS NULL OR r.tenant_id = ?1)";
+            WHERE v.any_subject = 1 AND r.deleted_at IS NULL AND r.id IS NOT ?2
+                AND (?1 IS NULL OR r.tenant_id = ?1)";
         let in_tenant = count(tx, any, (Some(tenant_key(tenant)), other))?;
         let in_instance = count(tx, any, (None::<[u8; 16]>, other))?;
         Ok(Self {
@@ -310,8 +316,8 @@ impl RefResolver for SaveRefs {
             .find(|(candidate, _, _)| *candidate == id)
             .map(|(_, class, mentions)| DestinationRef {
                 class: *class,
-                mention_roles: &mentions.roles,
-                mention_users: &mentions.users,
+                mention_roles: mentions.roles(),
+                mention_users: mentions.users(),
                 inherited_quiet: None,
             })
     }
@@ -385,71 +391,113 @@ fn tokens(
         .collect()
 }
 
-/// Checks `Limits::detectors_per_token` and `Limits::book_tokens` for a detector rule against
-/// the detectors of the tenant's other rules, whatever their status, so pausing and resuming
-/// never gets past them (A §6.5).
-fn check_detectors(
+/// The detector keys on each token.
+pub(super) type DetectorKeys = HashMap<TokenId, HashSet<String>>;
+
+/// The detector keys on each token of the tenant's live rules' current versions, besides
+/// `except`'s, whatever their status, so pausing and resuming never gets past the limits.
+pub(super) fn detector_keys(
     tx: &Transaction<'_>,
     tenant: TenantId,
-    rule: Option<RuleId>,
-    body: &RuleBody,
-    limits: &Limits,
-) -> Result<(), Fail> {
-    let Some((key, subjects)) = detector(body)? else {
-        return Ok(());
-    };
-    let mut new_tokens = tokens(tx, tenant, subjects)?;
-    new_tokens.sort_unstable();
-    new_tokens.dedup();
+    except: Option<RuleId>,
+) -> Result<DetectorKeys, Fail> {
     let mut rows = tx.prepare(
         "SELECT v.body_json FROM rules r
          JOIN rule_versions v ON v.rule_id = r.id AND v.version = r.current_version
-         WHERE r.tenant_id = ?1 AND r.id IS NOT ?2 AND v.trigger_kind IN (?3, ?4)",
+         WHERE r.tenant_id = ?1 AND r.deleted_at IS NULL AND r.id IS NOT ?2
+             AND v.trigger_kind IN (?3, ?4)",
     )?;
-    let others = rows
+    let bodies = rows
         .query_map(
             (
                 tenant_key(tenant),
-                rule.map(|rule| uuid_key(rule.as_uuid())),
+                except.map(|rule| uuid_key(rule.as_uuid())),
                 TriggerKind::BookPriceMove.as_str(),
                 TriggerKind::BookDepthChange.as_str(),
             ),
             |row| json_at::<RuleBody>(row, 0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut keys: HashMap<TokenId, HashSet<String>> = HashMap::new();
-    for other in &others {
-        if let Some((other_key, other_subjects)) = detector(other)? {
-            for token in tokens(tx, tenant, other_subjects)? {
-                keys.entry(token).or_default().insert(other_key.clone());
-            }
+    let mut keys = DetectorKeys::new();
+    for body in &bodies {
+        add_detector(tx, tenant, body, &mut keys)?;
+    }
+    Ok(keys)
+}
+
+/// Adds `body`'s detector key, if it has one, to each token it selects.
+fn add_detector(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    body: &RuleBody,
+    keys: &mut DetectorKeys,
+) -> Result<(), Fail> {
+    if let Some((key, subjects)) = detector(body)? {
+        for token in tokens(tx, tenant, subjects)? {
+            keys.entry(token).or_default().insert(key.clone());
         }
     }
-    let mut adding_tokens = 0_u32;
-    for token in &new_tokens {
-        let existing = keys.get(token);
-        if existing.is_none() {
-            adding_tokens = adding_tokens.saturating_add(1);
-        }
-        if !existing.is_some_and(|keys| keys.contains(&key)) {
-            let existing = saturating_u32(existing.map_or(0, HashSet::len));
-            check(
-                limits,
-                Action::AddDetectorsToToken(Growth {
-                    existing,
-                    adding: 1,
-                }),
-            )?;
-        }
-    }
+    Ok(())
+}
+
+/// Checks the detectors `after` adds to `before` against `Limits::book_tokens` and
+/// `Limits::detectors_per_token` (A §6.5). Only new tokens and new keys count, so a change that
+/// adds none passes even when the tenant is over its plan after a downgrade (A §11).
+pub(super) fn check_detector_growth(
+    before: &DetectorKeys,
+    after: &DetectorKeys,
+    limits: &Limits,
+) -> Result<(), Fail> {
+    let new_tokens = after
+        .keys()
+        .filter(|token| !before.contains_key(*token))
+        .count();
     check(
         limits,
         Action::AddBookTokens(Growth {
-            existing: saturating_u32(keys.len()),
-            adding: adding_tokens,
+            existing: saturating_u32(after.len().saturating_sub(new_tokens)),
+            adding: saturating_u32(new_tokens),
         }),
     )?;
+    for (token, keys) in after {
+        let had = before.get(token);
+        let new_keys = keys
+            .iter()
+            .filter(|key| !had.is_some_and(|had| had.contains(*key)))
+            .count();
+        check(
+            limits,
+            Action::AddDetectorsToToken(Growth {
+                existing: saturating_u32(keys.len().saturating_sub(new_keys)),
+                adding: saturating_u32(new_keys),
+            }),
+        )?;
+    }
     Ok(())
+}
+
+/// Checks the detector limits for saving `body` over `previous`, the rule's current version
+/// (`None` for a new rule): changing only a detector's threshold or direction keeps its key and
+/// is free.
+fn check_detectors(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    rule: Option<RuleId>,
+    previous: Option<&RuleBody>,
+    body: &RuleBody,
+    limits: &Limits,
+) -> Result<(), Fail> {
+    if detector(body)?.is_none() {
+        return Ok(());
+    }
+    let others = detector_keys(tx, tenant, rule)?;
+    let mut before = others.clone();
+    if let Some(previous) = previous {
+        add_detector(tx, tenant, previous, &mut before)?;
+    }
+    let mut after = others;
+    add_detector(tx, tenant, body, &mut after)?;
+    check_detector_growth(&before, &after, limits)
 }
 
 fn saturating_u32(n: usize) -> u32 {

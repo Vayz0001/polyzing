@@ -251,14 +251,73 @@ pub struct SealedConfig {
     pub target: String,
 }
 
-/// The Discord role and user ids routes to a destination may mention (A §6.1, §7.4).
+/// The most role ids, and the most user ids, a destination allows routes to mention. A mention
+/// renders as at most 25 characters (`<@&`, a 20-digit snowflake, `>` and a space), so 25 roles
+/// and 25 users fill at most 1,250 of Discord's 2,000 content characters (A §7.4).
+pub const MAX_ALLOWED_MENTIONS: usize = 25;
+
+/// The Discord role and user ids routes to a destination may mention (A §6.1, §7.4): at most
+/// [`MAX_ALLOWED_MENTIONS`] of each, sorted, without duplicates. Stored as
+/// `{"roles": [...], "users": [...]}` and checked again when read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "MentionLists")]
 pub struct AllowedMentions {
-    /// Role ids.
-    pub roles: Vec<MentionId>,
-    /// User ids.
-    pub users: Vec<MentionId>,
+    roles: Vec<MentionId>,
+    users: Vec<MentionId>,
+}
+
+/// More than [`MAX_ALLOWED_MENTIONS`] distinct role or user ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a destination allows at most 25 role and 25 user mentions")]
+pub struct TooManyMentions;
+
+impl AllowedMentions {
+    /// The mentions of `roles` and `users`, each sorted and without duplicates.
+    ///
+    /// # Errors
+    ///
+    /// [`TooManyMentions`] when either holds more than [`MAX_ALLOWED_MENTIONS`] distinct ids.
+    pub fn new(
+        mut roles: Vec<MentionId>,
+        mut users: Vec<MentionId>,
+    ) -> Result<Self, TooManyMentions> {
+        for ids in [&mut roles, &mut users] {
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() > MAX_ALLOWED_MENTIONS {
+                return Err(TooManyMentions);
+            }
+        }
+        Ok(Self { roles, users })
+    }
+
+    /// The role ids.
+    #[must_use]
+    pub fn roles(&self) -> &[MentionId] {
+        &self.roles
+    }
+
+    /// The user ids.
+    #[must_use]
+    pub fn users(&self) -> &[MentionId] {
+        &self.users
+    }
+}
+
+/// The stored form of [`AllowedMentions`], checked by `TryFrom` when read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MentionLists {
+    roles: Vec<MentionId>,
+    users: Vec<MentionId>,
+}
+
+impl TryFrom<MentionLists> for AllowedMentions {
+    type Error = TooManyMentions;
+
+    fn try_from(lists: MentionLists) -> Result<Self, TooManyMentions> {
+        Self::new(lists.roles, lists.users)
+    }
 }
 
 /// A destination to create: kind, class, name, `auto_route`, config sealed by the caller with
@@ -760,4 +819,52 @@ pub trait TenantSettingsStore: Send + Sync {
         patch: &TenantSettingsPatch,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<ConfigRevision>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(range: std::ops::Range<u64>) -> Vec<MentionId> {
+        range.map(MentionId::new).collect()
+    }
+
+    #[test]
+    fn a_destination_allows_at_most_25_roles_and_25_users() {
+        let full = AllowedMentions::new(ids(1..26), ids(100..125)).unwrap();
+        assert_eq!((full.roles().len(), full.users().len()), (25, 25));
+        assert_eq!(
+            AllowedMentions::new(ids(1..27), Vec::new()),
+            Err(TooManyMentions)
+        );
+        assert_eq!(
+            AllowedMentions::new(Vec::new(), ids(1..27)),
+            Err(TooManyMentions)
+        );
+    }
+
+    #[test]
+    fn mention_ids_are_kept_sorted_and_once() {
+        let mut roles = ids(1..26);
+        roles.extend(ids(1..26).into_iter().rev());
+        let mentions =
+            AllowedMentions::new(roles, vec![MentionId::new(9), MentionId::new(3)]).unwrap();
+        assert_eq!(mentions.roles(), ids(1..26).as_slice());
+        assert_eq!(mentions.users(), &[MentionId::new(3), MentionId::new(9)]);
+    }
+
+    #[test]
+    fn stored_mentions_are_checked_when_read() {
+        let mentions = AllowedMentions::new(ids(5..7), ids(8..9)).unwrap();
+        let json = serde_json::to_string(&mentions).unwrap();
+        assert_eq!(json, r#"{"roles":["5","6"],"users":["8"]}"#);
+        assert_eq!(
+            serde_json::from_str::<AllowedMentions>(&json).unwrap(),
+            mentions
+        );
+        let too_many = serde_json::json!({"roles": ids(1..27), "users": []});
+        assert!(serde_json::from_value::<AllowedMentions>(too_many).is_err());
+        let unknown = serde_json::json!({"roles": [], "users": [], "channels": []});
+        assert!(serde_json::from_value::<AllowedMentions>(unknown).is_err());
+    }
 }

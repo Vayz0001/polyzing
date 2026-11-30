@@ -7,10 +7,12 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::entitlements::{Action, Growth, Limits, check};
 use polyzing_core::ids::{ConfigRevision, ListId, TenantId};
 use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember};
+use polyzing_core::rules::catalog::TriggerKind;
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::rules::{ListStore, StoredList};
 use rusqlite::{OptionalExtension, Row, Transaction};
 
+use super::save::{DetectorKeys, check_detector_growth, detector_keys};
 use super::{
     Fail, bump, control, count, found, invalid, millis_at, on_foreign_key, parsed_at, uuid_at,
     uuid_key,
@@ -161,6 +163,38 @@ fn check_followed(
     Ok(())
 }
 
+/// The tenant's detector keys before members are added to list `id`, when a live detector rule
+/// selects it; `None` otherwise, as new members then add no detector.
+fn watched_by_detectors(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    kind: ListKind,
+    id: ListId,
+) -> Result<Option<DetectorKeys>, Fail> {
+    if kind != ListKind::Tokens {
+        return Ok(None);
+    }
+    let selected: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM rule_lists l
+             JOIN rules r ON r.id = l.rule_id
+             JOIN rule_versions v ON v.rule_id = r.id AND v.version = r.current_version
+             WHERE l.tenant_id = ?1 AND l.list_id = ?2 AND r.deleted_at IS NULL
+                 AND v.trigger_kind IN (?3, ?4))",
+        (
+            tenant_key(tenant),
+            uuid_key(id.as_uuid()),
+            TriggerKind::BookPriceMove.as_str(),
+            TriggerKind::BookDepthChange.as_str(),
+        ),
+        |row| row.get(0),
+    )?;
+    if selected {
+        Ok(Some(detector_keys(tx, tenant, None)?))
+    } else {
+        Ok(None)
+    }
+}
+
 impl ListStore for SqliteStore {
     async fn create_list(
         &self,
@@ -265,6 +299,7 @@ impl ListStore for SqliteStore {
             items.sort_unstable();
             items.dedup();
             check_followed(tx, tenant, kind, &items, &limits)?;
+            let detectors_before = watched_by_detectors(tx, tenant, kind, id)?;
             let mut upsert = tx.prepare(
                 "INSERT INTO list_members (tenant_id, list_id, item, label, position)
                  VALUES (?1, ?2, ?3, ?4,
@@ -278,6 +313,10 @@ impl ListStore for SqliteStore {
                     item_text(&member.item),
                     member.label.as_ref().map(|label| label.as_str()),
                 ))?;
+            }
+            if let Some(before) = detectors_before {
+                let after = detector_keys(tx, tenant, None)?;
+                check_detector_growth(&before, &after, &limits)?;
             }
             tx.execute(
                 "UPDATE lists SET updated_at = ?3 WHERE tenant_id = ?1 AND id = ?2",

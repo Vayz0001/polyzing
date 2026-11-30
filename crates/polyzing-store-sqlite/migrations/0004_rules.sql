@@ -83,6 +83,9 @@ CREATE TABLE list_members (
 CREATE INDEX list_members_tenant ON list_members (tenant_id, list_id, position);
 
 -- built_in marks the tenant's one system rule (A §7.3). current_version names a rule_versions row.
+-- Deleting a rule sets deleted_at and deletes its live config (state, lists, suppressions,
+-- counters) but keeps the row and its versions: retrying deliveries render from
+-- (rule_id, rule_version) for up to 24 h after commit (A §7.2, §7.3).
 CREATE TABLE rules (
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -92,10 +95,11 @@ CREATE TABLE rules (
     current_version INTEGER NOT NULL CHECK (current_version >= 1),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    deleted_at INTEGER CHECK (deleted_at IS NULL OR built_in = 0),
     UNIQUE (tenant_id, id)
 ) STRICT;
 
-CREATE INDEX rules_tenant ON rules (tenant_id, created_at);
+CREATE INDEX rules_tenant ON rules (tenant_id, created_at) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX rules_one_system_rule ON rules (tenant_id) WHERE built_in = 1;
 
 -- Immutable versions (A §6.6): only activated_at may change, once, from NULL. any_subject counts

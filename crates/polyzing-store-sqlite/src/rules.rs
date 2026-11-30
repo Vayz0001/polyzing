@@ -42,7 +42,8 @@ use crate::tenancy::{bump_config_revision, tenant_key};
 use crate::writer::WriteLane;
 
 /// Replaces the stored state of one `(rule, state_generation, group)` (`BatchItem::RuleState`).
-/// A write for a rule that is not the tenant's, such as one deleted meanwhile, changes nothing.
+/// A write for a rule that is not the tenant's live rule, such as one deleted meanwhile, changes
+/// nothing.
 ///
 /// # Errors
 ///
@@ -56,7 +57,8 @@ pub fn write_rule_state(tx: &Transaction<'_>, write: &RuleStateWrite) -> Result<
                 "INSERT INTO rule_state (tenant_id, rule_id, state_generation, group_key, fires,
                      last_fired_at, expires_at, open_alert)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-                 WHERE EXISTS (SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2)
+                 WHERE EXISTS (
+                     SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL)
                  ON CONFLICT (rule_id, state_generation, group_key) DO UPDATE SET
                      fires = excluded.fires, last_fired_at = excluded.last_fired_at,
                      expires_at = excluded.expires_at, open_alert = excluded.open_alert",
@@ -102,7 +104,8 @@ pub fn insert_suppression(
     let inserted = tx.execute(
         "INSERT INTO suppressions (tenant_id, rule_id, rule_version, fact_key, reason, at)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
-         WHERE EXISTS (SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2)",
+         WHERE EXISTS (
+                     SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL)",
         (
             tenant_key(suppression.tenant),
             rule,
@@ -135,7 +138,8 @@ pub fn add_rule_counters(
     tx.execute(
         "INSERT INTO rule_counters (tenant_id, rule_id, day, matches, fires, suppressions)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
-         WHERE EXISTS (SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2)
+         WHERE EXISTS (
+                     SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL)
          ON CONFLICT (rule_id, day) DO UPDATE SET
              matches = matches + excluded.matches, fires = fires + excluded.fires,
              suppressions = suppressions + excluded.suppressions",
@@ -382,7 +386,7 @@ fn read_rules(
     running: bool,
 ) -> rusqlite::Result<Vec<StoredRule>> {
     let mut rows = tx.prepare(&format!(
-        "SELECT {RULE_COLUMNS} WHERE r.tenant_id = ?1
+        "SELECT {RULE_COLUMNS} WHERE r.tenant_id = ?1 AND r.deleted_at IS NULL
              AND (NOT ?2 OR r.status IN (?3, ?4))
          ORDER BY r.created_at, r.id"
     ))?;
@@ -499,7 +503,7 @@ impl RuleStore for SqliteStore {
         control(self, move |tx| {
             found(tx.execute(
                 "UPDATE rules SET status = ?3, status_reason = ?4, updated_at = ?5
-                 WHERE tenant_id = ?1 AND id = ?2",
+                 WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
                 (
                     tenant_key(tenant),
                     uuid_key(rule.as_uuid()),
@@ -517,13 +521,15 @@ impl RuleStore for SqliteStore {
         &self,
         tenant: TenantId,
         rule: RuleId,
-        _now: UtcMillis,
+        now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
         control(self, move |tx| {
+            let key = (tenant_key(tenant), uuid_key(rule.as_uuid()));
             let built_in: Option<bool> = tx
                 .query_row(
-                    "SELECT built_in FROM rules WHERE tenant_id = ?1 AND id = ?2",
-                    (tenant_key(tenant), uuid_key(rule.as_uuid())),
+                    "SELECT built_in FROM rules
+                     WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
+                    key,
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -532,10 +538,18 @@ impl RuleStore for SqliteStore {
                 Some(true) => return Err(Fail::Store(StoreError::Conflict)),
                 Some(false) => {}
             }
+            // The row and its versions stay, so retrying deliveries still render from
+            // (rule_id, rule_version); only what the rule runs with goes.
             tx.execute(
-                "DELETE FROM rules WHERE tenant_id = ?1 AND id = ?2",
-                (tenant_key(tenant), uuid_key(rule.as_uuid())),
+                "UPDATE rules SET deleted_at = ?3, updated_at = ?3 WHERE tenant_id = ?1 AND id = ?2",
+                (key.0, key.1, now.as_millis()),
             )?;
+            for table in ["rule_state", "rule_lists", "suppressions", "rule_counters"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE tenant_id = ?1 AND rule_id = ?2"),
+                    key,
+                )?;
+            }
             bump(tx, tenant)
         })
         .await
@@ -545,7 +559,10 @@ impl RuleStore for SqliteStore {
         self.reads()
             .with(move |tx| {
                 tx.query_row(
-                    &format!("SELECT {RULE_COLUMNS} WHERE r.tenant_id = ?1 AND r.id = ?2"),
+                    &format!(
+                        "SELECT {RULE_COLUMNS}
+                         WHERE r.tenant_id = ?1 AND r.id = ?2 AND r.deleted_at IS NULL"
+                    ),
                     (tenant_key(tenant), uuid_key(rule.as_uuid())),
                     rule_row,
                 )
@@ -602,7 +619,7 @@ impl RuleStore for SqliteStore {
         control(self, move |tx| {
             let existing: Option<[u8; 16]> = tx
                 .query_row(
-                    "SELECT id FROM rules WHERE tenant_id = ?1 AND built_in = 1",
+                    "SELECT id FROM rules WHERE tenant_id = ?1 AND built_in = 1 AND deleted_at IS NULL",
                     [tenant_key(tenant)],
                     |row| row.get(0),
                 )

@@ -781,6 +781,50 @@ where
         },
     )?;
 
+    suite.case("a deleted rule is gone from reads but keeps its immutable versions");
+    let doomed = suite.ok(
+        "create_rule",
+        store
+            .create_rule(a, &first, RuleStatus::Active, &limits, at(39))
+            .await,
+    )?;
+    suite.ok(
+        "delete_rule",
+        store.delete_rule(a, doomed.rule, at(39)).await,
+    )?;
+    suite.eq(
+        "the deleted rule",
+        &None,
+        &suite
+            .ok("rule", store.rule(a, doomed.rule).await)?
+            .map(|r| r.id),
+    )?;
+    let listed: Vec<RuleId> = suite
+        .ok("rules", store.rules(a).await)?
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    suite.eq(
+        "the deleted rule listed",
+        &false,
+        &listed.contains(&doomed.rule),
+    )?;
+    let version = suite.ok(
+        "rule_version",
+        store.rule_version(a, doomed.rule, doomed.version).await,
+    )?;
+    suite.eq(
+        "the deleted rule's version",
+        &Some(&filled),
+        &version.as_ref().map(|v| &v.body),
+    )?;
+    refused(
+        &suite,
+        store.delete_rule(a, doomed.rule, at(39)).await,
+        "NotFound",
+        |e| matches!(e, StoreError::NotFound),
+    )?;
+
     suite.case("another tenant reads none of it and cannot change it");
     suite.eq(
         "their rules",
@@ -1073,10 +1117,8 @@ fn new_destination(
             sealed: format!("sealed:{target}").into_bytes(),
             target: target.to_owned(),
         },
-        mentions: AllowedMentions {
-            roles: vec![text(suite, "123456789012345678")?],
-            users: Vec::new(),
-        },
+        mentions: AllowedMentions::new(vec![text(suite, "123456789012345678")?], Vec::new())
+            .map_err(|error| suite.failure("allowed mentions", error))?,
         digest_every: None,
         digest_max_items: None,
         default_format: None,
