@@ -1,0 +1,39 @@
+{#- The layout every page extends (A §9). The CSP allows no inline script or style, so scripts and
+    styles load from the hashed asset names in crate::assets, which a test keeps in step with this
+    file. The htmx config turns off what the CSP would block anyway: its injected indicator style
+    and eval-based features. Pages fill title, content and nav_actions (the logout form). -#}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true}'>
+  <title>{% block title %}PolyZing{% endblock %}</title>
+  <link rel="stylesheet" href="/assets/app.bce5292285e428b1.css">
+  <script src="/assets/htmx-2.0.11.30612ca7e3d3baf4.js" defer></script>
+  <script src="/assets/htmx-ext-sse-2.2.4.3b5992a541619bab.js" defer></script>
+</head>
+<body>
+  <header>
+    <nav class="site-nav" aria-label="Main">
+      <a class="brand" href="/">PolyZing</a>
+      <ul>
+        <li><a href="/">Inbox</a></li>
+        <li><a href="/rules">Rules</a></li>
+        <li><a href="/lists">Lists</a></li>
+        <li><a href="/mutes">Mutes</a></li>
+        <li><a href="/destinations">Destinations</a></li>
+        <li><a href="/connector">Connector</a></li>
+        <li><a href="/health">Health</a></li>
+      </ul>
+      <div class="nav-actions">{% block nav_actions %}{% endblock %}</div>
+    </nav>
+  </header>
+  <main id="main">
+    {%- block content %}{% endblock -%}
+  </main>
+  <footer class="site-footer">
+    <p>PolyZing is an independent open-source project, not affiliated with or endorsed by Polymarket.</p>
+  </footer>
+</body>
+</html>
