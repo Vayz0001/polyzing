@@ -1743,7 +1743,12 @@ impl AlertStore for Faulty {
 
     async fn open_signal_alerts(&self) -> StoreResult<Vec<AlertMatch>> {
         self.count("open_signal_alerts");
-        let gate = self.faults.open_signals.lock().unwrap().take();
+        let gate = self
+            .faults
+            .open_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(gate) = gate {
             gate.notified().await;
         }
