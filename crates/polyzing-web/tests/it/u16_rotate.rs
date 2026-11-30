@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::future::ready;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -21,7 +22,8 @@ use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{AlertId, ConfigRevision, DestinationId, RuleId, TenantId};
 use polyzing_core::seams::{Activation, EngineControl, EngineUnavailable, RuleTest};
 use polyzing_delivery::kinds::{
-    ConfigUnreadable, DestinationKindOps, KindRegistry, PrepareError, PreparedConfig, VerifyOutcome,
+    ConfigProblem, ConfigUnreadable, DestinationKindOps, KindRegistry, PrepareError,
+    PreparedConfig, VerifyOutcome,
 };
 use polyzing_store::auth::{ApiKeyStore, ApiScope, ApiScopes, KeyGrant, NewApiKey};
 use polyzing_store::rules::{
@@ -35,6 +37,7 @@ use polyzing_web::ctx::AppCtx;
 use polyzing_web::server;
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
 use tower::ServiceExt as _;
 
 use crate::support;
@@ -43,7 +46,8 @@ const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
 
 const TARGET: &str = "https://hooks.example.com/polyzing";
 
-const NEW_SECRET: &str = "whsec_dGhlIG5ldyBzZWNyZXQgb2YgMzIgYnl0ZXMgLi4uLg==";
+/// How long a test waits, in real time, for what it expects.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -52,32 +56,56 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 /// How the fake kind answers `prepare`.
 #[derive(Clone, Copy, Debug)]
 enum Answer {
-    /// A rotated config with the same target and a new secret.
+    /// A rotated config with the same target and a new secret, numbered by the call.
     Rotated,
     /// The stored config does not open.
     Unavailable,
+    /// A rotation is in progress until this time, as the real kind refuses a second one.
+    Rotating(&'static str),
 }
 
 /// One `prepare` call: tenant, config, and the id and sealed config of `current`.
 type Call = (TenantId, Value, Option<(DestinationId, Vec<u8>)>);
 
-/// A webhook kind that records every `prepare` call.
+/// A webhook kind that records every `prepare` call and can hold the next one back.
 struct FakeKind {
     answer: Mutex<Answer>,
-    calls: Mutex<Vec<Call>>,
+    calls: watch::Sender<Vec<Call>>,
+    /// When set, the next `prepare` waits for it before answering.
+    hold: Mutex<Option<Arc<Notify>>>,
 }
 
 impl FakeKind {
     fn calls(&self) -> Vec<Call> {
-        self.calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.calls.borrow().clone()
+    }
+
+    /// Waits until `count` calls have been made; waits for ever otherwise, so tests bound it.
+    async fn wait_for_calls(&self, count: usize) {
+        let mut calls = self.calls.subscribe();
+        drop(calls.wait_for(|calls| calls.len() >= count).await);
     }
 
     fn answer_with(&self, answer: Answer) {
         *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = answer;
     }
+
+    /// Holds the next call until the returned gate is notified.
+    fn hold_next(&self) -> Arc<Notify> {
+        let gate = Arc::new(Notify::new());
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+}
+
+/// What the fake kind's `n`th call seals.
+fn sealed(n: usize) -> Vec<u8> {
+    format!("rotated {n}").into_bytes()
+}
+
+/// The secret the fake kind's `n`th call reveals.
+fn revealed(n: usize) -> String {
+    format!("whsec_fake-rotation-{n}")
 }
 
 /// The config the fake kind's rotation answers with.
@@ -97,23 +125,39 @@ impl DestinationKindOps for FakeKind {
         current: Option<&'a StoredDestination>,
     ) -> BoxFuture<'a, Result<PreparedConfig, PrepareError>> {
         let current_seen = current.map(|current| (current.id, current.config_enc.clone()));
-        self.calls
+        let mut n = 0;
+        self.calls.send_modify(|calls| {
+            calls.push((tenant, config.clone(), current_seen));
+            n = calls.len();
+        });
+        let answer = *self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        let hold = self
+            .hold
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((tenant, config.clone(), current_seen));
-        let answer = *self.answer.lock().unwrap_or_else(PoisonError::into_inner);
-        let prepared = match answer {
-            Answer::Rotated => Ok(PreparedConfig {
-                sealed: b"rotated".to_vec(),
-                target: TARGET.to_owned(),
-                public: rotated_public(),
-                reveal: Some(SecretString::from(NEW_SECRET)),
-            }),
-            Answer::Unavailable => Err(PrepareError::Unavailable(
-                "the stored webhook config cannot be opened".to_owned(),
-            )),
-        };
-        Box::pin(ready(prepared))
+            .take();
+        Box::pin(async move {
+            if let Some(gate) = hold {
+                gate.notified().await;
+            }
+            match answer {
+                Answer::Rotated => Ok(PreparedConfig {
+                    sealed: sealed(n),
+                    target: TARGET.to_owned(),
+                    public: rotated_public(),
+                    reveal: Some(SecretString::from(revealed(n))),
+                }),
+                Answer::Unavailable => Err(PrepareError::Unavailable(
+                    "the stored webhook config cannot be opened".to_owned(),
+                )),
+                Answer::Rotating(until) => Err(PrepareError::Invalid(vec![ConfigProblem {
+                    pointer: "/rotate_secret".to_owned(),
+                    detail: format!(
+                        "A rotation is in progress: the replaced secret signs until {until}."
+                    ),
+                }])),
+            }
+        })
     }
 
     fn public_config(&self, _: &StoredDestination) -> Result<Value, ConfigUnreadable> {
@@ -194,7 +238,8 @@ async fn harness(with_webhooks: bool) -> TestResult<Harness> {
     let tenant = store.ensure_default_tenant(NOW).await?;
     let kind = Arc::new(FakeKind {
         answer: Mutex::new(Answer::Rotated),
-        calls: Mutex::new(Vec::new()),
+        calls: watch::Sender::new(Vec::new()),
+        hold: Mutex::new(None),
     });
     let engine = Arc::new(Engine::default());
     let kinds: Vec<(DestinationKind, Arc<dyn DestinationKindOps>)> = if with_webhooks {
@@ -291,39 +336,41 @@ impl Harness {
 
     /// `POST /v1/destinations/<id>/rotate-secret` with `key`.
     async fn rotate_as(&self, key: Option<&str>, id: &str) -> TestResult<Reply> {
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/v1/destinations/{id}/rotate-secret"));
-        if let Some(key) = key {
-            request = request.header(AUTHORIZATION, format!("Bearer {key}"));
-        }
-        let response = self
-            .app
-            .clone()
-            .oneshot(request.body(Body::empty())?)
-            .await?;
-        let status = response.status();
-        let cache_control = response
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
-        let json = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)?
-        };
-        Ok(Reply {
-            status,
-            cache_control,
-            json,
-        })
+        rotate_with(self.app.clone(), key.map(str::to_owned), id.to_owned()).await
     }
 
     async fn rotate(&self, id: DestinationId) -> TestResult<Reply> {
         self.rotate_as(Some(&self.key), &id.to_string()).await
     }
+}
+
+/// `POST /v1/destinations/<id>/rotate-secret` to `app` with `key`, owning what it needs so a
+/// test can spawn it.
+async fn rotate_with(app: Router, key: Option<String>, id: String) -> TestResult<Reply> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/destinations/{id}/rotate-secret"));
+    if let Some(key) = key {
+        request = request.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let response = app.oneshot(request.body(Body::empty())?).await?;
+    let status = response.status();
+    let cache_control = response
+        .headers()
+        .get(CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    Ok(Reply {
+        status,
+        cache_control,
+        json,
+    })
 }
 
 // --- Tests -------------------------------------------------------------------------------------
@@ -342,7 +389,7 @@ async fn a_rotation_stores_the_new_config_and_shows_the_secret_once() -> TestRes
         "a secret is never cached"
     );
     assert_eq!(reply.json["id"], before.id.to_string());
-    assert_eq!(reply.json["secret"], NEW_SECRET);
+    assert_eq!(reply.json["secret"], revealed(1));
     assert_eq!(reply.json["config"], rotated_public());
     assert_eq!(reply.json["activation"], "active");
 
@@ -362,7 +409,7 @@ async fn a_rotation_stores_the_new_config_and_shows_the_secret_once() -> TestRes
         .destination(h.tenant, before.id)
         .await?
         .ok_or("gone")?;
-    assert_eq!(after.config_enc, b"rotated");
+    assert_eq!(after.config_enc, sealed(1));
     assert_eq!(after.config_generation, before.config_generation);
     let saved = h.store.config_revision(h.tenant).await?;
     assert!(saved > saved_before);
@@ -468,6 +515,117 @@ async fn without_the_webhook_kind_or_its_config_a_rotation_is_unavailable() -> T
         "{:?}",
         reply.json
     );
+    let unchanged = h.store.destination(h.tenant, destination.id).await?;
+    assert_eq!(unchanged.map(|d| d.config_enc), Some(b"sealed".to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotations_of_one_destination_run_one_at_a_time() -> TestResult {
+    let h = harness(true).await?;
+    let destination = h.destination(h.tenant, DestinationKind::Webhook).await?;
+    let id = destination.id.to_string();
+    let gate = h.kind.hold_next();
+    let first = tokio::spawn(rotate_with(h.app.clone(), Some(h.key.clone()), id.clone()));
+    tokio::time::timeout(PATIENCE, h.kind.wait_for_calls(1)).await?;
+    let second = tokio::spawn(rotate_with(h.app.clone(), Some(h.key.clone()), id));
+    // While the first holds the destination, the second waits before it reads it.
+    let overlapped =
+        tokio::time::timeout(Duration::from_millis(300), h.kind.wait_for_calls(2)).await;
+    assert!(
+        overlapped.is_err(),
+        "a second rotation reached the kind while the first was under way"
+    );
+    gate.notify_one();
+    let first = tokio::time::timeout(PATIENCE, first).await???;
+    let second = tokio::time::timeout(PATIENCE, second).await???;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json);
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.json);
+
+    // The second read what the first wrote, so no revealed secret was lost.
+    let calls = h.kind.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].2, Some((destination.id, b"sealed".to_vec())));
+    assert_eq!(calls[1].2, Some((destination.id, sealed(1))));
+    assert_eq!(first.json["secret"], revealed(1));
+    assert_eq!(second.json["secret"], revealed(2));
+    let stored = h
+        .store
+        .destination(h.tenant, destination.id)
+        .await?
+        .ok_or("gone")?;
+    assert_eq!(
+        stored.config_enc,
+        sealed(2),
+        "the config the API revealed last"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rotation_waiting_behind_another_is_refused_during_its_overlap() -> TestResult {
+    let h = harness(true).await?;
+    let destination = h.destination(h.tenant, DestinationKind::Webhook).await?;
+    let id = destination.id.to_string();
+    let gate = h.kind.hold_next();
+    let first = tokio::spawn(rotate_with(h.app.clone(), Some(h.key.clone()), id.clone()));
+    tokio::time::timeout(PATIENCE, h.kind.wait_for_calls(1)).await?;
+    // From now on the kind sees a rotation in progress, as it would after the first one.
+    h.kind
+        .answer_with(Answer::Rotating("2025-11-25T16:00:00.000Z"));
+    let second = tokio::spawn(rotate_with(h.app.clone(), Some(h.key.clone()), id));
+    gate.notify_one();
+    let first = tokio::time::timeout(PATIENCE, first).await???;
+    let second = tokio::time::timeout(PATIENCE, second).await???;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json);
+    assert_eq!(second.status, StatusCode::CONFLICT, "{:?}", second.json);
+    let calls = h.kind.calls();
+    assert_eq!(calls[1].2, Some((destination.id, sealed(1))));
+    let stored = h
+        .store
+        .destination(h.tenant, destination.id)
+        .await?
+        .ok_or("gone")?;
+    assert_eq!(
+        stored.config_enc,
+        sealed(1),
+        "the config the API revealed last"
+    );
+    assert_eq!(first.json["secret"], revealed(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rotation_holds_only_its_own_destination() -> TestResult {
+    let h = harness(true).await?;
+    let held = h.destination(h.tenant, DestinationKind::Webhook).await?;
+    let other = h.destination(h.tenant, DestinationKind::Webhook).await?;
+    let gate = h.kind.hold_next();
+    let first = tokio::spawn(rotate_with(
+        h.app.clone(),
+        Some(h.key.clone()),
+        held.id.to_string(),
+    ));
+    tokio::time::timeout(PATIENCE, h.kind.wait_for_calls(1)).await?;
+    let reply = tokio::time::timeout(PATIENCE, h.rotate(other.id)).await??;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json);
+    gate.notify_one();
+    let first = tokio::time::timeout(PATIENCE, first).await???;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rotation_during_the_overlap_is_a_conflict_naming_its_end() -> TestResult {
+    let h = harness(true).await?;
+    let destination = h.destination(h.tenant, DestinationKind::Webhook).await?;
+    h.kind
+        .answer_with(Answer::Rotating("2025-11-25T16:00:00.000Z"));
+    let reply = h.rotate(destination.id).await?;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.json);
+    assert_eq!(reply.json["type"], "/conflict");
+    let detail = reply.json["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("2025-11-25T16:00:00.000Z"), "{detail}");
     let unchanged = h.store.destination(h.tenant, destination.id).await?;
     assert_eq!(unchanged.map(|d| d.config_enc), Some(b"sealed".to_vec()));
     Ok(())
