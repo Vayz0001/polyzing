@@ -1,0 +1,2137 @@
+# PolyZing connector API, hand-written (A §8). Served at GET /v1/openapi.yaml.
+#
+# Layout rule for `paths`: a path at two spaces, each method at four, and each operation's
+# x-polyzing-unit (the unit that builds it) and x-polyzing-milestone at six. polyzing-web's
+# openapi::operations reads them with a line reader, and a test sends a request to every
+# operation through the real router: it must never answer 404 or 405, and answers 501 naming
+# the unit until that unit builds it. Each milestone's acceptance allows no 501 on its paths.
+#
+# The polyzing.event/v1 and polyzing.alert/v1 payloads are JSON Schemas in
+# openapi/payloads.schema.json, which a test checks every event golden against. Relative refs
+# resolve against the published /v1/openapi.yaml to /v1/openapi/..., served by GET /v1/openapi/{file}.
+#
+# Examples are files under openapi/examples/, declared once in components.examples and owned by
+# the units named there. ./check compares each with its golden output byte for byte once the
+# owning unit has written it. Schemas whose description names a unit are filled by that unit when
+# it builds the endpoint; paths, methods and x-polyzing-* fields are frozen by U00b3.
+openapi: 3.1.0
+info:
+  title: PolyZing API
+  version: 0.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: |-
+    The connector API of a self-hosted PolyZing instance: push events in, get alerts out through
+    pull, server-sent events and signed webhooks, and manage rules, lists, mutes, schedules,
+    destinations, sources and keys. JSON throughout; errors are RFC 9457
+    `application/problem+json`; cursors are opaque. Actions are sub-paths such as
+    `/v1/destinations/{id}/verify`.
+
+    An endpoint not built yet answers 501 with a problem whose `unit` member names the unit that
+    builds it.
+
+    PolyZing is an independent open-source project, not affiliated with or endorsed by
+    Polymarket.
+security:
+  - apiKey: []
+  - session: []
+tags:
+  - name: ops
+    description: Liveness, readiness, metrics and this document.
+  - name: events
+    description: Connector ingest, event pull and explain.
+  - name: alerts
+    description: Alerts, transitions, deliveries and acknowledgement.
+  - name: stream
+    description: Server-sent events.
+  - name: rules
+    description: Rules, versions, validation, tests and dry runs.
+  - name: lists
+    description: Lists of wallets, markets, tokens and tags.
+  - name: mutes
+    description: Mutes and rule snoozes.
+  - name: schedules
+    description: Quiet-hours schedules.
+  - name: destinations
+    description: Discord and webhook destinations.
+  - name: tenant
+    description: Tenant settings.
+  - name: sources
+    description: Connector sources.
+  - name: keys
+    description: API keys.
+  - name: markets
+    description: The market catalogue.
+  - name: discord
+    description: Discord bot setup.
+paths:
+  /healthz:
+    get:
+      operationId: healthz
+      summary: 'Liveness'
+      description: 'No authentication.'
+      tags: [ops]
+      x-polyzing-unit: U11b
+      x-polyzing-milestone: 1
+      security: []
+      responses:
+        '200':
+          description: 'The process is alive.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /readyz:
+    get:
+      operationId: readyz
+      summary: 'Readiness: migrations done, writer accepting, needed source parts healthy'
+      description: 'No authentication.'
+      tags: [ops]
+      x-polyzing-unit: U11b
+      x-polyzing-milestone: 1
+      security: []
+      responses:
+        '200':
+          description: 'Ready. 503 with a problem while not.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /metrics:
+    get:
+      operationId: metrics
+      summary: 'Prometheus metrics, to loopback clients or an Owner session'
+      description: 'Loopback clients, or an Owner session.'
+      tags: [ops]
+      x-polyzing-unit: U11b
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '200':
+          description: 'Prometheus text exposition.'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/openapi.yaml:
+    get:
+      operationId: getOpenApi
+      summary: 'This document'
+      description: 'No authentication.'
+      tags: [ops]
+      x-polyzing-unit: U11b
+      x-polyzing-milestone: 1
+      security: []
+      responses:
+        '200':
+          description: 'The OpenAPI document.'
+          content:
+            application/yaml:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/openapi/{file}:
+    parameters:
+      - name: file
+        in: path
+        required: true
+        description: 'A path under docs/openapi/, which may span segments, such as examples/ping.json.'
+        schema:
+          type: string
+    get:
+      operationId: getOpenApiFile
+      summary: 'A schema or example this document refers to'
+      description: 'No authentication. Relative $ref and externalValue URLs resolve here.'
+      tags: [ops]
+      x-polyzing-unit: U11b
+      x-polyzing-milestone: 1
+      security: []
+      responses:
+        '200':
+          description: 'The file.'
+          content:
+            application/json:
+              schema: {}
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/events:
+    post:
+      operationId: ingestEvents
+      summary: 'Ingest 1 to 100 connector events'
+      description: 'Scope: events:write.'
+      tags: [events]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IngestRequest'
+            examples:
+              event_in_minimal:
+                $ref: '#/components/examples/event_in_minimal'
+              event_in_full:
+                $ref: '#/components/examples/event_in_full'
+              event_in_batch:
+                summary: 'A batch body: 1 to 100 events under events.'
+                value:
+                  events:
+                    - kind: app.deploy
+                      title: Deployed
+                    - kind: ci.build-failed
+                      title: Build 42 failed
+                      dedup_key: build-42
+                      severity: error
+      responses:
+        '200':
+          description: 'A batch body: one result per event, in request order. A bare event that is a duplicate also answers 200.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/IngestResults'
+                  - $ref: '#/components/schemas/IngestResult'
+        '201':
+          description: 'A bare event was created.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestResult'
+        '409':
+          description: 'A bare event reused a dedup_key with different content.'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                problem_conflict:
+                  $ref: '#/components/examples/problem_conflict'
+        default:
+          $ref: '#/components/responses/Problem'
+    get:
+      operationId: listEvents
+      summary: 'Pull the tenant''s connector and system events after a cursor'
+      description: 'Scope: events:read.'
+      tags: [events]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      parameters:
+        - $ref: '#/components/parameters/after'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/kinds'
+        - $ref: '#/components/parameters/sources'
+      responses:
+        '200':
+          description: 'Events in commit order. Each element of the page is an EventPayload; the examples show one element of each type.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventPage'
+              examples:
+                event_out_trade_leg:
+                  $ref: '#/components/examples/event_out_trade_leg'
+                event_out_trade_leg_provisional:
+                  $ref: '#/components/examples/event_out_trade_leg_provisional'
+                event_out_position_changed:
+                  $ref: '#/components/examples/event_out_position_changed'
+                event_out_market_listed:
+                  $ref: '#/components/examples/event_out_market_listed'
+                event_out_market_lifecycle:
+                  $ref: '#/components/examples/event_out_market_lifecycle'
+                event_out_signal_edge:
+                  $ref: '#/components/examples/event_out_signal_edge'
+                event_out_connector:
+                  $ref: '#/components/examples/event_out_connector'
+                event_out_system:
+                  $ref: '#/components/examples/event_out_system'
+                event_out_retraction:
+                  $ref: '#/components/examples/event_out_retraction'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/sources:
+    get:
+      operationId: listSources
+      summary: 'Connector sources'
+      description: 'Owner session only; API keys are refused.'
+      tags: [sources]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '200':
+          description: 'The sources.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createSource
+      summary: 'Create a connector source'
+      description: 'Owner session only; API keys are refused.'
+      tags: [sources]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceBody'
+      responses:
+        '201':
+          description: 'The source.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/sources/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: getSource
+      summary: 'One source'
+      description: 'Owner session only; API keys are refused.'
+      tags: [sources]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '200':
+          description: 'The source.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      operationId: updateSource
+      summary: 'Rename or pause a source'
+      description: 'Owner session only; API keys are refused.'
+      tags: [sources]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourcePatch'
+      responses:
+        '200':
+          description: 'The source.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      operationId: deleteSource
+      summary: 'Delete a source; its keys stop working'
+      description: 'Owner session only; API keys are refused.'
+      tags: [sources]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '204':
+          description: 'Deleted.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/sources/{id}/test-event:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: sendTestEvent
+      summary: 'Ingest a `<source>.test` event through the normal path'
+      description: 'Owner session only; API keys are refused.'
+      tags: [sources]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '201':
+          description: 'The test event''s outcome.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestResult'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/keys:
+    get:
+      operationId: listKeys
+      summary: 'API keys, without secrets'
+      description: 'Owner session only; API keys are refused.'
+      tags: [keys]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '200':
+          description: 'The keys.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createKey
+      summary: 'Create an API key; `events:write` needs a source'
+      description: 'Owner session only; API keys are refused.'
+      tags: [keys]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiKeyBody'
+      responses:
+        '201':
+          description: 'The key, shown once.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedApiKey'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/keys/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    delete:
+      operationId: revokeKey
+      summary: 'Revoke a key'
+      description: 'Owner session only; API keys are refused.'
+      tags: [keys]
+      x-polyzing-unit: U14
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '204':
+          description: 'Revoked.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/alerts:
+    get:
+      operationId: listAlerts
+      summary: 'Pull alerts after a cursor'
+      description: 'Scope: alerts:read.'
+      tags: [alerts]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      parameters:
+        - $ref: '#/components/parameters/after'
+        - $ref: '#/components/parameters/rule'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: 'Alerts in commit order.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertPage'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/alerts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: getAlert
+      summary: 'One alert'
+      description: 'Scope: alerts:read.'
+      tags: [alerts]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The alert.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Alert'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/alerts/{id}/transitions:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: listAlertTransitions
+      summary: 'An alert''s transitions with their facts'
+      description: 'Scope: alerts:read.'
+      tags: [alerts]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The transitions, oldest first.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitionList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/alerts/{id}/deliveries:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: listAlertDeliveries
+      summary: 'An alert''s delivery log'
+      description: 'Scope: alerts:read.'
+      tags: [alerts]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'One row per destination and transition, with status and reason.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/alerts/{id}/ack:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: acknowledgeAlert
+      summary: 'Acknowledge a system alert or a flood trip'
+      description: 'Scope: alerts:read.'
+      tags: [alerts]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Acknowledged; acknowledging twice keeps the first time.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/stream:
+    get:
+      operationId: stream
+      summary: 'Server-sent events of committed alert transitions and events'
+      description: 'Scope: events:read and/or alerts:read, per topic.'
+      tags: [stream]
+      x-polyzing-unit: U18
+      x-polyzing-milestone: 1
+      parameters:
+        - $ref: '#/components/parameters/topics'
+        - $ref: '#/components/parameters/kinds'
+        - $ref: '#/components/parameters/sources'
+        - $ref: '#/components/parameters/rules'
+        - $ref: '#/components/parameters/min_severity'
+        - $ref: '#/components/parameters/after'
+      responses:
+        '200':
+          description: 'An SSE stream; each `id:` is an opaque cursor for `Last-Event-ID`. The data of an event frame is an EventPayload, of an alert frame an AlertPayload; the examples show the data of one event frame of each type.'
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              examples:
+                event_out_trade_leg:
+                  $ref: '#/components/examples/event_out_trade_leg'
+                event_out_trade_leg_provisional:
+                  $ref: '#/components/examples/event_out_trade_leg_provisional'
+                event_out_position_changed:
+                  $ref: '#/components/examples/event_out_position_changed'
+                event_out_market_listed:
+                  $ref: '#/components/examples/event_out_market_listed'
+                event_out_market_lifecycle:
+                  $ref: '#/components/examples/event_out_market_lifecycle'
+                event_out_signal_edge:
+                  $ref: '#/components/examples/event_out_signal_edge'
+                event_out_connector:
+                  $ref: '#/components/examples/event_out_connector'
+                event_out_system:
+                  $ref: '#/components/examples/event_out_system'
+                event_out_retraction:
+                  $ref: '#/components/examples/event_out_retraction'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules:
+    get:
+      operationId: listRules
+      summary: 'The tenant''s rules'
+      description: 'Scope: rules:read.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The rules.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createRule
+      summary: 'Create a rule; absent `routes` take the `auto_route` destinations'
+      description: 'Scope: rules:write.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rule'
+            examples:
+              rule_big_trades:
+                $ref: '#/components/examples/rule_big_trades'
+              rule_bid_wall:
+                $ref: '#/components/examples/rule_bid_wall'
+              rule_app_warnings:
+                $ref: '#/components/examples/rule_app_warnings'
+      responses:
+        '201':
+          description: 'Saved; returns after activation, or after 2 s with `saved_revision` and `active_revision`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SavedRule'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules/validate:
+    post:
+      operationId: validateRule
+      summary: 'Validate a rule: its summary, or errors with JSON pointers'
+      description: 'Scope: rules:read.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rule'
+            examples:
+              rule_big_trades:
+                $ref: '#/components/examples/rule_big_trades'
+              rule_bid_wall:
+                $ref: '#/components/examples/rule_bid_wall'
+              rule_app_warnings:
+                $ref: '#/components/examples/rule_app_warnings'
+      responses:
+        '200':
+          description: 'The rule is valid; its summary.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleValidation'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: getRule
+      summary: 'One rule at its current version'
+      description: 'Scope: rules:read.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The rule.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoredRule'
+        default:
+          $ref: '#/components/responses/Problem'
+    put:
+      operationId: saveRule
+      summary: 'Save a rule''s next immutable version'
+      description: 'Scope: rules:write.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rule'
+            examples:
+              rule_big_trades:
+                $ref: '#/components/examples/rule_big_trades'
+              rule_bid_wall:
+                $ref: '#/components/examples/rule_bid_wall'
+              rule_app_warnings:
+                $ref: '#/components/examples/rule_app_warnings'
+      responses:
+        '200':
+          description: 'Saved; returns after activation, or after 2 s with `saved_revision` and `active_revision`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SavedRule'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      operationId: deleteRule
+      summary: 'Delete a rule; the built-in system rule cannot be deleted'
+      description: 'Scope: rules:write.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Deleted.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules/{id}/status:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: setRuleStatus
+      summary: 'Pause, resume, shadow or promote a rule; promoting keeps the version'
+      description: 'Scope: rules:write.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleStatusChange'
+      responses:
+        '200':
+          description: 'The new status.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoredRule'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules/{id}/versions:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: listRuleVersions
+      summary: 'A rule''s immutable versions'
+      description: 'Scope: rules:read.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The versions, oldest first.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleVersionList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules/{id}/test:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: testRule
+      summary: 'Fire a synthetic TEST alert through the rule''s real routes'
+      description: 'Scope: rules:write.'
+      tags: [rules]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '201':
+          description: 'The test alert.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleTestResult'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/lists:
+    get:
+      operationId: listLists
+      summary: 'The tenant''s lists with their members'
+      description: 'Scope: rules:read.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The lists.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createList
+      summary: 'Create a list of wallets, markets, tokens or tags'
+      description: 'Scope: rules:write.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListBody'
+      responses:
+        '201':
+          description: 'The list.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/lists/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: getList
+      summary: 'One list with its members'
+      description: 'Scope: rules:read.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The list.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List'
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      operationId: renameList
+      summary: 'Rename a list; its kind never changes'
+      description: 'Scope: rules:write.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListBody'
+      responses:
+        '200':
+          description: 'The list.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      operationId: deleteList
+      summary: 'Delete a list no rule references'
+      description: 'Scope: rules:write.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Deleted.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/lists/{id}/members:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: addListMembers
+      summary: 'Follow: add members, with optional labels'
+      description: 'Scope: rules:write.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListMembers'
+      responses:
+        '200':
+          description: 'The list.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/lists/{id}/members/{member}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+      - name: member
+        in: path
+        required: true
+        description: 'A wallet (0x...), condition id, token id or tag slug.'
+        schema:
+          type: string
+    delete:
+      operationId: removeListMember
+      summary: 'Unfollow: remove one member'
+      description: 'Scope: rules:write.'
+      tags: [lists]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Removed, or was not a member.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/mutes:
+    get:
+      operationId: listMutes
+      summary: 'The tenant''s mutes that have not expired'
+      description: 'Scope: rules:read.'
+      tags: [mutes]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The mutes.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MuteList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createMute
+      summary: 'Mute a subject on Human routes or one destination; rule snooze is a rule mute on `human`'
+      description: 'Scope: rules:write.'
+      tags: [mutes]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MuteBody'
+      responses:
+        '201':
+          description: 'The mute.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mute'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/mutes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    delete:
+      operationId: deleteMute
+      summary: 'Delete a mute'
+      description: 'Scope: rules:write.'
+      tags: [mutes]
+      x-polyzing-unit: U21a
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Deleted.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/destinations:
+    get:
+      operationId: listDestinations
+      summary: 'The tenant''s destinations, secrets masked'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The destinations.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DestinationList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createDestination
+      summary: 'Create a destination of a kind built in this process'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DestinationBody'
+      responses:
+        '201':
+          description: 'The destination; a webhook''s signing secret is shown here once.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/destinations/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: getDestination
+      summary: 'One destination, secrets masked'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The destination.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      operationId: updateDestination
+      summary: 'Change name, class, `auto_route`, digest cadence, default format, quiet schedule, status or config'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DestinationPatch'
+      responses:
+        '200':
+          description: 'The destination.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      operationId: deleteDestination
+      summary: 'Delete a destination; its delivery log stays'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Deleted.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/destinations/{id}/verify:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: verifyDestination
+      summary: 'Send a test message: a signed `ping` for a webhook'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'What the receiver did.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyResult'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/destinations/{id}/replay:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: replayDestination
+      summary: 'Re-queue rows skipped because the destination changed'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'How many rows were re-queued.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayResult'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/destinations/{id}/rotate-secret:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    post:
+      operationId: rotateDestinationSecret
+      summary: 'Rotate a webhook''s signing secret; both sign for 24 h'
+      description: 'Scope: destinations:manage.'
+      tags: [destinations]
+      x-polyzing-unit: U16
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The new secret, shown once.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RotatedSecret'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/tenant:
+    get:
+      operationId: getTenant
+      summary: 'Tenant settings: ops destination and default quiet schedule'
+      description: 'Owner session only; API keys are refused.'
+      tags: [tenant]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      responses:
+        '200':
+          description: 'The settings.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantSettings'
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      operationId: updateTenant
+      summary: 'Change tenant settings'
+      description: 'Owner session only; API keys are refused.'
+      tags: [tenant]
+      x-polyzing-unit: U21c
+      x-polyzing-milestone: 1
+      security:
+        - session: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantSettingsPatch'
+      responses:
+        '200':
+          description: 'The settings.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantSettings'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/schedules:
+    get:
+      operationId: listSchedules
+      summary: 'The tenant''s quiet-hours schedules'
+      description: 'Scope: rules:read.'
+      tags: [schedules]
+      x-polyzing-unit: U23
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The schedules.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createSchedule
+      summary: 'Create a quiet-hours schedule'
+      description: 'Scope: rules:write.'
+      tags: [schedules]
+      x-polyzing-unit: U23
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleBody'
+      responses:
+        '201':
+          description: 'The schedule.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Schedule'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/schedules/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: getSchedule
+      summary: 'One schedule'
+      description: 'Scope: rules:read.'
+      tags: [schedules]
+      x-polyzing-unit: U23
+      x-polyzing-milestone: 1
+      responses:
+        '200':
+          description: 'The schedule.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Schedule'
+        default:
+          $ref: '#/components/responses/Problem'
+    put:
+      operationId: replaceSchedule
+      summary: 'Replace a schedule'
+      description: 'Scope: rules:write.'
+      tags: [schedules]
+      x-polyzing-unit: U23
+      x-polyzing-milestone: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleBody'
+      responses:
+        '200':
+          description: 'The schedule.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Schedule'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      operationId: deleteSchedule
+      summary: 'Delete a schedule nothing uses'
+      description: 'Scope: rules:write.'
+      tags: [schedules]
+      x-polyzing-unit: U23
+      x-polyzing-milestone: 1
+      responses:
+        '204':
+          description: 'Deleted.'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/rules/dry-run:
+    post:
+      operationId: dryRunRule
+      summary: 'Run a rule over stored events and legs, with its coverage'
+      description: 'Scope: rules:read.'
+      tags: [rules]
+      x-polyzing-unit: U48
+      x-polyzing-milestone: 2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DryRunRequest'
+      responses:
+        '200':
+          description: 'Matches, estimated fires per day and the first 20 rendered.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DryRunResult'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/events/{id}/explain:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 'The object''s prefixed id.'
+        schema:
+          type: string
+    get:
+      operationId: explainEvent
+      summary: 'The recorded decision for an event and rule, or a labelled simulation'
+      description: 'Scope: rules:read (delivery detail also needs alerts:read).'
+      tags: [events]
+      x-polyzing-unit: U48
+      x-polyzing-milestone: 2
+      parameters:
+        - $ref: '#/components/parameters/rule'
+      responses:
+        '200':
+          description: 'The explanation.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Explanation'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/discord/bot:
+    get:
+      operationId: getDiscordBot
+      summary: 'Whether the Discord bot is configured, and its invite URL'
+      description: 'Scope: destinations:manage.'
+      tags: [discord]
+      x-polyzing-unit: U17b
+      x-polyzing-milestone: 2
+      responses:
+        '200':
+          description: 'The bot status.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscordBotStatus'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/discord/guilds:
+    get:
+      operationId: listDiscordGuilds
+      summary: 'Guilds the bot is in that the tenant owns'
+      description: 'Scope: destinations:manage.'
+      tags: [discord]
+      x-polyzing-unit: U17b
+      x-polyzing-milestone: 2
+      responses:
+        '200':
+          description: 'The guilds.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscordGuildList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/discord/guilds/{guild}/channels:
+    parameters:
+      - name: guild
+        in: path
+        required: true
+        description: 'A Discord guild id.'
+        schema:
+          type: string
+    get:
+      operationId: listDiscordChannels
+      summary: 'Text channels of a guild the bot can post in'
+      description: 'Scope: destinations:manage.'
+      tags: [discord]
+      x-polyzing-unit: U17b
+      x-polyzing-milestone: 2
+      responses:
+        '200':
+          description: 'The channels.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscordChannelList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/discord/guilds/{guild}/roles:
+    parameters:
+      - name: guild
+        in: path
+        required: true
+        description: 'A Discord guild id.'
+        schema:
+          type: string
+    get:
+      operationId: listDiscordRoles
+      summary: 'Mentionable roles of a guild'
+      description: 'Scope: destinations:manage.'
+      tags: [discord]
+      x-polyzing-unit: U17b
+      x-polyzing-milestone: 2
+      responses:
+        '200':
+          description: 'The roles.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscordRoleList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/markets:
+    get:
+      operationId: searchMarkets
+      summary: 'Search the market catalogue'
+      description: 'Any session or API key.'
+      tags: [markets]
+      x-polyzing-unit: U37
+      x-polyzing-milestone: 2
+      parameters:
+        - $ref: '#/components/parameters/q'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: 'Markets, best match first.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketList'
+        default:
+          $ref: '#/components/responses/Problem'
+webhooks:
+  alert:
+    post:
+      operationId: alertWebhook
+      summary: An alert transition, `polyzing.alert/v1` (A §7.5)
+      description: |-
+        Sent to webhook destinations as Standard Webhooks v1: `webhook-id` is the delivery id
+        and stays the same on every retry, `webhook-timestamp` is Unix seconds, and
+        `webhook-signature` is `v1,<base64 HMAC-SHA256(secret, id.timestamp.body)>`, with two
+        signatures for 24 h after a rotation. Machine payloads always carry the full `facts`;
+        `event` appears only when the route sets `include_event`.
+      parameters:
+        - $ref: '#/components/parameters/webhook-id'
+        - $ref: '#/components/parameters/webhook-timestamp'
+        - $ref: '#/components/parameters/webhook-signature'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AlertPayload'
+            examples:
+              alert_fired_trade:
+                $ref: '#/components/examples/alert_fired_trade'
+              alert_fired_position_changed:
+                $ref: '#/components/examples/alert_fired_position_changed'
+              alert_fired_book_price_move:
+                $ref: '#/components/examples/alert_fired_book_price_move'
+              alert_fired_book_depth_change:
+                $ref: '#/components/examples/alert_fired_book_depth_change'
+              alert_fired_market_created:
+                $ref: '#/components/examples/alert_fired_market_created'
+              alert_fired_market_resolution:
+                $ref: '#/components/examples/alert_fired_market_resolution'
+              alert_fired_connector:
+                $ref: '#/components/examples/alert_fired_connector'
+              alert_fired_system:
+                $ref: '#/components/examples/alert_fired_system'
+              alert_updated_trade:
+                $ref: '#/components/examples/alert_updated_trade'
+              alert_cleared_book_price_move:
+                $ref: '#/components/examples/alert_cleared_book_price_move'
+              alert_retracted_trade:
+                $ref: '#/components/examples/alert_retracted_trade'
+      responses:
+        '2XX':
+          description: Accepted. Any other status, a timeout or a network error is retried (A §7.3).
+  ping:
+    post:
+      operationId: pingWebhook
+      summary: The signed `ping` that `POST /v1/destinations/{id}/verify` sends
+      parameters:
+        - $ref: '#/components/parameters/webhook-id'
+        - $ref: '#/components/parameters/webhook-timestamp'
+        - $ref: '#/components/parameters/webhook-signature'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Ping'
+            examples:
+              ping:
+                $ref: '#/components/examples/ping'
+      responses:
+        '2XX':
+          description: The destination is verified.
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: pzk_<key_id>_<secret>
+      description: |-
+        An API key, `Authorization: Bearer pzk_...`, checked before the body is read. Scopes:
+        events:write, events:read, alerts:read, rules:read, rules:write, destinations:manage
+        (A §8.3). Keys never go in URLs.
+    session:
+      type: apiKey
+      in: cookie
+      name: __Host-pz_session
+      description: |-
+        The Owner's web session. Every request other than GET also needs the session's CSRF
+        token and a same-origin `Origin` (A §9).
+  parameters:
+    after:
+      name: after
+      in: query
+      description: An opaque cursor; rows after it are returned.
+      schema:
+        type: string
+    limit:
+      name: limit
+      in: query
+      description: The most rows to return.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+    kinds:
+      name: kinds
+      in: query
+      description: Comma-separated event kinds, exact or with a trailing `*`.
+      schema:
+        type: string
+    sources:
+      name: sources
+      in: query
+      description: Comma-separated source ids.
+      schema:
+        type: string
+    rule:
+      name: rule
+      in: query
+      description: A rule id.
+      schema:
+        type: string
+    rules:
+      name: rules
+      in: query
+      description: Comma-separated rule ids.
+      schema:
+        type: string
+    topics:
+      name: topics
+      in: query
+      description: Comma-separated topics, `alerts` and `events`; each needs its read scope.
+      schema:
+        type: string
+    min_severity:
+      name: min_severity
+      in: query
+      description: The lowest severity to include.
+      schema:
+        $ref: '#/components/schemas/Severity'
+    q:
+      name: q
+      in: query
+      required: true
+      description: Search text, 1 to 100 characters.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+    webhook-id:
+      name: webhook-id
+      in: header
+      required: true
+      description: The delivery id; the same on every retry, so receivers can drop duplicates.
+      schema:
+        type: string
+    webhook-timestamp:
+      name: webhook-timestamp
+      in: header
+      required: true
+      description: Unix seconds when this attempt was signed.
+      schema:
+        type: string
+    webhook-signature:
+      name: webhook-signature
+      in: header
+      required: true
+      description: Space-separated `v1,<base64 signature>` values.
+      schema:
+        type: string
+  responses:
+    Problem:
+      description: An RFC 9457 problem (A §8.4).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            problem_unauthenticated:
+              $ref: '#/components/examples/problem_unauthenticated'
+            problem_forbidden_scope:
+              $ref: '#/components/examples/problem_forbidden_scope'
+            problem_limit_exceeded:
+              $ref: '#/components/examples/problem_limit_exceeded'
+            problem_tenant_suspended:
+              $ref: '#/components/examples/problem_tenant_suspended'
+            problem_validation:
+              $ref: '#/components/examples/problem_validation'
+            problem_conflict:
+              $ref: '#/components/examples/problem_conflict'
+            problem_payload_too_large:
+              $ref: '#/components/examples/problem_payload_too_large'
+            problem_rate_limited:
+              $ref: '#/components/examples/problem_rate_limited'
+            problem_unavailable:
+              $ref: '#/components/examples/problem_unavailable'
+    NotImplemented:
+      description: The endpoint is not built yet; `unit` names the unit that builds it.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Not Implemented
+            status: 501
+            detail: This endpoint is not built yet; unit U14 builds it.
+            unit: U14
+  examples:
+    event_in_minimal:
+      summary: 'The smallest valid event. Owned by U05.'
+      externalValue: openapi/examples/event_in_minimal.json
+    event_in_full:
+      summary: 'An event with every optional field. Owned by U05.'
+      externalValue: openapi/examples/event_in_full.json
+    event_out_trade_leg:
+      summary: 'A chain trade leg, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_trade_leg.json
+    event_out_trade_leg_provisional:
+      summary: 'A provisional trade leg from the Data API failover, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_trade_leg_provisional.json
+    event_out_position_changed:
+      summary: 'A followed wallet''s position change, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_position_changed.json
+    event_out_market_listed:
+      summary: 'A new market, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_market_listed.json
+    event_out_market_lifecycle:
+      summary: 'A market lifecycle stage, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_market_lifecycle.json
+    event_out_signal_edge:
+      summary: 'A detector edge, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_signal_edge.json
+    event_out_connector:
+      summary: 'A connector event, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_connector.json
+    event_out_system:
+      summary: 'A system event, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_system.json
+    event_out_retraction:
+      summary: 'A retraction, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_retraction.json
+    rule_big_trades:
+      summary: 'Taker trades over $50k in one market (A §6.2). Owned by U07.'
+      externalValue: openapi/examples/rule_big_trades.json
+    rule_bid_wall:
+      summary: 'Bid wall building (A §6.2). Owned by U07.'
+      externalValue: openapi/examples/rule_bid_wall.json
+    rule_app_warnings:
+      summary: 'App warnings from production (A §6.2). Owned by U07.'
+      externalValue: openapi/examples/rule_app_warnings.json
+    facts_trade:
+      summary: 'Facts of a trade alert. Owned by U07.'
+      externalValue: openapi/examples/facts_trade.json
+    facts_position_changed:
+      summary: 'Facts of a position alert. Owned by U07.'
+      externalValue: openapi/examples/facts_position_changed.json
+    facts_book_price_move:
+      summary: 'Facts of a price-move alert. Owned by U07.'
+      externalValue: openapi/examples/facts_book_price_move.json
+    facts_book_depth_change:
+      summary: 'Facts of a depth-change alert. Owned by U07.'
+      externalValue: openapi/examples/facts_book_depth_change.json
+    facts_market_created:
+      summary: 'Facts of a new-market alert. Owned by U07.'
+      externalValue: openapi/examples/facts_market_created.json
+    facts_market_resolution:
+      summary: 'Facts of a resolution alert. Owned by U07.'
+      externalValue: openapi/examples/facts_market_resolution.json
+    facts_connector:
+      summary: 'Facts of a connector alert. Owned by U07.'
+      externalValue: openapi/examples/facts_connector.json
+    facts_system:
+      summary: 'Facts of a system alert. Owned by U07.'
+      externalValue: openapi/examples/facts_system.json
+    alert_fired_trade:
+      summary: 'alert.fired, trade. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_trade.json
+    alert_fired_position_changed:
+      summary: 'alert.fired, position.changed. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_position_changed.json
+    alert_fired_book_price_move:
+      summary: 'alert.fired, book.price_move. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_book_price_move.json
+    alert_fired_book_depth_change:
+      summary: 'alert.fired, book.depth_change. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_book_depth_change.json
+    alert_fired_market_created:
+      summary: 'alert.fired, market.created. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_market_created.json
+    alert_fired_market_resolution:
+      summary: 'alert.fired, market.resolution. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_market_resolution.json
+    alert_fired_connector:
+      summary: 'alert.fired, connector. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_connector.json
+    alert_fired_system:
+      summary: 'alert.fired, system. Owned by U15a.'
+      externalValue: openapi/examples/alert_fired_system.json
+    alert_updated_trade:
+      summary: 'alert.updated, a late fill. Owned by U15a.'
+      externalValue: openapi/examples/alert_updated_trade.json
+    alert_cleared_book_price_move:
+      summary: 'alert.cleared, a detector edge. Owned by U15a.'
+      externalValue: openapi/examples/alert_cleared_book_price_move.json
+    alert_retracted_trade:
+      summary: 'alert.retracted, a reorg. Owned by U15a.'
+      externalValue: openapi/examples/alert_retracted_trade.json
+    ping:
+      summary: 'The signed ping that verify sends. Owned by U16.'
+      externalValue: openapi/examples/ping.json
+    problem_unauthenticated:
+      summary: '401 /unauthenticated. Owned by U14.'
+      externalValue: openapi/examples/problem_unauthenticated.json
+    problem_forbidden_scope:
+      summary: '403 /forbidden-scope. Owned by U14.'
+      externalValue: openapi/examples/problem_forbidden_scope.json
+    problem_limit_exceeded:
+      summary: '403 /limit-exceeded. Owned by U14.'
+      externalValue: openapi/examples/problem_limit_exceeded.json
+    problem_tenant_suspended:
+      summary: '403 /tenant-suspended. Owned by U14.'
+      externalValue: openapi/examples/problem_tenant_suspended.json
+    problem_validation:
+      summary: '422 /validation. Owned by U14.'
+      externalValue: openapi/examples/problem_validation.json
+    problem_conflict:
+      summary: '409 /conflict. Owned by U14.'
+      externalValue: openapi/examples/problem_conflict.json
+    problem_payload_too_large:
+      summary: '413 /payload-too-large. Owned by U14.'
+      externalValue: openapi/examples/problem_payload_too_large.json
+    problem_rate_limited:
+      summary: '429 /rate-limited. Owned by U14.'
+      externalValue: openapi/examples/problem_rate_limited.json
+    problem_unavailable:
+      summary: '503 /unavailable. Owned by U14.'
+      externalValue: openapi/examples/problem_unavailable.json
+  schemas:
+    Rule:
+      $ref: openapi/rule.schema.json
+    Severity:
+      type: string
+      enum: [info, warn, error, critical]
+    Problem:
+      type: object
+      description: |-
+        RFC 9457 problem details. Types (A §8.4): /unauthenticated 401, /forbidden-scope 403,
+        /limit-exceeded 403 with `kind` and `max`, /tenant-suspended 403, /validation 422 with
+        `errors`, /conflict 409, /payload-too-large 413, /rate-limited 429, /unavailable 503.
+        An endpoint not built yet answers `about:blank` 501 with `unit`.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        errors:
+          type: array
+          description: Validation errors, one per JSON pointer.
+          items:
+            type: object
+            required: [pointer, detail]
+            properties:
+              pointer:
+                type: string
+              detail:
+                type: string
+        kind:
+          type: string
+          description: The limit that was reached (/limit-exceeded).
+        max:
+          type: integer
+          description: That limit's value (/limit-exceeded).
+        unit:
+          type: string
+          description: The unit that builds the endpoint (501 only).
+    ConnectorEventIn:
+      type: object
+      description: |-
+        A connector event as sent (A §4). Unknown fields are rejected. `source` comes from the
+        API key, never from the body.
+      additionalProperties: false
+      required: [kind, title]
+      properties:
+        kind:
+          type: string
+          description: Dotted, from `[a-z0-9_.-]`, at most 64 characters, such as `app.deploy`.
+          maxLength: 64
+        title:
+          type: string
+          maxLength: 200
+        dedup_key:
+          type: string
+          description: 1 to 128 characters; without one the event is never deduplicated.
+          minLength: 1
+          maxLength: 128
+        severity:
+          $ref: '#/components/schemas/Severity'
+        occurred_at:
+          type: string
+          format: date-time
+          description: RFC 3339; defaults to the receive time.
+        body:
+          type: string
+          maxLength: 2000
+        subject:
+          type: object
+          additionalProperties: false
+          properties:
+            market:
+              type: object
+              additionalProperties: false
+              properties:
+                condition_id:
+                  type: string
+                token_id:
+                  type: string
+            wallet:
+              type: string
+            url:
+              type: string
+              format: uri
+              description: https only.
+        tags:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            maxLength: 32
+        amounts:
+          type: object
+          description: At most 8 decimal strings, named `[a-z0-9_]{1,32}`.
+          maxProperties: 8
+          propertyNames:
+            pattern: '^[a-z0-9_]{1,32}$'
+          additionalProperties:
+            type: string
+        data:
+          type: object
+          description: At most 4 KiB, forwarded with `include_event` and never matched in v1.
+    IngestRequest:
+      description: One bare event, or a batch of 1 to 100 under `events`; 256 KiB at most.
+      oneOf:
+        - $ref: '#/components/schemas/ConnectorEventIn'
+        - type: object
+          additionalProperties: false
+          required: [events]
+          properties:
+            events:
+              type: array
+              minItems: 1
+              maxItems: 100
+              items:
+                $ref: '#/components/schemas/ConnectorEventIn'
+    IngestResult:
+      type: object
+      required: [dedup_key, status, id]
+      properties:
+        dedup_key:
+          type: [string, 'null']
+        status:
+          type: string
+          enum: [created, duplicate, conflict]
+        id:
+          type: string
+          description: The created event's id, or the retained event's for a duplicate or conflict.
+    IngestResults:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/IngestResult'
+    EventPayload:
+      $ref: openapi/payloads.schema.json#/$defs/event
+      description: |-
+        `polyzing.event/v1`: one stored event as pull, SSE and `include_event` return it (U05's
+        `event_v1`). Examples: the event_out_* entries of components.examples.
+    AlertPayload:
+      $ref: openapi/payloads.schema.json#/$defs/alert
+      description: |-
+        `polyzing.alert/v1`: one alert transition (A §7.5, U05's `alert_v1`). `facts` is defined
+        per trigger kind by the catalog (U07); `event` is an EventPayload, present only when the
+        route sets `include_event`.
+    Facts:
+      type: object
+      description: |-
+        The facts of one trigger kind (U07's catalog); see the facts examples: trade,
+        position.changed, book.price_move, book.depth_change, market.created,
+        market.resolution, connector and system.
+    Ping:
+      type: object
+      description: The verify ping, defined by U16.
+      required: [type]
+      properties:
+        type:
+          type: string
+          const: ping
+    EventPage:
+      type: object
+      description: Defined by U18 when it builds the endpoint.
+    AlertPage:
+      type: object
+      description: Defined by U18 when it builds the endpoint.
+    Alert:
+      type: object
+      description: Defined by U18 when it builds the endpoint.
+    TransitionList:
+      type: object
+      description: Defined by U18 when it builds the endpoint.
+    DeliveryList:
+      type: object
+      description: Defined by U18 when it builds the endpoint.
+    Explanation:
+      type: object
+      description: Defined by U48 when it builds the endpoint.
+    DryRunRequest:
+      type: object
+      description: Defined by U48 when it builds the endpoint.
+    DryRunResult:
+      type: object
+      description: Defined by U48 when it builds the endpoint.
+    RuleList:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    SavedRule:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    RuleValidation:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    StoredRule:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    RuleStatusChange:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    RuleVersionList:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    RuleTestResult:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    ListList:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    ListBody:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    List:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    ListMembers:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    MuteList:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    MuteBody:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    Mute:
+      type: object
+      description: Defined by U21a when it builds the endpoint.
+    ScheduleList:
+      type: object
+      description: Defined by U23 when it builds the endpoint.
+    ScheduleBody:
+      type: object
+      description: Defined by U23 when it builds the endpoint.
+    Schedule:
+      type: object
+      description: Defined by U23 when it builds the endpoint.
+    DestinationList:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    DestinationBody:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    Destination:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    DestinationPatch:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    VerifyResult:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    ReplayResult:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    TenantSettings:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    TenantSettingsPatch:
+      type: object
+      description: Defined by U21c when it builds the endpoint.
+    RotatedSecret:
+      type: object
+      description: Defined by U16 when it builds the endpoint.
+    SourceList:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    SourceBody:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    Source:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    SourcePatch:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    ApiKeyList:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    ApiKeyBody:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    CreatedApiKey:
+      type: object
+      description: Defined by U14 when it builds the endpoint.
+    MarketList:
+      type: object
+      description: Defined by U37 when it builds the endpoint.
+    DiscordBotStatus:
+      type: object
+      description: Defined by U17b when it builds the endpoint.
+    DiscordGuildList:
+      type: object
+      description: Defined by U17b when it builds the endpoint.
+    DiscordChannelList:
+      type: object
+      description: Defined by U17b when it builds the endpoint.
+    DiscordRoleList:
+      type: object
+      description: Defined by U17b when it builds the endpoint.
