@@ -1,1 +1,24 @@
-{"stub":"U15a"}
+{
+  "alert_id": "alr_a6c28b74013983d3a1ac075ed90001fe",
+  "facts": {
+    "edge": "crossed",
+    "incident": 1,
+    "move": "0.060000",
+    "price": "0.420000",
+    "reference_price": "0.480000",
+    "token": "71291600040229971300002528024956868756719167029433602173313100742126907268509",
+    "window": "1m"
+  },
+  "rule": {
+    "id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "version": 3
+  },
+  "schema": "polyzing.alert/v1",
+  "severity": "warn",
+  "transition": {
+    "at": "2025-11-30T12:00:01.000Z",
+    "id": "trn_1c0d9db8b33e8fbeb15fcc93ddc8a151",
+    "n": 1
+  },
+  "type": "alert.fired"
+}

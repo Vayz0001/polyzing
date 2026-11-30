@@ -1,1 +1,25 @@
-{"stub":"U15a"}
+{
+  "alert_id": "alr_ea0cbc8ce29a86b3b54eed08c061b9eb",
+  "facts": {
+    "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "market_end_date": "2025-12-02T00:00:00.000Z",
+    "market_neg_risk": null,
+    "market_question": "Will it rain in Lisbon on 1 December?",
+    "market_tags": [
+      "weather",
+      "europe"
+    ]
+  },
+  "rule": {
+    "id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "version": 3
+  },
+  "schema": "polyzing.alert/v1",
+  "severity": "info",
+  "transition": {
+    "at": "2025-11-30T12:00:01.000Z",
+    "id": "trn_79749831e91d8de184cd30412ee37843",
+    "n": 1
+  },
+  "type": "alert.fired"
+}

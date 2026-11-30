@@ -1,1 +1,38 @@
-{"stub":"U15a"}
+{
+  "alert_id": "alr_8999d86ebf13829c87e418ce930720d2",
+  "corrects": "trn_e11f4491f03984b9b1f49ce6c70b8a9d",
+  "facts": {
+    "block": 79000123,
+    "fills": 2,
+    "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "market_end_date": "2025-12-02T00:00:00.000Z",
+    "market_neg_risk": null,
+    "market_outcome": "Yes",
+    "market_question": "Will it rain in Lisbon on 1 December?",
+    "market_tags": [
+      "weather",
+      "europe"
+    ],
+    "notional_usd": "62500.000000",
+    "price": "0.500000",
+    "role": "taker",
+    "side": "buy",
+    "size": "125000.000000",
+    "token": "71291600040229971300002528024956868756719167029433602173313100742126907268509",
+    "tx": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wallet": "0x1111111111111111111111111111111111111111",
+    "wallet_is_new": null
+  },
+  "rule": {
+    "id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "version": 3
+  },
+  "schema": "polyzing.alert/v1",
+  "severity": "warn",
+  "transition": {
+    "at": "2025-11-30T12:01:01.000Z",
+    "id": "trn_898329c9a28a835eb9dabb02a81ed851",
+    "n": 2
+  },
+  "type": "alert.retracted"
+}
