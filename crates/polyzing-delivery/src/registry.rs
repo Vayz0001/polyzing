@@ -1,8 +1,10 @@
 //! The sender seam: what a destination kind sends with, and the registry of senders that delivery
 //! actors look a destination's kind up in (A §7.2, §7.3).
 //!
-//! Stub: U15b builds the actors around these. Frozen by U00b3: [`Sender`], [`SendRequest`],
-//! [`SendOutcome`], [`FailureScope`] and [`SenderRegistry`].
+//! Components contribute their senders keyed by `DestinationKind`, and the app builds the
+//! [`SenderRegistry`] from every contribution (BUILD-PLAN 0.1); `crate::actor` sends through it.
+//! Frozen by U00b3: [`Sender`], [`SendRequest`], [`SendOutcome`], [`FailureScope`] and
+//! [`SenderRegistry`].
 
 use std::time::Duration;
 
