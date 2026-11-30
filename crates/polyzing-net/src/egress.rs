@@ -165,9 +165,38 @@ impl Lookup for SystemLookup {
     }
 }
 
-/// A URL the egress policy admitted. Sending checks it again.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A URL the egress policy admitted. Sending checks it again. `Debug` shows only its origin
+/// ([`masked_url`]).
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdmittedUrl(Url);
+
+impl fmt::Debug for AdmittedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AdmittedUrl")
+            .field(&format_args!("{}", masked_url(&self.0)))
+            .finish()
+    }
+}
+
+/// `url` as logs and pages may show it: its origin, `scheme://host[:port]`, then `/…` when it
+/// has a path beyond `/` and `?…` when it has a query. A webhook URL can carry its receiver's
+/// credential anywhere in the path or query, however short, so neither is ever shown; nor are a
+/// user name, a password or the fragment.
+#[must_use]
+pub fn masked_url(url: &Url) -> String {
+    let mut shown = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        shown.push(':');
+        shown.push_str(&port.to_string());
+    }
+    if !matches!(url.path(), "" | "/") {
+        shown.push_str("/\u{2026}");
+    }
+    if url.query().is_some() {
+        shown.push_str("?\u{2026}");
+    }
+    shown
+}
 
 impl AdmittedUrl {
     /// The URL.
@@ -362,5 +391,37 @@ impl reqwest::dns::Resolve for EgressResolver {
                 Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_admitted_url_shows_only_its_origin() {
+        let cases = [
+            (
+                "https://hooks.example.com:8443/services/T0123/hook/a8Qk4Vn2?key=s3cr3t#fragment",
+                "https://hooks.example.com:8443/\u{2026}?\u{2026}",
+            ),
+            (
+                "https://hooks.example.com/a",
+                "https://hooks.example.com/\u{2026}",
+            ),
+            (
+                "https://hooks.example.com/?k=v",
+                "https://hooks.example.com?\u{2026}",
+            ),
+            (
+                "https://user:pw@hooks.example.com/",
+                "https://hooks.example.com",
+            ),
+            ("http://[::1]:8080/x", "http://[::1]:8080/\u{2026}"),
+        ];
+        for (text, shown) in cases {
+            let debug = format!("{:?}", AdmittedUrl(Url::parse(text).unwrap()));
+            assert_eq!(debug, format!("AdmittedUrl({shown})"), "{text}");
+        }
     }
 }

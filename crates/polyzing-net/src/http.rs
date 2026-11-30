@@ -27,6 +27,7 @@
 //! RPC body over [`API_BODY_LIMIT`] is an error, since a cut JSON document is useless.
 
 use std::error::Error as StdError;
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ use reqwest::{Method, StatusCode, redirect};
 use url::Url;
 
 use crate::backoff::{CONNECT, HostBackoff, STAGGER, Stagger};
-use crate::egress::{EgressError, EgressPolicy, EgressResolver, Scheme};
+use crate::egress::{EgressError, EgressPolicy, EgressResolver, Scheme, masked_url};
 use crate::tls::{TlsError, ensure_provider};
 
 /// The most of an egress response body that is read (A §13).
@@ -119,8 +120,9 @@ impl ClientKind {
     }
 }
 
-/// A request for [`HttpClient::send`].
-#[derive(Clone, Debug)]
+/// A request for [`HttpClient::send`]. `Debug` shows only the origin of its URL
+/// ([`masked_url`]).
+#[derive(Clone)]
 pub struct Request {
     method: Method,
     url: Url,
@@ -167,6 +169,17 @@ impl Request {
     }
 }
 
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &format_args!("{}", masked_url(&self.url)))
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
 /// A response and its body.
 #[derive(Clone, Debug)]
 pub struct Response {
@@ -176,7 +189,9 @@ pub struct Response {
     pub headers: HeaderMap,
     /// The body, or its first [`ClientKind::body_limit`] bytes when `truncated`.
     pub body: Vec<u8>,
-    /// Whether the body went on past the limit; only egress clients cut bodies.
+    /// Whether the body went on past the limit; only egress clients cut bodies. For an egress body
+    /// of unknown length that fills the limit exactly it means possibly truncated: reading on to
+    /// find out could wait as long as the peer stalls.
     pub truncated: bool,
 }
 
@@ -458,12 +473,10 @@ impl HttpClient {
                 });
             }
             body.extend_from_slice(&chunk);
-            // Without a declared length, a body that fills the cap may go on, and asking for more
-            // could wait as long as the peer stalls: it counts as over the cap.
-            if declared.is_none() && body.len() >= limit {
-                if !truncates {
-                    return Err(too_large);
-                }
+            // An egress body of unknown length that fills the cap may go on, and asking for more
+            // could wait as long as the peer stalls: it counts as cut there. A client that needs
+            // the whole body reads on to tell its end from one more byte.
+            if truncates && declared.is_none() && body.len() >= limit {
                 return Ok(Response {
                     status,
                     headers,
@@ -611,4 +624,91 @@ fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, HttpError> 
     builder
         .build()
         .map_err(|err| HttpError::Build(err.without_url().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use polyzing_testkit::clock::ManualClock;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn a_request_shows_only_the_origin_of_its_url() {
+        let url = Url::parse("https://hooks.example.com:8443/services/T0/hook/a8Qk4Vn2?key=s3cr3t")
+            .unwrap();
+        let request = Request::post(
+            url,
+            HeaderValue::from_static("application/json"),
+            Vec::new(),
+        );
+        let debug = format!("{request:?}");
+        assert!(
+            debug.contains("https://hooks.example.com:8443/\u{2026}?\u{2026}"),
+            "{debug}"
+        );
+        for hidden in ["services", "a8Qk4Vn2", "s3cr3t"] {
+            assert!(!debug.contains(hidden), "{debug}");
+        }
+    }
+
+    /// Answers one request with a chunked body of `len` bytes, and ends it.
+    async fn chunked_server(len: usize) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => head.extend_from_slice(&buf[..read]),
+                }
+            }
+            let mut out = Vec::from(&b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"[..]);
+            let mut left = len;
+            while left > 0 {
+                let size = left.min(1 << 20);
+                out.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+                out.resize(out.len() + size, b'x');
+                out.extend_from_slice(b"\r\n");
+                left -= size;
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+            // The client may stop reading early; that ends this connection only.
+            drop(stream.write_all(&out).await);
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_unknown_length_body_exactly_at_an_api_limit_is_whole() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Polymarket, Arc::new(clock)).unwrap();
+        let url = |addr: SocketAddr| Url::parse(&format!("http://{addr}/")).unwrap();
+
+        let exact = chunked_server(API_BODY_LIMIT).await;
+        let response = client.send(Request::get(url(exact))).await.unwrap();
+        assert_eq!(response.body.len(), API_BODY_LIMIT);
+        assert!(!response.truncated);
+
+        let over = chunked_server(API_BODY_LIMIT + 1).await;
+        let refused = client.send(Request::get(url(over))).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                HttpError::BodyTooLarge {
+                    limit: API_BODY_LIMIT,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+    }
 }
