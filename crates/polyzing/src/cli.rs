@@ -94,6 +94,32 @@ pub enum UsageError {
     /// A required argument is missing.
     #[error("missing {0}")]
     Missing(&'static str),
+    /// The command's unit has not built it yet, so it is refused instead of running a stub.
+    #[error("{command} is not built yet; unit {unit} builds it")]
+    NotBuilt {
+        /// The command.
+        command: &'static str,
+        /// The unit that builds it.
+        unit: &'static str,
+    },
+}
+
+/// `tenant` and the unit that builds it.
+const TENANT: (&str, &str) = ("tenant", "U24b");
+
+/// `record` and the unit that builds it.
+const RECORD: (&str, &str) = ("record", "U45");
+
+/// [`UsageError::NotBuilt`] for `(command, unit)` unless `built`.
+fn check_built(
+    built: bool,
+    (command, unit): (&'static str, &'static str),
+) -> Result<(), UsageError> {
+    if built {
+        Ok(())
+    } else {
+        Err(UsageError::NotBuilt { command, unit })
+    }
 }
 
 /// How the process exits.
@@ -168,8 +194,14 @@ where
             }
             Some((other, _)) => Err(UsageError::Unknown(format!("config {other}"))),
         },
-        "tenant" => cmd::tenant::parse(rest).map(Command::Tenant),
-        "record" => cmd::record::parse(rest).map(Command::Record),
+        "tenant" => {
+            check_built(cmd::tenant::BUILT, TENANT)?;
+            cmd::tenant::parse(rest).map(Command::Tenant)
+        }
+        "record" => {
+            check_built(cmd::record::BUILT, RECORD)?;
+            cmd::record::parse(rest).map(Command::Record)
+        }
         other => Err(UsageError::Unknown(other.to_owned())),
     }
 }
@@ -182,7 +214,14 @@ fn no_more(rest: &[String]) -> Result<(), UsageError> {
     }
 }
 
-/// Runs `command` with the process's `POLYZING_*` environment.
+/// Reports `error` on stderr and returns the usage exit. A failed write has nowhere better to go.
+fn refuse(error: &UsageError) -> Exit {
+    let _ = writeln!(io::stderr(), "polyzing: {error}");
+    Exit::Usage
+}
+
+/// Runs `command` with the process's `POLYZING_*` environment. A command that is not built is
+/// refused here too, so one made without [`parse`] never runs a stub either.
 pub async fn run(command: Command, env: Env) -> Exit {
     match command {
         Command::Help => match writeln!(io::stdout(), "{USAGE}") {
@@ -196,7 +235,13 @@ pub async fn run(command: Command, env: Env) -> Exit {
         Command::Admin(AdminCommand::SetupUrl) => cmd::admin::setup_url(env).await,
         Command::Healthcheck => cmd::healthcheck::run(env).await,
         Command::Config(ConfigCommand::Check) => cmd::config::check(env).await,
-        Command::Tenant(command) => cmd::tenant::run(env, command).await,
-        Command::Record(args) => cmd::record::run(env, args).await,
+        Command::Tenant(command) => match check_built(cmd::tenant::BUILT, TENANT) {
+            Ok(()) => cmd::tenant::run(env, command).await,
+            Err(error) => refuse(&error),
+        },
+        Command::Record(args) => match check_built(cmd::record::BUILT, RECORD) {
+            Ok(()) => cmd::record::run(env, args).await,
+            Err(error) => refuse(&error),
+        },
     }
 }

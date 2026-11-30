@@ -5,6 +5,7 @@
 //! never add modules here.
 
 mod support;
+mod u00b3_payloads;
 mod u00b3_routes;
 mod u11a_auth;
 mod u11b_base;

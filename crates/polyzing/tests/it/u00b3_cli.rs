@@ -1,10 +1,12 @@
 //! U00b3: the command line parses every command of the usage text and refuses the rest.
 
 use std::ffi::OsString;
+use std::process::Command as Process;
 
 use polyzing::cli::{
     AdminCommand, Command, ConfigCommand, Exit, MigrateMode, USAGE, UsageError, parse,
 };
+use polyzing::cmd;
 
 fn args(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
@@ -116,6 +118,51 @@ fn an_argument_that_is_not_utf8_is_refused() {
     assert_eq!(parse([bad]), Err(UsageError::NotUnicode));
     let later = vec![OsString::from("serve"), OsString::from_vec(vec![0xfe])];
     assert_eq!(parse(later), Err(UsageError::NotUnicode));
+}
+
+#[test]
+fn commands_not_built_yet_are_refused_by_name() {
+    if !cmd::record::BUILT {
+        assert_eq!(
+            parse(args(&["record"])),
+            Err(UsageError::NotBuilt {
+                command: "record",
+                unit: "U45"
+            })
+        );
+    }
+    if !cmd::tenant::BUILT {
+        assert_eq!(
+            parse(args(&["tenant", "export"])),
+            Err(UsageError::NotBuilt {
+                command: "tenant",
+                unit: "U24b"
+            })
+        );
+    }
+}
+
+#[test]
+fn the_binary_refuses_commands_not_built_without_panicking() {
+    let unbuilt = [
+        (cmd::record::BUILT, &["record"][..]),
+        (cmd::tenant::BUILT, &["tenant", "export"][..]),
+        (cmd::tenant::BUILT, &["tenant", "delete"][..]),
+    ];
+    for (_, words) in unbuilt.iter().filter(|(built, _)| !built) {
+        let output = Process::new(env!("CARGO_BIN_EXE_polyzing"))
+            .args(*words)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(Exit::Usage.code().into()),
+            "{words:?}: {stderr}"
+        );
+        assert!(stderr.contains("not built"), "{words:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{words:?}: {stderr}");
+    }
 }
 
 #[test]

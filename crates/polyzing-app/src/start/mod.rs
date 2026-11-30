@@ -5,7 +5,10 @@
 //!    `webhooks`, `discord`, `discord_bot`, `digests`, `retention`, `backups`, `sources`,
 //!    `lifecycle` and `gateway`. Each `start` returns a [`Component`]: its tasks, its stop trigger,
 //!    and its contributions: senders and destination-kind operations keyed by `DestinationKind`,
-//!    and [`WebParts`].
+//!    and [`WebParts`]. `sources` also returns the `sources::SourceLinks` it shares with
+//!    `lifecycle` (the token resolver, the market catalogue, the CLOB lifecycle hints), and
+//!    `run_with` passes them to `lifecycle::start`, so lifecycle starts after sources and never
+//!    builds a second copy of what they share.
 //! 2. Delivery actors, with the `SenderRegistry` assembled from every contribution.
 //! 3. The web, last, with the `KindOpsRegistry` and the merged web parts, any missing part
 //!    filled by `NotConfigured` ([`WebParts::complete`]).
@@ -39,7 +42,8 @@ use polyzing_core::destination::DestinationKind;
 use polyzing_core::enrich::EnrichHook;
 use polyzing_core::entitlements::Entitlements;
 use polyzing_core::seams::{
-    DiscordSetup, HealthView, MarketSearch, NotConfigured, StopSignal, StopTrigger, stop_signal,
+    DiscordSetup, HealthView, MarketSearch, NotConfigured, StopSignal, StopTrigger,
+    WalletStatusView, stop_signal,
 };
 use polyzing_delivery::kinds::{DestinationKindOps, DuplicateKind};
 use polyzing_delivery::registry::Sender;
@@ -212,10 +216,12 @@ impl fmt::Display for ComponentName {
 /// Why a component's task ended other than by its stop signal.
 #[derive(Debug, thiserror::Error)]
 pub enum TaskError {
-    /// A fatal storage error: the process exits with code 75 (A §6.7).
+    /// A fatal storage error, which is only an I/O, full-disk or corruption error on commit: the
+    /// process exits with code 75 (A §6.7). The engine's `EngineError::Fatal` maps here.
     #[error("fatal storage failure: {0}")]
     Fatal(#[source] StoreError),
-    /// Any other failure; the process stops and exits non-zero.
+    /// Any other failure, the engine's non-fatal `EngineError::Failed` included: the process
+    /// stops and exits 1.
     #[error("{0}")]
     Failed(#[source] BackendError),
 }
@@ -240,6 +246,8 @@ pub enum WebPart {
     MarketSearch,
     /// The ingest [`EnrichHook`]: the token resolver (U30 through U45).
     Enrich,
+    /// [`WalletStatusView`] (U33 and U37 through U45).
+    WalletStatus,
 }
 
 impl fmt::Display for WebPart {
@@ -249,6 +257,7 @@ impl fmt::Display for WebPart {
             Self::Health => "health",
             Self::MarketSearch => "market_search",
             Self::Enrich => "enrich",
+            Self::WalletStatus => "wallet_status",
         })
     }
 }
@@ -264,6 +273,8 @@ pub struct WebParts {
     pub market_search: Option<Arc<dyn MarketSearch>>,
     /// Market enrichment of connector events.
     pub enrich: Option<Arc<dyn EnrichHook>>,
+    /// Followed wallets' status.
+    pub wallet_status: Option<Arc<dyn WalletStatusView>>,
 }
 
 /// Every web part, each from its component or `NotConfigured`.
@@ -277,6 +288,8 @@ pub struct CompleteWebParts {
     pub market_search: Arc<dyn MarketSearch>,
     /// Market enrichment of connector events.
     pub enrich: Arc<dyn EnrichHook>,
+    /// Followed wallets' status.
+    pub wallet_status: Arc<dyn WalletStatusView>,
 }
 
 /// Takes `mine` or `theirs`, refusing both.
@@ -311,6 +324,11 @@ impl WebParts {
                 other.market_search,
             )?,
             enrich: one_of(WebPart::Enrich, self.enrich, other.enrich)?,
+            wallet_status: one_of(
+                WebPart::WalletStatus,
+                self.wallet_status,
+                other.wallet_status,
+            )?,
         })
     }
 
@@ -326,6 +344,9 @@ impl WebParts {
                 .market_search
                 .unwrap_or_else(|| Arc::new(NotConfigured)),
             enrich: self.enrich.unwrap_or_else(|| Arc::new(NotConfigured)),
+            wallet_status: self
+                .wallet_status
+                .unwrap_or_else(|| Arc::new(NotConfigured)),
         }
     }
 }

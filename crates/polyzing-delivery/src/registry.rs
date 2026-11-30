@@ -66,6 +66,13 @@ pub enum SendOutcome {
 ///
 /// A sender only sends: claiming, leases, retry times and destination state belong to the actor
 /// (U15b). It renders from the row's inputs alone and bounds every request with a timeout.
+///
+/// The actor calls `DeliveryQueue::mark_sent` immediately before each [`Sender::send`], and
+/// calls `send` only when that returns `LeaseOutcome::Applied`, so `attempts` counts every
+/// request that may have reached the receiver and a holder whose lease was reclaimed sends
+/// nothing (A §7.2). A render failure is a bug: the sender answers [`SendOutcome::Permanent`]
+/// with [`FailureScope::Delivery`], the row is recorded as `failed(render)`, which pages the
+/// operator (A §7.1), and it counts as one attempt, since `mark_sent` came first.
 pub trait Sender: Send + Sync {
     /// Renders `request`'s row for the destination and sends it once.
     fn send<'a>(&'a self, request: SendRequest<'a>) -> BoxFuture<'a, SendOutcome>;

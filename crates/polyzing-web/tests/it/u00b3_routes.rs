@@ -1,5 +1,5 @@
-//! U00b3: every route of the real router answers, never 404 or 405: each documented operation
-//! and each page answers 501 naming the unit that builds it until that unit fills its module.
+//! U00b3: every documented operation and every page is routed by the real router, never 404 or
+//! 405. A route still answering 501 names the unit that builds it, and the tests print that set.
 
 use std::error::Error;
 
@@ -77,16 +77,16 @@ async fn send(app: &Router, method: Method, path: &str) -> TestResult<(StatusCod
     Ok((status, content_type, json))
 }
 
-/// Asserts the 501 problem of `unit` for `method path`.
-async fn assert_not_implemented(
-    app: &Router,
-    method: &Method,
-    template: &str,
-    unit: &str,
-) -> TestResult<()> {
+/// Sends a request for `method template`, asserts it is routed (never 404 or 405) and, when it
+/// answers 501, that the problem names `unit`. Returns whether it answered 501.
+async fn probe(app: &Router, method: &Method, template: &str, unit: &str) -> TestResult<bool> {
     let path = concrete(template);
     let (status, content_type, body) = send(app, method.clone(), &path).await?;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
+    assert_ne!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    assert_ne!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+    if status != StatusCode::NOT_IMPLEMENTED {
+        return Ok(false);
+    }
     assert_eq!(content_type, "application/problem+json", "{method} {path}");
     assert_eq!(body["unit"], unit, "{method} {path}");
     assert_eq!(body["status"], 501, "{method} {path}");
@@ -94,32 +94,65 @@ async fn assert_not_implemented(
     assert_eq!(body["title"], "Not Implemented", "{method} {path}");
     let detail = body["detail"].as_str().unwrap_or_default();
     assert!(detail.contains(unit), "{method} {path}: {detail}");
-    Ok(())
+    Ok(true)
 }
 
 fn documented() -> Result<Vec<Operation<'static>>, SpecError> {
     openapi::operations(openapi::SPEC)
 }
 
+/// The operations the document declares, counted from its `x-polyzing-unit` lines under `paths`
+/// independently of the reader.
+fn declared_operations() -> usize {
+    openapi::SPEC
+        .lines()
+        .skip_while(|line| *line != "paths:")
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+        .filter(|line| line.starts_with("      x-polyzing-unit: "))
+        .count()
+}
+
 #[tokio::test]
-async fn every_documented_operation_answers_501_naming_its_unit() {
+async fn every_documented_operation_is_routed() {
     let app = support::router().unwrap();
     let operations = documented().unwrap();
-    assert_eq!(operations.len(), 62);
+    assert!(!operations.is_empty());
+    assert_eq!(operations.len(), declared_operations());
+    let mut unbuilt = Vec::new();
     for operation in &operations {
-        assert_not_implemented(&app, &operation.method, operation.path, operation.unit)
+        let not_implemented = probe(&app, &operation.method, operation.path, operation.unit)
             .await
             .unwrap();
+        if not_implemented {
+            unbuilt.push(format!(
+                "{} {} ({}, milestone {})",
+                operation.method, operation.path, operation.unit, operation.milestone
+            ));
+        }
+    }
+    println!(
+        "{} of {} operations answer 501:",
+        unbuilt.len(),
+        operations.len()
+    );
+    for line in &unbuilt {
+        println!("  {line}");
     }
 }
 
 #[tokio::test]
-async fn every_page_answers_501_naming_its_unit() {
+async fn every_page_is_routed() {
     let app = support::router().unwrap();
+    let mut unbuilt = Vec::new();
     for (method, template, unit) in PAGES {
-        assert_not_implemented(&app, method, template, unit)
-            .await
-            .unwrap();
+        if probe(&app, method, template, unit).await.unwrap() {
+            unbuilt.push(format!("{method} {template} ({unit})"));
+        }
+    }
+    println!("{} of {} pages answer 501:", unbuilt.len(), PAGES.len());
+    for line in &unbuilt {
+        println!("  {line}");
     }
 }
 
@@ -136,6 +169,7 @@ async fn routes_outside_the_documents_are_still_404_and_405() {
         (Method::POST, "/healthz"),
         (Method::PATCH, "/v1/rules"),
         (Method::DELETE, "/"),
+        (Method::POST, "/v1/openapi/examples/ping.json"),
     ] {
         let (status, _, _) = send(&app, method.clone(), path).await.unwrap();
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
@@ -144,21 +178,22 @@ async fn routes_outside_the_documents_are_still_404_and_405() {
 
 #[test]
 fn documented_operations_are_milestone_1_or_2_api_paths_with_known_units() {
-    let units = [
-        "U11b", "U14", "U16", "U17b", "U18", "U21a", "U21c", "U23", "U37", "U48",
-    ];
+    let milestone_1 = ["U11b", "U14", "U16", "U18", "U21a", "U21c", "U23"];
+    let milestone_2 = ["U17b", "U37", "U48"];
     let operations = documented().unwrap();
     for operation in &operations {
+        let units = match operation.milestone {
+            1 => &milestone_1[..],
+            2 => &milestone_2[..],
+            _ => &[][..],
+        };
         assert!(units.contains(&operation.unit), "{operation:?}");
-        assert!((1..=2).contains(&operation.milestone), "{operation:?}");
         let ops_path = ["/healthz", "/readyz", "/metrics"].contains(&operation.path);
         assert!(
             ops_path || operation.path.starts_with("/v1/"),
             "{operation:?}"
         );
     }
-    let milestone_2 = operations.iter().filter(|op| op.milestone == 2).count();
-    assert_eq!(milestone_2, 7);
     let pages_documented = PAGES.iter().filter(|(method, template, _)| {
         operations
             .iter()

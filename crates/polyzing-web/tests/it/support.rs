@@ -404,6 +404,8 @@ pub fn app_ctx() -> Result<AppCtx<NullStore>, DuplicateKind> {
         discord_setup: Arc::new(NotConfigured),
         health: Arc::new(NotConfigured),
         market_search: Arc::new(NotConfigured),
+        wallet_status: Arc::new(NotConfigured),
+        public_replay: Arc::new(NotConfigured),
         destination_kinds: Arc::new(KindRegistry::from_contributions([])?),
         api_key_pepper: Arc::new(SecretBox::new(Box::new([7; 32]))),
         settings: Arc::new(WebSettings {

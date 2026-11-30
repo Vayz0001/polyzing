@@ -76,10 +76,18 @@ pub struct EngineDeps<S> {
 /// Why the engine stopped other than by its stop signal.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
-    /// A commit failed with an I/O, full-disk or corruption error. The process exits with code
-    /// 75 so its supervisor restarts it, and the engine rebuilds from the database (A §6.7).
+    /// A commit failed with an I/O, full-disk or corruption error, and only then. The process
+    /// exits with code 75 so its supervisor restarts it, and the engine rebuilds from the
+    /// database (A §6.7).
     #[error("fatal storage failure: {0}")]
     Fatal(#[source] StoreError),
+    /// Storage failed in a way that is not a fatal commit error, such as a read the engine
+    /// cannot do without, and the engine could not carry on. Non-fatal: the app maps it to
+    /// `TaskError::Failed`, stops and exits 1, not 75. A failure the engine can retry, such as a
+    /// full writer queue, never ends it; requests in flight get `EngineUnavailable::Failed` or
+    /// `Saturated`.
+    #[error("storage failure: {0}")]
+    Failed(#[source] StoreError),
 }
 
 /// Sends to the engine: implements [`IngestSink`], [`EngineControl`], [`FactSink`] and

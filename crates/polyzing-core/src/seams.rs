@@ -7,13 +7,19 @@
 //!   (connector ingest on the control lane), [`EngineControl`] (activation, rule tests and flood
 //!   acknowledgement), [`FactSink`] (the facts lane) and [`EdgeSink`] (the edges lane).
 //! - Web parts, which a component hands to the web through `polyzing-app`'s `WebParts`:
-//!   [`HealthView`] (U37), [`MarketSearch`] (U37 over U30's catalogue) and [`DiscordSetup`]
-//!   (U17b). A process without the component that provides one uses [`NotConfigured`], which
-//!   says so explicitly instead of answering with an empty result.
+//!   [`HealthView`] (U37), [`MarketSearch`] (U37 over U30's catalogue), [`DiscordSetup`]
+//!   (U17b) and [`WalletStatusView`] (U33 and U37 through U45). [`PublicReplay`] is the web's
+//!   read of stored public rows for dry runs (U48). A process without the component that
+//!   provides one uses [`NotConfigured`], which says so explicitly instead of answering with an
+//!   empty result.
+//! - Tenant privacy: every tenant-scoped seam answers from that tenant's own lists and follows,
+//!   and none exposes the instance-wide interest, so a tenant never learns what others follow
+//!   (A §6.8, §13).
 //! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
 //!
-//! Frozen by U00b3, changed only with owner approval: every item here. [`FactsItem`] is the one
-//! planned extension: U2C adds the chain finality item for milestone 2.
+//! Frozen by U00b3, changed only with owner approval: every item here. Planned extensions: U2C
+//! adds the chain finality item to [`FactsItem`] and fills the fields of [`WalletStatus`] and
+//! [`PublicReplayPage`] for milestone 2.
 
 use std::fmt;
 use std::future::{Future, ready};
@@ -33,7 +39,9 @@ use crate::enrich::EnrichHook;
 use crate::event::connector::{ConnectorEvent, ItemOutcome};
 use crate::event::envelope::Envelope;
 use crate::event::kinds::{SignalEdge, Tag};
-use crate::ids::{AlertId, ConditionId, ConfigRevision, RuleId, SourceId, TenantId, TokenId};
+use crate::ids::{
+    AlertId, ConditionId, ConfigRevision, EventId, RuleId, SourceId, TenantId, TokenId, Wallet,
+};
 
 /// One of the engine's three intake lanes, drained control first, then edges, then facts (A §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +65,10 @@ pub enum EngineUnavailable {
     /// The engine has stopped: the process is shutting down, or a fatal commit error ended it.
     #[error("the engine has stopped")]
     Stopped,
+    /// Storage failed transiently, without the I/O, full-disk or corruption error that stops the
+    /// process: nothing of the request was stored, and a retry can succeed. Ingest answers 503.
+    #[error("storage failed transiently; nothing was stored; retry")]
+    Failed,
 }
 
 /// The engine has stopped: the process is shutting down, or a fatal commit error ended it.
@@ -64,6 +76,17 @@ pub enum EngineUnavailable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 #[error("the engine has stopped")]
 pub struct EngineStopped;
+
+/// One accepted connector event with the id it was given at acceptance (A §3.7: UUIDv7, fact key
+/// `evt:<event_id>`). The handler assigns the id before parsing, because an event without a
+/// `dedup_key` is keyed by it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestEvent {
+    /// The event's id.
+    pub id: EventId,
+    /// The validated, enriched event.
+    pub event: ConnectorEvent,
+}
 
 /// A batch of connector events from one source of one tenant, validated and enriched: what one
 /// `POST /v1/events` or one test event submits (A §8.2).
@@ -74,7 +97,8 @@ pub struct EngineStopped;
 pub struct IngestBatch {
     tenant: TenantId,
     source: SourceId,
-    events: Vec<ConnectorEvent>,
+    received_at: UtcMillis,
+    events: Vec<IngestEvent>,
 }
 
 /// A batch with no events or more than [`IngestBatch::MAX_EVENTS`]; carries the count.
@@ -86,7 +110,7 @@ impl IngestBatch {
     /// The most events one request may carry (A §8.4).
     pub const MAX_EVENTS: usize = 100;
 
-    /// The events of `source`, owned by `tenant`, in request order.
+    /// The events of `source`, owned by `tenant`, received at `received_at`, in request order.
     ///
     /// # Errors
     ///
@@ -94,12 +118,14 @@ impl IngestBatch {
     pub fn new(
         tenant: TenantId,
         source: SourceId,
-        events: Vec<ConnectorEvent>,
+        received_at: UtcMillis,
+        events: Vec<IngestEvent>,
     ) -> Result<Self, BatchSizeError> {
         check_batch_size(events.len())?;
         Ok(Self {
             tenant,
             source,
+            received_at,
             events,
         })
     }
@@ -116,15 +142,22 @@ impl IngestBatch {
         self.source
     }
 
+    /// When the request arrived on the handler's clock: the default `occurred_at` its events
+    /// were parsed with (A §4).
+    #[must_use]
+    pub const fn received_at(&self) -> UtcMillis {
+        self.received_at
+    }
+
     /// The events, in request order.
     #[must_use]
-    pub fn events(&self) -> &[ConnectorEvent] {
+    pub fn events(&self) -> &[IngestEvent] {
         &self.events
     }
 
     /// The events, in request order, by value.
     #[must_use]
-    pub fn into_events(self) -> Vec<ConnectorEvent> {
+    pub fn into_events(self) -> Vec<IngestEvent> {
         self.events
     }
 }
@@ -152,7 +185,8 @@ pub trait IngestSink: Send + Sync {
     ///
     /// Duplicates and conflicts are decided by the engine against the batch and the committed
     /// rows; the handler makes no check of its own. A full control lane or writer queue answers
-    /// [`EngineUnavailable::Saturated`] at once instead of waiting.
+    /// [`EngineUnavailable::Saturated`] at once instead of waiting, and a transient storage
+    /// failure [`EngineUnavailable::Failed`]; both store nothing and ingest answers 503.
     fn submit(&self, batch: IngestBatch)
     -> BoxFuture<'_, Result<SubmitOutcome, EngineUnavailable>>;
 }
@@ -520,8 +554,8 @@ pub struct MarketHit {
     pub condition_id: ConditionId,
     /// Its question, as Gamma writes it. Untrusted text: pages escape it.
     pub question: String,
-    /// Its slug.
-    pub slug: MarketSlug,
+    /// Its slug, when Gamma gives one; some markets have an empty slug, which is no slug.
+    pub slug: Option<MarketSlug>,
     /// Its outcomes with their tokens.
     pub outcomes: Vec<OutcomeHit>,
     /// Its tags.
@@ -655,6 +689,69 @@ pub trait DiscordSetup: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>>;
 }
 
+/// A followed wallet's seeding status and the `Unknown` reasons of its positions, for the wallet
+/// page (A §5, §9). Fields: U2C.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletStatus {}
+
+/// Why a wallet status gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum WalletStatusError {
+    /// No sources component runs in this process.
+    #[error("wallet status is not configured in this process")]
+    NotConfigured,
+    /// None of the tenant's lists follows the wallet. A wallet only other tenants follow answers
+    /// the same, so the answer never reveals what they follow.
+    #[error("the wallet is not followed")]
+    NotFollowed,
+    /// The store or the position tracker failed; trying again later can succeed.
+    #[error("wallet status is unavailable")]
+    Unavailable,
+}
+
+/// The status of a wallet the tenant follows, for the wallet page (U37 over U33's tracker,
+/// provided by the sources component, U45).
+pub trait WalletStatusView: Send + Sync {
+    /// The status of `wallet` as `tenant` follows it.
+    fn wallet_status(
+        &self,
+        tenant: TenantId,
+        wallet: Wallet,
+    ) -> BoxFuture<'_, Result<WalletStatus, WalletStatusError>>;
+}
+
+/// One page of stored public rows (chain legs, positions changes, market events) that the
+/// tenant's own lists select, oldest first, with the coverage that tells "no stored data" from
+/// "no match" (A §6.8). Fields: U2C.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicReplayPage {}
+
+/// Why a public replay gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum PublicReplayError {
+    /// No public rows are stored in this process: no Polymarket sources.
+    #[error("public replay is not configured in this process")]
+    NotConfigured,
+    /// The read failed or ran past its time limit; trying again later can succeed.
+    #[error("public replay is unavailable")]
+    Unavailable,
+}
+
+/// Stored public rows for dry runs (`POST /v1/rules/dry-run`, U48), read only through the
+/// tenant's own lists, so a tenant never sees rows stored only because another tenant follows
+/// them (A §6.8).
+pub trait PublicReplay: Send + Sync {
+    /// The public rows that occurred in `[from, to)` and that the tenant's lists select, oldest
+    /// first, at most `limit`.
+    fn public_between(
+        &self,
+        tenant: TenantId,
+        from: UtcMillis,
+        to: UtcMillis,
+        limit: NonZeroU32,
+    ) -> BoxFuture<'_, Result<PublicReplayPage, PublicReplayError>>;
+}
+
 /// The web part used when no component of this process provides one: every answer says "not
 /// configured", and connector events keep their markets `Unknown` because no token resolver runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -709,6 +806,28 @@ impl DiscordSetup for NotConfigured {
         _guild: DiscordGuildId,
     ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>> {
         Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
+}
+
+impl WalletStatusView for NotConfigured {
+    fn wallet_status(
+        &self,
+        _tenant: TenantId,
+        _wallet: Wallet,
+    ) -> BoxFuture<'_, Result<WalletStatus, WalletStatusError>> {
+        Box::pin(ready(Err(WalletStatusError::NotConfigured)))
+    }
+}
+
+impl PublicReplay for NotConfigured {
+    fn public_between(
+        &self,
+        _tenant: TenantId,
+        _from: UtcMillis,
+        _to: UtcMillis,
+        _limit: NonZeroU32,
+    ) -> BoxFuture<'_, Result<PublicReplayPage, PublicReplayError>> {
+        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
     }
 }
 
@@ -767,25 +886,49 @@ mod tests {
     use futures_util::FutureExt;
 
     use super::*;
+    use crate::event::connector::ConnectorEventIn;
 
     fn tenant() -> TenantId {
         TenantId::new(UtcMillis::from_millis(1_700_000_000_000))
     }
 
+    const RECEIVED: UtcMillis = UtcMillis::from_millis(1_700_000_000_000);
+
+    fn events(count: usize) -> Vec<IngestEvent> {
+        (0..count)
+            .map(|_| {
+                let id = EventId::new(RECEIVED);
+                let body = serde_json::json!({"kind": "app.deploy", "title": "Deployed"});
+                let event = serde_json::from_value::<ConnectorEventIn>(body)
+                    .unwrap()
+                    .parse(id, RECEIVED)
+                    .unwrap();
+                IngestEvent { id, event }
+            })
+            .collect()
+    }
+
     #[test]
     fn a_batch_holds_one_to_one_hundred_events() {
-        assert_eq!(check_batch_size(0), Err(BatchSizeError(0)));
-        assert_eq!(check_batch_size(1), Ok(()));
-        assert_eq!(check_batch_size(100), Ok(()));
-        assert_eq!(check_batch_size(101), Err(BatchSizeError(101)));
+        let (tenant, source) = (tenant(), SourceId::new(RECEIVED));
+        for count in [0, IngestBatch::MAX_EVENTS + 1] {
+            assert_eq!(
+                IngestBatch::new(tenant, source, RECEIVED, events(count)),
+                Err(BatchSizeError(count))
+            );
+        }
+        for count in [1, IngestBatch::MAX_EVENTS] {
+            let sent = events(count);
+            let batch = IngestBatch::new(tenant, source, RECEIVED, sent.clone()).unwrap();
+            assert_eq!(batch.tenant(), tenant);
+            assert_eq!(batch.source(), source);
+            assert_eq!(batch.received_at(), RECEIVED);
+            assert_eq!(batch.events(), sent.as_slice());
+            assert_eq!(batch.into_events(), sent);
+        }
         assert_eq!(
             check_batch_size(usize::MAX),
             Err(BatchSizeError(usize::MAX))
-        );
-        let source = SourceId::new(UtcMillis::from_millis(1_700_000_000_000));
-        assert_eq!(
-            IngestBatch::new(tenant(), source, Vec::new()),
-            Err(BatchSizeError(0))
         );
     }
 
@@ -906,6 +1049,19 @@ mod tests {
             Some(Err(DiscordSetupError::NotConfigured))
         );
         assert_eq!(parts.enrich(&mut []).now_or_never(), Some(()));
+        let wallet: Wallet = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            parts.wallet_status(tenant(), wallet).now_or_never(),
+            Some(Err(WalletStatusError::NotConfigured))
+        );
+        assert_eq!(
+            parts
+                .public_between(tenant(), RECEIVED, RECEIVED, limit)
+                .now_or_never(),
+            Some(Err(PublicReplayError::NotConfigured))
+        );
     }
 
     #[test]

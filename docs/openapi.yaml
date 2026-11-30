@@ -6,6 +6,10 @@
 # operation through the real router: it must never answer 404 or 405, and answers 501 naming
 # the unit until that unit builds it. Each milestone's acceptance allows no 501 on its paths.
 #
+# The polyzing.event/v1 and polyzing.alert/v1 payloads are JSON Schemas in
+# openapi/payloads.schema.json, which a test checks every event golden against. Relative refs
+# resolve against the published /v1/openapi.yaml to /v1/openapi/..., served by GET /v1/openapi/{file}.
+#
 # Examples are files under openapi/examples/, declared once in components.examples and owned by
 # the units named there. ./check compares each with its golden output byte for byte once the
 # owning unit has written it. Schemas whose description names a unit are filled by that unit when
@@ -127,6 +131,30 @@ paths:
                 type: string
         default:
           $ref: '#/components/responses/Problem'
+  /v1/openapi/{file}:
+    parameters:
+      - name: file
+        in: path
+        required: true
+        description: 'A path under docs/openapi/, which may span segments, such as examples/ping.json.'
+        schema:
+          type: string
+    get:
+      operationId: getOpenApiFile
+      summary: 'A schema or example this document refers to'
+      description: 'No authentication. Relative $ref and externalValue URLs resolve here.'
+      tags: [ops]
+      x-polyzing-unit: U11b
+      x-polyzing-milestone: 1
+      security: []
+      responses:
+        '200':
+          description: 'The file.'
+          content:
+            application/json:
+              schema: {}
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/events:
     post:
       operationId: ingestEvents
@@ -147,7 +175,15 @@ paths:
               event_in_full:
                 $ref: '#/components/examples/event_in_full'
               event_in_batch:
-                $ref: '#/components/examples/event_in_batch'
+                summary: 'A batch body: 1 to 100 events under events.'
+                value:
+                  events:
+                    - kind: app.deploy
+                      title: Deployed
+                    - kind: ci.build-failed
+                      title: Build 42 failed
+                      dedup_key: build-42
+                      severity: error
       responses:
         '200':
           description: 'A batch body: one result per event, in request order. A bare event that is a duplicate also answers 200.'
@@ -188,11 +224,30 @@ paths:
         - $ref: '#/components/parameters/sources'
       responses:
         '200':
-          description: 'Events in commit order.'
+          description: 'Events in commit order. Each element of the page is an EventPayload; the examples show one element of each type.'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/EventPage'
+              examples:
+                event_out_trade_leg:
+                  $ref: '#/components/examples/event_out_trade_leg'
+                event_out_trade_leg_provisional:
+                  $ref: '#/components/examples/event_out_trade_leg_provisional'
+                event_out_position_changed:
+                  $ref: '#/components/examples/event_out_position_changed'
+                event_out_market_listed:
+                  $ref: '#/components/examples/event_out_market_listed'
+                event_out_market_lifecycle:
+                  $ref: '#/components/examples/event_out_market_lifecycle'
+                event_out_signal_edge:
+                  $ref: '#/components/examples/event_out_signal_edge'
+                event_out_connector:
+                  $ref: '#/components/examples/event_out_connector'
+                event_out_system:
+                  $ref: '#/components/examples/event_out_system'
+                event_out_retraction:
+                  $ref: '#/components/examples/event_out_retraction'
         default:
           $ref: '#/components/responses/Problem'
   /v1/sources:
@@ -523,11 +578,30 @@ paths:
         - $ref: '#/components/parameters/after'
       responses:
         '200':
-          description: 'An SSE stream; each `id:` is an opaque cursor for `Last-Event-ID`.'
+          description: 'An SSE stream; each `id:` is an opaque cursor for `Last-Event-ID`. The data of an event frame is an EventPayload, of an alert frame an AlertPayload; the examples show the data of one event frame of each type.'
           content:
             text/event-stream:
               schema:
                 type: string
+              examples:
+                event_out_trade_leg:
+                  $ref: '#/components/examples/event_out_trade_leg'
+                event_out_trade_leg_provisional:
+                  $ref: '#/components/examples/event_out_trade_leg_provisional'
+                event_out_position_changed:
+                  $ref: '#/components/examples/event_out_position_changed'
+                event_out_market_listed:
+                  $ref: '#/components/examples/event_out_market_listed'
+                event_out_market_lifecycle:
+                  $ref: '#/components/examples/event_out_market_lifecycle'
+                event_out_signal_edge:
+                  $ref: '#/components/examples/event_out_signal_edge'
+                event_out_connector:
+                  $ref: '#/components/examples/event_out_connector'
+                event_out_system:
+                  $ref: '#/components/examples/event_out_system'
+                event_out_retraction:
+                  $ref: '#/components/examples/event_out_retraction'
         default:
           $ref: '#/components/responses/Problem'
   /v1/rules:
@@ -1631,15 +1705,33 @@ components:
     event_in_full:
       summary: 'An event with every optional field. Owned by U05.'
       externalValue: openapi/examples/event_in_full.json
-    event_in_batch:
-      summary: 'A batch body. Owned by U05.'
-      externalValue: openapi/examples/event_in_batch.json
+    event_out_trade_leg:
+      summary: 'A chain trade leg, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_trade_leg.json
+    event_out_trade_leg_provisional:
+      summary: 'A provisional trade leg from the Data API failover, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_trade_leg_provisional.json
+    event_out_position_changed:
+      summary: 'A followed wallet''s position change, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_position_changed.json
+    event_out_market_listed:
+      summary: 'A new market, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_market_listed.json
+    event_out_market_lifecycle:
+      summary: 'A market lifecycle stage, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_market_lifecycle.json
+    event_out_signal_edge:
+      summary: 'A detector edge, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_signal_edge.json
     event_out_connector:
-      summary: 'A connector event as pull and SSE return it. Owned by U05.'
+      summary: 'A connector event, as pull and SSE return it. Owned by U05.'
       externalValue: openapi/examples/event_out_connector.json
     event_out_system:
-      summary: 'A system event as pull and SSE return it. Owned by U05.'
+      summary: 'A system event, as pull and SSE return it. Owned by U05.'
       externalValue: openapi/examples/event_out_system.json
+    event_out_retraction:
+      summary: 'A retraction, as pull and SSE return it. Owned by U05.'
+      externalValue: openapi/examples/event_out_retraction.json
     rule_big_trades:
       summary: 'Taker trades over $50k in one market (A §6.2). Owned by U07.'
       externalValue: openapi/examples/rule_big_trades.json
@@ -1881,43 +1973,16 @@ components:
           items:
             $ref: '#/components/schemas/IngestResult'
     EventPayload:
-      type: object
+      $ref: openapi/payloads.schema.json#/$defs/event
       description: |-
-        A stored event, `polyzing.event/v1`, as pull and SSE return it. Defined by U05; see the
-        event_out examples.
+        `polyzing.event/v1`: one stored event as pull, SSE and `include_event` return it (U05's
+        `event_v1`). Examples: the event_out_* entries of components.examples.
     AlertPayload:
-      type: object
+      $ref: openapi/payloads.schema.json#/$defs/alert
       description: |-
-        `polyzing.alert/v1`: one alert transition (A §7.5). `facts` is defined per trigger
-        kind by the catalog (U07): stable snake_case keys, money as decimal strings, prefixed
-        ids, `null` for Unknown. Additive changes keep v1. Fields beyond these are U05's.
-      required: [type, alert_id, transition, rule, severity, facts]
-      properties:
-        type:
-          type: string
-          enum: [alert.fired, alert.updated, alert.cleared, alert.retracted]
-        alert_id:
-          type: string
-        transition:
-          description: The transition, defined by U05.
-        rule:
-          type: object
-          required: [id, version]
-          properties:
-            id:
-              type: string
-            version:
-              type: integer
-              minimum: 1
-        severity:
-          $ref: '#/components/schemas/Severity'
-        facts:
-          $ref: '#/components/schemas/Facts'
-        event:
-          description: The source event, only when the route sets `include_event`.
-        corrects:
-          type: string
-          description: The alert a correction corrects, when its firing was never sent.
+        `polyzing.alert/v1`: one alert transition (A §7.5, U05's `alert_v1`). `facts` is defined
+        per trigger kind by the catalog (U07); `event` is an EventPayload, present only when the
+        route sets `include_event`.
     Facts:
       type: object
       description: |-

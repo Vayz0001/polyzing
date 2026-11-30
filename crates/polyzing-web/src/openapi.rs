@@ -14,6 +14,10 @@ pub const SPEC: &str = include_str!("../../../docs/openapi.yaml");
 /// The methods an operation can document.
 const METHODS: [&str; 5] = ["get", "put", "post", "patch", "delete"];
 
+/// The other keys a path item may have. Anything else, such as `options`, `head`, `trace` or
+/// `$ref`, is refused, so no operation is silently left out of the probes.
+const PATH_ITEM_KEYS: [&str; 3] = ["parameters", "summary", "description"];
+
 /// One documented operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Operation<'a> {
@@ -45,6 +49,10 @@ pub enum SpecError {
     /// A method and path documented twice; the line of the second.
     #[error("line {0}: the operation is documented twice")]
     Duplicate(usize),
+    /// A key under `paths` that is not a path, or a path-item key that is not one of the five
+    /// methods or `parameters`, `summary` and `description`; its line.
+    #[error("line {0}: unsupported key under paths")]
+    UnsupportedKey(usize),
 }
 
 /// An operation whose lines are still being read.
@@ -60,8 +68,8 @@ struct Open<'a> {
 ///
 /// # Errors
 ///
-/// [`SpecError`] when `paths` is missing, an operation lacks its unit or milestone, a milestone
-/// is not 1 to 3, or an operation appears twice.
+/// [`SpecError`] when `paths` is missing, holds a key outside the layout, an operation lacks its
+/// unit or milestone, a milestone is not 1 to 3, or an operation appears twice.
 pub fn operations(spec: &str) -> Result<Vec<Operation<'_>>, SpecError> {
     let mut lines = spec.lines().zip(1..);
     if !lines.by_ref().any(|(line, _)| line == "paths:") {
@@ -80,15 +88,26 @@ pub fn operations(spec: &str) -> Result<Vec<Operation<'_>>, SpecError> {
             0 => break,
             2 => {
                 close(open.take(), &mut found)?;
-                path = text.strip_suffix(':').filter(|key| key.starts_with('/'));
+                let key = text
+                    .strip_suffix(':')
+                    .filter(|key| key.starts_with('/'))
+                    .ok_or(SpecError::UnsupportedKey(number))?;
+                path = Some(key);
             }
             4 => {
                 close(open.take(), &mut found)?;
-                let method = text
-                    .strip_suffix(':')
-                    .filter(|key| METHODS.contains(key))
-                    .and_then(|key| Method::from_bytes(key.to_ascii_uppercase().as_bytes()).ok());
-                open = path.zip(method).map(|(path, method)| Open {
+                let (key, rest) = text
+                    .split_once(':')
+                    .ok_or(SpecError::UnsupportedKey(number))?;
+                if PATH_ITEM_KEYS.contains(&key) {
+                    continue;
+                }
+                let method = Some(key)
+                    .filter(|key| METHODS.contains(key) && rest.is_empty())
+                    .and_then(|key| Method::from_bytes(key.to_ascii_uppercase().as_bytes()).ok())
+                    .ok_or(SpecError::UnsupportedKey(number))?;
+                let path = path.ok_or(SpecError::UnsupportedKey(number))?;
+                open = Some(Open {
                     method,
                     path,
                     line: number,
@@ -230,6 +249,28 @@ webhooks:
         assert_eq!(operations("openapi: 3.1.0\n"), Err(SpecError::NoPaths));
         assert_eq!(operations(""), Err(SpecError::NoPaths));
         assert_eq!(operations("paths:\n"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn refuses_keys_outside_the_layout() {
+        for key in [
+            "options:",
+            "head:",
+            "trace:",
+            "$ref: '#/x'",
+            "servers:",
+            "x-note: a",
+            "get: {}",
+        ] {
+            let doc = format!("paths:\n  /x:\n    {key}\n");
+            assert_eq!(operations(&doc), Err(SpecError::UnsupportedKey(3)), "{key}");
+        }
+        for key in ["x-note:", "components:", "v1/x:", "'/x':"] {
+            let doc = format!("paths:\n  {key}\n");
+            assert_eq!(operations(&doc), Err(SpecError::UnsupportedKey(2)), "{key}");
+        }
+        let fine = "paths:\n  /x:\n    summary: X\n    description: |-\n      text\n    parameters:\n      - name: id\n";
+        assert_eq!(operations(fine), Ok(Vec::new()));
     }
 
     #[test]

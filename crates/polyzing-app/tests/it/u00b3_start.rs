@@ -45,6 +45,19 @@ fn missing_web_parts_are_filled_with_not_configured() {
     let parts = WebParts::default().complete();
     assert_eq!(parts.health.source_health(), SourceHealth::NotConfigured);
     assert_eq!(parts.discord_setup.status(), BotStatus::NotConfigured);
+    assert!(
+        parts
+            .wallet_status
+            .wallet_status(
+                polyzing_core::ids::TenantId::new(polyzing_core::clock::UtcMillis::UNIX_EPOCH),
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+            )
+            .now_or_never()
+            .unwrap()
+            .is_err()
+    );
     let query = MarketQuery::new("btc").unwrap();
     assert!(
         parts
@@ -71,7 +84,18 @@ fn web_parts_merge_and_refuse_a_part_provided_twice() {
     assert!(merged.discord_setup.is_some());
     assert!(merged.market_search.is_none());
     assert!(merged.enrich.is_none());
+    assert!(merged.wallet_status.is_none());
     assert!(WebParts::default().merge(WebParts::default()).is_ok());
+    let wallets = WebParts {
+        wallet_status: Some(Arc::new(NotConfigured)),
+        ..WebParts::default()
+    };
+    let merged = merged.merge(wallets.clone()).unwrap();
+    assert!(merged.wallet_status.is_some());
+    assert!(matches!(
+        merged.clone().merge(wallets),
+        Err(StartError::DuplicateWebPart(WebPart::WalletStatus))
+    ));
     assert!(matches!(
         merged.merge(health),
         Err(StartError::DuplicateWebPart(WebPart::Health))

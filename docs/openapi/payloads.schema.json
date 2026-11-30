@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PolyZing payloads",
+  "description": "The polyzing.event/v1 and polyzing.alert/v1 payloads (A §4, §7.5), written by polyzing-core's event::json (U05). docs/openapi.yaml refers to $defs/event and $defs/alert. Kept to the keywords polyzing-testkit's checker supports (type, required, enum, properties, additionalProperties, items, local $ref, oneOf), so a single-value enum stands for const and limits such as 'at least 1' are stated in descriptions. Additive changes keep v1 and are added here.",
+  "$defs": {
+    "event": {
+      "type": "object",
+      "description": "One stored event as pull, SSE and include_event return it. Examples: openapi/examples/event_out_*.json.",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "fact_key",
+        "revision",
+        "source",
+        "occurred_at",
+        "observed_at",
+        "finality",
+        "delayed",
+        "type",
+        "payload"
+      ],
+      "properties": {
+        "schema": {
+          "enum": [
+            "polyzing.event/v1"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "description": "The event id, evt_ followed by 32 hex digits."
+        },
+        "fact_key": {
+          "type": "string",
+          "description": "The fact's identity across sources and revisions: leg:, pos:, evt:, mkt: or sig: (A §3.7)."
+        },
+        "revision": {
+          "type": "integer",
+          "description": "0 for the first sighting; late fills and re-inclusion bump it. At least 0."
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC with three fraction digits."
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC with three fraction digits."
+        },
+        "finality": {
+          "enum": [
+            "pending",
+            "provisional",
+            "final",
+            "not_applicable"
+          ]
+        },
+        "delayed": {
+          "type": "boolean",
+          "description": "True when the fact arrived late, such as a log first seen by the finality sweep."
+        },
+        "type": {
+          "enum": [
+            "trade_leg",
+            "position_changed",
+            "market_listed",
+            "market_lifecycle",
+            "signal_edge",
+            "connector",
+            "system",
+            "retraction"
+          ]
+        },
+        "payload": {
+          "type": "object",
+          "description": "The kind's fields, by type; see the event_out examples. Money and token ids are decimal strings, chain values 0x hex, absent values null."
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "description": "Where the event came from: provider for chain facts, source_id for connector events.",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "chain",
+            "data_api",
+            "gamma",
+            "clob",
+            "connector",
+            "system"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": "string",
+          "description": "src_ followed by 32 hex digits."
+        }
+      }
+    },
+    "alert": {
+      "type": "object",
+      "description": "One alert transition as webhooks and SSE send it. Machine payloads always carry the full facts; event appears only when the route sets include_event, corrects only on a correction whose firing was never sent. Examples: openapi/examples/alert_*.json.",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "type",
+        "alert_id",
+        "transition",
+        "rule",
+        "severity",
+        "facts"
+      ],
+      "properties": {
+        "schema": {
+          "enum": [
+            "polyzing.alert/v1"
+          ]
+        },
+        "type": {
+          "enum": [
+            "alert.fired",
+            "alert.updated",
+            "alert.cleared",
+            "alert.retracted"
+          ]
+        },
+        "alert_id": {
+          "type": "string",
+          "description": "alr_ followed by 32 hex digits."
+        },
+        "transition": {
+          "$ref": "#/$defs/transition"
+        },
+        "rule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "version"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "rul_ followed by 32 hex digits."
+            },
+            "version": {
+              "type": "integer",
+              "description": "The rule version the alert was made with; at least 1."
+            }
+          }
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "warn",
+            "error",
+            "critical"
+          ]
+        },
+        "facts": {
+          "type": "object",
+          "description": "The facts of the rule's trigger kind (U07's catalog): stable snake_case keys, money as decimal strings, prefixed ids, null for Unknown. See openapi/examples/facts_*.json."
+        },
+        "event": {
+          "$ref": "#/$defs/event"
+        },
+        "corrects": {
+          "type": "string",
+          "description": "The transition id this correction corrects."
+        }
+      }
+    },
+    "transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "n",
+        "at"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "trn_ followed by 32 hex digits."
+        },
+        "n": {
+          "type": "integer",
+          "description": "The transition's number within its alert: 1 is alert.fired; at least 1."
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC with three fraction digits."
+        }
+      }
+    }
+  }
+}

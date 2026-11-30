@@ -1,11 +1,15 @@
 //! `polyzing tenant export|delete`: an allowlisted export, secrets masked, and deletion with the
 //! pruner's last-reference rule (A §10.7, milestone 3).
 //!
-//! Stub: U24b. Frozen by U00b3: the signatures below.
+//! Stub: U24b fills it and sets [`BUILT`]. Frozen by U00b3: the signatures below and `BUILT`.
 
 use polyzing_app::config::Env;
 
 use crate::cli::{Exit, UsageError};
+
+/// Whether `tenant` is built: until then the command line refuses it as not built rather than
+/// running a stub. U24b sets it when it fills this module.
+pub const BUILT: bool = false;
 
 /// A `tenant` subcommand.
 #[derive(Clone, Debug, PartialEq, Eq)]

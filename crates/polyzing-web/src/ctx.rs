@@ -21,7 +21,10 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::enrich::EnrichHook;
 use polyzing_core::entitlements::Entitlements;
 use polyzing_core::ids::{Seq, TenantId};
-use polyzing_core::seams::{DiscordSetup, EngineControl, HealthView, IngestSink, MarketSearch};
+use polyzing_core::seams::{
+    DiscordSetup, EngineControl, HealthView, IngestSink, MarketSearch, PublicReplay,
+    WalletStatusView,
+};
 use polyzing_delivery::kinds::KindOpsRegistry;
 use polyzing_store::alerts::AlertStore;
 use polyzing_store::auth::{ApiKeyStore, AuditLog, SessionStore, SourceStore, UserStore};
@@ -173,6 +176,12 @@ pub struct AppCtx<S> {
     pub health: Arc<dyn HealthView>,
     /// Market search (U37).
     pub market_search: Arc<dyn MarketSearch>,
+    /// Followed wallets' status for the wallet page (U37), scoped to the tenant's own lists.
+    pub wallet_status: Arc<dyn WalletStatusView>,
+    /// Stored public rows for dry runs (U48), read only through the tenant's own lists.
+    /// `polyzing-app`'s `start::web` builds it over the store, or passes `NotConfigured` where
+    /// no public rows are stored.
+    pub public_replay: Arc<dyn PublicReplay>,
     /// The operations of every destination kind built in this process (U21c dispatches on it).
     pub destination_kinds: Arc<KindOpsRegistry>,
     /// The HKDF subkey of the master key that API-key HMACs use (A §8.3, §13).
@@ -197,6 +206,8 @@ impl<S> Clone for AppCtx<S> {
             discord_setup: Arc::clone(&self.discord_setup),
             health: Arc::clone(&self.health),
             market_search: Arc::clone(&self.market_search),
+            wallet_status: Arc::clone(&self.wallet_status),
+            public_replay: Arc::clone(&self.public_replay),
             destination_kinds: Arc::clone(&self.destination_kinds),
             api_key_pepper: Arc::clone(&self.api_key_pepper),
             settings: Arc::clone(&self.settings),
