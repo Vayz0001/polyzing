@@ -174,13 +174,15 @@ pub struct FailureLimit {
 
 /// A destination's failed attempts since its last accepted one: the store's durable streak as a
 /// claim handed it over (`ClaimedDelivery::failure_streak`), extended the way the store extends
-/// it by the outcomes recorded since.
+/// it by the outcomes recorded since, and when the latest-sent failure it counts was sent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FailureStreak(Option<StoredStreak>);
+pub struct FailureStreak(Option<(StoredStreak, UtcMillis)>);
 
 impl From<Option<StoredStreak>> for FailureStreak {
+    /// The store keeps no time past the streak's start, so a taken-over streak's latest failure
+    /// is its first until the actor counts another.
     fn from(stored: Option<StoredStreak>) -> Self {
-        Self(stored)
+        Self(stored.map(|stored| (stored, stored.since)))
     }
 }
 
@@ -189,14 +191,20 @@ impl FailureStreak {
     /// whatever order their outcomes come in.
     pub fn failed(&mut self, at: UtcMillis) {
         self.0 = Some(match self.0 {
-            None => StoredStreak {
-                since: at,
-                failures: NonZeroU32::MIN,
-            },
-            Some(streak) => StoredStreak {
-                since: streak.since.min(at),
-                failures: streak.failures.saturating_add(1),
-            },
+            None => (
+                StoredStreak {
+                    since: at,
+                    failures: NonZeroU32::MIN,
+                },
+                at,
+            ),
+            Some((streak, latest)) => (
+                StoredStreak {
+                    since: streak.since.min(at),
+                    failures: streak.failures.saturating_add(1),
+                },
+                latest.max(at),
+            ),
         });
     }
 
@@ -209,17 +217,19 @@ impl FailureStreak {
     #[must_use]
     pub const fn failures(&self) -> u32 {
         match self.0 {
-            Some(streak) => streak.failures.get(),
+            Some((streak, _)) => streak.failures.get(),
             None => 0,
         }
     }
 
-    /// Whether the streak has reached `limit` at `now`.
+    /// Whether the streak has reached `limit` at `now`: enough failures, failing from its start
+    /// to `now` or to its latest-sent failure, whichever is later, so a failure sent before
+    /// another but counted after it does not move the end back.
     #[must_use]
     pub fn reached(&self, limit: FailureLimit, now: UtcMillis) -> bool {
-        self.0.is_some_and(|streak| {
+        self.0.is_some_and(|(streak, latest)| {
             streak.failures.get() >= limit.failures
-                && now.saturating_duration_since(streak.since) >= limit.failing_for
+                && now.max(latest).saturating_duration_since(streak.since) >= limit.failing_for
         })
     }
 }
@@ -385,6 +395,26 @@ mod tests {
         }));
         most.failed(day_later);
         assert_eq!(most.failures(), u32::MAX);
+    }
+
+    #[test]
+    fn a_failure_counted_after_a_later_sent_one_keeps_the_later_end() {
+        let limit = WEBHOOK.disable_after.unwrap();
+        let day = secs(24 * 3_600);
+        let mut streak = FailureStreak::from(Some(StoredStreak {
+            since: T0,
+            failures: NonZeroU32::new(18).unwrap(),
+        }));
+        streak.failed(T0.saturating_add(day).saturating_add(secs(10)));
+        assert!(
+            !streak.reached(limit, T0.saturating_add(day)),
+            "19 failures"
+        );
+        // Sent before the one above, counted after it.
+        let earlier = T0.saturating_add(day).saturating_sub(secs(10));
+        streak.failed(earlier);
+        assert_eq!(streak.failures(), 20);
+        assert!(streak.reached(limit, earlier));
     }
 
     #[test]

@@ -22,7 +22,7 @@
 //! committed after that read can still race the request or the disable; closing that window
 //! needs a generation fence in the writer (store follow-up).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -351,6 +351,10 @@ where
             listed: listened,
             stops: self.stops.clone(),
             in_flight: JoinSet::new(),
+            dispatched: HashMap::new(),
+            next_dispatch: 0,
+            settled: BTreeMap::new(),
+            next_counted: 0,
             limited: HashMap::new(),
             streak: FailureStreak::default(),
             streak_generation: None,
@@ -397,6 +401,42 @@ struct Attempt {
     outcome: Outcome,
     /// The row's 429s so far, while it waits for another request from this actor.
     rate_limited: Option<u32>,
+}
+
+/// What a request's outcome does to its destination's failure streak, as the store records it:
+/// a request the receiver answered either resets it or extends it from when it was sent.
+#[derive(Clone, Copy, Debug)]
+enum StreakOutcome {
+    Succeeded {
+        generation: u64,
+    },
+    Failed {
+        error: DeliveryError,
+        at: UtcMillis,
+        generation: u64,
+    },
+}
+
+impl StreakOutcome {
+    /// The streak outcome of `attempt`, if it has one: a refusal disables the destination
+    /// instead, and a request that was not answered, or whose outcome was not recorded, has none.
+    const fn of(attempt: &Attempt) -> Option<Self> {
+        let generation = attempt.generation;
+        match attempt.outcome {
+            Outcome::Accepted => Some(Self::Succeeded { generation }),
+            Outcome::RateLimited { at } => Some(Self::Failed {
+                error: DeliveryError::Http(429),
+                at,
+                generation,
+            }),
+            Outcome::Failed { error, at } => Some(Self::Failed {
+                error,
+                at,
+                generation,
+            }),
+            Outcome::Refused(_) | Outcome::Expired | Outcome::Uncounted | Outcome::Store(_) => None,
+        }
+    }
 }
 
 /// What a request said about its destination.
@@ -492,6 +532,18 @@ struct Actor<S> {
     listed: watch::Receiver<bool>,
     stops: Stops,
     in_flight: JoinSet<Attempt>,
+    /// The dispatch number of each request in flight, by task: the order the actor started them
+    /// in, which is the order they go out unless one is held up before it is sent. The disable
+    /// rule's day runs to the latest-sent failure whatever the order (`FailureStreak::reached`).
+    dispatched: HashMap<TaskId, u64>,
+    next_dispatch: u64,
+    /// Streak outcomes of settled requests, by dispatch number, waiting for those of every
+    /// request started before them (`None` for one without), so the streak counts them in the
+    /// order the requests went out, as the store recorded them, whatever order their answers
+    /// settle in.
+    settled: BTreeMap<u64, Option<StreakOutcome>>,
+    /// The dispatch number whose streak outcome is counted next.
+    next_counted: u64,
     /// The 429s of rows waiting for another request, which use none of their tries (A §7.3).
     /// Kept in memory: after a restart a row's earlier 429s count as tries (store follow-up).
     limited: HashMap<DeliveryId, u32>,
@@ -553,7 +605,7 @@ where
             tokio::select! {
                 biased;
                 () = self.stops.stopped(), if !stopping => stopping = true,
-                Some(joined) = self.in_flight.join_next() => self.settle(joined).await?,
+                Some(joined) = self.in_flight.join_next_with_id() => self.settle(joined).await?,
                 changed = self.wakes.commits.changed(), if commits_open => {
                     commits_open = changed.is_ok();
                 }
@@ -667,7 +719,9 @@ where
                             row,
                             token: token.clone(),
                         };
-                        self.in_flight.spawn(request.attempt());
+                        let task = self.in_flight.spawn(request.attempt());
+                        self.dispatched.insert(task.id(), self.next_dispatch);
+                        self.next_dispatch = self.next_dispatch.saturating_add(1);
                     }
                 }
             }
@@ -725,10 +779,44 @@ where
         Ok(())
     }
 
+    /// Counts the streak outcome of the request of `task` once those of every request started
+    /// before it are counted, and any that were waiting for it, disabling the destination once its
+    /// streak reaches the kind's limit.
+    async fn count_in_order(
+        &mut self,
+        task: TaskId,
+        outcome: Option<StreakOutcome>,
+    ) -> Result<(), DeliveryFatal> {
+        let Some(number) = self.dispatched.remove(&task) else {
+            return Ok(());
+        };
+        self.settled.insert(number, outcome);
+        while let Some(outcome) = self.settled.remove(&self.next_counted) {
+            self.next_counted = self.next_counted.saturating_add(1);
+            match outcome {
+                Some(StreakOutcome::Succeeded { generation }) => {
+                    if let Some(streak) = self.streak_at(generation) {
+                        streak.succeeded();
+                    }
+                }
+                Some(StreakOutcome::Failed {
+                    error,
+                    at,
+                    generation,
+                }) => self.failed(error, at, generation).await?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Counts what a finished request came to, disabling the destination when it says so.
-    async fn settle(&mut self, joined: Result<Attempt, JoinError>) -> Result<(), DeliveryFatal> {
-        let attempt = match joined {
-            Ok(attempt) => attempt,
+    async fn settle(
+        &mut self,
+        joined: Result<(TaskId, Attempt), JoinError>,
+    ) -> Result<(), DeliveryFatal> {
+        let (task, attempt) = match joined {
+            Ok(joined) => joined,
             Err(error) => {
                 tracing::error!(
                     %error,
@@ -736,29 +824,22 @@ where
                     "a delivery request task failed; the row is claimed again once its lease \
                      expires"
                 );
-                return Ok(());
+                return self.count_in_order(error.id(), None).await;
             }
         };
         if let Some(limited) = attempt.rate_limited.filter(|limited| *limited > 0) {
             self.limited.insert(attempt.delivery, limited);
         }
+        self.count_in_order(task, StreakOutcome::of(&attempt))
+            .await?;
         match attempt.outcome {
-            Outcome::Accepted => {
-                if let Some(streak) = self.streak_at(attempt.generation) {
-                    streak.succeeded();
-                }
-            }
-            Outcome::Uncounted => {}
-            Outcome::RateLimited { at } => {
-                let error = DeliveryError::Http(429);
-                return self.failed(error, at, attempt.generation).await;
-            }
+            Outcome::Accepted
+            | Outcome::RateLimited { .. }
+            | Outcome::Failed { .. }
+            | Outcome::Uncounted => {}
             Outcome::Expired => {
                 self.expired.add();
                 metrics::counter!("deliveries_expired_total").increment(1);
-            }
-            Outcome::Failed { error, at } => {
-                return self.failed(error, at, attempt.generation).await;
             }
             Outcome::Refused(error) => return self.disable(error, None, attempt.generation).await,
             Outcome::Store(StoreError::Fatal(error)) => {

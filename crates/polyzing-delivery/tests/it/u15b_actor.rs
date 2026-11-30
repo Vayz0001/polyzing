@@ -367,6 +367,10 @@ enum Point {
     NextDue,
     MarkSent,
     Fail,
+    /// After `complete` has written: the outcome is recorded, its answer not yet back.
+    Completed,
+    /// After `retry_at` has written.
+    RetriedAt,
 }
 
 /// A held store call: the test learns when it arrived and lets it through.
@@ -472,9 +476,12 @@ impl DeliveryQueue for Gated {
         external: Option<&ExternalId>,
         now: UtcMillis,
     ) -> StoreResult<LeaseOutcome> {
-        self.inner
+        let written = self
+            .inner
             .complete(tenant, delivery, token, external, now)
-            .await
+            .await;
+        self.pass(Point::Completed).await;
+        written
     }
 
     async fn retry_at(
@@ -485,9 +492,12 @@ impl DeliveryQueue for Gated {
         at: UtcMillis,
         error: &DeliveryError,
     ) -> StoreResult<LeaseOutcome> {
-        self.inner
+        let written = self
+            .inner
             .retry_at(tenant, delivery, token, at, error)
-            .await
+            .await;
+        self.pass(Point::RetriedAt).await;
+        written
     }
 
     async fn fail(
@@ -2383,4 +2393,195 @@ async fn a_429_counts_toward_the_webhook_failure_streak() {
     assert_eq!(event.details["status"], 429);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
     h.stop().await.unwrap();
+}
+
+/// A row failure that fails it for good: one more failure of its destination, and no retry.
+#[cfg(test)]
+fn failed_for_good() -> Answer {
+    Answer::Now(SendOutcome::Permanent {
+        error: DeliveryError::Http(400),
+        scope: FailureScope::Delivery,
+    })
+}
+
+#[cfg(test)]
+fn is_failed(record: &DeliveryRecord) -> bool {
+    matches!(record.status, DeliveryStatus::Failed(_))
+}
+
+/// Commits `count` rows to `to` that fail for good at their first request.
+#[cfg(test)]
+async fn failing_for_good(h: &Harness, to: Target, count: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        let (row, item) = h.alert(to);
+        h.sender.script(row.delivery, [failed_for_good()]);
+        h.commit(item).await;
+        rows.push(row);
+    }
+    rows
+}
+
+/// The streak counts outcomes in the order their requests went out, as the store records them:
+/// a success sent before a failure resets the streak first, however late its answer settles, so
+/// a webhook that has just accepted a row is not disabled.
+#[tokio::test]
+async fn a_success_settling_after_a_later_failure_still_resets_the_streak_first() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let before = failing_for_good(&h, hook, 19).await;
+    let store = h.gated();
+    h.start_with(store.clone());
+    for row in &before {
+        h.settled(row, is_failed).await;
+    }
+    h.advance_to(at(24 * 3_600 + 1));
+
+    // The success is recorded, but its answer settles only after the failure sent after it.
+    let success = store.hold(Point::Completed, store.calls(Point::Completed) + 1);
+    let (accepted, item) = h.alert(hook);
+    h.commit(item).await;
+    success.arrived().await;
+    let (failing, item) = h.alert(hook);
+    h.sender.script(failing.delivery, [failed_with(503)]);
+    h.commit(item).await;
+    h.settled(&failing, is_retrying).await;
+    success.release();
+    h.stop().await.unwrap();
+
+    assert_eq!(h.record(&accepted).await.status, DeliveryStatus::Sent);
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
+    assert!(h.facts.raised().is_empty());
+}
+
+/// The disable rule measures the streak from its start to the latest-sent failure it counts: a
+/// failure sent after the day is up, counted before one sent just before the day was up, still
+/// disables the webhook at the twentieth failure, once.
+#[tokio::test]
+async fn the_twentieth_failure_disables_when_one_sent_after_the_day_is_counted_first() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let before = failing_for_good(&h, hook, 18).await;
+    let store = h.gated();
+    h.start_with(store.clone());
+    for row in &before {
+        h.settled(row, is_failed).await;
+    }
+    let (just_before, just_after) = (at(24 * 3_600 - 10), at(24 * 3_600 + 10));
+    h.advance_to(just_before);
+
+    // The first request is held before it goes out (its own read of the destination, after the
+    // claim's), the second goes out at once, and its answer comes back last.
+    let late = store.hold(Point::Destination, store.calls(Point::Destination) + 2);
+    let (sent_late, item) = h.alert(hook);
+    h.sender.script(sent_late.delivery, [failed_with(503)]);
+    h.commit(item).await;
+    late.arrived().await;
+    let gate = Arc::new(Gate::new());
+    let (sent_early, item) = h.alert(hook);
+    let failed = SendOutcome::Retry {
+        after: None,
+        error: DeliveryError::Http(503),
+    };
+    h.sender.script(
+        sent_early.delivery,
+        [Answer::Held(Arc::clone(&gate), failed)],
+    );
+    h.commit(item).await;
+    let sent = h.sender.wait_for(19).await;
+    assert_eq!(
+        (sent[18].delivery, sent[18].at),
+        (sent_early.delivery, just_before)
+    );
+
+    h.advance_to(just_after);
+    late.release();
+    let sent = h.sender.wait_for(20).await;
+    assert_eq!(
+        (sent[19].delivery, sent[19].at),
+        (sent_late.delivery, just_after)
+    );
+    h.settled(&sent_late, is_retrying).await;
+    assert!(h.facts.raised().is_empty());
+    gate.notify_one();
+    let raised = h.facts.wait_for(1).await;
+    let event = system(&raised[0], h.tenant);
+    assert_eq!(event.kind, SystemKind::DestinationDisabled);
+    assert_eq!(event.details["failures"], 20);
+    h.settled(&sent_early, is_retrying).await;
+    h.stop().await.unwrap();
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
+    assert_eq!(h.facts.raised().len(), 1);
+}
+
+/// Turning a disabled webhook back on starts its failure streak over: one more failure leaves
+/// it on.
+#[tokio::test]
+async fn a_webhook_turned_back_on_counts_its_failures_afresh() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let before = failing_for_good(&h, hook, 19).await;
+    h.start();
+    for row in &before {
+        h.settled(row, is_failed).await;
+    }
+    h.advance_to(at(24 * 3_600 + 1));
+    let (twentieth, item) = h.alert(hook);
+    h.sender.script(twentieth.delivery, [failed_for_good()]);
+    h.commit(item).await;
+    let raised = h.facts.wait_for(1).await;
+    assert_eq!(
+        system(&raised[0], h.tenant).kind,
+        SystemKind::DestinationDisabled
+    );
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
+
+    let on = DestinationStatusChange {
+        status: DestinationStatus::Active,
+        reason: None,
+    };
+    h.store
+        .set_destination_status(h.tenant, hook.id, &on, h.clock.now())
+        .await
+        .unwrap();
+    let (again, item) = h.alert(hook);
+    h.sender.script(again.delivery, [failed_for_good()]);
+    h.commit(item).await;
+    h.settled(&again, is_failed).await;
+    h.stop().await.unwrap();
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
+    assert_eq!(h.facts.raised().len(), 1);
+}
+
+/// A claim made while a request is out does not take the store's streak again: the failure that
+/// request already recorded counts once, when its answer settles.
+#[tokio::test]
+async fn a_claim_while_a_request_is_out_does_not_count_its_failure_twice() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let before = failing_for_good(&h, hook, 18).await;
+    let store = h.gated();
+    h.start_with(store.clone());
+    for row in &before {
+        h.settled(row, is_failed).await;
+    }
+    h.advance_to(at(24 * 3_600 + 1));
+
+    // The nineteenth failure is recorded, and its answer is still out when the next row is
+    // claimed.
+    let out = store.hold(Point::RetriedAt, store.calls(Point::RetriedAt) + 1);
+    let (failing, item) = h.alert(hook);
+    h.sender.script(failing.delivery, [failed_with(503)]);
+    h.commit(item).await;
+    out.arrived().await;
+    let (next, item) = h.alert(hook);
+    h.commit(item).await;
+    h.settled(&next, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    out.release();
+    h.stop().await.unwrap();
+
+    assert!(is_retrying(&h.record(&failing).await));
+    assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
+    assert!(h.facts.raised().is_empty());
 }
