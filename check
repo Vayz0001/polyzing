@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# rustup installs the toolchain here; shells that never sourced ~/.cargo/env still find it.
+if [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi
+
 step() { printf '\n== %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 need() { have "$1" || { echo "missing tool: $1 ($2)"; exit 1; }; }
