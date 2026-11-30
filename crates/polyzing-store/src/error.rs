@@ -1,7 +1,8 @@
 //! The error every store operation returns.
 //!
-//! Stub: U06b owns this module. The variants below are the ones other units rely on before
-//! U06b is built (U06a's full lane, the engine's exit 75, the API's limit errors).
+//! A backend-specific failure (a migration that changed after it was applied, a SQLite error)
+//! travels as the source of [`StoreError::Backend`] or [`StoreError::Fatal`], so callers that
+//! need it can downcast.
 
 use polyzing_core::entitlements::LimitExceeded;
 

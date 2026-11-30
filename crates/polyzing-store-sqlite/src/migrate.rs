@@ -2,4 +2,214 @@
 //! a sha256; a changed applied file is a startup error and a zero-byte file is skipped and never
 //! recorded (A §10.3).
 //!
-//! Stub: U06b.
+//! A zero-byte file is "not written yet", so the stubs created up front cannot brick a database,
+//! and it is applied once it has content, even after a higher number. Migrations are
+//! forward-only: a database that records a migration this build does not have is refused, so an
+//! older binary never runs on a newer schema.
+
+use polyzing_core::clock::UtcMillis;
+use rusqlite::{Connection, TransactionBehavior};
+
+/// One migration file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Migration {
+    /// Its number, `NNNN` in the file name.
+    pub version: u32,
+    /// The file name without `.sql`.
+    pub name: &'static str,
+    /// Its SQL; empty while the file is a zero-byte stub.
+    pub sql: &'static str,
+}
+
+impl Migration {
+    /// The sha256 of its SQL, as recorded in `schema_migrations`.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        let digest = ring::digest::digest(&ring::digest::SHA256, self.sql.as_bytes());
+        let mut sha = [0; 32];
+        sha.copy_from_slice(digest.as_ref());
+        sha
+    }
+
+    /// Whether the file is a zero-byte stub, which is skipped and never recorded.
+    #[must_use]
+    pub const fn is_stub(&self) -> bool {
+        self.sql.is_empty()
+    }
+}
+
+macro_rules! migrations {
+    ($($version:literal $name:literal),* $(,)?) => {
+        [$(Migration {
+            version: $version,
+            name: $name,
+            sql: include_str!(concat!("../migrations/", $name, ".sql")),
+        }),*]
+    };
+}
+
+/// Every migration of this build, in order. Each file has one owner (BUILD-PLAN 0.1).
+pub const MIGRATIONS: &[Migration] = &migrations![
+    1 "0001_instance_tenants",
+    2 "0002_events_alerts",
+    3 "0003_auth",
+    4 "0004_rules",
+    5 "0005_markets",
+    6 "0006_chain",
+    7 "0007_positions",
+    8 "0008_discord_bot",
+];
+
+/// Why the database cannot be migrated. Every variant stops startup.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    /// An applied migration's file changed since it was applied.
+    #[error("migration {name} changed after it was applied; restore the file it was applied from")]
+    Modified {
+        /// Its file name without `.sql`.
+        name: &'static str,
+    },
+    /// The database records a migration this build does not have: it was migrated by a newer
+    /// build.
+    #[error("the database has migration {version}, which this build does not know")]
+    Unknown {
+        /// The recorded number.
+        version: i64,
+    },
+    /// A migration failed and rolled back; it is not recorded.
+    #[error("migration {name} failed: {source}")]
+    Failed {
+        /// Its file name without `.sql`.
+        name: &'static str,
+        /// SQLite's error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// Reading or writing `schema_migrations` failed.
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// The migrations of `migrations` that `conn`'s database has not applied, stubs left out, in
+/// order. For `polyzing migrate --check`.
+///
+/// # Errors
+///
+/// [`MigrateError::Modified`] or [`MigrateError::Unknown`] when the applied ones do not match
+/// `migrations`, or any SQLite error.
+pub fn pending<'m>(
+    conn: &Connection,
+    migrations: &'m [Migration],
+) -> Result<Vec<&'m Migration>, MigrateError> {
+    create_table(conn)?;
+    let applied = applied(conn)?;
+    verify(&applied, migrations)?;
+    Ok(migrations
+        .iter()
+        .filter(|migration| !migration.is_stub())
+        .filter(|migration| {
+            !applied
+                .iter()
+                .any(|(version, _)| *version == i64::from(migration.version))
+        })
+        .collect())
+}
+
+/// Applies the pending migrations of `migrations` in order, each in its own transaction that
+/// also records it at `now`, and returns their numbers. Every applied migration is checked
+/// first, so nothing runs on a database whose history does not match.
+///
+/// # Errors
+///
+/// As [`pending`]; [`MigrateError::Failed`] when a migration fails, after the ones before it
+/// were applied.
+pub fn migrate(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    now: UtcMillis,
+) -> Result<Vec<u32>, MigrateError> {
+    let pending = pending(conn, migrations)?;
+    let mut done = Vec::with_capacity(pending.len());
+    for migration in pending {
+        apply(conn, migration, now)?;
+        done.push(migration.version);
+    }
+    Ok(done)
+}
+
+fn create_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            sha256 BLOB NOT NULL CHECK (length(sha256) = 32),
+            applied_at INTEGER NOT NULL
+        ) STRICT",
+    )
+}
+
+/// The recorded migrations: number and sha256.
+fn applied(conn: &Connection) -> rusqlite::Result<Vec<(i64, [u8; 32])>> {
+    let mut rows =
+        conn.prepare("SELECT version, sha256 FROM schema_migrations ORDER BY version")?;
+    rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+fn verify(applied: &[(i64, [u8; 32])], migrations: &[Migration]) -> Result<(), MigrateError> {
+    for &(version, sha) in applied {
+        let migration = migrations
+            .iter()
+            .find(|migration| i64::from(migration.version) == version)
+            .ok_or(MigrateError::Unknown { version })?;
+        if migration.sha256() != sha {
+            return Err(MigrateError::Modified {
+                name: migration.name,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply(conn: &mut Connection, migration: &Migration, now: UtcMillis) -> Result<(), MigrateError> {
+    let failed = |source| MigrateError::Failed {
+        name: migration.name,
+        source,
+    };
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    tx.execute_batch(migration.sql).map_err(failed)?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?1, ?2, ?3, ?4)",
+        (
+            migration.version,
+            migration.name,
+            migration.sha256(),
+            now.as_millis(),
+        ),
+    )
+    .map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_migrations_are_numbered_in_order_after_their_files() {
+        let mut previous = 0;
+        for migration in MIGRATIONS {
+            assert_eq!(migration.version, previous + 1, "{}", migration.name);
+            assert!(
+                migration
+                    .name
+                    .starts_with(&format!("{:04}_", migration.version)),
+                "{}",
+                migration.name
+            );
+            previous = migration.version;
+        }
+    }
+}
