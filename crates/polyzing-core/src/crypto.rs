@@ -5,14 +5,15 @@
 //! - [`MasterKey`]: the instance's 32-byte root secret. HKDF-SHA256 derives from it the
 //!   [`SecretCipher`] key and the [`ApiKeyPepper`] (A §13).
 //! - [`SecretCipher`]: ChaCha20-Poly1305 with a random nonce, sealing destination secrets into
-//!   a versioned [`SealedSecret`].
+//!   a versioned [`SealedSecret`] bound to its row by a [`SealContext`].
 //! - [`ApiKey`]: `pzk_<key id>_<secret>` connector keys, stored as an [`ApiKeyMac`] (A §8.3).
 //! - [`SessionToken`] and [`SetupToken`]: 256-bit random tokens; a session is stored only as its
 //!   [`SessionTokenHash`] (A §9).
 //! - [`standard_webhooks`]: Standard Webhooks v1 signatures (A §7.5).
 //!
-//! Stored formats, fixed once data exists: the HKDF labels, the sealed blob layout, the API key
-//! MAC and the session hash, each pinned by a test against an independent implementation.
+//! Stored formats, fixed once data exists: the HKDF labels, the sealed blob layout and its
+//! associated data, the API key MAC and the session hash, each pinned by a test against an
+//! independent implementation.
 //!
 //! No secret appears in any `Debug` output: every type that holds or is derived from a secret
 //! prints `[REDACTED]`, there is no `Display` for secrets, and errors never carry the input
@@ -35,7 +36,7 @@ use ring::{aead, digest, hkdf, hmac};
 use secrecy::{ExposeSecret as _, SecretBox, SecretSlice, SecretString};
 use zeroize::Zeroizing;
 
-use crate::ids::ApiKeyId;
+use crate::ids::{ApiKeyId, DestinationId, TenantId};
 
 /// What `Debug` prints in place of a secret.
 const REDACTED: &str = "[REDACTED]";
@@ -98,6 +99,11 @@ pub enum PasswordHashError {
     /// A PHC string for another algorithm or another argon2 version than argon2id v19.
     #[error("unsupported password hash algorithm")]
     Unsupported,
+    /// Parameters above the verification budget: verifying would cost more memory or time than
+    /// [`PasswordHash::MAX_MEMORY_KIB`], [`PasswordHash::MAX_ITERATIONS`] and
+    /// [`PasswordHash::MAX_PARALLELISM`] allow.
+    #[error("password hash parameters exceed the verification budget")]
+    OverBudget,
 }
 
 /// Why a [`SealedSecret`] did not open.
@@ -204,6 +210,12 @@ impl PasswordHash {
     pub const ITERATIONS: u32 = 2;
     /// argon2 lanes.
     pub const PARALLELISM: u32 = 1;
+    /// The most memory, in KiB, a stored hash may ask verification to fill.
+    pub const MAX_MEMORY_KIB: u32 = 65_536;
+    /// The most passes a stored hash may ask verification to make.
+    pub const MAX_ITERATIONS: u32 = 4;
+    /// The most lanes a stored hash may ask verification to use.
+    pub const MAX_PARALLELISM: u32 = 4;
     /// Salt bytes; the PHC string format's recommendation.
     const SALT_LEN: usize = 16;
 
@@ -240,13 +252,17 @@ impl PasswordHash {
         }
     }
 
-    /// Parses a stored PHC string: argon2id version 19, parameters argon2 accepts, a salt and a
-    /// hash. The parameters may differ from the ones new hashes use.
+    /// Parses a stored PHC string: argon2id version 19, the parameters `m`, `t` and `p` each
+    /// exactly once and nothing else, a salt and a hash. The parameters may differ from the ones
+    /// new hashes use, but never exceed the verification budget, so a tampered or foreign row
+    /// cannot make a login fill gigabytes or run for minutes.
     ///
     /// # Errors
     ///
-    /// [`PasswordHashError::Unsupported`] for another algorithm or version, otherwise
-    /// [`PasswordHashError::Malformed`].
+    /// [`PasswordHashError::Unsupported`] for another algorithm or version,
+    /// [`PasswordHashError::OverBudget`] for parameters above [`MAX_MEMORY_KIB`](Self::MAX_MEMORY_KIB),
+    /// [`MAX_ITERATIONS`](Self::MAX_ITERATIONS) or [`MAX_PARALLELISM`](Self::MAX_PARALLELISM),
+    /// otherwise [`PasswordHashError::Malformed`].
     pub fn parse(phc: &str) -> Result<Self, PasswordHashError> {
         let parsed = Phc::new(phc).map_err(|_| PasswordHashError::Malformed)?;
         if parsed.salt.is_none() || parsed.hash.is_none() {
@@ -256,6 +272,13 @@ impl PasswordHash {
             || parsed.version != Some(u32::from(Version::V0x13))
         {
             return Err(PasswordHashError::Unsupported);
+        }
+        let (memory_kib, iterations, parallelism) = Self::costs(&parsed)?;
+        if memory_kib > Self::MAX_MEMORY_KIB
+            || iterations > Self::MAX_ITERATIONS
+            || parallelism > Self::MAX_PARALLELISM
+        {
+            return Err(PasswordHashError::OverBudget);
         }
         Params::try_from(&parsed).map_err(|_| PasswordHashError::Malformed)?;
         Ok(Self {
@@ -268,7 +291,37 @@ impl PasswordHash {
     pub fn as_phc(&self) -> &str {
         &self.phc
     }
+
+    /// `m`, `t` and `p`, each required exactly once. argon2 would default an omitted one and
+    /// let a repeated one override the first, and would accept `keyid` and `data`, which
+    /// PolyZing never writes.
+    fn costs(parsed: &Phc) -> Result<(u32, u32, u32), PasswordHashError> {
+        let (mut memory_kib, mut iterations, mut parallelism) = (None, None, None);
+        for (name, value) in parsed.params.iter() {
+            let slot = match name.as_str() {
+                "m" => &mut memory_kib,
+                "t" => &mut iterations,
+                "p" => &mut parallelism,
+                _ => return Err(PasswordHashError::Malformed),
+            };
+            let cost = value.decimal().map_err(|_| PasswordHashError::Malformed)?;
+            if slot.replace(cost).is_some() {
+                return Err(PasswordHashError::Malformed);
+            }
+        }
+        match (memory_kib, iterations, parallelism) {
+            (Some(m), Some(t), Some(p)) => Ok((m, t, p)),
+            _ => Err(PasswordHashError::Malformed),
+        }
+    }
 }
+
+// New hashes must fit the budget `parse` enforces, or none would verify after a restart.
+const _: () = assert!(
+    PasswordHash::MEMORY_KIB <= PasswordHash::MAX_MEMORY_KIB
+        && PasswordHash::ITERATIONS <= PasswordHash::MAX_ITERATIONS
+        && PasswordHash::PARALLELISM <= PasswordHash::MAX_PARALLELISM
+);
 
 impl fmt::Debug for PasswordHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -361,6 +414,34 @@ impl fmt::Debug for MasterKey {
 const SEALED_V1: u8 = 1;
 /// Version byte and nonce: the bytes before the ciphertext.
 const SEALED_HEADER_LEN: usize = 1 + aead::NONCE_LEN;
+/// Associated data: the version byte, then the tenant's and the destination's 16 UUID bytes.
+/// Every part has a fixed length, so the encoding is unambiguous.
+const SEALED_AAD_LEN: usize = 1 + 16 + 16;
+
+/// The row a sealed secret belongs to (`destinations.config_enc`, A §10.2). Its bytes are
+/// authenticated with the blob, so a blob copied to another destination or tenant does not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealContext {
+    /// The tenant that owns the destination.
+    pub tenant: TenantId,
+    /// The destination whose configuration is sealed.
+    pub destination: DestinationId,
+}
+
+impl SealContext {
+    fn associated_data(self, version: u8) -> [u8; SEALED_AAD_LEN] {
+        let (tenant, destination) = (self.tenant.as_uuid(), self.destination.as_uuid());
+        let parts = [version]
+            .into_iter()
+            .chain(*tenant.as_bytes())
+            .chain(*destination.as_bytes());
+        let mut aad = [0u8; SEALED_AAD_LEN];
+        for (byte, part) in aad.iter_mut().zip(parts) {
+            *byte = part;
+        }
+        aad
+    }
+}
 
 /// Seals and opens destination secrets with ChaCha20-Poly1305 under a key derived from the
 /// [`MasterKey`] (A §13).
@@ -372,41 +453,54 @@ pub struct SecretCipher {
 }
 
 impl SecretCipher {
-    /// Seals `plaintext` into `01 || nonce || ciphertext || tag`, authenticating the version
-    /// byte as associated data.
+    /// Seals `plaintext` for the row `context` into `01 || nonce || ciphertext || tag`,
+    /// authenticating the version byte and the context as associated data.
     ///
     /// # Errors
     ///
     /// [`CryptoError::Random`] when the system random number generator fails, and
     /// [`CryptoError::Seal`] for a plaintext longer than ChaCha20-Poly1305 allows.
-    pub fn seal(&self, plaintext: &[u8]) -> Result<SealedSecret, CryptoError> {
+    pub fn seal(
+        &self,
+        context: SealContext,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, CryptoError> {
         let nonce = random_bytes::<{ aead::NONCE_LEN }>()?;
         let tag_len = aead::CHACHA20_POLY1305.tag_len();
-        // Exact capacity: the plaintext is encrypted in place and no reallocation copies it.
-        let mut blob = Vec::with_capacity(SEALED_HEADER_LEN + plaintext.len() + tag_len);
+        // Exact capacity, so no reallocation leaves a plaintext copy behind; wiped on drop, so
+        // the plaintext copied in is gone on every error path too.
+        let mut blob = Zeroizing::new(Vec::with_capacity(
+            SEALED_HEADER_LEN + plaintext.len() + tag_len,
+        ));
         blob.push(SEALED_V1);
         blob.extend_from_slice(nonce.as_slice());
         blob.extend_from_slice(plaintext);
-        let (header, in_out) = blob.split_at_mut(SEALED_HEADER_LEN);
+        let in_out = &mut blob[SEALED_HEADER_LEN..];
         let tag = self
             .key
             .seal_in_place_separate_tag(
                 aead::Nonce::assume_unique_for_key(*nonce),
-                aead::Aad::from(&header[..1]),
+                aead::Aad::from(context.associated_data(SEALED_V1)),
                 in_out,
             )
             .map_err(|_| CryptoError::Seal)?;
         blob.extend_from_slice(tag.as_ref());
-        Ok(SealedSecret(blob))
+        // Only ciphertext is left; the emptied buffer has nothing to wipe.
+        Ok(SealedSecret(std::mem::take(&mut *blob)))
     }
 
-    /// Opens a blob [`seal`](Self::seal) made.
+    /// Opens a blob [`seal`](Self::seal) made for the same `context`.
     ///
     /// # Errors
     ///
     /// [`OpenError::UnknownVersion`] before any decryption, [`OpenError::Truncated`] for a blob
-    /// too short to hold a nonce and a tag, and [`OpenError::Forged`] when authentication fails.
-    pub fn open(&self, sealed: &SealedSecret) -> Result<SecretSlice<u8>, OpenError> {
+    /// too short to hold a nonce and a tag, and [`OpenError::Forged`] when authentication fails,
+    /// including for a blob sealed for another row.
+    pub fn open(
+        &self,
+        context: SealContext,
+        sealed: &SealedSecret,
+    ) -> Result<SecretSlice<u8>, OpenError> {
         let blob = sealed.as_bytes();
         let version = *blob.first().ok_or(OpenError::Truncated)?;
         if version != SEALED_V1 {
@@ -422,7 +516,11 @@ impl SecretCipher {
         let mut buffer = Zeroizing::new(ciphertext.to_vec());
         let plaintext = self
             .key
-            .open_in_place(nonce, aead::Aad::from(&header[..1]), buffer.as_mut_slice())
+            .open_in_place(
+                nonce,
+                aead::Aad::from(context.associated_data(version)),
+                buffer.as_mut_slice(),
+            )
             .map_err(|_| OpenError::Forged)?;
         Ok(SecretSlice::from(plaintext.to_vec()))
     }
@@ -435,7 +533,8 @@ impl fmt::Debug for SecretCipher {
 }
 
 /// A secret sealed by [`SecretCipher::seal`]: `version || nonce || ciphertext || tag`, version 1
-/// being ChaCha20-Poly1305 under the HKDF label `polyzing/v1/secret-cipher`. Stored as a blob
+/// being ChaCha20-Poly1305 under the HKDF label `polyzing/v1/secret-cipher` with
+/// `version || tenant uuid || destination uuid` as associated data. Stored as a blob
 /// (`destinations.config_enc`, A §10.2); only [`SecretCipher::open`] checks it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealedSecret(Vec<u8>);
@@ -752,8 +851,8 @@ pub mod standard_webhooks {
     //! The `webhook-signature` header is a space-separated list of entries
     //! `v1,<base64 HMAC-SHA256(secret, "<webhook-id>.<webhook-timestamp>.<body>")>`. While a
     //! secret rotates, [`sign`] signs with the current and the previous secret (A §7.5: 24 h), and
-    //! [`verify`] accepts a header when any entry matches. The message id must not contain a
-    //! `.`; PolyZing signs with delivery ids, which never do.
+    //! [`verify`] accepts a header when any entry matches. A [`WebhookId`] never contains a `.`,
+    //! and the timestamp is a canonical decimal, so the signed text splits one way only.
 
     use std::fmt;
 
@@ -764,15 +863,67 @@ pub mod standard_webhooks {
     use zeroize::Zeroizing;
 
     use super::{
-        CryptoError, KeyFormatError, REDACTED, constant_time_eq, padded_base64_len, random_bytes,
+        CryptoError, KEY_LEN, KeyFormatError, REDACTED, constant_time_eq, padded_base64_len,
+        random_bytes,
     };
     use crate::clock::UtcMillis;
+    use crate::ids::DeliveryId;
 
     /// The prefix of a webhook secret's text form.
     pub const SECRET_PREFIX: &str = "whsec_";
     /// How far a `webhook-timestamp` may be from the receiver's clock, in seconds, either way:
     /// five minutes, as in the reference libraries.
     pub const TOLERANCE_SECS: i64 = 5 * 60;
+
+    /// The version prefix of a symmetric signature entry.
+    const ENTRY_PREFIX: &str = "v1,";
+    /// Characters in a `v1` entry: the prefix and the padded base64 of an HMAC-SHA256.
+    const ENTRY_LEN: usize = ENTRY_PREFIX.len() + padded_base64_len(KEY_LEN);
+
+    /// A `webhook-id`: 1 to [`MAX_LEN`](Self::MAX_LEN) visible ASCII characters (`!` to `~`, so
+    /// no space or control character) other than `.`, so the signed text `id.timestamp.body`
+    /// splits one way only. PolyZing signs with delivery ids.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct WebhookId(String);
+
+    impl WebhookId {
+        /// The most characters an id may have.
+        pub const MAX_LEN: usize = 256;
+
+        /// Validates a `webhook-id`.
+        ///
+        /// # Errors
+        ///
+        /// [`InvalidWebhookId`] for an empty or too long id, a `.`, or a character outside
+        /// visible ASCII.
+        pub fn parse(text: &str) -> Result<Self, InvalidWebhookId> {
+            let valid = (1..=Self::MAX_LEN).contains(&text.len())
+                && text.bytes().all(|b| b.is_ascii_graphic() && b != b'.');
+            if valid {
+                Ok(Self(text.to_owned()))
+            } else {
+                Err(InvalidWebhookId)
+            }
+        }
+
+        /// The id, as the `webhook-id` header carries it.
+        #[must_use]
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl From<DeliveryId> for WebhookId {
+        /// A delivery id's text form, `dlv_` and 32 hex digits, is always a valid id.
+        fn from(id: DeliveryId) -> Self {
+            Self(id.to_string())
+        }
+    }
+
+    /// Why a `webhook-id` was refused.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+    #[error("a webhook id is 1 to 256 visible ASCII characters other than '.'")]
+    pub struct InvalidWebhookId;
 
     /// A webhook signing secret: `whsec_` and the standard, padded base64 of the key bytes.
     /// Sealed at rest (A §7.5); never logged.
@@ -876,8 +1027,9 @@ pub mod standard_webhooks {
         }
     }
 
-    /// The three Standard Webhooks headers of a received message, as they arrived.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    /// The three Standard Webhooks headers of a received message, as they arrived. `Debug`
+    /// redacts the signature.
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct SignedHeaders<'a> {
         /// `webhook-id`.
         pub id: &'a str,
@@ -887,11 +1039,25 @@ pub mod standard_webhooks {
         pub signature: &'a str,
     }
 
+    impl fmt::Debug for SignedHeaders<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SignedHeaders")
+                .field("id", &self.id)
+                .field("timestamp", &self.timestamp)
+                .field("signature", &REDACTED)
+                .finish()
+        }
+    }
+
     /// Why a received message failed verification.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum VerifyError {
-        /// `webhook-timestamp` is not an integer.
-        #[error("webhook-timestamp is not an integer")]
+        /// `webhook-id` is not a valid [`WebhookId`].
+        #[error("webhook-id is not a valid id")]
+        BadId,
+        /// `webhook-timestamp` is not a canonical unsigned decimal: ASCII digits, no sign, no
+        /// leading zero except in `0` itself.
+        #[error("webhook-timestamp is not a canonical unsigned decimal")]
         BadTimestamp,
         /// `webhook-timestamp` is more than [`TOLERANCE_SECS`] in the past.
         #[error("webhook-timestamp is too old")]
@@ -910,7 +1076,7 @@ pub mod standard_webhooks {
     pub fn sign(
         current: &WebhookSecret,
         previous: Option<&WebhookSecret>,
-        id: &str,
+        id: &WebhookId,
         timestamp: WebhookTimestamp,
         body: &[u8],
     ) -> String {
@@ -922,9 +1088,10 @@ pub mod standard_webhooks {
         header
     }
 
-    /// Verifies a received message: the timestamp within [`TOLERANCE_SECS`] of `now`, then
-    /// any entry of the signature header equal, in constant time, to the expected `v1` entry.
-    /// Entries of other versions or malformed entries never match.
+    /// Verifies a received message: a valid id, a canonical timestamp within [`TOLERANCE_SECS`]
+    /// of `now`, then any entry of the signature header equal, in constant time, to the expected
+    /// `v1` entry. Only entries with the `v1,` prefix and the exact encoded length are compared;
+    /// empty entries, other versions and malformed entries are skipped.
     ///
     /// # Errors
     ///
@@ -935,10 +1102,8 @@ pub mod standard_webhooks {
         body: &[u8],
         now: UtcMillis,
     ) -> Result<(), VerifyError> {
-        let secs: i64 = headers
-            .timestamp
-            .parse()
-            .map_err(|_| VerifyError::BadTimestamp)?;
+        let id = WebhookId::parse(headers.id).map_err(|_| VerifyError::BadId)?;
+        let secs = parse_timestamp(headers.timestamp)?;
         let now_secs = WebhookTimestamp::at(now).as_secs();
         if now_secs.saturating_sub(secs) > TOLERANCE_SECS {
             return Err(VerifyError::TooOld);
@@ -946,10 +1111,11 @@ pub mod standard_webhooks {
         if secs.saturating_sub(now_secs) > TOLERANCE_SECS {
             return Err(VerifyError::TooNew);
         }
-        let expected = entry(secret, headers.id, WebhookTimestamp(secs), body);
+        let expected = entry(secret, &id, WebhookTimestamp(secs), body);
         let matched = headers
             .signature
             .split(' ')
+            .filter(|candidate| candidate.len() == ENTRY_LEN && candidate.starts_with(ENTRY_PREFIX))
             .any(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()));
         if matched {
             Ok(())
@@ -958,15 +1124,32 @@ pub mod standard_webhooks {
         }
     }
 
+    /// Parses a `webhook-timestamp` strictly, so one header value names one signed text.
+    fn parse_timestamp(text: &str) -> Result<i64, VerifyError> {
+        let canonical = !text.is_empty()
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && (text == "0" || !text.starts_with('0'));
+        if !canonical {
+            return Err(VerifyError::BadTimestamp);
+        }
+        text.parse().map_err(|_| VerifyError::BadTimestamp)
+    }
+
     /// One `v1,<base64 HMAC-SHA256>` entry.
-    fn entry(secret: &WebhookSecret, id: &str, timestamp: WebhookTimestamp, body: &[u8]) -> String {
+    fn entry(
+        secret: &WebhookSecret,
+        id: &WebhookId,
+        timestamp: WebhookTimestamp,
+        body: &[u8],
+    ) -> String {
         let mut context = hmac::Context::with_key(&secret.key);
-        context.update(id.as_bytes());
+        context.update(id.as_str().as_bytes());
         context.update(b".");
         context.update(timestamp.to_string().as_bytes());
         context.update(b".");
         context.update(body);
-        let mut entry = String::from("v1,");
+        let mut entry = String::with_capacity(ENTRY_LEN);
+        entry.push_str(ENTRY_PREFIX);
         STANDARD.encode_string(context.sign(), &mut entry);
         entry
     }

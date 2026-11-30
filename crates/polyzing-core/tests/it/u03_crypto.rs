@@ -12,14 +12,15 @@
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::standard_webhooks::{
-    self, SignedHeaders, VerifyError, WebhookSecret, WebhookTimestamp,
+    self, InvalidWebhookId, SignedHeaders, VerifyError, WebhookId, WebhookSecret, WebhookTimestamp,
 };
 use polyzing_core::crypto::{
     ApiKey, ApiKeyMac, KeyFormatError, MasterKey, OpenError, PasswordHash, PasswordHashError,
-    SealedSecret, SessionToken, SessionTokenHash, SetupToken, Verdict,
+    SealContext, SealedSecret, SessionToken, SessionTokenHash, SetupToken, Verdict,
 };
-use polyzing_core::ids::ApiKeyId;
+use polyzing_core::ids::{ApiKeyId, DeliveryId, DestinationId, TenantId};
 use secrecy::{ExposeSecret, SecretString};
+use uuid::Uuid;
 
 /// The fixture master key: bytes 0 to 31.
 fn fixture_master() -> Result<MasterKey, KeyFormatError> {
@@ -157,11 +158,110 @@ fn malformed_password_hashes_are_refused() {
     }
 }
 
+/// The salt and hash fields of `REFERENCE_PHC`, for strings that vary only the parameters.
+const REFERENCE_SALT_AND_HASH: &str = "c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+
+fn argon2id_with(params: &str) -> String {
+    format!("$argon2id$v=19${params}${REFERENCE_SALT_AND_HASH}")
+}
+
+#[test]
+fn the_owner_profile_fits_the_verification_budget() {
+    assert_eq!(
+        (
+            PasswordHash::MAX_MEMORY_KIB,
+            PasswordHash::MAX_ITERATIONS,
+            PasswordHash::MAX_PARALLELISM
+        ),
+        (65_536, 4, 4)
+    );
+    assert!(PasswordHash::parse(&argon2id_with("m=65536,t=4,p=4")).is_ok());
+    assert!(PasswordHash::parse(&argon2id_with("m=19456,t=2,p=1")).is_ok());
+}
+
+#[test]
+fn over_budget_password_hashes_are_refused_before_hashing() {
+    // Each of these would take gigabytes or minutes if it reached argon2; parse refuses them
+    // first, so this test finishes in microseconds.
+    for params in [
+        "m=65537,t=2,p=1",
+        "m=4194304,t=2,p=1",
+        "m=4294967295,t=1,p=1",
+        "m=19456,t=5,p=1",
+        "m=19456,t=4294967295,p=1",
+        "m=65536,t=2,p=5",
+        "m=4294967295,t=4294967295,p=16777215",
+    ] {
+        let text = argon2id_with(params);
+        assert_eq!(
+            PasswordHash::parse(&text),
+            Err(PasswordHashError::OverBudget),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn password_hashes_must_name_each_parameter_once() {
+    for omitted in ["t=2,p=1", "m=65536,p=1", "m=65536,t=2", "m=65536", ""] {
+        let text = if omitted.is_empty() {
+            format!("$argon2id$v=19${REFERENCE_SALT_AND_HASH}")
+        } else {
+            argon2id_with(omitted)
+        };
+        assert_eq!(
+            PasswordHash::parse(&text),
+            Err(PasswordHashError::Malformed),
+            "omitted: {text}"
+        );
+    }
+    for duplicated in [
+        "m=65536,m=65536,t=2,p=1",
+        "m=65536,t=2,t=2,p=1",
+        "m=65536,t=2,p=1,p=1",
+        "m=65536,t=2,p=1,m=4194304",
+    ] {
+        let text = argon2id_with(duplicated);
+        assert_eq!(
+            PasswordHash::parse(&text),
+            Err(PasswordHashError::Malformed),
+            "duplicated: {text}"
+        );
+    }
+    for extra in [
+        "m=65536,t=2,p=1,keyid=8PDw8A",
+        "m=65536,t=2,p=1,data=Dw8PDw8P",
+    ] {
+        let text = argon2id_with(extra);
+        assert_eq!(
+            PasswordHash::parse(&text),
+            Err(PasswordHashError::Malformed),
+            "extra: {text}"
+        );
+    }
+    assert!(PasswordHash::parse(&argon2id_with("p=1,t=2,m=65536")).is_ok());
+}
+
 // --- Master key and sealing ------------------------------------------------------------------
 
 /// Independent: `01 || nonce 100..=111 || ChaCha20-Poly1305(HKDF-SHA256(master 0..=31, no salt,
-/// "polyzing/v1/secret-cipher"), aad 01)` of `PLAINTEXT`.
-const SEALED_FIXTURE: &str = "016465666768696a6b6c6d6e6ff7b4474954f66200cac8abe96b29f87607a8ac26efceb8f7c6e16b6d98a6ae16b89d8d7b7a532128bcc8a25f6e9f850d45c1";
+/// "polyzing/v1/secret-cipher"), aad 01 || tenant uuid || destination uuid)` of `PLAINTEXT`,
+/// sealed for [`fixture_context`].
+const SEALED_FIXTURE: &str = "016465666768696a6b6c6d6e6ff7b4474954f66200cac8abe96b29f87607a8ac26efceb8f7c6e16b6d98a6ae16b89dc2c63e4ea43efde81aa4ac51ff65299a";
+/// The tenant and destination UUIDs of the sealed fixture.
+const FIXTURE_TENANT: u128 = 0x0190_f0e4_b9a8_7c3d_8e2f_0000_0000_0001;
+const FIXTURE_DESTINATION: u128 = 0x0190_f0e4_b9a8_7c3d_8e2f_0000_0000_0002;
+
+fn seal_context(tenant: u128, destination: u128) -> SealContext {
+    SealContext {
+        tenant: TenantId::from_uuid(Uuid::from_u128(tenant)),
+        destination: DestinationId::from_uuid(Uuid::from_u128(destination)),
+    }
+}
+
+fn fixture_context() -> SealContext {
+    seal_context(FIXTURE_TENANT, FIXTURE_DESTINATION)
+}
 const PLAINTEXT: &[u8] = br#"{"url":"https://example.com/hook"}"#;
 /// Version byte, nonce and tag.
 const SEAL_OVERHEAD: usize = 1 + 12 + 16;
@@ -196,22 +296,28 @@ fn sealed_secrets_open_to_their_plaintext() {
     let cipher = fixture_master().unwrap().secret_cipher().unwrap();
     let large = vec![0xa5; 64 * 1024];
     for plaintext in [&b""[..], b"x", PLAINTEXT, &large] {
-        let sealed = cipher.seal(plaintext).unwrap();
+        let sealed = cipher.seal(fixture_context(), plaintext).unwrap();
         assert_eq!(sealed.as_bytes().len(), plaintext.len() + SEAL_OVERHEAD);
         assert_eq!(sealed.as_bytes()[0], 1, "version byte");
-        let opened = cipher.open(&sealed).unwrap();
+        let opened = cipher.open(fixture_context(), &sealed).unwrap();
         assert_eq!(opened.expose_secret(), plaintext);
         let stored = SealedSecret::from_bytes(sealed.as_bytes().to_vec());
         assert_eq!(stored, sealed);
-        assert_eq!(cipher.open(&stored).unwrap().expose_secret(), plaintext);
+        assert_eq!(
+            cipher
+                .open(fixture_context(), &stored)
+                .unwrap()
+                .expose_secret(),
+            plaintext
+        );
     }
 }
 
 #[test]
 fn every_seal_draws_a_fresh_nonce() {
     let cipher = fixture_master().unwrap().secret_cipher().unwrap();
-    let first = cipher.seal(PLAINTEXT).unwrap();
-    let second = cipher.seal(PLAINTEXT).unwrap();
+    let first = cipher.seal(fixture_context(), PLAINTEXT).unwrap();
+    let second = cipher.seal(fixture_context(), PLAINTEXT).unwrap();
     assert_ne!(first.as_bytes()[1..13], second.as_bytes()[1..13]);
     assert_ne!(first, second);
 }
@@ -220,7 +326,13 @@ fn every_seal_draws_a_fresh_nonce() {
 fn sealing_matches_an_independent_implementation() {
     let cipher = fixture_master().unwrap().secret_cipher().unwrap();
     let sealed = SealedSecret::from_bytes(unhex(SEALED_FIXTURE).unwrap());
-    assert_eq!(cipher.open(&sealed).unwrap().expose_secret(), PLAINTEXT);
+    assert_eq!(
+        cipher
+            .open(fixture_context(), &sealed)
+            .unwrap()
+            .expose_secret(),
+        PLAINTEXT
+    );
 }
 
 #[test]
@@ -237,7 +349,9 @@ fn every_flipped_bit_is_refused() {
                 OpenError::Forged
             };
             assert_eq!(
-                cipher.open(&SealedSecret::from_bytes(tampered)).err(),
+                cipher
+                    .open(fixture_context(), &SealedSecret::from_bytes(tampered))
+                    .err(),
                 Some(expected),
                 "byte {index} bit {bit}"
             );
@@ -256,12 +370,18 @@ fn truncated_and_extended_blobs_are_refused() {
             OpenError::Forged
         };
         let blob = SealedSecret::from_bytes(fixture[..len].to_vec());
-        assert_eq!(cipher.open(&blob).err(), Some(expected), "length {len}");
+        assert_eq!(
+            cipher.open(fixture_context(), &blob).err(),
+            Some(expected),
+            "length {len}"
+        );
     }
     let mut extended = fixture.clone();
     extended.push(0);
     assert_eq!(
-        cipher.open(&SealedSecret::from_bytes(extended)).err(),
+        cipher
+            .open(fixture_context(), &SealedSecret::from_bytes(extended))
+            .err(),
         Some(OpenError::Forged)
     );
 }
@@ -272,10 +392,43 @@ fn a_blob_sealed_under_another_key_is_refused() {
         .unwrap()
         .secret_cipher()
         .unwrap()
-        .seal(PLAINTEXT)
+        .seal(fixture_context(), PLAINTEXT)
         .unwrap();
     let cipher = fixture_master().unwrap().secret_cipher().unwrap();
-    assert_eq!(cipher.open(&sealed).err(), Some(OpenError::Forged));
+    assert_eq!(
+        cipher.open(fixture_context(), &sealed).err(),
+        Some(OpenError::Forged)
+    );
+}
+
+#[test]
+fn a_blob_moved_to_another_row_is_refused() {
+    let cipher = fixture_master().unwrap().secret_cipher().unwrap();
+    let fixture = SealedSecret::from_bytes(unhex(SEALED_FIXTURE).unwrap());
+    let sealed = cipher.seal(fixture_context(), PLAINTEXT).unwrap();
+    let other_tenant = seal_context(FIXTURE_TENANT + 10, FIXTURE_DESTINATION);
+    let other_destination = seal_context(FIXTURE_TENANT, FIXTURE_DESTINATION + 10);
+    let swapped = seal_context(FIXTURE_DESTINATION, FIXTURE_TENANT);
+    for blob in [&fixture, &sealed] {
+        assert_eq!(
+            cipher
+                .open(fixture_context(), blob)
+                .unwrap()
+                .expose_secret(),
+            PLAINTEXT
+        );
+        for (context, name) in [
+            (other_tenant, "another tenant"),
+            (other_destination, "another destination"),
+            (swapped, "tenant and destination swapped"),
+        ] {
+            assert_eq!(
+                cipher.open(context, blob).err(),
+                Some(OpenError::Forged),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -285,12 +438,16 @@ fn unknown_versions_are_refused_before_decryption() {
         let mut blob = unhex(SEALED_FIXTURE).unwrap();
         blob[0] = version;
         assert_eq!(
-            cipher.open(&SealedSecret::from_bytes(blob)).err(),
+            cipher
+                .open(fixture_context(), &SealedSecret::from_bytes(blob))
+                .err(),
             Some(OpenError::UnknownVersion(version))
         );
     }
     assert_eq!(
-        cipher.open(&SealedSecret::from_bytes(vec![0])).err(),
+        cipher
+            .open(fixture_context(), &SealedSecret::from_bytes(vec![0]))
+            .err(),
         Some(OpenError::UnknownVersion(0))
     );
 }
@@ -551,6 +708,10 @@ fn vector_whsec() -> Result<WebhookSecret, KeyFormatError> {
     WebhookSecret::parse(VECTOR_WHSEC)
 }
 
+fn vector_id() -> Result<WebhookId, InvalidWebhookId> {
+    WebhookId::parse(VECTOR_ID)
+}
+
 fn at_secs(secs: i64) -> UtcMillis {
     UtcMillis::from_millis(secs * 1000)
 }
@@ -570,7 +731,7 @@ fn signing_matches_the_official_vectors() {
         standard_webhooks::sign(
             &vector_whsec().unwrap(),
             None,
-            VECTOR_ID,
+            &vector_id().unwrap(),
             timestamp,
             VECTOR_BODY
         ),
@@ -581,7 +742,7 @@ fn signing_matches_the_official_vectors() {
         standard_webhooks::sign(
             &rust_library,
             None,
-            "msg_27UH4WbU6Z5A5EzD8u03UvzRbpk",
+            &WebhookId::parse("msg_27UH4WbU6Z5A5EzD8u03UvzRbpk").unwrap(),
             WebhookTimestamp::from_secs(1_649_367_553),
             br#"{"email":"test@example.com","username":"test_user"}"#,
         ),
@@ -732,13 +893,195 @@ fn verification_rejects_bad_timestamps_and_changed_fields() {
 }
 
 #[test]
+fn webhook_timestamps_are_parsed_strictly() {
+    let secret = vector_whsec().unwrap();
+    let now = at_secs(VECTOR_TIMESTAMP);
+    let verify = |timestamp: &str| {
+        standard_webhooks::verify(
+            &secret,
+            &headers(timestamp, VECTOR_SIGNATURE),
+            VECTOR_BODY,
+            now,
+        )
+    };
+    for bad in [
+        "+1614265330",
+        "01614265330",
+        "001614265330",
+        "-1614265330",
+        " 1614265330",
+        "1614265330 ",
+        "1614265330\n",
+        "1_614_265_330",
+        "00",
+        "-0",
+        "+0",
+        "\u{661}\u{666}\u{661}\u{664}",
+    ] {
+        assert_eq!(verify(bad), Err(VerifyError::BadTimestamp), "{bad:?}");
+    }
+    assert_eq!(
+        verify("0"),
+        Err(VerifyError::TooOld),
+        "a bare zero is a timestamp"
+    );
+    assert_eq!(verify(&VECTOR_TIMESTAMP.to_string()), Ok(()));
+}
+
+#[test]
+fn webhook_ids_are_visible_ascii_without_dots() {
+    let longest = "x".repeat(WebhookId::MAX_LEN);
+    let punctuation = "!\"#$%&'()*+,-/:;<=>?@[\\]^_`{|}~";
+    for good in [VECTOR_ID, "a", "0", longest.as_str(), punctuation] {
+        assert_eq!(WebhookId::parse(good).unwrap().as_str(), good);
+    }
+    let delivery = DeliveryId::from_uuid(Uuid::from_u128(FIXTURE_DESTINATION));
+    assert_eq!(
+        WebhookId::from(delivery).as_str(),
+        "dlv_0190f0e4b9a87c3d8e2f000000000002"
+    );
+    let too_long = "x".repeat(WebhookId::MAX_LEN + 1);
+    for bad in [
+        "",
+        ".",
+        "msg.1",
+        "msg_p5jXN8AQM9LWM0D4loKWxJek.",
+        too_long.as_str(),
+        "msg 1",
+        " msg",
+        "msg\t1",
+        "msg\n",
+        "msg\u{7f}",
+        "msg\u{0}",
+        "msg\u{e9}",
+    ] {
+        assert_eq!(WebhookId::parse(bad), Err(InvalidWebhookId), "{bad:?}");
+    }
+}
+
+#[test]
+fn verification_refuses_bad_webhook_ids_first() {
+    let secret = vector_whsec().unwrap();
+    let now = at_secs(VECTOR_TIMESTAMP);
+    let ts = VECTOR_TIMESTAMP.to_string();
+    let too_long = "x".repeat(WebhookId::MAX_LEN + 1);
+    for bad in [
+        "",
+        "msg.1",
+        too_long.as_str(),
+        "msg 1",
+        "msg\u{e9}",
+        "msg\n",
+    ] {
+        for timestamp in [ts.as_str(), "not a timestamp"] {
+            let received = SignedHeaders {
+                id: bad,
+                timestamp,
+                signature: VECTOR_SIGNATURE,
+            };
+            assert_eq!(
+                standard_webhooks::verify(&secret, &received, VECTOR_BODY, now),
+                Err(VerifyError::BadId),
+                "{bad:?} with timestamp {timestamp:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn signed_text_splits_one_way_only() {
+    // A genuine message whose body starts with digits and a dot. Re-split, the same bytes would
+    // read as id "msg.<ts>", the same timestamp and a shorter body: the id check refuses that.
+    let secret = vector_whsec().unwrap();
+    let ts = VECTOR_TIMESTAMP.to_string();
+    let body = format!("{ts}.{{\"test\": 1}}");
+    let signature = standard_webhooks::sign(
+        &secret,
+        None,
+        &WebhookId::parse("msg").unwrap(),
+        WebhookTimestamp::from_secs(VECTOR_TIMESTAMP),
+        body.as_bytes(),
+    );
+    let now = at_secs(VECTOR_TIMESTAMP);
+    let genuine = SignedHeaders {
+        id: "msg",
+        timestamp: &ts,
+        signature: &signature,
+    };
+    assert_eq!(
+        standard_webhooks::verify(&secret, &genuine, body.as_bytes(), now),
+        Ok(())
+    );
+    let resplit_id = format!("msg.{ts}");
+    let resplit = SignedHeaders {
+        id: &resplit_id,
+        timestamp: &ts,
+        signature: &signature,
+    };
+    assert_eq!(
+        standard_webhooks::verify(&secret, &resplit, br#"{"test": 1}"#, now),
+        Err(VerifyError::BadId)
+    );
+}
+
+#[test]
+fn only_plausible_signature_entries_are_compared() {
+    let secret = vector_whsec().unwrap();
+    let now = at_secs(VECTOR_TIMESTAMP);
+    let ts = VECTOR_TIMESTAMP.to_string();
+    let verify = |signature: &str| {
+        standard_webhooks::verify(&secret, &headers(&ts, signature), VECTOR_BODY, now)
+    };
+    let encoded = &VECTOR_SIGNATURE[3..];
+    assert_eq!(
+        verify(&format!("   {VECTOR_SIGNATURE}   ")),
+        Ok(()),
+        "empty entries"
+    );
+    let junk = "v2,x ".repeat(10_000);
+    assert_eq!(
+        verify(&format!("{junk}{VECTOR_SIGNATURE}")),
+        Ok(()),
+        "many junk entries"
+    );
+    for near_miss in [
+        format!("V1,{encoded}"),
+        format!("v1,,{encoded}"),
+        format!("v1;{encoded}"),
+        format!("v1,{encoded}="),
+        format!("v1,{}", &encoded[..43]),
+        format!("v1, {encoded}"),
+        format!("v1,{encoded}\t"),
+        format!("x\t{VECTOR_SIGNATURE}"),
+        format!("v1,{}", encoded.to_lowercase()),
+    ] {
+        assert_eq!(
+            verify(&near_miss),
+            Err(VerifyError::NoMatch),
+            "{near_miss:?}"
+        );
+    }
+}
+
+#[test]
 fn rotation_signs_with_both_secrets() {
     let current = WebhookSecret::generate().unwrap();
     let previous = vector_whsec().unwrap();
     let timestamp = WebhookTimestamp::from_secs(VECTOR_TIMESTAMP);
-    let header =
-        standard_webhooks::sign(&current, Some(&previous), VECTOR_ID, timestamp, VECTOR_BODY);
-    let alone = standard_webhooks::sign(&current, None, VECTOR_ID, timestamp, VECTOR_BODY);
+    let header = standard_webhooks::sign(
+        &current,
+        Some(&previous),
+        &vector_id().unwrap(),
+        timestamp,
+        VECTOR_BODY,
+    );
+    let alone = standard_webhooks::sign(
+        &current,
+        None,
+        &vector_id().unwrap(),
+        timestamp,
+        VECTOR_BODY,
+    );
     assert_eq!(header, format!("{alone} {VECTOR_SIGNATURE}"));
     let ts = timestamp.to_string();
     let now = at_secs(VECTOR_TIMESTAMP);
@@ -764,8 +1107,20 @@ fn webhook_secrets_use_the_whsec_format() {
     let reparsed = WebhookSecret::parse(text).unwrap();
     let timestamp = WebhookTimestamp::from_secs(VECTOR_TIMESTAMP);
     assert_eq!(
-        standard_webhooks::sign(&reparsed, None, VECTOR_ID, timestamp, VECTOR_BODY),
-        standard_webhooks::sign(&generated, None, VECTOR_ID, timestamp, VECTOR_BODY)
+        standard_webhooks::sign(
+            &reparsed,
+            None,
+            &vector_id().unwrap(),
+            timestamp,
+            VECTOR_BODY
+        ),
+        standard_webhooks::sign(
+            &generated,
+            None,
+            &vector_id().unwrap(),
+            timestamp,
+            VECTOR_BODY
+        )
     );
     assert_ne!(WebhookSecret::generate().unwrap().expose_secret(), text);
     let a24 = "A".repeat(32);
@@ -891,9 +1246,19 @@ fn no_secret_appears_in_any_debug_output() {
 
     let whsec = vector_whsec().unwrap();
     assert_redacted(&whsec, &[VECTOR_WHSEC, &VECTOR_WHSEC[6..]]);
+    let received = headers("1614265330", VECTOR_SIGNATURE);
+    assert_redacted(
+        &received,
+        &[&VECTOR_SIGNATURE[3..], &VECTOR_SIGNATURE[3..20]],
+    );
+    let received_debug = format!("{received:?}");
+    assert!(received_debug.contains(VECTOR_ID), "{received_debug}");
 
     let opened = cipher
-        .open(&SealedSecret::from_bytes(unhex(SEALED_FIXTURE).unwrap()))
+        .open(
+            fixture_context(),
+            &SealedSecret::from_bytes(unhex(SEALED_FIXTURE).unwrap()),
+        )
         .unwrap();
     assert_redacted(&opened, &["example.com", &format!("{:?}", PLAINTEXT)]);
     let sealed = SealedSecret::from_bytes(unhex(SEALED_FIXTURE).unwrap());
