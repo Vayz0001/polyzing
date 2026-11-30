@@ -9,21 +9,25 @@
 //! transition: the destinations its firing's rows name). [`route_decision`] then gives each
 //! the first stop that applies, and the digest window it joins when it is digested:
 //!
-//! 1. below the route's `min_severity`, or a `cleared` transition on a route without
-//!    `notify_clear`: `Filtered`;
+//! 1. below the route's `min_severity`, or a `cleared` transition whose firing went by a route
+//!    without `notify_clear`: `Filtered`;
 //! 2. the destination is disabled, suspended or deleted: `Skipped`;
 //! 3. the tenant is over its deliveries a day: `Held`;
 //! 4. a mute covers the route and the alert is below its `spare_at`: `Muted`;
-//! 5. a correction of a digested firing follows it into a digest, never ahead of it;
-//! 6. quiet hours below `bypass_at`: `QuietSkipped`, a quiet digest, or sent silent;
-//! 7. a digest route, or a flood-guarded destination: `Digested`;
-//! 8. else `Pending`, silent below `silent_below` unless the message carries a mention.
+//! 5. quiet hours below `bypass_at`: `QuietSkipped`, a quiet digest, or sent silent;
+//! 6. a correction of a digested firing, a digest route, or a flood-guarded destination:
+//!    `Digested`;
+//! 7. else `Pending`, silent below `silent_below` unless the message carries a mention.
+//!
+//! A correction of a digested firing follows it into a digest, never ahead of it (A §7.7): its
+//! firing's window while that is open, else the next one. When quiet hours digest it too, it
+//! joins whichever of the two windows closes later, so it leaves neither ahead of its firing
+//! nor inside quiet hours.
 //!
 //! Machine destinations never digest and always push: compile refuses digest routes to them,
 //! and when a later change makes one inherit a digest or silent schedule, or turns a Human
-//! destination into a Machine one, the delivery is sent now. Corrections of a digested firing
-//! are decided before quiet hours, so a quiet digest closing earlier cannot carry a correction
-//! ahead of its firing (A §7.7). Quiet `silent` is not a stop: a digest still applies after it.
+//! destination into a Machine one, the delivery is sent now. Quiet `silent` is not a stop: a
+//! digest still applies after it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -125,14 +129,18 @@ impl DigestWindow {
     }
 }
 
-/// One row of a correction's firing: the destination it went to and, when it was digested, the
-/// window it joined.
+/// One row of a correction's firing: the destination it went to, the window it joined when it
+/// was digested, and whether the route it went by sends `cleared` transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FiringRow {
     /// The destination.
     pub destination: DestinationId,
     /// The digest window, when the firing was digested.
     pub digest: Option<DigestWindow>,
+    /// The `notify_clear` of the route the firing went by: [`route_for`] on the routes of the
+    /// firing's rule version at the firing's severity. A `cleared` transition follows it, not
+    /// the rule's current routes.
+    pub notify_clear: bool,
 }
 
 /// One destination a transition is decided for, with the route it goes by.
@@ -140,16 +148,18 @@ pub struct FiringRow {
 pub struct RouteTarget<'a> {
     /// The destination.
     pub destination: DestinationId,
-    /// The rule's route to it; `None` for a correction to a destination the rule no longer
-    /// routes to, which then goes with every route setting at its default.
+    /// The rule's current route to it; `None` for a correction to a destination the rule no
+    /// longer routes to, which then goes with every route setting at its default.
     pub route: Option<&'a CompiledRoute>,
-    /// For a correction, the digest window its firing joined at this destination.
-    pub firing_digest: Option<DigestWindow>,
+    /// For a correction, its firing's row at this destination.
+    pub firing: Option<FiringRow>,
 }
 
-/// The rule's route to `destination` for an alert of `severity`: the first one whose
-/// `min_severity` it meets, else the first one, which filters it.
-fn route_to(
+/// The route a delivery of an alert of `severity` to `destination` goes by among `routes`:
+/// the first route to it whose `min_severity` the alert meets, else the first route to it,
+/// which filters the alert.
+#[must_use]
+pub fn route_for(
     routes: &[CompiledRoute],
     destination: DestinationId,
     severity: Severity,
@@ -173,8 +183,8 @@ pub fn fire_targets(routes: &[CompiledRoute], severity: Severity) -> Vec<RouteTa
         {
             targets.push(RouteTarget {
                 destination: route.destination,
-                route: route_to(routes, route.destination, severity),
-                firing_digest: None,
+                route: route_for(routes, route.destination, severity),
+                firing: None,
             });
         }
     }
@@ -198,8 +208,8 @@ pub fn correction_targets<'a>(
         {
             targets.push(RouteTarget {
                 destination: row.destination,
-                route: route_to(routes, row.destination, severity),
-                firing_digest: row.digest,
+                route: route_for(routes, row.destination, severity),
+                firing: Some(*row),
             });
         }
     }
@@ -338,8 +348,12 @@ pub fn route_decision(ctx: &RouteCtx<'_>) -> RouteDecision {
     let destination_id = ctx.target.destination;
     let severity = ctx.severity;
     let min_severity = route.map_or(Severity::Info, |route| route.min_severity);
-    let unsent_clear =
-        ctx.transition == TransitionKind::Cleared && route.is_some_and(|route| !route.notify_clear);
+    // A clear follows the route its firing went by; without a firing row, the current route.
+    let sends_clear = ctx.target.firing.map_or_else(
+        || route.is_none_or(|route| route.notify_clear),
+        |row| row.notify_clear,
+    );
+    let unsent_clear = ctx.transition == TransitionKind::Cleared && !sends_clear;
     if severity < min_severity || unsent_clear {
         return RouteDecision::final_outcome(RouteOutcome::Filtered);
     }
@@ -365,14 +379,18 @@ pub fn route_decision(ctx: &RouteCtx<'_>) -> RouteDecision {
     }
     let human = class == DestinationClass::Human;
     let cadence = |fallback| destination.digest_every.unwrap_or(fallback);
-    if let Some(firing) = ctx.target.firing_digest.filter(|_| human) {
-        let window = if ctx.now < firing.closes_at {
-            firing
-        } else {
-            DigestWindow::aligned(destination_id, cadence(DEFAULT_DIGEST_EVERY), ctx.now)
-        };
-        return RouteDecision::digested(window, DigestCause::Correction);
-    }
+    let follows_firing = ctx
+        .target
+        .firing
+        .and_then(|row| row.digest)
+        .filter(|_| human)
+        .map(|firing| {
+            if ctx.now < firing.closes_at {
+                firing
+            } else {
+                DigestWindow::aligned(destination_id, cadence(DEFAULT_DIGEST_EVERY), ctx.now)
+            }
+        });
     let mut notify = Notify::Push;
     if let Some((behaviour, ends_at)) = quiet(route, class, ctx.quiet, severity) {
         match behaviour {
@@ -380,12 +398,22 @@ pub fn route_decision(ctx: &RouteCtx<'_>) -> RouteDecision {
                 return RouteDecision::final_outcome(RouteOutcome::QuietSkipped);
             }
             QuietBehaviour::Digest if human => {
-                let window = DigestWindow::closing(destination_id, ends_at);
-                return RouteDecision::digested(window, DigestCause::Quiet);
+                return match follows_firing {
+                    Some(window) if window.closes_at >= ends_at => {
+                        RouteDecision::digested(window, DigestCause::Correction)
+                    }
+                    _ => {
+                        let window = DigestWindow::closing(destination_id, ends_at);
+                        RouteDecision::digested(window, DigestCause::Quiet)
+                    }
+                };
             }
             QuietBehaviour::Silent if human => notify = Notify::Silent,
             QuietBehaviour::Digest | QuietBehaviour::Silent => {}
         }
+    }
+    if let Some(window) = follows_firing {
+        return RouteDecision::digested(window, DigestCause::Correction);
     }
     if human && route.is_some_and(|route| route.delivery == DeliveryMode::Digest) {
         let window = DigestWindow::aligned(destination_id, cadence(DEFAULT_DIGEST_EVERY), ctx.now);

@@ -344,6 +344,9 @@ impl CompiledSet {
     /// sets (subjects are ANDed, lists by membership), its trigger parameters and, for trade
     /// rules, its notional floor, which the rule's `where` would refuse anyway.
     ///
+    /// A detector edge matches only the rule version whose detector produced it, so an edge
+    /// still queued when a new version activates never fires the new one.
+    ///
     /// Trade subjects `markets` and `tags` match resolved markets only, never a combo leg or
     /// an unresolved one, unless they are `any`; resolution events carry no tags, so a
     /// resolution rule that selects tags waits for enrichment that v1 lacks.
@@ -387,7 +390,11 @@ impl CompiledSet {
                 CompiledTrigger::BookPriceMove { tokens, .. }
                 | CompiledTrigger::BookDepthChange { tokens, .. },
                 EventKind::SignalEdge(edge),
-            ) => edge.rule_id == rule.id && self.has(Some(tokens), Some(&edge.token)),
+            ) => {
+                edge.rule_id == rule.id
+                    && edge.rule_version == rule.version
+                    && self.has(Some(tokens), Some(&edge.token))
+            }
             (CompiledTrigger::MarketCreated { tags }, EventKind::MarketListed(market)) => {
                 self.has_any(tags.as_ref(), &market.tags)
             }

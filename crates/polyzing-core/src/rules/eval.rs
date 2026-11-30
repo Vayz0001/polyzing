@@ -5,6 +5,7 @@
 //! leaves in Kleene's strong three-valued logic. What an `Unknown` match does is the rule's
 //! `on_unknown`, applied by the gate ([`crate::rules::firing`]).
 
+use std::cmp::Ordering;
 use std::ops::Not;
 
 use crate::clock::UtcMillis;
@@ -270,6 +271,14 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
             before: change.size_before.as_micros(),
             after: change.size_after.as_micros(),
         }),
+        FieldId::PositionChangePct => position
+            .and_then(|change| {
+                change_bps(
+                    change.size_before.as_micros(),
+                    change.size_after.as_micros(),
+                )
+            })
+            .map(FieldValue::Number),
         // No source reports these yet; the facts carry them as null too. The two flags are the
         // only boolean fields, so no boolean value exists yet and `is_true` and `is_false` are
         // always Unknown.
@@ -278,7 +287,6 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
         | FieldId::FillSize
         | FieldId::FillSide
         | FieldId::PositionCostUsd
-        | FieldId::PositionChangePct
         | FieldId::WalletIsNew
         | FieldId::MarketNegRisk => None,
         FieldId::MarketQuestion => {
@@ -315,6 +323,30 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
             .and_then(|event| event.amounts().get(name))
             .map(|amount| FieldValue::Number(amount.as_micros())),
     }
+}
+
+/// The signed change from `before` to `after` in basis points of `before` (`position.change_pct`),
+/// rounded half to even. `None` from a zero baseline, which has no percentage, and for a change
+/// past the `i64` range.
+fn change_bps(before: i64, after: i64) -> Option<i64> {
+    if before == 0 {
+        return None;
+    }
+    let base = i128::from(before);
+    let scaled = i128::from(after).checked_sub(base)?.checked_mul(10_000)?;
+    let quotient = scaled.checked_div(base)?;
+    let twice_remainder = scaled.checked_rem(base)?.checked_abs()?.checked_mul(2)?;
+    let away_from_zero = match twice_remainder.cmp(&base.checked_abs()?) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => quotient.rem_euclid(2) == 1,
+    };
+    let rounded = if away_from_zero {
+        quotient.checked_add(scaled.signum().checked_mul(base.signum())?)?
+    } else {
+        quotient
+    };
+    i64::try_from(rounded).ok()
 }
 
 /// The index of enum name `name` in `field`'s values.

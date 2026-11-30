@@ -15,8 +15,8 @@ use polyzing_core::event::connector::ConnectorEventIn;
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::{ChainId, FactKey};
 use polyzing_core::event::kinds::{
-    Edge, EventKind, MarketLink, MarketRef, MarketStage, MarketStageKind, PositionChange, Role,
-    SignalEdge, SystemEvent, Tag, TradeLeg,
+    Edge, EventKind, MarketLink, MarketRef, MarketStage, MarketStageKind, PositionChange,
+    PositionChangeKind, Role, SignalEdge, SystemEvent, Tag, TradeLeg,
 };
 use polyzing_core::ids::{
     BlockNumber, ConditionId, ConfigRevision, DestinationId, EventId, ListId, ProtocolVersion,
@@ -35,8 +35,8 @@ use polyzing_core::rules::compile::{
 };
 use polyzing_core::rules::eval::{Tri, eval, eval_where, severity};
 use polyzing_core::rules::firing::{
-    FiringState, FloodTripRecord, FloodTripped, Gate, Matched, Overlay, StateDelta, StateKey,
-    Suppression,
+    FiringState, FloodTripRecord, FloodTripped, Gate, GateTimes, Matched, Overlay, StateDelta,
+    StateKey, Suppression,
 };
 use polyzing_core::rules::index::{CompiledSet, ListMembers, RuleMode, Scratch, SetRule};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
@@ -497,7 +497,9 @@ impl Gen {
                 envelope(
                     EventKind::SignalEdge(SignalEdge {
                         rule_id: self.pick(&ids),
-                        rule_version: RuleVersion::FIRST,
+                        // Every generated rule is at version 1; version 2 edges are stale.
+                        rule_version: self
+                            .pick(&[RuleVersion::FIRST, RuleVersion::new(2).unwrap()]),
                         group: "g".parse().unwrap(),
                         token: self.pick(&tokens),
                         edge: Edge::Crossed,
@@ -1003,10 +1005,22 @@ fn two_events_for_a_once_rule_in_one_batch_give_one_fire_through_the_overlay() {
     );
     let mut state = FiringState::new();
     let mut overlay = Overlay::new();
-    let delta = fire(state.gate(&overlay, &rule, &deploy("a", T0), Matched::True, T0));
+    let delta = fire(state.gate(
+        &overlay,
+        &rule,
+        &deploy("a", T0),
+        Matched::True,
+        GateTimes::batch(T0),
+    ));
     assert_eq!(delta.writes().count(), 1);
     overlay.stage(delta);
-    let second = state.gate(&overlay, &rule, &deploy("b", T0), Matched::True, T0);
+    let second = state.gate(
+        &overlay,
+        &rule,
+        &deploy("b", T0),
+        Matched::True,
+        GateTimes::batch(T0),
+    );
     assert_eq!(second, Gate::Suppressed(Suppression::Once));
     state.apply(overlay);
     let later = state.gate(
@@ -1014,7 +1028,7 @@ fn two_events_for_a_once_rule_in_one_batch_give_one_fire_through_the_overlay() {
         &rule,
         &deploy("c", at(60)),
         Matched::True,
-        at(60),
+        GateTimes::batch(at(60)),
     );
     assert_eq!(later, Gate::Suppressed(Suppression::Once));
 }
@@ -1038,13 +1052,25 @@ fn discarded_deltas_and_overlays_change_nothing() {
         &rule,
         &deploy("a", T0),
         Matched::True,
-        T0,
+        GateTimes::batch(T0),
     )));
-    let delta = fire(state.gate(&overlay, &rule, &deploy("a", T0), Matched::True, T0));
+    let delta = fire(state.gate(
+        &overlay,
+        &rule,
+        &deploy("a", T0),
+        Matched::True,
+        GateTimes::batch(T0),
+    ));
     overlay.stage(delta);
     drop(overlay);
     assert_eq!(state.get(&key), None);
-    let delta = fire(state.gate(&Overlay::new(), &rule, &deploy("b", T0), Matched::True, T0));
+    let delta = fire(state.gate(
+        &Overlay::new(),
+        &rule,
+        &deploy("b", T0),
+        Matched::True,
+        GateTimes::batch(T0),
+    ));
     let mut overlay = Overlay::new();
     overlay.stage(delta);
     state.apply(overlay);
@@ -1058,12 +1084,24 @@ fn shadow_rules_suppress_as_shadow_and_stage_no_state() {
     let state = FiringState::new();
     let overlay = Overlay::new();
     for title in ["a", "b"] {
-        let gate = state.gate(&overlay, &shadow, &deploy(title, T0), Matched::True, T0);
+        let gate = state.gate(
+            &overlay,
+            &shadow,
+            &deploy(title, T0),
+            Matched::True,
+            GateTimes::batch(T0),
+        );
         assert_eq!(gate, Gate::Suppressed(Suppression::Shadow));
     }
     // Promoted, the same rule still has its one fire.
     let active = set_rule(1, RuleMode::Active, body);
-    fire(state.gate(&overlay, &active, &deploy("c", T0), Matched::True, T0));
+    fire(state.gate(
+        &overlay,
+        &active,
+        &deploy("c", T0),
+        Matched::True,
+        GateTimes::batch(T0),
+    ));
 }
 
 #[test]
@@ -1080,7 +1118,13 @@ fn cooldowns_hold_per_group_and_reopen_after_the_window() {
         |name: &str, seconds| connector_event(json!({"kind": name, "title": "x"}), at(seconds));
     let mut step = |event: Envelope, seconds| {
         let mut overlay = Overlay::new();
-        let gate = state.gate(&overlay, &rule, &event, Matched::True, at(seconds));
+        let gate = state.gate(
+            &overlay,
+            &rule,
+            &event,
+            Matched::True,
+            GateTimes::batch(at(seconds)),
+        );
         if let Gate::Fire { delta, .. } = gate.clone() {
             overlay.stage(delta);
         }
@@ -1118,11 +1162,23 @@ fn max_fires_caps_fires_across_groups() {
     let mut overlay = Overlay::new();
     for name in ["app.a", "app.b"] {
         let event = connector_event(json!({"kind": name, "title": "x"}), T0);
-        overlay.stage(fire(state.gate(&overlay, &rule, &event, Matched::True, T0)));
+        overlay.stage(fire(state.gate(
+            &overlay,
+            &rule,
+            &event,
+            Matched::True,
+            GateTimes::batch(T0),
+        )));
     }
     state.apply(overlay);
     let third = connector_event(json!({"kind": "app.c", "title": "x"}), T0);
-    let gate = state.gate(&Overlay::new(), &rule, &third, Matched::True, at(5));
+    let gate = state.gate(
+        &Overlay::new(),
+        &rule,
+        &third,
+        Matched::True,
+        GateTimes::batch(at(5)),
+    );
     assert_eq!(gate, Gate::Suppressed(Suppression::MaxFires));
 }
 
@@ -1137,37 +1193,73 @@ fn age_expiry_and_unknown_stops_consume_nothing() {
         connector_rule(json!({"frequency": {"mode": "once", "max_age": "30s"}})),
     );
     assert_eq!(
-        state.gate(&overlay, &aged, &old, Matched::True, at(31)),
+        state.gate(
+            &overlay,
+            &aged,
+            &old,
+            Matched::True,
+            GateTimes::batch(at(31)),
+        ),
         Gate::Suppressed(Suppression::MaxAge)
     );
-    fire(state.gate(&overlay, &aged, &old, Matched::True, at(30)));
+    fire(state.gate(
+        &overlay,
+        &aged,
+        &old,
+        Matched::True,
+        GateTimes::batch(at(30)),
+    ));
     let expiring = set_rule(
         2,
         RuleMode::Active,
         connector_rule(json!({"expires_at": "2025-11-30T13:00:00Z"})),
     );
     assert_eq!(
-        state.gate(&overlay, &expiring, &old, Matched::True, at(3_600)),
+        state.gate(
+            &overlay,
+            &expiring,
+            &old,
+            Matched::True,
+            GateTimes::batch(at(3_600)),
+        ),
         Gate::Suppressed(Suppression::Expired)
     );
-    fire(state.gate(&overlay, &expiring, &old, Matched::True, at(3_599)));
+    fire(state.gate(
+        &overlay,
+        &expiring,
+        &old,
+        Matched::True,
+        GateTimes::batch(at(3_599)),
+    ));
     let skip = set_rule(
         3,
         RuleMode::Active,
         connector_rule(json!({"frequency": {"mode": "once"}})),
     );
     assert_eq!(
-        state.gate(&overlay, &skip, &old, Matched::Unknown, T0),
+        state.gate(
+            &overlay,
+            &skip,
+            &old,
+            Matched::Unknown,
+            GateTimes::batch(T0),
+        ),
         Gate::Suppressed(Suppression::Unknown)
     );
-    fire(state.gate(&overlay, &skip, &old, Matched::True, T0));
+    fire(state.gate(&overlay, &skip, &old, Matched::True, GateTimes::batch(T0)));
     let fires = set_rule(
         4,
         RuleMode::Active,
         connector_rule(json!({"on_unknown": "fire"})),
     );
     assert!(matches!(
-        state.gate(&overlay, &fires, &old, Matched::Unknown, T0),
+        state.gate(
+            &overlay,
+            &fires,
+            &old,
+            Matched::Unknown,
+            GateTimes::batch(T0),
+        ),
         Gate::Fire {
             incomplete: true,
             ..
@@ -1271,7 +1363,7 @@ fn burst(
         let rule = &rules[usize::try_from(n).unwrap() % rules.len()];
         let mut overlay = Overlay::new();
         let event = deploy("burst", now);
-        let delta = fire(state.gate(&overlay, rule, &event, Matched::True, now));
+        let delta = fire(state.gate(&overlay, rule, &event, Matched::True, GateTimes::batch(now)));
         overlay.stage(delta);
         for (destination, decision, trip) in
             deliver(state, &mut overlay, &policy, rule, &event, now)
@@ -1475,4 +1567,176 @@ fn interest_counts_active_and_shadow_rules_subjects() {
             SourcePart::Catalogue,
         ]
     );
+}
+
+// ---- Review round 1 ----------------------------------------------------------------------
+
+fn edge(version: RuleVersion) -> Envelope {
+    envelope(
+        EventKind::SignalEdge(SignalEdge {
+            rule_id: rule_id(1),
+            rule_version: version,
+            group: "g".parse().unwrap(),
+            token: token(1),
+            edge: Edge::Crossed,
+            at: T0,
+            incident: 1,
+            facts: Map::new(),
+        }),
+        Scope::Public,
+        SourceRef::Clob,
+        1,
+    )
+}
+
+#[test]
+fn a_detector_edge_fires_only_the_rule_version_that_produced_it() {
+    let detector = bare(
+        CompiledTrigger::BookPriceMove {
+            tokens: Selector::Ids(vec![token(1)]),
+            price: BookPrice::BestBid,
+            direction: MoveDirection::Down,
+            delta: Price::from_micros(50_000).unwrap(),
+            window: Duration::from_secs(60),
+        },
+        None,
+    );
+    let version_2 = RuleVersion::new(2).unwrap();
+    let rule = SetRule {
+        version: version_2,
+        ..set_rule(1, RuleMode::Active, detector)
+    };
+    let set = CompiledSet::build(
+        ConfigRevision::new(2),
+        vec![rule],
+        Vec::new(),
+        PolicySnapshot::default(),
+    )
+    .unwrap();
+    let mut scratch = Scratch::new();
+    // An edge the detector produced under version 1, still queued after the threshold change.
+    let stale = edge(RuleVersion::FIRST);
+    assert!(!set.matches(0, &stale));
+    assert!(set.candidates(&stale, &mut scratch).is_empty());
+    assert_eq!(set.candidates(&edge(version_2), &mut scratch), [0]);
+}
+
+/// A followed wallet's position going from `before` to `after` micro-shares.
+fn position(before: i64, after: i64) -> Envelope {
+    envelope(
+        EventKind::PositionChanged(PositionChange {
+            wallet: wallet(1),
+            token: token(1),
+            tx: TxHash::from_bytes([0xab; 32]),
+            block: BlockNumber::new(1),
+            change: PositionChangeKind::Add,
+            size_before: Shares::from_micros(before).unwrap(),
+            size_after: Shares::from_micros(after).unwrap(),
+            market: MarketLink::Unknown,
+        }),
+        Scope::Public,
+        SourceRef::Chain {
+            provider: "test".to_owned(),
+        },
+        1,
+    )
+}
+
+#[test]
+fn position_change_pct_is_the_signed_change_in_basis_points() {
+    let pct = |op: &str, value: &str, event: &Envelope| {
+        let rule = compiled(json!({
+            "schema": S,
+            "name": "t",
+            "trigger": {"kind": "position.changed", "wallets": {"ids": [wallet(1).to_string()]}},
+            "where": {"field": "position.change_pct", "op": op, "value": value},
+            "routes": [],
+        }));
+        eval(&rule.condition.unwrap(), event)
+    };
+    let share = 1_000_000;
+    let grew = position(100 * share, 150 * share);
+    assert_eq!(pct("eq", "50", &grew), Tri::True);
+    assert_eq!(pct("gt", "50", &grew), Tri::False);
+    assert_eq!(pct("eq", "-100", &position(150 * share, 0)), Tri::True);
+    assert_eq!(
+        pct("eq", "-33.33", &position(3 * share, 2 * share)),
+        Tri::True
+    );
+    // Half a basis point rounds to even: 0.5 to 0, 1.5 to 2.
+    assert_eq!(pct("eq", "0", &position(20_000, 20_001)), Tri::True);
+    assert_eq!(pct("eq", "0.02", &position(20_000, 20_003)), Tri::True);
+    // From zero the change has no percentage, and one past the integer range is not guessed.
+    assert_eq!(pct("gt", "0", &position(0, share)), Tri::Unknown);
+    assert_eq!(pct("gt", "0", &position(1, i64::MAX)), Tri::Unknown);
+}
+
+#[test]
+fn max_age_measures_chain_facts_at_the_newest_block_time() {
+    let trade_rule = |extra: Value| {
+        let mut rule = json!({
+            "schema": S,
+            "name": "t",
+            "trigger": {"kind": "trade", "wallets": {"ids": [wallet(1).to_string()]}},
+            "routes": [],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            rule[key] = value.clone();
+        }
+        compiled(rule)
+    };
+    // Trade rules default to a 2 minute max_age; the leg happened at T0.
+    let leg = trade(wallet(1), token(1), known(market(1), &[]), 5_000, 1);
+    let state = FiringState::new();
+    let every = set_rule(1, RuleMode::Active, trade_rule(json!({})));
+    // The batch runs 10 minutes later, but the chain feed's newest block is from T0 + 30 s.
+    let lagging = GateTimes {
+        now: at(600),
+        age_reference: at(30),
+    };
+    fire(state.gate(&Overlay::new(), &every, &leg, Matched::True, lagging));
+    let caught_up = GateTimes {
+        now: at(600),
+        age_reference: at(121),
+    };
+    assert_eq!(
+        state.gate(&Overlay::new(), &every, &leg, Matched::True, caught_up),
+        Gate::Suppressed(Suppression::MaxAge)
+    );
+    // Expiry and cooldowns keep to the batch time.
+    let expiring = set_rule(
+        2,
+        RuleMode::Active,
+        trade_rule(json!({"expires_at": "2025-11-30T12:05:00Z"})),
+    );
+    assert_eq!(
+        state.gate(&Overlay::new(), &expiring, &leg, Matched::True, lagging),
+        Gate::Suppressed(Suppression::Expired)
+    );
+    let cooled = set_rule(
+        3,
+        RuleMode::Active,
+        trade_rule(json!({"frequency": {"mode": "cooldown", "window": "5m"}})),
+    );
+    let mut overlay = Overlay::new();
+    overlay.stage(fire(state.gate(
+        &overlay,
+        &cooled,
+        &leg,
+        Matched::True,
+        lagging,
+    )));
+    let held = GateTimes {
+        now: at(899),
+        age_reference: at(31),
+    };
+    assert_eq!(
+        state.gate(&overlay, &cooled, &leg, Matched::True, held),
+        Gate::Suppressed(Suppression::Cooldown)
+    );
+    let reopened = GateTimes {
+        now: at(900),
+        age_reference: at(31),
+    };
+    fire(state.gate(&overlay, &cooled, &leg, Matched::True, reopened));
 }

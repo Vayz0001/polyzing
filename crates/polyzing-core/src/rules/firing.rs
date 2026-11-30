@@ -62,13 +62,36 @@ impl Matched {
     }
 }
 
+/// The times one gate decision reads. The engine supplies both (U13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GateTimes {
+    /// The batch time: `expires_at` and cooldowns are compared with it.
+    pub now: UtcMillis,
+    /// What an event's age is measured at for `max_age`: the newest block time for chain facts,
+    /// so a fact is never aged out by a lagging chain feed (A §3.9), and the batch time for every
+    /// other source.
+    pub age_reference: UtcMillis,
+}
+
+impl GateTimes {
+    /// The times for an event from a source without blocks: both are the batch time `now`.
+    #[must_use]
+    pub const fn batch(now: UtcMillis) -> Self {
+        Self {
+            now,
+            age_reference: now,
+        }
+    }
+}
+
 /// Why the gate stopped a match. A stop is a `suppressions` row and consumes nothing
 /// (A §6.3 step 5, §7.8). Checked in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Suppression {
     /// The rule's `expires_at` has passed.
     Expired,
-    /// The event is older than the rule's `max_age`, by its `occurred_at`.
+    /// The event's `occurred_at` is more than the rule's `max_age` before the age reference
+    /// ([`GateTimes::age_reference`]).
     MaxAge,
     /// The match was `Unknown` and the rule's `on_unknown` is `skip`.
     Unknown,
@@ -266,9 +289,9 @@ impl FiringState {
         Self::default()
     }
 
-    /// Whether a match of `rule` on `event` at batch time `now` fires, reading this state
-    /// under `overlay` (A §6.3 step 5). Stops are checked in [`Suppression`]'s order; routes
-    /// play no part, so a fire whose routes are all muted still consumes `once` or a cooldown.
+    /// Whether a match of `rule` on `event` fires at `times`, reading this state under
+    /// `overlay` (A §6.3 step 5). Stops are checked in [`Suppression`]'s order; routes play no
+    /// part, so a fire whose routes are all muted still consumes `once` or a cooldown.
     #[must_use]
     pub fn gate(
         &self,
@@ -276,17 +299,20 @@ impl FiringState {
         rule: &SetRule,
         event: &Envelope,
         matched: Matched,
-        now: UtcMillis,
+        times: GateTimes,
     ) -> Gate {
+        let now = times.now;
         let body = &rule.rule;
         let frequency = &body.frequency;
         if body.expires_at.is_some_and(|end| now >= end) {
             return Gate::Suppressed(Suppression::Expired);
         }
-        if frequency
-            .max_age
-            .is_some_and(|age| now.saturating_duration_since(event.occurred_at) > age)
-        {
+        if frequency.max_age.is_some_and(|age| {
+            times
+                .age_reference
+                .saturating_duration_since(event.occurred_at)
+                > age
+        }) {
             return Gate::Suppressed(Suppression::MaxAge);
         }
         if matched == Matched::Unknown && body.on_unknown == OnUnknown::Skip {

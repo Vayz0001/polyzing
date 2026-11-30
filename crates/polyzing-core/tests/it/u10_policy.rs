@@ -13,13 +13,13 @@ use polyzing_core::rules::ast::{
     DeliveryMode, Label, Mention, MentionId, MuteBody, MuteSubject, MuteTarget, RouteQuiet,
 };
 use polyzing_core::rules::compile::CompiledRoute;
-use polyzing_core::rules::firing::{FiringState, Gate, Matched, Overlay, Suppression};
+use polyzing_core::rules::firing::{FiringState, Gate, GateTimes, Matched, Overlay, Suppression};
 use polyzing_core::rules::index::RuleMode;
 use polyzing_core::rules::mute::{AlertSubjects, MuteSet};
 use polyzing_core::rules::policy::{
     DEFAULT_DIGEST_EVERY, DestinationPolicy, DigestCause, DigestWindow, FiringRow, Notify,
     PolicySnapshot, RouteCtx, RouteDecision, RouteOutcome, RouteTarget, correction_targets,
-    fire_targets, route_decision, route_policy,
+    fire_targets, route_decision, route_for, route_policy,
 };
 use polyzing_core::schedule::{QuietBehaviour, QuietWindow};
 use polyzing_core::severity::Severity;
@@ -89,7 +89,16 @@ fn target(route: &CompiledRoute) -> RouteTarget<'_> {
     RouteTarget {
         destination: route.destination,
         route: Some(route),
-        firing_digest: None,
+        firing: None,
+    }
+}
+
+/// A firing row at DISCORD that joined `window`, by a route that sends clears.
+fn digested_firing(window: DigestWindow) -> FiringRow {
+    FiringRow {
+        destination: dst(DISCORD),
+        digest: Some(window),
+        notify_clear: true,
     }
 }
 
@@ -200,7 +209,13 @@ fn a_fire_whose_only_route_is_muted_passes_the_gate_and_consumes_once() {
     let mut state = FiringState::new();
     let mut overlay = Overlay::new();
     let first = connector_event(json!({"kind": "app.deploy", "title": "a"}), T0);
-    overlay.stage(fire(state.gate(&overlay, &rule, &first, Matched::True, T0)));
+    overlay.stage(fire(state.gate(
+        &overlay,
+        &rule,
+        &first,
+        Matched::True,
+        GateTimes::batch(T0),
+    )));
     let outcomes: Vec<_> = deliver(&state, &mut overlay, &snapshot, &rule, &first, T0)
         .into_iter()
         .map(|(_, decision, _)| decision.outcome)
@@ -208,7 +223,13 @@ fn a_fire_whose_only_route_is_muted_passes_the_gate_and_consumes_once() {
     assert_eq!(outcomes, [RouteOutcome::Muted(mute_id(1))]);
     state.apply(overlay);
     let second = connector_event(json!({"kind": "app.deploy", "title": "b"}), at(1));
-    let gate = state.gate(&Overlay::new(), &rule, &second, Matched::True, at(1));
+    let gate = state.gate(
+        &Overlay::new(),
+        &rule,
+        &second,
+        Matched::True,
+        GateTimes::batch(at(1)),
+    );
     assert_eq!(gate, Gate::Suppressed(Suppression::Once));
 }
 
@@ -218,10 +239,12 @@ fn a_correction_goes_to_its_firings_destinations_after_routes_change() {
         FiringRow {
             destination: dst(DISCORD),
             digest: None,
+            notify_clear: true,
         },
         FiringRow {
             destination: dst(HOOK),
             digest: None,
+            notify_clear: true,
         },
     ];
     // The rule now routes to DISCORD_2 and the webhook, in another order, and not to DISCORD.
@@ -571,7 +594,7 @@ fn machine_destinations_never_digest_or_go_silent() {
     };
     let window = DigestWindow::aligned(dst(DISCORD), DEFAULT_DIGEST_EVERY, T0);
     let correction = RouteTarget {
-        firing_digest: Some(window),
+        firing: Some(digested_firing(window)),
         ..target(&odd)
     };
     let ctx = RouteCtx {
@@ -715,7 +738,7 @@ fn digests_use_aligned_windows_and_corrections_follow_their_firing() {
     // closes, whatever the route says now; a mute still applies first.
     let firing = DigestWindow::aligned(dst(DISCORD), DEFAULT_DIGEST_EVERY, T0);
     let correction = RouteTarget {
-        firing_digest: Some(firing),
+        firing: Some(digested_firing(firing)),
         ..target(&plain)
     };
     let corrected = |seconds, mutes| {
@@ -891,4 +914,121 @@ fn cleared_transitions_follow_notify_clear() {
     );
     let deleted = polyzing_core::ids::DestinationId::from_uuid(Uuid::from_u128(0xdead));
     assert!(snapshot.destination(deleted).is_none());
+}
+
+// ---- Review round 1 ----------------------------------------------------------------------
+
+#[test]
+fn a_correction_during_quiet_hours_keeps_the_quiet_policy() {
+    let event = trade(wallet(1), token(1), known(market(1), &[]), 5_000, 1);
+    let subjects = AlertSubjects::of(rule_id(1), &[], &event);
+    let (mutes, limits, human) = (MuteSet::default(), Limits::default(), human());
+    // The firing was digested in the window closing at T0 + 1 h.
+    let firing = DigestWindow::aligned(dst(DISCORD), DEFAULT_DIGEST_EVERY, T0);
+    let plain = route(DISCORD);
+    let correction = RouteTarget {
+        firing: Some(digested_firing(firing)),
+        ..target(&plain)
+    };
+    let quiet = |behaviour, ends_at| QuietWindow::Inside {
+        ends_at: at(ends_at),
+        behaviour,
+        bypass_at: Severity::Critical,
+    };
+    let decide = |window, severity| {
+        route_decision(&RouteCtx {
+            transition: TransitionKind::Updated,
+            quiet: window,
+            now: at(600),
+            ..base(&correction, &human, &subjects, &mutes, &limits, severity)
+        })
+    };
+    // Quiet skip skips it, as A 7.1 orders.
+    let skipped = decide(quiet(QuietBehaviour::Skip, 7_200), Severity::Info);
+    assert_eq!(skipped.outcome, RouteOutcome::QuietSkipped);
+    // A quiet digest ending after the firing's window holds it until quiet hours end.
+    let held = decide(quiet(QuietBehaviour::Digest, 7_200), Severity::Info);
+    let until_quiet_ends = DigestWindow::closing(dst(DISCORD), at(7_200));
+    assert_eq!(digested(held), Some((DigestCause::Quiet, until_quiet_ends)));
+    // Ending earlier, it stays with its firing, never ahead of it.
+    let early = decide(quiet(QuietBehaviour::Digest, 1_800), Severity::Info);
+    assert_eq!(digested(early), Some((DigestCause::Correction, firing)));
+    // Silent hours and alerts at bypass_at leave it with its firing.
+    let silent = decide(quiet(QuietBehaviour::Silent, 7_200), Severity::Info);
+    assert_eq!(digested(silent), Some((DigestCause::Correction, firing)));
+    let bypass = decide(quiet(QuietBehaviour::Skip, 7_200), Severity::Critical);
+    assert_eq!(digested(bypass), Some((DigestCause::Correction, firing)));
+}
+
+#[test]
+fn a_clear_follows_the_notify_clear_of_the_route_its_firing_used() {
+    let event = trade(wallet(1), token(1), known(market(1), &[]), 5_000, 1);
+    let subjects = AlertSubjects::of(rule_id(1), &[], &event);
+    let (no_mutes, limits, human) = (MuteSet::default(), Limits::default(), human());
+    // The firing went by a route that does not send clears, found on the firing's version.
+    let fired_by = [CompiledRoute {
+        notify_clear: false,
+        ..route(DISCORD)
+    }];
+    let used = route_for(&fired_by, dst(DISCORD), Severity::Warn).unwrap();
+    let firing = [FiringRow {
+        destination: dst(DISCORD),
+        digest: None,
+        notify_clear: used.notify_clear,
+    }];
+    // The route is then removed from the rule.
+    let targets = correction_targets(&[], &firing, Severity::Warn);
+    let decide = |target, transition, mutes, destination| {
+        route_policy(&RouteCtx {
+            transition,
+            ..base(
+                target,
+                destination,
+                &subjects,
+                mutes,
+                &limits,
+                Severity::Warn,
+            )
+        })
+    };
+    assert_eq!(
+        decide(&targets[0], TransitionKind::Cleared, &no_mutes, &human),
+        RouteOutcome::Filtered
+    );
+    assert_eq!(
+        decide(&targets[0], TransitionKind::Updated, &no_mutes, &human),
+        PUSH
+    );
+    // A firing whose route sent clears is cleared, though the route now refuses them.
+    let refuses_now = [CompiledRoute {
+        notify_clear: false,
+        ..route(DISCORD)
+    }];
+    let sent = [FiringRow {
+        notify_clear: true,
+        ..firing[0]
+    }];
+    let targets = correction_targets(&refuses_now, &sent, Severity::Warn);
+    assert_eq!(
+        decide(&targets[0], TransitionKind::Cleared, &no_mutes, &human),
+        PUSH
+    );
+    // The destination's state and mutes are still read now.
+    let disabled = DestinationPolicy {
+        status: DestinationStatus::Disabled,
+        ..human.clone()
+    };
+    assert_eq!(
+        decide(&targets[0], TransitionKind::Cleared, &no_mutes, &disabled),
+        RouteOutcome::Skipped
+    );
+    let mutes = MuteSet::new(vec![mute(
+        1,
+        MuteSubject::Wallet(wallet(1)),
+        MuteTarget::Human,
+    )]);
+    assert_eq!(
+        decide(&targets[0], TransitionKind::Cleared, &mutes, &human),
+        RouteOutcome::Muted(mute_id(1))
+    );
 }
