@@ -103,10 +103,9 @@ impl FreeSpace for DfFreeSpace {
 /// maintenance thread.
 ///
 /// A reader thread collects stdout, then stderr (`df` writes a few hundred bytes, far below a
-/// pipe's buffer). Both ending means the process is exiting, and a waiter thread reaps it; that
-/// wait has its own `timeout`, so even a process that closes its output and lives on cannot block
-/// the caller. A killed process is reaped by its waiter thread whenever it ends: one in
-/// uninterruptible sleep may take that long.
+/// pipe's buffer). Both ending means the process is exiting; its exit is then awaited for another
+/// `timeout`, so a process that closes its output and lives on is killed too. A killed process is
+/// reaped by a waiter thread whenever it ends: one in uninterruptible sleep may take that long.
 fn run_with_deadline(mut command: Command, timeout: Duration) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
@@ -135,9 +134,17 @@ fn run_with_deadline(mut command: Command, timeout: Duration) -> io::Result<Outp
             return Err(timed_out(timeout));
         }
     };
-    let status = reap(child)?
-        .recv_timeout(timeout)
-        .map_err(|_| timed_out(timeout))??;
+    let status = match wait_for_exit(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            abandon(child);
+            return Err(timed_out(timeout));
+        }
+        Err(error) => {
+            abandon(child);
+            return Err(error);
+        }
+    };
     Ok(Output {
         status,
         stdout,
@@ -159,26 +166,43 @@ fn timed_out(timeout: Duration) -> io::Error {
     )
 }
 
+/// How often a process whose output has ended is checked for its exit.
+const EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// `child`'s exit status once it has exited, or `None` when it still runs after `timeout`.
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    // Paces the polls: a receive nothing ever answers. This deadline is on another process's
+    // real time, which no `Clock` drives (std::thread::sleep is banned so that this crate's own
+    // waits go through one), and std offers no wait with a timeout on a child.
+    let (_never, tick) = mpsc::channel::<()>();
+    let mut waited = Duration::ZERO;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if waited >= timeout {
+            return Ok(None);
+        }
+        let _ = tick.recv_timeout(EXIT_POLL);
+        waited = waited.saturating_add(EXIT_POLL);
+    }
+}
+
 /// Kills `child` and leaves it to a waiter thread to reap.
 fn abandon(mut child: Child) {
     if let Err(error) = child.kill() {
         tracing::warn!(%error, "killing df");
     }
-    if let Err(error) = reap(child) {
-        tracing::warn!(%error, "starting a thread to reap df");
-    }
-}
-
-/// Waits for `child` on a thread of its own; the receiver gets its exit status.
-fn reap(mut child: Child) -> io::Result<mpsc::Receiver<io::Result<ExitStatus>>> {
-    let (done, status) = mpsc::channel();
-    thread::Builder::new()
+    let reaper = thread::Builder::new()
         .name("polyzing-df-wait".to_owned())
         .spawn(move || {
-            // Nobody may be waiting any more.
-            let _ = done.send(child.wait());
-        })?;
-    Ok(status)
+            if let Err(error) = child.wait() {
+                tracing::warn!(%error, "reaping df");
+            }
+        });
+    if let Err(error) = reaper {
+        tracing::warn!(%error, "starting a thread to reap df");
+    }
 }
 
 /// The available bytes in `df -P -k` output: a header, then one line whose fields end with
@@ -346,8 +370,9 @@ impl Maintenance {
 
     /// Writes a consistent copy of the database to `target` with `VACUUM INTO`, after checking
     /// that `target`'s file system has [`backup_space_needed`] bytes free. The copy is written
-    /// next to `target` as `<target>.partial` (a stale one is replaced), synced, then renamed, so
-    /// `target` only ever holds a complete backup. The writer keeps committing meanwhile.
+    /// next to `target` as `<target>.partial` (a stale one is replaced), synced, then hard-linked as
+    /// `target`, which never replaces a file there, so `target` only ever holds a complete backup.
+    /// The writer keeps committing meanwhile.
     ///
     /// # Errors
     ///
@@ -485,7 +510,14 @@ fn write_copy(
 /// it checks again and renames, so a file created at `target` in between would be replaced.
 fn publish(partial: &Path, target: &Path) -> Result<(), BackupError> {
     match fs::hard_link(partial, target) {
-        Ok(()) => Ok(fs::remove_file(partial)?),
+        Ok(()) => {
+            // The backup is published; a partial copy left behind is only clutter, replaced by
+            // the next backup to this target.
+            if let Err(error) = fs::remove_file(partial) {
+                tracing::warn!(%error, path = %partial.display(), "removing a published backup's partial copy");
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             Err(BackupError::TargetExists(target.to_owned()))
         }

@@ -78,7 +78,28 @@ fn stopped(pid: &str) -> bool {
     })
 }
 
-const HANG: &str = "echo $ > \"$(dirname \"$0\")/pid\"; exec sleep 30";
+/// Records its pid, then hangs with its output open.
+const HANG: &str = "echo $$ > \"$(dirname \"$0\")/pid\"; exec sleep 300";
+
+/// Prints a valid answer and closes its output, then records its pid and hangs.
+const LINGER: &str = "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo 'fake 100 90 10 90% /'
+exec >&- 2>&-
+echo $$ > \"$(dirname \"$0\")/pid\"
+exec sleep 300";
+
+/// Waits, a bounded number of yields, for the fake df whose pid is in `dir` to stop: SIGKILL lands
+/// asynchronously after the call that sent it returned.
+fn fake_df_stops(dir: &Path) -> Result<bool, BoxError> {
+    let pid: u32 = std::fs::read_to_string(dir.join("pid"))?.trim().parse()?;
+    let pid = pid.to_string();
+    let mut tries = 0_u32;
+    while !stopped(&pid) && tries < 100_000 {
+        std::thread::yield_now();
+        tries += 1;
+    }
+    Ok(stopped(&pid))
+}
 const SHORT: Duration = Duration::from_millis(300);
 
 struct Fixture {
@@ -300,14 +321,18 @@ fn a_hanging_df_is_killed_and_the_check_times_out() {
         .available_bytes(dir.path())
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
-    let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
-    // SIGKILL lands asynchronously; it is sent before the call returns.
-    let mut tries = 0_u32;
-    while !stopped(pid.trim()) && tries < 1_000_000 {
-        std::thread::yield_now();
-        tries += 1;
-    }
-    assert!(stopped(pid.trim()), "df {} still runs", pid.trim());
+    assert!(fake_df_stops(dir.path()).unwrap(), "df still runs");
+}
+
+#[test]
+fn a_df_that_closes_its_output_and_lingers_is_killed() {
+    let dir = TempDir::new().unwrap();
+    let df = fake_df(dir.path(), LINGER).unwrap();
+    let error = DfFreeSpace::new(df, SHORT)
+        .available_bytes(dir.path())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(fake_df_stops(dir.path()).unwrap(), "df still runs");
 }
 
 #[test]
@@ -342,6 +367,7 @@ async fn a_hanging_df_refuses_the_backup_and_maintenance_goes_on() {
         "{error:?}"
     );
     assert!(!target.exists());
+    assert!(fake_df_stops(fx.dir.path()).unwrap(), "df still runs");
     assert!(frames(maintenance.checkpoint().await.unwrap()).is_some());
     maintenance.close().await;
 }
