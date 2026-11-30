@@ -68,14 +68,14 @@ impl Lookups {
     /// batch's edges may clear.
     pub(crate) async fn load<S: EngineStore>(
         store: &S,
-        items: &[Item],
+        items: &[(usize, Item)],
         signals: &HashMap<SignalKey, OpenSignal>,
         now: UtcMillis,
     ) -> StoreResult<Self> {
         let mut keys = Vec::new();
         let mut retractions = HashSet::new();
         let mut dedup = Vec::new();
-        for item in items {
+        for (_, item) in items {
             match item {
                 Item::Ingest { batch, .. } => {
                     dedup.extend(
@@ -102,6 +102,9 @@ impl Lookups {
                     }
                     _ => keys.push(envelope.fact_key.clone()),
                 },
+                Item::Retire(key) => {
+                    keys.extend(signals.get(key).map(|open| open.fact_key.clone()));
+                }
                 Item::Fact(_) | Item::TestRule { .. } | Item::RestartClear { .. } => {}
             }
         }
@@ -140,8 +143,9 @@ impl Lookups {
             }
         }
         // A retraction keeps the facts of what it retracts (U07), which only the alert's own
-        // transitions hold. Retractions are rare (reorgs, failover recovery), so these reads
-        // stay off the common path.
+        // transitions hold. `AlertMatch` carries none, so they are read through the alert's
+        // detail, which is served by the web read pool; retractions are rare (reorgs, failover
+        // recovery), so the common path never waits on it.
         let retracted = lookups
             .alerts
             .iter()

@@ -1,8 +1,11 @@
 //! U13: the engine end to end on a SQLite store: lanes, batches, dedup, revisions, activation,
 //! edges, flood guard, system alerts and exit on fatal commit errors.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
@@ -19,7 +22,9 @@ use polyzing_core::ids::{
     AlertId, ConfigRevision, DestinationId, EventId, RuleId, RuleVersion, SourceId, TenantId,
     TokenId, TxHash,
 };
+use polyzing_core::ids::{BlockNumber, MuteId, Seq, StateGeneration, Wallet};
 use polyzing_core::money::Usdc;
+use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::catalog::{TriggerKind, example_envelope};
 use polyzing_core::rules::firing::Suppression;
@@ -27,19 +32,28 @@ use polyzing_core::rules::interest::SourcePart;
 use polyzing_core::rules::policy::DigestCause;
 use polyzing_core::seams::{
     Activation, EdgeSink, EngineControl, EngineUnavailable, FactSink, FactsItem, IngestBatch,
-    IngestEvent, IngestSink, RuleTest, StopTrigger, stop_signal,
+    IngestEvent, IngestSink, Lane, RuleTest, StopTrigger, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
-use polyzing_engine::engine::{Engine, EngineDeps, EngineError, EngineHandle};
-use polyzing_store::alerts::{AlertDetail, AlertFilter, AlertOrigin, AlertStore, NewAlert};
-use polyzing_store::error::StoreError;
-use polyzing_store::events::EventStore;
+use polyzing_engine::engine::{Engine, EngineDeps, EngineError, EngineHandle, EngineStore};
+use polyzing_store::alerts::{
+    AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodTrip,
+    NewAlert, TransitionRow,
+};
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, CommitError, Committed};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::events::{
+    DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StreamTopic,
+};
 use polyzing_store::outbox::DeliveryStatus;
 use polyzing_store::rules::{
-    AllowedMentions, DestinationPatch, DestinationStore, NewDestination, RuleStateStore, RuleStore,
-    SealedConfig, TenantSettingsPatch, TenantSettingsStore,
+    AllowedMentions, ConfigSnapshot, DestinationPatch, DestinationStore, MuteStore, NewDestination,
+    RuleCounters, RuleStateRow, RuleStateStore, RuleStatusChange, RuleStore, SavedRule,
+    SealedConfig, StoredRule, StoredRuleVersion, SuppressionRow, TenantSettingsPatch,
+    TenantSettingsStore,
 };
-use polyzing_store::tenancy::{TenantSlug, TenantStore};
+use polyzing_store::seen::{SeenFact, SeenFacts};
+use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStore};
 use polyzing_store_sqlite::alerts::insert_alert;
 use polyzing_store_sqlite::batch::TxError;
 use polyzing_store_sqlite::store::SqliteStore;
@@ -96,10 +110,19 @@ impl World {
     }
 
     fn start(&self) -> Running {
+        self.start_on(self.store.clone())
+    }
+
+    fn start_on<S: EngineStore>(&self, store: S) -> Running {
         let (engine, handle) = Engine::new();
+        self.run(engine, handle, store)
+    }
+
+    /// Runs an engine made earlier, so a test can queue items before it starts.
+    fn run<S: EngineStore>(&self, engine: Engine, handle: EngineHandle, store: S) -> Running {
         let (stop, signal) = stop_signal();
         let deps = EngineDeps {
-            store: self.store.clone(),
+            store,
             clock: Arc::new(self.clock.clone()),
             entitlements: Arc::new(ConfigEntitlements::default()),
             stop: signal,
@@ -109,6 +132,62 @@ impl World {
             stop,
             task: tokio::spawn(engine.run(deps)),
         }
+    }
+
+    /// A store over this world's that fails on cue.
+    fn faulty(&self) -> Faulty {
+        Faulty {
+            inner: self.store.clone(),
+            faults: Arc::new(Faults::default()),
+        }
+    }
+
+    /// Runs `sql` on the writer.
+    async fn exec(&self, sql: &'static str) {
+        self.store
+            .writer()
+            .run(WriteLane::Control, move |tx, _| {
+                tx.execute_batch(sql)
+                    .map_err(|error| StoreError::Backend(error.into()))
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A retraction of the public fact `of` after a reorg.
+    fn retraction(&self, of: &FactKey) -> Envelope {
+        let mut retraction = self.leg(0xee, 1, 0);
+        retraction.kind = EventKind::Retraction {
+            of: of.clone(),
+            reason: RetractReason::Reorg,
+        };
+        retraction
+    }
+
+    /// Submits `count` connector events now and returns their ids.
+    async fn burst(&self, running: &Running, count: usize) -> Vec<EventId> {
+        let events: Vec<_> = (0..count)
+            .map(|_| self.event(json!({"kind": "app.deploy", "title": "Deployed"})))
+            .collect();
+        let ids = events.iter().map(|event| event.id).collect();
+        running.submit(self.batch(events)).await.unwrap();
+        ids
+    }
+
+    /// The delivery rows of transition `n` of an alert, by destination.
+    async fn rows(&self, alert: AlertId, n: usize) -> Vec<(DestinationId, DeliveryStatus)> {
+        let detail = self.detail(alert).await.unwrap();
+        let transition = detail.transitions.get(n - 1).unwrap().transition.id;
+        detail
+            .deliveries
+            .iter()
+            .filter(|row| row.transition == transition)
+            .map(|row| (row.destination, row.status))
+            .collect()
+    }
+
+    async fn summary(&self, id: AlertId) -> AlertSummary {
+        self.detail(id).await.unwrap().summary
     }
 
     async fn rule(&self, body: Value) -> (RuleId, ConfigRevision) {
@@ -792,11 +871,23 @@ fn price_move_rule(token: &TokenId) -> Value {
 
 #[cfg(test)]
 fn edge(rule: RuleId, token: &TokenId, edge: Edge, incident: u32, at: UtcMillis) -> SignalEdge {
+    versioned_edge(rule, 1, token, edge, incident, at)
+}
+
+#[cfg(test)]
+fn versioned_edge(
+    rule: RuleId,
+    version: u32,
+    token: &TokenId,
+    edge: Edge,
+    incident: u32,
+    at: UtcMillis,
+) -> SignalEdge {
     let facts = json!({"price": "0.420000", "reference_price": "0.480000", "move": "0.060000",
                        "window": "1m"});
     SignalEdge {
         rule_id: rule,
-        rule_version: RuleVersion::new(1).unwrap(),
+        rule_version: RuleVersion::new(version).unwrap(),
         group: token.to_string().parse::<GroupKey>().unwrap(),
         token: *token,
         edge,
@@ -1502,4 +1593,804 @@ async fn stopping_commits_what_the_lanes_hold_then_refuses_new_work() {
             .is_err()
     );
     assert!(handle.ready().await.is_err());
+}
+
+/// What the next commits answer instead of committing, in order.
+#[derive(Debug)]
+enum Fault {
+    /// A conflict at the batch item that records a sighting of this fact; batches without it
+    /// commit and leave the fault queued.
+    ConflictOn(FactKey),
+    /// A full writer queue.
+    Saturated,
+}
+
+#[derive(Debug, Default)]
+struct Faults {
+    commits: Mutex<VecDeque<Fault>>,
+    /// Whether recording first activations answers a full writer queue.
+    activation_saturated: AtomicBool,
+    /// How many times first activations were recorded or refused, and a wake-up for each.
+    activation_attempts: Mutex<usize>,
+    attempted: tokio::sync::Notify,
+}
+
+/// A store over a world's SQLite store that fails on cue: commits as `Faults::commits` says,
+/// and `record_activation` while `Faults::activation_saturated` is set.
+#[derive(Clone, Debug)]
+struct Faulty {
+    inner: SqliteStore,
+    faults: Arc<Faults>,
+}
+
+#[cfg(test)]
+impl Faulty {
+    fn fail_commits(&self, faults: impl IntoIterator<Item = Fault>) {
+        self.faults.commits.lock().unwrap().extend(faults);
+    }
+
+    /// Waits until first activations were recorded or refused `count` times in all.
+    async fn activation_attempts(&self, count: usize) {
+        timeout(PATIENCE, async {
+            loop {
+                let attempted = self.faults.attempted.notified();
+                tokio::pin!(attempted);
+                attempted.as_mut().enable();
+                if *self.faults.activation_attempts.lock().unwrap() >= count {
+                    return;
+                }
+                attempted.await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn saturate_activations(&self, saturated: bool) {
+        self.faults
+            .activation_saturated
+            .store(saturated, Ordering::SeqCst);
+    }
+
+    /// The fault the next commit of `batch` meets, taken off the queue.
+    fn fault_for(&self, batch: &Batch) -> Option<CommitError> {
+        let mut commits = self.faults.commits.lock().unwrap();
+        let error = match commits.front()? {
+            Fault::Saturated => CommitError::Store(StoreError::Saturated),
+            Fault::ConflictOn(key) => {
+                let index = batch.items.iter().position(
+                    |item| matches!(item, BatchItem::SeenFact(write) if write.fact_key == *key),
+                )?;
+                CommitError::Conflict(index)
+            }
+        };
+        commits.pop_front();
+        Some(error)
+    }
+}
+
+impl BatchCommitter for Faulty {
+    async fn commit_batch(&self, batch: Batch) -> Result<Committed, CommitError> {
+        match self.fault_for(&batch) {
+            Some(error) => Err(error),
+            None => self.inner.commit_batch(batch).await,
+        }
+    }
+}
+
+impl AlertStore for Faulty {
+    async fn alerts_for_facts(&self, keys: &[FactKey]) -> StoreResult<Vec<AlertMatch>> {
+        self.inner.alerts_for_facts(keys).await
+    }
+
+    async fn flood_trips_since(&self, since: UtcMillis) -> StoreResult<Vec<FloodTrip>> {
+        self.inner.flood_trips_since(since).await
+    }
+
+    async fn open_signal_alerts(&self) -> StoreResult<Vec<AlertMatch>> {
+        self.inner.open_signal_alerts().await
+    }
+
+    async fn transitions_after(
+        &self,
+        tenant: TenantId,
+        after: Seq,
+        filter: &AlertFilter,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<TransitionRow>> {
+        self.inner
+            .transitions_after(tenant, after, filter, limit)
+            .await
+    }
+
+    async fn recent_alerts(
+        &self,
+        tenant: TenantId,
+        before: Option<Seq>,
+        filter: &AlertFilter,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<AlertSummary>> {
+        self.inner
+            .recent_alerts(tenant, before, filter, limit)
+            .await
+    }
+
+    async fn alert(&self, tenant: TenantId, id: AlertId) -> StoreResult<Option<AlertDetail>> {
+        self.inner.alert(tenant, id).await
+    }
+
+    async fn alert_for_fact(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        fact: &FactKey,
+    ) -> StoreResult<Option<AlertDetail>> {
+        self.inner.alert_for_fact(tenant, rule, fact).await
+    }
+
+    async fn acknowledge(&self, tenant: TenantId, id: AlertId, now: UtcMillis) -> StoreResult<()> {
+        self.inner.acknowledge(tenant, id, now).await
+    }
+}
+
+impl EventStore for Faulty {
+    async fn lookup_dedup(&self, keys: &[DedupLookup]) -> StoreResult<Vec<DedupHit>> {
+        self.inner.lookup_dedup(keys).await
+    }
+
+    async fn events_after(
+        &self,
+        tenant: TenantId,
+        after: Seq,
+        filter: &EventFilter,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<StoredEvent>> {
+        self.inner.events_after(tenant, after, filter, limit).await
+    }
+
+    async fn events_between(
+        &self,
+        tenant: TenantId,
+        from: UtcMillis,
+        to: UtcMillis,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<StoredEvent>> {
+        self.inner.events_between(tenant, from, to, limit).await
+    }
+
+    async fn event(&self, tenant: TenantId, id: EventId) -> StoreResult<Option<StoredEvent>> {
+        self.inner.event(tenant, id).await
+    }
+
+    async fn pruned_through(
+        &self,
+        tenant: TenantId,
+        topic: StreamTopic,
+    ) -> StoreResult<Option<Seq>> {
+        self.inner.pruned_through(tenant, topic).await
+    }
+}
+
+impl SeenFacts for Faulty {
+    async fn lookup(&self, keys: &[FactKey], now: UtcMillis) -> StoreResult<Vec<SeenFact>> {
+        self.inner.lookup(keys, now).await
+    }
+
+    async fn in_blocks(
+        &self,
+        from: BlockNumber,
+        through: BlockNumber,
+    ) -> StoreResult<Vec<SeenFact>> {
+        self.inner.in_blocks(from, through).await
+    }
+}
+
+#[cfg(test)]
+impl RuleStore for Faulty {
+    async fn create_rule(
+        &self,
+        tenant: TenantId,
+        body: &RuleBody,
+        status: RuleStatus,
+        limits: &Limits,
+        now: UtcMillis,
+    ) -> StoreResult<SavedRule> {
+        self.inner
+            .create_rule(tenant, body, status, limits, now)
+            .await
+    }
+
+    async fn save_rule(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        body: &RuleBody,
+        limits: &Limits,
+        now: UtcMillis,
+    ) -> StoreResult<SavedRule> {
+        self.inner.save_rule(tenant, rule, body, limits, now).await
+    }
+
+    async fn set_rule_status(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        change: &RuleStatusChange,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner.set_rule_status(tenant, rule, change, now).await
+    }
+
+    async fn delete_rule(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner.delete_rule(tenant, rule, now).await
+    }
+
+    async fn rule(&self, tenant: TenantId, rule: RuleId) -> StoreResult<Option<StoredRule>> {
+        self.inner.rule(tenant, rule).await
+    }
+
+    async fn rules(&self, tenant: TenantId) -> StoreResult<Vec<StoredRule>> {
+        self.inner.rules(tenant).await
+    }
+
+    async fn rule_versions(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+    ) -> StoreResult<Vec<StoredRuleVersion>> {
+        self.inner.rule_versions(tenant, rule).await
+    }
+
+    async fn rule_version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> StoreResult<Option<StoredRuleVersion>> {
+        self.inner.rule_version(tenant, rule, version).await
+    }
+
+    async fn ensure_system_rule(&self, tenant: TenantId, now: UtcMillis) -> StoreResult<RuleId> {
+        self.inner.ensure_system_rule(tenant, now).await
+    }
+
+    async fn record_activation(
+        &self,
+        tenant: TenantId,
+        versions: &[(RuleId, RuleVersion)],
+        at: UtcMillis,
+    ) -> StoreResult<()> {
+        let recorded = if self.faults.activation_saturated.load(Ordering::SeqCst) {
+            Err(StoreError::Saturated)
+        } else {
+            self.inner.record_activation(tenant, versions, at).await
+        };
+        *self.faults.activation_attempts.lock().unwrap() += 1;
+        self.faults.attempted.notify_waiters();
+        recorded
+    }
+
+    async fn snapshot(&self, tenant: TenantId) -> StoreResult<ConfigSnapshot> {
+        self.inner.snapshot(tenant).await
+    }
+}
+
+impl RuleStateStore for Faulty {
+    async fn load_rule_state(
+        &self,
+        tenant: TenantId,
+        rules: &[(RuleId, StateGeneration)],
+    ) -> StoreResult<Vec<RuleStateRow>> {
+        self.inner.load_rule_state(tenant, rules).await
+    }
+
+    async fn prune_rule_state(&self, now: UtcMillis) -> StoreResult<u64> {
+        self.inner.prune_rule_state(now).await
+    }
+
+    async fn rule_counters(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        from: UtcMillis,
+        to: UtcMillis,
+    ) -> StoreResult<Vec<RuleCounters>> {
+        self.inner.rule_counters(tenant, rule, from, to).await
+    }
+
+    async fn suppressions(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<SuppressionRow>> {
+        self.inner.suppressions(tenant, rule, limit).await
+    }
+
+    async fn suppressions_for_fact(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        fact: &FactKey,
+    ) -> StoreResult<Vec<SuppressionRow>> {
+        self.inner.suppressions_for_fact(tenant, rule, fact).await
+    }
+}
+
+impl TenantStore for Faulty {
+    async fn ensure_default_tenant(&self, now: UtcMillis) -> StoreResult<TenantId> {
+        self.inner.ensure_default_tenant(now).await
+    }
+
+    async fn create_tenant(&self, slug: &TenantSlug, now: UtcMillis) -> StoreResult<TenantId> {
+        self.inner.create_tenant(slug, now).await
+    }
+
+    async fn tenant(&self, tenant: TenantId) -> StoreResult<Option<Tenant>> {
+        self.inner.tenant(tenant).await
+    }
+
+    async fn tenants(&self) -> StoreResult<Vec<Tenant>> {
+        self.inner.tenants().await
+    }
+
+    async fn config_revision(&self, tenant: TenantId) -> StoreResult<ConfigRevision> {
+        self.inner.config_revision(tenant).await
+    }
+}
+
+/// Polls `future` once, so a request reaches its lane before the engine runs.
+fn poll_once<F: std::future::Future + Unpin>(future: &mut F) {
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(std::pin::Pin::new(future).poll(&mut context).is_pending());
+}
+
+#[tokio::test]
+async fn a_conflict_then_a_full_writer_queue_leave_out_only_the_conflicting_fact() {
+    let world = World::new().await;
+    let (rule, _) = world.rule(whale_rule(every_time())).await;
+    let store = world.faulty();
+    let conflicting = world.leg(1, 60_000, 0);
+    let unrelated = world.leg(2, 70_000, 0);
+    store.fail_commits([
+        Fault::ConflictOn(conflicting.fact_key.clone()),
+        Fault::Saturated,
+    ]);
+    // Queued before the engine runs, so all three form one batch: the request, then the facts.
+    let (engine, handle) = Engine::new();
+    let event = world.event(json!({"kind": "app.deploy", "title": "Deployed"}));
+    let mut request = handle.submit(world.batch(vec![event]));
+    poll_once(&mut request);
+    handle
+        .send(FactsItem::Fact(conflicting.clone()))
+        .await
+        .unwrap();
+    handle
+        .send(FactsItem::Fact(unrelated.clone()))
+        .await
+        .unwrap();
+    let running = world.run(engine, handle.clone(), store);
+
+    // The batch's retry after the full queue waits on the engine's clock.
+    timeout(PATIENCE, world.clock.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    world.clock.advance(Duration::from_millis(100));
+    assert_eq!(
+        timeout(PATIENCE, request).await.unwrap(),
+        Err(EngineUnavailable::Saturated(Lane::Control))
+    );
+    world.flush(&running.handle).await;
+    let alert = |key: &FactKey| alert_id(world.tenant, rule, key);
+    assert!(world.detail(alert(&unrelated.fact_key)).await.is_some());
+    assert!(world.detail(alert(&conflicting.fact_key)).await.is_none());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_clear_follows_the_notify_clear_of_the_version_that_fired() {
+    let world = World::new().await;
+    let running = world.start();
+    let webhook = world.destination(DestinationKind::Webhook, "webhook").await;
+    let token = TokenId::from_be_bytes([0x9d; 32]);
+    let mut body = price_move_rule(&token);
+    body["routes"] = json!([{"destination": webhook.to_string(), "notify_clear": false}]);
+    let (rule, revision) = world.rule(body.clone()).await;
+    running.activate(world.tenant, revision).await;
+    let at = world.now();
+    let crossing = edge(rule, &token, Edge::Crossed, 1, at);
+    let alert = alert_id(world.tenant, rule, &crossing.fact_key());
+    running.handle.try_send(crossing).unwrap();
+    world.flush(&running.handle).await;
+
+    // A version that would send clears supersedes the open incident, whose firing did not.
+    body["routes"] = json!([{"destination": webhook.to_string(), "notify_clear": true}]);
+    let body: RuleBody = serde_json::from_value(body).unwrap();
+    let saved = world
+        .store
+        .save_rule(world.tenant, rule, &body, &Limits::default(), world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, saved.revision).await;
+    let detail = world.detail(alert).await.unwrap();
+    assert_eq!(
+        transitions(&detail),
+        vec![TransitionKind::Fired, TransitionKind::Cleared]
+    );
+    let cleared = &detail.transitions.get(1).unwrap().transition.facts;
+    assert_eq!(cleared.get("clear_reason"), Some(&json!("superseded")));
+    assert_eq!(
+        world.rows(alert, 2).await,
+        vec![(webhook, DeliveryStatus::Filtered)]
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_retraction_after_a_pause_still_goes_to_the_firing_destinations() {
+    let world = World::new().await;
+    let running = world.start();
+    let discord = world
+        .destination(DestinationKind::DiscordWebhook, "discord")
+        .await;
+    let mut body = whale_rule(every_time());
+    body["routes"] = json!([{"destination": discord.to_string()}]);
+    let (rule, revision) = world.rule(body).await;
+    running.activate(world.tenant, revision).await;
+    let leg = world.leg(1, 60_000, 0);
+    let alert = alert_id(world.tenant, rule, &leg.fact_key);
+    running
+        .handle
+        .send(FactsItem::Fact(leg.clone()))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+
+    let pause = RuleStatusChange {
+        status: RuleStatus::Paused,
+        reason: None,
+    };
+    let revision = world
+        .store
+        .set_rule_status(world.tenant, rule, &pause, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+    let retraction = world.retraction(&leg.fact_key);
+    running
+        .handle
+        .send(FactsItem::Fact(retraction))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+    let detail = world.detail(alert).await.unwrap();
+    assert_eq!(
+        transitions(&detail),
+        vec![TransitionKind::Fired, TransitionKind::Retracted]
+    );
+    assert_eq!(
+        world.rows(alert, 2).await,
+        vec![(discord, DeliveryStatus::Pending)]
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_retraction_meets_mutes_on_the_alerts_own_wallet() {
+    let world = World::new().await;
+    let running = world.start();
+    let discord = world
+        .destination(DestinationKind::DiscordWebhook, "discord")
+        .await;
+    let mut body = whale_rule(every_time());
+    body["routes"] = json!([{"destination": discord.to_string()}]);
+    let (rule, revision) = world.rule(body).await;
+    running.activate(world.tenant, revision).await;
+    let leg = world.leg(1, 60_000, 0);
+    let alert = alert_id(world.tenant, rule, &leg.fact_key);
+    running
+        .handle
+        .send(FactsItem::Fact(leg.clone()))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+    assert_eq!(
+        world.rows(alert, 1).await,
+        vec![(discord, DeliveryStatus::Pending)]
+    );
+
+    let wallet: Wallet = WALLET.parse().unwrap();
+    let mute = MuteBody {
+        subject: MuteSubject::Wallet(wallet),
+        target: MuteTarget::Human,
+        spare_at: Severity::Critical,
+        expires_at: None,
+    };
+    let (mute, revision): (MuteId, ConfigRevision) = world
+        .store
+        .create_mute(world.tenant, &mute, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+    let retraction = world.retraction(&leg.fact_key);
+    running
+        .handle
+        .send(FactsItem::Fact(retraction))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+    assert_eq!(
+        world.rows(alert, 2).await,
+        vec![(discord, DeliveryStatus::Muted(mute))]
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn an_activation_retires_open_incidents_of_a_superseded_version() {
+    let world = World::new().await;
+    let running = world.start();
+    let token = TokenId::from_be_bytes([0x9d; 32]);
+    let mut body = price_move_rule(&token);
+    let (rule, revision) = world.rule(body.clone()).await;
+    running.activate(world.tenant, revision).await;
+    let alert = |edge: &SignalEdge| alert_id(world.tenant, rule, &edge.fact_key());
+    let old = versioned_edge(rule, 1, &token, Edge::Crossed, 7, world.now());
+    running.handle.try_send(old.clone()).unwrap();
+    world.flush(&running.handle).await;
+
+    // Version 2 moves the threshold: a new detector, whose incidents count from 1.
+    body["trigger"]["delta"] = json!("0.06");
+    let body: RuleBody = serde_json::from_value(body).unwrap();
+    let saved = world
+        .store
+        .save_rule(world.tenant, rule, &body, &Limits::default(), world.now())
+        .await
+        .unwrap();
+    assert_eq!(saved.version.get(), 2);
+    running.activate(world.tenant, saved.revision).await;
+    let retired = world.detail(alert(&old)).await.unwrap();
+    assert_eq!(
+        transitions(&retired),
+        vec![TransitionKind::Fired, TransitionKind::Cleared]
+    );
+    let facts = &retired.transitions.get(1).unwrap().transition.facts;
+    assert_eq!(facts.get("clear_reason"), Some(&json!("superseded")));
+
+    // A late edge of version 1 is refused; version 2's first crossing fires.
+    world.clock.advance(Duration::from_secs(5));
+    let late = versioned_edge(rule, 1, &token, Edge::Cleared, 7, world.now());
+    running.handle.try_send(late).unwrap();
+    world.clock.advance(Duration::from_secs(5));
+    let new = versioned_edge(rule, 2, &token, Edge::Crossed, 1, world.now());
+    running.handle.try_send(new.clone()).unwrap();
+    world.flush(&running.handle).await;
+    assert_eq!(
+        transitions(&world.detail(alert(&old)).await.unwrap()).len(),
+        2
+    );
+    let fired = world.detail(alert(&new)).await.unwrap();
+    assert_eq!(transitions(&fired), vec![TransitionKind::Fired]);
+    assert_eq!(world.alert_count().await, 2);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_latched_flood_hold_survives_a_restart_with_its_earlier_trips_pruned() {
+    let world = World::new().await;
+    let running = world.start();
+    let human = world
+        .destination(DestinationKind::DiscordWebhook, "discord")
+        .await;
+    let machine = world.destination(DestinationKind::Webhook, "webhook").await;
+    let routes = json!([{"destination": human.to_string()}, {"destination": machine.to_string()}]);
+    let (rule, revision) = world
+        .rule(connector_rule(world.source, every_time(), routes))
+        .await;
+    running.activate(world.tenant, revision).await;
+    for _ in 0..3 {
+        world.burst(&running, 21).await;
+        world.clock.advance(Duration::from_secs(11 * 60));
+    }
+    // Retention removed the first two trips; the third keeps its latch in its own record.
+    world
+        .exec(
+            "DELETE FROM alerts WHERE origin = 'flood_trip' AND created_at < \
+             (SELECT max(created_at) FROM alerts WHERE origin = 'flood_trip')",
+        )
+        .await;
+    let trips = world
+        .store
+        .flood_trips_since(UtcMillis::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(trips.len(), 1);
+    assert!(trips.first().unwrap().until_acknowledged);
+
+    world.clock.advance(Duration::from_secs(3_600));
+    running.stop().await;
+    let running = world.start();
+    let id = *world.burst(&running, 1).await.first().unwrap();
+    let rows = world
+        .rows(alert_id(world.tenant, rule, &FactKey::event(id)), 1)
+        .await;
+    let human_row = rows.iter().find(|(destination, _)| *destination == human);
+    assert!(
+        matches!(
+            human_row,
+            Some((
+                _,
+                DeliveryStatus::Digested {
+                    cause: DigestCause::Flood,
+                    ..
+                }
+            ))
+        ),
+        "{rows:?}"
+    );
+    assert!(rows.contains(&(machine, DeliveryStatus::Pending)));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn queued_ingest_is_batched_by_events_and_keeps_the_group_cap() {
+    let world = World::new().await;
+    let cooldown = json!({"mode": "cooldown", "window": "1h", "group_by": ["event.kind"]});
+    world
+        .rule(connector_rule(world.source, cooldown, json!([])))
+        .await;
+    // 101 requests of 100 distinct groups each, all queued before the engine takes any.
+    let (engine, handle) = Engine::new();
+    let mut requests = Vec::new();
+    for chunk in 0..101 {
+        let events = (chunk * 100..chunk * 100 + 100)
+            .map(|n| world.event(json!({"kind": format!("app.g{n:05}"), "title": "Deployed"})))
+            .collect();
+        let mut request = handle.submit(world.batch(events));
+        poll_once(&mut request);
+        requests.push(request);
+    }
+    let running = world.run(engine, handle.clone(), world.store.clone());
+    for request in requests {
+        assert!(timeout(PATIENCE, request).await.unwrap().is_ok());
+    }
+    assert_eq!(world.count("SELECT count(*) FROM rule_state").await, 10_000);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn an_activation_that_cannot_record_its_first_activation_keeps_the_old_set_and_retries() {
+    let world = World::new().await;
+    let store = world.faulty();
+    let body = connector_rule(world.source, every_time(), json!([]));
+    let (rule, _) = world.rule(body.clone()).await;
+    let running = world.start_on(store.clone());
+    let active = match running
+        .handle
+        .activate(world.tenant, ConfigRevision::new(0))
+        .await
+    {
+        Ok(Activation::Active(active)) => active,
+        other => unreachable!("expected an active set, got {other:?}"),
+    };
+    let fires = |world: &World, severity: &str| {
+        let event = world.event(json!({"kind": "app.deploy", "title": "t", "severity": severity}));
+        let (id, batch) = (event.id, world.batch(vec![event]));
+        let (handle, store, tenant) = (running.handle.clone(), world.store.clone(), world.tenant);
+        async move {
+            timeout(PATIENCE, handle.submit(batch))
+                .await
+                .unwrap()
+                .unwrap();
+            let alert = alert_id(tenant, rule, &FactKey::event(id));
+            store.alert(tenant, alert).await.unwrap().is_some()
+        }
+    };
+
+    // Version 2 fires only from warn up; the writer has no room to record its first activation.
+    let mut narrowed: RuleBody = serde_json::from_value(body).unwrap();
+    narrowed.condition = Some(
+        serde_json::from_value(json!({"field": "event.severity", "op": "gte", "value": "warn"}))
+            .unwrap(),
+    );
+    let saved = world
+        .store
+        .save_rule(
+            world.tenant,
+            rule,
+            &narrowed,
+            &Limits::default(),
+            world.now(),
+        )
+        .await
+        .unwrap();
+    store.saturate_activations(true);
+    let waiting = tokio::spawn({
+        let (handle, tenant, revision) = (running.handle.clone(), world.tenant, saved.revision);
+        async move { handle.activate(tenant, revision).await }
+    });
+    // Startup recorded version 1; the second attempt is version 2's, refused.
+    store.activation_attempts(2).await;
+    timeout(PATIENCE, world.clock.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    world.clock.advance(Duration::from_secs(2));
+    let answer = timeout(PATIENCE, waiting).await.unwrap().unwrap();
+    assert_eq!(
+        answer,
+        Ok(Activation::Pending {
+            active: Some(active)
+        })
+    );
+    // The retry due meanwhile was refused too.
+    store.activation_attempts(3).await;
+    assert!(
+        fires(&world, "info").await,
+        "the previous set stays installed"
+    );
+    let versions = world.store.rule_versions(world.tenant, rule).await.unwrap();
+    assert_eq!(versions.last().unwrap().activated_at, None);
+
+    // Once the writer has room, the retry installs it.
+    store.saturate_activations(false);
+    timeout(PATIENCE, world.clock.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    world.clock.advance(Duration::from_secs(1));
+    running.activate(world.tenant, saved.revision).await;
+    let versions = world.store.rule_versions(world.tenant, rule).await.unwrap();
+    assert!(versions.last().unwrap().activated_at.is_some());
+    assert!(!fires(&world, "info").await, "version 2 is installed");
+    assert!(fires(&world, "warn").await);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_replayed_older_finality_never_downgrades_an_alert() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, revision) = world.rule(whale_rule(every_time())).await;
+    running.activate(world.tenant, revision).await;
+    let leg = world.leg(1, 60_000, 0);
+    let alert = alert_id(world.tenant, rule, &leg.fact_key);
+    let sighting = |finality: Finality| Envelope {
+        finality,
+        ..leg.clone()
+    };
+    let mut seen = Vec::new();
+    for finality in [
+        Finality::Pending,
+        Finality::Provisional,
+        Finality::Final,
+        Finality::Pending,
+        Finality::Provisional,
+    ] {
+        running
+            .handle
+            .send(FactsItem::Fact(sighting(finality)))
+            .await
+            .unwrap();
+        world.flush(&running.handle).await;
+        seen.push(world.summary(alert).await.finality);
+    }
+    assert_eq!(
+        seen,
+        vec![
+            Finality::Pending,
+            Finality::Provisional,
+            Finality::Final,
+            Finality::Final,
+            Finality::Final
+        ]
+    );
+    assert_eq!(
+        transitions(&world.detail(alert).await.unwrap()),
+        vec![TransitionKind::Fired]
+    );
+    running.stop().await;
 }

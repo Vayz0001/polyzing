@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::batch::{Core, Item, NewFiring, Planner, Row};
-use crate::engine::{BATCH_ITEMS, EngineError, EngineStore};
+use crate::engine::{BATCH_EVENTS, EngineError, EngineStore};
 
 impl Planner<'_> {
     /// A tenant's own fact from the facts lane: a system event is stored as the tenant's event,
@@ -196,7 +196,7 @@ impl<S: EngineStore> Core<S> {
             });
         }
         while !items.is_empty() {
-            let rest = items.split_off(items.len().min(BATCH_ITEMS));
+            let rest = items.split_off(items.len().min(BATCH_EVENTS));
             self.run_batch(items).await?;
             items = rest;
         }

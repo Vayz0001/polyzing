@@ -3,8 +3,9 @@
 //! [`Engine::new`] makes the three lanes and the first [`EngineHandle`]; [`Engine::run`]
 //! activates every tenant, rebuilds flood holds and clears open detector alerts, then loops:
 //! between batches it installs compiled rule sets and answers activations; then it takes what is
-//! queued, control first, then edges, then facts, at most [`BATCH_ITEMS`], and runs that batch
-//! to its commit before taking more. It never waits to fill a batch: whatever arrives while one
+//! queued, control first, then edges, then facts, until the batch holds [`BATCH_EVENTS`] events
+//! (an ingest request counts each of its events), and runs that batch to its commit before taking
+//! more. It never waits to fill a batch: whatever arrives while one
 //! commits forms the next, so the single outstanding batch groups commits without a timer and an
 //! item waits at most one commit.
 //!
@@ -43,8 +44,9 @@ const CONTROL_CAPACITY: usize = 1_024;
 const EDGES_CAPACITY: usize = 256;
 /// The facts lane's capacity (A §2).
 const FACTS_CAPACITY: usize = 4_096;
-/// The most lane items one batch takes (A §6.7).
-pub(crate) const BATCH_ITEMS: usize = 256;
+/// The events one batch takes before it stops draining the lanes (A §6.7). An ingest request
+/// counts each of its events, so a batch holds at most this many plus one request's.
+pub(crate) const BATCH_EVENTS: usize = 256;
 
 /// The store traits the engine uses. Blanket-implemented: any store that implements them all is
 /// an `EngineStore`.
@@ -209,8 +211,8 @@ impl Engine {
                 Some(item) = facts.recv() => Woke::Lane(Taken::Fact(Box::new(item))),
             };
             match woke {
-                Woke::Compiled(done) => core.install(done).await,
-                Woke::Deadline => core.expire_activations(),
+                Woke::Compiled(done) => core.install(done).await?,
+                Woke::Deadline => core.wake_activations(),
                 Woke::Lane(first) => {
                     let mut items = Vec::new();
                     core.take(first, &mut items).await;
@@ -258,7 +260,7 @@ async fn until(wake: Option<Sleep>) {
 }
 
 /// Takes queued items without waiting, control first, then edges, then facts, until the batch
-/// holds [`BATCH_ITEMS`] or every lane is empty.
+/// holds [`BATCH_EVENTS`] events or every lane is empty.
 async fn drain<S: EngineStore>(
     core: &mut Core<S>,
     control: &mut mpsc::Receiver<Request>,
@@ -266,7 +268,8 @@ async fn drain<S: EngineStore>(
     facts: &mut mpsc::Receiver<FactsItem>,
     items: &mut Vec<Item>,
 ) {
-    while items.len() < BATCH_ITEMS {
+    let mut events: usize = items.iter().map(Item::events).sum();
+    while events < BATCH_EVENTS {
         let next = match control.try_recv() {
             Ok(request) => Taken::Request(request),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => match edges.try_recv() {
@@ -277,7 +280,9 @@ async fn drain<S: EngineStore>(
                 },
             },
         };
+        let taken = items.len();
         core.take(next, items).await;
+        events += items.iter().skip(taken).map(Item::events).sum::<usize>();
     }
 }
 

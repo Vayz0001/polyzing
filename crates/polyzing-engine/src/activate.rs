@@ -7,6 +7,15 @@
 //! still activates. A save waits for its revision at most [`ACTIVATION_WAIT`] on the engine's
 //! clock, then gets `Activation::Pending` and activates later.
 //!
+//! First activation times are stored before anything live changes: a set whose times could not
+//! be stored is not installed, the previous one keeps running, and the compile is tried again
+//! after [`ACTIVATION_RETRY`], doubling up to [`ACTIVATION_RETRY_MAX`]. Installing a set retires
+//! the open detector incidents of rule versions it no longer runs.
+//!
+//! Each compile also describes every stored version of the tenant's rules not seen before (trigger
+//! kind, labels, routes), read off the batch path, so a correction routes by the version that
+//! fired its alert even after the rule was edited, paused or deleted.
+//!
 //! A stored rule that no longer compiles only because of some of its routes (U12 does not re-check
 //! rules when a destination is deleted or changes class) is installed without those routes; one
 //! that fails anywhere else is left out. Both are logged as warnings, and one bad rule never
@@ -24,8 +33,9 @@ use polyzing_core::ids::{
     StateGeneration, TenantId,
 };
 use polyzing_core::rules::ast::{
-    DeliveryMode, ListKind, RouteFormat, RouteQuiet, RuleBody, RuleStatus,
+    DeliveryMode, Label, ListKind, RouteFormat, RouteQuiet, RuleBody, RuleStatus,
 };
+use polyzing_core::rules::catalog::TriggerKind;
 use polyzing_core::rules::compile::{
     AnyRules, CompiledRoute, CompiledRule, DestinationRef, RefResolver, compile,
 };
@@ -40,11 +50,26 @@ use polyzing_store::rules::{ConfigSnapshot, RuleStateRow, StoredDestination, Sto
 use tokio::task::{Id, JoinSet};
 use tracing::warn;
 
-use crate::batch::Core;
-use crate::engine::{EngineStore, Reply};
+use crate::batch::{Core, Item};
+use crate::dedup::SignalKey;
+use crate::engine::{EngineError, EngineStore, Reply};
 
 /// How long an activation request waits for its revision (A §6.3).
 pub(crate) const ACTIVATION_WAIT: Duration = Duration::from_secs(2);
+/// The first wait before a failed activation is tried again.
+const ACTIVATION_RETRY: Duration = Duration::from_secs(1);
+/// The longest wait between tries of a failed activation.
+const ACTIVATION_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// What corrections read of one rule version: the trigger kind its alerts render as, its labels
+/// for mutes, and its routes, whose `notify_clear` a `cleared` transition follows (A §7.1).
+/// Routes that no longer compile, such as those to deleted destinations, are left out.
+#[derive(Clone, Debug)]
+pub(crate) struct VersionInfo {
+    pub(crate) kind: TriggerKind,
+    pub(crate) labels: Vec<Label>,
+    pub(crate) routes: Vec<CompiledRoute>,
+}
 
 /// What deliveries need of a destination besides route policy: its kind, class,
 /// `config_generation` and default format (A §7.2, §7.9).
@@ -77,11 +102,6 @@ impl Installed {
         let slot = *self.slots.get(&id)?;
         self.set.rules().get(slot).map(|rule| (slot, rule))
     }
-
-    /// Whether `id` is installed.
-    pub(crate) fn has_rule(&self, id: RuleId) -> bool {
-        self.slots.contains_key(&id)
-    }
 }
 
 /// A compiled set on its way to being installed, with the stored state of its generations.
@@ -95,26 +115,34 @@ pub(crate) struct Compiled {
     versions: Vec<(RuleId, RuleVersion, Option<UtcMillis>)>,
     state: Vec<RuleStateRow>,
     limits: Limits,
+    /// Stored versions of the tenant's rules not described before, of any status.
+    described: Vec<((RuleId, RuleVersion), VersionInfo)>,
 }
 
 /// A finished compile: the tenant and its set, or why there is none.
 pub(crate) type CompileDone = (TenantId, Result<Box<Compiled>, StoreError>);
 
 /// Reads the tenant's config, compiles it off the async threads and loads the rule state of its
-/// generations. Creates the built-in system rule first when it is missing.
+/// generations. Creates the built-in system rule first when it is missing. Versions in `known`
+/// were described by an earlier compile.
 pub(crate) async fn prepare<S: EngineStore>(
     store: Arc<S>,
     tenant: TenantId,
     limits: Limits,
+    known: HashSet<(RuleId, RuleVersion)>,
     now: UtcMillis,
 ) -> CompileDone {
-    (tenant, prepare_tenant(&*store, tenant, limits, now).await)
+    (
+        tenant,
+        prepare_tenant(&*store, tenant, limits, &known, now).await,
+    )
 }
 
 async fn prepare_tenant<S: EngineStore>(
     store: &S,
     tenant: TenantId,
     limits: Limits,
+    known: &HashSet<(RuleId, RuleVersion)>,
     now: UtcMillis,
 ) -> Result<Box<Compiled>, StoreError> {
     let mut snapshot = store.snapshot(tenant).await?;
@@ -123,9 +151,11 @@ async fn prepare_tenant<S: EngineStore>(
         store.ensure_system_rule(tenant, now).await?;
         snapshot = store.snapshot(tenant).await?;
     }
-    let mut compiled = tokio::task::spawn_blocking(move || build(tenant, &snapshot, limits))
-        .await
-        .map_err(|error| StoreError::Backend(error.into()))??;
+    let undescribed = undescribed_versions(store, tenant, known).await?;
+    let mut compiled =
+        tokio::task::spawn_blocking(move || build(tenant, &snapshot, limits, &undescribed))
+            .await
+            .map_err(|error| StoreError::Backend(error.into()))??;
     let generations: Vec<(RuleId, StateGeneration)> = compiled
         .set
         .rules()
@@ -136,11 +166,41 @@ async fn prepare_tenant<S: EngineStore>(
     Ok(compiled)
 }
 
-/// Compiles every active and shadow rule of `snapshot` into the tenant's set.
+/// The stored versions of the tenant's rules, of any status, not in `known`: one read for the
+/// rules, and one more per rule with an older version not yet described.
+async fn undescribed_versions<S: EngineStore>(
+    store: &S,
+    tenant: TenantId,
+    known: &HashSet<(RuleId, RuleVersion)>,
+) -> Result<Vec<(RuleId, RuleVersion, RuleBody)>, StoreError> {
+    let mut undescribed = Vec::new();
+    for rule in store.rules(tenant).await? {
+        let current = &rule.current;
+        let older_known = (1..current.version.get())
+            .filter_map(RuleVersion::new)
+            .all(|version| known.contains(&(rule.id, version)));
+        if older_known {
+            if !known.contains(&(rule.id, current.version)) {
+                undescribed.push((rule.id, current.version, current.body.clone()));
+            }
+            continue;
+        }
+        for stored in store.rule_versions(tenant, rule.id).await? {
+            if !known.contains(&(rule.id, stored.version)) {
+                undescribed.push((rule.id, stored.version, stored.body));
+            }
+        }
+    }
+    Ok(undescribed)
+}
+
+/// Compiles every active and shadow rule of `snapshot` into the tenant's set, and describes
+/// `undescribed`.
 fn build(
     tenant: TenantId,
     snapshot: &ConfigSnapshot,
     limits: Limits,
+    undescribed: &[(RuleId, RuleVersion, RuleBody)],
 ) -> Result<Box<Compiled>, StoreError> {
     let refs = SnapshotRefs::new(snapshot);
     // Plan limits were checked when each rule was saved; activation does not count them again.
@@ -199,6 +259,20 @@ fn build(
                 .collect(),
         })
         .collect();
+    let described = undescribed
+        .iter()
+        .map(|(rule, version, body)| {
+            let compiled = compile_stored(*rule, body, &refs, &compile_limits);
+            let info = VersionInfo {
+                kind: body.trigger.kind,
+                labels: compiled
+                    .as_ref()
+                    .map_or_else(|| body.labels.clone(), |rule| rule.labels.clone()),
+                routes: compiled.map(|rule| rule.routes).unwrap_or_default(),
+            };
+            ((*rule, *version), info)
+        })
+        .collect();
     let set = CompiledSet::build(snapshot.revision, rules, lists, policy(snapshot))
         .map_err(|error| StoreError::Backend(error.into()))?;
     let destinations = snapshot
@@ -222,6 +296,7 @@ fn build(
         versions,
         state: Vec::new(),
         limits,
+        described,
     }))
 }
 
@@ -400,6 +475,17 @@ pub(crate) struct Activations {
     running: HashMap<Id, TenantId>,
     /// Tenants asked for again while their compile ran.
     again: HashSet<TenantId>,
+    /// Tenants whose last activation failed.
+    retries: HashMap<TenantId, Retry>,
+}
+
+/// A failed activation to try again.
+#[derive(Debug)]
+struct Retry {
+    /// When; `None` while the retry's compile runs.
+    at: Option<UtcMillis>,
+    /// How many tries failed in a row.
+    failures: u32,
 }
 
 #[derive(Debug)]
@@ -456,7 +542,14 @@ impl<S: EngineStore> Core<S> {
             return;
         }
         let limits = self.entitlements.limits(tenant);
-        let task = prepare(Arc::clone(&self.store), tenant, limits, self.clock.now());
+        let known = self.known_versions();
+        let task = prepare(
+            Arc::clone(&self.store),
+            tenant,
+            limits,
+            known,
+            self.clock.now(),
+        );
         let handle = self.activations.tasks.spawn(task);
         self.activations.running.insert(handle.id(), tenant);
     }
@@ -477,13 +570,45 @@ impl<S: EngineStore> Core<S> {
         }))
     }
 
-    /// Installs a finished compile, answers the activations it satisfies and starts the compile
-    /// asked for meanwhile.
-    pub(crate) async fn install(&mut self, (tenant, compiled): CompileDone) {
-        match compiled {
+    /// The rule versions described so far.
+    pub(crate) fn known_versions(&self) -> HashSet<(RuleId, RuleVersion)> {
+        self.versions.keys().copied().collect()
+    }
+
+    /// Installs a finished compile, retires the open incidents it supersedes, answers the
+    /// activations it satisfies and starts the compile asked for meanwhile. A compile or an
+    /// install that failed leaves the installed set running and is tried again later.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError`] when the batch retiring superseded incidents meets a fatal commit error.
+    pub(crate) async fn install(
+        &mut self,
+        (tenant, compiled): CompileDone,
+    ) -> Result<(), EngineError> {
+        let installed = match compiled {
             Ok(compiled) => self.install_compiled(*compiled).await,
+            Err(error) => Err(error),
+        };
+        match installed {
+            Ok(()) => {
+                self.activations.retries.remove(&tenant);
+                self.retire_superseded(tenant).await?;
+            }
             Err(error) => {
-                warn!(%tenant, %error, "activation failed; the tenant keeps its installed rules");
+                let failures = self
+                    .activations
+                    .retries
+                    .get(&tenant)
+                    .map_or(1, |retry| retry.failures.saturating_add(1));
+                let wait = ACTIVATION_RETRY
+                    .saturating_mul(2_u32.saturating_pow(failures - 1))
+                    .min(ACTIVATION_RETRY_MAX);
+                let at = Some(self.clock.now().saturating_add(wait));
+                self.activations
+                    .retries
+                    .insert(tenant, Retry { at, failures });
+                warn!(%tenant, %error, failures, "activation failed; the installed rules keep running");
             }
         }
         let active = self.active_revision(tenant);
@@ -501,12 +626,39 @@ impl<S: EngineStore> Core<S> {
         if self.activations.again.remove(&tenant) {
             self.compile(tenant);
         }
+        Ok(())
     }
 
-    /// Installs `compiled` if its revision is newer than the installed one: keeps the rule state
-    /// of generations that stay, restores the stored state of generations new to the tenant,
-    /// drops the rest, and records first activation times.
-    pub(crate) async fn install_compiled(&mut self, compiled: Compiled) {
+    /// Clears, as `superseded`, every open detector incident of the tenant whose rule version is
+    /// no longer installed: its detector state went with that version (A §6.4).
+    async fn retire_superseded(&mut self, tenant: TenantId) -> Result<(), EngineError> {
+        let installed = self.tenants.get(&tenant);
+        let superseded: Vec<SignalKey> = self
+            .signals
+            .iter()
+            .filter(|(_, open)| open.tenant == tenant)
+            .filter(|((rule, _), open)| {
+                installed
+                    .and_then(|installed| installed.rule(*rule))
+                    .is_none_or(|(_, rule)| rule.version != open.rule_version)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if superseded.is_empty() {
+            return Ok(());
+        }
+        self.run_batch(superseded.into_iter().map(Item::Retire).collect())
+            .await
+    }
+
+    /// Installs `compiled` if its revision is newer than the installed one: records first
+    /// activation times, then keeps the rule state of generations that stay, restores the stored
+    /// state of generations new to the tenant and drops the rest.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when first activation times could not be recorded; nothing changed.
+    pub(crate) async fn install_compiled(&mut self, compiled: Compiled) -> Result<(), StoreError> {
         let Compiled {
             tenant,
             set,
@@ -515,12 +667,24 @@ impl<S: EngineStore> Core<S> {
             versions,
             state,
             limits,
+            described,
         } = compiled;
+        self.versions.extend(described);
         if self
             .active_revision(tenant)
             .is_some_and(|active| active >= set.revision())
         {
-            return;
+            return Ok(());
+        }
+        // First activation times are stored before anything runs on them (A §3.3).
+        let now = self.clock.now();
+        let first: Vec<(RuleId, RuleVersion)> = versions
+            .iter()
+            .filter(|(_, _, activated)| activated.is_none())
+            .map(|(rule, version, _)| (*rule, *version))
+            .collect();
+        if !first.is_empty() {
+            self.store.record_activation(tenant, &first, now).await?;
         }
         let generations = |set: &CompiledSet| -> HashSet<(RuleId, StateGeneration)> {
             set.rules()
@@ -550,17 +714,6 @@ impl<S: EngineStore> Core<S> {
                 self.firing.restore(row.key, row.entry.state);
             }
         }
-        let now = self.clock.now();
-        let first: Vec<(RuleId, RuleVersion)> = versions
-            .iter()
-            .filter(|(_, _, activated)| activated.is_none())
-            .map(|(rule, version, _)| (*rule, *version))
-            .collect();
-        if !first.is_empty()
-            && let Err(error) = self.store.record_activation(tenant, &first, now).await
-        {
-            warn!(%tenant, %error, "first activation times were not recorded; the next activation retries");
-        }
         let activated = versions
             .iter()
             .map(|(rule, _, activated)| (*rule, activated.unwrap_or(now)))
@@ -583,19 +736,43 @@ impl<S: EngineStore> Core<S> {
             },
         );
         self.publish_interest();
+        Ok(())
     }
 
-    /// The earliest time an activation stops waiting.
+    /// The earliest time an activation stops waiting or a failed one is tried again.
     pub(crate) fn next_deadline(&self) -> Option<UtcMillis> {
-        self.activations
+        let waiting = self
+            .activations
             .waiters
             .iter()
-            .map(|waiter| waiter.deadline)
-            .min()
+            .map(|waiter| waiter.deadline);
+        let retries = self
+            .activations
+            .retries
+            .values()
+            .filter_map(|retry| retry.at);
+        waiting.chain(retries).min()
+    }
+
+    /// Answers `Pending` to the activations that waited [`ACTIVATION_WAIT`], and tries the failed
+    /// activations that are due again.
+    pub(crate) fn wake_activations(&mut self) {
+        let now = self.clock.now();
+        let mut due = Vec::new();
+        for (tenant, retry) in &mut self.activations.retries {
+            if retry.at.is_some_and(|at| at <= now) {
+                retry.at = None;
+                due.push(*tenant);
+            }
+        }
+        for tenant in due {
+            self.compile(tenant);
+        }
+        self.expire_activations();
     }
 
     /// Answers `Pending` to the activations that waited [`ACTIVATION_WAIT`].
-    pub(crate) fn expire_activations(&mut self) {
+    fn expire_activations(&mut self) {
         let now = self.clock.now();
         let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.activations.waiters)
             .into_iter()
@@ -610,6 +787,7 @@ impl<S: EngineStore> Core<S> {
     /// Answers `Pending` to every waiting activation and stops the running compiles.
     pub(crate) fn stop_activations(&mut self) {
         self.activations.tasks.abort_all();
+        self.activations.retries.clear();
         for waiter in std::mem::take(&mut self.activations.waiters) {
             let active = self.active_revision(waiter.tenant);
             let _ = waiter.reply.send(Ok(Activation::Pending { active }));
@@ -699,16 +877,30 @@ mod tests {
             .create_rule(tenant, &rule("Older"), RuleStatus::Active, &limits, START)
             .await
             .unwrap();
-        let older = prepare(Arc::clone(&core.store), tenant, limits.clone(), START).await;
+        let older = prepare(
+            Arc::clone(&core.store),
+            tenant,
+            limits.clone(),
+            HashSet::new(),
+            START,
+        )
+        .await;
         let newer_saved = store
             .create_rule(tenant, &rule("Newer"), RuleStatus::Active, &limits, START)
             .await
             .unwrap();
-        let newer = prepare(Arc::clone(&core.store), tenant, limits, START).await;
+        let newer = prepare(
+            Arc::clone(&core.store),
+            tenant,
+            limits,
+            HashSet::new(),
+            START,
+        )
+        .await;
 
-        core.install(newer).await;
+        core.install(newer).await.unwrap();
         assert_eq!(core.active_revision(tenant), Some(newer_saved.revision));
-        core.install(older).await;
+        core.install(older).await.unwrap();
         assert_eq!(core.active_revision(tenant), Some(newer_saved.revision));
         let installed = core.tenants.get(&tenant).unwrap();
         // The built-in system rule and both saved rules.

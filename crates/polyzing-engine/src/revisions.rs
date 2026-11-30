@@ -3,23 +3,31 @@
 //! and detector clears with incident numbers (A §3.6, §6.4).
 //!
 //! Alerts are found by fact key, never through current candidates, so a revision below every
-//! threshold still reaches them. A correction goes to the destinations its firing's rows name
-//! (A §7.1), each by the rule's current route there.
+//! threshold still reaches them. A correction is built from its alert's stored firing (A §7.1):
+//! it goes to the destinations the firing's rows name, a `cleared` one only where the route the
+//! firing went by sends clears, by the version that fired, whatever the rule is now (edited,
+//! paused or deleted). The rule's current route there, the destination as it is now, mutes and
+//! quiet hours then decide each row. Mutes match the alert's own subjects, read from its facts.
+//!
+//! A confirmation only moves an alert's finality forward (pending, provisional, final): a replay
+//! of an older sighting never downgrades it. A retracted alert seen again is reinstated, and a
+//! retraction is always explicit.
 
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, transition_id};
 use polyzing_core::event::envelope::{Envelope, Finality, SourceKind};
 use polyzing_core::event::fact::{ContentHash, FactKey};
-use polyzing_core::event::kinds::{Edge, RetractReason, SignalEdge};
-use polyzing_core::ids::{EventId, RuleVersion};
-use polyzing_core::rules::ast::OnUnknown;
-use polyzing_core::rules::catalog::facts;
+use polyzing_core::event::kinds::{Edge, RetractReason, SignalEdge, Tag};
+use polyzing_core::ids::{ConditionId, EventId, RuleVersion, SourceId, Wallet};
+use polyzing_core::money::{Usdc, parse_strict};
+use polyzing_core::rules::ast::{Label, OnUnknown};
+use polyzing_core::rules::catalog::{TriggerKind, facts};
 use polyzing_core::rules::compile::CompiledRoute;
 use polyzing_core::rules::eval::{eval_where, severity};
 use polyzing_core::rules::firing::Matched;
 use polyzing_core::rules::mute::AlertSubjects;
 use polyzing_core::rules::policy::{FiringRow, correction_targets, route_for};
 use polyzing_core::severity::Severity;
-use polyzing_store::alerts::{AlertMatch, AlertState, NewTransition};
+use polyzing_store::alerts::{AlertFinalityChange, AlertMatch, AlertState, NewTransition};
 use polyzing_store::batch::BatchItem;
 use polyzing_store::outbox::DeliveryStatus;
 use polyzing_store::seen::{SeenChange, SeenFactWrite};
@@ -27,14 +35,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::batch::{OpenSignal, Planner, Row};
-
-/// What mutes read for a correction: the event it reflects, or only the kind of source its fact
-/// came from when there is no event at hand.
-#[derive(Clone, Copy)]
-pub(crate) enum About<'e> {
-    Event(&'e Envelope),
-    Source(SourceKind),
-}
+use crate::dedup::SignalKey;
 
 /// A later transition of an alert.
 pub(crate) struct Correction {
@@ -66,21 +67,20 @@ impl Correction {
 
 impl Planner<'_> {
     /// Brings one alert in line with a sighting of its fact: nothing for the same content, a
-    /// finality change for a confirmation, `updated` for a new revision or a reinstatement.
+    /// forward finality change for a confirmation, `updated` for a new revision or a
+    /// reinstatement.
     pub(crate) fn revise(&mut self, alert: &AlertMatch, envelope: &Envelope, hash: ContentHash) {
         let reinstated = alert.state == AlertState::Retracted;
         if alert.state == AlertState::Cleared {
             return;
         }
         if !reinstated && alert.content_hash == hash {
-            if alert.finality != envelope.finality {
-                self.push(BatchItem::AlertFinality(
-                    polyzing_store::alerts::AlertFinalityChange {
-                        tenant: alert.tenant,
-                        alert: alert.id,
-                        finality: envelope.finality,
-                    },
-                ));
+            if advances(alert.finality, envelope.finality) {
+                self.push(BatchItem::AlertFinality(AlertFinalityChange {
+                    tenant: alert.tenant,
+                    alert: alert.id,
+                    finality: envelope.finality,
+                }));
                 let facts = self.lookups.latest_facts(alert.id).unwrap_or_default();
                 self.lookups.record_alert(
                     AlertMatch {
@@ -130,7 +130,7 @@ impl Planner<'_> {
         let event = self.event_row(envelope, Row::Public);
         self.correct(
             alert,
-            About::Event(envelope),
+            envelope.source.kind(),
             Correction {
                 kind: TransitionKind::Updated,
                 severity: level,
@@ -145,7 +145,8 @@ impl Planner<'_> {
     }
 
     /// Commits a later transition of `alert` with delivery rows to its firing's destinations.
-    fn correct(&mut self, alert: &AlertMatch, about: About<'_>, correction: Correction) {
+    /// `source_kind` is the kind of source the alert's fact came from, for mutes.
+    fn correct(&mut self, alert: &AlertMatch, source_kind: SourceKind, correction: Correction) {
         let Some(n) = alert.last_n.checked_add(1) else {
             warn!(alert = %alert.id, "an alert has no transition number left");
             return;
@@ -176,53 +177,42 @@ impl Planner<'_> {
             facts: correction.facts,
             corrects: unsent.then(|| transition_id(alert.id, alert.last_n)),
         };
-        let tenants = self.tenants;
-        let rule = tenants
+        let (tenants, versions) = (self.tenants, self.versions);
+        let current = tenants
             .get(&alert.tenant)
             .and_then(|installed| installed.rule(alert.rule))
             .map(|(_, rule)| rule);
-        // A rule no longer installed has no routes to resolve formats with: its corrections
-        // reach the inbox, SSE and pull only.
-        let deliveries = match rule {
-            Some(rule) => {
-                let routes: &[CompiledRoute] = &rule.rule.routes;
-                let rows: Vec<FiringRow> = alert
-                    .firing
-                    .deliveries
-                    .iter()
-                    .map(|row| FiringRow {
-                        destination: row.destination,
-                        digest: row.digest,
-                        notify_clear: route_for(routes, row.destination, alert.firing.severity)
-                            .is_none_or(|route| route.notify_clear),
-                    })
-                    .collect();
-                let targets = correction_targets(routes, &rows, transition.severity);
-                let subjects = match about {
-                    About::Event(envelope) => {
-                        AlertSubjects::of(rule.id, &rule.rule.labels, envelope)
-                    }
-                    About::Source(source_kind) => AlertSubjects {
-                        rule: rule.id,
-                        labels: &rule.rule.labels,
-                        wallet: None,
-                        market: None,
-                        tags: &[],
-                        source: None,
-                        source_kind,
-                        notional: None,
-                    },
-                };
-                self.deliveries(
-                    alert.tenant,
-                    rule.rule.trigger.kind(),
-                    &targets,
-                    &transition,
-                    &subjects,
-                )
-            }
-            None => Vec::new(),
-        };
+        let fired_by = versions.get(&(alert.rule, alert.firing.rule_version));
+        let firing_routes: &[CompiledRoute] = fired_by.map_or(&[], |info| &info.routes);
+        let rows: Vec<FiringRow> = alert
+            .firing
+            .deliveries
+            .iter()
+            .map(|row| FiringRow {
+                destination: row.destination,
+                digest: row.digest,
+                notify_clear: route_for(firing_routes, row.destination, alert.firing.severity)
+                    .is_none_or(|route| route.notify_clear),
+            })
+            .collect();
+        let current_routes: &[CompiledRoute] = current.map_or(&[], |rule| &rule.rule.routes);
+        let targets = correction_targets(current_routes, &rows, transition.severity);
+        let kind = fired_by
+            .map(|info| info.kind)
+            .or_else(|| current.map(|rule| rule.rule.trigger.kind()))
+            .unwrap_or_else(|| trigger_kind_of(&alert.fact_key, &transition.facts));
+        let labels: &[Label] = current
+            .map(|rule| rule.rule.labels.as_slice())
+            .or_else(|| fired_by.map(|info| info.labels.as_slice()))
+            .unwrap_or_default();
+        let subjects = FactSubjects::of(&transition.facts);
+        let deliveries = self.deliveries(
+            alert.tenant,
+            kind,
+            &targets,
+            &transition,
+            &subjects.of_alert(alert, labels, source_kind),
+        );
         self.lookups.record_alert(
             AlertMatch {
                 rule_version: transition.rule_version,
@@ -267,33 +257,44 @@ impl Planner<'_> {
             facts.insert("retract_reason".to_owned(), reason.as_str().into());
             self.correct(
                 &alert,
-                About::Event(envelope),
+                envelope.source.kind(),
                 Correction::of(&alert, TransitionKind::Retracted, facts),
             );
         }
     }
 
-    /// A detector edge (A §3.6, §6.4). A crossing while the group's alert is open belongs to a
-    /// newer incident whose clear was coalesced away: the open alert clears as `coalesced`
-    /// first. A clear closes the open alert; a clear with none open, or for an older incident,
-    /// is dropped and counted.
+    /// A detector edge (A §3.6, §6.4). An edge of a rule version no longer installed is refused
+    /// before it changes anything. A crossing while the group's alert is open belongs to a newer
+    /// incident whose clear was coalesced away: the open alert clears as `coalesced` first. A
+    /// clear closes the open alert; a clear with none open, or for an older incident, is dropped
+    /// and counted. Incidents count per rule version, so an alert still open from an older
+    /// version is retired as `superseded` instead of compared.
     pub(crate) fn edge(&mut self, edge: &SignalEdge, envelope: &Envelope, hash: ContentHash) {
+        let tenants = self.tenants;
+        let owner = tenants.iter().find_map(|(tenant, installed)| {
+            installed
+                .rule(edge.rule_id)
+                .map(|(_, rule)| (*tenant, rule.version))
+        });
+        let Some((tenant, version)) = owner else {
+            return;
+        };
+        if version != edge.rule_version {
+            metrics::counter!("signal_edge_stale_total").increment(1);
+            return;
+        }
         let Some(with_alert) = self.sight(envelope, hash) else {
             return;
         };
-        let tenants = self.tenants;
-        let Some(tenant) = tenants
-            .iter()
-            .find(|(_, installed)| installed.has_rule(edge.rule_id))
-            .map(|(tenant, _)| *tenant)
-        else {
-            return;
-        };
         let key = (edge.rule_id, edge.group.clone());
-        let open = match self.signals.get(&key) {
-            Some(open) => open.clone(),
-            None => self.base_signals.get(&key).cloned(),
-        };
+        let mut open = self.open_signal(&key);
+        if open
+            .as_ref()
+            .is_some_and(|open| open.rule_version != edge.rule_version)
+        {
+            self.retire(&key);
+            open = None;
+        }
         match (edge.edge, open) {
             (Edge::Crossed, Some(open)) if edge.incident <= open.incident => {
                 metrics::counter!("signal_edge_stale_total").increment(1);
@@ -303,14 +304,14 @@ impl Planner<'_> {
                     let mut facts = open.facts.clone();
                     facts.insert("edge".to_owned(), Edge::Cleared.as_str().into());
                     facts.insert("clear_reason".to_owned(), "coalesced".into());
-                    self.clear_signal(&open, envelope, facts);
+                    self.clear_signal(&open, SourceKind::Clob, facts);
                     self.signals.insert(key, None);
                 }
                 self.evaluate(tenant, envelope, hash, Row::Public, &with_alert);
             }
             (Edge::Cleared, Some(open)) if open.incident <= edge.incident => {
                 match facts(envelope) {
-                    Ok(facts) => self.clear_signal(&open, envelope, facts),
+                    Ok(facts) => self.clear_signal(&open, SourceKind::Clob, facts),
                     Err(error) => {
                         warn!(fact = %envelope.fact_key, %error, "a clear's facts could not be made");
                         return;
@@ -324,8 +325,33 @@ impl Planner<'_> {
         }
     }
 
+    /// The group's open detector incident, as the batch has left it so far.
+    fn open_signal(&self, key: &SignalKey) -> Option<OpenSignal> {
+        match self.signals.get(key) {
+            Some(open) => open.clone(),
+            None => self.base_signals.get(key).cloned(),
+        }
+    }
+
+    /// Clears the open incident of a rule version no longer installed, as `superseded`.
+    pub(crate) fn retire(&mut self, key: &SignalKey) {
+        let Some(open) = self.open_signal(key) else {
+            return;
+        };
+        let mut facts = open.facts.clone();
+        facts.insert("edge".to_owned(), Edge::Cleared.as_str().into());
+        facts.insert("clear_reason".to_owned(), "superseded".into());
+        self.clear_signal(&open, SourceKind::Clob, facts);
+        self.signals.insert(key.clone(), None);
+    }
+
     /// Clears the open detector alert `open` names.
-    fn clear_signal(&mut self, open: &OpenSignal, envelope: &Envelope, facts: Map<String, Value>) {
+    fn clear_signal(
+        &mut self,
+        open: &OpenSignal,
+        source_kind: SourceKind,
+        facts: Map<String, Value>,
+    ) {
         let alert = self
             .lookups
             .alerts(&open.fact_key)
@@ -335,7 +361,7 @@ impl Planner<'_> {
             Some(alert) => {
                 self.correct(
                     &alert,
-                    About::Event(envelope),
+                    source_kind,
                     Correction::of(&alert, TransitionKind::Cleared, facts),
                 );
             }
@@ -349,8 +375,183 @@ impl Planner<'_> {
         facts.insert("clear_reason".to_owned(), "restart".into());
         self.correct(
             alert,
-            About::Source(SourceKind::Clob),
+            SourceKind::Clob,
             Correction::of(alert, TransitionKind::Cleared, facts),
         );
+    }
+}
+
+/// Whether a confirmation moves finality forward: pending, then provisional, then final. Facts
+/// without finality never change.
+const fn advances(from: Finality, to: Finality) -> bool {
+    const fn rank(finality: Finality) -> Option<u8> {
+        match finality {
+            Finality::Pending => Some(0),
+            Finality::Provisional => Some(1),
+            Finality::Final => Some(2),
+            Finality::NotApplicable => None,
+        }
+    }
+    matches!((rank(from), rank(to)), (Some(from), Some(to)) if to > from)
+}
+
+/// What mutes can select in an alert, read from its facts (A §6.1): the wallet, market, market
+/// tags, connector source and trade notional it was raised with. A fact that is absent, null or
+/// does not parse selects nothing.
+struct FactSubjects {
+    wallet: Option<Wallet>,
+    market: Option<ConditionId>,
+    tags: Vec<Tag>,
+    source: Option<SourceId>,
+    notional: Option<Usdc>,
+}
+
+impl FactSubjects {
+    fn of(facts: &Map<String, Value>) -> Self {
+        let text = |key: &str| facts.get(key).and_then(Value::as_str);
+        Self {
+            wallet: text("wallet").and_then(|wallet| wallet.parse().ok()),
+            market: text("market").and_then(|market| market.parse().ok()),
+            tags: facts
+                .get("market_tags")
+                .and_then(Value::as_array)
+                .map(|tags| {
+                    tags.iter()
+                        .filter_map(|tag| tag.as_str()?.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            source: text("source").and_then(|source| source.parse().ok()),
+            notional: text("notional_usd").and_then(|notional| parse_strict(notional).ok()),
+        }
+    }
+
+    fn of_alert<'a>(
+        &'a self,
+        alert: &AlertMatch,
+        labels: &'a [Label],
+        source_kind: SourceKind,
+    ) -> AlertSubjects<'a> {
+        AlertSubjects {
+            rule: alert.rule,
+            labels,
+            wallet: self.wallet,
+            market: self.market,
+            tags: &self.tags,
+            source: self.source,
+            source_kind,
+            notional: self.notional,
+        }
+    }
+}
+
+/// The trigger kind an alert's facts were made for, when no version of its rule is known any
+/// more (a rule deleted before a restart): from its fact key, and for detector and tenant events
+/// from the keys its facts carry.
+fn trigger_kind_of(fact_key: &FactKey, facts: &Map<String, Value>) -> TriggerKind {
+    let key = fact_key.as_str();
+    if key.starts_with("leg:") {
+        TriggerKind::Trade
+    } else if key.starts_with("pos:") {
+        TriggerKind::PositionChanged
+    } else if key.starts_with("sig:") {
+        if facts.contains_key("depth_usd") {
+            TriggerKind::BookDepthChange
+        } else {
+            TriggerKind::BookPriceMove
+        }
+    } else if key.starts_with("mkt:") {
+        if key.contains(":listed:") {
+            TriggerKind::MarketCreated
+        } else {
+            TriggerKind::MarketResolution
+        }
+    } else if facts.contains_key("source") {
+        TriggerKind::Connector
+    } else {
+        TriggerKind::System
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finality_only_moves_forward() {
+        use Finality::{Final, NotApplicable, Pending, Provisional};
+        let forward = [
+            (Pending, Provisional),
+            (Pending, Final),
+            (Provisional, Final),
+        ];
+        for (from, to) in forward {
+            assert!(advances(from, to), "{from:?} to {to:?}");
+        }
+        let all = [Pending, Provisional, Final, NotApplicable];
+        for from in all {
+            for to in all {
+                if !forward.contains(&(from, to)) {
+                    assert!(!advances(from, to), "{from:?} to {to:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mute_subjects_come_from_the_alerts_facts() {
+        let facts = serde_json::json!({
+            "wallet": "0x1111111111111111111111111111111111111111",
+            "market": format!("0x{}", "cc".repeat(32)),
+            "market_tags": ["weather", 7, "europe"],
+            "source": null,
+            "notional_usd": "60000.000000",
+        });
+        let subjects = FactSubjects::of(facts.as_object().unwrap());
+        assert_eq!(
+            subjects.wallet,
+            "0x1111111111111111111111111111111111111111".parse().ok()
+        );
+        assert_eq!(subjects.market, Some(ConditionId::from_bytes([0xcc; 32])));
+        let tags: Vec<&str> = subjects.tags.iter().map(Tag::as_str).collect();
+        assert_eq!(tags, ["weather", "europe"]);
+        assert_eq!(subjects.source, None);
+        assert_eq!(subjects.notional, Usdc::from_micros(60_000_000_000));
+        let empty = FactSubjects::of(&Map::new());
+        assert!(empty.wallet.is_none() && empty.market.is_none() && empty.tags.is_empty());
+        let bad = serde_json::json!({"wallet": "not a wallet", "notional_usd": "1e5"});
+        let bad = FactSubjects::of(bad.as_object().unwrap());
+        assert!(bad.wallet.is_none() && bad.notional.is_none());
+    }
+
+    #[test]
+    fn a_deleted_rules_trigger_kind_is_read_from_its_fact() {
+        let kind = |key: &str, facts: serde_json::Value| {
+            trigger_kind_of(&key.parse().unwrap(), facts.as_object().unwrap())
+        };
+        let none = serde_json::json!({});
+        assert_eq!(kind("leg:137:0xaa", none.clone()), TriggerKind::Trade);
+        assert_eq!(
+            kind("pos:0x11:1:0xaa", none.clone()),
+            TriggerKind::PositionChanged
+        );
+        assert_eq!(kind("sig:r:g:1", none.clone()), TriggerKind::BookPriceMove);
+        assert_eq!(
+            kind("sig:r:g:1", serde_json::json!({"depth_usd": "1"})),
+            TriggerKind::BookDepthChange
+        );
+        assert_eq!(
+            kind("mkt:0xcc:listed:0", none.clone()),
+            TriggerKind::MarketCreated
+        );
+        assert_eq!(
+            kind("mkt:0xcc:resolved:0", none.clone()),
+            TriggerKind::MarketResolution
+        );
+        assert_eq!(
+            kind("evt:evt_1", serde_json::json!({"source": "src_1"})),
+            TriggerKind::Connector
+        );
+        assert_eq!(kind("evt:evt_1", none), TriggerKind::System);
     }
 }

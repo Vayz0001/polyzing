@@ -7,11 +7,13 @@
 //! the open detector alerts, and answer ingest. A conflict the lookups missed rolls the batch
 //! back whole: the item that caused it is left out (a connector event is answered `duplicate`),
 //! `commit_conflict_total` counts it, and the batch is planned again from fresh lookups, so no
-//! gate decision commits without its prerequisite.
+//! gate decision commits without its prerequisite. Items keep the id they were taken with, so
+//! what was left out stays left out when a failed attempt answers and drops the requests.
 //!
 //! Rule state keeps at most [`MAX_GROUPS_PER_RULE`] groups per rule generation (A §5, §6.5): a
-//! batch that adds groups past it removes the least recently fired groups it did not touch, as
-//! rule-state writes in the same commit, and drops them from memory once it commits.
+//! batch that would hold more, counting committed groups and the ones it fires, removes the least
+//! recently fired, as rule-state writes in the same commit, and drops them from memory once it
+//! commits.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -28,14 +30,14 @@ use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRe
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, GroupKey, SignalEdge};
-use polyzing_core::ids::{EventId, RuleId, StateGeneration, TenantId};
+use polyzing_core::ids::{EventId, RuleId, RuleVersion, StateGeneration, TenantId};
 use polyzing_core::render::format::{RenderSpec, notify};
 use polyzing_core::rules::catalog::{TriggerKind, example_envelope, facts};
 use polyzing_core::rules::compile::{CompiledFrequency, FireMode};
 use polyzing_core::rules::eval::{eval_where, severity};
 use polyzing_core::rules::firing::{
-    FiringState, FloodTripRecord, FloodTripped, Gate, GateTimes, GroupState, Matched, Overlay,
-    StateDelta, StateKey,
+    FLOOD_LATCH, FiringState, FloodTripRecord, FloodTripped, Gate, GateTimes, GroupState, Matched,
+    Overlay, StateDelta, StateKey,
 };
 use polyzing_core::rules::index::{Scratch, SetRule};
 use polyzing_core::rules::interest::SourceInterest;
@@ -63,7 +65,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::activate::{Activations, Installed, prepare};
+use crate::activate::{Activations, Installed, VersionInfo, prepare};
 use crate::dedup::{
     Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, seen_state,
 };
@@ -99,15 +101,28 @@ pub(crate) enum Item {
         alert: Box<AlertMatch>,
         facts: Map<String, Value>,
     },
+    /// An open detector incident of a rule version an activation replaced.
+    Retire(SignalKey),
 }
 
 impl Item {
     const fn is_control(&self) -> bool {
         matches!(self, Self::Ingest { .. } | Self::TestRule { .. })
     }
+
+    /// The events it brings to a batch: each of an ingest request's, else one.
+    pub(crate) fn events(&self) -> usize {
+        match self {
+            Self::Ingest { batch, .. } => batch.events().len(),
+            Self::TestRule { .. } | Self::Fact(_) | Self::RestartClear { .. } | Self::Retire(_) => {
+                1
+            }
+        }
+    }
 }
 
-/// Where a batch item came from: the lane item, and for ingest the event within it.
+/// Where a batch item came from: the id its lane item got when the batch took it, and for ingest
+/// the event within it. The id outlives the requests a failed attempt answers and drops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Origin {
     item: usize,
@@ -115,9 +130,11 @@ pub(crate) struct Origin {
 }
 
 /// A detector alert open in this process, so a clear or a coalesced edge can close it (A §6.4).
+/// Incident numbers count per rule version, which every detector state belongs to.
 #[derive(Clone, Debug)]
 pub(crate) struct OpenSignal {
     pub(crate) tenant: TenantId,
+    pub(crate) rule_version: RuleVersion,
     pub(crate) fact_key: FactKey,
     pub(crate) incident: u32,
     pub(crate) facts: Map<String, Value>,
@@ -133,12 +150,16 @@ pub(crate) struct Core<S> {
     pub(crate) firing: FiringState,
     pub(crate) groups: Groups,
     pub(crate) activations: Activations,
-    signals: HashMap<SignalKey, OpenSignal>,
+    pub(crate) signals: HashMap<SignalKey, OpenSignal>,
     /// The newest block time of a chain fact committed so far: `max_age`'s reference for chain
     /// facts, so a lagging feed never ages its own facts out (A §3.9).
     newest_block: Option<UtcMillis>,
     /// Deliveries assigned per tenant on the current UTC day, for `Limits::deliveries_per_day`.
+    /// Kept in memory only, so it starts again from zero after a restart; that matters only under
+    /// a plan with a daily cap, and self-host is unlimited by default.
     delivered: HashMap<TenantId, (UtcDay, u32)>,
+    /// What corrections read of each rule version seen: its trigger kind, labels and routes.
+    pub(crate) versions: HashMap<(RuleId, RuleVersion), VersionInfo>,
     scratch: Scratch,
 }
 
@@ -162,15 +183,18 @@ impl<S: EngineStore> Core<S> {
             signals: HashMap::new(),
             newest_block: None,
             delivered: HashMap::new(),
+            versions: HashMap::new(),
             scratch: Scratch::new(),
         };
         let tenants = core.store.tenants().await.map_err(EngineError::Failed)?;
         for tenant in tenants {
             let limits = core.entitlements.limits(tenant.id);
             let now = core.clock.now();
-            let (_, compiled) = prepare(Arc::clone(&core.store), tenant.id, limits, now).await;
-            core.install_compiled(*compiled.map_err(EngineError::Failed)?)
-                .await;
+            let known = core.known_versions();
+            let compiled = prepare(Arc::clone(&core.store), tenant.id, limits, known, now).await;
+            core.install_compiled(*compiled.1.map_err(EngineError::Failed)?)
+                .await
+                .map_err(EngineError::Failed)?;
         }
         core.rebuild_floods().await.map_err(EngineError::Failed)?;
         core.clear_open_signals().await?;
@@ -184,16 +208,23 @@ impl<S: EngineStore> Core<S> {
 
     /// Rebuilds every destination's flood hold from the durable trips (A §6.5). Every trip the
     /// store keeps is read: a latched hold lasts until acknowledged, however old.
+    ///
+    /// Whether a trip latched is stored with it, while `FiringState` decides by counting the
+    /// trips before it, which retention may have pruned. So an unacknowledged latched trip is
+    /// handed over [`FLOOD_LATCH`] times, which latches it whatever is left of its history.
     pub(crate) async fn rebuild_floods(&mut self) -> StoreResult<()> {
         let trips = self.store.flood_trips_since(UtcMillis::UNIX_EPOCH).await?;
-        let records: Vec<FloodTripRecord> = trips
-            .iter()
-            .map(|trip| FloodTripRecord {
+        let mut records = Vec::with_capacity(trips.len());
+        for trip in &trips {
+            let record = FloodTripRecord {
                 destination: trip.destination,
                 at: trip.at,
                 acknowledged: trip.acknowledged_at.is_some(),
-            })
-            .collect();
+            };
+            let latched = trip.until_acknowledged && !record.acknowledged;
+            let copies = if latched { FLOOD_LATCH } else { 1 };
+            records.extend(std::iter::repeat_n(record, copies));
+        }
         self.firing.rebuild_floods(&records, self.clock.now());
         Ok(())
     }
@@ -240,7 +271,8 @@ impl<S: EngineStore> Core<S> {
 
     /// Plans and commits `items` as one batch, rebuilding it after a conflict, and answers its
     /// requests after COMMIT.
-    pub(crate) async fn run_batch(&mut self, mut items: Vec<Item>) -> Result<(), EngineError> {
+    pub(crate) async fn run_batch(&mut self, items: Vec<Item>) -> Result<(), EngineError> {
+        let mut items: Vec<(usize, Item)> = items.into_iter().enumerate().collect();
         let mut excluded = HashSet::new();
         let mut failures = 0;
         while !items.is_empty() {
@@ -259,7 +291,7 @@ impl<S: EngineStore> Core<S> {
                 }
             };
             let plan = self.plan(&items, lookups, &excluded, now);
-            let lane = if items.iter().any(Item::is_control) {
+            let lane = if items.iter().any(|(_, item)| item.is_control()) {
                 BatchLane::Control
             } else {
                 BatchLane::Facts
@@ -329,7 +361,7 @@ impl<S: EngineStore> Core<S> {
     /// Plans every item of the batch on a fresh overlay.
     fn plan(
         &mut self,
-        items: &[Item],
+        items: &[(usize, Item)],
         lookups: Lookups,
         excluded: &HashSet<Origin>,
         now: UtcMillis,
@@ -338,7 +370,7 @@ impl<S: EngineStore> Core<S> {
         // every later chain fact out.
         let newest_block = items
             .iter()
-            .filter_map(|item| match item {
+            .filter_map(|(_, item)| match item {
                 Item::Fact(envelope) => block_time(envelope),
                 _ => None,
             })
@@ -357,6 +389,7 @@ impl<S: EngineStore> Core<S> {
             tenants: &self.tenants,
             firing: &self.firing,
             groups: &self.groups,
+            versions: &self.versions,
             base_signals: &self.signals,
             scratch: &mut scratch,
             excluded,
@@ -379,8 +412,7 @@ impl<S: EngineStore> Core<S> {
         };
         let outcomes = items
             .iter()
-            .enumerate()
-            .map(|(index, item)| planner.item(index, item))
+            .map(|(id, item)| planner.item(*id, item))
             .collect();
         let plan = planner.finish(outcomes);
         self.scratch = scratch;
@@ -390,19 +422,28 @@ impl<S: EngineStore> Core<S> {
     /// Applies what a committed batch staged.
     fn apply(&mut self, effects: Effects) {
         self.firing.apply(effects.overlay);
-        if !effects.evicted.is_empty() {
-            let evicted: HashSet<&StateKey> = effects.evicted.iter().collect();
+        let evicted: HashSet<StateKey> = effects.evicted.into_iter().collect();
+        for ((rule, generation), (_, groups)) in effects.touched {
+            for (group, at) in groups {
+                let key = StateKey {
+                    rule,
+                    generation,
+                    group: Some(group),
+                };
+                if !evicted.contains(&key)
+                    && let Some(group) = key.group
+                {
+                    self.groups.touch((rule, generation), group, at);
+                }
+            }
+        }
+        if !evicted.is_empty() {
             self.firing.retain_state(|key| !evicted.contains(key));
-            for key in &effects.evicted {
+            for key in &evicted {
                 self.groups.remove(key);
             }
             metrics::counter!("rule_state_evictions_total")
-                .increment(u64::try_from(effects.evicted.len()).unwrap_or(u64::MAX));
-        }
-        for ((rule, generation), (_, groups)) in effects.touched {
-            for (group, at) in groups {
-                self.groups.touch((rule, generation), group, at);
-            }
+                .increment(u64::try_from(evicted.len()).unwrap_or(u64::MAX));
         }
         for (key, open) in effects.signals {
             match open {
@@ -419,8 +460,8 @@ impl<S: EngineStore> Core<S> {
 
 /// Answers every control item of a batch that did not commit with `answer`, and leaves only
 /// the facts and edges to retry: ingest is never retried behind the client's back.
-fn answer_control(items: &mut Vec<Item>, answer: EngineUnavailable) {
-    for item in std::mem::take(items) {
+fn answer_control(items: &mut Vec<(usize, Item)>, answer: EngineUnavailable) {
+    for (id, item) in std::mem::take(items) {
         match item {
             Item::Ingest { reply, .. } => {
                 let _ = reply.send(Err(answer));
@@ -428,14 +469,16 @@ fn answer_control(items: &mut Vec<Item>, answer: EngineUnavailable) {
             Item::TestRule { reply, .. } => {
                 let _ = reply.send(Err(answer));
             }
-            item @ (Item::Fact(_) | Item::RestartClear { .. }) => items.push(item),
+            item @ (Item::Fact(_) | Item::RestartClear { .. } | Item::Retire(_)) => {
+                items.push((id, item));
+            }
         }
     }
 }
 
 /// Answers the requests of a committed batch.
-fn answer(items: Vec<Item>, outcomes: Vec<Outcome>) {
-    for (item, outcome) in items.into_iter().zip(outcomes) {
+fn answer(items: Vec<(usize, Item)>, outcomes: Vec<Outcome>) {
+    for ((_, item), outcome) in items.into_iter().zip(outcomes) {
         match (item, outcome) {
             (Item::Ingest { reply, .. }, Outcome::Ingest(items)) => {
                 let _ = reply.send(items.map(|items| SubmitOutcome { items }));
@@ -502,6 +545,7 @@ pub(crate) struct Planner<'a> {
     pub(crate) tenants: &'a HashMap<TenantId, Installed>,
     pub(crate) firing: &'a FiringState,
     groups: &'a Groups,
+    pub(crate) versions: &'a HashMap<(RuleId, RuleVersion), VersionInfo>,
     pub(crate) base_signals: &'a HashMap<SignalKey, OpenSignal>,
     scratch: &'a mut Scratch,
     excluded: &'a HashSet<Origin>,
@@ -574,6 +618,12 @@ impl<'a> Planner<'a> {
             Item::RestartClear { alert, facts } => {
                 if !self.is_excluded() {
                     self.restart_clear(alert, facts.clone());
+                }
+                Outcome::None
+            }
+            Item::Retire(key) => {
+                if !self.is_excluded() {
+                    self.retire(key);
                 }
                 Outcome::None
             }
@@ -941,6 +991,7 @@ impl<'a> Planner<'a> {
         if let (EventKind::SignalEdge(edge), AlertOrigin::Rule) = (&envelope.kind, origin) {
             let open = OpenSignal {
                 tenant,
+                rule_version: rule.version,
                 fact_key: fact_key.clone(),
                 incident: edge.incident,
                 facts: fired.facts.clone(),
@@ -1142,7 +1193,11 @@ impl<'a> Planner<'a> {
                 evicted.push((*tenant, key));
             }
         }
-        let states = std::mem::take(&mut self.states);
+        let mut states = std::mem::take(&mut self.states);
+        // A group evicted in the batch that fired it is not written at all.
+        for (_, key) in &evicted {
+            states.remove(key);
+        }
         for (key, (tenant, entry)) in states {
             self.push(BatchItem::RuleState(RuleStateWrite {
                 tenant,
@@ -1266,29 +1321,51 @@ impl Groups {
     }
 
     /// The groups to evict so that the rule generation keeps at most `cap` once `touched` is
-    /// applied: the least recently fired ones the batch did not touch.
+    /// applied: the least recently fired, counting the batch's fires as their latest, whether the
+    /// group is committed or new in the batch.
     fn evictions(
         &self,
         pair: (RuleId, StateGeneration),
         touched: &HashMap<GroupKey, UtcMillis>,
         cap: usize,
     ) -> Vec<GroupKey> {
-        let Some(groups) = self.rules.get(&pair) else {
-            return Vec::new();
-        };
+        let committed = self.rules.get(&pair);
+        let known = committed.map_or(0, |groups| groups.last.len());
         let added = touched
             .keys()
-            .filter(|group| !groups.last.contains_key(*group))
+            .filter(|group| committed.is_none_or(|groups| !groups.last.contains_key(*group)))
             .count();
-        let excess = (groups.last.len() + added).saturating_sub(cap);
-        groups
-            .order
-            .iter()
-            .map(|(_, group)| group)
-            .filter(|group| !touched.contains_key(*group))
-            .take(excess)
-            .cloned()
-            .collect()
+        let excess = (known + added).saturating_sub(cap);
+        if excess == 0 {
+            return Vec::new();
+        }
+        let mut untouched = committed
+            .into_iter()
+            .flat_map(|groups| groups.order.iter())
+            .filter(|(_, group)| !touched.contains_key(group))
+            .map(|(at, group)| (*at, group))
+            .peekable();
+        let mut staged: Vec<(UtcMillis, &GroupKey)> =
+            touched.iter().map(|(group, at)| (*at, group)).collect();
+        staged.sort_unstable();
+        let mut staged = staged.into_iter().peekable();
+        // Both runs are in fire order; the oldest of their heads goes first.
+        let mut evicted = Vec::with_capacity(excess);
+        while evicted.len() < excess {
+            let take_untouched = match (untouched.peek(), staged.peek()) {
+                (Some(old), Some(new)) => old <= new,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let next = if take_untouched {
+                untouched.next()
+            } else {
+                staged.next()
+            };
+            evicted.extend(next.map(|(_, group)| group.clone()));
+        }
+        evicted
     }
 }
 
@@ -1327,10 +1404,27 @@ mod tests {
         // Refiring known groups adds nothing.
         let touched = HashMap::from([(group("a"), at(9))]);
         assert!(groups.evictions(pair, &touched, 3).is_empty());
-        // A cap of zero evicts every untouched group, and an unknown generation nothing.
+        // A cap of zero evicts every group, those the batch fired last.
+        assert_eq!(
+            groups.evictions(pair, &touched, 0),
+            vec![group("b"), group("c"), group("a")]
+        );
         assert_eq!(groups.evictions(pair, &HashMap::new(), 0).len(), 3);
-        let other = (pair.0, StateGeneration::new(2).unwrap());
-        assert!(groups.evictions(other, &touched, 0).is_empty());
+    }
+
+    #[test]
+    fn a_batch_firing_more_new_groups_than_the_cap_keeps_only_the_cap() {
+        let pair = pair();
+        let groups = Groups::default();
+        // A fresh generation: nothing committed, three new groups, room for two.
+        let touched = HashMap::from([
+            (group("x"), at(5)),
+            (group("y"), at(4)),
+            (group("z"), at(4)),
+        ]);
+        assert_eq!(groups.evictions(pair, &touched, 2), vec![group("y")]);
+        assert!(groups.evictions(pair, &touched, 3).is_empty());
+        assert!(groups.evictions(pair, &HashMap::new(), 0).is_empty());
     }
 
     #[test]
