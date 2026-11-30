@@ -1,10 +1,222 @@
 //! The SQLite store: one value that implements every polyzing-store trait.
 //!
-//! Stub: U06b fills `SqliteStore` (the writer handle, the read pool and the engine's own reader)
-//! and opening it (migrations, then the writer). Each store unit implements its traits on
-//! `SqliteStore` in its own module, so wiring passes one value everywhere and the contract
-//! suites run against it.
+//! [`SqliteStore::open`] migrates the database on its own connection, reads the highest `seq`
+//! already committed there, then starts the writer, the read pool, the engine's reader and the
+//! maintenance thread. Each store unit implements its traits on `SqliteStore` in its own module,
+//! so wiring passes one value everywhere and the contract suites run against it.
 
-/// The SQLite implementation of the polyzing-store traits. Fields: U06b.
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use polyzing_core::clock::Clock;
+use polyzing_core::ids::Seq;
+use polyzing_store::error::{StoreError, StoreResult};
+use rusqlite::Connection;
+
+use crate::maintenance::{DfFreeSpace, Maintenance};
+use crate::migrate::{self, MIGRATIONS};
+use crate::pragmas::{self, PragmaError};
+use crate::read_pool::{EngineReader, READ_TIME_LIMIT, ReadPool};
+use crate::writer::{ErrorClass, Writer, WriterHandle, classify};
+
+/// The columns that hold a committed `seq`, in the tables of migration 0002 (A §10.2):
+/// assigned to events and alert transitions, and kept in `retention_marks` once the pruner has
+/// removed every row up to it. A table that does not exist yet adds nothing.
+const SEQ_COLUMNS: [(&str, &str); 3] = [
+    ("events", "seq"),
+    ("alert_transitions", "seq"),
+    ("retention_marks", "pruned_through_seq"),
+];
+
+/// The SQLite implementation of the polyzing-store traits. Cheap to clone; every clone shares
+/// one writer, read pool, engine reader and maintenance thread.
 #[derive(Clone, Debug)]
-pub struct SqliteStore {}
+pub struct SqliteStore {
+    path: Arc<PathBuf>,
+    writer: WriterHandle,
+    reads: ReadPool,
+    engine: EngineReader,
+    maintenance: Maintenance,
+    /// The writer's owning side, taken by [`SqliteStore::close`].
+    owner: Arc<Mutex<Option<Writer>>>,
+}
+
+impl SqliteStore {
+    /// Opens the database at `path`, creating it if needed: applies pending migrations, then
+    /// starts the writer after the highest committed `seq`, the read pool (reads limited to
+    /// [`READ_TIME_LIMIT`] on `clock`), the engine's reader and the maintenance thread. The
+    /// caller holds the instance lock (A §10.1) and takes a backup before migrating when it wants
+    /// one ([`migrate::pending`] says whether any are due).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Backend`] when the database cannot be opened, a migration changed after it
+    /// was applied or failed ([`migrate::MigrateError`] as the source), or a thread cannot start;
+    /// [`StoreError::Fatal`] for an I/O, full-disk or corruption error while migrating.
+    pub async fn open(path: &Path, clock: Arc<dyn Clock>) -> StoreResult<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::open_blocking(path, clock))
+            .await
+            .map_err(|error| StoreError::Backend(error.into()))?
+    }
+
+    fn open_blocking(path: PathBuf, clock: Arc<dyn Clock>) -> StoreResult<Self> {
+        let start = prepare(&path, clock.as_ref())?;
+        let writer = Writer::spawn(&path, start)?;
+        let reads = ReadPool::open(&path, clock, READ_TIME_LIMIT)?;
+        let engine = EngineReader::open(&path)?;
+        let maintenance = Maintenance::spawn(&path, Arc::new(DfFreeSpace))?;
+        Ok(Self {
+            path: Arc::new(path),
+            writer: writer.handle(),
+            reads,
+            engine,
+            maintenance,
+            owner: Arc::new(Mutex::new(Some(writer))),
+        })
+    }
+
+    /// The database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The writer, for jobs.
+    #[must_use]
+    pub const fn writer(&self) -> &WriterHandle {
+        &self.writer
+    }
+
+    /// The web and API's read connections.
+    #[must_use]
+    pub const fn reads(&self) -> &ReadPool {
+        &self.reads
+    }
+
+    /// The engine's own read connection.
+    #[must_use]
+    pub const fn engine_reader(&self) -> &EngineReader {
+        &self.engine
+    }
+
+    /// The maintenance thread: checkpoints and backups.
+    #[must_use]
+    pub const fn maintenance(&self) -> &Maintenance {
+        &self.maintenance
+    }
+
+    /// Shuts the writer down after its queued jobs and stops the maintenance thread; from then
+    /// on every clone's writes and maintenance answer [`StoreError::Closed`]. Read connections
+    /// close with the last clone.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Fatal`] when the writer had stopped on a fatal error, and
+    /// [`StoreError::Closed`] when it was closed already.
+    pub async fn close(&self) -> StoreResult<()> {
+        let writer = self
+            .owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or(StoreError::Closed)?;
+        let stopped = writer.shutdown().await;
+        self.maintenance.close().await;
+        stopped
+    }
+}
+
+/// Migrates the database at `path` on a connection of its own, configured as the writer's so
+/// the database is in WAL before any reader opens, and returns the highest committed `seq`.
+fn prepare(path: &Path, clock: &dyn Clock) -> StoreResult<Seq> {
+    let mut conn = Connection::open(path).map_err(store_error)?;
+    pragmas::configure_writer(&conn, pragmas::BUSY_TIMEOUT).map_err(|error| match error {
+        PragmaError::Sqlite(error) => store_error(error),
+        error @ PragmaError::NotWal(_) => StoreError::Backend(error.into()),
+    })?;
+    migrate::migrate(&mut conn, MIGRATIONS, clock.now()).map_err(|error| match error {
+        migrate::MigrateError::Sqlite(error)
+        | migrate::MigrateError::Failed { source: error, .. }
+            if classify(&error) == ErrorClass::Fatal =>
+        {
+            StoreError::Fatal(error.into())
+        }
+        error => StoreError::Backend(error.into()),
+    })?;
+    let start = highest_seq(&conn).map_err(store_error)?;
+    conn.close().map_err(|(_, error)| store_error(error))?;
+    Ok(start)
+}
+
+/// The highest `seq` committed in `conn`'s database, or [`Seq::ZERO`] when there is none.
+fn highest_seq(conn: &Connection) -> rusqlite::Result<Seq> {
+    let mut highest = 0_i64;
+    for (table, column) in SEQ_COLUMNS {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            let max: i64 = conn.query_row(
+                &format!("SELECT coalesce(max({column}), 0) FROM {table}"),
+                [],
+                |row| row.get(0),
+            )?;
+            highest = highest.max(max);
+        }
+    }
+    Seq::new(highest).ok_or(rusqlite::Error::IntegralValueOutOfRange(0, highest))
+}
+
+/// A SQLite error as a [`StoreError`]: [`StoreError::Fatal`] for an I/O, full-disk or
+/// corruption error ([`classify`]), [`StoreError::Backend`] otherwise.
+pub(crate) fn store_error(error: rusqlite::Error) -> StoreError {
+    match classify(&error) {
+        ErrorClass::Fatal => StoreError::Fatal(error.into()),
+        ErrorClass::Busy | ErrorClass::Other => StoreError::Backend(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(schema: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema).unwrap();
+        conn
+    }
+
+    #[test]
+    fn a_database_without_seq_tables_starts_at_zero() {
+        assert_eq!(highest_seq(&conn("")).unwrap(), Seq::ZERO);
+        let empty = conn(
+            "CREATE TABLE events (seq INTEGER);
+             CREATE TABLE alert_transitions (seq INTEGER);
+             CREATE TABLE retention_marks (pruned_through_seq INTEGER);",
+        );
+        assert_eq!(highest_seq(&empty).unwrap(), Seq::ZERO);
+    }
+
+    #[test]
+    fn the_start_is_the_highest_seq_of_every_table() {
+        for (events, transitions, pruned, highest) in [(7, 3, 5, 7), (3, 9, 5, 9), (3, 4, 12, 12)] {
+            let conn = conn(&format!(
+                "CREATE TABLE events (seq INTEGER);
+                 CREATE TABLE alert_transitions (seq INTEGER);
+                 CREATE TABLE retention_marks (pruned_through_seq INTEGER);
+                 INSERT INTO events VALUES (1), ({events});
+                 INSERT INTO alert_transitions VALUES (2), ({transitions});
+                 INSERT INTO retention_marks VALUES ({pruned});"
+            ));
+            assert_eq!(highest_seq(&conn).unwrap(), Seq::new(highest).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_seq_table_without_its_column_is_an_error() {
+        assert!(highest_seq(&conn("CREATE TABLE events (id INTEGER);")).is_err());
+    }
+}
