@@ -1,0 +1,25 @@
+{
+  "delayed": false,
+  "fact_key": "mkt:0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:listed:0",
+  "finality": "not_applicable",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:59.000Z",
+  "payload": {
+    "condition_id": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "end_date": "2025-12-02T00:00:00.000Z",
+    "outcome": "Yes",
+    "protocol": "pm_v2",
+    "question": "Will it rain in Lisbon on 1 December?",
+    "tags": [
+      "weather",
+      "europe"
+    ]
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "gamma"
+  },
+  "type": "market_listed"
+}

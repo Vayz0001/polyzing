@@ -1,0 +1,19 @@
+{
+  "delayed": false,
+  "fact_key": "leg:137:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0x1111111111111111111111111111111111111111:71321045679252212594626385532706912750332728571942532289631379312455583992563:buy:taker",
+  "finality": "final",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:59.000Z",
+  "payload": {
+    "of": "leg:137:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0x1111111111111111111111111111111111111111:71321045679252212594626385532706912750332728571942532289631379312455583992563:buy:taker",
+    "reason": "reorg"
+  },
+  "revision": 1,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "chain",
+    "provider": "publicnode"
+  },
+  "type": "retraction"
+}

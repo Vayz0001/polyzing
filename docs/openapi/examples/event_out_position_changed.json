@@ -1,0 +1,28 @@
+{
+  "delayed": true,
+  "fact_key": "pos:0x1111111111111111111111111111111111111111:71321045679252212594626385532706912750332728571942532289631379312455583992563:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "finality": "pending",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:59.000Z",
+  "payload": {
+    "block": 79000123,
+    "change": "add",
+    "market": {
+      "condition_id": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "link": "combo"
+    },
+    "size_after": "22.500000",
+    "size_before": "10.000000",
+    "token": "71321045679252212594626385532706912750332728571942532289631379312455583992563",
+    "tx": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wallet": "0x1111111111111111111111111111111111111111"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "chain",
+    "provider": "publicnode"
+  },
+  "type": "position_changed"
+}

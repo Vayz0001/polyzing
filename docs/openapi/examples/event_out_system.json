@@ -1,0 +1,23 @@
+{
+  "delayed": false,
+  "fact_key": "evt:evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "finality": "not_applicable",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:59.000Z",
+  "payload": {
+    "details": {
+      "destination_id": "dst_0190f0e4000070008000000000000005",
+      "status": 404
+    },
+    "kind": "system.destination_disabled",
+    "severity": "warn",
+    "title": "Webhook disabled after 404"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "system"
+  },
+  "type": "system"
+}

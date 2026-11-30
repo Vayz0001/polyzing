@@ -1,0 +1,20 @@
+{
+  "delayed": false,
+  "fact_key": "mkt:0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:resolved:0",
+  "finality": "not_applicable",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T11:59:59.000Z",
+  "payload": {
+    "condition_id": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "outcome": "Yes",
+    "revision": 0,
+    "stage": "resolved"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "data_api"
+  },
+  "type": "market_lifecycle"
+}
