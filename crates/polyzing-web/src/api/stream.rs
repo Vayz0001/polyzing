@@ -8,20 +8,21 @@
 //! cursor as `id:` so a filtered stream resumes past the rows it read. The cursor is
 //! `Last-Event-ID`, else `?after=`, else the live tail. Topics need their read scope; without
 //! `topics` the stream reads every topic the credential may. An API key has at most 8 streams at
-//! once when the app carries a [`StreamLimiter`].
+//! once; the ninth is refused with `/rate-limited`.
 //!
 //! Each stream is one task that reads through `CommittedRead` (on connect, then at most once per
 //! 100 ms on commit wakes) into a 256-frame buffer the response body drains. A buffer that stays
 //! full for 30 s cuts the client off: the body fails, so the connection is dropped without the
-//! buffered frames, and the client resumes with `Last-Event-ID`. The task also ends when the
-//! client goes, checked before every read, or the writer stops.
+//! buffered frames, and the client resumes with `Last-Event-ID`. While a read is pending the
+//! task still sends keepalives and notices the client leaving; it also ends when the writer
+//! stops.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroU32;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -72,23 +73,16 @@ const PAGE: NonZeroU32 = match NonZeroU32::new(256) {
 /// Proxies such as nginx buffer responses unless told not to, which would hold frames back.
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
-/// Admits at most [`StreamLimiter::PER_KEY`] open streams per API key (A §7.6). One per process:
-/// `polyzing-app` attaches it as an `axum::Extension<Arc<StreamLimiter>>`; a router without it
-/// admits every stream. Session streams (the web inbox) are not counted.
+/// Admits at most [`StreamLimiter::PER_KEY`] open streams per API key (A §7.6). [`routes`] makes
+/// one for its router, the process's web app. Session streams (the web inbox) are not counted.
 #[derive(Debug, Default)]
-pub struct StreamLimiter {
+struct StreamLimiter {
     open: Mutex<HashMap<ApiKeyId, usize>>,
 }
 
 impl StreamLimiter {
     /// The most streams one API key keeps open at once.
-    pub const PER_KEY: usize = 8;
-
-    /// A limiter with no stream open.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+    const PER_KEY: usize = 8;
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ApiKeyId, usize>> {
         // Every update is one insert, change or removal, so a poisoned map is still whole.
@@ -129,15 +123,17 @@ impl Drop for StreamSlot {
     }
 }
 
-/// This module's route: `GET /v1/stream`.
+/// This module's route: `GET /v1/stream`, with the router's one limiter of 8 streams per key.
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
-    Router::new().route("/v1/stream", get(stream_handler::<S>))
+    Router::new()
+        .route("/v1/stream", get(stream_handler::<S>))
+        .layer(Extension(Arc::new(StreamLimiter::default())))
 }
 
 async fn stream_handler<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
-    limiter: Option<Extension<Arc<StreamLimiter>>>,
+    Extension(limiter): Extension<Arc<StreamLimiter>>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
@@ -145,8 +141,8 @@ async fn stream_handler<S: WebStore>(
         Ok(opened) => opened,
         Err(problem) => return problem.into_response(),
     };
-    let slot = match (limiter, principal.actor()) {
-        (Some(Extension(limiter)), Actor::ApiKey(key)) => match limiter.admit(key.key()) {
+    let slot = match principal.actor() {
+        Actor::ApiKey(key) => match limiter.admit(key.key()) {
             Some(slot) => Some(slot),
             None => {
                 return Problem::RateLimited {
@@ -155,17 +151,15 @@ async fn stream_handler<S: WebStore>(
                 .response(Some("This API key already has 8 open streams."));
             }
         },
-        _ => None,
+        Actor::User(_) => None,
     };
     start(
+        &ctx,
         Feed {
             committed: Arc::clone(&ctx.committed),
-            last_frame: ctx.clock.now(),
-            clock: Arc::clone(&ctx.clock),
             tenant: principal.tenant(),
             query,
             cursor,
-            full_since: None,
         },
         slot,
     )
@@ -276,10 +270,16 @@ fn last_event_id(headers: &HeaderMap) -> Result<Option<StreamCursor>, Problem> {
 
 /// Starts `feed` on its own task and answers with the body that drains its buffer, holding
 /// `slot` until the body is dropped.
-fn start(feed: Feed, slot: Option<StreamSlot>) -> Response {
+fn start<S>(ctx: &AppCtx<S>, feed: Feed, slot: Option<StreamSlot>) -> Response {
     let (frames, buffered) = mpsc::channel(BUFFER);
     let cut = Arc::new(AtomicBool::new(false));
-    tokio::spawn(feed.run(frames, Arc::clone(&cut)));
+    let out = Outbox {
+        frames,
+        last_frame: ctx.clock.now(),
+        clock: Arc::clone(&ctx.clock),
+        full_since: None,
+    };
+    tokio::spawn(feed.run(out, Arc::clone(&cut)));
     let outlet = Outlet {
         buffered,
         cut,
@@ -330,11 +330,16 @@ impl Stream for Outlet {
 /// One stream's reading side.
 struct Feed {
     committed: Arc<dyn CommittedRead>,
-    clock: Arc<dyn Clock>,
     tenant: TenantId,
     query: StreamQuery,
     /// Where the next read starts; every row at or below it has been buffered or filtered out.
     cursor: StreamCursor,
+}
+
+/// One stream's sending side: the buffer, and the times keepalives and the cut-off count from.
+struct Outbox {
+    frames: mpsc::Sender<Bytes>,
+    clock: Arc<dyn Clock>,
     /// When the latest frame was buffered; the keepalive counts from it.
     last_frame: UtcMillis,
     /// When the buffer became full, while it is.
@@ -354,13 +359,13 @@ enum End {
 }
 
 impl Feed {
-    async fn run(mut self, frames: mpsc::Sender<Bytes>, cut: Arc<AtomicBool>) {
-        let mut wakes = Wakes::new(self.committed.commits(), Arc::clone(&self.clock));
+    async fn run(mut self, mut out: Outbox, cut: Arc<AtomicBool>) {
+        let mut wakes = Wakes::new(self.committed.commits(), Arc::clone(&out.clock));
         let end = loop {
-            if let Err(end) = self.catch_up(&frames, &mut wakes).await {
+            if let Err(end) = self.catch_up(&mut out, &mut wakes).await {
                 break end;
             }
-            if let Err(end) = self.idle(&frames, &mut wakes).await {
+            if let Err(end) = self.idle(&mut out, &mut wakes).await {
                 break end;
             }
         };
@@ -368,7 +373,7 @@ impl Feed {
         match end {
             End::Gone | End::WriterStopped => tracing::debug!(%tenant, "stream: ended"),
             End::Slow => {
-                // Set before `frames` drops, which wakes the body to see it.
+                // Set before the buffer's sender drops, which wakes the body to see it.
                 cut.store(true, Ordering::Release);
                 tracing::info!(%tenant, "stream: the client left its buffer full for 30 s; cut off");
             }
@@ -377,30 +382,41 @@ impl Feed {
     }
 
     /// Reads and buffers rows until no more are known to be committed.
-    async fn catch_up(
-        &mut self,
-        frames: &mpsc::Sender<Bytes>,
-        wakes: &mut Wakes,
-    ) -> Result<(), End> {
+    async fn catch_up(&mut self, out: &mut Outbox, wakes: &mut Wakes) -> Result<(), End> {
         loop {
             // A page may buffer no frame at all (every row filtered out), so the client's
             // leaving is checked here, not only when a frame is sent.
-            if frames.is_closed() {
+            if out.frames.is_closed() {
                 return Err(End::Gone);
             }
             wakes.reading();
-            let page = self
-                .committed
-                .read(self.tenant, &self.query, &self.cursor, PAGE)
-                .await
-                .map_err(End::Failed)?;
+            // A read may take long (a busy store, a large filtered page): keepalives go on, and
+            // a client that leaves meanwhile ends the stream at once.
+            let page = {
+                let mut read =
+                    pin!(
+                        self.committed
+                            .read(self.tenant, &self.query, &self.cursor, PAGE)
+                    );
+                loop {
+                    let keepalive_at = out.keepalive_at();
+                    tokio::select! {
+                        biased;
+                        () = out.frames.closed() => return Err(End::Gone),
+                        page = &mut read => break page.map_err(End::Failed)?,
+                        () = out.clock.sleep_until(keepalive_at) => {
+                            out.keepalive(self.cursor).await?;
+                        }
+                    }
+                }
+            };
             if let Some(gap) = &page.gap {
-                self.send(frames, gap_frame(gap)).await?;
+                out.send(gap_frame(gap)).await?;
             }
             for row in page.rows {
                 let name = event_name(&row.row);
                 if let Some(payload) = payload_or_log(row.row) {
-                    self.send(frames, frame(row.cursor, name, &payload.to_string()))
+                    out.send(frame(row.cursor, name, &payload.to_string()))
                         .await?;
                 }
             }
@@ -413,35 +429,45 @@ impl Feed {
 
     /// Waits for a commit wake, sending keepalives while quiet and cutting the client off once
     /// the buffer has been full for [`DRAIN_TIMEOUT`].
-    async fn idle(&mut self, frames: &mpsc::Sender<Bytes>, wakes: &mut Wakes) -> Result<(), End> {
+    async fn idle(&mut self, out: &mut Outbox, wakes: &mut Wakes) -> Result<(), End> {
         loop {
-            let keepalive_at = self.last_frame.saturating_add(KEEPALIVE);
-            let full = self.full_since.is_some();
-            let cut_at = self
+            let keepalive_at = out.keepalive_at();
+            let full = out.full_since.is_some();
+            let cut_at = out
                 .full_since
-                .unwrap_or(self.last_frame)
+                .unwrap_or(out.last_frame)
                 .saturating_add(DRAIN_TIMEOUT);
             tokio::select! {
                 biased;
-                () = frames.closed() => return Err(End::Gone),
-                () = self.clock.sleep_until(cut_at), if full => return Err(End::Slow),
-                room = frames.reserve(), if full => {
-                    // Drained: the permit goes back unused.
-                    drop(room.map_err(|_| End::Gone)?);
-                    self.full_since = None;
+                () = out.frames.closed() => return Err(End::Gone),
+                () = out.clock.sleep_until(cut_at), if full => return Err(End::Slow),
+                // Drained: the permit goes back unused.
+                room = async { out.frames.reserve().await.map(drop) }, if full => {
+                    room.map_err(|_| End::Gone)?;
+                    out.full_since = None;
                 }
                 woke = wakes.changed() => return woke.map_err(|_| End::WriterStopped),
-                () = self.clock.sleep_until(keepalive_at) => {
-                    let keepalive = format!(": keepalive\nid: {}\n\n", self.cursor);
-                    self.send(frames, Bytes::from(keepalive)).await?;
-                }
+                () = out.clock.sleep_until(keepalive_at) => out.keepalive(self.cursor).await?,
             }
         }
     }
+}
+
+impl Outbox {
+    /// When a keepalive is due: [`KEEPALIVE`] after the latest frame.
+    fn keepalive_at(&self) -> UtcMillis {
+        self.last_frame.saturating_add(KEEPALIVE)
+    }
+
+    /// Buffers a keepalive carrying `cursor`.
+    async fn keepalive(&mut self, cursor: StreamCursor) -> Result<(), End> {
+        self.send(Bytes::from(format!(": keepalive\nid: {cursor}\n\n")))
+            .await
+    }
 
     /// Buffers `frame`, waiting for room until the buffer has been full for [`DRAIN_TIMEOUT`].
-    async fn send(&mut self, frames: &mpsc::Sender<Bytes>, frame: Bytes) -> Result<(), End> {
-        let permit = match frames.try_reserve() {
+    async fn send(&mut self, frame: Bytes) -> Result<(), End> {
+        let permit = match self.frames.try_reserve() {
             Ok(permit) => permit,
             Err(TrySendError::Closed(())) => return Err(End::Gone),
             Err(TrySendError::Full(())) => {
@@ -454,7 +480,7 @@ impl Feed {
                 tokio::select! {
                     biased;
                     () = self.clock.sleep_until(cut_at) => return Err(End::Slow),
-                    permit = frames.reserve() => permit.map_err(|_| End::Gone)?,
+                    permit = self.frames.reserve() => permit.map_err(|_| End::Gone)?,
                 }
             }
         };
@@ -462,7 +488,7 @@ impl Feed {
         let now = self.clock.now();
         self.last_frame = now;
         // There was room for this frame, so the buffer was drained since it was last full.
-        self.full_since = (frames.capacity() == 0).then_some(now);
+        self.full_since = (self.frames.capacity() == 0).then_some(now);
         Ok(())
     }
 }

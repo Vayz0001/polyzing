@@ -2042,11 +2042,11 @@ components:
           type: boolean
     Cursor:
       type: string
-      pattern: '^(c1_[0-9a-f]{16}|c2_[0-9a-f]{32})$'
+      pattern: '^(c1_[0-9a-f]{16}|c2_[0-9a-f]{48})$'
       description: |-
-        An opaque cursor: the SSE `id:`, `Last-Event-ID` and `after`. It also remembers a retention
-        mark its holder has been told about. Compare cursors only for equality; the format may
-        change.
+        An opaque cursor: the SSE `id:`, `Last-Event-ID` and `after`. It also remembers, per topic,
+        the retention mark its holder has been told about. Compare cursors only for equality; the
+        format may change.
     StreamGap:
       type: object
       description: |-
@@ -2114,7 +2114,7 @@ components:
         origin:
           type: string
           enum: [rule, test, flood_trip]
-          description: `test` for a rule test's alert; `flood_trip` for a flood guard's `system.flood`.
+          description: "`test` for a rule test's alert; `flood_trip` for a flood guard's `system.flood`."
         flood:
           description: The tripped destination, for a flood trip.
           oneOf:

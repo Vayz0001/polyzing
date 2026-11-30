@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::{Body, BodyDataStream};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{Request, StatusCode};
-use axum::{Extension, Router};
 use futures_util::StreamExt as _;
 use futures_util::future::{BoxFuture, try_join, try_join_all};
 use polyzing_core::clock::{Clock as _, UtcMillis};
@@ -34,9 +34,7 @@ use polyzing_testkit::sse_client::{SseClient, SseFrame};
 use polyzing_web::api::reader::{
     CommittedReader, CommittedRow, Gap, StreamCursor, StreamPage, StreamQuery, Topics,
 };
-use polyzing_web::api::stream::StreamLimiter;
 use polyzing_web::ctx::CommittedRead;
-use polyzing_web::server;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
@@ -201,7 +199,7 @@ async fn a_burst_of_commits_wakes_a_stream_at_most_once_per_100ms() {
     let (status, mut frames) = open(&h, "/v1/stream", &key, None).await.unwrap();
     assert_eq!(status, StatusCode::OK);
     // Idle: the keepalive wait is the stream's only sleeper once its first read is done.
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     assert_eq!(counting.reads(), [NOW]);
 
     let mut seqs = Vec::new();
@@ -223,7 +221,7 @@ async fn a_burst_of_commits_wakes_a_stream_at_most_once_per_100ms() {
         assert_eq!(field(&frame, "id"), Some(cursor(*seq).as_str()), "{frame}");
         assert_eq!(field(&frame, "event"), Some("event"));
     }
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     assert_eq!(
         counting.reads(),
         [NOW, at_ms(100)],
@@ -238,7 +236,7 @@ async fn a_burst_of_commits_wakes_a_stream_at_most_once_per_100ms() {
     h.clock.advance(MILLI);
     let frame = frames.next().await.unwrap().unwrap();
     assert_eq!(field(&frame, "id"), Some(cursor(late).as_str()));
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     assert_eq!(counting.reads(), [NOW, at_ms(100), at_ms(200)]);
 }
 
@@ -248,7 +246,7 @@ async fn keepalives_come_after_15_quiet_seconds_and_carry_the_cursor() {
     let key = h.reader_key().await.unwrap();
     let before = h.event("app.deploy", BatchLane::Facts).await.unwrap();
     let (_, mut frames) = open(&h, "/v1/stream", &key, None).await.unwrap();
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_millis(14_999));
     assert!(
         frames.is_quiet().await,
@@ -257,18 +255,18 @@ async fn keepalives_come_after_15_quiet_seconds_and_carry_the_cursor() {
     h.clock.advance(MILLI);
     let keepalive = frames.next().await.unwrap().unwrap();
     assert_eq!(keepalive, format!(": keepalive\nid: {}", cursor(before)));
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_secs(15));
     assert_eq!(frames.next().await.unwrap().unwrap(), keepalive);
 
     // A row resets the quiet time, and later keepalives carry its cursor. The last read was
     // long ago, so the commit is read at once.
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_secs(5));
     let row = h.event("app.deploy", BatchLane::Control).await.unwrap();
     let frame = frames.next().await.unwrap().unwrap();
     assert_eq!(field(&frame, "id"), Some(cursor(row).as_str()));
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_millis(14_999));
     assert!(frames.is_quiet().await);
     h.clock.advance(MILLI);
@@ -430,7 +428,7 @@ async fn filters_select_rows_of_each_topic() {
     assert_eq!(ids, [cursor(wanted_event), cursor(wanted_alert.seq)]);
     assert!(frames.is_quiet().await);
     // The quiet stream's keepalive moves its cursor past the rows it filtered out.
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_secs(15));
     let keepalive = frames.next().await.unwrap().unwrap();
     let high = *h.reader.commits().borrow();
@@ -475,7 +473,7 @@ async fn reads_report_a_gap_once_and_still_return_every_retained_row() {
             .collect::<Vec<_>>()
     };
     let events_gap = |at: Seq| Gap {
-        cursor: StreamCursor::knowing(at, e2),
+        cursor: StreamCursor::after(at).knowing(StreamTopic::Events, e2),
         topics: vec![StreamTopic::Events],
         pruned_through: e2,
     };
@@ -485,7 +483,10 @@ async fn reads_report_a_gap_once_and_still_return_every_retained_row() {
     let page = read(h.tenant, Topics::Both, StreamCursor::START).await;
     assert_eq!(page.gap, Some(events_gap(Seq::ZERO)));
     assert_eq!(seqs(&page), [a1, a2, e3]);
-    assert_eq!(page.rows[0].cursor, StreamCursor::knowing(a1, e2));
+    assert_eq!(
+        page.rows[0].cursor,
+        StreamCursor::after(a1).knowing(StreamTopic::Events, e2)
+    );
     assert_eq!(page.rows[1].cursor, StreamCursor::after(a2));
     assert_eq!(page.next, StreamCursor::after(e3));
     let page = read(h.tenant, Topics::Events, StreamCursor::START).await;
@@ -499,9 +500,19 @@ async fn reads_report_a_gap_once_and_still_return_every_retained_row() {
     assert_eq!((seqs(&page), page.gap), (vec![e3], None));
 
     // A cursor that knows of the mark hears of it no more; a plain one below it does.
-    let page = read(h.tenant, Topics::Both, StreamCursor::knowing(Seq::ZERO, e2)).await;
+    let page = read(
+        h.tenant,
+        Topics::Both,
+        StreamCursor::START.knowing(StreamTopic::Events, e2),
+    )
+    .await;
     assert_eq!((seqs(&page), page.gap), (vec![a1, a2, e3], None));
-    let page = read(h.tenant, Topics::Both, StreamCursor::knowing(a1, e2)).await;
+    let page = read(
+        h.tenant,
+        Topics::Both,
+        StreamCursor::after(a1).knowing(StreamTopic::Events, e2),
+    )
+    .await;
     assert_eq!((seqs(&page), page.gap), (vec![a2, e3], None));
     let page = read(h.tenant, Topics::Both, StreamCursor::after(a1)).await;
     assert_eq!(
@@ -512,9 +523,16 @@ async fn reads_report_a_gap_once_and_still_return_every_retained_row() {
     // A later prune of the alerts is news even to a cursor that knows of the events' mark, and
     // the highest mark is the one the cursors carry on.
     h.prune(h.tenant, StreamTopic::Alerts, a2).await.unwrap();
-    let page = read(h.tenant, Topics::Both, StreamCursor::knowing(a1, e2)).await;
+    let page = read(
+        h.tenant,
+        Topics::Both,
+        StreamCursor::after(a1).knowing(StreamTopic::Events, e2),
+    )
+    .await;
     let alerts_gap = Gap {
-        cursor: StreamCursor::knowing(a1, a2),
+        cursor: StreamCursor::after(a1)
+            .knowing(StreamTopic::Events, e2)
+            .knowing(StreamTopic::Alerts, a2),
         topics: vec![StreamTopic::Alerts],
         pruned_through: a2,
     };
@@ -531,32 +549,58 @@ async fn reads_report_a_gap_once_and_still_return_every_retained_row() {
 #[test]
 fn cursors_have_one_text_form() {
     let seq = |n: i64| Seq::new(n).unwrap();
+    let marked = |at: i64, alerts: i64, events: i64| {
+        StreamCursor::after(seq(at))
+            .knowing(StreamTopic::Alerts, seq(alerts))
+            .knowing(StreamTopic::Events, seq(events))
+    };
     for (cursor, text) in [
         (StreamCursor::START, "c1_0000000000000000"),
         (StreamCursor::after(seq(255)), "c1_00000000000000ff"),
-        (StreamCursor::knowing(seq(5), seq(3)), "c1_0000000000000005"),
-        (StreamCursor::knowing(seq(5), seq(5)), "c1_0000000000000005"),
+        (marked(5, 3, 5), "c1_0000000000000005"),
         (
-            StreamCursor::knowing(seq(5), seq(9)),
-            "c2_00000000000000050000000000000009",
+            marked(5, 9, 0),
+            "c2_000000000000000500000000000000090000000000000000",
+        ),
+        (
+            marked(5, 0, 7),
+            "c2_000000000000000500000000000000000000000000000007",
+        ),
+        (
+            marked(5, 9, 7),
+            "c2_000000000000000500000000000000090000000000000007",
         ),
     ] {
         assert_eq!(cursor.to_string(), text);
         assert_eq!(text.parse::<StreamCursor>(), Ok(cursor), "{text}");
     }
-    assert_eq!(StreamCursor::knowing(seq(5), seq(9)).known_pruned(), seq(9));
-    assert_eq!(StreamCursor::knowing(seq(5), seq(3)).known_pruned(), seq(5));
+    // A mark at or below the seq is forgotten as the cursor moves past it.
+    assert_eq!(marked(5, 9, 7).at(seq(8)), marked(8, 9, 0));
+    assert_eq!(marked(5, 9, 7).at(seq(9)), StreamCursor::after(seq(9)));
+    assert_eq!(marked(5, 9, 7).known_pruned(StreamTopic::Alerts), seq(9));
+    assert_eq!(marked(5, 9, 7).known_pruned(StreamTopic::Events), seq(7));
+    assert_eq!(marked(5, 0, 7).known_pruned(StreamTopic::Alerts), seq(5));
+    let too_long = format!("c2_{}", "1".repeat(10_000));
     for bad in [
         "",
         "c2_",
-        "c2_0000000000000005000000000000000",
-        "c2_000000000000000500000000000000090",
-        "c2_00000000000000090000000000000005",
-        "c2_00000000000000050000000000000005",
-        "c2_0000000000000005000000000000000A",
-        "c2_8000000000000000ffffffffffffffff",
+        // One digit short and one too many.
+        "c2_00000000000000050000000000000009000000000000000",
+        "c2_0000000000000005000000000000000900000000000000070",
+        // The round-1 form, with one mark.
+        "c2_00000000000000050000000000000009",
+        // No mark above the seq, or a mark at or below it that is not 0.
+        "c2_000000000000000500000000000000000000000000000000",
+        "c2_000000000000000500000000000000030000000000000009",
+        "c2_000000000000000500000000000000050000000000000009",
+        // Uppercase, a sign, and numbers past i64.
+        "c2_00000000000000050000000000000009000000000000000A",
+        "c2_+000000000000005000000000000000900000000000000007",
+        "c2_8000000000000000ffffffffffffffffffffffffffffffff",
+        "c2_0000000000000005ffffffffffffffff0000000000000000",
         "c3_0000000000000005",
         "c1_000000000000000",
+        too_long.as_str(),
     ] {
         assert!(bad.parse::<StreamCursor>().is_err(), "{bad:?}");
     }
@@ -984,7 +1028,7 @@ async fn a_stream_ends_when_the_writer_stops() {
     let h = Harness::new().await.unwrap();
     let key = h.reader_key().await.unwrap();
     let (_, mut frames) = open(&h, "/v1/stream", &key, None).await.unwrap();
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.store.close().await.unwrap();
     assert_eq!(frames.next().await.unwrap(), None);
 }
@@ -1101,7 +1145,7 @@ async fn a_slow_client_gets_an_aborted_body_not_its_buffered_frames() {
     let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
         .await
         .unwrap();
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_millis(29_999));
     assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
     h.clock.advance(MILLI);
@@ -1125,11 +1169,11 @@ async fn the_30_seconds_count_from_when_the_buffer_filled() {
     let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
         .await
         .unwrap();
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_secs(15));
     // The keepalive is due: the stream tries to buffer it and waits for room.
     settle().await;
-    h.clock.wait_for_sleepers(1).await;
+    h.parked().await;
     h.clock.advance(Duration::from_millis(14_999));
     settle().await;
     assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
@@ -1163,9 +1207,7 @@ async fn a_client_reading_nothing_is_cut_off_over_tcp() {
     .await
     .unwrap();
     assert_eq!(client.status(), 200);
-    timeout(PATIENCE, h.clock.wait_for_sleepers(1))
-        .await
-        .unwrap();
+    h.parked().await;
     h.clock.advance(Duration::from_millis(29_999));
     assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
     h.clock.advance(MILLI);
@@ -1259,20 +1301,19 @@ async fn a_dropped_client_stops_a_filtered_catch_up() {
 
 #[tokio::test]
 async fn a_key_has_at_most_8_streams_at_once() {
-    // Item 5: the ninth stream of a key is refused, another key is not, and a slot frees when
-    // its stream's body goes. A router without the limiter admits every stream.
+    // Review round 1 item 5, round 2 item 3: the ordinary router refuses the ninth stream of a
+    // key, not another key's, and a slot frees when its stream's body goes.
     let h = Harness::new().await.unwrap();
-    let limiter = Arc::new(StreamLimiter::new());
-    let app = server::app(h.ctx.clone()).layer(Extension(Arc::clone(&limiter)));
     let first = h.reader_key().await.unwrap();
     let second = h.reader_key().await.unwrap();
     let mut open_streams = Vec::new();
     for _ in 0..8 {
-        let (status, frames) = open_on(&app, "/v1/stream", &first, None).await.unwrap();
+        let (status, frames) = open(&h, "/v1/stream", &first, None).await.unwrap();
         assert_eq!(status, StatusCode::OK);
         open_streams.push(frames);
     }
-    let ninth = app
+    let ninth = h
+        .app
         .clone()
         .oneshot(
             Request::builder()
@@ -1290,21 +1331,120 @@ async fn a_key_has_at_most_8_streams_at_once() {
         .unwrap();
     let problem: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(problem["type"], "/rate-limited");
-    let (status, _other) = open_on(&app, "/v1/stream", &second, None).await.unwrap();
+    let (status, _other) = open(&h, "/v1/stream", &second, None).await.unwrap();
     assert_eq!(status, StatusCode::OK, "another key has slots of its own");
     open_streams.pop();
-    let (status, _reused) = open_on(&app, "/v1/stream", &first, None).await.unwrap();
+    let (status, _reused) = open(&h, "/v1/stream", &first, None).await.unwrap();
     assert_eq!(
         status,
         StatusCode::OK,
         "a closed stream's slot is free again"
     );
-    let (status, _) = open_on(&app, "/v1/stream", &first, None).await.unwrap();
+    let (status, _) = open(&h, "/v1/stream", &first, None).await.unwrap();
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    // Without the limiter, as in routers built without it, nothing is refused.
-    for _ in 0..9 {
-        let (status, frames) = open(&h, "/v1/stream", &first, None).await.unwrap();
-        assert_eq!(status, StatusCode::OK);
-        open_streams.push(frames);
-    }
+}
+
+#[tokio::test]
+async fn a_lower_mark_of_the_other_topic_is_still_reported() {
+    // Review round 2 item 1: e1=1, a1=2, a2=3, e2=4, e3=5; the events are pruned through 4 and
+    // a page of one row reports it; then the alerts are pruned through 3, which still passes
+    // the next cursor (after a1) and must be reported too.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    let rule = RuleId::new(NOW);
+    let e1 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    let a1 = h.fire(rule, BatchLane::Facts).await.unwrap().seq;
+    let a2 = h.fire(rule, BatchLane::Facts).await.unwrap().seq;
+    let e2 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    let e3 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    assert_eq!(
+        [e1, a1, a2, e2, e3].map(Seq::get),
+        [1, 2, 3, 4, 5],
+        "the judge's sequence"
+    );
+    h.prune(h.tenant, StreamTopic::Events, e2).await.unwrap();
+    let both = query(Topics::Both);
+    let first = h
+        .reader
+        .read(h.tenant, &both, &StreamCursor::START, limit(1))
+        .await
+        .unwrap();
+    let gap = first.gap.clone().unwrap();
+    assert_eq!(
+        (gap.topics, gap.pruned_through),
+        (vec![StreamTopic::Events], e2)
+    );
+    assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.rows[0].row.seq(), a1);
+
+    h.prune(h.tenant, StreamTopic::Alerts, a2).await.unwrap();
+    let second = h
+        .reader
+        .read(h.tenant, &both, &first.next, limit(1))
+        .await
+        .unwrap();
+    let gap = second.gap.clone().expect("the alerts' prune is news");
+    assert_eq!(
+        (gap.topics, gap.pruned_through),
+        (vec![StreamTopic::Alerts], a2)
+    );
+    let third = h
+        .reader
+        .read(h.tenant, &both, &second.next, limit(10))
+        .await
+        .unwrap();
+    assert_eq!(third.gap, None, "both prunes are known now");
+
+    // Through the stream, resuming from the first page's cursor.
+    let resume = first.next.to_string();
+    let (_, mut frames) = open(&h, "/v1/stream", &key, Some(&resume)).await.unwrap();
+    let frame = frames.next().await.unwrap().unwrap();
+    assert_eq!(field(&frame, "event"), Some("gap"), "{frame}");
+    let data: Value = serde_json::from_str(field(&frame, "data").unwrap()).unwrap();
+    assert_eq!(data["topics"], json!(["alerts"]));
+}
+
+#[tokio::test]
+async fn catch_up_keeps_alive_and_notices_a_departed_client_while_a_read_is_pending() {
+    // Review round 2 item 4: the first page read never finishes; the stream still sends its
+    // keepalive after 15 s, and ends when the client goes, without the read.
+    let mut gated = None;
+    let h = Harness::with_reader(|store, _| {
+        let commits = store.writer().high_water();
+        let reader = Arc::new(Gated {
+            inner: CommittedReader::new(store, commits),
+            permits: Semaphore::new(0),
+            started: AtomicUsize::new(0),
+            commits: watch::Sender::new(Seq::ZERO),
+        });
+        gated = Some(Arc::clone(&reader));
+        reader
+    })
+    .await
+    .unwrap();
+    let gated = gated.unwrap();
+    let key = h.reader_key().await.unwrap();
+    let (status, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    timeout(PATIENCE, async {
+        while gated.started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(PATIENCE, h.clock.wait_for_sleepers(1))
+        .await
+        .expect("a keepalive is due while the read waits");
+    h.clock.advance(Duration::from_secs(15));
+    let keepalive = frames.next().await.unwrap().unwrap();
+    assert_eq!(keepalive, ": keepalive\nid: c1_0000000000000000");
+    drop(frames);
+    timeout(PATIENCE, gated.commits.closed())
+        .await
+        .expect("the stream ended without its read");
+    assert_eq!(gated.started.load(Ordering::SeqCst), 1);
+    assert_eq!(gated.permits.available_permits(), 0, "the read never ran");
 }

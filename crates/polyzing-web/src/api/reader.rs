@@ -11,7 +11,7 @@
 //!
 //! A gap never skips a row: rows that outlived a prune (A §10.4) and the other topic's rows are
 //! read as usual, and the gap only says that rows of the named topics up to their mark may be
-//! missing. The cursor remembers the mark, so the gap is reported once.
+//! missing. The cursor remembers each topic's mark, so each prune is reported once.
 //!
 //! Frozen by U00b3: the names `StreamQuery`, `StreamCursor` and `StreamPage`, which
 //! `CommittedRead`'s signature uses.
@@ -90,16 +90,19 @@ pub struct StreamQuery {
 /// An opaque cursor: the SSE `id:`, `Last-Event-ID` and `?after=`, encoding a `seq` (A §7.6).
 /// Rows after it have a greater `seq`.
 ///
-/// It also carries the highest retention mark its holder has been told about while that mark is
-/// above its `seq`: a read reports a gap only for a mark above both, so a client paging through
-/// rows that outlived a prune (A §10.4) hears of the gap once. Its text is [`SeqCursor`]'s, `c1_` and 16 hex
-/// digits, when it carries no mark, and `c2_` and 32 lowercase hex digits (the `seq`, then the
-/// mark) when it does. One cursor has one text form.
+/// It also carries, per topic, the retention mark its holder has been told about while that
+/// mark is above its `seq`: a read reports a topic's gap only for a mark of that topic above both,
+/// so a client paging through rows that outlived a prune (A §10.4) hears of each prune once.
+/// Its text is [`SeqCursor`]'s, `c1_` and 16 hex digits, when it carries no mark, and `c2_` and
+/// 48 lowercase hex digits (the `seq`, then the alerts' and the events' marks, 0 for none) when it
+/// does. One cursor has one text form, of a fixed length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamCursor {
     seq: Seq,
-    /// The mark its holder knows of, kept only while above `seq`; [`Seq::ZERO`] otherwise.
-    pruned: Seq,
+    /// The alerts' mark its holder knows of, kept only while above `seq`; [`Seq::ZERO`] otherwise.
+    alerts: Seq,
+    /// The events' mark, as `alerts`.
+    events: Seq,
 }
 
 impl StreamCursor {
@@ -108,21 +111,31 @@ impl StreamCursor {
 
     const MARKED_PREFIX: &'static str = "c2_";
 
+    /// Hex digits of one number in the marked form.
+    const DIGITS: usize = 16;
+
     /// The cursor after `seq`.
     #[must_use]
     pub const fn after(seq: Seq) -> Self {
         Self {
             seq,
-            pruned: Seq::ZERO,
+            alerts: Seq::ZERO,
+            events: Seq::ZERO,
         }
     }
 
-    /// The cursor after `seq` whose holder knows of retention marks up to `pruned`.
+    /// The cursor after `seq` whose holder knows the marks this one knows.
     #[must_use]
-    pub fn knowing(seq: Seq, pruned: Seq) -> Self {
-        Self {
-            seq,
-            pruned: if pruned > seq { pruned } else { Seq::ZERO },
+    pub fn at(self, seq: Seq) -> Self {
+        Self::normalized(seq, self.alerts, self.events)
+    }
+
+    /// This cursor, its holder also knowing of `topic`'s mark `mark`.
+    #[must_use]
+    pub fn knowing(self, topic: StreamTopic, mark: Seq) -> Self {
+        match topic {
+            StreamTopic::Alerts => Self::normalized(self.seq, self.alerts.max(mark), self.events),
+            StreamTopic::Events => Self::normalized(self.seq, self.alerts, self.events.max(mark)),
         }
     }
 
@@ -132,27 +145,40 @@ impl StreamCursor {
         self.seq
     }
 
-    /// The highest retention mark its holder knows of, or its `seq` when that is higher: a
-    /// mark at or below it is no news.
+    /// The highest of `topic`'s marks its holder knows of, or its `seq` when that is higher: a
+    /// mark of `topic` at or below it is no news.
     #[must_use]
-    pub fn known_pruned(self) -> Seq {
-        self.seq.max(self.pruned)
+    pub fn known_pruned(self, topic: StreamTopic) -> Seq {
+        let known = match topic {
+            StreamTopic::Alerts => self.alerts,
+            StreamTopic::Events => self.events,
+        };
+        self.seq.max(known)
+    }
+
+    fn normalized(seq: Seq, alerts: Seq, events: Seq) -> Self {
+        let above = |mark: Seq| if mark > seq { mark } else { Seq::ZERO };
+        Self {
+            seq,
+            alerts: above(alerts),
+            events: above(events),
+        }
     }
 }
 
 impl fmt::Display for StreamCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.pruned > self.seq {
-            write!(
-                f,
-                "{}{:016x}{:016x}",
-                Self::MARKED_PREFIX,
-                self.seq.get(),
-                self.pruned.get()
-            )
-        } else {
-            SeqCursor::after(self.seq).fmt(f)
+        if self.alerts == Seq::ZERO && self.events == Seq::ZERO {
+            return SeqCursor::after(self.seq).fmt(f);
         }
+        write!(
+            f,
+            "{}{:016x}{:016x}{:016x}",
+            Self::MARKED_PREFIX,
+            self.seq.get(),
+            self.alerts.get(),
+            self.events.get()
+        )
     }
 }
 
@@ -165,22 +191,28 @@ impl FromStr for StreamCursor {
                 .parse()
                 .map(|cursor: SeqCursor| Self::after(cursor.seq()));
         };
-        let canonical = digits.len() == 32
+        // Length and alphabet first, so no number is parsed out of text of any other size.
+        let canonical = digits.len() == 3 * Self::DIGITS
             && digits
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        let (seq, pruned) = digits.split_at_checked(16).ok_or(BadCursor)?;
-        let number = |hex: &str| {
-            i64::from_str_radix(hex, 16)
-                .ok()
+        if !canonical {
+            return Err(BadCursor);
+        }
+        let number = |index: usize| {
+            digits
+                .get(index * Self::DIGITS..(index + 1) * Self::DIGITS)
+                .and_then(|hex| i64::from_str_radix(hex, 16).ok())
                 .and_then(Seq::new)
                 .ok_or(BadCursor)
         };
-        let (seq, pruned) = (number(seq)?, number(pruned)?);
-        if !canonical || pruned <= seq {
+        let (seq, alerts, events) = (number(0)?, number(1)?, number(2)?);
+        let cursor = Self::normalized(seq, alerts, events);
+        // One text form: every mark is above the seq or 0, and one of them is above it.
+        if cursor.alerts != alerts || cursor.events != events || cursor == Self::after(seq) {
             return Err(BadCursor);
         }
-        Ok(Self { seq, pruned })
+        Ok(cursor)
     }
 }
 
@@ -212,8 +244,8 @@ pub struct PageRow {
 /// they were read (A §7.6, §10.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gap {
-    /// The read's cursor, now knowing of these marks: a client that resumes from it is not told
-    /// of them again.
+    /// The read's cursor, now knowing of these topics' marks: a client that resumes from it is
+    /// not told of them again.
     pub cursor: StreamCursor,
     /// The topics whose marks passed the cursor.
     pub topics: Vec<StreamTopic>,
@@ -343,23 +375,25 @@ async fn read_page<S: EventStore + AlertStore>(
     let (events, transitions) = try_join(events, transitions).await?;
     // The marks are read after the rows: a prune that committed before the rows were read shows
     // in its mark, so a cursor below pruned rows is never answered as if nothing were missing.
-    let known = after.known_pruned();
     let marks = try_join_all(query.topics.list().iter().map(|&topic| async move {
         let mark = store.pruned_through(tenant, topic).await?;
-        Ok::<_, StoreError>(mark.filter(|mark| *mark > known).map(|mark| (topic, mark)))
+        let news = mark.filter(|mark| *mark > after.known_pruned(topic));
+        Ok::<_, StoreError>(news.map(|mark| (topic, mark)))
     }))
     .await?;
     let passed: Vec<(StreamTopic, Seq)> = marks.into_iter().flatten().collect();
+    let known = passed
+        .iter()
+        .fold(after, |cursor, (topic, mark)| cursor.knowing(*topic, *mark));
     let gap = passed
         .iter()
         .map(|(_, mark)| *mark)
         .max()
         .map(|pruned_through| Gap {
-            cursor: StreamCursor::knowing(from, pruned_through),
+            cursor: known,
             topics: passed.iter().map(|(topic, _)| *topic).collect(),
             pruned_through,
         });
-    let pruned = gap.as_ref().map_or(known, |gap| gap.pruned_through);
     let mut page = merge(
         after,
         high,
@@ -367,14 +401,14 @@ async fn read_page<S: EventStore + AlertStore>(
         events,
         transitions,
         query.min_severity,
-        pruned,
+        known,
     );
     page.gap = gap;
     Ok(page)
 }
 
 /// Merges two topics' reads into one page, following the high-water rule of the module doc;
-/// `pruned` is the retention mark the page's cursors carry.
+/// the page's cursors carry the marks `known` knows of.
 fn merge(
     after: StreamCursor,
     high: Seq,
@@ -382,7 +416,7 @@ fn merge(
     events: Vec<StoredEvent>,
     transitions: Vec<TransitionRow>,
     min_severity: Option<Severity>,
-    pruned: Seq,
+    known: StreamCursor,
 ) -> StreamPage {
     let cap = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     let full_last = |len: usize, last: Option<Seq>| last.filter(|_| len >= cap);
@@ -410,11 +444,11 @@ fn merge(
         _ => boundary.max(after.seq()),
     };
     StreamPage {
-        next: StreamCursor::knowing(next, pruned),
+        next: known.at(next),
         rows: rows
             .into_iter()
             .map(|row| PageRow {
-                cursor: StreamCursor::knowing(row.seq(), pruned),
+                cursor: known.at(row.seq()),
                 row,
             })
             .collect(),

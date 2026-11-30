@@ -1,9 +1,10 @@
 //! `GET /v1/events`: pull the tenant's connector and system events after a cursor (A §8.1).
 //!
 //! The body is `{"events": [EventPayload...], "next", "more", "gap"}`: page with `next` as
-//! `?after=` while `more` is set. Without `after` the pull starts at the oldest retained event;
-//! with a cursor below the topic's retention mark it answers `gap: true`, no events, and the
-//! restart cursor as `next` (A §7.6).
+//! `?after=` while `more` is set. Without `after` the pull starts at the oldest retained event and
+//! reports no gap. A cursor below the topic's retention mark gets `gap: true`, and the page still
+//! holds every event that outlived the prune (A §7.6, §10.4); its `next` remembers the prune, so
+//! the gap is reported once.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 

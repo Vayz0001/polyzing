@@ -7,8 +7,9 @@
 use std::error::Error;
 use std::future::ready;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -37,7 +38,7 @@ use polyzing_store::auth::{
     ApiKeyStore, ApiScope, ApiScopes, KeyGrant, NewApiKey, NewSource, SourceName, SourceStore,
 };
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
-use polyzing_store::error::StoreError;
+use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{EventOrigin, NewEvent, StreamTopic};
 use polyzing_store::outbox::NewDelivery;
 use polyzing_store::rules::RuleStore;
@@ -46,11 +47,12 @@ use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
-use polyzing_web::api::reader::CommittedReader;
+use polyzing_web::api::reader::{CommittedReader, StreamCursor, StreamPage, StreamQuery};
 use polyzing_web::ctx::{AppCtx, CommittedRead};
 use polyzing_web::server;
 use secrecy::SecretBox;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tower::ServiceExt as _;
 
 use crate::support;
@@ -120,10 +122,48 @@ pub(crate) struct Harness {
     pub(crate) other: TenantId,
     pub(crate) engine: Arc<RecordingEngine>,
     pub(crate) reader: Arc<dyn CommittedRead>,
-    /// The state `app` was built from, for tests that add layers.
-    pub(crate) ctx: AppCtx<SqliteStore>,
+    /// The reader the app uses, counting the reads in flight.
+    tracked: Arc<Tracked>,
     pepper: Arc<SecretBox<[u8; 32]>>,
     _dir: TempDir,
+}
+
+/// Wraps the app's reader and counts the reads in flight, so a test can tell a stream that is
+/// parked on the clock from one whose read is still running (a read must not see the clock jump
+/// past its 2 s limit).
+pub(crate) struct Tracked {
+    inner: Arc<dyn CommittedRead>,
+    in_flight: AtomicUsize,
+}
+
+/// Counts one read in flight until dropped, whether the read finished or was abandoned.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CommittedRead for Tracked {
+    fn commits(&self) -> watch::Receiver<Seq> {
+        self.inner.commits()
+    }
+
+    fn read<'a>(
+        &'a self,
+        tenant: TenantId,
+        query: &'a StreamQuery,
+        after: &'a StreamCursor,
+        limit: NonZeroU32,
+    ) -> BoxFuture<'a, StoreResult<StreamPage>> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let counted = InFlight(&self.in_flight);
+        Box::pin(async move {
+            let _counted = counted;
+            self.inner.read(tenant, query, after, limit).await
+        })
+    }
 }
 
 /// An answer read whole.
@@ -173,7 +213,11 @@ impl Harness {
         );
         let tenant = store.ensure_default_tenant(NOW).await?;
         let other = store.create_tenant(&TenantSlug::new("other")?, NOW).await?;
-        let reader = wrap(Arc::clone(&store), &clock);
+        let tracked = Arc::new(Tracked {
+            inner: wrap(Arc::clone(&store), &clock),
+            in_flight: AtomicUsize::new(0),
+        });
+        let reader: Arc<dyn CommittedRead> = tracked.clone();
         let engine = Arc::new(RecordingEngine::default());
         let control: Arc<dyn EngineControl> = engine.clone();
         let pepper = Arc::new(SecretBox::new(Box::new([9; 32])));
@@ -198,17 +242,35 @@ impl Harness {
             metrics: base.metrics,
         };
         Ok(Self {
-            app: server::app(ctx.clone()),
-            ctx,
+            app: server::app(ctx),
             store,
             clock,
             tenant,
             other,
             engine,
             reader,
+            tracked,
             pepper,
             _dir: dir,
         })
+    }
+
+    /// Waits until every stream is parked on the clock: no read in flight and a sleeper waiting.
+    /// Only then may a test move the clock by more than a read's 2 s limit.
+    pub(crate) async fn parked(&self) {
+        let parked = async {
+            while self.tracked.in_flight.load(Ordering::SeqCst) > 0
+                || self.clock.pending_sleepers() == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), parked)
+            .await
+            .is_err()
+        {
+            unreachable!("no stream parked within 10 s");
+        }
     }
 
     /// A new key of `tenant` with `scopes`, as the text a client sends.
@@ -526,12 +588,12 @@ fn transition(
     }
 }
 
-/// The `seq` a cursor text names, for comparisons: `c1_` and 16 hex digits, or `c2_` and 32 whose
+/// The `seq` a cursor text names, for comparisons: `c1_` and 16 hex digits, or `c2_` and 48 whose
 /// first 16 are the `seq`.
 pub(crate) fn cursor_seq(cursor: &str) -> TestResult<i64> {
     let digits = match (cursor.strip_prefix("c1_"), cursor.strip_prefix("c2_")) {
         (Some(digits), _) if digits.len() == 16 => digits,
-        (_, Some(digits)) if digits.len() == 32 => digits.get(..16).ok_or("short")?,
+        (_, Some(digits)) if digits.len() == 48 => digits.get(..16).ok_or("short")?,
         _ => return Err(format!("not a cursor: {cursor}").into()),
     };
     Ok(i64::from_str_radix(digits, 16)?)
