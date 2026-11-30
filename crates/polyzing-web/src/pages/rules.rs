@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::future::join_all;
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::entitlements::LimitExceeded;
 use polyzing_core::ids::{ConfigRevision, RuleId, TenantId};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::summary::summary;
@@ -109,6 +110,56 @@ impl SnoozeFor {
 #[serde(deny_unknown_fields)]
 struct SnoozeForm {
     duration: String,
+}
+
+/// A form that takes no fields: any field sent is refused, as on every page form.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NoFields {}
+
+/// 400 for a form body that does not read: unknown or missing fields.
+pub(super) fn unreadable_form() -> Stop {
+    Stop::from(about_blank(
+        StatusCode::BAD_REQUEST,
+        Some("The form could not be read."),
+    ))
+}
+
+/// What a plan limit refused, for a notice.
+pub(super) fn limit_text(exceeded: LimitExceeded) -> String {
+    format!(
+        "The plan allows at most {} ({:?}).",
+        exceeded.max, exceeded.kind
+    )
+}
+
+/// The message for a store refusal the person can act on, which a page shows as a notice with
+/// status 200: htmx does not swap 4xx or 5xx answers, so a problem status would show nothing.
+/// Other failures (not found, a broken store) keep their problem status.
+pub(super) fn refusal_text(error: &StoreError) -> Option<String> {
+    match error {
+        StoreError::Conflict => {
+            Some("Another change got in first. Reload and try again.".to_owned())
+        }
+        StoreError::Limit(exceeded) => Some(limit_text(*exceeded)),
+        StoreError::Saturated | StoreError::Closed | StoreError::TimedOut => {
+            Some("PolyZing is busy right now. Try again in a moment.".to_owned())
+        }
+        StoreError::NotFound | StoreError::Fatal(_) | StoreError::Backend(_) => None,
+    }
+}
+
+/// The rules page showing `error` as a notice when it is a refusal, else its problem status.
+async fn refused<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    csrf: String,
+    error: StoreError,
+) -> PageReply {
+    match refusal_text(&error) {
+        Some(text) => render(ctx, tenant, csrf, Some(Notice::error(text))).await,
+        None => Err(store_failure(error)),
+    }
 }
 
 /// A message above the list.
@@ -259,12 +310,7 @@ async fn snooze<S: WebStore>(
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let rule = rule_of(&ctx, tenant, &id).await?;
-    let axum::Form(input) = form.map_err(|_| {
-        Stop::from(about_blank(
-            StatusCode::BAD_REQUEST,
-            Some("The form could not be read."),
-        ))
-    })?;
+    let axum::Form(input) = form.map_err(|_| unreadable_form())?;
     let Some(length) = SnoozeFor::parse(&input.duration) else {
         let notice = Notice::error(
             "Choose how long to snooze: 1 hour, 4 hours, 24 hours, 7 days or forever.",
@@ -278,28 +324,63 @@ async fn snooze<S: WebStore>(
         spare_at: SNOOZE_SPARE_AT,
         expires_at: length.ends(now),
     };
-    // Replacing a snooze is two writes (create the new mute, delete the old ones): the store has
-    // no call that does both. The new mute goes first, so a crash between them leaves both
-    // snoozes in force until the old ones expire or the person unsnoozes, never none.
-    let earlier = snoozes_of(&ctx, tenant, rule.id, now).await?;
-    let (_, mut revision) = ctx
-        .store
-        .create_mute(tenant, &mute, now)
-        .await
-        .map_err(store_failure)?;
-    for old in earlier {
-        revision = ctx
-            .store
-            .delete_mute(tenant, old.id, now)
-            .await
-            .map_err(store_failure)?;
+    // Replacing a snooze is several writes (create the new mute, delete the old ones): the store
+    // has no call that does it atomically. The new mute goes first, so a crash between the
+    // writes leaves both snoozes in force until the old one expires or the person unsnoozes,
+    // never none. Two requests at once each create a mute; then each re-reads the rule's snoozes
+    // and keeps only the newest (by creation time, then id), so both converge on the same one.
+    let (created, mut revision) = match ctx.store.create_mute(tenant, &mute, now).await {
+        Ok(created) => created,
+        Err(error) => return refused(&ctx, tenant, csrf, error).await,
+    };
+    let mut kept = (created, mute.expires_at);
+    let mut removal_failed = false;
+    match ctx.store.mutes(tenant, now).await {
+        Ok(all) => {
+            let mut snoozes: Vec<_> = all
+                .into_iter()
+                .filter(|mute| is_snooze_of(mute, rule.id))
+                .collect();
+            snoozes.sort_by_key(|mute| (mute.created_at.as_millis(), mute.id.to_string()));
+            if let Some(newest) = snoozes.pop() {
+                kept = (newest.id, newest.body.expires_at);
+            }
+            for old in snoozes {
+                match ctx.store.delete_mute(tenant, old.id, now).await {
+                    Ok(latest) => revision = latest,
+                    // Another request already removed it.
+                    Err(StoreError::NotFound) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "rules page: an older snooze was not removed");
+                        removal_failed = true;
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "rules page: snoozes could not be re-read");
+            removal_failed = true;
+        }
     }
+    // The saved change is activated whatever happened to the older snoozes.
     let applied = apply(&ctx, tenant, revision).await;
-    let until = mute.expires_at.map_or_else(
+    let name = &rule.current.body.name;
+    let until = kept.1.map_or_else(
         || "forever".to_owned(),
         |at| format!("until {}", time_text(at)),
     );
-    let notice = applied.notice(format!("Snoozed {} {until}.", rule.current.body.name));
+    let notice = if removal_failed {
+        Notice::error(format!(
+            "The snooze was saved, but an older snooze of {name} could not be removed, so the \
+             longer one may still apply. Try again."
+        ))
+    } else if kept.0 == created {
+        applied.notice(format!("Snoozed {name} {until}."))
+    } else {
+        applied.notice(format!(
+            "Another snooze of {name} made at the same moment replaced this one: snoozed {until}."
+        ))
+    };
     render(&ctx, tenant, csrf, Some(notice)).await
 }
 
@@ -308,19 +389,20 @@ async fn unsnooze<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
     Path(id): Path<String>,
+    form: Result<axum::Form<NoFields>, axum::extract::rejection::FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let rule = rule_of(&ctx, tenant, &id).await?;
+    let axum::Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let now = ctx.clock.now();
     let mut revision = None;
     for old in snoozes_of(&ctx, tenant, rule.id, now).await? {
-        revision = Some(
-            ctx.store
-                .delete_mute(tenant, old.id, now)
-                .await
-                .map_err(store_failure)?,
-        );
+        match ctx.store.delete_mute(tenant, old.id, now).await {
+            Ok(latest) => revision = Some(latest),
+            Err(StoreError::NotFound) => {}
+            Err(error) => return refused(&ctx, tenant, csrf, error).await,
+        }
     }
     let notice = match revision {
         Some(revision) => apply(&ctx, tenant, revision)
@@ -448,5 +530,37 @@ fn row(
         built_in: rule.built_in,
         counts,
         snoozed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::entitlements::LimitKind;
+
+    use super::*;
+
+    #[test]
+    fn refusals_a_person_can_act_on_are_notices_and_the_rest_keep_their_status() {
+        let limit = StoreError::Limit(LimitExceeded {
+            kind: LimitKind::Wallets,
+            max: 3,
+        });
+        for error in [
+            StoreError::Conflict,
+            limit,
+            StoreError::Saturated,
+            StoreError::Closed,
+            StoreError::TimedOut,
+        ] {
+            assert!(refusal_text(&error).is_some(), "{error:?}");
+        }
+        assert!(
+            refusal_text(&StoreError::Limit(LimitExceeded {
+                kind: LimitKind::Wallets,
+                max: 3
+            }))
+            .is_some_and(|text| text.contains('3'))
+        );
+        assert_eq!(refusal_text(&StoreError::NotFound), None);
     }
 }

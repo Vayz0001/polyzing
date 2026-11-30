@@ -18,7 +18,6 @@ use axum::http::header::HeaderName;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::future::join_all;
-use polyzing_core::entitlements::LimitExceeded;
 use polyzing_core::ids::{ListId, TenantId};
 use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember, ListName, MemberLabel};
 use polyzing_core::rules::compile::MAX_LIST_VALUES;
@@ -29,7 +28,10 @@ use serde::Deserialize;
 use url::Url;
 
 use super::login::page;
-use super::rules::{Notice, PageReply, Stop, apply, page_csrf, store_failure};
+use super::rules::{
+    Applied, NoFields, Notice, PageReply, Stop, apply, limit_text, page_csrf, refusal_text,
+    store_failure, unreadable_form,
+};
 use crate::api::lists::parse_item as api_parse_item;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
@@ -430,15 +432,8 @@ fn kind_named(text: &str) -> Option<ListKind> {
     .find(|kind| kind.as_str() == text)
 }
 
-fn limit_text(exceeded: LimitExceeded) -> String {
-    format!(
-        "The plan allows at most {} ({:?}).",
-        exceeded.max, exceeded.kind
-    )
-}
-
 fn bad_form() -> Stop {
-    about_blank(StatusCode::BAD_REQUEST, Some("The form could not be read.")).into()
+    unreadable_form()
 }
 
 /// `POST /lists`: creates the list with the pasted members, or answers with every line that
@@ -486,11 +481,11 @@ async fn create<S: WebStore>(
     // fill or delete; a failed add is undone below.
     let now = ctx.clock.now();
     let body = ListBody { name, kind };
-    let (id, mut revision) = ctx
-        .store
-        .create_list(tenant, &body, now)
-        .await
-        .map_err(store_failure)?;
+    let created = ctx.store.create_list(tenant, &body, now).await;
+    let (id, mut revision) = match created {
+        Ok(created) => created,
+        Err(error) => return create_refused(&ctx, tenant, csrf, input, error).await,
+    };
     if !members.is_empty() {
         let limits = ctx.entitlements.limits(tenant);
         match ctx
@@ -522,12 +517,46 @@ async fn create<S: WebStore>(
                     .delete_list(tenant, id, now)
                     .await
                     .map_err(store_failure)?;
-                return Err(store_failure(error));
+                return create_refused(&ctx, tenant, csrf, input, error).await;
             }
         }
     }
-    apply(&ctx, tenant, revision).await;
-    Ok(redirect(&format!("/lists/{id}")))
+    match apply(&ctx, tenant, revision).await {
+        Applied::Active => Ok(redirect(&format!("/lists/{id}"))),
+        applied => {
+            // A redirect would drop what is true: the list exists but is not in effect.
+            let list = stored_list(&ctx, tenant, &id.to_string()).await?;
+            let notice = applied.notice("");
+            Ok(detail_page(
+                csrf,
+                &list,
+                String::new(),
+                Vec::new(),
+                Some(notice),
+            ))
+        }
+    }
+}
+
+/// The create form again for a store refusal, or its problem status when it is not one a person
+/// can act on.
+async fn create_refused<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    csrf: String,
+    input: CreateIn,
+    error: StoreError,
+) -> PageReply {
+    let Some(text) = refusal_text(&error) else {
+        return Err(store_failure(error));
+    };
+    let form = CreateForm {
+        name: input.name,
+        kind: input.kind,
+        paste: input.paste,
+        errors: Vec::new(),
+    };
+    index_page(ctx, tenant, csrf, form, Some(Notice::error(text))).await
 }
 
 /// An htmx redirect: the browser loads `to` as a page.
@@ -577,21 +606,31 @@ async fn add<S: WebStore>(
         .await;
     let revision = match added {
         Ok(revision) => revision,
-        Err(StoreError::Limit(exceeded)) => {
-            let notice = Notice::error(limit_text(exceeded));
-            return Ok(detail_page(
-                csrf,
-                &list,
-                input.paste,
-                Vec::new(),
-                Some(notice),
-            ));
-        }
-        Err(error) => return Err(store_failure(error)),
+        Err(error) => match refusal_text(&error) {
+            Some(text) => {
+                let notice = Notice::error(text);
+                return Ok(detail_page(
+                    csrf,
+                    &list,
+                    input.paste,
+                    Vec::new(),
+                    Some(notice),
+                ));
+            }
+            None => return Err(store_failure(error)),
+        },
     };
     let applied = apply(&ctx, tenant, revision).await;
-    let list = stored_list(&ctx, tenant, &id).await?;
-    let notice = applied.notice(format!("Added {} member(s).", members.len()));
+    let after = stored_list(&ctx, tenant, &id).await?;
+    // Pasted members already on the list add no row; count what is new.
+    let new = after.members.len().saturating_sub(list.members.len());
+    let done = if new == 0 {
+        "Nothing new: those members were already on the list.".to_owned()
+    } else {
+        format!("Added {new} new member(s).")
+    };
+    let list = after;
+    let notice = applied.notice(done);
     Ok(detail_page(
         csrf,
         &list,
@@ -620,11 +659,26 @@ async fn remove<S: WebStore>(
     let Form(input) = form.map_err(|_| bad_form())?;
     let item = parse_item(list.body.kind, input.member.trim()).map_err(|_| bad_form())?;
     let member = ListMember { item, label: None };
-    let revision = ctx
+    let removed = ctx
         .store
         .remove_members(tenant, list.id, &[member], ctx.clock.now())
-        .await
-        .map_err(store_failure)?;
+        .await;
+    let revision = match removed {
+        Ok(revision) => revision,
+        Err(error) => match refusal_text(&error) {
+            Some(text) => {
+                let notice = Notice::error(text);
+                return Ok(detail_page(
+                    csrf,
+                    &list,
+                    String::new(),
+                    Vec::new(),
+                    Some(notice),
+                ));
+            }
+            None => return Err(store_failure(error)),
+        },
+    };
     let applied = apply(&ctx, tenant, revision).await;
     let list = stored_list(&ctx, tenant, &id).await?;
     Ok(detail_page(
@@ -641,19 +695,24 @@ async fn delete<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let list = stored_list(&ctx, tenant, &id).await?;
+    let Form(NoFields {}) = form.map_err(|_| bad_form())?;
     match ctx
         .store
         .delete_list(tenant, list.id, ctx.clock.now())
         .await
     {
-        Ok(revision) => {
-            apply(&ctx, tenant, revision).await;
-            Ok(redirect("/lists"))
-        }
+        Ok(revision) => match apply(&ctx, tenant, revision).await {
+            Applied::Active => Ok(redirect("/lists")),
+            applied => {
+                let notice = applied.notice("");
+                index_page(&ctx, tenant, csrf, CreateForm::default(), Some(notice)).await
+            }
+        },
         Err(StoreError::Conflict) => {
             let notice = Notice::error("A rule references this list; change the rule first.");
             Ok(detail_page(
@@ -664,7 +723,19 @@ async fn delete<S: WebStore>(
                 Some(notice),
             ))
         }
-        Err(error) => Err(store_failure(error)),
+        Err(error) => match refusal_text(&error) {
+            Some(text) => {
+                let notice = Notice::error(text);
+                Ok(detail_page(
+                    csrf,
+                    &list,
+                    String::new(),
+                    Vec::new(),
+                    Some(notice),
+                ))
+            }
+            None => Err(store_failure(error)),
+        },
     }
 }
 

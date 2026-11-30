@@ -156,6 +156,7 @@ struct Harness {
     app: Router,
     store: Arc<SqliteStore>,
     engine: Arc<FakeEngine>,
+    clock: ManualClock,
     tenant: TenantId,
     session: String,
     csrf: String,
@@ -207,7 +208,7 @@ async fn harness_full(
     let market_search = catalogue.unwrap_or(base.market_search);
     let ctx = AppCtx {
         store: Arc::clone(&store),
-        clock: Arc::new(clock),
+        clock: Arc::new(clock.clone()),
         entitlements: Arc::new(ConfigEntitlements::new(limits)),
         ingest: base.ingest,
         engine: Arc::clone(&engine) as Arc<dyn EngineControl>,
@@ -228,6 +229,7 @@ async fn harness_full(
         app: server::app(ctx),
         store,
         engine,
+        clock,
         tenant,
         session: String::new(),
         csrf: String::new(),
@@ -520,6 +522,8 @@ async fn a_new_snooze_replaces_the_old_one_and_forever_has_no_expiry() -> TestRe
     let id = h.rule("Checkout errors").await?;
     let path = format!("/rules/{id}/snooze");
     h.post(&path, &[("duration", "1h")]).await?;
+    // Snoozes made in one millisecond have no order; real ones are further apart.
+    h.clock.advance(std::time::Duration::from_secs(1));
     let page = h.post(&path, &[("duration", "forever")]).await?;
     assert!(page.html.contains("Snoozed forever"), "{}", page.html);
     let mutes = h.mutes().await?;
@@ -752,7 +756,7 @@ async fn members_are_added_and_removed_on_the_list_page() -> TestResult {
             &[("paste", &format!("{WALLET_B} Whale B"))],
         )
         .await?;
-    assert!(added.html.contains("Added 1 member"), "{}", added.html);
+    assert!(added.html.contains("Added 1 new member"), "{}", added.html);
     assert!(added.html.contains("Whale B"));
 
     let removed = h
@@ -1054,7 +1058,7 @@ async fn a_stopped_engine_is_reported_for_snooze_unsnooze_and_member_changes() -
         .post(&format!("{list}/members"), &[("paste", WALLET_B)])
         .await?;
     assert!(added.html.contains("did not take"), "{}", added.html);
-    assert!(!added.html.contains("Added 1 member"));
+    assert!(!added.html.contains("Added 1 new member"));
     let removed = h
         .post(&format!("{list}/members/remove"), &[("member", WALLET_B)])
         .await?;
@@ -1074,7 +1078,11 @@ async fn unknown_form_fields_are_refused() -> TestResult {
         )
         .await?;
     let list = created.hx_redirect.ok_or("no redirect")?;
-    let cases: [(String, Vec<(&str, &str)>); 4] = [
+    h.post(&format!("/rules/{id}/snooze"), &[("duration", "1h")])
+        .await?;
+    let cases: [(String, Vec<(&str, &str)>); 6] = [
+        (format!("/rules/{id}/unsnooze"), vec![("extra", "1")]),
+        (format!("{list}/delete"), vec![("extra", "1")]),
         (
             format!("/rules/{id}/snooze"),
             vec![("duration", "1h"), ("extra", "1")],
@@ -1096,7 +1104,7 @@ async fn unknown_form_fields_are_refused() -> TestResult {
         let page = h.post(path, fields).await?;
         assert_eq!(page.status, StatusCode::BAD_REQUEST, "{path}");
     }
-    assert!(h.mutes().await?.is_empty());
+    assert_eq!(h.mutes().await?.len(), 1, "the snooze survives");
     let page = h.get(&list).await?;
     assert!(page.html.contains(WALLET_A) && !page.html.contains(WALLET_B));
     Ok(())
@@ -1184,5 +1192,86 @@ async fn market_url_lookups_run_at_most_eight_at_a_time() -> TestResult {
     );
     let peak = catalogue.peak.load(Ordering::SeqCst);
     assert!((2..=8).contains(&peak), "peak {peak}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_later_snooze_wins_whichever_request_ran_last() -> TestResult {
+    use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
+    use polyzing_core::severity::Severity;
+    use polyzing_store::rules::MuteStore;
+    let h = harness().await?;
+    let id = h.rule("Checkout errors").await?;
+    // A snooze another request stored after this one read the rule's mutes: it was created
+    // later, so it is the one that must remain.
+    let later = MuteBody {
+        subject: MuteSubject::Rule(id.parse()?),
+        target: MuteTarget::Human,
+        spare_at: Severity::Critical,
+        expires_at: Some(UtcMillis::from_millis(NOW.as_millis() + 3_600_000)),
+    };
+    h.store
+        .create_mute(
+            h.tenant,
+            &later,
+            UtcMillis::from_millis(NOW.as_millis() + 10_000),
+        )
+        .await?;
+    let page = h
+        .post(&format!("/rules/{id}/snooze"), &[("duration", "forever")])
+        .await?;
+    let mutes = h.mutes().await?;
+    assert_eq!(mutes.len(), 1, "{mutes:?}");
+    assert_eq!(mutes[0]["expires_at"], "2025-11-24T17:00:00.000Z");
+    assert!(page.html.contains("replaced"), "{}", page.html);
+    assert!(!page.html.contains("forever."), "{}", page.html);
+    Ok(())
+}
+
+#[tokio::test]
+async fn creating_and_deleting_a_list_report_activation_instead_of_redirecting() -> TestResult {
+    let h = harness().await?;
+    h.engine.set_mode(Mode::Pending);
+    let created = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", WALLET_A)],
+        )
+        .await?;
+    assert!(created.hx_redirect.is_none());
+    assert!(created.html.contains("not active yet"), "{}", created.html);
+    assert!(created.html.contains("Whales"));
+    let lists = polyzing_store::rules::ListStore::lists(&*h.store, h.tenant).await?;
+    let id = lists.first().ok_or("no list")?.id;
+    h.engine.set_mode(Mode::Stopped);
+    let deleted = h.post(&format!("/lists/{id}/delete"), &[]).await?;
+    assert!(deleted.hx_redirect.is_none());
+    assert!(deleted.html.contains("did not take"), "{}", deleted.html);
+    assert!(deleted.html.contains("role=\"alert\""));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_member_count_is_of_new_rows() -> TestResult {
+    let h = harness().await?;
+    let created = h
+        .post(
+            "/lists",
+            &[("name", "Whales"), ("kind", "wallets"), ("paste", WALLET_A)],
+        )
+        .await?;
+    let to = created.hx_redirect.ok_or("no redirect")?;
+    let same = h
+        .post(&format!("{to}/members"), &[("paste", WALLET_A)])
+        .await?;
+    assert!(same.html.contains("Nothing new"), "{}", same.html);
+    assert!(!same.html.contains("Added"), "{}", same.html);
+    let mixed = h
+        .post(
+            &format!("{to}/members"),
+            &[("paste", &format!("{WALLET_A}\n{WALLET_B}"))],
+        )
+        .await?;
+    assert!(mixed.html.contains("Added 1 new member"), "{}", mixed.html);
     Ok(())
 }
