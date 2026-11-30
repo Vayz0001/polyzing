@@ -1,1 +1,21 @@
-{"stub":"U15a"}
+{
+  "alert_id": "alr_4259096e060c88d09d34cd595098509b",
+  "facts": {
+    "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "market_outcome": "Yes",
+    "revision": 0,
+    "stage": "proposed"
+  },
+  "rule": {
+    "id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "version": 3
+  },
+  "schema": "polyzing.alert/v1",
+  "severity": "error",
+  "transition": {
+    "at": "2025-11-30T12:00:01.000Z",
+    "id": "trn_a060ea837a7c8d03b25b78dceccfd7f6",
+    "n": 1
+  },
+  "type": "alert.fired"
+}

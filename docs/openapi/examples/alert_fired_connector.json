@@ -1,1 +1,77 @@
-{"stub":"U15a"}
+{
+  "alert_id": "alr_932762a0790a85839c89f65ace56c81d",
+  "event": {
+    "delayed": false,
+    "fact_key": "evt:evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "finality": "not_applicable",
+    "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "observed_at": "2025-11-30T12:00:00.000Z",
+    "occurred_at": "2025-11-30T11:59:58.250Z",
+    "payload": {
+      "amounts": {
+        "notional": "12000.000000"
+      },
+      "body": null,
+      "data": {},
+      "dedup_key": null,
+      "kind": "app.fill",
+      "market": null,
+      "occurred_at": "2025-11-30T11:59:58.250Z",
+      "severity": "warn",
+      "subject": {
+        "market": {
+          "condition_id": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "token_id": null
+        },
+        "url": "https://app.example.com/fills/42",
+        "wallet": "0x1111111111111111111111111111111111111111"
+      },
+      "tags": [
+        "prod"
+      ],
+      "title": "Filled 12,000 YES"
+    },
+    "revision": 0,
+    "schema": "polyzing.event/v1",
+    "source": {
+      "kind": "connector",
+      "source_id": "src_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f"
+    },
+    "type": "connector"
+  },
+  "facts": {
+    "amounts": {
+      "notional": "12000.000000"
+    },
+    "body": null,
+    "kind": "app.fill",
+    "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "market_end_date": null,
+    "market_neg_risk": null,
+    "market_outcome": null,
+    "market_question": null,
+    "market_tags": null,
+    "occurred_at": "2025-11-30T11:59:58.250Z",
+    "severity": "warn",
+    "source": "src_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "tags": [
+      "prod"
+    ],
+    "title": "Filled 12,000 YES",
+    "token": null,
+    "url": "https://app.example.com/fills/42",
+    "wallet": "0x1111111111111111111111111111111111111111"
+  },
+  "rule": {
+    "id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "version": 3
+  },
+  "schema": "polyzing.alert/v1",
+  "severity": "warn",
+  "transition": {
+    "at": "2025-11-30T12:00:01.000Z",
+    "id": "trn_cb00c06790648b8faff285b4b7d3e5d5",
+    "n": 1
+  },
+  "type": "alert.fired"
+}

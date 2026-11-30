@@ -1,1 +1,23 @@
-{"stub":"U15a"}
+{
+  "alert_id": "alr_932762a0790a85839c89f65ace56c81d",
+  "facts": {
+    "details": {
+      "destination_id": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f"
+    },
+    "kind": "system.destination_disabled",
+    "severity": "warn",
+    "title": "Destination disabled after repeated failures"
+  },
+  "rule": {
+    "id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+    "version": 3
+  },
+  "schema": "polyzing.alert/v1",
+  "severity": "error",
+  "transition": {
+    "at": "2025-11-30T12:00:01.000Z",
+    "id": "trn_cb00c06790648b8faff285b4b7d3e5d5",
+    "n": 1
+  },
+  "type": "alert.fired"
+}
