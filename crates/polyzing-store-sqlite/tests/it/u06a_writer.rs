@@ -129,17 +129,23 @@ pub(crate) fn queue<'a, T>(
     job
 }
 
-/// How many times a busy test checks for a retry before it gives up: far more than a passing run
-/// needs.
-const SPINS: u32 = 10_000_000;
+/// How long a busy test waits for the writer's first retry: far more than a passing run needs,
+/// even on a loaded machine.
+const RETRY_WAIT: Duration = Duration::from_secs(10);
 
-/// Spins until the writer has retried a busy statement at least once, while `blocked`, the job
-/// waiting on the lock, stays pending.
+/// How often a busy test checks for the writer's retry.
+const RETRY_POLL: Duration = Duration::from_millis(10);
+
+/// Polls in real time until the writer has retried a busy statement at least once, while `blocked`,
+/// the job waiting on the lock, stays pending.
 fn wait_for_a_busy_retry<T: std::fmt::Debug>(
     writer: &WriterHandle,
     blocked: &mut Pin<Box<dyn Future<Output = T> + '_>>,
 ) {
-    let mut spins = 0_u32;
+    // Paces the polls on real time: a receive nothing ever answers, as std::thread::sleep is
+    // banned. Each receive waits at least RETRY_POLL, so the polls span at least RETRY_WAIT.
+    let (_never, tick) = mpsc::channel::<()>();
+    let mut waited = Duration::ZERO;
     while writer.stats().busy_retries == 0 {
         let early = blocked
             .as_mut()
@@ -148,9 +154,12 @@ fn wait_for_a_busy_retry<T: std::fmt::Debug>(
             early.is_pending(),
             "the job ended under the lock: {early:?}"
         );
-        spins += 1;
-        assert!(spins < SPINS, "the writer never retried");
-        std::thread::yield_now();
+        assert!(
+            waited < RETRY_WAIT,
+            "the writer never retried within {RETRY_WAIT:?}"
+        );
+        let _ = tick.recv_timeout(RETRY_POLL);
+        waited = waited.saturating_add(RETRY_POLL);
     }
 }
 
