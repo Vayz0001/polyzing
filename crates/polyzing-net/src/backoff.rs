@@ -4,9 +4,20 @@
 //! with each failure ("full jitter"), so clients failing together spread their retries out. With
 //! [`CONNECT`] the ceiling runs from 250 ms to 30 s; after 20 failures the target counts as down
 //! and is tried every 30 s. The waiting itself is the caller's, through its `Clock`.
+//!
+//! Two per-host pacers share that state across connections: [`Stagger`] starts fresh connects
+//! to one host at least [`STAGGER`] apart, and [`HostBackoff`] holds a host back after its
+//! connects fail, whichever request or socket saw the failure.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use polyzing_core::clock::{Clock, UtcMillis};
+
+/// The least time between the starts of two fresh connects to one host (A §3.11).
+pub const STAGGER: Duration = Duration::from_millis(500);
 
 /// How a [`Backoff`] spaces attempts at a failing target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +99,113 @@ impl Backoff {
     }
 }
 
+/// Starts fresh connects to each host at least a gap apart (A §3.11), shared by everything that
+/// connects to the hosts.
+///
+/// A start is claimed only when it is taken: a waiter sleeps until the host's next free start,
+/// then checks again under the lock. So waiters woken late still go one at a time, and a waiter
+/// that is cancelled while it sleeps leaves nothing reserved behind.
+#[derive(Debug)]
+pub struct Stagger {
+    clock: Arc<dyn Clock>,
+    gap: Duration,
+    /// When each host's next connect may start; hosts whose start has passed are dropped.
+    next_start: Mutex<HashMap<String, UtcMillis>>,
+}
+
+impl Stagger {
+    /// Starts at least `gap` apart per host, timed by `clock`.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>, gap: Duration) -> Self {
+        Self {
+            clock,
+            gap,
+            next_start: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Waits until a fresh connect to `host` may start, and takes that start.
+    pub async fn wait_turn(&self, host: &str) {
+        loop {
+            let free_at = {
+                let mut next_start = lock(&self.next_start);
+                let now = self.clock.now();
+                next_start.retain(|_, start| *start > now);
+                match next_start.get(host) {
+                    Some(start) => *start,
+                    None => {
+                        next_start.insert(host.to_owned(), now.saturating_add(self.gap));
+                        return;
+                    }
+                }
+            };
+            self.clock.sleep_until(free_at).await;
+        }
+    }
+}
+
+/// The connect failures of each host, counted across every request and socket that reaches it,
+/// and when each failing host may be tried again (A §3.11).
+#[derive(Debug)]
+pub struct HostBackoff {
+    clock: Arc<dyn Clock>,
+    policy: BackoffPolicy,
+    /// Hosts with failures since their last success, and when each may be tried again.
+    failing: Mutex<HashMap<String, (Backoff, UtcMillis)>>,
+}
+
+impl HostBackoff {
+    /// Per-host backoff by `policy`, timed by `clock`.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>, policy: BackoffPolicy) -> Self {
+        Self {
+            clock,
+            policy,
+            failing: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// When `host` may be tried again, if its recent attempts failed and that time is ahead.
+    #[must_use]
+    pub fn retry_at(&self, host: &str) -> Option<UtcMillis> {
+        let failing = lock(&self.failing);
+        let now = self.clock.now();
+        failing
+            .get(host)
+            .map(|(_, retry_at)| *retry_at)
+            .filter(|retry_at| *retry_at > now)
+    }
+
+    /// Whether `host` has failed `down_after` times since its last success.
+    #[must_use]
+    pub fn is_down(&self, host: &str) -> bool {
+        lock(&self.failing)
+            .get(host)
+            .is_some_and(|(backoff, _)| backoff.is_down())
+    }
+
+    /// Records a failed attempt at `host`: its next attempt waits out the backoff.
+    pub fn failed(&self, host: &str) {
+        let mut failing = lock(&self.failing);
+        let now = self.clock.now();
+        let (backoff, retry_at) = failing
+            .entry(host.to_owned())
+            .or_insert_with(|| (Backoff::full_jitter(self.policy), now));
+        let resume = now.saturating_add(backoff.next_delay());
+        *retry_at = (*retry_at).max(resume);
+    }
+
+    /// Records a success at `host`: its failures are forgotten.
+    pub fn succeeded(&self, host: &str) {
+        lock(&self.failing).remove(host);
+    }
+}
+
+/// Locks `mutex`, which every update leaves consistent, so a poisoned one is still safe to use.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `duration` in whole milliseconds, saturating.
 fn whole_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -123,7 +241,67 @@ impl Jitter {
 mod tests {
     use std::collections::HashSet;
 
+    use futures_util::FutureExt as _;
+    use polyzing_testkit::clock::ManualClock;
+
     use super::*;
+
+    const START: UtcMillis = UtcMillis::from_millis(1_700_000_000_000);
+
+    #[test]
+    fn a_hosts_failures_hold_it_back_until_a_success() {
+        let clock = ManualClock::new(START);
+        let policy = BackoffPolicy {
+            base: Duration::from_millis(100),
+            cap: Duration::from_secs(1),
+            down_after: 2,
+            down_every: Duration::from_secs(30),
+        };
+        let hosts = HostBackoff::new(Arc::new(clock.clone()), policy);
+        assert_eq!(hosts.retry_at("a"), None);
+
+        hosts.failed("a");
+        assert!(
+            hosts
+                .retry_at("a")
+                .is_none_or(|at| at <= START.saturating_add(Duration::from_millis(100)))
+        );
+        assert!(!hosts.is_down("a"));
+        hosts.failed("a");
+        assert!(hosts.is_down("a"));
+        let every = Some(START.saturating_add(Duration::from_secs(30)));
+        assert_eq!(hosts.retry_at("a"), every);
+        // Another host is not held back.
+        assert_eq!(hosts.retry_at("b"), None);
+
+        // Down: one try per period, whoever makes it.
+        clock.advance(Duration::from_secs(30));
+        assert_eq!(hosts.retry_at("a"), None);
+        hosts.failed("a");
+        assert_eq!(
+            hosts.retry_at("a"),
+            Some(START.saturating_add(Duration::from_secs(60)))
+        );
+
+        hosts.succeeded("a");
+        assert_eq!(hosts.retry_at("a"), None);
+        assert!(!hosts.is_down("a"));
+    }
+
+    #[test]
+    fn a_turn_is_taken_only_when_a_connect_starts() {
+        let clock = ManualClock::new(START);
+        let stagger = Stagger::new(Arc::new(clock.clone()), STAGGER);
+        assert_eq!(stagger.wait_turn("a").now_or_never(), Some(()));
+        // A waiter that gives up takes nothing.
+        assert_eq!(stagger.wait_turn("a").now_or_never(), None);
+        assert_eq!(stagger.wait_turn("a").now_or_never(), None);
+        // Other hosts are free.
+        assert_eq!(stagger.wait_turn("b").now_or_never(), Some(()));
+        clock.advance(STAGGER);
+        assert_eq!(stagger.wait_turn("a").now_or_never(), Some(()));
+        assert_eq!(stagger.wait_turn("a").now_or_never(), None);
+    }
 
     #[test]
     fn waits_stay_under_a_ceiling_that_doubles_up_to_the_cap() {

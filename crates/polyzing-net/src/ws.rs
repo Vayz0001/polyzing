@@ -5,16 +5,23 @@
 //! to one host at least [`STAGGER`] apart, retries included, so a burst of shard sockets does not
 //! meet a CDN's handshake resets all at once. Messages are capped at [`MAX_MESSAGE_BYTES`].
 //!
+//! Every connect, from DNS to the upgrade answer, is bounded by [`CONNECT_TIMEOUT`] on the
+//! `Clock`, so a slow upgrade cannot hang. Residual risk, in tokio-websockets 0.13.3 and raised
+//! with the owner: it buffers the upgrade answer without a byte cap, so within that time an
+//! endpoint can make it hold whatever it sends, and its accept-header check can panic on a
+//! malformed answer, ending the task that connects. The endpoints are the admin's configured
+//! RPC and Polymarket URLs, never user input.
+//!
 //! A [`Reader`] owns the read half of a socket. Its task stamps every frame with the clock's time
-//! as it arrives and offers it to a bounded buffer without waiting: when the buffer is full the
-//! frame is dropped and counted, and the consumer later sees one [`ReaderEvent::Overflow`] where
-//! the gap is. Staleness measured on receipt times therefore shows a slow consumer as
-//! backpressure, never as a stale provider, and the socket keeps answering pings.
+//! as it arrives and offers it to a buffer bounded in frames and in bytes ([`ReaderLimits`])
+//! without waiting: a frame that does not fit is dropped and counted, and the consumer later sees
+//! a [`ReaderEvent::Overflow`] where the gap is. Staleness measured on receipt times therefore
+//! shows a slow consumer as backpressure, never as a stale provider, and the socket keeps
+//! answering pings.
 
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
@@ -25,20 +32,59 @@ use tokio::task::JoinHandle;
 use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocketStream};
 use url::Url;
 
-use crate::backoff::Backoff;
+use crate::backoff::{Backoff, STAGGER, Stagger};
 use crate::tls::{TlsError, ensure_provider};
 
 /// The largest message a provider may send; larger ones fail the read (A §3.6).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-
-/// The least time between the starts of two connects to one host (A §3.11).
-pub const STAGGER: Duration = Duration::from_millis(500);
 
 /// How long one connect may take: TCP, TLS and the upgrade.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The largest [`Reader`] buffer, in frames; a larger request gets this.
 pub const MAX_READER_BUFFER: usize = 1 << 16;
+
+/// The bytes a [`Reader`] buffers by default: room for two of the largest messages, so one
+/// large frame never shuts out the next, while a stalled consumer holds at most this much.
+pub const DEFAULT_READER_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
+
+/// How much a [`Reader`] buffers for its consumer: at most `frames` frames and at most `bytes`
+/// bytes of payload. A frame is taken when both fit, or when nothing is buffered, so a frame
+/// larger than `bytes` still gets through to a consumer that keeps up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReaderLimits {
+    frames: NonZeroUsize,
+    bytes: usize,
+}
+
+impl ReaderLimits {
+    /// `frames` frames (at most [`MAX_READER_BUFFER`]) and [`DEFAULT_READER_BYTES`] bytes.
+    #[must_use]
+    pub const fn new(frames: NonZeroUsize) -> Self {
+        Self {
+            frames,
+            bytes: DEFAULT_READER_BYTES,
+        }
+    }
+
+    /// These limits with a byte budget of `bytes`.
+    #[must_use]
+    pub const fn with_bytes(self, bytes: usize) -> Self {
+        Self { bytes, ..self }
+    }
+
+    /// The most frames buffered.
+    #[must_use]
+    pub const fn frames(&self) -> NonZeroUsize {
+        self.frames
+    }
+
+    /// The most payload bytes buffered.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
 
 /// A connected WebSocket.
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -80,8 +126,7 @@ pub enum WsError {
 pub struct WsConnector {
     tls: tokio_websockets::Connector,
     clock: Arc<dyn Clock>,
-    /// When the next connect to each host may start; entries in the past are pruned.
-    next_start: Mutex<HashMap<String, UtcMillis>>,
+    stagger: Stagger,
 }
 
 impl WsConnector {
@@ -94,28 +139,12 @@ impl WsConnector {
     pub fn new(clock: Arc<dyn Clock>) -> Result<Self, WsError> {
         ensure_provider()?;
         let tls = tokio_websockets::Connector::new().map_err(WsError::Connector)?;
+        let stagger = Stagger::new(Arc::clone(&clock), STAGGER);
         Ok(Self {
             tls,
             clock,
-            next_start: Mutex::new(HashMap::new()),
+            stagger,
         })
-    }
-
-    /// Waits until a connect to `host` may start, and reserves the next start after it.
-    async fn wait_turn(&self, host: &str) {
-        let now = self.clock.now();
-        let start = {
-            let mut next_start = self
-                .next_start
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            next_start.retain(|_, next| *next > now);
-            let next = next_start.entry(host.to_owned()).or_insert(now);
-            let start = (*next).max(now);
-            *next = start.saturating_add(STAGGER);
-            start
-        };
-        self.clock.sleep_until(start).await;
     }
 
     async fn connect_once(&self, builder: &ClientBuilder<'_>) -> Result<WsStream, WsError> {
@@ -148,9 +177,8 @@ pub async fn connect_with_retry(
     if !matches!(url.scheme(), "ws" | "wss") {
         return Err(WsError::Scheme);
     }
-    let host = match (url.host_str(), url.port_or_known_default()) {
-        (Some(host), Some(port)) => format!("{host}:{port}"),
-        _ => return Err(WsError::InvalidUrl("no host".to_owned())),
+    let Some(host) = url.host_str() else {
+        return Err(WsError::InvalidUrl("no host".to_owned()));
     };
     let builder = ClientBuilder::new()
         .uri(url.as_str())
@@ -161,7 +189,7 @@ pub async fn connect_with_retry(
         connector.clock.sleep(backoff.policy().down_every).await;
     }
     loop {
-        connector.wait_turn(&host).await;
+        connector.stagger.wait_turn(host).await;
         let failed = match connector.connect_once(&builder).await {
             Ok(stream) => {
                 backoff.reset();
@@ -195,8 +223,9 @@ pub struct Frame {
 pub enum ReaderEvent {
     /// A frame.
     Frame(Frame),
-    /// The buffer was full and `dropped` frames were lost here; whatever they carried must be
-    /// recovered another way (resubscribe, backfill).
+    /// The buffer had no room, in frames or in bytes, and `dropped` frames were lost here;
+    /// whatever they carried must be recovered another way (resubscribe, backfill). While the
+    /// byte budget stays full, one gap can be reported as several of these.
     Overflow {
         /// How many frames were lost.
         dropped: u64,
@@ -220,6 +249,8 @@ pub struct ReaderStats {
 struct Counters {
     received: AtomicU64,
     dropped: AtomicU64,
+    /// Payload bytes of the frames in the buffer.
+    buffered: AtomicUsize,
 }
 
 /// The reading task of one socket and the consumer's end of its buffer. Dropping it stops the
@@ -232,17 +263,21 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Starts reading `stream` (the read half of a socket) into a buffer of `buffer` frames,
-    /// at most [`MAX_READER_BUFFER`], stamping each frame with `clock`'s time on receipt.
-    /// Must be called inside a tokio runtime.
+    /// Starts reading `stream` (the read half of a socket) into a buffer within `limits`,
+    /// stamping each frame with `clock`'s time on receipt. Must be called inside a tokio runtime.
     #[must_use]
-    pub fn spawn<S>(stream: S, clock: Arc<dyn Clock>, buffer: NonZeroUsize) -> Self
+    pub fn spawn<S>(stream: S, clock: Arc<dyn Clock>, limits: ReaderLimits) -> Self
     where
         S: Stream<Item = Result<Message, tokio_websockets::Error>> + Send + Unpin + 'static,
     {
-        let (events_tx, events) = mpsc::channel(buffer.get().min(MAX_READER_BUFFER));
+        let (events_tx, events) = mpsc::channel(limits.frames.get().min(MAX_READER_BUFFER));
         let counters = Arc::new(Counters::default());
-        let task = tokio::spawn(read(stream, events_tx, clock, Arc::clone(&counters)));
+        let buffer = Buffer {
+            events: events_tx,
+            counters: Arc::clone(&counters),
+            byte_limit: limits.bytes,
+        };
+        let task = tokio::spawn(read(stream, buffer, clock));
         Self {
             events,
             counters,
@@ -252,7 +287,13 @@ impl Reader {
 
     /// The next event, or `None` once the reader has ended and every event was taken.
     pub async fn recv(&mut self) -> Option<ReaderEvent> {
-        self.events.recv().await
+        let event = self.events.recv().await;
+        if let Some(ReaderEvent::Frame(frame)) = &event {
+            self.counters
+                .buffered
+                .fetch_sub(frame.message.as_payload().len(), Ordering::Relaxed);
+        }
+        event
     }
 
     /// What the reader has read and dropped so far.
@@ -274,21 +315,68 @@ impl Drop for Reader {
 /// The consumer dropped its end of the buffer.
 struct Gone;
 
-/// The reader task: reads every frame as it comes, never waiting for the consumer, and reports
-/// what it had to drop as soon as the buffer has room again.
-async fn read<S>(
-    mut stream: S,
+/// The reader task's end of the buffer.
+struct Buffer {
     events: mpsc::Sender<ReaderEvent>,
-    clock: Arc<dyn Clock>,
     counters: Arc<Counters>,
-) where
+    byte_limit: usize,
+}
+
+impl Buffer {
+    /// Puts `frame` in the buffer after any unreported overflow, or drops and counts it.
+    fn offer(&self, unreported: &mut u64, frame: Frame) -> Result<(), Gone> {
+        if *unreported > 0 {
+            match self.events.try_send(ReaderEvent::Overflow {
+                dropped: *unreported,
+            }) {
+                Ok(()) => *unreported = 0,
+                Err(TrySendError::Full(_)) => {
+                    self.drop_one(unreported);
+                    return Ok(());
+                }
+                Err(TrySendError::Closed(_)) => return Err(Gone),
+            }
+        }
+        let size = frame.message.as_payload().len();
+        let buffered = self.counters.buffered.load(Ordering::Relaxed);
+        if buffered > 0 && buffered.saturating_add(size) > self.byte_limit {
+            self.drop_one(unreported);
+            return Ok(());
+        }
+        // Counted before the send, so the consumer never takes off more than was put on.
+        self.counters.buffered.fetch_add(size, Ordering::Relaxed);
+        match self.events.try_send(ReaderEvent::Frame(frame)) {
+            Ok(()) => Ok(()),
+            Err(full_or_closed) => {
+                self.counters.buffered.fetch_sub(size, Ordering::Relaxed);
+                match full_or_closed {
+                    TrySendError::Full(_) => {
+                        self.drop_one(unreported);
+                        Ok(())
+                    }
+                    TrySendError::Closed(_) => Err(Gone),
+                }
+            }
+        }
+    }
+
+    fn drop_one(&self, unreported: &mut u64) {
+        *unreported = unreported.saturating_add(1);
+        self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The reader task: reads every frame as it comes, never waiting for the consumer, and reports
+/// what it had to drop as soon as the buffer has a free slot again.
+async fn read<S>(mut stream: S, buffer: Buffer, clock: Arc<dyn Clock>)
+where
     S: Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
 {
     let mut unreported: u64 = 0;
     let end = loop {
         tokio::select! {
             biased;
-            permit = events.reserve(), if unreported > 0 => match permit {
+            permit = buffer.events.reserve(), if unreported > 0 => match permit {
                 Ok(permit) => {
                     permit.send(ReaderEvent::Overflow { dropped: unreported });
                     unreported = 0;
@@ -299,9 +387,9 @@ async fn read<S>(
                 let received_at = clock.now();
                 match next {
                     Some(Ok(message)) => {
-                        counters.received.fetch_add(1, Ordering::Relaxed);
-                        let frame = ReaderEvent::Frame(Frame { received_at, message });
-                        if offer(&events, &mut unreported, &counters, frame).is_err() {
+                        buffer.counters.received.fetch_add(1, Ordering::Relaxed);
+                        let frame = Frame { received_at, message };
+                        if buffer.offer(&mut unreported, frame).is_err() {
                             return;
                         }
                     }
@@ -311,51 +399,19 @@ async fn read<S>(
             }
         }
     };
-    // Nothing is left to read, so waiting for the consumer now delays nothing.
+    // Nothing is left to read: let the socket go now rather than after a slow consumer, then
+    // wait for room for the last events.
+    drop(stream);
     if unreported > 0 {
         let overflow = ReaderEvent::Overflow {
             dropped: unreported,
         };
-        if events.send(overflow).await.is_err() {
+        if buffer.events.send(overflow).await.is_err() {
             return;
         }
     }
-    match events.send(end).await {
+    match buffer.events.send(end).await {
         // Delivered, or the consumer is gone and nobody is left to tell.
         Ok(()) | Err(_) => {}
     }
-}
-
-/// Puts `event` in the buffer after any unreported overflow, or drops and counts it.
-fn offer(
-    events: &mpsc::Sender<ReaderEvent>,
-    unreported: &mut u64,
-    counters: &Counters,
-    event: ReaderEvent,
-) -> Result<(), Gone> {
-    if *unreported > 0 {
-        match events.try_send(ReaderEvent::Overflow {
-            dropped: *unreported,
-        }) {
-            Ok(()) => *unreported = 0,
-            Err(TrySendError::Full(_)) => {
-                drop_one(unreported, counters);
-                return Ok(());
-            }
-            Err(TrySendError::Closed(_)) => return Err(Gone),
-        }
-    }
-    match events.try_send(event) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => {
-            drop_one(unreported, counters);
-            Ok(())
-        }
-        Err(TrySendError::Closed(_)) => Err(Gone),
-    }
-}
-
-fn drop_one(unreported: &mut u64, counters: &Counters) {
-    *unreported = unreported.saturating_add(1);
-    counters.dropped.fetch_add(1, Ordering::Relaxed);
 }

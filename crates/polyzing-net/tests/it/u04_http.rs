@@ -6,11 +6,13 @@
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::clock::{Clock, Interval, Sleep, UtcMillis};
+use polyzing_net::backoff::STAGGER;
 use polyzing_net::budget::{
     Budget, BudgetError, CLOB_BOOKS, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, Family,
     GAMMA_MARKETS, Unit,
@@ -18,6 +20,7 @@ use polyzing_net::budget::{
 use polyzing_net::egress::EgressPolicy;
 use polyzing_net::http::{
     API_BODY_LIMIT, ClientKind, EGRESS_BODY_LIMIT, HttpClient, HttpError, Request, Timeouts,
+    TransportError,
 };
 use polyzing_testkit::clock::ManualClock;
 use reqwest::StatusCode;
@@ -27,6 +30,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use url::Url;
+
+use crate::u04_egress::{Answer, FakeDns, egress_client, ip, policy};
 
 pub(crate) const START: UtcMillis = UtcMillis::from_millis(1_700_000_000_000);
 
@@ -400,12 +405,17 @@ async fn a_connection_reset_before_the_response_is_retried() {
 }
 
 #[tokio::test]
-async fn tls_handshake_resets_are_retried_until_the_deadline() {
+async fn tls_handshake_resets_are_retried_until_the_deadline_even_for_a_post() {
     let server = RawServer::spawn(|_, stream| reset(stream)).await;
     let clock = manual_clock();
     let client = client(ClientKind::Rpc, &clock);
     let url = server.url("https", "/");
-    let mut task = tokio::spawn(async move { client.send(Request::get(url)).await });
+    let post = Request::post(
+        url,
+        HeaderValue::from_static("application/json"),
+        b"{}".to_vec(),
+    );
+    let mut task = tokio::spawn(async move { client.send(post).await });
 
     // Time moves only while the client waits between attempts, one millisecond at a time, so
     // the deadline can only pass where the client checks it.
@@ -416,7 +426,10 @@ async fn tls_handshake_resets_are_retried_until_the_deadline() {
         }
     };
 
-    assert!(matches!(err, HttpError::Connect(_)), "{err:?}");
+    assert!(
+        matches!(err, HttpError::Transport(TransportError::Tls)),
+        "{err:?}"
+    );
     assert!(server.accepted() >= 2, "{}", server.accepted());
     let elapsed = clock.now().saturating_duration_since(START);
     assert!(elapsed < ClientKind::Rpc.timeouts().total, "{elapsed:?}");
@@ -437,7 +450,10 @@ async fn a_malformed_response_is_not_retried() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, HttpError::Request(_)), "{err:?}");
+    assert!(
+        matches!(err, HttpError::Transport(TransportError::Status)),
+        "{err:?}"
+    );
     assert_eq!(server.accepted(), 1);
 }
 
@@ -475,6 +491,274 @@ fn each_kind_has_its_timeouts() {
         let Timeouts { connect, total } = kind.timeouts();
         assert!(connect <= total, "{kind:?}");
         assert!(total <= Duration::from_secs(15), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_post_cut_off_after_sending_is_returned_not_resent() {
+    // A reset (RST) and a plain close (FIN) after the request may have been written.
+    let reset_server = RawServer::spawn(|_, stream| reset(stream)).await;
+    let closing_server = RawServer::spawn(|_, mut stream| async move {
+        read_request(&mut stream).await;
+        drop(stream);
+    })
+    .await;
+    let clock = manual_clock();
+    let client = client(ClientKind::Egress(loopback_policy(&clock)), &clock);
+    for server in [&reset_server, &closing_server] {
+        let post = Request::post(
+            server.url("http", "/hook"),
+            HeaderValue::from_static("application/json"),
+            b"{}".to_vec(),
+        );
+        let err = client.send(post).await.unwrap_err();
+        assert!(
+            matches!(err, HttpError::Transport(TransportError::Reset)),
+            "{err:?}"
+        );
+        assert_eq!(server.accepted(), 1, "a POST is never sent again silently");
+    }
+}
+
+#[tokio::test]
+async fn a_get_closed_before_its_response_is_retried() {
+    let server = RawServer::spawn(|index, mut stream| async move {
+        read_request(&mut stream).await;
+        if index == 0 {
+            drop(stream);
+        } else {
+            answer(stream, "200 OK", b"ok").await;
+        }
+    })
+    .await;
+    let clock = manual_clock();
+    let client = client(ClientKind::Polymarket, &clock);
+    let url = server.url("http", "/markets");
+    let mut task = tokio::spawn(async move { client.send(Request::get(url)).await });
+
+    let response = loop {
+        tokio::select! {
+            done = &mut task => break done.unwrap().unwrap(),
+            () = clock.wait_for_sleepers(2) => clock.advance(Duration::from_millis(250)),
+        }
+    };
+
+    assert_eq!(response.body, b"ok");
+    assert_eq!(server.accepted(), 2);
+}
+
+#[tokio::test]
+async fn a_body_declared_over_the_cap_returns_once_the_cap_is_full() {
+    let (closed_tx, mut closed) = mpsc::unbounded_channel();
+    let server = RawServer::spawn(move |_, mut stream| {
+        let closed_tx = closed_tx.clone();
+        async move {
+            read_request(&mut stream).await;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", 1024 * 1024);
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream
+                .write_all(&vec![b'x'; EGRESS_BODY_LIMIT])
+                .await
+                .unwrap();
+            // The rest never comes.
+            until_closed(stream).await;
+            closed_tx.send(()).unwrap();
+        }
+    })
+    .await;
+    let clock = manual_clock();
+    let client = client(ClientKind::Egress(loopback_policy(&clock)), &clock);
+
+    // Time never moves: the send must not wait for the body the declared length promises.
+    let response = client
+        .send(Request::get(server.url("http", "/")))
+        .await
+        .unwrap();
+
+    assert_eq!(response.body.len(), EGRESS_BODY_LIMIT);
+    assert!(response.truncated);
+    closed.recv().await.unwrap();
+}
+
+/// A server that keeps each connection open and answers every request on it.
+#[cfg(test)]
+async fn keep_alive_server() -> RawServer {
+    RawServer::spawn(|_, mut stream| async move {
+        loop {
+            let request = read_request(&mut stream).await;
+            if request.head.is_empty() {
+                return;
+            }
+            let reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cold_connects_to_one_host_start_a_stagger_apart() {
+    let server = RawServer::spawn(|_, mut stream| async move {
+        read_request(&mut stream).await;
+        answer(stream, "200 OK", b"ok").await;
+    })
+    .await;
+    let clock = manual_clock();
+    let dns = FakeDns::default().with("hook.test", Answer::Addresses(vec![ip("127.0.0.1")]));
+    let client = egress_client(policy(&clock, &["127.0.0.1/32"], dns), &clock);
+    let target = Url::parse(&format!("http://hook.test:{}/", server.addr().port())).unwrap();
+
+    client.send(Request::get(target.clone())).await.unwrap();
+    // The server closed that connection, so the next request needs a fresh one.
+    let task = tokio::spawn(async move { client.send(Request::get(target)).await });
+    // Its deadline and its turn.
+    clock.wait_for_sleepers(2).await;
+    assert_eq!(server.accepted(), 1);
+    clock.advance(STAGGER - Duration::from_millis(1));
+    assert_eq!(clock.pending_sleepers(), 2);
+    clock.advance(Duration::from_millis(1));
+
+    task.await.unwrap().unwrap();
+    assert_eq!(server.accepted(), 2);
+}
+
+#[tokio::test]
+async fn pooled_connections_are_reused_without_waiting() {
+    let server = keep_alive_server().await;
+    let clock = manual_clock();
+    let dns = FakeDns::default().with("hook.test", Answer::Addresses(vec![ip("127.0.0.1")]));
+    let client = egress_client(policy(&clock, &["127.0.0.1/32"], dns), &clock);
+    let target = Url::parse(&format!("http://hook.test:{}/", server.addr().port())).unwrap();
+
+    // Time never moves, so a request that waited for a turn would never finish.
+    for _ in 0..3 {
+        let response = client.send(Request::get(target.clone())).await.unwrap();
+        assert_eq!(response.body, b"ok");
+    }
+    assert_eq!(server.accepted(), 1);
+}
+
+#[tokio::test]
+async fn a_hosts_connect_failures_hold_back_the_next_request() {
+    let server = RawServer::spawn(|_, stream| reset(stream)).await;
+    let clock = manual_clock();
+    let client = Arc::new(client(ClientKind::Rpc, &clock));
+    let url = server.url("https", "/");
+    let send = |client: &Arc<HttpClient>| {
+        let client = Arc::clone(client);
+        let url = url.clone();
+        tokio::spawn(async move { client.send(Request::get(url)).await })
+    };
+
+    let mut first = send(&client);
+    let err = loop {
+        tokio::select! {
+            done = &mut first => break done.unwrap().unwrap_err(),
+            () = clock.wait_for_sleepers(2) => clock.advance(Duration::from_millis(1)),
+        }
+    };
+    assert!(
+        matches!(err, HttpError::Transport(TransportError::Tls)),
+        "{err:?}"
+    );
+    let attempts = server.accepted();
+
+    // The host is still backing off: the next request waits for it, or gives up at once when
+    // the wait outlasts its deadline, and connects to nothing meanwhile.
+    let mut second = send(&client);
+    tokio::select! {
+        done = &mut second => {
+            let err = done.unwrap().unwrap_err();
+            assert!(matches!(err, HttpError::BackingOff { .. }), "{err:?}");
+        }
+        () = clock.wait_for_sleepers(2) => {
+            assert_eq!(server.accepted(), attempts);
+            let err = loop {
+                tokio::select! {
+                    done = &mut second => break done.unwrap().unwrap_err(),
+                    () = clock.wait_for_sleepers(2) => clock.advance(Duration::from_millis(1)),
+                }
+            };
+            assert!(matches!(err, HttpError::Transport(TransportError::Tls) | HttpError::BackingOff { .. }), "{err:?}");
+        }
+    }
+}
+
+const PROXY_CHILD: &str = "POLYZING_TEST_PROXY_CHILD";
+
+#[tokio::test]
+async fn proxy_variables_are_ignored() {
+    let proxy = RawServer::spawn(|_, mut stream| async move {
+        read_request(&mut stream).await;
+        answer(stream, "502 Bad Gateway", b"proxy").await;
+    })
+    .await;
+    let target = RawServer::spawn(|_, mut stream| async move {
+        read_request(&mut stream).await;
+        answer(stream, "200 OK", b"direct").await;
+    })
+    .await;
+    let proxy_url = format!("http://{}", proxy.addr());
+    let target_url = target.url("http", "/").to_string();
+    let exe = std::env::current_exe().unwrap();
+
+    // The variables are process-wide, so a fresh copy of this binary sees them.
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(exe);
+        child
+            .args([
+                "--exact",
+                "u04_http::child_ignores_proxy_variables",
+                "--nocapture",
+            ])
+            .env(PROXY_CHILD, target_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            child.env(name, &proxy_url);
+        }
+        child.output()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "child failed:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "child ran no test:\n{stdout}"
+    );
+    assert_eq!(proxy.accepted(), 0);
+    assert_eq!(target.accepted(), 2);
+}
+
+#[tokio::test]
+async fn child_ignores_proxy_variables() {
+    let Some(target) = std::env::var_os(PROXY_CHILD) else {
+        return;
+    };
+    let target = Url::parse(target.to_str().unwrap()).unwrap();
+    let clock = manual_clock();
+    for kind in [
+        ClientKind::Polymarket,
+        ClientKind::Egress(loopback_policy(&clock)),
+    ] {
+        let response = client(kind, &clock)
+            .send(Request::get(target.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.body, b"direct");
     }
 }
 
@@ -641,4 +925,78 @@ async fn concurrent_acquires_share_the_family_without_overspending() {
     assert_eq!(budget.spent(&family), Ok(5));
     // One token per second, the first one free: five acquires need at least four seconds.
     assert!(clock.now().saturating_duration_since(START) >= Duration::from_secs(4));
+}
+
+/// Virtual time that stands still until a task sleeps, then jumps to that deadline, so every
+/// task can run at once on a multi-threaded runtime.
+#[derive(Clone, Debug, Default)]
+struct JumpClock(Arc<AtomicI64>);
+
+impl Clock for JumpClock {
+    fn now(&self) -> UtcMillis {
+        UtcMillis::from_millis(self.0.load(Ordering::SeqCst))
+    }
+
+    fn sleep_until(&self, deadline: UtcMillis) -> Sleep {
+        self.0.fetch_max(deadline.as_millis(), Ordering::SeqCst);
+        Box::pin(std::future::ready(()))
+    }
+
+    fn interval(&self, period: Duration) -> Interval {
+        Interval::new(Arc::new(self.clone()), period)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_acquires_never_spend_a_refill_twice() {
+    // 100 in the bucket, then one more every 10 ms.
+    let family = Family::new("pages", Unit::Requests, 100, Duration::from_secs(1));
+    let clock = JumpClock::default();
+    let budget = Arc::new(Budget::new(Arc::new(clock.clone()), [family]).unwrap());
+    let (tasks, each) = (16_u64, 400_u64);
+    let handles: Vec<_> = (0..tasks)
+        .map(|_| {
+            let budget = Arc::clone(&budget);
+            tokio::spawn(async move {
+                for _ in 0..each {
+                    budget.acquire(&family, 1).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    // A sample applied out of order would grant the same refill twice.
+    let granted = tasks * each;
+    let elapsed = u64::try_from(clock.now().as_millis()).unwrap();
+    assert!(
+        granted <= 100 + elapsed / 10,
+        "{granted} granted in {elapsed} ms"
+    );
+    assert_eq!(budget.spent(&family), Ok(granted));
+}
+
+#[tokio::test]
+async fn idle_time_pays_down_notification_debt_before_the_bucket_caps() {
+    use futures_util::FutureExt as _;
+    // 10 CU per second, at most 10 held.
+    let cu = Family::new("cu", Unit::ComputeUnits, 10, Duration::from_secs(1));
+
+    let clock = manual_clock();
+    let rested = budget(&clock, [cu]);
+    rested.charge(&cu, 30).unwrap();
+    clock.advance(Duration::from_secs(3));
+    // 30 CU of refill paid the 20 CU debt and filled the bucket again.
+    assert_eq!(rested.acquire(&cu, 1).now_or_never(), Some(Ok(())));
+
+    let clock = manual_clock();
+    let owing = budget(&clock, [cu]);
+    owing.charge(&cu, 30).unwrap();
+    clock.advance(Duration::from_secs(2));
+    // Only the debt is paid: the next CU is 100 ms away.
+    assert_eq!(owing.acquire(&cu, 1).now_or_never(), None);
+    clock.advance(Duration::from_millis(100));
+    assert_eq!(owing.acquire(&cu, 1).now_or_never(), Some(Ok(())));
 }

@@ -16,10 +16,11 @@
 //! Denied (BUILD-PLAN U04): 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24,
 //! 192.0.2/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4, ::/128, ::1,
 //! fc00::/7, fe80::/10, ff00::/8 and 2001:db8::/32. IPv4-mapped (::ffff:0:0/96) and NAT64
-//! (64:ff9b::/96) addresses are judged by the IPv4 address they embed. Beyond the list, IPv6
-//! outside global unicast (2000::/3) is denied, which covers the reserved ranges the list leaves
-//! out (IPv4-compatible ::/96, discard 100::/64, local NAT64 64:ff9b:1::/48); 6to4 (2002::/16)
-//! is judged by its embedded IPv4 and Teredo (2001::/32) is denied.
+//! (64:ff9b::/96) addresses are judged by the IPv4 address they embed. Beyond the list: the
+//! second IPv6 documentation range 3fff::/20 (RFC 9637) is denied, and so is IPv6 outside global
+//! unicast (2000::/3), which covers the reserved ranges the list leaves out (IPv4-compatible
+//! ::/96, discard 100::/64, local NAT64 64:ff9b:1::/48); 6to4 (2002::/16) is judged by its
+//! embedded IPv4 and Teredo (2001::/32) is denied.
 
 use std::fmt;
 use std::io;
@@ -52,13 +53,14 @@ const DENIED_V4: [Ipv4Net; 14] = [
     Ipv4Net::new_assert(Ipv4Addr::new(240, 0, 0, 0), 4),
 ];
 
-const DENIED_V6: [Ipv6Net; 6] = [
+const DENIED_V6: [Ipv6Net; 7] = [
     Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 128),
     Ipv6Net::new_assert(Ipv6Addr::LOCALHOST, 128),
     Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
     Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
     Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
     Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
 ];
 
 const GLOBAL_UNICAST: Ipv6Net = Ipv6Net::new_assert(Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);

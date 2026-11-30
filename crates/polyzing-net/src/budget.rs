@@ -1,20 +1,24 @@
 //! Rate budgets per (host, route family) at 25% of documented limits, in requests or CU
 //! (A §3.10).
 //!
-//! Each family is a `TokenBucket` from `polyzing-core` on the caller's `Clock`. A request
-//! waits in [`Budget::acquire`] until its family has room. What a provider bills without being
-//! asked, such as the compute units of an RPC subscription's notifications, is recorded with
-//! [`Budget::charge`]: it never waits, and what the bucket cannot cover becomes a debt that the
-//! family's next acquires pay first.
+//! Each family is a token bucket on the caller's `Clock`. A request waits in
+//! [`Budget::acquire`] until its family has room. What a provider bills without being asked,
+//! such as the compute units of an RPC subscription's notifications, is recorded with
+//! [`Budget::charge`]: it never waits and may take the bucket below zero, and that debt ages
+//! like any other level, so idle time pays it before the bucket's cap applies.
+//!
+//! The arithmetic mirrors `polyzing_core::ratelimit::TokenBucket` (the level in tokens times
+//! the period in milliseconds, so rates like 75 per 10 s lose nothing to rounding, and a clock
+//! stepping back adds nothing) with one difference that bucket cannot express: the level can be
+//! negative. The clock is read under the budget's lock, so samples apply in the order they are
+//! taken and no refill is counted twice.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_core::ratelimit::{Denied, TokenBucket};
 
 /// What a family's budget counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -141,8 +145,7 @@ impl Budget {
     /// [`BudgetError::OverCapacity`] for a cost above the family's amount.
     pub async fn acquire(&self, family: &Family, cost: u32) -> Result<(), BudgetError> {
         loop {
-            let now = self.clock.now();
-            let wait = match self.account(family, |account| account.take(now, cost))? {
+            let wait = match self.account(family, |account, now| account.take(now, cost))? {
                 Ok(()) => return Ok(()),
                 Err(wait) => wait,
             };
@@ -151,21 +154,16 @@ impl Budget {
     }
 
     /// Records `cost` units the provider billed without being asked, such as a subscription's
-    /// notifications. Never waits: what the family cannot cover now is a debt its next
-    /// acquires pay first.
+    /// notifications. Never waits: what the family cannot cover now is a debt that refills pay
+    /// before anything else.
     ///
     /// # Errors
     ///
     /// [`BudgetError::UnknownFamily`] for a family this budget does not hold.
     pub fn charge(&self, family: &Family, cost: u32) -> Result<(), BudgetError> {
-        let now = self.clock.now();
-        self.account(family, |account| {
-            account.owed = account.owed.saturating_add(u64::from(cost));
-            account.spent = account.spent.saturating_add(u64::from(cost));
-            // What the bucket holds now pays the debt; a remainder waits for the next acquire.
-            match account.settle(now) {
-                Ok(()) | Err(_) => Ok(()),
-            }
+        self.account(family, |account, now| {
+            account.charge(now, cost);
+            Ok(())
         })
     }
 
@@ -175,17 +173,19 @@ impl Budget {
     ///
     /// [`BudgetError::UnknownFamily`] for a family this budget does not hold.
     pub fn spent(&self, family: &Family) -> Result<u64, BudgetError> {
-        self.account(family, |account| Ok(account.spent))
+        self.account(family, |account, _| Ok(account.spent))
     }
 
+    /// Runs `with` on `family`'s account and the clock's time, read under the lock.
     fn account<T>(
         &self,
         family: &Family,
-        with: impl FnOnce(&mut Account) -> Result<T, BudgetError>,
+        with: impl FnOnce(&mut Account, UtcMillis) -> Result<T, BudgetError>,
     ) -> Result<T, BudgetError> {
         let mut accounts = self.lock();
+        let now = self.clock.now();
         match accounts.get_mut(family.name) {
-            Some(account) if account.family == *family => with(account),
+            Some(account) if account.family == *family => with(account, now),
             _ => Err(BudgetError::UnknownFamily(family.name)),
         }
     }
@@ -196,72 +196,83 @@ impl Budget {
     }
 }
 
-/// One family's bucket and what it owes.
+/// One family's bucket.
 #[derive(Debug)]
 struct Account {
     family: Family,
-    bucket: TokenBucket,
-    capacity: u32,
-    /// Charged units the bucket has not covered yet.
-    owed: u64,
+    /// The period in whole milliseconds, at least one.
+    period_ms: u64,
+    /// Tokens times `period_ms`; below zero while charged units are owed.
+    level: i128,
+    last: UtcMillis,
     spent: u64,
 }
 
 impl Account {
     fn new(family: Family, now: UtcMillis) -> Result<Self, BudgetError> {
-        let amount = NonZeroU32::new(family.amount)
-            .filter(|_| family.per.as_millis() > 0)
-            .ok_or(BudgetError::Empty(family.name))?;
-        Ok(Self {
+        let period_ms = u64::try_from(family.per.as_millis()).unwrap_or(u64::MAX);
+        if family.amount == 0 || period_ms == 0 {
+            return Err(BudgetError::Empty(family.name));
+        }
+        let mut account = Self {
             family,
-            bucket: TokenBucket::new(amount, amount, family.per, now),
-            capacity: amount.get(),
-            owed: 0,
+            period_ms,
+            level: 0,
+            last: now,
             spent: 0,
-        })
+        };
+        account.level = account.units(family.amount);
+        Ok(account)
     }
 
-    /// Takes `cost` after paying the debt, or says how long to wait before trying again.
+    /// `tokens` in the level's unit.
+    fn units(&self, tokens: u32) -> i128 {
+        i128::from(tokens) * i128::from(self.period_ms)
+    }
+
+    /// Adds the refill since the last sample, debt first, then caps the level at a full bucket.
+    /// A clock that went back adds nothing, and later refills count from its earlier time.
+    fn refill(&mut self, now: UtcMillis) {
+        let elapsed = now.saturating_duration_since(self.last).as_millis();
+        let added = elapsed.saturating_mul(u128::from(self.family.amount));
+        let added = i128::try_from(added).unwrap_or(i128::MAX);
+        self.level = self
+            .level
+            .saturating_add(added)
+            .min(self.units(self.family.amount));
+        self.last = now;
+    }
+
+    /// Takes `cost`, or says how long until the family holds it.
     fn take(&mut self, now: UtcMillis, cost: u32) -> Result<Result<(), Duration>, BudgetError> {
         if cost == 0 {
             return Ok(Ok(()));
         }
-        if cost > self.capacity {
-            return Err(self.over_capacity(cost));
+        if cost > self.family.amount {
+            return Err(BudgetError::OverCapacity {
+                family: self.family.name,
+                cost,
+            });
         }
-        if let Err(wait) = self.settle(now) {
-            return Ok(Err(wait));
+        self.refill(now);
+        let need = self.units(cost);
+        let missing = need.saturating_sub(self.level);
+        if missing <= 0 {
+            self.level -= need;
+            self.spent = self.spent.saturating_add(u64::from(cost));
+            return Ok(Ok(()));
         }
-        match self.bucket.try_take(now, cost) {
-            Ok(()) => {
-                self.spent = self.spent.saturating_add(u64::from(cost));
-                Ok(Ok(()))
-            }
-            Err(Denied::RetryAfter(wait)) => Ok(Err(wait)),
-            Err(Denied::OverCapacity) => Err(self.over_capacity(cost)),
-        }
+        // One millisecond refills `amount` units.
+        let missing = u128::try_from(missing).unwrap_or(u128::MAX);
+        let wait_ms = missing.div_ceil(u128::from(self.family.amount));
+        Ok(Err(Duration::from_millis(
+            u64::try_from(wait_ms).unwrap_or(u64::MAX),
+        )))
     }
 
-    /// Pays the debt from the bucket, a bucketful at a time, or says how long until the next
-    /// part can be paid.
-    fn settle(&mut self, now: UtcMillis) -> Result<(), Duration> {
-        while self.owed > 0 {
-            let part =
-                u32::try_from(self.owed.min(u64::from(self.capacity))).unwrap_or(self.capacity);
-            match self.bucket.try_take(now, part) {
-                Ok(()) => self.owed = self.owed.saturating_sub(u64::from(part)),
-                Err(Denied::RetryAfter(wait)) => return Err(wait),
-                // `part` never exceeds the capacity; waiting a whole period is the safe answer.
-                Err(Denied::OverCapacity) => return Err(self.family.per),
-            }
-        }
-        Ok(())
-    }
-
-    const fn over_capacity(&self, cost: u32) -> BudgetError {
-        BudgetError::OverCapacity {
-            family: self.family.name,
-            cost,
-        }
+    fn charge(&mut self, now: UtcMillis, cost: u32) {
+        self.refill(now);
+        self.level = self.level.saturating_sub(self.units(cost));
+        self.spent = self.spent.saturating_add(u64::from(cost));
     }
 }

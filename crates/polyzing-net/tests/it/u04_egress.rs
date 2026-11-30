@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,10 +13,11 @@ use futures_util::future::BoxFuture;
 use ipnet::IpNet;
 use polyzing_core::clock::Clock;
 use polyzing_net::egress::{EgressError, EgressPolicy, Lookup};
-use polyzing_net::http::{ClientKind, HttpClient, HttpError, Request};
+use polyzing_net::http::{ClientKind, HttpClient, HttpError, Request, TransportError};
 use polyzing_testkit::clock::ManualClock;
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
@@ -42,14 +43,16 @@ const DENIED_V4: [(&str, &str); 14] = [
     ("240.0.0.0", "255.255.255.255"),
 ];
 
-/// Every denied IPv6 range as its first and last address (BUILD-PLAN U04).
-const DENIED_V6: [(&str, &str); 6] = [
+/// Every denied IPv6 range as its first and last address (BUILD-PLAN U04, plus RFC 9637's
+/// documentation range 3fff::/20).
+const DENIED_V6: [(&str, &str); 7] = [
     ("::", "::"),
     ("::1", "::1"),
     ("fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
     ("fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
     ("ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
     ("2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ("3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"),
 ];
 
 /// IPv6 forms that reach a denied address without being listed: IPv4-compatible, discard,
@@ -90,8 +93,10 @@ const PUBLIC_V4: [&str; 23] = [
 ];
 
 /// Public IPv6 addresses, some just outside a denied range, and 6to4 around a public IPv4.
-const PUBLIC_V6: [&str; 5] = [
+const PUBLIC_V6: [&str; 7] = [
     "2606:4700:4700::1111",
+    "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    "3fff:1000::",
     "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
     "2001:db9::",
     "2002:808:808::",
@@ -143,7 +148,7 @@ fn url(text: &str) -> Url {
 
 /// What a fake name server answers for one name.
 #[derive(Clone, Debug)]
-enum Answer {
+pub(crate) enum Answer {
     Addresses(Vec<IpAddr>),
     Fails(io::ErrorKind),
     Never,
@@ -153,13 +158,13 @@ enum Answer {
 
 /// A name server with fixed answers that counts its lookups.
 #[derive(Debug, Default)]
-struct FakeDns {
+pub(crate) struct FakeDns {
     answers: HashMap<String, Answer>,
     lookups: AtomicUsize,
 }
 
 impl FakeDns {
-    fn with(mut self, name: &str, answer: Answer) -> Self {
+    pub(crate) fn with(mut self, name: &str, answer: Answer) -> Self {
         self.answers.insert(name.to_owned(), answer);
         self
     }
@@ -184,7 +189,7 @@ impl Lookup for FakeDns {
 }
 
 #[cfg(test)]
-fn ip(text: &str) -> IpAddr {
+pub(crate) fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
@@ -193,7 +198,7 @@ fn clock() -> ManualClock {
 }
 
 #[cfg(test)]
-fn policy(clock: &ManualClock, allowlist: &[&str], dns: FakeDns) -> EgressPolicy {
+pub(crate) fn policy(clock: &ManualClock, allowlist: &[&str], dns: FakeDns) -> EgressPolicy {
     let allowlist: Vec<IpNet> = allowlist.iter().map(|net| net.parse().unwrap()).collect();
     EgressPolicy::with_lookup(allowlist, Arc::new(clock.clone()), Arc::new(dns))
 }
@@ -208,7 +213,7 @@ fn permissive(clock: &ManualClock) -> EgressPolicy {
 }
 
 #[cfg(test)]
-fn egress_client(policy: EgressPolicy, clock: &ManualClock) -> HttpClient {
+pub(crate) fn egress_client(policy: EgressPolicy, clock: &ManualClock) -> HttpClient {
     HttpClient::new(ClientKind::Egress(policy), Arc::new(clock.clone())).unwrap()
 }
 
@@ -499,6 +504,42 @@ async fn redirects_are_returned_not_followed() {
     }
     assert_eq!(seen, ["/hook", "/hook"]);
     assert_eq!(server.accepted(), 2);
+}
+
+#[tokio::test]
+async fn transport_errors_never_show_the_resolved_peer() {
+    // A port nothing listens on: the resolved peer refuses the connection.
+    let closed = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let clock = clock();
+    let dns = FakeDns::default().with("refused.test", Answer::Addresses(vec![ip("127.0.0.1")]));
+    let client = egress_client(policy(&clock, &["127.0.0.1/32"], dns), &clock);
+    let target = url(&format!("http://refused.test:{closed}/secret-path"));
+    let mut task = tokio::spawn(async move { client.send(Request::get(target)).await });
+
+    let err = loop {
+        tokio::select! {
+            done = &mut task => break done.unwrap().unwrap_err(),
+            () = clock.wait_for_sleepers(2) => clock.advance(Duration::from_millis(1)),
+        }
+    };
+
+    // Connects keep failing until the deadline, which a last turn can also run into.
+    assert!(
+        matches!(
+            err,
+            HttpError::Transport(TransportError::Connect) | HttpError::Timeout(_)
+        ),
+        "{err:?}"
+    );
+    let port = closed.to_string();
+    for shown in [err.to_string(), format!("{err:?}")] {
+        for secret in ["127.0.0.1", port.as_str(), "refused.test", "secret-path"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
 }
 
 /// Collects the warnings logged while it is the default subscriber.

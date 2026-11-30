@@ -2,10 +2,21 @@
 //! calling `tls::ensure_provider` first (A §3.10, §13).
 //!
 //! A send runs against one deadline on the caller's `Clock`, the kind's `total` from the start:
-//! connecting, retries, the response and its body. A connect that fails, or a connection reset
-//! before any response, is retried with full-jitter backoff (A §3.11) while the deadline allows;
-//! the CloudFront hosts reset about half of fresh TLS handshakes. Redirects are never followed,
-//! and reqwest errors are kept without their URL, since a webhook URL can carry a secret.
+//! waiting for the host, connecting, retries, the response and its body.
+//!
+//! Connect pacing is per host and shared by every request through one client (A §3.11). Fresh
+//! connects to a host start at least [`STAGGER`] apart, and a host whose attempts fail is tried
+//! again only when its backoff allows, so successive requests keep to its cadence, one try every
+//! 30 s once it counts as down. Requests on pooled connections never wait for a turn. The
+//! stagger works in the resolver, so hosts given as literal addresses, which reqwest connects to
+//! without resolving, share the backoff but are not staggered.
+//!
+//! A failure before anything was sent (connect, TLS, connect timeout) is retried for every
+//! method. A connection reset or closed after the request may have been written is retried only
+//! for idempotent methods: a POST gets it back, so a delivery actor counts the attempt instead of
+//! the client sending it again silently. Redirects are never followed and proxy variables are
+//! ignored. Errors keep only a [`TransportError`] category, because reqwest's errors carry the
+//! URL and the resolved peer, and either can be a secret.
 //!
 //! Response bodies are capped per kind. An egress body over [`EGRESS_BODY_LIMIT`] is cut there
 //! and marked truncated, because a webhook's answer only matters for its status; a Polymarket or
@@ -13,15 +24,17 @@
 
 use std::error::Error as StdError;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, redirect};
 use url::Url;
 
-use crate::backoff::{Backoff, CONNECT};
+use crate::backoff::{CONNECT, HostBackoff, STAGGER, Stagger};
 use crate::egress::{EgressError, EgressPolicy, EgressResolver, Scheme};
 use crate::tls::{TlsError, ensure_provider};
 
@@ -37,6 +50,11 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 
 const USER_AGENT: &str = concat!("polyzing/", env!("CARGO_PKG_VERSION"));
 
+/// hyper's message for a connection that closed before the response was complete. hyper is not
+/// a dependency this crate can name, so its error is recognised by this message; the lockfile
+/// pins hyper, and the tests of a closed connection fail if the message changes.
+const EARLY_CLOSE: &str = "connection closed before message completed";
+
 /// What a client talks to; each kind has its own timeouts and body limit.
 #[derive(Clone, Debug)]
 pub enum ClientKind {
@@ -49,11 +67,16 @@ pub enum ClientKind {
 }
 
 /// A kind's timeouts.
+///
+/// `total` runs on the client's `Clock`. `connect` is the one wait in this crate that does
+/// not: reqwest enforces it on tokio's real-time timer and has no hook for another clock. The
+/// `total` deadline bounds it in tests, and when it fires the send sees
+/// [`TransportError::Timeout`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
     /// One connect: DNS, TCP and TLS.
     pub connect: Duration,
-    /// The whole send, retries and body included.
+    /// The whole send, waits and retries and body included.
     pub total: Duration,
 }
 
@@ -153,6 +176,39 @@ pub struct Response {
     pub truncated: bool,
 }
 
+/// What failed on the wire, as a category only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum TransportError {
+    /// No TCP connection: refused, unreachable, or the name did not resolve.
+    #[error("connecting failed")]
+    Connect,
+    /// The TLS handshake failed or was cut off.
+    #[error("the TLS handshake failed")]
+    Tls,
+    /// Connecting took longer than the kind's connect timeout.
+    #[error("connecting timed out")]
+    Timeout,
+    /// The connection was reset or closed after the request may have been written, before the
+    /// response head was complete.
+    #[error("the connection closed before a response")]
+    Reset,
+    /// The response body was cut off or could not be read.
+    #[error("the response body could not be read")]
+    Body,
+    /// The response was not valid HTTP.
+    #[error("the response was not valid HTTP")]
+    Status,
+}
+
+impl TransportError {
+    /// Whether the failure came before any of the request was sent, so sending it again cannot
+    /// deliver it twice.
+    #[must_use]
+    pub const fn before_sending(self) -> bool {
+        matches!(self, Self::Connect | Self::Tls | Self::Timeout)
+    }
+}
+
 /// Why a send failed.
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
@@ -161,19 +217,23 @@ pub enum HttpError {
     Tls(#[from] TlsError),
     /// reqwest refused the client's configuration.
     #[error("building the HTTP client failed: {0}")]
-    Build(reqwest::Error),
+    Build(String),
     /// The egress policy refused the target at send.
     #[error(transparent)]
     Egress(#[from] EgressError),
-    /// Connecting kept failing until the deadline left no room for another attempt.
-    #[error("connecting failed: {0}")]
-    Connect(reqwest::Error),
-    /// The request failed after connecting: a malformed or cut-off response.
-    #[error("the request failed: {0}")]
-    Request(reqwest::Error),
+    /// The last attempt failed on the wire, and no retry was allowed or left before the deadline.
+    #[error(transparent)]
+    Transport(TransportError),
     /// No complete response within the kind's total timeout.
     #[error("no complete response within {0:?}")]
     Timeout(Duration),
+    /// Earlier attempts at the host failed, and it may not be tried again before the deadline.
+    /// Nothing was sent.
+    #[error("the host is backing off after failed connects; next try in {retry_in:?}")]
+    BackingOff {
+        /// How long until the host may be tried again.
+        retry_in: Duration,
+    },
     /// A Polymarket or RPC body over [`API_BODY_LIMIT`].
     #[error("the {status} response body is over {limit} bytes")]
     BodyTooLarge {
@@ -184,11 +244,24 @@ pub enum HttpError {
     },
 }
 
-/// An HTTP client of one [`ClientKind`]. Clones share connections.
+impl HttpError {
+    /// Whether the request certainly never reached the server, so it is not an attempt.
+    #[must_use]
+    pub const fn never_sent(&self) -> bool {
+        match self {
+            Self::Tls(_) | Self::Build(_) | Self::Egress(_) | Self::BackingOff { .. } => true,
+            Self::Transport(failure) => failure.before_sending(),
+            Self::Timeout(_) | Self::BodyTooLarge { .. } => false,
+        }
+    }
+}
+
+/// An HTTP client of one [`ClientKind`]. Clones share connections and connect pacing.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
     kind: ClientKind,
     clock: Arc<dyn Clock>,
+    backoff: Arc<HostBackoff>,
     client: reqwest::Client,
     /// Egress only, with an allowlist: plain http, resolving to allowlisted addresses only.
     plain: Option<reqwest::Client>,
@@ -203,25 +276,33 @@ impl HttpClient {
     /// [`HttpError::Build`] when reqwest refuses the configuration.
     pub fn new(kind: ClientKind, clock: Arc<dyn Clock>) -> Result<Self, HttpError> {
         ensure_provider()?;
+        let stagger = Arc::new(Stagger::new(Arc::clone(&clock), STAGGER));
+        let staggered = |inner: Arc<dyn Resolve>| StaggeredResolver {
+            inner,
+            stagger: Arc::clone(&stagger),
+        };
         let (client, plain) = match &kind {
-            ClientKind::Polymarket | ClientKind::Rpc => (build(builder(&kind))?, None),
+            ClientKind::Polymarket | ClientKind::Rpc => {
+                let system = staggered(Arc::new(SystemResolver));
+                (build(builder(&kind, system))?, None)
+            }
             ClientKind::Egress(policy) => {
-                let https = builder(&kind)
-                    .https_only(true)
-                    .dns_resolver(EgressResolver::new(policy.clone(), Scheme::Https));
+                let https_names = EgressResolver::new(policy.clone(), Scheme::Https);
+                let https = builder(&kind, staggered(Arc::new(https_names))).https_only(true);
                 let plain = if policy.allowlist().is_empty() {
                     None
                 } else {
-                    let http = builder(&kind)
-                        .dns_resolver(EgressResolver::new(policy.clone(), Scheme::Http));
-                    Some(build(http)?)
+                    let http_names = EgressResolver::new(policy.clone(), Scheme::Http);
+                    Some(build(builder(&kind, staggered(Arc::new(http_names))))?)
                 };
                 (build(https)?, plain)
             }
         };
+        let backoff = Arc::new(HostBackoff::new(Arc::clone(&clock), CONNECT));
         Ok(Self {
             kind,
             clock,
+            backoff,
             client,
             plain,
         })
@@ -237,16 +318,17 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// [`HttpError`]: the egress policy refused the target, connecting kept failing, the
-    /// response was malformed or too large, or the deadline passed.
+    /// [`HttpError`]: the egress policy refused the target, the host is backing off, the wire
+    /// failed in a way that was not retried, the response was too large, or the deadline passed.
     pub async fn send(&self, request: Request) -> Result<Response, HttpError> {
         let client = self.client_for(&request.url)?;
+        let host = request.url.host_str().unwrap_or_default();
         let total = self.kind.timeouts().total;
         let deadline = self.clock.now().saturating_add(total);
         tokio::select! {
             biased;
             () = self.clock.sleep_until(deadline) => Err(HttpError::Timeout(total)),
-            sent = self.send_with_retries(client, &request, deadline) => sent,
+            sent = self.send_with_retries(client, &request, host, deadline) => sent,
         }
     }
 
@@ -267,21 +349,39 @@ impl HttpClient {
         &self,
         client: &reqwest::Client,
         request: &Request,
+        host: &str,
         deadline: UtcMillis,
     ) -> Result<Response, HttpError> {
-        let mut backoff = Backoff::full_jitter(CONNECT);
+        let mut last_failure = None;
         loop {
-            let failed = match self.attempt(client, request).await {
-                Ok(response) => return Ok(response),
-                Err(Failure::Final(err)) => return Err(err),
-                Err(Failure::Connect(err)) => err,
-            };
-            let resume = self.clock.now().saturating_add(backoff.next_delay());
-            if resume >= deadline {
-                return Err(HttpError::Connect(failed));
+            if let Some(retry_at) = self.backoff.retry_at(host) {
+                if retry_at >= deadline {
+                    return Err(last_failure.map_or_else(
+                        || HttpError::BackingOff {
+                            retry_in: retry_at.saturating_duration_since(self.clock.now()),
+                        },
+                        HttpError::Transport,
+                    ));
+                }
+                self.clock.sleep_until(retry_at).await;
+                continue;
             }
-            tracing::debug!(error = %failed, attempt = backoff.failures(), "retrying a failed connect");
-            self.clock.sleep_until(resume).await;
+            let failure = match self.attempt(client, request).await {
+                Ok(response) => {
+                    self.backoff.succeeded(host);
+                    return Ok(response);
+                }
+                Err(Failure::Final(err)) => return Err(err),
+                Err(Failure::Transport(failure)) => failure,
+            };
+            let retry = failure.before_sending()
+                || (failure == TransportError::Reset && request.method.is_idempotent());
+            if !retry {
+                return Err(HttpError::Transport(failure));
+            }
+            self.backoff.failed(host);
+            tracing::debug!(%failure, "retrying a failed request");
+            last_failure = Some(failure);
         }
     }
 
@@ -296,26 +396,41 @@ impl HttpClient {
         if let Some(body) = &request.body {
             outgoing = outgoing.body(body.clone());
         }
-        let mut response = outgoing.send().await.map_err(classify)?;
+        let mut response = outgoing.send().await.map_err(|err| classify(&err))?;
         let status = response.status();
         let headers = std::mem::take(response.headers_mut());
         let limit = self.kind.body_limit();
+        let truncates = self.kind.truncates();
         let too_large = Failure::Final(HttpError::BodyTooLarge { status, limit });
         let declared = response
             .content_length()
             .map(|length| usize::try_from(length).unwrap_or(usize::MAX));
-        if !self.kind.truncates() && declared.is_some_and(|length| length > limit) {
+        let declared_over = declared.is_some_and(|length| length > limit);
+        if declared_over && !truncates {
             return Err(too_large);
         }
         let mut body = Vec::with_capacity(declared.unwrap_or(0).min(limit));
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| Failure::Final(HttpError::Request(err.without_url())))?
-        {
+        loop {
+            // The declared length already proves the body goes on: waiting for more of it
+            // could only delay the answer.
+            if declared_over && body.len() >= limit {
+                return Ok(Response {
+                    status,
+                    headers,
+                    body,
+                    truncated: true,
+                });
+            }
+            let next = response
+                .chunk()
+                .await
+                .map_err(|_| Failure::Final(HttpError::Transport(TransportError::Body)))?;
+            let Some(chunk) = next else {
+                break;
+            };
             let room = limit.saturating_sub(body.len());
             if chunk.len() > room {
-                if !self.kind.truncates() {
+                if !truncates {
                     return Err(too_large);
                 }
                 body.extend_from_slice(chunk.get(..room).unwrap_or_default());
@@ -339,55 +454,122 @@ impl HttpClient {
 
 /// How one attempt failed.
 enum Failure {
-    /// Before any response, in a way another attempt may fix.
-    Connect(reqwest::Error),
+    /// On the wire, in a way another attempt may get past.
+    Transport(TransportError),
     /// For good.
     Final(HttpError),
 }
 
-/// Sorts a failed send: an egress refusal, a connect failure or reset worth retrying, or
-/// anything else.
-fn classify(err: reqwest::Error) -> Failure {
-    if let Some(refused) = find_cause::<EgressError>(&err) {
+/// Sorts a failed send into an egress refusal or a wire failure, keeping nothing of the error
+/// itself.
+fn classify(err: &reqwest::Error) -> Failure {
+    let causes = causes(err);
+    if let Some(refused) = causes
+        .iter()
+        .find_map(|cause| cause.downcast_ref::<EgressError>())
+    {
         return Failure::Final(HttpError::Egress(refused.clone()));
     }
-    let err = err.without_url();
-    let reset = find_cause::<io::Error>(&err).is_some_and(|io| {
-        matches!(
-            io.kind(),
-            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
-        )
+    let cut_off = causes.iter().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            )
+        })
     });
-    if err.is_connect() || reset {
-        Failure::Connect(err)
-    } else {
-        Failure::Final(HttpError::Request(err))
-    }
-}
-
-/// The first error of type `T` in `err`'s chain of causes.
-fn find_cause<'a, T: StdError + 'static>(err: &'a (dyn StdError + 'static)) -> Option<&'a T> {
-    let mut next = Some(err);
-    while let Some(current) = next {
-        if let Some(found) = current.downcast_ref::<T>() {
-            return Some(found);
+    let failure = if err.is_connect() {
+        // TCP is up once anything reads or writes, so a cut-off connect is the TLS handshake.
+        if cut_off || causes.iter().any(|cause| cause.is::<rustls::Error>()) {
+            TransportError::Tls
+        } else if err.is_timeout() {
+            TransportError::Timeout
+        } else {
+            TransportError::Connect
         }
-        next = current.source();
-    }
-    None
+    } else if err.is_body() || err.is_decode() {
+        TransportError::Body
+    } else if cut_off || causes.iter().any(|cause| cause.to_string() == EARLY_CLOSE) {
+        TransportError::Reset
+    } else {
+        TransportError::Status
+    };
+    Failure::Transport(failure)
 }
 
-/// What every kind shares: no proxy from the environment, so egress checks the address it
-/// really connects to and tests stay on loopback, and no redirects.
-fn builder(kind: &ClientKind) -> reqwest::ClientBuilder {
+/// `err` and its causes, looking inside `io::Error`s, whose `source` skips the error they wrap.
+fn causes<'a>(err: &'a (dyn StdError + 'static)) -> Vec<&'a (dyn StdError + 'static)> {
+    let mut causes = Vec::new();
+    let mut next = Some(err);
+    while let Some(cause) = next {
+        causes.push(cause);
+        next = match cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            Some(wrapped) => Some(wrapped),
+            None => cause.source(),
+        };
+    }
+    causes
+}
+
+/// Resolves through the system resolver (`tokio::net::lookup_host`, no hickory).
+#[derive(Debug)]
+struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Addrs = Box::new(
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await?
+                    .collect::<Vec<SocketAddr>>()
+                    .into_iter(),
+            );
+            Ok(addrs)
+        })
+    }
+}
+
+/// Resolves through `inner`, then waits for the host's turn: reqwest resolves only to open a
+/// fresh connection, so pooled ones never wait.
+struct StaggeredResolver {
+    inner: Arc<dyn Resolve>,
+    stagger: Arc<Stagger>,
+}
+
+impl Resolve for StaggeredResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let resolving = self.inner.resolve(name);
+        let stagger = Arc::clone(&self.stagger);
+        Box::pin(async move {
+            let addrs = resolving.await?;
+            stagger.wait_turn(&host).await;
+            Ok(addrs)
+        })
+    }
+}
+
+/// What every kind shares: the staggered resolver, no proxy from the environment (so egress
+/// checks the address it really connects to), and no redirects.
+fn builder(kind: &ClientKind, resolver: StaggeredResolver) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(kind.timeouts().connect)
         .pool_idle_timeout(POOL_IDLE)
         .redirect(redirect::Policy::none())
         .no_proxy()
+        .dns_resolver(resolver)
 }
 
 fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, HttpError> {
-    builder.build().map_err(HttpError::Build)
+    builder
+        .build()
+        .map_err(|err| HttpError::Build(err.without_url().to_string()))
 }
