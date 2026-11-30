@@ -1,5 +1,934 @@
-//! Seams between polyzing-web and the components it must not depend on.
+//! Seams between components that must not depend on each other (BUILD-PLAN U00b3).
 //!
-//! Stub, reserved for U00b3: `AppCtx`'s `HealthView` and `MarketSearch` are implemented by
-//! polyzing-sources and consumed by polyzing-web, so they must live in a crate both depend on,
-//! which is core or store (BUILD-PLAN U00b3). U00b2 declares no items here.
+//! polyzing-web never depends on polyzing-sources or polyzing-discord, and sources and delivery
+//! never depend on polyzing-engine. The traits where they meet live here, in the crate every one
+//! of them depends on, and polyzing-app wires the implementations together:
+//! - Engine intake, implemented by polyzing-engine's `EngineHandle` (U13): [`IngestSink`]
+//!   (connector ingest on the control lane), [`EngineControl`] (activation, rule tests and flood
+//!   acknowledgement), [`FactSink`] (the facts lane) and [`EdgeSink`] (the edges lane).
+//! - Web parts, which a component hands to the web through `polyzing-app`'s `WebParts`:
+//!   [`HealthView`] (U37), [`MarketSearch`] (U37 over U30's catalogue) and [`DiscordSetup`]
+//!   (U17b). A process without the component that provides one uses [`NotConfigured`], which
+//!   says so explicitly instead of answering with an empty result.
+//! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
+//!
+//! Frozen by U00b3, changed only with owner approval: every item here. [`FactsItem`] is the one
+//! planned extension: U2C adds the chain finality item for milestone 2.
+
+use std::fmt;
+use std::future::{Future, ready};
+use std::num::NonZeroU32;
+use std::str::FromStr;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use twilight_model::id::Id;
+use twilight_model::id::marker::{ChannelMarker, GuildMarker, RoleMarker};
+use url::Url;
+
+use crate::clock::UtcMillis;
+use crate::enrich::EnrichHook;
+use crate::event::connector::{ConnectorEvent, ItemOutcome};
+use crate::event::envelope::Envelope;
+use crate::event::kinds::{SignalEdge, Tag};
+use crate::ids::{AlertId, ConditionId, ConfigRevision, RuleId, SourceId, TenantId, TokenId};
+
+/// One of the engine's three intake lanes, drained control first, then edges, then facts (A §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    /// Connector ingest, rule tests, activations and acknowledgements: capacity 1,024, each
+    /// request with a reply.
+    Control,
+    /// Detector edges from market-state: capacity 256, offered without waiting (A §3.6).
+    Edges,
+    /// Enriched public facts and system events: capacity 4,096; senders wait while it is full.
+    Facts,
+}
+
+/// Why the engine did not take a request. Nothing of the request was stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum EngineUnavailable {
+    /// The lane, or the writer queue behind it, is full. Ingest answers 503 with `Retry-After`
+    /// (A §8.2); other callers retry later.
+    #[error("the engine's {0:?} lane is full")]
+    Saturated(Lane),
+    /// The engine has stopped: the process is shutting down, or a fatal commit error ended it.
+    #[error("the engine has stopped")]
+    Stopped,
+}
+
+/// The engine has stopped: the process is shutting down, or a fatal commit error ended it.
+/// What a sender that waits for room gets instead of [`EngineUnavailable::Saturated`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("the engine has stopped")]
+pub struct EngineStopped;
+
+/// A batch of connector events from one source of one tenant, validated and enriched: what one
+/// `POST /v1/events` or one test event submits (A §8.2).
+///
+/// Holds 1 to [`IngestBatch::MAX_EVENTS`] events, so the engine never sees an empty or
+/// oversized batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestBatch {
+    tenant: TenantId,
+    source: SourceId,
+    events: Vec<ConnectorEvent>,
+}
+
+/// A batch with no events or more than [`IngestBatch::MAX_EVENTS`]; carries the count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("an ingest batch holds 1 to 100 events, not {0}")]
+pub struct BatchSizeError(pub usize);
+
+impl IngestBatch {
+    /// The most events one request may carry (A §8.4).
+    pub const MAX_EVENTS: usize = 100;
+
+    /// The events of `source`, owned by `tenant`, in request order.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchSizeError`] when `events` is empty or longer than [`Self::MAX_EVENTS`].
+    pub fn new(
+        tenant: TenantId,
+        source: SourceId,
+        events: Vec<ConnectorEvent>,
+    ) -> Result<Self, BatchSizeError> {
+        check_batch_size(events.len())?;
+        Ok(Self {
+            tenant,
+            source,
+            events,
+        })
+    }
+
+    /// The tenant that owns the source.
+    #[must_use]
+    pub const fn tenant(&self) -> TenantId {
+        self.tenant
+    }
+
+    /// The source the events came from, taken from the API key (A §8.2).
+    #[must_use]
+    pub const fn source(&self) -> SourceId {
+        self.source
+    }
+
+    /// The events, in request order.
+    #[must_use]
+    pub fn events(&self) -> &[ConnectorEvent] {
+        &self.events
+    }
+
+    /// The events, in request order, by value.
+    #[must_use]
+    pub fn into_events(self) -> Vec<ConnectorEvent> {
+        self.events
+    }
+}
+
+/// `Ok` for 1 to [`IngestBatch::MAX_EVENTS`] events.
+fn check_batch_size(len: usize) -> Result<(), BatchSizeError> {
+    if (1..=IngestBatch::MAX_EVENTS).contains(&len) {
+        Ok(())
+    } else {
+        Err(BatchSizeError(len))
+    }
+}
+
+/// What the engine did with each event of an [`IngestBatch`], after COMMIT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    /// One outcome per event, in request order.
+    pub items: Vec<ItemOutcome>,
+}
+
+/// Connector ingest: the seam between the ingest handler (U14) and the engine (U13).
+pub trait IngestSink: Send + Sync {
+    /// Submits `batch` on the control lane and resolves once its events are committed, so a
+    /// reply never acknowledges an event a crash could lose (A §6.7, §8.2).
+    ///
+    /// Duplicates and conflicts are decided by the engine against the batch and the committed
+    /// rows; the handler makes no check of its own. A full control lane or writer queue answers
+    /// [`EngineUnavailable::Saturated`] at once instead of waiting.
+    fn submit(&self, batch: IngestBatch)
+    -> BoxFuture<'_, Result<SubmitOutcome, EngineUnavailable>>;
+}
+
+/// The result of an activation request (A §6.3 step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    /// The saved revision, or a newer one, is active; carries the active revision.
+    Active(ConfigRevision),
+    /// Two seconds passed first. The save stands and activates later. Carries the revision
+    /// active now, or `None` while the tenant has no active rule set.
+    Pending {
+        /// The revision active when the wait ended.
+        active: Option<ConfigRevision>,
+    },
+}
+
+/// The result of a rule test (`POST /v1/rules/{id}/test`, A §6.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleTest {
+    /// A synthetic alert, labelled as a test, was committed and goes through the rule's real
+    /// routes. Carries its id.
+    Fired(AlertId),
+    /// The tenant has no rule with this id.
+    UnknownRule,
+}
+
+/// Requests the web and delivery make of the engine, each answered on the control lane.
+pub trait EngineControl: Send + Sync {
+    /// Asks the engine to compile and install the tenant's rules now that `saved` is stored.
+    ///
+    /// Resolves with [`Activation::Active`] once `saved` or a newer revision is active, or with
+    /// [`Activation::Pending`] after 2 s on the engine's clock (A §6.3: a save returns after
+    /// activation, or after 2 s with `saved_revision` and `active_revision`). Every save that
+    /// bumps a config revision calls it: rule, list, destination, mute, schedule and tenant
+    /// settings saves (web), and a destination an actor disables (delivery).
+    fn activate(
+        &self,
+        tenant: TenantId,
+        saved: ConfigRevision,
+    ) -> BoxFuture<'_, Result<Activation, EngineUnavailable>>;
+
+    /// Fires a synthetic test alert of `rule` from its trigger's catalog example facts through
+    /// the rule's real routes, and resolves after COMMIT.
+    fn test_rule(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+    ) -> BoxFuture<'_, Result<RuleTest, EngineUnavailable>>;
+
+    /// Tells the engine that the tenant acknowledged the `system.flood` alert `alert`, after
+    /// `AlertStore::acknowledge` recorded it. The engine rebuilds the tenant's flood holds from
+    /// `AlertStore::flood_trips_since` and resolves once the rebuilt holds are in effect, so a
+    /// destination held after its third trip in 24 h leaves digest mode (A §6.5).
+    fn acknowledge_flood(
+        &self,
+        tenant: TenantId,
+        alert: AlertId,
+    ) -> BoxFuture<'_, Result<(), EngineUnavailable>>;
+}
+
+/// One item of the facts lane. Items commit in the order they were sent (A §2, §6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FactsItem {
+    /// An enriched fact: a public fact from a Polymarket source, or a system event raised by
+    /// delivery or a source. Its markets are resolved, or `Unknown`, before it is sent, so the
+    /// engine never waits on the network.
+    Fact(Envelope),
+}
+
+/// The facts lane, for sources and for components that raise system events.
+pub trait FactSink: Send + Sync {
+    /// Puts `item` on the facts lane, waiting while it is full; a slow engine or writer slows the
+    /// sender down and never drops an item (A §2, §3.9). Resolves once the lane holds the item,
+    /// before it commits.
+    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>>;
+}
+
+/// An edge the edges lane did not take; it comes back so the sender can keep it.
+#[derive(Debug)]
+pub enum EdgeRefused {
+    /// The lane is full. The shard keeps the latest edge per `(rule_version, group)`, counts the
+    /// rest and offers the kept ones once [`EdgeSink::ready`] completes (A §3.6).
+    Full(SignalEdge),
+    /// The engine has stopped.
+    Stopped(SignalEdge),
+}
+
+/// The edges lane, for the market-state shards (U35).
+pub trait EdgeSink: Send + Sync {
+    /// Offers `edge` to the edges lane without waiting: a shard's read loop never awaits the
+    /// engine (A §3.6).
+    ///
+    /// # Errors
+    ///
+    /// [`EdgeRefused`] with the edge when the lane is full or the engine has stopped.
+    fn try_send(&self, edge: SignalEdge) -> Result<(), EdgeRefused>;
+
+    /// Completes once the edges lane has room, or with [`EngineStopped`]. Only a hint: another
+    /// shard can take the room first, so the caller offers again with [`EdgeSink::try_send`].
+    fn ready(&self) -> BoxFuture<'_, Result<(), EngineStopped>>;
+}
+
+/// A part of the Polymarket sources that runs only while compiled rules need it (A §3.12).
+///
+/// The serde and text names are the `POLYZING_SOURCES` names, which can only switch parts off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePart {
+    /// S1: taker `OrderFilled` logs of the three exchanges, for `trade` rules on markets, tags
+    /// or `any` (A §3.3).
+    ChainTrades,
+    /// S2: `OrderFilled` logs with a followed wallet as maker.
+    ChainWalletFills,
+    /// S3: `TransferSingle` and `TransferBatch` of followed wallets, the position truth.
+    ChainWalletTransfers,
+    /// S4: condition resolution events.
+    ChainResolutions,
+    /// S5: new heads, which every chain part needs.
+    ChainHeads,
+    /// Seeding and the hourly OPEN audit of followed wallets' positions (A §5).
+    Positions,
+    /// The 15 s Data API reconciler (A §3.8).
+    Reconciler,
+    /// The Data API failover poller, running only while both chain providers are stale.
+    Failover,
+    /// The `/v2/resolutions` poller for watched markets (A §3.4).
+    Resolutions,
+    /// The Gamma market catalogue (A §3.5).
+    GammaCatalogue,
+    /// The CLOB book shards for market and detector rules (A §3.6).
+    ClobBooks,
+    /// The token-less CLOB lifecycle socket for new-market hints.
+    ClobLifecycle,
+}
+
+impl SourcePart {
+    /// Every part, in the order health reports list them.
+    pub const ALL: [Self; 12] = [
+        Self::ChainTrades,
+        Self::ChainWalletFills,
+        Self::ChainWalletTransfers,
+        Self::ChainResolutions,
+        Self::ChainHeads,
+        Self::Positions,
+        Self::Reconciler,
+        Self::Failover,
+        Self::Resolutions,
+        Self::GammaCatalogue,
+        Self::ClobBooks,
+        Self::ClobLifecycle,
+    ];
+
+    /// The part's name, as `POLYZING_SOURCES`, logs and the health page write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChainTrades => "chain_trades",
+            Self::ChainWalletFills => "chain_wallet_fills",
+            Self::ChainWalletTransfers => "chain_wallet_transfers",
+            Self::ChainResolutions => "chain_resolutions",
+            Self::ChainHeads => "chain_heads",
+            Self::Positions => "positions",
+            Self::Reconciler => "reconciler",
+            Self::Failover => "failover",
+            Self::Resolutions => "resolutions",
+            Self::GammaCatalogue => "gamma_catalogue",
+            Self::ClobBooks => "clob_books",
+            Self::ClobLifecycle => "clob_lifecycle",
+        }
+    }
+}
+
+impl fmt::Display for SourcePart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A source part name that is not one of [`SourcePart::ALL`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("unknown source part {0:?}")]
+pub struct UnknownSourcePart(pub String);
+
+impl FromStr for SourcePart {
+    type Err = UnknownSourcePart;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|part| part.as_str() == name)
+            .ok_or_else(|| UnknownSourcePart(name.to_owned()))
+    }
+}
+
+/// How a source part is doing (A §3.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PartState {
+    /// Switched off by `POLYZING_SOURCES`.
+    Off,
+    /// No compiled rule needs it, so it opens no connection ("idle: no rule needs it").
+    Idle,
+    /// Needed and connecting, seeding or backfilling.
+    Starting,
+    /// Needed and fresh.
+    Healthy,
+    /// Serving, but behind or on a fallback: a lagging finality sweep, a full writer queue, a
+    /// standby provider carrying the subscriptions.
+    Degraded,
+    /// Needed, and its data stopped arriving: `system.feed_stale` was raised.
+    Stale,
+    /// Needed and failing to connect.
+    Down,
+}
+
+impl PartState {
+    /// Whether this state lets `/readyz` pass: a part that is off, idle, healthy or degraded
+    /// serves every rule that needs it, possibly late (A §12).
+    #[must_use]
+    pub const fn is_ready(self) -> bool {
+        match self {
+            Self::Off | Self::Idle | Self::Healthy | Self::Degraded => true,
+            Self::Starting | Self::Stale | Self::Down => false,
+        }
+    }
+}
+
+/// One named number on the health page: a lag in blocks, projected CU days to quota, a counter
+/// such as `sweep_found_unseen_total` (A §3.9, §9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Measurement {
+    /// The metric's name, as Prometheus exposes it.
+    pub name: &'static str,
+    /// Its current value.
+    pub value: u64,
+}
+
+/// The health of one source part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartHealth {
+    /// Which part.
+    pub part: SourcePart,
+    /// Its state.
+    pub state: PartState,
+    /// When it entered that state.
+    pub since: UtcMillis,
+    /// How far behind its newest data is, when it has a notion of lag.
+    pub lag: Option<Duration>,
+    /// Its latest error, for display; never a secret or a followed wallet.
+    pub last_error: Option<String>,
+    /// Its numbers for the health page.
+    pub measurements: Vec<Measurement>,
+}
+
+/// The health of the Polymarket sources in this process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceHealth {
+    /// No sources component runs in this process: milestone 1, or a role without ingest.
+    NotConfigured,
+    /// Every part, in [`SourcePart::ALL`] order.
+    Running(Vec<PartHealth>),
+}
+
+impl SourceHealth {
+    /// Whether every part a rule needs is serving, for `/readyz` (A §12). With no sources
+    /// there is nothing to wait for.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        match self {
+            Self::NotConfigured => true,
+            Self::Running(parts) => parts.iter().all(|part| part.state.is_ready()),
+        }
+    }
+}
+
+/// Source health for `/readyz` and the health page (U11b, U37).
+pub trait HealthView: Send + Sync {
+    /// The current health of every source part, read from memory without waiting.
+    fn source_health(&self) -> SourceHealth;
+}
+
+/// Text to search the market catalogue for: 1 to 100 characters after trimming.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MarketQuery(String);
+
+/// Search text that is empty or longer than 100 characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("a market search is 1 to 100 characters")]
+pub struct InvalidMarketQuery;
+
+impl MarketQuery {
+    /// The longest search, in characters.
+    pub const MAX_CHARS: usize = 100;
+
+    /// `text` with surrounding whitespace removed.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidMarketQuery`] when nothing is left or more than [`Self::MAX_CHARS`] is.
+    pub fn new(text: &str) -> Result<Self, InvalidMarketQuery> {
+        let trimmed = text.trim();
+        let chars = trimmed.chars().count();
+        if (1..=Self::MAX_CHARS).contains(&chars) {
+            Ok(Self(trimmed.to_owned()))
+        } else {
+            Err(InvalidMarketQuery)
+        }
+    }
+
+    /// The search text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A Polymarket market slug, as in `polymarket.com/event/<slug>`: 1 to 200 characters of
+/// lowercase ASCII letters, digits and hyphens.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MarketSlug(String);
+
+/// Text that is not a market slug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("a market slug is 1 to 200 lowercase letters, digits and hyphens")]
+pub struct InvalidMarketSlug;
+
+impl MarketSlug {
+    /// The longest slug, in characters.
+    pub const MAX_CHARS: usize = 200;
+
+    /// `text` as a slug.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidMarketSlug`] when `text` is empty, too long or has another character.
+    pub fn new(text: &str) -> Result<Self, InvalidMarketSlug> {
+        let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if (1..=Self::MAX_CHARS).contains(&text.len()) && text.chars().all(allowed) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(InvalidMarketSlug)
+        }
+    }
+
+    /// The slug.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One outcome of a market found by a search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeHit {
+    /// The outcome's label, such as "Yes".
+    pub label: String,
+    /// The outcome's token.
+    pub token: TokenId,
+}
+
+/// A market found in the catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketHit {
+    /// The market's condition.
+    pub condition_id: ConditionId,
+    /// Its question, as Gamma writes it. Untrusted text: pages escape it.
+    pub question: String,
+    /// Its slug.
+    pub slug: MarketSlug,
+    /// Its outcomes with their tokens.
+    pub outcomes: Vec<OutcomeHit>,
+    /// Its tags.
+    pub tags: Vec<Tag>,
+    /// Whether it has closed.
+    pub closed: bool,
+    /// Its end date, when Gamma gives one.
+    pub end_date: Option<UtcMillis>,
+}
+
+/// Why a market search gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum MarketSearchError {
+    /// No sources component runs in this process, so there is no catalogue.
+    #[error("market search is not configured in this process")]
+    NotConfigured,
+    /// The catalogue is still syncing or Gamma failed; trying again later can succeed.
+    #[error("the market catalogue is unavailable")]
+    Unavailable,
+}
+
+/// Market search over the Gamma catalogue, for list editing and market pickers (U37, A §9).
+///
+/// Opening a picker is demand: the catalogue syncs while someone searches it (A §3.12).
+pub trait MarketSearch: Send + Sync {
+    /// Markets whose question or slug matches `query`, best match first, at most `limit`.
+    fn search<'a>(
+        &'a self,
+        query: &'a MarketQuery,
+        limit: NonZeroU32,
+    ) -> BoxFuture<'a, Result<Vec<MarketHit>, MarketSearchError>>;
+
+    /// The market with this slug, from a pasted market URL, or `None` when there is none.
+    fn by_slug<'a>(
+        &'a self,
+        slug: &'a MarketSlug,
+    ) -> BoxFuture<'a, Result<Option<MarketHit>, MarketSearchError>>;
+}
+
+/// A Discord guild (server) id.
+pub type DiscordGuildId = Id<GuildMarker>;
+
+/// A Discord channel id.
+pub type DiscordChannelId = Id<ChannelMarker>;
+
+/// A Discord role id.
+pub type DiscordRoleId = Id<RoleMarker>;
+
+/// Whether the Discord bot can be used, and how to add it to a guild (A §7.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotStatus {
+    /// No bot token is configured (`POLYZING_DISCORD_TOKEN_FILE`), or no Discord bot component
+    /// runs in this process. The bot page shows the setup steps and suggests a webhook
+    /// destination first.
+    NotConfigured,
+    /// The bot is configured.
+    Ready {
+        /// The invite URL that adds the bot with View Channel, Send Messages and Embed Links.
+        invite_url: Url,
+    },
+}
+
+/// A guild the bot is in and the tenant owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordGuild {
+    /// Its id.
+    pub id: DiscordGuildId,
+    /// Its name. Untrusted text: pages escape it.
+    pub name: String,
+}
+
+/// A text channel the bot can post in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordChannel {
+    /// Its id.
+    pub id: DiscordChannelId,
+    /// Its name. Untrusted text: pages escape it.
+    pub name: String,
+}
+
+/// A mentionable role of a guild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordRole {
+    /// Its id.
+    pub id: DiscordRoleId,
+    /// Its name. Untrusted text: pages escape it.
+    pub name: String,
+}
+
+/// Why a Discord setup listing gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum DiscordSetupError {
+    /// The bot is not configured in this process.
+    #[error("the Discord bot is not configured")]
+    NotConfigured,
+    /// The guild is not installed for this tenant; another tenant's guild answers the same, so
+    /// a listing never reveals who owns it (A §13).
+    #[error("the guild is not installed for this tenant")]
+    NotInstalled,
+    /// Discord or the store failed; trying again later can succeed.
+    #[error("Discord is unavailable")]
+    Unavailable,
+}
+
+/// The Discord bot's setup helpers for the bot page and the destination pickers (U17b, A §7.4).
+///
+/// Every listing is filtered by the tenant's `discord_installations`; on self-host, listing
+/// guilds first claims every guild the bot is in for the tenant.
+pub trait DiscordSetup: Send + Sync {
+    /// Whether the bot can be used, and its invite URL.
+    fn status(&self) -> BotStatus;
+
+    /// The guilds the bot is in that the tenant owns.
+    fn guilds(
+        &self,
+        tenant: TenantId,
+    ) -> BoxFuture<'_, Result<Vec<DiscordGuild>, DiscordSetupError>>;
+
+    /// The text channels of `guild` the bot can post in.
+    fn channels(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<DiscordChannel>, DiscordSetupError>>;
+
+    /// The mentionable roles of `guild`, for a route's mention list.
+    fn mentionable_roles(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>>;
+}
+
+/// The web part used when no component of this process provides one: every answer says "not
+/// configured", and connector events keep their markets `Unknown` because no token resolver runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NotConfigured;
+
+impl HealthView for NotConfigured {
+    fn source_health(&self) -> SourceHealth {
+        SourceHealth::NotConfigured
+    }
+}
+
+impl MarketSearch for NotConfigured {
+    fn search<'a>(
+        &'a self,
+        _query: &'a MarketQuery,
+        _limit: NonZeroU32,
+    ) -> BoxFuture<'a, Result<Vec<MarketHit>, MarketSearchError>> {
+        Box::pin(ready(Err(MarketSearchError::NotConfigured)))
+    }
+
+    fn by_slug<'a>(
+        &'a self,
+        _slug: &'a MarketSlug,
+    ) -> BoxFuture<'a, Result<Option<MarketHit>, MarketSearchError>> {
+        Box::pin(ready(Err(MarketSearchError::NotConfigured)))
+    }
+}
+
+impl DiscordSetup for NotConfigured {
+    fn status(&self) -> BotStatus {
+        BotStatus::NotConfigured
+    }
+
+    fn guilds(
+        &self,
+        _tenant: TenantId,
+    ) -> BoxFuture<'_, Result<Vec<DiscordGuild>, DiscordSetupError>> {
+        Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
+
+    fn channels(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<DiscordChannel>, DiscordSetupError>> {
+        Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
+
+    fn mentionable_roles(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>> {
+        Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
+}
+
+impl EnrichHook for NotConfigured {
+    /// Leaves every event as it is: without a token resolver a market subject stays
+    /// `MarketLink::Unknown`, which rules evaluate as `Unknown` (A §3.3).
+    fn enrich<'a>(&'a self, _events: &'a mut [ConnectorEvent]) -> BoxFuture<'a, ()> {
+        Box::pin(ready(()))
+    }
+}
+
+/// Makes a stop trigger and the first signal that watches it.
+#[must_use]
+pub fn stop_signal() -> (StopTrigger, StopSignal) {
+    let (sender, receiver) = watch::channel(false);
+    (StopTrigger(sender), StopSignal(receiver))
+}
+
+/// Asks everything watching its [`StopSignal`]s to stop. Dropping it asks the same, since
+/// nothing could ask any more.
+#[derive(Debug)]
+pub struct StopTrigger(watch::Sender<bool>);
+
+impl StopTrigger {
+    /// Asks every watcher to stop. Asking again changes nothing.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Tells a task when to stop: the app's shutdown (`Deps::shutdown`) or one component's turn in
+/// the shutdown order. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct StopSignal(watch::Receiver<bool>);
+
+impl StopSignal {
+    /// Whether a stop was asked for, or the trigger was dropped.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        *self.0.borrow() || self.0.has_changed().is_err()
+    }
+
+    /// Completes once a stop is asked for, or the trigger is dropped. Owns what it needs, so it
+    /// can move into a task or sit in a `select!` loop; dropping it cancels nothing.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut receiver = self.0.clone();
+        async move {
+            // An error means the trigger was dropped, and then nothing can ask any more: stop.
+            let _ = receiver.wait_for(|&stopped| stopped).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    fn tenant() -> TenantId {
+        TenantId::new(UtcMillis::from_millis(1_700_000_000_000))
+    }
+
+    #[test]
+    fn a_batch_holds_one_to_one_hundred_events() {
+        assert_eq!(check_batch_size(0), Err(BatchSizeError(0)));
+        assert_eq!(check_batch_size(1), Ok(()));
+        assert_eq!(check_batch_size(100), Ok(()));
+        assert_eq!(check_batch_size(101), Err(BatchSizeError(101)));
+        assert_eq!(
+            check_batch_size(usize::MAX),
+            Err(BatchSizeError(usize::MAX))
+        );
+        let source = SourceId::new(UtcMillis::from_millis(1_700_000_000_000));
+        assert_eq!(
+            IngestBatch::new(tenant(), source, Vec::new()),
+            Err(BatchSizeError(0))
+        );
+    }
+
+    #[test]
+    fn source_part_names_round_trip_and_are_distinct() {
+        let names: std::collections::BTreeSet<_> = SourcePart::ALL
+            .into_iter()
+            .map(SourcePart::as_str)
+            .collect();
+        assert_eq!(names.len(), SourcePart::ALL.len());
+        for part in SourcePart::ALL {
+            assert_eq!(part.as_str().parse::<SourcePart>(), Ok(part));
+            assert_eq!(part.to_string(), part.as_str());
+            assert_eq!(serde_json::to_value(part).unwrap(), part.as_str());
+            assert_eq!(
+                serde_json::from_value::<SourcePart>(part.as_str().into()).unwrap(),
+                part
+            );
+        }
+        for bad in ["", "ChainTrades", "chain-trades", "chain_trades ", "s1"] {
+            assert_eq!(
+                bad.parse::<SourcePart>(),
+                Err(UnknownSourcePart(bad.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_waits_for_starting_stale_and_down_parts() {
+        let ready = [
+            PartState::Off,
+            PartState::Idle,
+            PartState::Healthy,
+            PartState::Degraded,
+        ];
+        let waiting = [PartState::Starting, PartState::Stale, PartState::Down];
+        assert!(ready.iter().all(|state| state.is_ready()));
+        assert!(waiting.iter().all(|state| !state.is_ready()));
+
+        let part = |state| PartHealth {
+            part: SourcePart::ChainHeads,
+            state,
+            since: UtcMillis::UNIX_EPOCH,
+            lag: None,
+            last_error: None,
+            measurements: Vec::new(),
+        };
+        assert!(SourceHealth::NotConfigured.ready());
+        assert!(SourceHealth::Running(Vec::new()).ready());
+        assert!(
+            SourceHealth::Running(vec![part(PartState::Idle), part(PartState::Healthy)]).ready()
+        );
+        assert!(
+            !SourceHealth::Running(vec![part(PartState::Healthy), part(PartState::Stale)]).ready()
+        );
+    }
+
+    #[test]
+    fn market_queries_are_trimmed_and_bounded() {
+        assert_eq!(
+            MarketQuery::new("  election  ").unwrap().as_str(),
+            "election"
+        );
+        assert_eq!(MarketQuery::new(""), Err(InvalidMarketQuery));
+        assert_eq!(MarketQuery::new("   "), Err(InvalidMarketQuery));
+        let longest = "é".repeat(MarketQuery::MAX_CHARS);
+        assert_eq!(MarketQuery::new(&longest).unwrap().as_str(), longest);
+        let too_long = "a".repeat(MarketQuery::MAX_CHARS + 1);
+        assert_eq!(MarketQuery::new(&too_long), Err(InvalidMarketQuery));
+    }
+
+    #[test]
+    fn market_slugs_are_lowercase_letters_digits_and_hyphens() {
+        let slug = "will-btc-hit-100k-in-2026";
+        assert_eq!(MarketSlug::new(slug).unwrap().as_str(), slug);
+        let longest = "a".repeat(MarketSlug::MAX_CHARS);
+        assert!(MarketSlug::new(&longest).is_ok());
+        for bad in [
+            "",
+            "Will-BTC",
+            "a b",
+            "a/b",
+            "a_b",
+            "é",
+            &"a".repeat(MarketSlug::MAX_CHARS + 1),
+        ] {
+            assert_eq!(MarketSlug::new(bad), Err(InvalidMarketSlug), "{bad}");
+        }
+    }
+
+    #[test]
+    fn not_configured_parts_say_so() {
+        let parts = NotConfigured;
+        assert_eq!(parts.source_health(), SourceHealth::NotConfigured);
+        let query = MarketQuery::new("btc").unwrap();
+        let limit = NonZeroU32::MIN;
+        assert_eq!(
+            parts.search(&query, limit).now_or_never(),
+            Some(Err(MarketSearchError::NotConfigured))
+        );
+        let slug = MarketSlug::new("btc").unwrap();
+        assert_eq!(
+            parts.by_slug(&slug).now_or_never(),
+            Some(Err(MarketSearchError::NotConfigured))
+        );
+        assert_eq!(parts.status(), BotStatus::NotConfigured);
+        let guild = DiscordGuildId::new(1);
+        assert_eq!(
+            parts.guilds(tenant()).now_or_never(),
+            Some(Err(DiscordSetupError::NotConfigured))
+        );
+        assert_eq!(
+            parts.channels(tenant(), guild).now_or_never(),
+            Some(Err(DiscordSetupError::NotConfigured))
+        );
+        assert_eq!(
+            parts.mentionable_roles(tenant(), guild).now_or_never(),
+            Some(Err(DiscordSetupError::NotConfigured))
+        );
+        assert_eq!(parts.enrich(&mut []).now_or_never(), Some(()));
+    }
+
+    #[test]
+    fn a_stop_reaches_every_signal() {
+        let (trigger, signal) = stop_signal();
+        let clone = signal.clone();
+        assert!(!signal.is_stopped());
+        assert_eq!(signal.stopped().now_or_never(), None);
+        let waiting = clone.stopped();
+        trigger.stop();
+        trigger.stop();
+        assert!(signal.is_stopped());
+        assert!(clone.is_stopped());
+        assert_eq!(waiting.now_or_never(), Some(()));
+        assert_eq!(signal.stopped().now_or_never(), Some(()));
+    }
+
+    #[test]
+    fn dropping_the_trigger_stops_too() {
+        let (trigger, signal) = stop_signal();
+        let waiting = signal.stopped();
+        drop(trigger);
+        assert!(signal.is_stopped());
+        assert_eq!(waiting.now_or_never(), Some(()));
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rule.schema.json",
+  "title": "polyzing.rule/v1",
+  "$comment": "Stub: U07 writes the normative rule grammar here (A §6.1).",
+  "type": "object"
+}
