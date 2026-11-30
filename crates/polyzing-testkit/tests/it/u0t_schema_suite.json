@@ -1,6 +1,6 @@
 {
  "source": "https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/e2a68a15cd490750fd6b95e604e4054d7d978d1f/validation/tests",
- "selection": "Every group in type, required, enum, properties, items, additionalProperties, ref, oneOf, boolean_schema and infinite-loop-detection that applies to draft 2020-12. Groups whose schema uses only supported keywords are under \"supported\" with their tests; the rest are under \"refused\" and must be rejected at compile.",
+ "selection": "Every group in type, required, enum, properties, items, additionalProperties, ref, oneOf, boolean_schema and infinite-loop-detection that applies to draft 2020-12, copied with number literals kept as written upstream. Groups whose schema uses only supported keywords are under \"supported\" with their tests; the rest are under \"refused\" and must be rejected at compile.",
  "license": ["Copyright (c) 2012 Julian Berman","","Permission is hereby granted, free of charge, to any person obtaining a copy","of this software and associated documentation files (the \"Software\"), to deal","in the Software without restriction, including without limitation the rights","to use, copy, modify, merge, publish, distribute, sublicense, and/or sell","copies of the Software, and to permit persons to whom the Software is","furnished to do so, subject to the following conditions:","","The above copyright notice and this permission notice shall be included in","all copies or substantial portions of the Software.","","THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR","IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,","FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE","AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER","LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,","OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN","THE SOFTWARE."],
  "supported": [
   {
@@ -23,7 +23,7 @@
    "description": "integer type matches integers (6)",
    "schema": {"type":"integer"},
    "tests": [
-    {"description":"a float with zero fractional part is an integer","data":1,"valid":true}
+    {"description":"a float with zero fractional part is an integer","data":1.0,"valid":true}
    ]
   },
   {
@@ -32,7 +32,7 @@
    "schema": {"type":"number"},
    "tests": [
     {"description":"an integer is a number","data":1,"valid":true},
-    {"description":"a float with zero fractional part is a number","data":1,"valid":true},
+    {"description":"a float with zero fractional part is a number","data":1.0,"valid":true},
     {"description":"a float is a number","data":1.1,"valid":true},
     {"description":"a string is not a number","data":"foo","valid":false},
     {"description":"a string is still not a number, even if it looks like one","data":"1","valid":false},
@@ -281,7 +281,7 @@
    "tests": [
     {"description":"false is valid","data":false,"valid":true},
     {"description":"integer zero is invalid","data":0,"valid":false},
-    {"description":"float zero is invalid","data":0,"valid":false}
+    {"description":"float zero is invalid","data":0.0,"valid":false}
    ]
   },
   {
@@ -291,7 +291,7 @@
    "tests": [
     {"description":"[false] is valid","data":[false],"valid":true},
     {"description":"[0] is invalid","data":[0],"valid":false},
-    {"description":"[0.0] is invalid","data":[0],"valid":false}
+    {"description":"[0.0] is invalid","data":[0.0],"valid":false}
    ]
   },
   {
@@ -301,7 +301,7 @@
    "tests": [
     {"description":"true is valid","data":true,"valid":true},
     {"description":"integer one is invalid","data":1,"valid":false},
-    {"description":"float one is invalid","data":1,"valid":false}
+    {"description":"float one is invalid","data":1.0,"valid":false}
    ]
   },
   {
@@ -311,7 +311,7 @@
    "tests": [
     {"description":"[true] is valid","data":[true],"valid":true},
     {"description":"[1] is invalid","data":[1],"valid":false},
-    {"description":"[1.0] is invalid","data":[1],"valid":false}
+    {"description":"[1.0] is invalid","data":[1.0],"valid":false}
    ]
   },
   {
@@ -321,7 +321,7 @@
    "tests": [
     {"description":"false is invalid","data":false,"valid":false},
     {"description":"integer zero is valid","data":0,"valid":true},
-    {"description":"float zero is valid","data":0,"valid":true}
+    {"description":"float zero is valid","data":0.0,"valid":true}
    ]
   },
   {
@@ -331,7 +331,7 @@
    "tests": [
     {"description":"[false] is invalid","data":[false],"valid":false},
     {"description":"[0] is valid","data":[0],"valid":true},
-    {"description":"[0.0] is valid","data":[0],"valid":true}
+    {"description":"[0.0] is valid","data":[0.0],"valid":true}
    ]
   },
   {
@@ -341,7 +341,7 @@
    "tests": [
     {"description":"true is invalid","data":true,"valid":false},
     {"description":"integer one is valid","data":1,"valid":true},
-    {"description":"float one is valid","data":1,"valid":true}
+    {"description":"float one is valid","data":1.0,"valid":true}
    ]
   },
   {
@@ -351,7 +351,7 @@
    "tests": [
     {"description":"[true] is invalid","data":[true],"valid":false},
     {"description":"[1] is valid","data":[1],"valid":true},
-    {"description":"[1.0] is valid","data":[1],"valid":true}
+    {"description":"[1.0] is valid","data":[1.0],"valid":true}
    ]
   },
   {

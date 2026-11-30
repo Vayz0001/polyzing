@@ -82,6 +82,44 @@ fn passes_and_fails_the_suite_cases_it_supports() {
     assert!(suite.supported.len() >= 60 && cases >= 250, "{cases} cases");
 }
 
+/// Whether `value` holds a float literal with no fractional part, such as `1.0`.
+fn has_whole_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64() && number.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        Value::Array(items) => items.iter().any(has_whole_float),
+        Value::Object(fields) => fields.values().any(has_whole_float),
+        Value::Null | Value::Bool(_) | Value::String(_) => false,
+    }
+}
+
+#[test]
+fn the_suite_keeps_float_literals_as_floats() {
+    // 1.0 and 1 are distinct JSON texts, and several suite cases test exactly that.
+    let suite: Suite = serde_json::from_str(SUITE).unwrap();
+    let whole_floats: Vec<&str> = suite
+        .supported
+        .iter()
+        .flat_map(|group| &group.tests)
+        .filter(|case| has_whole_float(&case.data))
+        .map(|case| case.description.as_str())
+        .collect();
+    for expected in [
+        "a float with zero fractional part is an integer",
+        "a float with zero fractional part is a number",
+        "float zero is invalid",
+        "[0.0] is valid",
+        "[1.0] is invalid",
+    ] {
+        assert!(
+            whole_floats.contains(&expected),
+            "{expected}: {whole_floats:?}"
+        );
+    }
+    assert_eq!(whole_floats.len(), 10, "{whole_floats:?}");
+}
+
 #[test]
 fn refuses_the_suite_schemas_outside_the_subset() {
     let suite: Suite = serde_json::from_str(SUITE).unwrap();
