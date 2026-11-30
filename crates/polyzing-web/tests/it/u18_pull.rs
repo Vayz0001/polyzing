@@ -120,6 +120,8 @@ pub(crate) struct Harness {
     pub(crate) other: TenantId,
     pub(crate) engine: Arc<RecordingEngine>,
     pub(crate) reader: Arc<dyn CommittedRead>,
+    /// The state `app` was built from, for tests that add layers.
+    pub(crate) ctx: AppCtx<SqliteStore>,
     pepper: Arc<SecretBox<[u8; 32]>>,
     _dir: TempDir,
 }
@@ -196,7 +198,8 @@ impl Harness {
             metrics: base.metrics,
         };
         Ok(Self {
-            app: server::app(ctx),
+            app: server::app(ctx.clone()),
+            ctx,
             store,
             clock,
             tenant,
@@ -450,6 +453,20 @@ impl Harness {
         topic: StreamTopic,
         through: Seq,
     ) -> TestResult {
+        self.prune_keeping(tenant, topic, through, &[]).await
+    }
+
+    /// [`Harness::prune`], except that the events in `keep` survive, as rows an open alert or a
+    /// pending delivery references do (A §10.4).
+    pub(crate) async fn prune_keeping(
+        &self,
+        tenant: TenantId,
+        topic: StreamTopic,
+        through: Seq,
+        keep: &[Seq],
+    ) -> TestResult {
+        let kept: Vec<String> = keep.iter().map(|seq| seq.get().to_string()).collect();
+        let kept = kept.join(", ");
         let tenant: String = tenant
             .as_uuid()
             .as_bytes()
@@ -459,7 +476,10 @@ impl Harness {
         let through = through.get();
         let delete = match topic {
             StreamTopic::Events => {
-                format!("DELETE FROM events WHERE tenant_id = X'{tenant}' AND seq <= {through};")
+                format!(
+                    "DELETE FROM events WHERE tenant_id = X'{tenant}' AND seq <= {through}
+                     AND seq NOT IN ({kept});"
+                )
             }
             StreamTopic::Alerts => String::new(),
         };
@@ -506,9 +526,14 @@ fn transition(
     }
 }
 
-/// The `seq` a cursor text names, for comparisons.
+/// The `seq` a cursor text names, for comparisons: `c1_` and 16 hex digits, or `c2_` and 32 whose
+/// first 16 are the `seq`.
 pub(crate) fn cursor_seq(cursor: &str) -> TestResult<i64> {
-    let digits = cursor.strip_prefix("c1_").ok_or("not a cursor")?;
+    let digits = match (cursor.strip_prefix("c1_"), cursor.strip_prefix("c2_")) {
+        (Some(digits), _) if digits.len() == 16 => digits,
+        (_, Some(digits)) if digits.len() == 32 => digits.get(..16).ok_or("short")?,
+        _ => return Err(format!("not a cursor: {cursor}").into()),
+    };
     Ok(i64::from_str_radix(digits, 16)?)
 }
 
@@ -699,10 +724,14 @@ async fn a_pull_below_the_retention_mark_answers_a_gap_but_a_first_pull_does_not
         .await
         .unwrap()
         .json();
+    assert_eq!(gap["gap"], true);
+    assert_eq!(gap["more"], false);
     assert_eq!(
-        gap,
-        json!({"events": [], "next": cursor(seqs[1]), "more": true, "gap": true})
+        gap["events"].as_array().unwrap().len(),
+        2,
+        "the rows after the mark"
     );
+    assert_eq!(gap["next"], cursor(seqs[3]));
     let first = h.get("/v1/events", &key).await.unwrap().json();
     assert_eq!(first["gap"], false);
     assert_eq!(first["events"].as_array().unwrap().len(), 2);
@@ -1103,4 +1132,96 @@ async fn a_key_in_the_query_string_is_rejected() {
         assert!(text.contains("never in a URL"), "{text}");
         assert!(!text.to_ascii_lowercase().contains("pzk_"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn a_first_pull_returns_rows_protected_below_the_retention_mark_once_and_no_gap() {
+    // Review round 1, item 4: rows an open alert or pending delivery references survive the
+    // pruner (A §10.4), so retained rows can sit below a later retention mark.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    let mut seqs = Vec::new();
+    for _ in 0..4 {
+        seqs.push(h.event("app.deploy", BatchLane::Facts).await.unwrap());
+    }
+    h.prune_keeping(h.tenant, StreamTopic::Events, seqs[2], &[seqs[1]])
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut gaps = Vec::new();
+    let mut path = "/v1/events?limit=1".to_owned();
+    for _ in 0..10 {
+        let page = h.get(&path, &key).await.unwrap().json();
+        for event in page["events"].as_array().unwrap() {
+            seen.push(event["id"].as_str().unwrap().to_owned());
+        }
+        gaps.push(page["gap"].clone());
+        if page["more"] == false {
+            break;
+        }
+        path = format!(
+            "/v1/events?limit=1&after={}",
+            page["next"].as_str().unwrap()
+        );
+    }
+    let survivors = h
+        .get("/v1/events?limit=10&after=c1_0000000000000000", &key)
+        .await
+        .unwrap()
+        .json();
+    let expected: Vec<String> = survivors["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        expected.len(),
+        2,
+        "the protected row and the one after the mark"
+    );
+    assert_eq!(seen, expected, "each retained row once, oldest first");
+    assert!(gaps.iter().all(|gap| *gap == false), "{gaps:?}");
+    // A cursor from before the prune is told of the gap, once, and still gets the survivor.
+    assert_eq!(survivors["gap"], true);
+    let first = h
+        .get("/v1/events?limit=1&after=c1_0000000000000000", &key)
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(first["gap"], true);
+    assert_eq!(first["events"][0]["id"], expected[0].as_str());
+    let path = format!(
+        "/v1/events?limit=1&after={}",
+        first["next"].as_str().unwrap()
+    );
+    let second = h.get(&path, &key).await.unwrap().json();
+    assert_eq!(second["gap"], false);
+    assert_eq!(second["events"][0]["id"], expected[1].as_str());
+}
+
+#[tokio::test]
+async fn only_a_value_shaped_like_a_key_is_refused_in_the_query() {
+    // Review round 1, item 6: a kind filter that merely contains `pzk_` is a filter.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    for path in [
+        "/v1/events?kinds=app.pzk_status",
+        "/v1/events?kinds=pzk_x,pzk_,pzk_*",
+    ] {
+        let answer = h.get(path, &key).await.unwrap();
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.text());
+    }
+    // The shape of a key with one character short or long is no key.
+    let short = &key[..key.len() - 1];
+    let answer = h
+        .get(&format!("/v1/events?kinds={short}"), &key)
+        .await
+        .unwrap();
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        answer.json()["errors"][0]["pointer"],
+        "/kinds",
+        "a bad kind, not a key"
+    );
 }

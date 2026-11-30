@@ -14,7 +14,6 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::entitlements::LimitKind;
 use polyzing_core::event::json::{JsonError, alert_v1};
 use polyzing_core::ids::{AlertId, RuleId, TenantId};
 use polyzing_core::rules::policy::DigestCause;
@@ -28,7 +27,7 @@ use serde_json::{Value, json};
 use crate::api::reader::{ApiError, Params, StreamQuery, Topics, page_json, pull};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
-use crate::problem::Problem;
+use crate::problem::{Problem, limit_kind_name};
 
 /// This module's routes:
 /// - `GET /v1/alerts`
@@ -243,7 +242,7 @@ fn status_name(status: DeliveryStatus) -> (&'static str, Option<String>) {
     match status {
         DeliveryStatus::Filtered => ("filtered", None),
         DeliveryStatus::Skipped(reason) => ("skipped", Some(reason.as_str().to_owned())),
-        DeliveryStatus::Held(limit) => ("held", Some(limit_name(limit).to_owned())),
+        DeliveryStatus::Held(limit) => ("held", Some(limit_kind_name(limit).to_owned())),
         DeliveryStatus::Muted(mute) => ("muted", Some(mute.to_string())),
         DeliveryStatus::QuietSkipped => ("quiet_skipped", None),
         DeliveryStatus::Digested { cause, .. } => ("digested", Some(cause_name(cause).to_owned())),
@@ -262,23 +261,5 @@ const fn cause_name(cause: DigestCause) -> &'static str {
         DigestCause::Quiet => "quiet",
         DigestCause::Flood => "flood",
         DigestCause::Correction => "correction",
-    }
-}
-
-/// The limit that held a row, named as `/limit-exceeded` names its `kind` (A §8.4).
-const fn limit_name(limit: LimitKind) -> &'static str {
-    match limit {
-        LimitKind::Rules => "rules",
-        LimitKind::AnyRules => "any_rules",
-        LimitKind::Wallets => "wallets",
-        LimitKind::Markets => "markets",
-        LimitKind::BookTokens => "book_tokens",
-        LimitKind::DetectorsPerToken => "detectors_per_token",
-        LimitKind::Destinations => "destinations",
-        LimitKind::DestinationKind(_) => "destination_kind",
-        LimitKind::Sources => "sources",
-        LimitKind::Members => "members",
-        LimitKind::DeliveriesPerDay => "deliveries_per_day",
-        LimitKind::InstanceCapacity => "instance_capacity",
     }
 }

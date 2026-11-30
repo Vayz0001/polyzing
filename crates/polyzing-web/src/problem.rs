@@ -244,7 +244,7 @@ fn retry_after_seconds(wait: Duration) -> u64 {
 }
 
 /// The `kind` member of `/limit-exceeded`: the `Limits` field's name. Part of the API format.
-const fn limit_kind_name(kind: LimitKind) -> &'static str {
+pub(crate) const fn limit_kind_name(kind: LimitKind) -> &'static str {
     match kind {
         LimitKind::Rules => "rules",
         LimitKind::AnyRules => "any_rules",

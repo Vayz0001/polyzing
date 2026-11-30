@@ -1,14 +1,20 @@
 //! `CommittedReader`: committed rows after a `seq` cursor, wakes coalesced to one read per stream
-//! per 100 ms, and `gap` events with a restart cursor below a topic's `pruned_through_seq`
-//! (A §7.6), behind `crate::ctx::CommittedRead`; and the query, cursor and page handling that
-//! the stream and the pull endpoints share.
+//! per 100 ms, and gaps when a cursor is below a requested topic's `pruned_through_seq` (A §7.6),
+//! behind `crate::ctx::CommittedRead`; and the query, cursor and page handling that the stream
+//! and the pull endpoints share.
 //!
 //! A read takes the writer's high-water `seq` first, then each requested topic's rows after the
 //! cursor, then the topics' retention marks. Rows above the high-water mark are dropped, and the
 //! cursor advances only to the lowest of that mark and the last `seq` of any topic that returned
 //! a full page, so a row committed between the reads of the two topics is never skipped
-//! (`EventStore::events_after`). Frozen by U00b3: the names `StreamQuery`, `StreamCursor` and
-//! `StreamPage`, which `CommittedRead`'s signature uses.
+//! (`EventStore::events_after`).
+//!
+//! A gap never skips a row: rows that outlived a prune (A §10.4) and the other topic's rows are
+//! read as usual, and the gap only says that rows of the named topics up to their mark may be
+//! missing. The cursor remembers the mark, so the gap is reported once.
+//!
+//! Frozen by U00b3: the names `StreamQuery`, `StreamCursor` and `StreamPage`, which
+//! `CommittedRead`'s signature uses.
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -82,30 +88,71 @@ pub struct StreamQuery {
 }
 
 /// An opaque cursor: the SSE `id:`, `Last-Event-ID` and `?after=`, encoding a `seq` (A §7.6).
-/// Rows after it have a greater `seq`. Its text form is [`SeqCursor`]'s.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StreamCursor(SeqCursor);
+/// Rows after it have a greater `seq`.
+///
+/// It also carries the highest retention mark its holder has been told about while that mark is
+/// above its `seq`: a read reports a gap only for a mark above both, so a client paging through
+/// rows that outlived a prune (A §10.4) hears of the gap once. Its text is [`SeqCursor`]'s, `c1_` and 16 hex
+/// digits, when it carries no mark, and `c2_` and 32 lowercase hex digits (the `seq`, then the
+/// mark) when it does. One cursor has one text form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StreamCursor {
+    seq: Seq,
+    /// The mark its holder knows of, kept only while above `seq`; [`Seq::ZERO`] otherwise.
+    pruned: Seq,
+}
 
 impl StreamCursor {
     /// The cursor before every row.
-    pub const START: Self = Self(SeqCursor::START);
+    pub const START: Self = Self::after(Seq::ZERO);
+
+    const MARKED_PREFIX: &'static str = "c2_";
 
     /// The cursor after `seq`.
     #[must_use]
     pub const fn after(seq: Seq) -> Self {
-        Self(SeqCursor::after(seq))
+        Self {
+            seq,
+            pruned: Seq::ZERO,
+        }
+    }
+
+    /// The cursor after `seq` whose holder knows of retention marks up to `pruned`.
+    #[must_use]
+    pub fn knowing(seq: Seq, pruned: Seq) -> Self {
+        Self {
+            seq,
+            pruned: if pruned > seq { pruned } else { Seq::ZERO },
+        }
     }
 
     /// The `seq` rows after this cursor are above.
     #[must_use]
     pub const fn seq(self) -> Seq {
-        self.0.seq()
+        self.seq
+    }
+
+    /// The highest retention mark its holder knows of, or its `seq` when that is higher: a
+    /// mark at or below it is no news.
+    #[must_use]
+    pub fn known_pruned(self) -> Seq {
+        self.seq.max(self.pruned)
     }
 }
 
 impl fmt::Display for StreamCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        if self.pruned > self.seq {
+            write!(
+                f,
+                "{}{:016x}{:016x}",
+                Self::MARKED_PREFIX,
+                self.seq.get(),
+                self.pruned.get()
+            )
+        } else {
+            SeqCursor::after(self.seq).fmt(f)
+        }
     }
 }
 
@@ -113,38 +160,65 @@ impl FromStr for StreamCursor {
     type Err = BadCursor;
 
     fn from_str(text: &str) -> Result<Self, BadCursor> {
-        text.parse().map(Self)
+        let Some(digits) = text.strip_prefix(Self::MARKED_PREFIX) else {
+            return text
+                .parse()
+                .map(|cursor: SeqCursor| Self::after(cursor.seq()));
+        };
+        let canonical = digits.len() == 32
+            && digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        let (seq, pruned) = digits.split_at_checked(16).ok_or(BadCursor)?;
+        let number = |hex: &str| {
+            i64::from_str_radix(hex, 16)
+                .ok()
+                .and_then(Seq::new)
+                .ok_or(BadCursor)
+        };
+        let (seq, pruned) = (number(seq)?, number(pruned)?);
+        if !canonical || pruned <= seq {
+            return Err(BadCursor);
+        }
+        Ok(Self { seq, pruned })
     }
 }
 
-/// One read: the rows in `seq` order with the cursor after the last, or a gap with a restart
-/// cursor.
+/// One read: every retained row after the cursor that the query selects, up to `next`, in `seq`
+/// order, and the gap when a requested topic's retention passed the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamPage {
-    /// Where the next read starts: past the rows returned (and any rows the filters skipped), or
-    /// the restart cursor of a gap.
+    /// Where the next read starts: past the rows returned and any the filters skipped.
     pub next: StreamCursor,
-    /// What the read found.
-    pub content: PageContent,
+    /// The rows, each with the cursor after it.
+    pub rows: Vec<PageRow>,
+    /// More rows are known to follow `next` already: read again without waiting for a commit.
+    pub more: bool,
+    /// Requested topics whose retention marks passed the cursor, which its holder had not heard
+    /// of. The rows still include every row of theirs that outlived the prune.
+    pub gap: Option<Gap>,
 }
 
-/// What a read found.
+/// A row of a page with the cursor after it: what a client resumes from once it has the row.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PageContent {
-    /// Committed rows, in `seq` order.
-    Rows {
-        /// The rows.
-        rows: Vec<CommittedRow>,
-        /// More rows are known to follow `next` already: read again without waiting for a
-        /// commit.
-        more: bool,
-    },
-    /// The cursor is below the retention mark of these requested topics, so rows after it may
-    /// have been pruned; `next` is the highest of their marks.
-    Gap {
-        /// The topics whose mark passed the cursor.
-        topics: Vec<StreamTopic>,
-    },
+pub struct PageRow {
+    /// The cursor after the row.
+    pub cursor: StreamCursor,
+    /// The row.
+    pub row: CommittedRow,
+}
+
+/// Rows of these topics after the cursor, up to `pruned_through`, may have been pruned before
+/// they were read (A §7.6, §10.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gap {
+    /// The read's cursor, now knowing of these marks: a client that resumes from it is not told
+    /// of them again.
+    pub cursor: StreamCursor,
+    /// The topics whose marks passed the cursor.
+    pub topics: Vec<StreamTopic>,
+    /// The highest of their marks.
+    pub pruned_through: Seq,
 }
 
 /// A committed row of either topic.
@@ -269,31 +343,38 @@ async fn read_page<S: EventStore + AlertStore>(
     let (events, transitions) = try_join(events, transitions).await?;
     // The marks are read after the rows: a prune that committed before the rows were read shows
     // in its mark, so a cursor below pruned rows is never answered as if nothing were missing.
+    let known = after.known_pruned();
     let marks = try_join_all(query.topics.list().iter().map(|&topic| async move {
         let mark = store.pruned_through(tenant, topic).await?;
-        Ok::<_, StoreError>(mark.filter(|mark| *mark > from).map(|mark| (topic, mark)))
+        Ok::<_, StoreError>(mark.filter(|mark| *mark > known).map(|mark| (topic, mark)))
     }))
     .await?;
     let passed: Vec<(StreamTopic, Seq)> = marks.into_iter().flatten().collect();
-    if let Some(restart) = passed.iter().map(|(_, mark)| *mark).max() {
-        return Ok(StreamPage {
-            next: StreamCursor::after(restart),
-            content: PageContent::Gap {
-                topics: passed.into_iter().map(|(topic, _)| topic).collect(),
-            },
+    let gap = passed
+        .iter()
+        .map(|(_, mark)| *mark)
+        .max()
+        .map(|pruned_through| Gap {
+            cursor: StreamCursor::knowing(from, pruned_through),
+            topics: passed.iter().map(|(topic, _)| *topic).collect(),
+            pruned_through,
         });
-    }
-    Ok(merge(
+    let pruned = gap.as_ref().map_or(known, |gap| gap.pruned_through);
+    let mut page = merge(
         after,
         high,
         limit,
         events,
         transitions,
         query.min_severity,
-    ))
+        pruned,
+    );
+    page.gap = gap;
+    Ok(page)
 }
 
-/// Merges two topics' reads into one page, following the high-water rule of the module doc.
+/// Merges two topics' reads into one page, following the high-water rule of the module doc;
+/// `pruned` is the retention mark the page's cursors carry.
 fn merge(
     after: StreamCursor,
     high: Seq,
@@ -301,6 +382,7 @@ fn merge(
     events: Vec<StoredEvent>,
     transitions: Vec<TransitionRow>,
     min_severity: Option<Severity>,
+    pruned: Seq,
 ) -> StreamPage {
     let cap = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     let full_last = |len: usize, last: Option<Seq>| last.filter(|_| len >= cap);
@@ -328,11 +410,16 @@ fn merge(
         _ => boundary.max(after.seq()),
     };
     StreamPage {
-        next: StreamCursor::after(next),
-        content: PageContent::Rows {
-            rows,
-            more: truncated || boundary < high,
-        },
+        next: StreamCursor::knowing(next, pruned),
+        rows: rows
+            .into_iter()
+            .map(|row| PageRow {
+                cursor: StreamCursor::knowing(row.seq(), pruned),
+                row,
+            })
+            .collect(),
+        more: truncated || boundary < high,
+        gap: None,
     }
 }
 
@@ -485,12 +572,12 @@ impl Params {
     ///
     /// # Errors
     ///
-    /// `/validation` for an unknown or repeated name, or anything that looks like an API key
+    /// `/validation` for an unknown or repeated name, or a name or value that holds an API key
     /// (keys never travel in URLs, A §7.6).
     pub(crate) fn parse(query: Option<&str>, allowed: &[&str]) -> Result<Self, Problem> {
         let mut pairs: Vec<(String, String)> = Vec::new();
         for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-            if looks_like_key(&name) || looks_like_key(&value) {
+            if holds_key(&name) || holds_key(&value) {
                 return Err(invalid("", KEY_IN_URL));
             }
             if !allowed.contains(&name.as_ref()) {
@@ -558,11 +645,35 @@ impl Params {
     }
 }
 
-/// Whether `text` holds something shaped like the start of an API key, `pzk_` in any case.
-fn looks_like_key(text: &str) -> bool {
-    text.as_bytes()
-        .windows(4)
-        .any(|window| window.eq_ignore_ascii_case(b"pzk_"))
+/// Characters of an API key after `pzk_`: the key id's base32, then `_`, then the secret's
+/// unpadded base64url (`polyzing_core::crypto::ApiKey`, A §8.3).
+const KEY_ID_CHARS: usize = 16;
+const KEY_SECRET_CHARS: usize = 43;
+
+/// Whether `text` holds an API key's shape: `pzk_` (in any case), 16 base32 characters, `_` and
+/// 43 base64url characters. Text that merely contains `pzk_`, such as a kind, is no key.
+fn holds_key(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let base32 = |byte: &u8| byte.is_ascii_alphabetic() || (b'2'..=b'7').contains(byte);
+    let base64url = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    (0..bytes.len()).any(|start| {
+        let Some(rest) = bytes
+            .get(start..)
+            .filter(|rest| {
+                rest.get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"pzk_"))
+            })
+            .and_then(|rest| rest.get(4..))
+        else {
+            return false;
+        };
+        rest.get(..KEY_ID_CHARS)
+            .is_some_and(|id| id.iter().all(base32))
+            && rest.get(KEY_ID_CHARS) == Some(&b'_')
+            && rest
+                .get(KEY_ID_CHARS + 1..KEY_ID_CHARS + 1 + KEY_SECRET_CHARS)
+                .is_some_and(|secret| secret.iter().all(base64url))
+    })
 }
 
 /// `/validation` for the parameter `name` (the whole request when empty): the pointer treats
@@ -580,7 +691,8 @@ pub(crate) fn invalid(name: &str, detail: impl fmt::Display) -> Problem {
 }
 
 /// A pull's page: from `after`, or from the oldest retained row when the request named no
-/// cursor, so a first pull is not told of a gap it never had.
+/// cursor. A first pull asked for every retained row, so it has missed nothing and is told of
+/// no gap; its cursors still carry the marks, so later pages report only newer prunes.
 pub(crate) async fn pull(
     committed: &dyn CommittedRead,
     tenant: TenantId,
@@ -588,30 +700,27 @@ pub(crate) async fn pull(
     after: Option<StreamCursor>,
     limit: NonZeroU32,
 ) -> StoreResult<StreamPage> {
-    let page = committed
+    let mut page = committed
         .read(tenant, query, &after.unwrap_or(StreamCursor::START), limit)
         .await?;
-    match (after, &page.content) {
-        (None, PageContent::Gap { .. }) => committed.read(tenant, query, &page.next, limit).await,
-        _ => Ok(page),
+    if after.is_none() {
+        page.gap = None;
     }
+    Ok(page)
 }
 
-/// A pull's JSON body: the payloads under `key`, then `next`, `more` and `gap`. A gap page
-/// has no rows and `more` set, so a client keeps paging from `next`.
+/// A pull's JSON body: the payloads under `key`, then `next`, `more` and `gap`.
 pub(crate) fn page_json(key: &str, page: StreamPage) -> Value {
-    let (items, more, gap) = match page.content {
-        PageContent::Rows { rows, more } => {
-            let items = rows.into_iter().filter_map(payload_or_log).collect();
-            (items, more, false)
-        }
-        PageContent::Gap { .. } => (Vec::new(), true, true),
-    };
+    let items = page
+        .rows
+        .into_iter()
+        .filter_map(|row| payload_or_log(row.row))
+        .collect();
     let mut body = Map::new();
     body.insert(key.to_owned(), Value::Array(items));
     body.insert("next".to_owned(), page.next.to_string().into());
-    body.insert("more".to_owned(), more.into());
-    body.insert("gap".to_owned(), gap.into());
+    body.insert("more".to_owned(), page.more.into());
+    body.insert("gap".to_owned(), page.gap.is_some().into());
     Value::Object(body)
 }
 

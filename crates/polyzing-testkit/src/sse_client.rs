@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 /// The longest any one socket operation waits.
@@ -21,6 +21,18 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The largest response head read.
 const MAX_HEAD: usize = 64 * 1024;
+
+/// The longest line of the stream read.
+const MAX_LINE: usize = 64 * 1024;
+
+/// The largest frame read: its data and comment lines together.
+const MAX_FRAME: usize = 1024 * 1024;
+
+/// The longest chunk-size or trailer line read.
+const MAX_CONTROL_LINE: usize = 1024;
+
+/// The largest body [`SseClient::body_text`] reads.
+const MAX_BODY_TEXT: usize = 1024 * 1024;
 
 /// Why the client failed.
 #[derive(Debug, thiserror::Error)]
@@ -92,9 +104,10 @@ pub struct SseClient {
     body: Vec<u8>,
     /// The server closed the connection.
     eof: bool,
-    /// The frame being parsed, and whether it has any line yet.
+    /// The frame being parsed, whether it has any line yet, and the bytes of its lines.
     frame: SseFrame,
     started: bool,
+    frame_size: usize,
     last_event_id: Option<String>,
 }
 
@@ -107,6 +120,32 @@ impl SseClient {
     /// [`SseError::BadRequest`] for a path or header that would break the request, and any
     /// socket, timeout or parse failure.
     pub async fn connect(
+        addr: SocketAddr,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Self, SseError> {
+        Self::connect_on(TcpSocket::new_v4()?, addr, path, headers).await
+    }
+
+    /// [`SseClient::connect`] with the socket's receive buffer set to `bytes`, so a client that
+    /// stops reading stalls the server after little data.
+    ///
+    /// # Errors
+    ///
+    /// As [`SseClient::connect`], and the socket error when the size cannot be set.
+    pub async fn connect_with_recv_buffer(
+        addr: SocketAddr,
+        path: &str,
+        headers: &[(&str, &str)],
+        bytes: u32,
+    ) -> Result<Self, SseError> {
+        let socket = TcpSocket::new_v4()?;
+        socket.set_recv_buffer_size(bytes)?;
+        Self::connect_on(socket, addr, path, headers).await
+    }
+
+    async fn connect_on(
+        socket: TcpSocket,
         addr: SocketAddr,
         path: &str,
         headers: &[(&str, &str)],
@@ -125,7 +164,7 @@ impl SseClient {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
         request.push_str("\r\n");
-        let mut stream = within(TcpStream::connect(addr)).await??;
+        let mut stream = within(socket.connect(addr)).await??;
         within(stream.write_all(request.as_bytes())).await??;
         let mut client = Self {
             stream,
@@ -137,6 +176,7 @@ impl SseClient {
             eof: false,
             frame: SseFrame::default(),
             started: false,
+            frame_size: 0,
             last_event_id: None,
         };
         client.read_head().await?;
@@ -174,7 +214,7 @@ impl SseClient {
     pub async fn next_frame(&mut self) -> Result<Option<SseFrame>, SseError> {
         loop {
             self.decode()?;
-            if let Some(frame) = self.take_frame() {
+            if let Some(frame) = self.take_frame()? {
                 return Ok(Some(frame));
             }
             if self.body_done() {
@@ -197,6 +237,9 @@ impl SseClient {
     pub async fn body_text(mut self) -> Result<String, SseError> {
         loop {
             self.decode()?;
+            if self.body.len() > MAX_BODY_TEXT {
+                return Err(SseError::Malformed("a body is larger than 1 MiB"));
+            }
             if self.body_done() {
                 break;
             }
@@ -303,7 +346,7 @@ impl SseClient {
                 }
                 Framing::Chunked(state) => match state {
                     Chunk::Size => {
-                        let Some(at) = find(raw, b"\r\n") else {
+                        let Some(at) = control_line(raw)? else {
                             return Ok(());
                         };
                         let line: Vec<u8> = raw.drain(..at + 2).take(at).collect();
@@ -338,7 +381,7 @@ impl SseClient {
                         *state = Chunk::Size;
                     }
                     Chunk::Trailer => {
-                        let Some(at) = find(raw, b"\r\n") else {
+                        let Some(at) = control_line(raw)? else {
                             return Ok(());
                         };
                         raw.drain(..at + 2);
@@ -353,12 +396,13 @@ impl SseClient {
     }
 
     /// Parses lines out of `body` until a frame ends.
-    fn take_frame(&mut self) -> Option<SseFrame> {
-        while let Some(line) = self.take_line() {
+    fn take_frame(&mut self) -> Result<Option<SseFrame>, SseError> {
+        while let Some(line) = self.take_line()? {
             if line.is_empty() {
                 if !std::mem::take(&mut self.started) {
                     continue;
                 }
+                self.frame_size = 0;
                 let mut frame = std::mem::take(&mut self.frame);
                 if let Some(data) = frame.data.as_mut() {
                     data.pop();
@@ -366,9 +410,13 @@ impl SseClient {
                 if frame.id.is_some() {
                     self.last_event_id.clone_from(&frame.id);
                 }
-                return Some(frame);
+                return Ok(Some(frame));
             }
             self.started = true;
+            self.frame_size += line.len();
+            if self.frame_size > MAX_FRAME {
+                return Err(SseError::Malformed("a frame is larger than 1 MiB"));
+            }
             if let Some(comment) = line.strip_prefix(':') {
                 let comment = comment.strip_prefix(' ').unwrap_or(comment);
                 self.frame.comments.push(comment.to_owned());
@@ -387,23 +435,45 @@ impl SseClient {
                 _ => {}
             }
         }
-        None
+        Ok(None)
     }
 
     /// One line of `body` without its ending (LF, CRLF or CR), once the line is complete.
-    fn take_line(&mut self) -> Option<String> {
-        let at = self
+    fn take_line(&mut self) -> Result<Option<String>, SseError> {
+        let Some(at) = self
             .body
             .iter()
-            .position(|byte| *byte == b'\n' || *byte == b'\r')?;
+            .position(|byte| *byte == b'\n' || *byte == b'\r')
+        else {
+            return if self.body.len() > MAX_LINE {
+                Err(SseError::Malformed("a line is larger than 64 KiB"))
+            } else {
+                Ok(None)
+            };
+        };
+        if at > MAX_LINE {
+            return Err(SseError::Malformed("a line is larger than 64 KiB"));
+        }
         let ending = match (self.body.get(at), self.body.get(at + 1)) {
             (Some(b'\r'), Some(b'\n')) => 2,
             // A CR at the end of what has arrived may be the first half of a CRLF.
-            (Some(b'\r'), None) if !self.body_done() => return None,
+            (Some(b'\r'), None) if !self.body_done() => return Ok(None),
             _ => 1,
         };
         let line: Vec<u8> = self.body.drain(..at + ending).take(at).collect();
-        Some(String::from_utf8_lossy(&line).into_owned())
+        Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+    }
+}
+
+/// Where the CRLF of the chunk-size or trailer line at the start of `raw` is, once it has
+/// arrived.
+fn control_line(raw: &[u8]) -> Result<Option<usize>, SseError> {
+    match find(raw, b"\r\n") {
+        Some(at) if at <= MAX_CONTROL_LINE => Ok(Some(at)),
+        None if raw.len() <= MAX_CONTROL_LINE => Ok(None),
+        _ => Err(SseError::Malformed(
+            "a chunk-size or trailer line is larger than 1 KiB",
+        )),
     }
 }
 
@@ -499,6 +569,65 @@ mod tests {
         let client = SseClient::connect(server.addr(), "/s", &[]).await.unwrap();
         assert_eq!(client.status(), 403);
         assert_eq!(client.body_text().await.unwrap(), "no");
+    }
+
+    /// Serves `response` raw to the first connection on a loopback port, then closes it.
+    async fn raw(response: Vec<u8>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream.write_all(&response).await;
+        });
+        addr
+    }
+
+    const CHUNKED_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    fn chunked(body: &[u8]) -> Vec<u8> {
+        let mut response = CHUNKED_HEAD.to_vec();
+        response.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        response.extend_from_slice(body);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        response
+    }
+
+    fn too_large(error: Result<impl std::fmt::Debug, SseError>) -> bool {
+        matches!(error, Err(SseError::Malformed(message)) if message.contains("larger than"))
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_grow_the_client_without_bound() {
+        // Review round 1, item 8: a line, a frame, a chunk-size line and an error body each
+        // have a cap.
+        let endless_line = [b"data: ".as_slice(), &vec![b'a'; MAX_LINE + 1]].concat();
+        let addr = raw(chunked(&endless_line)).await;
+        let mut client = SseClient::connect(addr, "/", &[]).await.unwrap();
+        assert!(too_large(client.next_frame().await));
+
+        let line = [b"data: ".as_slice(), &vec![b'a'; 1000], b"\n"].concat();
+        let huge_frame = line.repeat(MAX_FRAME / 1000 + 1);
+        let addr = raw(chunked(&huge_frame)).await;
+        let mut client = SseClient::connect(addr, "/", &[]).await.unwrap();
+        assert!(too_large(client.next_frame().await));
+
+        let endless_size = [CHUNKED_HEAD, &vec![b'f'; MAX_CONTROL_LINE + 1]].concat();
+        let addr = raw(endless_size).await;
+        let mut client = SseClient::connect(addr, "/", &[]).await.unwrap();
+        assert!(too_large(client.next_frame().await));
+
+        let big_error = [
+            b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n".as_slice(),
+            &vec![b'x'; MAX_BODY_TEXT + 1],
+        ]
+        .concat();
+        let addr = raw(big_error).await;
+        let client = SseClient::connect(addr, "/", &[]).await.unwrap();
+        assert!(too_large(client.body_text().await));
     }
 
     #[tokio::test]

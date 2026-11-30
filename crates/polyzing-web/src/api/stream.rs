@@ -2,36 +2,42 @@
 //! with `gap` events, keepalives and slow-client disconnects (A §7.6).
 //!
 //! Frames: `event: event` with an EventPayload and `event: alert` with an AlertPayload, each with
-//! its cursor as `id:`; `event: gap` with `{"restart", "topics"}` when retention passed the
-//! cursor, its `id:` the restart cursor; and a `: keepalive` comment after 15 s without a frame,
-//! which carries the current cursor as `id:` so a filtered stream resumes past the rows it read.
-//! The cursor is `Last-Event-ID`, else `?after=`, else the live tail. Topics need their read
-//! scope; without `topics` the stream reads every topic the credential may.
+//! its cursor as `id:`; `event: gap` with `{"topics", "pruned_through"}` when retention passed
+//! the cursor, sent before the rows that outlived it, its `id:` the cursor now knowing of the
+//! prune; and a `: keepalive` comment after 15 s without a frame, which carries the current
+//! cursor as `id:` so a filtered stream resumes past the rows it read. The cursor is
+//! `Last-Event-ID`, else `?after=`, else the live tail. Topics need their read scope; without
+//! `topics` the stream reads every topic the credential may. An API key has at most 8 streams at
+//! once when the app carries a [`StreamLimiter`].
 //!
 //! Each stream is one task that reads through `CommittedRead` (on connect, then at most once per
-//! 100 ms on commit wakes) into a 256-frame buffer the response body drains. A client that leaves
-//! the buffer full for 30 s has its stream ended: it gets what is buffered, then the response
-//! ends, and it resumes with `Last-Event-ID`. The task also ends when the client goes or the
-//! writer stops.
+//! 100 ms on commit wakes) into a 256-frame buffer the response body drains. A buffer that stays
+//! full for 30 s cuts the client off: the body fails, so the connection is dropped without the
+//! buffered frames, and the client resumes with `Last-Event-ID`. The task also ends when the
+//! client goes, checked before every read, or the writer stops.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
-use std::convert::Infallible;
+use std::collections::HashMap;
+use std::io;
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{RawQuery, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures_util::stream;
+use axum::{Extension, Router};
+use futures_util::Stream;
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_core::ids::TenantId;
+use polyzing_core::ids::{ApiKeyId, TenantId};
 use polyzing_store::auth::ApiScope;
 use polyzing_store::error::StoreError;
 use polyzing_store::events::{EventFilter, StreamTopic};
@@ -39,11 +45,10 @@ use serde_json::json;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use crate::api::reader::{
-    CommittedRow, PageContent, Params, StreamCursor, StreamQuery, Topics, Wakes, invalid,
-    payload_or_log,
+    CommittedRow, Gap, Params, StreamCursor, StreamQuery, Topics, Wakes, invalid, payload_or_log,
 };
 use crate::ctx::{AppCtx, CommittedRead, WebStore};
-use crate::principal::Principal;
+use crate::principal::{Actor, Principal};
 use crate::problem::Problem;
 
 /// Frames a stream buffers for its client (A §7.6).
@@ -52,8 +57,11 @@ pub const BUFFER: usize = 256;
 /// How long a stream stays quiet before it sends a keepalive (A §7.6).
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
 
-/// How long a full buffer may wait for its client before the stream ends (A §7.6).
+/// How long the buffer may stay full before the client is cut off (A §7.6).
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a refused ninth stream is told to wait.
+const RETRY_STREAM: Duration = Duration::from_secs(5);
 
 /// The most rows one read of a stream takes: as many as the buffer holds.
 const PAGE: NonZeroU32 = match NonZeroU32::new(256) {
@@ -64,6 +72,63 @@ const PAGE: NonZeroU32 = match NonZeroU32::new(256) {
 /// Proxies such as nginx buffer responses unless told not to, which would hold frames back.
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
+/// Admits at most [`StreamLimiter::PER_KEY`] open streams per API key (A §7.6). One per process:
+/// `polyzing-app` attaches it as an `axum::Extension<Arc<StreamLimiter>>`; a router without it
+/// admits every stream. Session streams (the web inbox) are not counted.
+#[derive(Debug, Default)]
+pub struct StreamLimiter {
+    open: Mutex<HashMap<ApiKeyId, usize>>,
+}
+
+impl StreamLimiter {
+    /// The most streams one API key keeps open at once.
+    pub const PER_KEY: usize = 8;
+
+    /// A limiter with no stream open.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ApiKeyId, usize>> {
+        // Every update is one insert, change or removal, so a poisoned map is still whole.
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A slot for one more stream of `key`, or `None` when it has [`Self::PER_KEY`] open.
+    fn admit(self: &Arc<Self>, key: ApiKeyId) -> Option<StreamSlot> {
+        let mut open = self.lock();
+        let count = open.entry(key).or_default();
+        if *count >= Self::PER_KEY {
+            return None;
+        }
+        *count += 1;
+        Some(StreamSlot {
+            limiter: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+/// One admitted stream; dropping it frees the slot.
+#[derive(Debug)]
+struct StreamSlot {
+    limiter: Arc<StreamLimiter>,
+    key: ApiKeyId,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut open = self.limiter.lock();
+        if let Some(count) = open.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// This module's route: `GET /v1/stream`.
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
     Router::new().route("/v1/stream", get(stream_handler::<S>))
@@ -72,20 +137,38 @@ pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
 async fn stream_handler<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
+    limiter: Option<Extension<Arc<StreamLimiter>>>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    match open(&ctx, &principal, query.as_deref(), &headers) {
-        Ok((query, cursor)) => start(Feed {
+    let (query, cursor) = match open(&ctx, &principal, query.as_deref(), &headers) {
+        Ok(opened) => opened,
+        Err(problem) => return problem.into_response(),
+    };
+    let slot = match (limiter, principal.actor()) {
+        (Some(Extension(limiter)), Actor::ApiKey(key)) => match limiter.admit(key.key()) {
+            Some(slot) => Some(slot),
+            None => {
+                return Problem::RateLimited {
+                    retry_after: RETRY_STREAM,
+                }
+                .response(Some("This API key already has 8 open streams."));
+            }
+        },
+        _ => None,
+    };
+    start(
+        Feed {
             committed: Arc::clone(&ctx.committed),
             last_frame: ctx.clock.now(),
             clock: Arc::clone(&ctx.clock),
             tenant: principal.tenant(),
             query,
             cursor,
-        }),
-        Err(problem) => problem.into_response(),
-    }
+            full_since: None,
+        },
+        slot,
+    )
 }
 
 /// The query and starting cursor of a stream request.
@@ -191,14 +274,18 @@ fn last_event_id(headers: &HeaderMap) -> Result<Option<StreamCursor>, Problem> {
         .map_err(|_| invalid("", "Last-Event-ID is not a cursor this server handed out"))
 }
 
-/// Starts `feed` on its own task and answers with the body that drains its buffer.
-fn start(feed: Feed) -> Response {
+/// Starts `feed` on its own task and answers with the body that drains its buffer, holding
+/// `slot` until the body is dropped.
+fn start(feed: Feed, slot: Option<StreamSlot>) -> Response {
     let (frames, buffered) = mpsc::channel(BUFFER);
-    tokio::spawn(feed.run(frames));
-    let body = Body::from_stream(stream::unfold(buffered, |mut buffered| async move {
-        let frame = buffered.recv().await?;
-        Some((Ok::<_, Infallible>(frame), buffered))
-    }));
+    let cut = Arc::new(AtomicBool::new(false));
+    tokio::spawn(feed.run(frames, Arc::clone(&cut)));
+    let outlet = Outlet {
+        buffered,
+        cut,
+        failed: false,
+        _slot: slot,
+    };
     (
         StatusCode::OK,
         [
@@ -206,9 +293,38 @@ fn start(feed: Feed) -> Response {
             (CACHE_CONTROL, "no-store"),
             (X_ACCEL_BUFFERING, "no"),
         ],
-        body,
+        Body::from_stream(outlet),
     )
         .into_response()
+}
+
+/// The response body: the frames the feed buffered, until the feed cuts the client off.
+struct Outlet {
+    buffered: mpsc::Receiver<Bytes>,
+    /// Set by the feed when the buffer stayed full for [`DRAIN_TIMEOUT`].
+    cut: Arc<AtomicBool>,
+    /// The body has failed and ends.
+    failed: bool,
+    /// The key's stream slot, freed when the body is dropped.
+    _slot: Option<StreamSlot>,
+}
+
+impl Stream for Outlet {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        // Checked before the buffer: a cut client gets none of the frames still buffered, and
+        // the failed body makes the server drop the connection.
+        if self.cut.load(Ordering::Acquire) {
+            self.failed = true;
+            let error = io::Error::other("the client left its stream buffer full for 30 s");
+            return Poll::Ready(Some(Err(error)));
+        }
+        self.buffered.poll_recv(cx).map(|frame| frame.map(Ok))
+    }
 }
 
 /// One stream's reading side.
@@ -221,13 +337,15 @@ struct Feed {
     cursor: StreamCursor,
     /// When the latest frame was buffered; the keepalive counts from it.
     last_frame: UtcMillis,
+    /// When the buffer became full, while it is.
+    full_since: Option<UtcMillis>,
 }
 
 /// Why a stream ended.
 enum End {
     /// The client went away.
     Gone,
-    /// The client left the buffer full for [`DRAIN_TIMEOUT`].
+    /// The buffer stayed full for [`DRAIN_TIMEOUT`].
     Slow,
     /// The writer stopped.
     WriterStopped,
@@ -236,7 +354,7 @@ enum End {
 }
 
 impl Feed {
-    async fn run(mut self, frames: mpsc::Sender<Bytes>) {
+    async fn run(mut self, frames: mpsc::Sender<Bytes>, cut: Arc<AtomicBool>) {
         let mut wakes = Wakes::new(self.committed.commits(), Arc::clone(&self.clock));
         let end = loop {
             if let Err(end) = self.catch_up(&frames, &mut wakes).await {
@@ -249,10 +367,11 @@ impl Feed {
         let tenant = self.tenant;
         match end {
             End::Gone | End::WriterStopped => tracing::debug!(%tenant, "stream: ended"),
-            End::Slow => tracing::info!(
-                %tenant,
-                "stream: the client left its buffer full for 30 s; ended"
-            ),
+            End::Slow => {
+                // Set before `frames` drops, which wakes the body to see it.
+                cut.store(true, Ordering::Release);
+                tracing::info!(%tenant, "stream: the client left its buffer full for 30 s; cut off");
+            }
             End::Failed(error) => tracing::warn!(%tenant, %error, "stream: a read failed; ended"),
         }
     }
@@ -264,45 +383,53 @@ impl Feed {
         wakes: &mut Wakes,
     ) -> Result<(), End> {
         loop {
+            // A page may buffer no frame at all (every row filtered out), so the client's
+            // leaving is checked here, not only when a frame is sent.
+            if frames.is_closed() {
+                return Err(End::Gone);
+            }
             wakes.reading();
             let page = self
                 .committed
                 .read(self.tenant, &self.query, &self.cursor, PAGE)
                 .await
                 .map_err(End::Failed)?;
-            let more = match page.content {
-                PageContent::Gap { topics } => {
-                    let topics: Vec<&str> = topics.iter().map(|topic| topic.as_str()).collect();
-                    let data = json!({"restart": page.next.to_string(), "topics": topics});
-                    self.send(frames, frame(page.next, "gap", &data.to_string()))
+            if let Some(gap) = &page.gap {
+                self.send(frames, gap_frame(gap)).await?;
+            }
+            for row in page.rows {
+                let name = event_name(&row.row);
+                if let Some(payload) = payload_or_log(row.row) {
+                    self.send(frames, frame(row.cursor, name, &payload.to_string()))
                         .await?;
-                    true
                 }
-                PageContent::Rows { rows, more } => {
-                    for row in rows {
-                        let (cursor, name) = (StreamCursor::after(row.seq()), event_name(&row));
-                        if let Some(payload) = payload_or_log(row) {
-                            self.send(frames, frame(cursor, name, &payload.to_string()))
-                                .await?;
-                        }
-                    }
-                    more
-                }
-            };
+            }
             self.cursor = page.next;
-            if !more {
+            if !page.more {
                 return Ok(());
             }
         }
     }
 
-    /// Waits for a commit wake, sending keepalives while quiet.
+    /// Waits for a commit wake, sending keepalives while quiet and cutting the client off once
+    /// the buffer has been full for [`DRAIN_TIMEOUT`].
     async fn idle(&mut self, frames: &mpsc::Sender<Bytes>, wakes: &mut Wakes) -> Result<(), End> {
         loop {
             let keepalive_at = self.last_frame.saturating_add(KEEPALIVE);
+            let full = self.full_since.is_some();
+            let cut_at = self
+                .full_since
+                .unwrap_or(self.last_frame)
+                .saturating_add(DRAIN_TIMEOUT);
             tokio::select! {
                 biased;
                 () = frames.closed() => return Err(End::Gone),
+                () = self.clock.sleep_until(cut_at), if full => return Err(End::Slow),
+                room = frames.reserve(), if full => {
+                    // Drained: the permit goes back unused.
+                    drop(room.map_err(|_| End::Gone)?);
+                    self.full_since = None;
+                }
                 woke = wakes.changed() => return woke.map_err(|_| End::WriterStopped),
                 () = self.clock.sleep_until(keepalive_at) => {
                     let keepalive = format!(": keepalive\nid: {}\n\n", self.cursor);
@@ -312,23 +439,30 @@ impl Feed {
         }
     }
 
-    /// Buffers `frame`, waiting at most [`DRAIN_TIMEOUT`] for room.
+    /// Buffers `frame`, waiting for room until the buffer has been full for [`DRAIN_TIMEOUT`].
     async fn send(&mut self, frames: &mpsc::Sender<Bytes>, frame: Bytes) -> Result<(), End> {
         let permit = match frames.try_reserve() {
             Ok(permit) => permit,
             Err(TrySendError::Closed(())) => return Err(End::Gone),
             Err(TrySendError::Full(())) => {
-                let deadline = self.clock.now().saturating_add(DRAIN_TIMEOUT);
+                let now = self.clock.now();
+                let cut_at = self
+                    .full_since
+                    .get_or_insert(now)
+                    .saturating_add(DRAIN_TIMEOUT);
                 // The deadline first: room that appears only once it has passed came too late.
                 tokio::select! {
                     biased;
-                    () = self.clock.sleep_until(deadline) => return Err(End::Slow),
+                    () = self.clock.sleep_until(cut_at) => return Err(End::Slow),
                     permit = frames.reserve() => permit.map_err(|_| End::Gone)?,
                 }
             }
         };
         permit.send(frame);
-        self.last_frame = self.clock.now();
+        let now = self.clock.now();
+        self.last_frame = now;
+        // There was room for this frame, so the buffer was drained since it was last full.
+        self.full_since = (frames.capacity() == 0).then_some(now);
         Ok(())
     }
 }
@@ -338,6 +472,16 @@ const fn event_name(row: &CommittedRow) -> &'static str {
         CommittedRow::Event(_) => "event",
         CommittedRow::Transition(_) => "alert",
     }
+}
+
+/// The frame of a gap: its id is the cursor that knows of the prune.
+fn gap_frame(gap: &Gap) -> Bytes {
+    let topics: Vec<&str> = gap.topics.iter().map(|topic| topic.as_str()).collect();
+    let data = json!({
+        "topics": topics,
+        "pruned_through": StreamCursor::after(gap.pruned_through).to_string(),
+    });
+    frame(gap.cursor, "gap", &data.to_string())
 }
 
 /// One SSE frame. `data` is compact JSON, so it is one line.

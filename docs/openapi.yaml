@@ -2001,10 +2001,12 @@ components:
       type: object
       description: |-
         A page of events in commit order. Page with `next` as `after` while `more` is true. Without
-        `after` the pull starts at the oldest retained event. When `after` is below the topic's
-        retention mark, rows after it may have been pruned: the page has `gap: true`, no events,
-        `more: true`, and the restart cursor as `next`. `next` may pass rows other tenants or the
-        filters account for, so it can move while `events` is empty.
+        `after` the pull starts at the oldest retained event and reports no gap. `next` may pass
+        rows other tenants or the filters account for, so it can move while `events` is empty.
+        `gap: true` means the topic's retention passed `after`: events after it may have been pruned
+        before they were read. The page still holds every event that outlived the prune (rows that
+        open alerts or pending deliveries reference are kept, A §10.4), and its `next` remembers the
+        prune, so the same gap is reported once.
       additionalProperties: false
       required: [events, next, more, gap]
       properties:
@@ -2019,7 +2021,7 @@ components:
           description: More rows are committed after `next` already; read again at once.
         gap:
           type: boolean
-          description: Retention passed `after`; `next` is the restart cursor.
+          description: Retention passed `after`; events after it may be missing.
     AlertPage:
       type: object
       description: |-
@@ -2040,30 +2042,34 @@ components:
           type: boolean
     Cursor:
       type: string
-      pattern: '^c1_[0-9a-f]{16}$'
+      pattern: '^(c1_[0-9a-f]{16}|c2_[0-9a-f]{32})$'
       description: |-
-        An opaque cursor: the SSE `id:`, `Last-Event-ID` and `after`. Compare cursors only for
-        equality; the format may change.
+        An opaque cursor: the SSE `id:`, `Last-Event-ID` and `after`. It also remembers a retention
+        mark its holder has been told about. Compare cursors only for equality; the format may
+        change.
     StreamGap:
       type: object
       description: |-
         The data of an SSE `event: gap` frame. `GET /v1/stream` sends `event: event` frames
         (data: an EventPayload) and `event: alert` frames (data: an AlertPayload), each with its
-        cursor as `id:`; a gap frame, whose `id:` is the restart cursor, when retention of the
-        named topics passed the cursor; and a `: keepalive` comment with the current cursor as
-        `id:` after 15 s without a frame. The cursor is `Last-Event-ID`, else `after`, else the
-        live tail. A client that leaves its 256-frame buffer full for 30 s gets what is buffered,
-        then the response ends; it resumes with `Last-Event-ID`.
+        cursor as `id:`; a gap frame when retention of the named topics passed the cursor, so their
+        rows up to `pruned_through` may have been pruned before they were read; and a
+        `: keepalive` comment with the current cursor as `id:` after 15 s without a frame. The gap
+        frame comes before the rows that outlived the prune, which still follow, and its `id:`
+        remembers the prune, so a client that resumes from it is not told again. The cursor is
+        `Last-Event-ID`, else `after`, else the live tail. A client whose 256-frame buffer stays full
+        for 30 s is cut off without the buffered frames and resumes with `Last-Event-ID`. An API
+        key may hold 8 streams at once; a ninth is refused with /rate-limited.
       additionalProperties: false
-      required: [restart, topics]
+      required: [topics, pruned_through]
       properties:
-        restart:
-          $ref: '#/components/schemas/Cursor'
         topics:
           type: array
           items:
             type: string
             enum: [alerts, events]
+        pruned_through:
+          $ref: '#/components/schemas/Cursor'
     Alert:
       type: object
       description: One alert as its latest transition left it (A §7.8).

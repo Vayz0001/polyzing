@@ -3,12 +3,14 @@
 
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{Request, StatusCode};
+use axum::{Extension, Router};
 use futures_util::StreamExt as _;
 use futures_util::future::{BoxFuture, try_join, try_join_all};
 use polyzing_core::clock::{Clock as _, UtcMillis};
@@ -30,11 +32,13 @@ use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::loopback::spawn_loopback_http;
 use polyzing_testkit::sse_client::{SseClient, SseFrame};
 use polyzing_web::api::reader::{
-    CommittedReader, CommittedRow, PageContent, StreamCursor, StreamPage, StreamQuery, Topics,
+    CommittedReader, CommittedRow, Gap, StreamCursor, StreamPage, StreamQuery, Topics,
 };
+use polyzing_web::api::stream::StreamLimiter;
 use polyzing_web::ctx::CommittedRead;
+use polyzing_web::server;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tower::ServiceExt as _;
 
@@ -105,13 +109,23 @@ async fn open(
     key: &str,
     last_event_id: Option<&str>,
 ) -> TestResult<(StatusCode, Frames)> {
+    open_on(&h.app, path, key, last_event_id).await
+}
+
+/// [`open`] on `app`.
+async fn open_on(
+    app: &Router,
+    path: &str,
+    key: &str,
+    last_event_id: Option<&str>,
+) -> TestResult<(StatusCode, Frames)> {
     let mut request = Request::builder()
         .uri(path)
         .header(AUTHORIZATION, format!("Bearer {key}"));
     if let Some(id) = last_event_id {
         request = request.header("last-event-id", id);
     }
-    let response = h.app.clone().oneshot(request.body(Body::empty())?).await?;
+    let response = app.clone().oneshot(request.body(Body::empty())?).await?;
     let status = response.status();
     if status == StatusCode::OK {
         assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
@@ -262,39 +276,6 @@ async fn keepalives_come_after_15_quiet_seconds_and_carry_the_cursor() {
         frames.next().await.unwrap().unwrap(),
         format!(": keepalive\nid: {}", cursor(row))
     );
-}
-
-#[tokio::test]
-async fn a_client_that_leaves_its_buffer_full_for_30_seconds_is_disconnected() {
-    let h = Harness::new().await.unwrap();
-    let key = h.reader_key().await.unwrap();
-    let items = (0..300)
-        .map(|_| BatchItem::Event(h.new_event(h.tenant, "app.deploy", Severity::Info, None)))
-        .collect();
-    let last = h.commit(items, BatchLane::Facts).await.unwrap();
-    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
-        .await
-        .unwrap();
-    // The stream buffered 256 frames and waits for room: its only sleeper is the 30 s deadline.
-    h.clock.wait_for_sleepers(1).await;
-    h.clock.advance(Duration::from_millis(29_999));
-    assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
-    h.clock.advance(MILLI);
-    let mut ids = Vec::new();
-    while let Some(frame) = frames.next().await.unwrap() {
-        ids.push(field(&frame, "id").unwrap().to_owned());
-    }
-    assert_eq!(ids.len(), 256, "what was buffered, then the end");
-    // The client resumes from the last frame it got.
-    let resume = ids.last().unwrap();
-    let (_, mut frames) = open(&h, "/v1/stream", &key, Some(resume)).await.unwrap();
-    let mut rest = Vec::new();
-    while rest.len() < 44 {
-        let frame = frames.next().await.unwrap().unwrap();
-        rest.push(cursor_seq(field(&frame, "id").unwrap()).unwrap());
-    }
-    assert_eq!(*rest.last().unwrap(), last.get());
-    assert_eq!(rest[0], cursor_seq(resume).unwrap() + 1);
 }
 
 #[tokio::test]
@@ -462,115 +443,123 @@ async fn filters_select_rows_of_each_topic() {
         .read(h.tenant, &kinds, &StreamCursor::START, limit(10))
         .await
         .unwrap();
-    let PageContent::Rows { rows, more } = page.content else {
-        unreachable!("a gap without a retention mark")
-    };
-    assert!(!more);
-    assert_eq!(rows.len(), 1);
-    assert!(matches!(&rows[0], CommittedRow::Event(event) if event.kind == "ci.failed"));
+    assert!(!page.more);
+    assert_eq!(page.gap, None, "no retention mark");
+    assert_eq!(page.rows.len(), 1);
+    assert!(matches!(&page.rows[0].row, CommittedRow::Event(event) if event.kind == "ci.failed"));
 }
 
 #[tokio::test]
-async fn a_gap_names_the_restart_cursor_for_the_pruned_topic_only() {
+async fn reads_report_a_gap_once_and_still_return_every_retained_row() {
     let h = Harness::new().await.unwrap();
-    let key = h.reader_key().await.unwrap();
     let rule = RuleId::new(NOW);
-    let e1 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    h.event("app.deploy", BatchLane::Facts).await.unwrap();
     let a1 = h.fire(rule, BatchLane::Facts).await.unwrap().seq;
     let e2 = h.event("app.deploy", BatchLane::Control).await.unwrap();
     let a2 = h.fire(rule, BatchLane::Control).await.unwrap().seq;
     let e3 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
     h.prune(h.tenant, StreamTopic::Events, e2).await.unwrap();
-    let read = |topics, after: Seq| {
+    let read = |tenant: TenantId, topics, after: StreamCursor| {
         let reader = Arc::clone(&h.reader);
-        let tenant = h.tenant;
         async move {
             reader
-                .read(
-                    tenant,
-                    &query(topics),
-                    &StreamCursor::after(after),
-                    limit(10),
-                )
+                .read(tenant, &query(topics), &after, limit(10))
                 .await
                 .unwrap()
         }
     };
-    let gap = |restart: Seq, topics: Vec<StreamTopic>| StreamPage {
-        next: StreamCursor::after(restart),
-        content: PageContent::Gap { topics },
+    let seqs = |page: &StreamPage| {
+        page.rows
+            .iter()
+            .map(|row| row.row.seq())
+            .collect::<Vec<_>>()
     };
-    let seqs = |page: StreamPage| match page.content {
-        PageContent::Rows { rows, .. } => rows.iter().map(CommittedRow::seq).collect::<Vec<_>>(),
-        PageContent::Gap { .. } => Vec::new(),
+    let events_gap = |at: Seq| Gap {
+        cursor: StreamCursor::knowing(at, e2),
+        topics: vec![StreamTopic::Events],
+        pruned_through: e2,
     };
-    assert_eq!(
-        read(Topics::Events, Seq::ZERO).await,
-        gap(e2, vec![StreamTopic::Events])
-    );
-    assert_eq!(
-        read(Topics::Events, e1).await,
-        gap(e2, vec![StreamTopic::Events])
-    );
-    assert_eq!(
-        read(Topics::Both, Seq::ZERO).await,
-        gap(e2, vec![StreamTopic::Events])
-    );
-    assert_eq!(seqs(read(Topics::Alerts, Seq::ZERO).await), [a1, a2]);
-    assert_eq!(seqs(read(Topics::Events, e2).await), [e3]);
-    assert_eq!(seqs(read(Topics::Both, e2).await), [a2, e3]);
 
-    // Through the stream: the gap frame, whose id is the restart cursor, then the rows after it.
-    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
-        .await
-        .unwrap();
-    let frame = frames.next().await.unwrap().unwrap();
-    assert_eq!(field(&frame, "event"), Some("gap"));
-    assert_eq!(field(&frame, "id"), Some(cursor(e2).as_str()));
-    let data: Value = serde_json::from_str(field(&frame, "data").unwrap()).unwrap();
-    assert_eq!(data, json!({"restart": cursor(e2), "topics": ["events"]}));
-    let ids: Vec<String> = [frames.next().await, frames.next().await]
-        .into_iter()
-        .map(|frame| field(&frame.unwrap().unwrap(), "id").unwrap().to_owned())
-        .collect();
-    assert_eq!(ids, [cursor(a2), cursor(e3)]);
-    let (_, mut frames) = open(
-        &h,
-        "/v1/stream?topics=alerts&after=c1_0000000000000000",
-        &key,
-        None,
-    )
-    .await
-    .unwrap();
-    let frame = frames.next().await.unwrap().unwrap();
+    // Both topics from the start: the gap names the events, and the alert below their mark
+    // still comes, its cursor carrying the mark.
+    let page = read(h.tenant, Topics::Both, StreamCursor::START).await;
+    assert_eq!(page.gap, Some(events_gap(Seq::ZERO)));
+    assert_eq!(seqs(&page), [a1, a2, e3]);
+    assert_eq!(page.rows[0].cursor, StreamCursor::knowing(a1, e2));
+    assert_eq!(page.rows[1].cursor, StreamCursor::after(a2));
+    assert_eq!(page.next, StreamCursor::after(e3));
+    let page = read(h.tenant, Topics::Events, StreamCursor::START).await;
     assert_eq!(
-        field(&frame, "id"),
-        Some(cursor(a1).as_str()),
-        "no gap for the alerts"
+        (seqs(&page), page.gap),
+        (vec![e3], Some(events_gap(Seq::ZERO)))
+    );
+    let page = read(h.tenant, Topics::Alerts, StreamCursor::START).await;
+    assert_eq!((seqs(&page), page.gap), (vec![a1, a2], None));
+    let page = read(h.tenant, Topics::Events, StreamCursor::after(e2)).await;
+    assert_eq!((seqs(&page), page.gap), (vec![e3], None));
+
+    // A cursor that knows of the mark hears of it no more; a plain one below it does.
+    let page = read(h.tenant, Topics::Both, StreamCursor::knowing(Seq::ZERO, e2)).await;
+    assert_eq!((seqs(&page), page.gap), (vec![a1, a2, e3], None));
+    let page = read(h.tenant, Topics::Both, StreamCursor::knowing(a1, e2)).await;
+    assert_eq!((seqs(&page), page.gap), (vec![a2, e3], None));
+    let page = read(h.tenant, Topics::Both, StreamCursor::after(a1)).await;
+    assert_eq!(
+        (seqs(&page), page.gap),
+        (vec![a2, e3], Some(events_gap(a1)))
     );
 
-    // When both marks pass the cursor, the restart is the higher one and names both topics.
+    // A later prune of the alerts is news even to a cursor that knows of the events' mark, and
+    // the highest mark is the one the cursors carry on.
     h.prune(h.tenant, StreamTopic::Alerts, a2).await.unwrap();
-    assert_eq!(
-        read(Topics::Both, Seq::ZERO).await,
-        gap(a2, vec![StreamTopic::Alerts, StreamTopic::Events])
-    );
-    assert_eq!(
-        read(Topics::Both, e2).await,
-        gap(a2, vec![StreamTopic::Alerts])
-    );
+    let page = read(h.tenant, Topics::Both, StreamCursor::knowing(a1, e2)).await;
+    let alerts_gap = Gap {
+        cursor: StreamCursor::knowing(a1, a2),
+        topics: vec![StreamTopic::Alerts],
+        pruned_through: a2,
+    };
+    assert_eq!(page.gap, Some(alerts_gap));
+    let page = read(h.tenant, Topics::Both, StreamCursor::START).await;
+    let both = page.gap.unwrap();
+    assert_eq!(both.topics, [StreamTopic::Alerts, StreamTopic::Events]);
+    assert_eq!(both.pruned_through, a2.max(e2));
     // Another tenant's marks are its own.
-    let other = h
-        .reader
-        .read(
-            h.other,
-            &query(Topics::Both),
-            &StreamCursor::START,
-            limit(10),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(other.content, PageContent::Rows { .. }));
+    let other = read(h.other, Topics::Both, StreamCursor::START).await;
+    assert_eq!(other.gap, None);
+}
+
+#[test]
+fn cursors_have_one_text_form() {
+    let seq = |n: i64| Seq::new(n).unwrap();
+    for (cursor, text) in [
+        (StreamCursor::START, "c1_0000000000000000"),
+        (StreamCursor::after(seq(255)), "c1_00000000000000ff"),
+        (StreamCursor::knowing(seq(5), seq(3)), "c1_0000000000000005"),
+        (StreamCursor::knowing(seq(5), seq(5)), "c1_0000000000000005"),
+        (
+            StreamCursor::knowing(seq(5), seq(9)),
+            "c2_00000000000000050000000000000009",
+        ),
+    ] {
+        assert_eq!(cursor.to_string(), text);
+        assert_eq!(text.parse::<StreamCursor>(), Ok(cursor), "{text}");
+    }
+    assert_eq!(StreamCursor::knowing(seq(5), seq(9)).known_pruned(), seq(9));
+    assert_eq!(StreamCursor::knowing(seq(5), seq(3)).known_pruned(), seq(5));
+    for bad in [
+        "",
+        "c2_",
+        "c2_0000000000000005000000000000000",
+        "c2_000000000000000500000000000000090",
+        "c2_00000000000000090000000000000005",
+        "c2_00000000000000050000000000000005",
+        "c2_0000000000000005000000000000000A",
+        "c2_8000000000000000ffffffffffffffff",
+        "c3_0000000000000005",
+        "c1_000000000000000",
+    ] {
+        assert!(bad.parse::<StreamCursor>().is_err(), "{bad:?}");
+    }
 }
 
 // --- Over a socket, with the testkit client -----------------------------------------------------
@@ -887,12 +876,12 @@ async fn read_all(
     for _ in 0..100 {
         let page = reader.read(h.tenant, query, &after, limit(n)).await?;
         after = page.next;
-        let PageContent::Rows { rows, more } = &page.content else {
+        if page.gap.is_some() {
             return Err("an unexpected gap".into());
-        };
-        assert!(rows.len() <= usize::try_from(n)?);
-        seqs.extend(rows.iter().map(CommittedRow::seq));
-        let drained = rows.is_empty() && !more;
+        }
+        assert!(page.rows.len() <= usize::try_from(n)?);
+        seqs.extend(page.rows.iter().map(|row| row.row.seq()));
+        let drained = page.rows.is_empty() && !page.more;
         pages.push(page);
         if drained {
             return Ok((pages, seqs));
@@ -913,15 +902,10 @@ async fn rows_committed_between_the_topics_reads_are_never_skipped() {
         .await
         .unwrap();
     assert_eq!(pages[0].next, StreamCursor::after(before[9]));
-    let PageContent::Rows { rows, more } = &pages[0].content else {
-        unreachable!("no gap without a retention mark")
-    };
-    assert_eq!(
-        rows.iter().map(CommittedRow::seq).collect::<Vec<_>>(),
-        before
-    );
+    let first: Vec<Seq> = pages[0].rows.iter().map(|row| row.row.seq()).collect();
+    assert_eq!(first, before);
     assert!(
-        !more,
+        !pages[0].more,
         "the rows above the high-water mark wake the next read"
     );
     assert_eq!(seqs.len(), 12);
@@ -1003,4 +987,324 @@ async fn a_stream_ends_when_the_writer_stops() {
     h.clock.wait_for_sleepers(1).await;
     h.store.close().await.unwrap();
     assert_eq!(frames.next().await.unwrap(), None);
+}
+
+// --- Review round 1 -----------------------------------------------------------------------------
+
+/// The frames of `frames` up to the first `n` that are not keepalives: event name and id.
+async fn named_frames(frames: &mut Frames, n: usize) -> TestResult<Vec<(String, String)>> {
+    let mut named = Vec::new();
+    while named.len() < n {
+        let frame = frames.next().await?.ok_or("the stream ended")?;
+        let Some(event) = field(&frame, "event") else {
+            continue;
+        };
+        named.push((
+            event.to_owned(),
+            field(&frame, "id").ok_or("no id")?.to_owned(),
+        ));
+    }
+    Ok(named)
+}
+
+#[tokio::test]
+async fn a_gap_on_one_topic_still_delivers_the_retained_rows_of_the_other() {
+    // Item 1: events are pruned through e2; the alert a1 below that mark is retained and must
+    // reach a stream of both topics.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    let rule = RuleId::new(NOW);
+    h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    let a1 = h.fire(rule, BatchLane::Facts).await.unwrap().seq;
+    let e2 = h.event("app.deploy", BatchLane::Control).await.unwrap();
+    let a2 = h.fire(rule, BatchLane::Control).await.unwrap().seq;
+    let e3 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    h.prune(h.tenant, StreamTopic::Events, e2).await.unwrap();
+    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
+        .await
+        .unwrap();
+    let named = named_frames(&mut frames, 4).await.unwrap();
+    let rows: Vec<i64> = named
+        .iter()
+        .filter(|(event, _)| event != "gap")
+        .map(|(_, id)| cursor_seq(id).unwrap())
+        .collect();
+    assert_eq!(rows, [a1.get(), a2.get(), e3.get()], "{named:?}");
+    // The gap comes first and names the pruned topic and how far its pruning went.
+    assert_eq!(named[0].0, "gap");
+    assert_eq!(
+        cursor_seq(&named[0].1).unwrap(),
+        0,
+        "the gap does not move the position"
+    );
+
+    // A client that resumes from the gap frame, or from a row after it, is not told again.
+    for (resume, expected) in [(&named[0].1, vec![a1, a2, e3]), (&named[1].1, vec![a2, e3])] {
+        let (_, mut frames) = open(&h, "/v1/stream", &key, Some(resume)).await.unwrap();
+        let again = named_frames(&mut frames, expected.len()).await.unwrap();
+        let seqs: Vec<i64> = again
+            .iter()
+            .map(|(_, id)| cursor_seq(id).unwrap())
+            .collect();
+        assert_eq!(
+            seqs,
+            expected.iter().map(|seq| seq.get()).collect::<Vec<_>>()
+        );
+        assert!(again.iter().all(|(event, _)| event != "gap"), "{again:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_gap_frame_names_the_topics_and_how_far_they_were_pruned() {
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    let e1 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    let e2 = h.event("app.deploy", BatchLane::Facts).await.unwrap();
+    h.prune(h.tenant, StreamTopic::Events, e1).await.unwrap();
+    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
+        .await
+        .unwrap();
+    let gap = frames.next().await.unwrap().unwrap();
+    assert_eq!(field(&gap, "event"), Some("gap"));
+    let data: Value = serde_json::from_str(field(&gap, "data").unwrap()).unwrap();
+    assert_eq!(
+        data,
+        json!({"topics": ["events"], "pruned_through": cursor(e1)})
+    );
+    let row = frames.next().await.unwrap().unwrap();
+    assert_eq!(field(&row, "id"), Some(cursor(e2).as_str()));
+}
+
+/// Lets the tasks the clock just woke run before the test goes on: a body polled at the very
+/// moment its stream is cut would otherwise still hand out a buffered frame.
+async fn settle() {
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Commits `n` info events in one batch and returns the last `seq`.
+async fn backlog(h: &Harness, n: usize) -> TestResult<Seq> {
+    let items = (0..n)
+        .map(|_| BatchItem::Event(h.new_event(h.tenant, "app.debug", Severity::Info, None)))
+        .collect();
+    h.commit(items, BatchLane::Facts).await
+}
+
+#[tokio::test]
+async fn a_slow_client_gets_an_aborted_body_not_its_buffered_frames() {
+    // Item 2: after 30 s with a full buffer the body fails, so the connection is cut instead of
+    // flushing 256 frames.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    backlog(&h, 300).await.unwrap();
+    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
+        .await
+        .unwrap();
+    h.clock.wait_for_sleepers(1).await;
+    h.clock.advance(Duration::from_millis(29_999));
+    assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
+    h.clock.advance(MILLI);
+    settle().await;
+    assert!(frames.next().await.is_err(), "the body fails at once");
+    // The client resumes from the last frame it got, here none.
+    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
+        .await
+        .unwrap();
+    let rows = named_frames(&mut frames, 300).await.unwrap();
+    assert_eq!(rows.len(), 300);
+}
+
+#[tokio::test]
+async fn the_30_seconds_count_from_when_the_buffer_filled() {
+    // Item 2: exactly 256 frames fill the buffer and the stream goes quiet; its keepalive at
+    // 15 s cannot be buffered, and it is still cut at 30 s, not 45 s.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    backlog(&h, 256).await.unwrap();
+    let (_, mut frames) = open(&h, "/v1/stream?after=c1_0000000000000000", &key, None)
+        .await
+        .unwrap();
+    h.clock.wait_for_sleepers(1).await;
+    h.clock.advance(Duration::from_secs(15));
+    // The keepalive is due: the stream tries to buffer it and waits for room.
+    settle().await;
+    h.clock.wait_for_sleepers(1).await;
+    h.clock.advance(Duration::from_millis(14_999));
+    settle().await;
+    assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
+    h.clock.advance(MILLI);
+    settle().await;
+    assert!(
+        frames.next().await.is_err(),
+        "cut 30 s after the buffer filled"
+    );
+}
+
+#[tokio::test]
+async fn a_client_reading_nothing_is_cut_off_over_tcp() {
+    // Item 2, over a socket: the client reads nothing (and offers a small receive window), the
+    // server fills its buffer, and 30 s later the connection is aborted. Reading afterwards
+    // yields what the sockets held, then a cut body, never the frames that were buffered.
+    let h = Harness::new().await.unwrap();
+    let key = h.reader_key().await.unwrap();
+    // About 6.5 MB of frames: more than the sockets on both ends hold even when the kernel grows
+    // the send buffer to its usual 4 MB cap.
+    let total = 40_000;
+    backlog(&h, total).await.unwrap();
+    let server = spawn_loopback_http(h.app.clone()).await.unwrap();
+    let auth = format!("Bearer {key}");
+    let mut client = SseClient::connect_with_recv_buffer(
+        server.addr(),
+        "/v1/stream?after=c1_0000000000000000",
+        &[("Authorization", &auth)],
+        4096,
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.status(), 200);
+    timeout(PATIENCE, h.clock.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    h.clock.advance(Duration::from_millis(29_999));
+    assert_eq!(h.clock.pending_sleepers(), 1, "still waiting for room");
+    h.clock.advance(MILLI);
+    let mut received = 0;
+    let ended = loop {
+        match client.next_frame().await {
+            Ok(Some(_)) => received += 1,
+            other => break other,
+        }
+    };
+    assert!(ended.is_err(), "the body was cut, not ended: {ended:?}");
+    assert!(received + 256 < total, "{received} frames arrived");
+}
+
+/// A reader whose every read first waits for a permit, counting the reads that started; its
+/// commits come from a channel of its own, which closes once every stream reading it has ended.
+#[derive(Debug)]
+struct Gated {
+    inner: CommittedReader<SqliteStore>,
+    permits: Semaphore,
+    started: AtomicUsize,
+    commits: watch::Sender<Seq>,
+}
+
+impl CommittedRead for Gated {
+    fn commits(&self) -> watch::Receiver<Seq> {
+        self.commits.subscribe()
+    }
+
+    fn read<'a>(
+        &'a self,
+        tenant: TenantId,
+        query: &'a StreamQuery,
+        after: &'a StreamCursor,
+        limit: NonZeroU32,
+    ) -> BoxFuture<'a, StoreResult<StreamPage>> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            self.permits
+                .acquire()
+                .await
+                .map_err(|_| StoreError::Closed)?
+                .forget();
+            self.inner.read(tenant, query, after, limit).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_client_stops_a_filtered_catch_up() {
+    // Item 3: 600 info events read for an error-only stream fill pages that emit no frame; the
+    // client leaves during the first page, and no other page read starts.
+    let mut gated = None;
+    let h = Harness::with_reader(|store, _| {
+        let commits = store.writer().high_water();
+        let reader = Arc::new(Gated {
+            inner: CommittedReader::new(store, commits),
+            permits: Semaphore::new(0),
+            started: AtomicUsize::new(0),
+            commits: watch::Sender::new(Seq::ZERO),
+        });
+        gated = Some(Arc::clone(&reader));
+        reader
+    })
+    .await
+    .unwrap();
+    let gated = gated.unwrap();
+    let key = h.reader_key().await.unwrap();
+    backlog(&h, 600).await.unwrap();
+    let path = "/v1/stream?topics=events&min_severity=error&after=c1_0000000000000000";
+    let (status, frames) = open(&h, path, &key, None).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    timeout(PATIENCE, async {
+        while gated.started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(frames);
+    gated.permits.add_permits(100);
+    timeout(PATIENCE, gated.commits.closed())
+        .await
+        .expect("the stream ended");
+    assert_eq!(
+        gated.started.load(Ordering::SeqCst),
+        1,
+        "no page after the client left"
+    );
+}
+
+#[tokio::test]
+async fn a_key_has_at_most_8_streams_at_once() {
+    // Item 5: the ninth stream of a key is refused, another key is not, and a slot frees when
+    // its stream's body goes. A router without the limiter admits every stream.
+    let h = Harness::new().await.unwrap();
+    let limiter = Arc::new(StreamLimiter::new());
+    let app = server::app(h.ctx.clone()).layer(Extension(Arc::clone(&limiter)));
+    let first = h.reader_key().await.unwrap();
+    let second = h.reader_key().await.unwrap();
+    let mut open_streams = Vec::new();
+    for _ in 0..8 {
+        let (status, frames) = open_on(&app, "/v1/stream", &first, None).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        open_streams.push(frames);
+    }
+    let ninth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/stream")
+                .header(AUTHORIZATION, format!("Bearer {first}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ninth.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(ninth.headers().contains_key("retry-after"));
+    let body = axum::body::to_bytes(ninth.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let problem: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem["type"], "/rate-limited");
+    let (status, _other) = open_on(&app, "/v1/stream", &second, None).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "another key has slots of its own");
+    open_streams.pop();
+    let (status, _reused) = open_on(&app, "/v1/stream", &first, None).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a closed stream's slot is free again"
+    );
+    let (status, _) = open_on(&app, "/v1/stream", &first, None).await.unwrap();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Without the limiter, as in routers built without it, nothing is refused.
+    for _ in 0..9 {
+        let (status, frames) = open(&h, "/v1/stream", &first, None).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        open_streams.push(frames);
+    }
 }
