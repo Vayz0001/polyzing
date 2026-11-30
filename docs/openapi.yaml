@@ -2021,48 +2021,286 @@ components:
     DryRunResult:
       type: object
       description: Defined by U48 when it builds the endpoint.
+    SaveActivation:
+      type: object
+      description: |-
+        How activation went after a rules, lists or mutes change (A §6.3; U21a): `active` once
+        the saved revision or a newer one is active, `pending` after 2 s, `unavailable` when the
+        engine did not take the request. The change is stored in every case.
+      required: [saved_revision, active_revision, activation]
+      properties:
+        saved_revision:
+          type: integer
+          minimum: 1
+        active_revision:
+          type: [integer, 'null']
+          description: The revision active when the wait ended; null while none is known.
+        activation:
+          type: string
+          enum: [active, pending, unavailable]
+    RuleVersion:
+      type: object
+      description: One immutable rule version (A §6.6; U21a).
+      required: [version, state_generation, saved_at, activated_at, rule]
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        state_generation:
+          type: integer
+          minimum: 1
+          description: Kept when only routes, name, labels, severity or format change.
+        saved_at:
+          type: string
+          format: date-time
+        activated_at:
+          type: [string, 'null']
+          format: date-time
+        rule:
+          $ref: '#/components/schemas/Rule'
+          description: The body as stored; absent `routes` were filled from `auto_route`.
     RuleList:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: The tenant's rules (U21a).
+      required: [rules]
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoredRule'
     SavedRule:
-      type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: |-
+        The saved version with the rule's id and status, and how activation went (U21a). A new
+        rule is active, or paused when its body says `"enabled": false`; a new version keeps
+        the rule's status.
+      allOf:
+        - $ref: '#/components/schemas/RuleVersion'
+        - $ref: '#/components/schemas/SaveActivation'
+        - type: object
+          required: [id, status]
+          properties:
+            id:
+              type: string
+            status:
+              type: string
+              enum: [active, paused, shadow, suspended]
     RuleValidation:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: |-
+        A valid rule's one-line summary and the destinations it routes to (U21a). Plan limits are
+        checked when the rule is saved.
+      required: [summary, routes]
+      properties:
+        summary:
+          type: string
+        routes:
+          type: array
+          items:
+            type: string
     StoredRule:
-      type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: |-
+        A rule at its current version (U21a). A status change answers it with the
+        SaveActivation fields added.
+      allOf:
+        - $ref: '#/components/schemas/RuleVersion'
+        - type: object
+          required: [id, status, status_reason, built_in, created_at, summary]
+          properties:
+            id:
+              type: string
+            status:
+              type: string
+              enum: [active, paused, shadow, suspended]
+            status_reason:
+              type: [string, 'null']
+            built_in:
+              type: boolean
+              description: The system rule, which can be paused but not edited or deleted.
+            created_at:
+              type: string
+              format: date-time
+            summary:
+              type: string
     RuleStatusChange:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: |-
+        Pause, resume, shadow or promote (U21a); promoting a shadow rule keeps its version.
+        `suspended` is set by the plan only.
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [active, paused, shadow]
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 200
     RuleVersionList:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: A rule's versions, oldest first (U21a).
+      required: [versions]
+      properties:
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuleVersion'
     RuleTestResult:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: The synthetic test alert, committed and on its way through the rule's routes (U21a).
+      required: [alert, rule, test]
+      properties:
+        alert:
+          type: string
+        rule:
+          type: string
+        test:
+          type: boolean
+          const: true
     ListList:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: The tenant's lists with their members (U21a).
+      required: [lists]
+      properties:
+        lists:
+          type: array
+          items:
+            $ref: '#/components/schemas/List'
     ListBody:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: A list's name and kind; the kind never changes (U21a).
+      additionalProperties: false
+      required: [name, kind]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        kind:
+          type: string
+          enum: [wallets, markets, tokens, tags]
+    ListMember:
+      type: object
+      description: A member of the list's kind, with an optional label (U21a).
+      additionalProperties: false
+      required: [item]
+      properties:
+        item:
+          type: object
+          minProperties: 1
+          maxProperties: 1
+          properties:
+            wallet:
+              type: string
+            market:
+              type: string
+            token:
+              type: string
+            tag:
+              type: string
+        label:
+          type: string
     List:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: |-
+        A list with its members in the order first added (U21a). Changes answer it with the
+        SaveActivation fields added.
+      required: [id, name, kind, members, created_at]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [wallets, markets, tokens, tags]
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/ListMember'
+        created_at:
+          type: string
+          format: date-time
     ListMembers:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: Members to add, 1 to 500; members already present take the new label (U21a).
+      additionalProperties: false
+      required: [members]
+      properties:
+        members:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/ListMember'
     MuteList:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: The tenant's mutes that have not expired (U21a).
+      required: [mutes]
+      properties:
+        mutes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Mute'
     MuteBody:
       type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: |-
+        A mute (A §6.1; U21a). The target is `human` (every Human route) or one destination;
+        there is no "everywhere": stopping a rule everywhere is pausing it. A rule snooze is a
+        rule mute on `human` with an expiry. Alerts at or above `spare_at` (default critical)
+        still deliver. The rule, source or destination named must be the tenant's, and
+        `expires_at` must be in the future. Unknown fields are rejected.
+      required: [subject, target]
+      properties:
+        subject:
+          type: object
+          minProperties: 1
+          maxProperties: 1
+          properties:
+            wallet:
+              type: string
+            market:
+              type: string
+            rule:
+              type: string
+            tag:
+              type: string
+            label:
+              type: string
+            source:
+              type: string
+            source_kind:
+              type: string
+            below_usd:
+              type: string
+              description: A decimal USD amount.
+        target:
+          oneOf:
+            - type: string
+              const: human
+            - type: object
+              additionalProperties: false
+              required: [destination]
+              properties:
+                destination:
+                  type: string
+        spare_at:
+          $ref: '#/components/schemas/Severity'
+        expires_at:
+          type: string
+          format: date-time
     Mute:
-      type: object
-      description: Defined by U21a when it builds the endpoint.
+      description: A stored mute (U21a). Creating one answers it with the SaveActivation fields added.
+      allOf:
+        - $ref: '#/components/schemas/MuteBody'
+        - type: object
+          required: [id, spare_at, created_at]
+          properties:
+            id:
+              type: string
+            created_at:
+              type: string
+              format: date-time
     ScheduleList:
       type: object
       description: Defined by U23 when it builds the endpoint.
