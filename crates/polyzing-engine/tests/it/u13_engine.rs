@@ -2593,3 +2593,131 @@ async fn an_activation_for_a_tenant_that_is_gone_is_not_retried() {
     assert_eq!(world.clock.pending_sleepers(), 0);
     running.stop().await;
 }
+
+/// Holds every web read connection until the returned barrier is passed by one more waiter.
+#[cfg(test)]
+async fn hold_web_readers(world: &World) -> (Arc<Barrier>, Vec<JoinHandle<StoreResult<()>>>) {
+    let release = Arc::new(Barrier::new(5));
+    let (started_tx, mut started) = tokio::sync::mpsc::channel(4);
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let (release, started_tx) = (Arc::clone(&release), started_tx.clone());
+        let reads = world.store.reads().clone();
+        readers.push(tokio::spawn(async move {
+            reads
+                .with(move |_| {
+                    started_tx.blocking_send(()).unwrap();
+                    release.wait();
+                    Ok(())
+                })
+                .await
+        }));
+    }
+    for _ in 0..4 {
+        started.recv().await.unwrap();
+    }
+    (release, readers)
+}
+
+/// A retraction takes the facts it keeps from the engine's own reader: with every web read
+/// connection held, it still commits.
+#[tokio::test]
+async fn with_every_web_read_connection_busy_a_retraction_still_completes() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, revision) = world.rule(whale_rule(every_time())).await;
+    running.activate(world.tenant, revision).await;
+    let leg = world.leg(1, 60_000, 0);
+    let alert = alert_id(world.tenant, rule, &leg.fact_key);
+    running
+        .handle
+        .send(FactsItem::Fact(leg.clone()))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+
+    let (release, readers) = hold_web_readers(&world).await;
+    let mut high_water = world.store.writer().high_water();
+    running
+        .handle
+        .send(FactsItem::Fact(world.retraction(&leg.fact_key)))
+        .await
+        .unwrap();
+    // Read on the writer: every web read connection is held.
+    let retracted = "SELECT count(*) FROM alert_transitions WHERE kind = 'retracted'";
+    let committed = timeout(PATIENCE, async {
+        while world.count(retracted).await == 0 {
+            high_water.changed().await.unwrap();
+        }
+    })
+    .await;
+
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap();
+    for reader in readers {
+        reader.await.unwrap().unwrap();
+    }
+    assert!(
+        committed.is_ok(),
+        "the retraction waited for a web read connection"
+    );
+    let detail = world.detail(alert).await.unwrap();
+    assert_eq!(
+        transitions(&detail),
+        vec![TransitionKind::Fired, TransitionKind::Retracted]
+    );
+    let facts = &detail.transitions.last().unwrap().transition.facts;
+    assert_eq!(facts.get("retract_reason"), Some(&json!("reorg")));
+    assert_eq!(facts.get("notional_usd"), Some(&json!("60000.000000")));
+    running.stop().await;
+}
+
+/// Two corrections of one alert in one batch: the retraction keeps the facts of the revision
+/// before it, not those of the firing.
+#[tokio::test]
+async fn a_retraction_after_a_revision_in_the_same_batch_keeps_the_revisions_facts() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, revision) = world.rule(whale_rule(every_time())).await;
+    running.activate(world.tenant, revision).await;
+    let leg = world.leg(1, 60_000, 0);
+    let alert = alert_id(world.tenant, rule, &leg.fact_key);
+    running
+        .handle
+        .send(FactsItem::Fact(leg.clone()))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+    running.stop().await;
+
+    // Both wait in the facts lane before the engine starts, so its first batch takes both.
+    let (engine, handle) = Engine::new();
+    let revised = world.leg(1, 70_000, 1);
+    assert_eq!(revised.fact_key, leg.fact_key);
+    handle.send(FactsItem::Fact(revised)).await.unwrap();
+    handle
+        .send(FactsItem::Fact(world.retraction(&leg.fact_key)))
+        .await
+        .unwrap();
+    let store = world.faulty();
+    let running = world.run(engine, handle, store.clone());
+    world.flush(&running.handle).await;
+    assert_eq!(store.events_per_commit().first(), Some(&2));
+
+    let detail = world.detail(alert).await.unwrap();
+    assert_eq!(
+        transitions(&detail),
+        vec![
+            TransitionKind::Fired,
+            TransitionKind::Updated,
+            TransitionKind::Retracted
+        ]
+    );
+    let updated = &detail.transitions[1].transition.facts;
+    assert_eq!(updated.get("notional_usd"), Some(&json!("70000.000000")));
+    let retracted = &detail.transitions[2].transition.facts;
+    assert_eq!(retracted.get("notional_usd"), Some(&json!("70000.000000")));
+    assert_eq!(retracted.get("retract_reason"), Some(&json!("reorg")));
+    running.stop().await;
+}

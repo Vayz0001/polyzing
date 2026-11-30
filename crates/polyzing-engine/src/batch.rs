@@ -1015,7 +1015,7 @@ impl<'a> Planner<'a> {
             latest_facts: fired.facts.clone(),
             firing,
         };
-        self.lookups.record_alert(alert, &fired.facts);
+        self.lookups.record_alert(alert);
         self.push(BatchItem::Alert(NewAlert {
             tenant,
             fact_key,

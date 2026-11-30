@@ -81,14 +81,10 @@ impl Planner<'_> {
                     alert: alert.id,
                     finality: envelope.finality,
                 }));
-                let facts = self.lookups.latest_facts(alert.id).unwrap_or_default();
-                self.lookups.record_alert(
-                    AlertMatch {
-                        finality: envelope.finality,
-                        ..alert.clone()
-                    },
-                    &facts,
-                );
+                self.lookups.record_alert(AlertMatch {
+                    finality: envelope.finality,
+                    ..alert.clone()
+                });
             }
             return;
         }
@@ -213,19 +209,17 @@ impl Planner<'_> {
             &transition,
             &subjects.of_alert(alert, labels, source_kind),
         );
-        self.lookups.record_alert(
-            AlertMatch {
-                rule_version: transition.rule_version,
-                fact_revision: correction.fact_revision,
-                content_hash: correction.content_hash,
-                finality: correction.finality,
-                severity: transition.severity,
-                state: AlertState::after(transition.kind),
-                last_n: n,
-                ..alert.clone()
-            },
-            &transition.facts,
-        );
+        self.lookups.record_alert(AlertMatch {
+            rule_version: transition.rule_version,
+            fact_revision: correction.fact_revision,
+            content_hash: correction.content_hash,
+            finality: correction.finality,
+            severity: transition.severity,
+            state: AlertState::after(transition.kind),
+            last_n: n,
+            latest_facts: transition.facts.clone(),
+            ..alert.clone()
+        });
         self.push(BatchItem::Transition(NewTransition {
             tenant: alert.tenant,
             fact_revision: correction.fact_revision,
@@ -250,10 +244,7 @@ impl Planner<'_> {
             if alert.state == AlertState::Retracted {
                 continue;
             }
-            let Some(mut facts) = self.lookups.latest_facts(alert.id) else {
-                warn!(alert = %alert.id, "a retracted alert's facts were not found; it stays");
-                continue;
-            };
+            let mut facts = alert.latest_facts.clone();
             facts.insert("retract_reason".to_owned(), reason.as_str().into());
             self.correct(
                 &alert,
