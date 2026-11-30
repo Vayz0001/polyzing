@@ -1,0 +1,17 @@
+# Tests may unwrap: a panic is how a test reports failure.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+# Every wait and every clock read goes through polyzing-core's Clock, so tests
+# drive time with ManualClock instead of sleeping. The only exceptions are
+# clock.rs and the network timeouts in polyzing-net, each under an #[expect].
+disallowed-methods = [
+    { path = "tokio::time::sleep", reason = "use Clock::sleep_until so tests control time", allow-invalid = true },
+    { path = "tokio::time::sleep_until", reason = "use Clock::sleep_until so tests control time", allow-invalid = true },
+    { path = "tokio::time::interval", reason = "use Clock::interval so tests control time", allow-invalid = true },
+    { path = "std::time::SystemTime::now", reason = "use Clock::now so tests control time" },
+    { path = "std::time::Instant::now", reason = "use Clock::now so tests control time" },
+    { path = "std::thread::sleep", reason = "blocks a thread and ignores the test clock; use Clock" },
+]

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# ./check: the one command that decides "passes" for this repo.
+# You run it, the agent runs it before it says done, CI runs it. Keep all three on this script.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+step() { printf '\n== %s\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+need() { have "$1" || { echo "missing tool: $1 ($2)"; exit 1; }; }
+
+# Every tool is required: a check that skips itself when a tool is missing would
+# let a local run pass that CI then fails.
+need cargo "Rust toolchain via rustup; rust-toolchain.toml pins the version"
+need cargo-deny "cargo install --locked cargo-deny@0.22.0"
+need gitleaks "gitleaks 8.30.1 release binary, checked against checksums.txt"
+need shellcheck "apt install shellcheck"
+
+step "every crate inherits the workspace lints"
+missing=0
+for manifest in crates/*/Cargo.toml; do
+  [ -e "$manifest" ] || continue
+  if ! awk '/^\[/ { section = $0 } section == "[lints]" && /^workspace[[:space:]]*=[[:space:]]*true/ { found = 1 } END { exit !found }' "$manifest"; then
+    echo "missing [lints] workspace = true: $manifest"
+    missing=1
+  fi
+done
+[ "$missing" -eq 0 ]
+
+step "format (rustfmt)"; cargo fmt --all --check
+step "lint (clippy)"; cargo clippy --workspace --all-targets --locked -- -D warnings
+
+step "build tests"
+cargo fetch --locked
+cargo test --locked --workspace --all-targets --no-run
+
+# Tests run without network so none can depend on a live service. --all-targets
+# skips doctests, so they run separately.
+run_tests='cargo test --frozen --workspace --all-targets && cargo test --frozen --workspace --doc'
+if unshare -rn true 2>/dev/null; then
+  step "tests (network isolated)"
+  POLYZING_TEST_ISOLATED=1 unshare -rn sh -c "ip link set lo up && $run_tests"
+else
+  echo "NETWORK NOT ISOLATED: user namespaces are blocked here, so tests run with network access"
+  if [ "${CI:-}" = "true" ]; then
+    echo "CI must run the tests isolated"
+    exit 1
+  fi
+  step "tests (not isolated)"
+  sh -c "$run_tests"
+fi
+
+step "dependencies (cargo-deny)"; cargo deny --locked check
+
+step "templates never bypass escaping"
+if grep -rnF '|safe' --include='*.html' crates 2>/dev/null; then
+  echo "askama's |safe filter is banned: it turns off HTML escaping"
+  exit 1
+fi
+
+step "shell scripts (shellcheck)"
+git ls-files -z '*.sh' check | xargs -0 -r shellcheck
+
+step "secrets (gitleaks)"; gitleaks git --redact .
+
+step "remaining stubs"
+stubs=$(grep -rn 'reason = "stub:' crates 2>/dev/null || true)
+if [ -n "$stubs" ]; then
+  printf '%s\n' "$stubs"
+  printf '%s stub(s) left\n' "$(printf '%s\n' "$stubs" | wc -l)"
+else
+  echo "0 stubs left"
+fi
+
+printf '\nall checks passed\n'

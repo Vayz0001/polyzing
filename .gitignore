@@ -1,0 +1,6 @@
+/target/
+/data/
+/.claude/worktrees/
+discord_tracked_users.json
+.env
+.env.*

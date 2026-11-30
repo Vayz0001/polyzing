@@ -1,0 +1,53 @@
+# cargo-deny: advisories, licences, bans and sources. Run: cargo deny check
+
+[advisories]
+version = 2
+yanked = "deny"
+# Every ignored advisory needs a reason and a date to look again:
+# ignore = [{ id = "RUSTSEC-0000-0000", reason = "..." }]
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+
+[licenses.private]
+# Workspace crates are publish = false and covered by the repo's MIT licence.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Decided in research/r1/vet-deps-a.md and vet-deps-b.md (ARCHITECTURE section 17).
+deny = [
+    { crate = "aws-lc-rs", reason = "ring is the only TLS crypto provider; aws-lc builds a large C library" },
+    { crate = "aws-lc-sys", reason = "ring is the only TLS crypto provider; aws-lc builds a large C library" },
+    { crate = "openssl", reason = "rustls only" },
+    { crate = "openssl-sys", reason = "rustls only" },
+    { crate = "zstd", reason = "C build, and zstd-safe has a history of advisories; twilight uses zlib" },
+    { crate = "zstd-sys", reason = "C build; twilight uses zlib" },
+    { crate = "zstd-safe", reason = "advisories below 7.4.0; twilight uses zlib" },
+    { crate = "arc-swap", reason = "memory-safety bugs fixed only in 1.9.4/1.9.5, one still open; tokio::sync::watch covers our need" },
+    { crate = "hickory-resolver", reason = "open advisories at the time of vetting; system resolver plus ipnet covers the SSRF check" },
+    { crate = "hickory-proto", reason = "pulled in by hickory-resolver" },
+    { crate = "chrono", reason = "flagged unmaintained; use time (and jiff for time zones)" },
+    { crate = "serenity", reason = "stalled releases and old dependencies; use twilight" },
+    { crate = "poise", reason = "built on serenity" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
