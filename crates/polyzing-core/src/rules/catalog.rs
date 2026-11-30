@@ -206,6 +206,12 @@ pub enum FieldId {
     PositionSize,
     /// `position.cost_usd`: cost after the change, crossable like `position.size`.
     PositionCostUsd,
+    /// `position.change_pct`: the size change as a signed percentage of the size before.
+    PositionChangePct,
+    /// `wallet.is_new`: the wallet was first seen with this event.
+    WalletIsNew,
+    /// `market.neg_risk`: the market is a neg-risk market.
+    MarketNegRisk,
     /// `market.question`.
     MarketQuestion,
     /// `market.outcome`: the traded outcome, or the proposed or winning one.
@@ -231,7 +237,7 @@ pub enum FieldId {
 }
 
 /// The fields with a fixed name: all but `event.amount.<name>`.
-const NAMED_FIELDS: [FieldId; 26] = [
+const NAMED_FIELDS: [FieldId; 29] = [
     FieldId::Wallet,
     FieldId::Market,
     FieldId::Token,
@@ -248,6 +254,9 @@ const NAMED_FIELDS: [FieldId; 26] = [
     FieldId::PositionAction,
     FieldId::PositionSize,
     FieldId::PositionCostUsd,
+    FieldId::PositionChangePct,
+    FieldId::WalletIsNew,
+    FieldId::MarketNegRisk,
     FieldId::MarketQuestion,
     FieldId::MarketOutcome,
     FieldId::MarketTags,
@@ -282,6 +291,9 @@ impl FieldId {
             Self::PositionAction => "position.action",
             Self::PositionSize => "position.size",
             Self::PositionCostUsd => "position.cost_usd",
+            Self::PositionChangePct => "position.change_pct",
+            Self::WalletIsNew => "wallet.is_new",
+            Self::MarketNegRisk => "market.neg_risk",
             Self::MarketQuestion => "market.question",
             Self::MarketOutcome => "market.outcome",
             Self::MarketTags => "market.tags",
@@ -325,6 +337,8 @@ impl FieldId {
             | Self::EventBody => FieldType::Text,
             Self::MarketTags | Self::EventTags => FieldType::TagSet,
             Self::MarketEndDate => FieldType::Time,
+            Self::PositionChangePct => FieldType::Pct,
+            Self::WalletIsNew | Self::MarketNegRisk => FieldType::Bool,
         }
     }
 
@@ -333,6 +347,46 @@ impl FieldId {
     #[must_use]
     pub const fn crossable(&self) -> bool {
         matches!(self, Self::PositionSize | Self::PositionCostUsd)
+    }
+
+    /// Whether `eq` and `in` apply to this text field, comparing exactly: names such as an
+    /// outcome, where "Yes" must not match "Yes, conditionally".
+    #[must_use]
+    pub const fn exact(&self) -> bool {
+        matches!(self, Self::MarketOutcome)
+    }
+
+    /// Whether `op` applies to the field: its type's operators, plus the crossing ones for
+    /// [`crossable`](Self::crossable) fields and `eq` and `in` for [`exact`](Self::exact) ones.
+    #[must_use]
+    pub const fn allows(&self, op: Op) -> bool {
+        match self.field_type() {
+            FieldType::Usd
+            | FieldType::SignedUsd
+            | FieldType::Price
+            | FieldType::Shares
+            | FieldType::Pct => match op {
+                Op::Eq | Op::Gt | Op::Gte | Op::Lt | Op::Lte | Op::Between => true,
+                Op::CrossesAbove | Op::CrossesBelow => self.crossable(),
+                _ => false,
+            },
+            FieldType::Enum(values) => match op {
+                Op::Eq | Op::Ne | Op::In | Op::NotIn => true,
+                Op::Gt | Op::Gte | Op::Lt | Op::Lte => values.ordered,
+                _ => false,
+            },
+            FieldType::Id(_) => matches!(op, Op::Eq | Op::In | Op::NotIn),
+            FieldType::TagSet => {
+                matches!(op, Op::ContainsAny | Op::ContainsAll | Op::ContainsNone)
+            }
+            FieldType::Text => match op {
+                Op::ContainsText | Op::StartsWith | Op::Glob => true,
+                Op::Eq | Op::In => self.exact(),
+                _ => false,
+            },
+            FieldType::Time => matches!(op, Op::Before | Op::After | Op::Within),
+            FieldType::Bool => matches!(op, Op::IsTrue | Op::IsFalse),
+        }
     }
 
     /// Whether events of `kind` produce the field.
@@ -364,11 +418,15 @@ impl FieldId {
             | Self::FillSide
             | Self::PositionAction
             | Self::PositionSize
-            | Self::PositionCostUsd => matches!(kind, K::PositionChanged),
-            Self::MarketQuestion | Self::MarketTags | Self::MarketEndDate => matches!(
-                kind,
-                K::Trade | K::PositionChanged | K::MarketCreated | K::Connector
-            ),
+            | Self::PositionCostUsd
+            | Self::PositionChangePct => matches!(kind, K::PositionChanged),
+            Self::WalletIsNew => matches!(kind, K::Trade | K::PositionChanged),
+            Self::MarketQuestion | Self::MarketTags | Self::MarketEndDate | Self::MarketNegRisk => {
+                matches!(
+                    kind,
+                    K::Trade | K::PositionChanged | K::MarketCreated | K::Connector
+                )
+            }
             Self::MarketOutcome => matches!(
                 kind,
                 K::Trade | K::PositionChanged | K::MarketResolution | K::Connector
@@ -400,6 +458,9 @@ impl FieldId {
             Self::FillSide => "fill_side",
             Self::PositionAction => "action",
             Self::PositionCostUsd => "cost_usd",
+            Self::PositionChangePct => "change_pct",
+            Self::WalletIsNew => "wallet_is_new",
+            Self::MarketNegRisk => "market_neg_risk",
             Self::MarketQuestion => "market_question",
             Self::MarketOutcome => "market_outcome",
             Self::MarketTags => "market_tags",
@@ -478,10 +539,16 @@ pub enum FieldType {
     Id(IdKind),
     /// A set of tags.
     TagSet,
-    /// Free text, compared case-insensitively, without regular expressions.
+    /// Free text without regular expressions: `contains_text`, `starts_with` and `glob`
+    /// compare case-insensitively, and [`exact`](FieldId::exact) fields also take `eq` and
+    /// `in`, which compare exactly.
     Text,
     /// A point in time.
     Time,
+    /// A signed percentage with up to 2 decimal places, compared in basis points.
+    Pct,
+    /// A flag, tested with `is_true` and `is_false` and no operand.
+    Bool,
 }
 
 /// The names an enum field takes, and whether their order means something (severity).
@@ -568,6 +635,10 @@ pub enum Op {
     After,
     /// Within a duration from the event's time.
     Within,
+    /// The flag is set; takes no value.
+    IsTrue,
+    /// The flag is clear; takes no value.
+    IsFalse,
 }
 
 impl Op {
@@ -595,6 +666,8 @@ impl Op {
             Self::Before => "before",
             Self::After => "after",
             Self::Within => "within",
+            Self::IsTrue => "is_true",
+            Self::IsFalse => "is_false",
         }
     }
 }
@@ -602,30 +675,6 @@ impl Op {
 impl fmt::Display for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl FieldType {
-    /// Whether `op` applies to fields of this type; `crossable` fields also take
-    /// `crosses_above` and `crosses_below`.
-    #[must_use]
-    pub const fn allows(self, op: Op, crossable: bool) -> bool {
-        match self {
-            Self::Usd | Self::SignedUsd | Self::Price | Self::Shares => match op {
-                Op::Eq | Op::Gt | Op::Gte | Op::Lt | Op::Lte | Op::Between => true,
-                Op::CrossesAbove | Op::CrossesBelow => crossable,
-                _ => false,
-            },
-            Self::Enum(values) => match op {
-                Op::Eq | Op::Ne | Op::In | Op::NotIn => true,
-                Op::Gt | Op::Gte | Op::Lt | Op::Lte => values.ordered,
-                _ => false,
-            },
-            Self::Id(_) => matches!(op, Op::Eq | Op::In | Op::NotIn),
-            Self::TagSet => matches!(op, Op::ContainsAny | Op::ContainsAll | Op::ContainsNone),
-            Self::Text => matches!(op, Op::ContainsText | Op::StartsWith | Op::Glob),
-            Self::Time => matches!(op, Op::Before | Op::After | Op::Within),
-        }
     }
 }
 
@@ -650,6 +699,10 @@ pub enum FactType {
     Amounts,
     /// An object of details by snake_case name.
     Details,
+    /// A percentage string with 2 decimal places: `-12.50`.
+    Pct,
+    /// A JSON boolean.
+    Bool,
 }
 
 /// One key of a trigger kind's facts.
@@ -690,11 +743,13 @@ const TRADE_FACTS: &[FactSpec] = &[
     fact("fills", FactType::Integer),
     fact("tx", FactType::Id),
     fact("block", FactType::Integer),
+    maybe("wallet_is_new", FactType::Bool),
     maybe("market", FactType::Id),
     maybe("market_question", FactType::Text),
     maybe("market_outcome", FactType::Text),
     maybe("market_tags", FactType::Tags),
     maybe("market_end_date", FactType::Time),
+    maybe("market_neg_risk", FactType::Bool),
 ];
 
 const POSITION_FACTS: &[FactSpec] = &[
@@ -710,11 +765,14 @@ const POSITION_FACTS: &[FactSpec] = &[
     maybe("fill_size", FactType::Decimal),
     maybe("fill_side", FactType::Name),
     maybe("cost_usd", FactType::Decimal),
+    maybe("change_pct", FactType::Pct),
+    maybe("wallet_is_new", FactType::Bool),
     maybe("market", FactType::Id),
     maybe("market_question", FactType::Text),
     maybe("market_outcome", FactType::Text),
     maybe("market_tags", FactType::Tags),
     maybe("market_end_date", FactType::Time),
+    maybe("market_neg_risk", FactType::Bool),
 ];
 
 const PRICE_MOVE_FACTS: &[FactSpec] = &[
@@ -743,6 +801,7 @@ const MARKET_CREATED_FACTS: &[FactSpec] = &[
     fact("market_question", FactType::Text),
     fact("market_tags", FactType::Tags),
     maybe("market_end_date", FactType::Time),
+    maybe("market_neg_risk", FactType::Bool),
 ];
 
 const RESOLUTION_FACTS: &[FactSpec] = &[
@@ -769,6 +828,7 @@ const CONNECTOR_FACTS: &[FactSpec] = &[
     maybe("market_outcome", FactType::Text),
     maybe("market_tags", FactType::Tags),
     maybe("market_end_date", FactType::Time),
+    maybe("market_neg_risk", FactType::Bool),
 ];
 
 const SYSTEM_FACTS: &[FactSpec] = &[
@@ -828,6 +888,8 @@ pub fn facts(envelope: &Envelope) -> Result<Map<String, Value>, FactsError> {
             put(&mut facts, "fills", leg.fills);
             put(&mut facts, "tx", leg.tx.to_string());
             put(&mut facts, "block", leg.block.get());
+            // No source tracks first-seen wallets yet: Unknown.
+            put(&mut facts, "wallet_is_new", Value::Null);
             market_facts(&mut facts, &leg.market, None, true)?;
         }
         EventKind::PositionChanged(change) => {
@@ -838,13 +900,16 @@ pub fn facts(envelope: &Envelope) -> Result<Map<String, Value>, FactsError> {
             put(&mut facts, "action", change.change.as_str());
             put(&mut facts, "size_before", change.size_before.to_string());
             put(&mut facts, "size", change.size_after.to_string());
-            // The position tracker does not carry the coalesced fill or the cost yet: Unknown.
+            // Position events carry neither the coalesced fill, the cost and the change
+            // percentage, nor whether the wallet is new, yet: Unknown.
             for key in [
                 "fill_notional_usd",
                 "fill_price",
                 "fill_size",
                 "fill_side",
                 "cost_usd",
+                "change_pct",
+                "wallet_is_new",
             ] {
                 put(&mut facts, key, Value::Null);
             }
@@ -869,6 +934,7 @@ pub fn facts(envelope: &Envelope) -> Result<Map<String, Value>, FactsError> {
                 "market_end_date",
                 optional_time(market.end_date)?,
             );
+            put(&mut facts, "market_neg_risk", Value::Null);
         }
         EventKind::MarketLifecycle(stage) => {
             put(&mut facts, "market", stage.condition_id.to_string());
@@ -950,6 +1016,8 @@ fn market_facts(
     );
     let end_date = known.and_then(|market| market.end_date);
     put(facts, "market_end_date", optional_time(end_date)?);
+    // Market metadata carries no neg-risk flag yet: Unknown.
+    put(facts, "market_neg_risk", Value::Null);
     Ok(())
 }
 

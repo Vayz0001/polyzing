@@ -4,7 +4,9 @@
 //! Frozen by U00b2: the names below, `RuleStatus`'s variants (BUILD-PLAN 0.1), and the mute
 //! subject, target and `spare_at` (`MuteSubject`, `MuteTarget`, `MuteBody`).
 //!
-//! Every serde form refuses unknown fields. These types check each value's own form (ids,
+//! Every serde form refuses unknown fields, reads a named object only from a JSON object
+//! (never a positional array), and refuses an explicit `null`: an optional field is omitted,
+//! never `null`. These types check each value's own form (ids,
 //! severities, decimals, durations, kind patterns); [`compile`] checks the rest: which
 //! parameters a trigger kind takes, field types and operators, references, limits and
 //! destination classes. The normative grammar is `docs/openapi/rule.schema.json`. API input
@@ -14,6 +16,7 @@
 //! [`parse_json`]: crate::rules::compile::parse_json
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -37,39 +40,64 @@ use crate::time::{format_rfc3339, parse_rfc3339};
 /// severity, on_unknown, expires_at and routes (A §6.1). Each saved version stores one,
 /// immutably.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct RuleBody {
     /// Always `polyzing.rule/v1`.
     pub schema: RuleSchema,
     /// What the rule is called: 1 to 100 characters.
     pub name: RuleName,
     /// Whether the rule is saved active; `false` saves it paused. Default `true`.
-    #[serde(default = "yes")]
+    #[serde(default = "yes", deserialize_with = "not_null")]
     pub enabled: bool,
     /// At most 10 labels; mutes and filters select rules by them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub labels: Vec<Label>,
     /// What the rule watches.
     pub trigger: Trigger,
     /// The condition a matching event must meet; absent, every event of the trigger matches.
-    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "where",
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub condition: Option<Condition>,
     /// When a match fires; absent is `every_time`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency: Option<Frequency>,
     /// The alert's severity; absent is `from_event` for connector and system triggers and
     /// `info` for the others.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub severity: Option<SeveritySpec>,
     /// What a match evaluating to `Unknown` does; absent is `skip`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub on_unknown: Option<OnUnknown>,
     /// When the rule stops firing.
     #[serde(default, with = "rfc3339_opt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<UtcMillis>,
     /// Where alerts go: 0 to 10 routes. Absent means the tenant's `auto_route` destinations
     /// (A §7.1); `[]` means the inbox, SSE and pull only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub routes: Option<Vec<Route>>,
 }
 
@@ -155,58 +183,110 @@ serde_as_text!(BoundedText<MAX>, MAX);
 /// pointer at compile. Subjects are ANDed: a trade rule with `wallets` and `markets` matches
 /// those wallets' trades in those markets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Trigger {
     /// Which events the rule watches.
     pub kind: TriggerKind,
     /// Wallets: trade, position.changed and connector triggers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub wallets: Option<Subjects>,
     /// Markets by condition id: trade, market.resolution and connector triggers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub markets: Option<Subjects>,
     /// Outcome tokens: trade and the book triggers, which need ids or a list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tokens: Option<Subjects>,
     /// Market tags: trade, market.created and market.resolution triggers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tags: Option<Subjects>,
     /// Connector sources, required by connector triggers: ids or `"any"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sources: Option<Subjects>,
     /// Event kinds: exact kinds or trailing `.*` globs for connector triggers, exact
     /// `system.*` kinds for system triggers. Absent matches every kind.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub event_kinds: Option<Vec<KindPattern>>,
     /// Trade: `buy`, `sell` or `either` (default). Depth change: `bid` or `ask`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub side: Option<TriggerSide>,
     /// Trade: `taker`, `maker` or `either` (default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub role: Option<RoleParam>,
     /// Position changed: the changes that match; absent matches every change.
     #[serde(default, with = "actions_opt", skip_serializing_if = "Option::is_none")]
     pub actions: Option<Vec<PositionChangeKind>>,
     /// Price move: `best_bid` or `best_ask`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub price: Option<BookPrice>,
     /// Price move: `up`, `down` or `either`. Depth change: `grow` or `shrink`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub direction: Option<Direction>,
     /// Price move: the move in price units, such as `0.05`.
     #[serde(default, with = "decimal_opt", skip_serializing_if = "Option::is_none")]
     pub delta: Option<Price>,
     /// Depth change: the price band summed, from the best price.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub band: Option<Band>,
     /// Depth change: the change in dollars.
     #[serde(default, with = "decimal_opt", skip_serializing_if = "Option::is_none")]
     pub delta_usd: Option<Usdc>,
     /// The book triggers: the detector window, one of a fixed set per kind (A §6.5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub window: Option<RuleDuration>,
     /// Market resolution: the stages that match; absent matches every stage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stages: Option<Vec<ResolutionStage>>,
 }
 
@@ -407,7 +487,7 @@ pub enum Direction {
 
 /// The price band a depth detector sums: `width` from the best price.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Band {
     /// Where the band starts: the best price.
     pub from: BandFrom,
@@ -467,7 +547,7 @@ pub enum Condition {
 }
 
 /// A `{field, op, value}` comparison. The value stays raw JSON until compile parses it for the
-/// field's type.
+/// field's type; `is_true` and `is_false` take none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Leaf {
     /// The catalog field.
@@ -475,7 +555,8 @@ pub struct Leaf {
     /// The operator.
     pub op: Op,
     /// The operand as written.
-    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
 }
 
 impl Serialize for Condition {
@@ -550,7 +631,7 @@ impl<'de> Visitor<'de> for ConditionVisitor {
         Ok(Condition::Leaf(Leaf {
             field: field.ok_or_else(|| de::Error::missing_field("field"))?,
             op: op.ok_or_else(|| de::Error::missing_field("op"))?,
-            value: value.ok_or_else(|| de::Error::missing_field("value"))?,
+            value,
         }))
     }
 }
@@ -558,31 +639,55 @@ impl<'de> Visitor<'de> for ConditionVisitor {
 /// When a matching rule fires: `every_time`, `once` or `cooldown` with `group_by`, plus
 /// `max_fires` and `max_age`; detector triggers add `clear_after` and `clear_ratio`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Frequency {
     /// The firing mode.
     pub mode: FrequencyMode,
     /// Cooldown only: at most one fire per group per window, 1 s to 7 d.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub window: Option<RuleDuration>,
     /// Cooldown only: the keys a group is made of; absent, the rule is one group.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub group_by: Vec<GroupBy>,
     /// Fires in total, at least 1; the rule pauses at the cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_fires: Option<u32>,
     /// Events older than this, by event time, are recorded and not delivered: 10 s to 1 h.
     /// Absent is 2 min for trade and position triggers and none for the others; connector
     /// events count from their `occurred_at` (A §6.5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_age: Option<RuleDuration>,
     /// Detector triggers: how long the signal must stay cleared before the rule re-arms;
     /// absent is the detector window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub clear_after: Option<RuleDuration>,
     /// Detector triggers: the fraction of the threshold the signal must fall below to clear;
     /// absent is 0.8.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub clear_ratio: Option<Ratio>,
 }
 
@@ -663,7 +768,7 @@ pub enum SeveritySpec {
 
 /// `{default, tiers}`: a default level and up to 5 tiers, first match wins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct SeverityTiers {
     /// The level when no tier matches.
     pub default: Severity,
@@ -673,7 +778,7 @@ pub struct SeverityTiers {
 
 /// One severity tier: a condition compiled like `where` and its level.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct SeverityTier {
     /// When the tier applies.
     pub when: Condition,
@@ -735,33 +840,62 @@ pub enum OnUnknown {
 /// One route of a rule: destination, `min_severity`, delivery (immediate or digest), quiet,
 /// `silent_below`, `notify_clear`, mention and format (A §6.1). No throttle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Route {
     /// The destination, one of the tenant's.
     pub destination: DestinationId,
     /// Alerts below this are `filtered`; absent is `info`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_severity: Option<Severity>,
     /// Immediate (default) or into the destination's digest; Machine destinations refuse
     /// digest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub delivery: Option<Delivery>,
     /// Quiet hours for this route; absent is `inherit` for Human destinations and `ignore`
-    /// for Machine ones.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// for Machine ones, which refuse any setting that resolves to `digest`, `inherit`
+    /// included.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub quiet: Option<RouteQuiet>,
     /// Alerts below this level are sent without a push notification, unless they carry a
-    /// mention (A §7.4).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// mention (A §7.4). Human destinations only.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub silent_below: Option<Severity>,
     /// Whether a detector alert's `cleared` transition is sent too; absent is `true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub notify_clear: Option<bool>,
     /// Roles and users to ping, from the destination's allowed list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mention: Option<Mention>,
     /// How Human renderers lay the alert out; Machine payloads take only `include_event`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub format: Option<RouteFormat>,
 }
 
@@ -785,7 +919,7 @@ impl Route {
 /// A route's delivery: `{"mode": "immediate"}` or `{"mode": "digest"}`. The digest cadence
 /// belongs to the destination (A §7.7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Delivery {
     /// The mode.
     pub mode: DeliveryMode,
@@ -820,16 +954,28 @@ pub enum RouteQuiet {
 /// Who a route pings: role and user ids, each on the destination's allowed list, and the
 /// lowest severity that pings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Mention {
     /// Discord role ids.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub roles: Vec<MentionId>,
     /// Discord user ids.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub users: Vec<MentionId>,
     /// Alerts below this level do not ping; absent, every alert pings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_severity: Option<Severity>,
 }
 
@@ -882,18 +1028,31 @@ pub struct BadMentionId;
 
 /// A route's format for Human renderers: style and which catalog fields appear in what
 /// order; absent parts take the destination's default (A §7.9). Machine payloads always
-/// carry the full facts and read only `include_event` (A §7.5).
+/// carry the full facts and read only `include_event` (A §7.5), so routes to Machine
+/// destinations refuse `style` and `fields`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct RouteFormat {
     /// Compact or detailed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub style: Option<FormatStyle>,
     /// The fields shown, in order; each must be in the trigger's catalog.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fields: Option<Vec<FieldId>>,
     /// Whether Machine payloads carry the `polyzing.event/v1` event too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub include_event: Option<bool>,
 }
 
@@ -1071,7 +1230,7 @@ pub struct BadRatio;
 /// A list as created and renamed through `/v1/lists`: name and kind (wallets, markets, tokens
 /// or tags).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct ListBody {
     /// What the list is called.
     pub name: ListName,
@@ -1115,12 +1274,16 @@ impl fmt::Display for ListKind {
 /// One list member, a wallet, market, token or tag, with an optional label:
 /// `{"item": {"wallet": "0x..."}, "label": "Whale A"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct ListMember {
     /// The member.
     pub item: ListItem,
     /// A label shown with it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub label: Option<MemberLabel>,
 }
 
@@ -1218,7 +1381,7 @@ pub enum MuteTarget {
 /// A mute as created through `/v1/mutes`, a one-click mute or a Discord button. It never stops
 /// a fire: a covered route below `spare_at` gets `RouteOutcome::Muted` (A §7.1). Fields frozen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct MuteBody {
     /// What it applies to.
     pub subject: MuteSubject,
@@ -1231,6 +1394,88 @@ pub struct MuteBody {
     #[serde(default, with = "rfc3339_opt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<UtcMillis>,
 }
+
+/// What an explicit `null` gets on the plain serde path; `parse_json` reports
+/// `RuleProblem::Null` at its pointer instead.
+const NULL: &str = "null is not a value here: omit the field instead";
+
+/// A field that may be omitted, which is `None`, but is never `null`: a client that sends
+/// `null` meaning "absent" gets an error rather than a default (A §6.1).
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    not_null(deserializer).map(Some)
+}
+
+/// A field with a default when omitted that is never `null`.
+fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Option::<T>::deserialize(deserializer)?.ok_or_else(|| de::Error::custom(NULL))
+}
+
+/// A type whose serde form is a JSON object and nothing else. Derived structs also accept a
+/// positional array; these types derive with `remote = "Self"`, which makes the derived code
+/// inherent functions, and [`object_form!`] implements the traits on top, requiring a map.
+trait ObjectForm: Sized {
+    /// The value read from the entries of an object.
+    fn from_map<'de, A: MapAccess<'de>>(map: A) -> Result<Self, A::Error>;
+}
+
+/// Reads an [`ObjectForm`] type, refusing every JSON type but an object.
+struct ObjectVisitor<T>(PhantomData<T>);
+
+impl<'de, T: ObjectForm> Visitor<'de> for ObjectVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::from_map(map)
+    }
+}
+
+/// Implements `Serialize`, `Deserialize` and [`ObjectForm`] for structs derived with
+/// `remote = "Self"`, whose derived functions are inherent and take precedence in `$name::`.
+macro_rules! object_form {
+    ($($name:ident),+ $(,)?) => {$(
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                $name::serialize(self, serializer)
+            }
+        }
+
+        impl ObjectForm for $name {
+            fn from_map<'de, A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
+                $name::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer.deserialize_map(ObjectVisitor(PhantomData))
+            }
+        }
+    )+};
+}
+
+object_form!(
+    RuleBody,
+    Trigger,
+    Band,
+    Frequency,
+    SeverityTiers,
+    SeverityTier,
+    Route,
+    Delivery,
+    Mention,
+    RouteFormat,
+    ListBody,
+    ListMember,
+    MuteBody,
+);
 
 /// Writes a one-entry map.
 fn single_entry<S: Serializer, T: Serialize + ?Sized>(
@@ -1284,7 +1529,7 @@ mod decimal {
 
 /// [`decimal`] for an optional field.
 mod decimal_opt {
-    use super::{Deserialize, Deserializer, FixedPoint, Serializer, de, parse_strict};
+    use super::{Deserializer, FixedPoint, Serializer, de, parse_strict, present};
 
     pub fn serialize<T: FixedPoint, S: Serializer>(
         value: &Option<T>,
@@ -1299,7 +1544,7 @@ mod decimal_opt {
     pub fn deserialize<'de, T: FixedPoint, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<T>, D::Error> {
-        Option::<String>::deserialize(deserializer)?
+        present::<D, String>(deserializer)?
             .map(|text| {
                 parse_strict(&text)
                     .map_err(|error| de::Error::custom(format_args!("{text:?}: {error}")))
@@ -1310,9 +1555,7 @@ mod decimal_opt {
 
 /// Serde for an optional RFC 3339 time, written in UTC with milliseconds.
 mod rfc3339_opt {
-    use super::{
-        Deserialize, Deserializer, Serializer, UtcMillis, de, format_rfc3339, parse_rfc3339,
-    };
+    use super::{Deserializer, Serializer, UtcMillis, de, format_rfc3339, parse_rfc3339, present};
 
     pub fn serialize<S: Serializer>(
         at: &Option<UtcMillis>,
@@ -1330,7 +1573,7 @@ mod rfc3339_opt {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<UtcMillis>, D::Error> {
-        Option::<String>::deserialize(deserializer)?
+        present::<D, String>(deserializer)?
             .map(|text| {
                 parse_rfc3339(&text)
                     .map_err(|error| de::Error::custom(format_args!("{text:?}: {error}")))
@@ -1341,7 +1584,9 @@ mod rfc3339_opt {
 
 /// Serde for the position trigger's `actions`, by their API names.
 mod actions_opt {
-    use super::{Deserialize, Deserializer, POSITION_ACTIONS, PositionChangeKind, Serializer, de};
+    use super::{
+        Deserialize, Deserializer, POSITION_ACTIONS, PositionChangeKind, Serializer, de, present,
+    };
 
     pub fn serialize<S: Serializer>(
         actions: &Option<Vec<PositionChangeKind>>,
@@ -1356,7 +1601,7 @@ mod actions_opt {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Vec<PositionChangeKind>>, D::Error> {
-        let actions = Option::<Vec<Action>>::deserialize(deserializer)?;
+        let actions = present::<D, Vec<Action>>(deserializer)?;
         Ok(actions.map(|actions| actions.into_iter().map(|Action(action)| action).collect()))
     }
 

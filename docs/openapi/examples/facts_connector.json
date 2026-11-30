@@ -6,6 +6,7 @@
   "kind": "app.fill",
   "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
   "market_end_date": null,
+  "market_neg_risk": null,
   "market_outcome": null,
   "market_question": null,
   "market_tags": null,

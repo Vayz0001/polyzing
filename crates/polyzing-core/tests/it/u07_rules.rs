@@ -13,8 +13,8 @@ use polyzing_core::event::kinds::PositionChangeKind;
 use polyzing_core::ids::{DestinationId, ListId, SourceId, Wallet};
 use polyzing_core::money::Usdc;
 use polyzing_core::rules::ast::{
-    Frequency, KindPattern, ListKind, MentionId, MuteBody, MuteSubject, MuteTarget, Ratio,
-    RuleBody, RuleStatus,
+    Frequency, KindPattern, ListBody, ListKind, ListMember, MentionId, MuteBody, MuteSubject,
+    MuteTarget, Ratio, RuleBody, RuleStatus,
 };
 use polyzing_core::rules::catalog::{
     FactType, FieldId, Op, TriggerKind, example_facts, facts_schema,
@@ -22,9 +22,10 @@ use polyzing_core::rules::catalog::{
 use polyzing_core::rules::compile::{
     AnyRules, CompiledRule, CompiledSeverity, CompiledTrigger, DestinationRef, FieldTest, FireMode,
     IdTest, IdValue, NumberTest, Predicate, RefResolver, RuleError, RuleProblem, Selector, Test,
-    compile, parse_json, state_generation_changes,
+    TextTest, compile, parse_json, state_generation_changes,
 };
 use polyzing_core::rules::summary::summary;
+use polyzing_core::schedule::QuietBehaviour;
 use polyzing_core::severity::Severity;
 use serde_json::{Value, json};
 
@@ -49,6 +50,7 @@ const LST_OTHER_TENANT: &str = "lst_0190f0e4b9a87c3d8e2f1a2b3c4d9999";
 const COND: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const TOKEN: &str = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
 const ROLE: &str = "123456789012345678";
+const WALLET: &str = "0x1111111111111111111111111111111111111111";
 
 const GOLDEN_RULES: [&str; 12] = [
     "rule_a1_big_trades",
@@ -65,10 +67,18 @@ const GOLDEN_RULES: [&str; 12] = [
     "rule_system_warnings",
 ];
 
-/// A tenant with two Discord destinations (one allowing role ROLE), two webhooks, two sources
-/// and a market list; ids of another tenant are simply absent.
+/// A tenant with two Discord destinations (the main one allows role ROLE and inherits a quiet
+/// digest schedule), two webhooks (the bot one inherits a quiet skip schedule), two sources and
+/// a market list; ids of another tenant are simply absent.
 struct Refs {
-    destinations: Vec<(DestinationId, DestinationClass, Vec<MentionId>)>,
+    /// Id, class, allowed role mentions, and the quiet behaviour a route with `quiet: inherit`
+    /// gets from the destination's or the tenant's default schedule.
+    destinations: Vec<(
+        DestinationId,
+        DestinationClass,
+        Vec<MentionId>,
+        Option<QuietBehaviour>,
+    )>,
     lists: Vec<(ListId, ListKind)>,
     sources: Vec<SourceId>,
     auto_route: Vec<DestinationId>,
@@ -79,11 +89,12 @@ impl RefResolver for Refs {
     fn destination(&self, id: DestinationId) -> Option<DestinationRef<'_>> {
         self.destinations
             .iter()
-            .find(|(candidate, _, _)| *candidate == id)
-            .map(|(_, class, roles)| DestinationRef {
+            .find(|(candidate, _, _, _)| *candidate == id)
+            .map(|(_, class, roles, quiet)| DestinationRef {
                 class: *class,
                 mention_roles: roles,
                 mention_users: &[],
+                inherited_quiet: *quiet,
             })
     }
 
@@ -115,10 +126,26 @@ fn refs() -> Refs {
                 DST_DISCORD.parse().unwrap(),
                 DestinationClass::Human,
                 vec![ROLE.parse().unwrap()],
+                Some(QuietBehaviour::Digest),
             ),
-            (DST_FARM.parse().unwrap(), DestinationClass::Machine, vec![]),
-            (DST_BOT.parse().unwrap(), DestinationClass::Machine, vec![]),
-            (DST_DM.parse().unwrap(), DestinationClass::Human, vec![]),
+            (
+                DST_FARM.parse().unwrap(),
+                DestinationClass::Machine,
+                vec![],
+                None,
+            ),
+            (
+                DST_BOT.parse().unwrap(),
+                DestinationClass::Machine,
+                vec![],
+                Some(QuietBehaviour::Skip),
+            ),
+            (
+                DST_DM.parse().unwrap(),
+                DestinationClass::Human,
+                vec![],
+                None,
+            ),
         ],
         lists: vec![(LST_MARKETS.parse().unwrap(), ListKind::Markets)],
         sources: vec![SRC_APP.parse().unwrap(), SRC_FARM.parse().unwrap()],
@@ -534,14 +561,23 @@ fn detector_windows_are_the_fixed_set() {
             "{window}"
         );
     }
+    // Both detectors share the fixed set of A §5, so rules share observations.
     let mut depth = golden_rule("rule_e4_bid_wall");
-    depth["trigger"]["window"] = json!("15m");
-    assert!(matches!(
-        rejected_at(&depth, "/trigger/window"),
-        RuleProblem::Window(_)
-    ));
-    depth["trigger"]["window"] = json!("5s");
-    compiles(&depth);
+    for window in ["10s", "30s", "1m", "5m", "15m", "1h"] {
+        depth["trigger"]["window"] = json!(window);
+        compiles(&depth);
+    }
+    for window in ["5s", "10m"] {
+        depth["trigger"]["window"] = json!(window);
+        assert!(
+            matches!(
+                rejected_at(&depth, "/trigger/window"),
+                RuleProblem::Window(_)
+            ),
+            "{window}"
+        );
+    }
+    depth["trigger"]["window"] = json!("10s");
     depth["trigger"]["delta_usd"] = json!("0");
     assert_eq!(
         rejected_at(&depth, "/trigger/delta_usd"),
@@ -776,10 +812,17 @@ fn unknown_fields_such_as_silent_and_throttle_have_pointers() {
         rejected_at(&leaf_mix, "/where/field"),
         RuleProblem::Invalid(_)
     ));
+    // The value is optional in the grammar (is_true and is_false take none), so compile
+    // reports a missing operand; a missing op is a parse error.
     leaf_mix["where"] = json!({"field": "trade.size", "op": "gt"});
     assert_eq!(
+        rejected_at(&leaf_mix, "/where/value"),
+        RuleProblem::Required
+    );
+    leaf_mix["where"] = json!({"field": "trade.size", "value": "1"});
+    assert_eq!(
         rejected_at(&leaf_mix, "/where"),
-        RuleProblem::MissingField("value".to_owned())
+        RuleProblem::MissingField("op".to_owned())
     );
     let missing_kind = json!({"schema": S, "name": "t", "trigger": {"markets": "any"}});
     assert_eq!(
@@ -1022,6 +1065,10 @@ fn facts_examples_equal_the_catalog_and_follow_its_schema() {
                     .is_some_and(|tags| tags.iter().all(Value::is_string)),
                 FactType::Integer => value.is_u64(),
                 FactType::Amounts | FactType::Details => value.is_object(),
+                FactType::Pct => value.as_str().is_some_and(|text| {
+                    polyzing_core::money::parse_strict::<polyzing_core::money::Bps>(text).is_ok()
+                }),
+                FactType::Bool => value.is_boolean(),
             };
             assert!(
                 typed || (spec.nullable && value.is_null()),
@@ -1053,6 +1100,9 @@ fn every_catalog_field_has_its_facts_key_in_some_trigger_kind() {
             "position.action",
             "position.size",
             "position.cost_usd",
+            "position.change_pct",
+            "wallet.is_new",
+            "market.neg_risk",
             "market.question",
             "market.outcome",
             "market.tags",
@@ -1119,7 +1169,7 @@ fn summaries_golden() {
         ),
         (
             "rule_inbox_only",
-            "Events from 1 source; every time; severity from event; inbox only",
+            "Events from 1 source; every time; severity from event; no destination routes (inbox, SSE and pull)",
         ),
         (
             "rule_system_warnings",
@@ -1274,4 +1324,372 @@ fn texts_and_values_keep_their_own_limits() {
     let mut once = once;
     once["frequency"] = json!({"mode": "once", "max_fires": 1});
     assert_eq!(compiles(&once).frequency.mode, FireMode::Once);
+}
+
+/// `json` with the key at `path` set to `value`, or removed for `None`.
+#[cfg(test)]
+fn edited(mut json: Value, path: &[&str], value: Option<Value>) -> Value {
+    let (last, parents) = path.split_last().unwrap();
+    let object = parents
+        .iter()
+        .fold(&mut json, |node, key| &mut node[*key])
+        .as_object_mut()
+        .unwrap();
+    match value {
+        Some(value) => object.insert((*last).to_owned(), value),
+        None => object.remove(*last),
+    };
+    json
+}
+
+/// The test of a rule whose `where` is one leaf.
+fn single_test(rule: &CompiledRule) -> Option<Test> {
+    match &rule.condition {
+        Some(Predicate::Test(test)) => Some(test.test.clone()),
+        _ => None,
+    }
+}
+
+/// Fails the schema, plain serde and `parse_json`, the last at `pointer`.
+#[track_caller]
+fn refused_everywhere(json: &Value, pointer: &str) -> RuleProblem {
+    assert!(rule_schema().validate(json).is_err(), "schema took {json}");
+    assert!(
+        serde_json::from_value::<RuleBody>(json.clone()).is_err(),
+        "serde took {json}"
+    );
+    rejected_at(json, pointer)
+}
+
+#[test]
+fn explicit_null_is_an_error_never_absent() {
+    let base = golden_rule("rule_e2_big_trades");
+
+    let omitted = compiles(&edited(base.clone(), &["routes"], None));
+    assert_eq!(omitted.routes.len(), 1, "the auto_route destination");
+    assert_eq!(omitted.routes[0].destination, DST_DISCORD.parse().unwrap());
+    let empty = compiles(&edited(base.clone(), &["routes"], Some(json!([]))));
+    assert!(empty.routes.is_empty());
+    let null = edited(base.clone(), &["routes"], Some(Value::Null));
+    assert_eq!(refused_everywhere(&null, "/routes"), RuleProblem::Null);
+
+    assert_eq!(
+        compiles(&edited(base.clone(), &["where"], None)).condition,
+        None
+    );
+    let array = edited(base.clone(), &["where"], Some(json!([])));
+    assert!(matches!(
+        refused_everywhere(&array, "/where"),
+        RuleProblem::Invalid(_)
+    ));
+    let null = edited(base.clone(), &["where"], Some(Value::Null));
+    assert_eq!(refused_everywhere(&null, "/where"), RuleProblem::Null);
+
+    let wallets = ["trigger", "wallets"];
+    compiles(&edited(base.clone(), &wallets, None));
+    let array = edited(base.clone(), &wallets, Some(json!([])));
+    assert!(matches!(
+        refused_everywhere(&array, "/trigger/wallets"),
+        RuleProblem::Invalid(_)
+    ));
+    let null = edited(base.clone(), &wallets, Some(Value::Null));
+    assert_eq!(
+        refused_everywhere(&null, "/trigger/wallets"),
+        RuleProblem::Null
+    );
+
+    for (path, pointer) in [
+        (&["labels"][..], "/labels"),
+        (&["enabled"][..], "/enabled"),
+        (&["severity"][..], "/severity"),
+        (&["frequency"][..], "/frequency"),
+        (&["trigger", "role"][..], "/trigger/role"),
+    ] {
+        let null = edited(base.clone(), path, Some(Value::Null));
+        assert_eq!(
+            refused_everywhere(&null, pointer),
+            RuleProblem::Null,
+            "{pointer}"
+        );
+    }
+    let route = edited(
+        base.clone(),
+        &["routes"],
+        Some(json!([{"destination": DST_DISCORD, "min_severity": null}])),
+    );
+    assert_eq!(
+        refused_everywhere(&route, "/routes/0/min_severity"),
+        RuleProblem::Null
+    );
+    let delta = edited(
+        golden_rule("rule_e3_bid_falling"),
+        &["trigger", "delta"],
+        Some(Value::Null),
+    );
+    assert_eq!(
+        refused_everywhere(&delta, "/trigger/delta"),
+        RuleProblem::Null
+    );
+    let fires = edited(
+        base,
+        &["frequency"],
+        Some(json!({"mode": "once", "max_fires": null})),
+    );
+    assert_eq!(
+        refused_everywhere(&fires, "/frequency/max_fires"),
+        RuleProblem::Null
+    );
+
+    let operand = trade_where(json!({"field": "trade.size", "op": "gt", "value": null}));
+    assert_eq!(rejected_at(&operand, "/where/value"), RuleProblem::Null);
+
+    let mute = json!({"subject": {"label": "whales"}, "target": "human", "spare_at": "critical"});
+    let forever: MuteBody = parse_json(&mute).unwrap();
+    assert_eq!(forever.expires_at, None);
+    let null = edited(mute, &["expires_at"], Some(Value::Null));
+    assert!(serde_json::from_value::<MuteBody>(null.clone()).is_err());
+    let error = parse_json::<MuteBody>(&null).unwrap_err();
+    assert_eq!(
+        (error.pointer.as_str(), error.problem),
+        ("/expires_at", RuleProblem::Null)
+    );
+}
+
+/// The resolver with `count` more Human destinations, all flagged `auto_route`.
+#[cfg(test)]
+fn auto_routed(count: usize) -> Refs {
+    let mut refs = refs();
+    refs.auto_route = (1..=count)
+        .map(|index| format!("dst_{index:032x}").parse().unwrap())
+        .collect();
+    for id in &refs.auto_route {
+        refs.destinations
+            .push((*id, DestinationClass::Human, vec![], None));
+    }
+    refs
+}
+
+#[test]
+fn the_route_cap_counts_auto_routes() {
+    let rule = edited(golden_rule("rule_e2_big_trades"), &["routes"], None);
+    assert_eq!(
+        compile_with(&rule, &auto_routed(10)).unwrap().routes.len(),
+        10
+    );
+    assert_eq!(
+        rejected_with(&rule, &auto_routed(11), "/routes"),
+        RuleProblem::TooMany { max: 10 }
+    );
+}
+
+fn position_where(condition: Value) -> Value {
+    json!({
+        "schema": S, "name": "p",
+        "trigger": {"kind": "position.changed", "wallets": {"ids": [WALLET]}},
+        "where": condition,
+        "routes": [],
+    })
+}
+
+#[test]
+fn percent_and_boolean_fields() {
+    let pct = position_where(json!({"field": "position.change_pct", "op": "lt", "value": "-12.5"}));
+    assert_eq!(
+        single_test(&compiles(&pct)),
+        Some(Test::Number(NumberTest::Lt(-1_250)))
+    );
+    let precise =
+        position_where(json!({"field": "position.change_pct", "op": "gt", "value": "1.234"}));
+    assert!(matches!(
+        rejected_at(&precise, "/where/value"),
+        RuleProblem::Invalid(_)
+    ));
+    let between = position_where(
+        json!({"field": "position.change_pct", "op": "between", "value": ["-5", "5"]}),
+    );
+    assert_eq!(
+        single_test(&compiles(&between)),
+        Some(Test::Number(NumberTest::Between(-500, 500)))
+    );
+
+    let neg_risk = trade_where(json!({"field": "market.neg_risk", "op": "is_true"}));
+    assert_eq!(rule_schema().validate(&neg_risk), Ok(()));
+    assert_eq!(single_test(&compiles(&neg_risk)), Some(Test::Bool(true)));
+    let is_new = trade_where(json!({"field": "wallet.is_new", "op": "is_false"}));
+    assert_eq!(single_test(&compiles(&is_new)), Some(Test::Bool(false)));
+    let operand = trade_where(json!({"field": "market.neg_risk", "op": "is_true", "value": true}));
+    assert!(matches!(
+        rejected_at(&operand, "/where/value"),
+        RuleProblem::NotAllowed(_)
+    ));
+    let eq = trade_where(json!({"field": "market.neg_risk", "op": "eq", "value": "true"}));
+    assert_eq!(rejected_at(&eq, "/where/op"), RuleProblem::WrongOp(Op::Eq));
+    let numeric = trade_where(json!({"field": "trade.size", "op": "is_true"}));
+    assert_eq!(
+        rejected_at(&numeric, "/where/op"),
+        RuleProblem::WrongOp(Op::IsTrue)
+    );
+    let missing = trade_where(json!({"field": "trade.size", "op": "gt"}));
+    assert_eq!(rejected_at(&missing, "/where/value"), RuleProblem::Required);
+    let system = json!({"schema": S, "name": "s", "trigger": {"kind": "system"}, "where": {"field": "market.neg_risk", "op": "is_true"}, "routes": []});
+    assert_eq!(
+        rejected_at(&system, "/where/field"),
+        RuleProblem::NotForTrigger(TriggerKind::System)
+    );
+
+    let trade = example_facts(TriggerKind::Trade).unwrap();
+    assert_eq!(
+        (&trade["market_neg_risk"], &trade["wallet_is_new"]),
+        (&Value::Null, &Value::Null)
+    );
+    let position = example_facts(TriggerKind::PositionChanged).unwrap();
+    assert_eq!(position["change_pct"], Value::Null);
+}
+
+#[test]
+fn market_outcome_takes_exact_equality() {
+    let outcome = |op: &str, value: Value| {
+        single_test(&compiles(&trade_where(
+            json!({"field": "market.outcome", "op": op, "value": value}),
+        )))
+    };
+    let yes = TextTest::Equals("Yes".to_owned());
+    assert_eq!(outcome("eq", json!("Yes")), Some(Test::Text(yes.clone())));
+    assert!(yes.matches("Yes"));
+    assert!(!yes.matches("Yes, conditionally"));
+    assert!(!yes.matches("yes"));
+    let conditional = TextTest::Equals("Yes, conditionally".to_owned());
+    assert_eq!(
+        outcome("eq", json!("Yes, conditionally")),
+        Some(Test::Text(conditional.clone()))
+    );
+    assert!(conditional.matches("Yes, conditionally") && !conditional.matches("Yes"));
+    let contains = TextTest::Contains("yes".to_owned());
+    assert_eq!(
+        outcome("contains_text", json!("Yes")),
+        Some(Test::Text(contains.clone()))
+    );
+    assert!(contains.matches("Yes") && contains.matches("Yes, conditionally"));
+    let any = TextTest::In(vec!["No".to_owned(), "Yes".to_owned()]);
+    assert_eq!(
+        outcome("in", json!(["Yes", "No", "Yes"])),
+        Some(Test::Text(any.clone()))
+    );
+    assert!(any.matches("No") && !any.matches("Yes, conditionally"));
+    let question = trade_where(json!({"field": "market.question", "op": "eq", "value": "Yes"}));
+    assert_eq!(
+        rejected_at(&question, "/where/op"),
+        RuleProblem::WrongOp(Op::Eq)
+    );
+}
+
+#[test]
+fn named_objects_are_never_positional_arrays() {
+    let base = golden_rule("rule_a1_big_trades");
+    for (path, value, pointer) in [
+        (&["frequency"][..], json!(["once"]), "/frequency"),
+        (&["trigger"][..], json!(["trade"]), "/trigger"),
+        (&["routes"][..], json!([[DST_DISCORD]]), "/routes/0"),
+        (
+            &["severity"][..],
+            json!({"default": "info", "tiers": [[leaf(), "warn"]]}),
+            "/severity/tiers/0",
+        ),
+        (
+            &["routes"][..],
+            json!([{"destination": DST_DISCORD, "delivery": ["digest"]}]),
+            "/routes/0/delivery",
+        ),
+        (
+            &["routes"][..],
+            json!([{"destination": DST_DISCORD, "mention": [[ROLE]]}]),
+            "/routes/0/mention",
+        ),
+        (
+            &["routes"][..],
+            json!([{"destination": DST_DISCORD, "format": ["compact"]}]),
+            "/routes/0/format",
+        ),
+    ] {
+        let json = edited(base.clone(), path, Some(value));
+        assert!(
+            matches!(refused_everywhere(&json, pointer), RuleProblem::Invalid(_)),
+            "{pointer}"
+        );
+    }
+    let band = edited(
+        golden_rule("rule_e4_bid_wall"),
+        &["trigger", "band"],
+        Some(json!(["best", "0.02"])),
+    );
+    assert!(matches!(
+        refused_everywhere(&band, "/trigger/band"),
+        RuleProblem::Invalid(_)
+    ));
+    let positional = json!([S, "t", true, [], {"kind": "system"}]);
+    assert!(matches!(
+        refused_everywhere(&positional, ""),
+        RuleProblem::Invalid(_)
+    ));
+
+    let mute = json!([{"label": "whales"}, "human", "critical"]);
+    assert!(serde_json::from_value::<MuteBody>(mute.clone()).is_err());
+    assert_eq!(parse_json::<MuteBody>(&mute).unwrap_err().pointer, "");
+    let list = json!(["Whales", "wallets"]);
+    assert!(serde_json::from_value::<ListBody>(list.clone()).is_err());
+    assert!(parse_json::<ListBody>(&list).is_err());
+    let member = json!([{"wallet": WALLET}, "Whale A"]);
+    assert!(serde_json::from_value::<ListMember>(member.clone()).is_err());
+    assert!(parse_json::<ListMember>(&member).is_err());
+}
+
+#[test]
+fn machine_routes_check_the_inherited_quiet_behaviour() {
+    let inherit =
+        |destination: &str| route_rule(json!({"destination": destination, "quiet": "inherit"}));
+    let skip = compiles(&inherit(DST_BOT));
+    assert_eq!(
+        skip.routes[0].quiet,
+        polyzing_core::rules::ast::RouteQuiet::Inherit
+    );
+    let mut digest = refs();
+    digest.destinations[1].3 = Some(QuietBehaviour::Digest);
+    assert_eq!(
+        rejected_with(&inherit(DST_FARM), &digest, "/routes/0/quiet"),
+        RuleProblem::DigestOnMachine
+    );
+    // A Machine route ignores quiet hours unless it asks to inherit them.
+    assert!(compile_with(&route_rule(json!({"destination": DST_FARM})), &digest).is_ok());
+    // Human routes may inherit a digest schedule.
+    compiles(&inherit(DST_DISCORD));
+}
+
+#[test]
+fn machine_routes_take_only_include_event() {
+    for (route, pointer) in [
+        (
+            json!({"destination": DST_FARM, "format": {"style": "compact"}}),
+            "/routes/0/format/style",
+        ),
+        (
+            json!({"destination": DST_FARM, "format": {"fields": ["wallet"]}}),
+            "/routes/0/format/fields",
+        ),
+        (
+            json!({"destination": DST_FARM, "silent_below": "critical"}),
+            "/routes/0/silent_below",
+        ),
+    ] {
+        assert_eq!(
+            rejected_at(&route_rule(route), pointer),
+            RuleProblem::HumanOnly,
+            "{pointer}"
+        );
+    }
+    compiles(&route_rule(
+        json!({"destination": DST_FARM, "format": {"include_event": true}}),
+    ));
+    compiles(&route_rule(
+        json!({"destination": DST_DISCORD, "silent_below": "critical", "format": {"style": "compact", "fields": ["wallet"], "include_event": false}}),
+    ));
 }

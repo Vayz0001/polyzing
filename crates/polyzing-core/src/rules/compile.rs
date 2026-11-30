@@ -22,7 +22,7 @@ use crate::destination::DestinationClass;
 use crate::entitlements::{Action, Cap, Growth, LimitExceeded, LimitKind, Limits, check};
 use crate::event::kinds::{PositionChangeKind, Role, SystemKind, Tag};
 use crate::ids::{ConditionId, DestinationId, ListId, SourceId, TokenId, Wallet};
-use crate::money::{FixedPoint, Price, Shares, Side, SignedUsdc, Usdc, parse_strict};
+use crate::money::{Bps, FixedPoint, Price, Shares, Side, SignedUsdc, Usdc, parse_strict};
 use crate::rules::ast::{
     BookPrice, Condition, DeliveryMode, Direction, Frequency, FrequencyMode, GroupBy, KindPattern,
     Label, Leaf, ListKind, Mention, MentionId, OnUnknown, Ratio, ResolutionStage, RoleParam, Route,
@@ -31,6 +31,7 @@ use crate::rules::ast::{
 use crate::rules::catalog::{
     EnumValues, FieldId, FieldType, IdKind, Op, POSITION_ACTIONS, SYSTEM_KINDS, TriggerKind,
 };
+use crate::schedule::QuietBehaviour;
 use crate::severity::Severity;
 use crate::time::parse_rfc3339;
 
@@ -56,10 +57,10 @@ const HOUR: Duration = Duration::from_secs(3_600);
 const WEEK: Duration = Duration::from_secs(7 * 86_400);
 /// `max_age` of trade and position rules that set none (A §6.5).
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(120);
-/// The fixed windows of price-move detectors, in seconds (A §6.5).
-const PRICE_MOVE_WINDOWS: [u64; 6] = [10, 30, 60, 300, 900, 3_600];
-/// The fixed windows of depth detectors, in seconds.
-const DEPTH_WINDOWS: [u64; 6] = [5, 10, 30, 60, 300, 600];
+/// The fixed windows of both detectors, in seconds, so rules share observations (A §5, §6.5).
+const DETECTOR_WINDOWS: [u64; 6] = [10, 30, 60, 300, 900, 3_600];
+/// [`DETECTOR_WINDOWS`] as rules write them.
+const DETECTOR_WINDOW_NAMES: &str = "10s, 30s, 1m, 5m, 15m, 1h";
 
 /// One problem with a rule document: the JSON pointer (RFC 6901) of the value at fault and
 /// what is wrong there.
@@ -157,6 +158,13 @@ pub enum RuleProblem {
     /// A plan or instance limit: `limit-exceeded` (A §8.4).
     #[error("limit exceeded: at most {}", .0.max)]
     Limit(LimitExceeded),
+    /// An explicit `null`, which never means absent.
+    #[error("null is not a value here: omit the field instead")]
+    Null,
+    /// A route setting only Human-class destinations take: Machine payloads read only
+    /// `format.include_event` (A §6.1, §7.5).
+    #[error("only routes to Human-class destinations take this")]
+    HumanOnly,
 }
 
 /// Reads `json` as a rule document, mute, list or member with serde, naming the JSON pointer
@@ -288,7 +296,11 @@ impl<'de> de::Deserializer<'de> for At<'de, '_> {
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
         let path = self.path;
         match self.value {
-            Value::Null => visitor.visit_none(),
+            // An explicit null never stands for an omitted field.
+            Value::Null => Err(DeError {
+                pointer: None,
+                problem: RuleProblem::Null,
+            }),
             _ => visitor.visit_some(self),
         }
         .map_err(|error| error.at(path))
@@ -440,6 +452,10 @@ pub struct DestinationRef<'a> {
     pub mention_roles: &'a [MentionId],
     /// The user ids routes may mention.
     pub mention_users: &'a [MentionId],
+    /// What quiet hours do to a route with `quiet: inherit`: the behaviour of the
+    /// destination's schedule, else of the tenant's default one; `None` when neither is set
+    /// (A §7.7).
+    pub inherited_quiet: Option<QuietBehaviour>,
 }
 
 /// The `any` rules that exist besides the one being compiled (A §6.5).
@@ -690,7 +706,7 @@ pub struct FieldTest {
 /// A typed test.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Test {
-    /// Money, prices and shares, in micro-units.
+    /// Money, prices and shares in micro-units; percentages in basis points.
     Number(NumberTest),
     /// An enum, by its index in the field's [`EnumValues`].
     Enum(EnumTest),
@@ -698,13 +714,15 @@ pub enum Test {
     Id(IdTest),
     /// A tag set.
     Tags(TagTest),
-    /// Text, lowercased: the field's text is compared lowercased too.
+    /// Text.
     Text(TextTest),
     /// A time.
     Time(TimeTest),
+    /// A boolean: `true` for `is_true`, `false` for `is_false`.
+    Bool(bool),
 }
 
-/// A numeric test, in micro-units.
+/// A numeric test: money, prices and shares in micro-units, percentages in basis points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumberTest {
     /// Equal.
@@ -781,7 +799,8 @@ pub enum TagTest {
     ContainsNone(Vec<Tag>),
 }
 
-/// A text test on lowercased text.
+/// A text test. `Contains`, `StartsWith` and `Glob` hold lowercased text and compare the
+/// field's text lowercased; `Equals` and `In` compare exactly, as outcome names need.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TextTest {
     /// Holds the text.
@@ -790,6 +809,29 @@ pub enum TextTest {
     StartsWith(String),
     /// Equals the text, or starts with the part before a trailing `*`.
     Glob(TextPattern),
+    /// Exactly this text.
+    Equals(String),
+    /// Exactly one of these, sorted.
+    In(Vec<String>),
+}
+
+impl TextTest {
+    /// Whether `text` passes.
+    #[must_use]
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Equals(exact) => exact == text,
+            Self::In(values) => values
+                .binary_search_by(|value| value.as_str().cmp(text))
+                .is_ok(),
+            Self::Contains(part) => text.to_lowercase().contains(part.as_str()),
+            Self::StartsWith(prefix) => text.to_lowercase().starts_with(prefix.as_str()),
+            Self::Glob(TextPattern::Exact(exact)) => text.to_lowercase() == *exact,
+            Self::Glob(TextPattern::Prefix(prefix)) => {
+                text.to_lowercase().starts_with(prefix.as_str())
+            }
+        }
+    }
 }
 
 /// A glob with at most a trailing `*`.
@@ -1189,11 +1231,7 @@ impl Cx<'_> {
             self.positive(i64::from(delta.as_micros()), "/trigger/delta")
                 .then_some(delta)
         });
-        let window = self.window(
-            trigger.window,
-            &PRICE_MOVE_WINDOWS,
-            "10s, 30s, 1m, 5m, 15m, 1h",
-        );
+        let window = self.window(trigger.window);
         Some(CompiledTrigger::BookPriceMove {
             tokens: tokens?,
             price: price?,
@@ -1232,7 +1270,7 @@ impl Cx<'_> {
                 self.positive(delta.as_micros(), "/trigger/delta_usd")
                     .then_some(delta)
             });
-        let window = self.window(trigger.window, &DEPTH_WINDOWS, "5s, 10s, 30s, 1m, 5m, 10m");
+        let window = self.window(trigger.window);
         Some(CompiledTrigger::BookDepthChange {
             tokens: tokens?,
             side: side?,
@@ -1374,18 +1412,14 @@ impl Cx<'_> {
         micros > 0
     }
 
-    /// A required detector window from the fixed set `allowed` (seconds).
-    fn window(
-        &mut self,
-        window: Option<RuleDuration>,
-        allowed: &[u64],
-        names: &'static str,
-    ) -> Option<Duration> {
+    /// A required detector window from the fixed set.
+    fn window(&mut self, window: Option<RuleDuration>) -> Option<Duration> {
         let window = self.required(window, "window")?.as_duration();
-        if allowed.contains(&window.as_secs()) {
+        if DETECTOR_WINDOWS.contains(&window.as_secs()) {
             Some(window)
         } else {
-            self.error("/trigger/window", RuleProblem::Window(names));
+            let problem = RuleProblem::Window(DETECTOR_WINDOW_NAMES);
+            self.error("/trigger/window", problem);
             None
         }
     }
@@ -1543,28 +1577,53 @@ impl Cx<'_> {
             self.error(format!("{at}/field"), RuleProblem::NotForTrigger(kind));
             return None;
         }
-        let field_type = leaf.field.field_type();
-        if !field_type.allows(leaf.op, leaf.field.crossable()) {
+        if !leaf.field.allows(leaf.op) {
             self.error(format!("{at}/op"), RuleProblem::WrongOp(leaf.op));
             return None;
         }
         let at = format!("{at}/value");
+        let field_type = leaf.field.field_type();
+        let value = match (&leaf.value, field_type) {
+            (Some(_), FieldType::Bool) => {
+                let problem = RuleProblem::NotAllowed("is_true and is_false take no value");
+                self.error(at, problem);
+                return None;
+            }
+            (None, FieldType::Bool) => {
+                let test = Test::Bool(leaf.op == Op::IsTrue);
+                return Some(Predicate::Test(FieldTest {
+                    field: leaf.field.clone(),
+                    test,
+                }));
+            }
+            (Some(Value::Null), _) => {
+                self.error(at, RuleProblem::Null);
+                return None;
+            }
+            (Some(value), _) => value,
+            (None, _) => {
+                self.error(at, RuleProblem::Required);
+                return None;
+            }
+        };
         let test = match field_type {
-            FieldType::Usd => self.number::<Usdc>(leaf.op, &leaf.value, &at, Usdc::as_micros),
+            FieldType::Usd => self.number::<Usdc>(leaf.op, value, &at, Usdc::as_micros),
             FieldType::SignedUsd => {
-                self.number::<SignedUsdc>(leaf.op, &leaf.value, &at, SignedUsdc::as_micros)
+                self.number::<SignedUsdc>(leaf.op, value, &at, SignedUsdc::as_micros)
             }
-            FieldType::Price => self.number::<Price>(leaf.op, &leaf.value, &at, |price| {
-                i64::from(price.as_micros())
-            }),
-            FieldType::Shares => {
-                self.number::<Shares>(leaf.op, &leaf.value, &at, Shares::as_micros)
+            FieldType::Price => {
+                self.number::<Price>(leaf.op, value, &at, |price| i64::from(price.as_micros()))
             }
-            FieldType::Enum(values) => self.enumeration(values, leaf.op, &leaf.value, &at),
-            FieldType::Id(id_kind) => self.id_test(id_kind, leaf.op, &leaf.value, &at),
-            FieldType::TagSet => self.tags(leaf.op, &leaf.value, &at),
-            FieldType::Text => self.text(leaf.op, &leaf.value, &at),
-            FieldType::Time => self.time(leaf.op, &leaf.value, &at),
+            FieldType::Shares => self.number::<Shares>(leaf.op, value, &at, Shares::as_micros),
+            FieldType::Enum(values) => self.enumeration(values, leaf.op, value, &at),
+            FieldType::Id(id_kind) => self.id_test(id_kind, leaf.op, value, &at),
+            FieldType::TagSet => self.tags(leaf.op, value, &at),
+            FieldType::Text => self.text(leaf.op, value, &at),
+            FieldType::Time => self.time(leaf.op, value, &at),
+            FieldType::Pct => {
+                self.number::<Bps>(leaf.op, value, &at, |pct| i64::from(pct.as_bps()))
+            }
+            FieldType::Bool => None,
         }?;
         Some(Predicate::Test(FieldTest {
             field: leaf.field.clone(),
@@ -1744,17 +1803,26 @@ impl Cx<'_> {
     }
 
     fn text(&mut self, op: Op, value: &Value, at: &str) -> Option<Test> {
-        let text = self.string(value, at)?.to_lowercase();
-        if text.is_empty() {
-            self.error(at, RuleProblem::Empty);
-            return None;
+        let nonempty = |cx: &mut Self, value: &Value, at: &str| {
+            let text = cx.string(value, at)?;
+            if text.is_empty() {
+                cx.error(at, RuleProblem::Empty);
+                return None;
+            }
+            Some(text.to_owned())
+        };
+        if op == Op::In {
+            return Some(Test::Text(TextTest::In(self.each(value, at, nonempty)?)));
         }
+        let text = nonempty(self, value, at)?;
+        let lower = text.to_lowercase();
         Some(Test::Text(match op {
-            Op::StartsWith => TextTest::StartsWith(text),
+            Op::Eq => TextTest::Equals(text),
+            Op::StartsWith => TextTest::StartsWith(lower),
             Op::Glob => {
-                let (fixed, pattern) = match text.strip_suffix('*') {
+                let (fixed, pattern) = match lower.strip_suffix('*') {
                     Some(prefix) => (prefix, TextPattern::Prefix(prefix.to_owned())),
-                    None => (text.as_str(), TextPattern::Exact(text.clone())),
+                    None => (lower.as_str(), TextPattern::Exact(lower.clone())),
                 };
                 if fixed.contains('*') {
                     let problem = RuleProblem::Invalid("only a trailing * is allowed".to_owned());
@@ -1763,7 +1831,7 @@ impl Cx<'_> {
                 }
                 TextTest::Glob(pattern)
             }
-            _ => TextTest::Contains(text),
+            _ => TextTest::Contains(lower),
         }))
     }
 
@@ -1973,14 +2041,20 @@ impl Cx<'_> {
         routes: Option<&[Route]>,
         kind: TriggerKind,
     ) -> Option<Vec<CompiledRoute>> {
-        let Some(routes) = routes else {
-            let refs = self.refs;
-            let compiled: Option<Vec<_>> = refs
-                .auto_route()
-                .iter()
-                .map(|id| self.route(&Route::to(*id), kind, "/routes"))
-                .collect();
-            return compiled;
+        // The cap counts the routes the rule ends up with, auto_route ones included.
+        let auto: Vec<Route>;
+        let (routes, written) = match routes {
+            Some(routes) => (routes, true),
+            None => {
+                auto = self
+                    .refs
+                    .auto_route()
+                    .iter()
+                    .copied()
+                    .map(Route::to)
+                    .collect();
+                (auto.as_slice(), false)
+            }
         };
         if routes.len() > MAX_ROUTES {
             self.error("/routes", RuleProblem::TooMany { max: MAX_ROUTES });
@@ -1988,7 +2062,14 @@ impl Cx<'_> {
         let compiled: Vec<_> = routes
             .iter()
             .enumerate()
-            .map(|(index, route)| self.route(route, kind, &format!("/routes/{index}")))
+            .map(|(index, route)| {
+                let at = if written {
+                    format!("/routes/{index}")
+                } else {
+                    "/routes".to_owned()
+                };
+                self.route(route, kind, &at)
+            })
             .collect();
         compiled.into_iter().collect()
     }
@@ -2014,9 +2095,34 @@ impl Cx<'_> {
         } else {
             RouteQuiet::Inherit
         });
-        if machine && quiet == RouteQuiet::Digest {
+        let behaviour = match quiet {
+            RouteQuiet::Inherit => destination.inherited_quiet,
+            RouteQuiet::Ignore => None,
+            RouteQuiet::Skip => Some(QuietBehaviour::Skip),
+            RouteQuiet::Digest => Some(QuietBehaviour::Digest),
+            RouteQuiet::Silent => Some(QuietBehaviour::Silent),
+        };
+        if machine && behaviour == Some(QuietBehaviour::Digest) {
             self.error(format!("{at}/quiet"), RuleProblem::DigestOnMachine);
             valid = false;
+        }
+        if machine {
+            // Machine payloads carry the full facts and read only include_event (A §7.5).
+            let style = route.format.as_ref().and_then(|format| format.style);
+            let fields = route
+                .format
+                .as_ref()
+                .and_then(|format| format.fields.as_ref());
+            for (set, pointer) in [
+                (route.silent_below.is_some(), format!("{at}/silent_below")),
+                (style.is_some(), format!("{at}/format/style")),
+                (fields.is_some(), format!("{at}/format/fields")),
+            ] {
+                if set {
+                    self.error(pointer, RuleProblem::HumanOnly);
+                    valid = false;
+                }
+            }
         }
         if let Some(mention) = &route.mention {
             if mention.roles.is_empty() && mention.users.is_empty() {

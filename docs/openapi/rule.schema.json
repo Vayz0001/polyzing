@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "polyzing.rule/v1",
-  "description": "The normative grammar of PolyZing rule documents (A §6.1). Every object refuses unknown fields. The compiler also enforces what this schema cannot say: which fields and operators each trigger kind takes, operand types, references to the tenant's destinations, lists and sources, and the limits of A §6.5 (where depth 4, 32 leaves, 16 children, 500 list values, 200-character strings; 0 to 10 routes, 10 labels, 5 tiers).",
+  "description": "The normative grammar of PolyZing rule documents (A §6.1). Every object refuses unknown fields, a named object is never a positional array, and an explicit null is an error: omit the field instead. The compiler also enforces what this schema cannot say: which fields and operators each trigger kind takes, operand types, references to the tenant's destinations, lists and sources, and the limits of A §6.5 (where depth 4, 32 leaves, 16 children, 500 list values, 200-character strings; 0 to 10 routes, 10 labels, 5 tiers).",
   "type": "object",
   "required": [
     "schema",
@@ -263,7 +263,7 @@
         },
         "window": {
           "$ref": "#/$defs/Duration",
-          "description": "10s, 30s, 1m, 5m, 15m or 1h."
+          "description": "10s, 30s, 1m, 5m, 15m or 1h: the fixed set both detectors share."
         }
       },
       "description": "tokens takes ids or a list."
@@ -324,7 +324,7 @@
         },
         "window": {
           "$ref": "#/$defs/Duration",
-          "description": "5s, 10s, 30s, 1m, 5m or 10m."
+          "description": "10s, 30s, 1m, 5m, 15m or 1h: the fixed set both detectors share."
         }
       },
       "description": "tokens takes ids or a list."
@@ -477,14 +477,13 @@
           "type": "object",
           "required": [
             "field",
-            "op",
-            "value"
+            "op"
           ],
           "additionalProperties": false,
           "properties": {
             "field": {
               "type": "string",
-              "description": "A catalog field of the trigger kind, such as trade.notional_usd or event.amount.<name>."
+              "description": "A catalog field of the trigger kind, such as trade.notional_usd, position.change_pct, market.neg_risk or event.amount.<name>."
             },
             "op": {
               "enum": [
@@ -507,11 +506,13 @@
                 "glob",
                 "before",
                 "after",
-                "within"
+                "within",
+                "is_true",
+                "is_false"
               ]
             },
             "value": {
-              "description": "A string, or a list for between, in, not_in and the contains_* set operators. Decimals are strings."
+              "description": "Required by every operator but is_true and is_false, which take none. A string, or a list for between, in, not_in and the contains_* set operators. Decimals and percentages are strings."
             }
           }
         }
@@ -704,7 +705,8 @@
             }
           }
         }
-      }
+      },
+      "description": "Routes to Machine-class destinations take no silent_below, format.style or format.fields (Machine payloads read only format.include_event), no digest delivery, and no quiet setting that resolves to digest, inherit included."
     }
   }
 }

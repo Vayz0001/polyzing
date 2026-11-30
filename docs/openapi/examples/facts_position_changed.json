@@ -1,6 +1,7 @@
 {
   "action": "open",
   "block": 79000123,
+  "change_pct": null,
   "cost_usd": null,
   "fill_notional_usd": null,
   "fill_price": null,
@@ -8,6 +9,7 @@
   "fill_size": null,
   "market": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
   "market_end_date": "2025-12-02T00:00:00.000Z",
+  "market_neg_risk": null,
   "market_outcome": "Yes",
   "market_question": "Will it rain in Lisbon on 1 December?",
   "market_tags": [
@@ -18,5 +20,6 @@
   "size_before": "0.000000",
   "token": "71291600040229971300002528024956868756719167029433602173313100742126907268509",
   "tx": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "wallet": "0x1111111111111111111111111111111111111111"
+  "wallet": "0x1111111111111111111111111111111111111111",
+  "wallet_is_new": null
 }

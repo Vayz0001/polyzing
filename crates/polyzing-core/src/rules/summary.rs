@@ -189,9 +189,14 @@ fn leaf_text(leaf: &Leaf) -> String {
         Op::Before => "before",
         Op::After => "after",
         Op::Within => "within",
+        Op::IsTrue => "is true",
+        Op::IsFalse => "is false",
     };
     let quoted = matches!(leaf.op, Op::ContainsText | Op::StartsWith | Op::Glob);
-    format!("{} {op} {}", leaf.field, value_text(&leaf.value, quoted))
+    match &leaf.value {
+        Some(value) => format!("{} {op} {}", leaf.field, value_text(value, quoted)),
+        None => format!("{} {op}", leaf.field),
+    }
 }
 
 fn value_text(value: &Value, quoted: bool) -> String {
@@ -255,7 +260,7 @@ fn severity(severity: Option<&SeveritySpec>, kind: TriggerKind) -> String {
 fn routes(count: Option<usize>) -> String {
     match count {
         None => "auto routes".to_owned(),
-        Some(0) => "inbox only".to_owned(),
+        Some(0) => "no destination routes (inbox, SSE and pull)".to_owned(),
         Some(1) => "1 route".to_owned(),
         Some(count) => format!("{count} routes"),
     }
