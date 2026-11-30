@@ -154,7 +154,12 @@ async fn every_answer_carries_the_security_headers() -> TestResult {
         (Method::GET, htmx.as_str(), StatusCode::OK),
         (Method::GET, "/nope", StatusCode::NOT_FOUND),
         (Method::POST, "/healthz", StatusCode::METHOD_NOT_ALLOWED),
-        (Method::POST, "/v1/events", StatusCode::NOT_IMPLEMENTED),
+        // The 501 example must be an endpoint that is still unbuilt.
+        (
+            Method::POST,
+            "/v1/rules/dry-run",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
         (Method::GET, "/readyz", StatusCode::SERVICE_UNAVAILABLE),
     ] {
         let request = Request::builder()
