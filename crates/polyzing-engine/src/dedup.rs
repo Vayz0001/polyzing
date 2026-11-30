@@ -98,7 +98,7 @@ impl Lookups {
                 Item::Retire(key) => {
                     keys.extend(signals.get(key).map(|open| open.fact_key.clone()));
                 }
-                Item::Fact(_) | Item::TestRule { .. } | Item::RestartClear { .. } => {}
+                Item::Fact(_) | Item::TestRule { .. } | Item::RestartClear(_) => {}
             }
         }
         keys.sort_unstable();

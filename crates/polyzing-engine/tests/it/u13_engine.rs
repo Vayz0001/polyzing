@@ -1616,6 +1616,8 @@ struct Faults {
     called: tokio::sync::Notify,
     /// The events each commit carried, in commit order, for commits that carried any.
     events_per_commit: Mutex<Vec<usize>>,
+    /// When set, `open_signal_alerts` waits for it before it reads.
+    open_signals: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// A store over a world's SQLite store that fails on cue: commits as `Faults::commits` says,
@@ -1681,6 +1683,14 @@ impl Faulty {
         self.faults.events_per_commit.lock().unwrap().clone()
     }
 
+    /// Holds the next `open_signal_alerts` (the restart clear's read) until the returned gate is
+    /// notified.
+    fn hold_open_signals(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.faults.open_signals.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
     fn saturate_activations(&self, saturated: bool) {
         self.faults
             .activation_saturated
@@ -1732,6 +1742,11 @@ impl AlertStore for Faulty {
     }
 
     async fn open_signal_alerts(&self) -> StoreResult<Vec<AlertMatch>> {
+        self.count("open_signal_alerts");
+        let gate = self.faults.open_signals.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         self.inner.open_signal_alerts().await
     }
 
@@ -2719,5 +2734,58 @@ async fn a_retraction_after_a_revision_in_the_same_batch_keeps_the_revisions_fac
     let retracted = &detail.transitions[2].transition.facts;
     assert_eq!(retracted.get("notional_usd"), Some(&json!("70000.000000")));
     assert_eq!(retracted.get("retract_reason"), Some(&json!("reorg")));
+    running.stop().await;
+}
+
+/// The restart clear of an open detector alert keeps the facts read with the alert on the
+/// engine's own reader: with every web read connection held while it runs, it still commits.
+#[tokio::test]
+async fn with_every_web_read_connection_busy_a_restart_still_clears_open_detector_alerts() {
+    let world = World::new().await;
+    let running = world.start();
+    let token = TokenId::from_be_bytes([0x9e; 32]);
+    let (rule, revision) = world.rule(price_move_rule(&token)).await;
+    running.activate(world.tenant, revision).await;
+    let crossed = edge(rule, &token, Edge::Crossed, 1, world.now());
+    let alert = alert_id(world.tenant, rule, &crossed.fact_key());
+    running.handle.try_send(crossed).unwrap();
+    world.flush(&running.handle).await;
+    running.stop().await;
+
+    // The readers are taken after the restart's activation read the rules, as the clear starts.
+    let store = world.faulty();
+    let gate = store.hold_open_signals();
+    let running = world.start_on(store.clone());
+    store.called("open_signal_alerts", 1).await;
+    let (release, readers) = hold_web_readers(&world).await;
+    let mut high_water = world.store.writer().high_water();
+    gate.notify_one();
+    // Read on the writer: every web read connection is held.
+    let cleared = "SELECT count(*) FROM alert_transitions WHERE kind = 'cleared'";
+    let committed = timeout(PATIENCE, async {
+        while world.count(cleared).await == 0 {
+            high_water.changed().await.unwrap();
+        }
+    })
+    .await;
+
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap();
+    for reader in readers {
+        reader.await.unwrap().unwrap();
+    }
+    assert!(
+        committed.is_ok(),
+        "the restart clear waited for a web read connection"
+    );
+    let detail = world.detail(alert).await.unwrap();
+    assert_eq!(
+        transitions(&detail),
+        vec![TransitionKind::Fired, TransitionKind::Cleared]
+    );
+    let facts = &detail.transitions.last().unwrap().transition.facts;
+    assert_eq!(facts.get("clear_reason"), Some(&json!("restart")));
+    assert_eq!(facts.get("price"), Some(&json!("0.420000")));
     running.stop().await;
 }

@@ -361,7 +361,8 @@ impl Planner<'_> {
     }
 
     /// Clears a detector alert left open by the previous run, with reason `restart` (A §6.4).
-    pub(crate) fn restart_clear(&mut self, alert: &AlertMatch, mut facts: Map<String, Value>) {
+    pub(crate) fn restart_clear(&mut self, alert: &AlertMatch) {
+        let mut facts = alert.latest_facts.clone();
         facts.insert("edge".to_owned(), Edge::Cleared.as_str().into());
         facts.insert("clear_reason".to_owned(), "restart".into());
         self.correct(

@@ -96,11 +96,8 @@ pub(crate) enum Item {
     },
     /// A public fact, detector edge or system event.
     Fact(Box<Envelope>),
-    /// An open detector alert cleared at start, with the facts of its latest transition.
-    RestartClear {
-        alert: Box<AlertMatch>,
-        facts: Map<String, Value>,
-    },
+    /// An open detector alert cleared at start; it carries the facts of its latest transition.
+    RestartClear(Box<AlertMatch>),
     /// An open detector incident of a rule version an activation replaced.
     Retire(SignalKey),
 }
@@ -114,9 +111,7 @@ impl Item {
     pub(crate) fn events(&self) -> usize {
         match self {
             Self::Ingest { batch, .. } => batch.events().len(),
-            Self::TestRule { .. } | Self::Fact(_) | Self::RestartClear { .. } | Self::Retire(_) => {
-                1
-            }
+            Self::TestRule { .. } | Self::Fact(_) | Self::RestartClear(_) | Self::Retire(_) => 1,
         }
     }
 }
@@ -469,7 +464,7 @@ fn answer_control(items: &mut Vec<(usize, Item)>, answer: EngineUnavailable) {
             Item::TestRule { reply, .. } => {
                 let _ = reply.send(Err(answer));
             }
-            item @ (Item::Fact(_) | Item::RestartClear { .. } | Item::Retire(_)) => {
+            item @ (Item::Fact(_) | Item::RestartClear(_) | Item::Retire(_)) => {
                 items.push((id, item));
             }
         }
@@ -615,9 +610,9 @@ impl<'a> Planner<'a> {
                 }
                 Outcome::None
             }
-            Item::RestartClear { alert, facts } => {
+            Item::RestartClear(alert) => {
                 if !self.is_excluded() {
-                    self.restart_clear(alert, facts.clone());
+                    self.restart_clear(alert);
                 }
                 Outcome::None
             }

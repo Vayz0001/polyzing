@@ -175,26 +175,10 @@ impl<S: EngineStore> Core<S> {
             .open_signal_alerts()
             .await
             .map_err(EngineError::Failed)?;
-        let mut items = Vec::with_capacity(open.len());
-        for alert in open {
-            let detail = self
-                .store
-                .alert(alert.tenant, alert.id)
-                .await
-                .map_err(EngineError::Failed)?;
-            let facts = detail
-                .and_then(|detail| {
-                    detail
-                        .transitions
-                        .last()
-                        .map(|row| row.transition.facts.clone())
-                })
-                .unwrap_or_default();
-            items.push(Item::RestartClear {
-                alert: Box::new(alert),
-                facts,
-            });
-        }
+        let mut items: Vec<Item> = open
+            .into_iter()
+            .map(|alert| Item::RestartClear(Box::new(alert)))
+            .collect();
         while !items.is_empty() {
             let rest = items.split_off(items.len().min(BATCH_EVENTS));
             self.run_batch(items).await?;
