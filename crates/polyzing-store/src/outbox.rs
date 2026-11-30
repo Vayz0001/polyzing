@@ -1,65 +1,385 @@
 //! The delivery outbox: rows committed with their transition, claimed per destination under a
 //! fenced lease, and digest windows (A §7.2, §7.7).
 //!
-//! Stub: U08 fills the types and the SQLite implementation. Every per-row operation is fenced
-//! by the claim token: a holder whose lease was reclaimed gets `LeaseOutcome::Lost` and its
-//! write changes nothing.
+//! Every per-row operation is fenced by the claim token: a holder whose lease was reclaimed gets
+//! `LeaseOutcome::Lost` and its write changes nothing. `mark_sent` is also refused once the lease
+//! has expired, so a holder that overran its lease never sends while another may have claimed
+//! the row. The queue counts usage as it goes: `deliveries_ok` on `complete`,
+//! `deliveries_failed` on `fail` and `expire`, and `webhook_attempts` on a webhook row's
+//! `mark_sent`.
 
+use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::str::FromStr;
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::ids::{DeliveryId, DestinationId, DigestId, TenantId};
+use polyzing_core::destination::DestinationKind;
+use polyzing_core::entitlements::LimitKind;
+use polyzing_core::event::alert::AlertTransition;
+use polyzing_core::event::fact::FactKey;
+use polyzing_core::ids::{
+    DeliveryId, DestinationId, DigestId, MuteId, Seq, TenantId, TransitionId,
+};
+use polyzing_core::rules::policy::{DigestCause, Notify, RouteDecision, RouteOutcome};
+use serde_json::Value;
+use uuid::{Timestamp, Uuid};
 
 use crate::error::StoreResult;
 
 /// One delivery row in a batch: transition, destination, route outcome, priority, the render
 /// inputs fixed at commit (`render_spec`, the destination's `config_generation`) and the first
-/// attempt time. Unique per `(transition_id, destination_id)`. Fields: U08.
+/// attempt time. Unique per `(transition_id, destination_id)`.
+///
+/// The row takes its tenant, alert, `seq` and priority from its transition, which must be
+/// committed first (in the same item): higher severities are claimed first. A `Digested`
+/// decision must carry its window; the row joins it, opening it if needed. A digested
+/// correction joins its firing's window instead while that window is still open, and a window
+/// closed meanwhile hands its late members to the next one, so a correction never overtakes
+/// its firing (A §7.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewDelivery {}
+pub struct NewDelivery {
+    /// The row's id, `delivery_id(transition, destination)`: the `webhook-id`.
+    pub id: DeliveryId,
+    /// The transition it delivers.
+    pub transition: TransitionId,
+    /// The destination.
+    pub destination: DestinationId,
+    /// The destination's kind.
+    pub destination_kind: DestinationKind,
+    /// The destination's `config_generation` at commit; a different one at send skips the row
+    /// as `destination_changed` (A §7.1).
+    pub destination_generation: u64,
+    /// Route policy's outcome and, when digested, the window.
+    pub decision: RouteDecision,
+    /// The format resolved at commit, opaque to the store (A §7.2).
+    pub render_spec: Value,
+    /// When a pending row is first due.
+    pub due_at: UtcMillis,
+}
 
 /// The token a claim writes on its rows; it fences the lease against a later reclaim (A §7.2).
-/// Representation: U08.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ClaimToken {}
+pub struct ClaimToken(Uuid);
+
+impl ClaimToken {
+    /// A fresh token: a UUIDv7 stamped with `now`, whose 74 random bits keep two claims apart.
+    #[must_use]
+    pub fn new(now: UtcMillis) -> Self {
+        let millis = u64::try_from(now.as_millis()).unwrap_or(0);
+        let nanos = u32::try_from(millis % 1_000).unwrap_or(0) * 1_000_000;
+        Self(Uuid::new_v7(Timestamp::from_unix_time(
+            millis / 1_000,
+            nanos,
+            0,
+            0,
+        )))
+    }
+
+    /// A stored token.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(Uuid::from_bytes(bytes))
+    }
+
+    /// The token's bytes, for storage.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+}
 
 /// A leased row with everything needed to render and send it the same way on every retry: the
 /// transition's `facts_json`, the rule version, `render_spec`, `destination_generation`,
-/// attempts, transition kind and, for a digest row, its members. Fields: U08.
+/// attempts, transition kind and, for a digest row, its members.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimedDelivery {}
+pub struct ClaimedDelivery {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The row: the `webhook-id`.
+    pub id: DeliveryId,
+    /// The destination.
+    pub destination: DestinationId,
+    /// The destination's `config_generation` at commit, or `None` after a replay
+    /// (`requeue_skipped`), which sends to the destination as it is now.
+    pub destination_generation: Option<u64>,
+    /// The format resolved at commit.
+    pub render_spec: Value,
+    /// Whether the message raises a push notification.
+    pub notify: Notify,
+    /// Requests sent so far.
+    pub attempts: u32,
+    /// When the row was committed; `max_delivery_delay` counts from here (A §7.3).
+    pub created_at: UtcMillis,
+    /// When this lease ends.
+    pub lease_until: UtcMillis,
+    /// What to send.
+    pub content: DeliveryContent,
+}
 
-/// The receiver's id for a sent message, such as a Discord message id. Representation: U08.
+/// What a delivery row sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalId {}
+pub enum DeliveryContent {
+    /// One alert transition.
+    Transition(AlertTransition),
+    /// A closed digest window: its members in commit order. An alert may appear more than once;
+    /// its latest transition is its state (A §7.7).
+    Digest {
+        /// The window.
+        digest: DigestId,
+        /// Its members.
+        members: Vec<DigestMember>,
+    },
+}
+
+/// The receiver's id for a sent message, such as a Discord message id: 1 to 256 characters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalId(String);
+
+/// Text that is not an [`ExternalId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("an external id is 1 to 256 characters")]
+pub struct BadExternalId;
+
+impl ExternalId {
+    /// The most characters in an external id.
+    pub const MAX_CHARS: usize = 256;
+
+    /// The id.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for ExternalId {
+    type Err = BadExternalId;
+
+    fn from_str(text: &str) -> Result<Self, BadExternalId> {
+        if text.is_empty() || text.chars().count() > Self::MAX_CHARS {
+            return Err(BadExternalId);
+        }
+        Ok(Self(text.to_owned()))
+    }
+}
 
 /// What went wrong with an attempt: an HTTP status, a timeout, a network error, a render bug
-/// (`failed(render)` pages the operator, A §7.1). Representation: U08.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeliveryError {}
+/// (`failed(render)` pages the operator, A §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryError {
+    /// The receiver answered with this status (100 to 599).
+    Http(u16),
+    /// No complete answer within the timeout.
+    Timeout,
+    /// Connecting, TLS or reading the answer failed.
+    Network,
+    /// The egress guard refused the address (A §13).
+    Egress,
+    /// The row could not be rendered: a bug.
+    Render,
+}
 
-/// Why a leased row was skipped at send, such as `destination_changed` (A §7.1).
-/// Representation: U08.
+/// A stored text that is not a [`DeliveryError`], [`SkipReason`] or other outbox name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("unknown outbox name {0:?}")]
+pub struct UnknownOutboxName(pub String);
+
+impl fmt::Display for DeliveryError {
+    /// The stored form: `http_503`, `timeout`, `network`, `egress` or `render`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "http_{status}"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::Network => f.write_str("network"),
+            Self::Egress => f.write_str("egress"),
+            Self::Render => f.write_str("render"),
+        }
+    }
+}
+
+impl FromStr for DeliveryError {
+    type Err = UnknownOutboxName;
+
+    fn from_str(text: &str) -> Result<Self, UnknownOutboxName> {
+        let unknown = || UnknownOutboxName(text.to_owned());
+        Ok(match text {
+            "timeout" => Self::Timeout,
+            "network" => Self::Network,
+            "egress" => Self::Egress,
+            "render" => Self::Render,
+            _ => {
+                let status: u16 = text
+                    .strip_prefix("http_")
+                    .filter(|digits| digits.len() == 3)
+                    .and_then(|digits| digits.parse().ok())
+                    .filter(|status| (100..=599).contains(status))
+                    .ok_or_else(unknown)?;
+                Self::Http(status)
+            }
+        })
+    }
+}
+
+/// Why a row was not sent although it was due (A §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SkipReason {
+    /// The destination was disabled, suspended or deleted.
+    DestinationOff,
+    /// The destination's `config_generation` changed since commit (a new URL or channel);
+    /// `/replay` can resend it.
+    DestinationChanged,
+}
+
+impl SkipReason {
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationOff => "destination_off",
+            Self::DestinationChanged => "destination_changed",
+        }
+    }
+}
+
+impl FromStr for SkipReason {
+    type Err = UnknownOutboxName;
+
+    fn from_str(text: &str) -> Result<Self, UnknownOutboxName> {
+        [Self::DestinationOff, Self::DestinationChanged]
+            .into_iter()
+            .find(|reason| reason.as_str() == text)
+            .ok_or_else(|| UnknownOutboxName(text.to_owned()))
+    }
+}
+
+/// Where a delivery row stands: the route outcome it was committed with, or where a pending row
+/// went since (A §7.1, §7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryStatus {
+    /// Below the route's `min_severity`.
+    Filtered,
+    /// Not sent because of the destination's state, at commit or at send.
+    Skipped(SkipReason),
+    /// The tenant was over a delivery limit.
+    Held(LimitKind),
+    /// A mute covered it.
+    Muted(MuteId),
+    /// Quiet hours with behaviour `skip` applied.
+    QuietSkipped,
+    /// A member of a digest window.
+    Digested {
+        /// The window it belongs to now.
+        digest: DigestId,
+        /// Why it was digested.
+        cause: DigestCause,
+    },
+    /// Due to be sent.
+    Pending,
+    /// Claimed by an actor.
+    Leased,
+    /// Due again: after a failed attempt, with its error, or after a restart released its lease.
+    Retrying(Option<DeliveryError>),
+    /// The receiver accepted it.
+    Sent,
+    /// It failed for good.
+    Failed(DeliveryError),
+    /// It outlived the destination's `max_delivery_delay`.
+    Expired,
+}
+
+impl DeliveryStatus {
+    /// The status a route outcome commits a row with.
+    #[must_use]
+    pub const fn of(outcome: RouteOutcome) -> Self {
+        match outcome {
+            RouteOutcome::Filtered => Self::Filtered,
+            RouteOutcome::Skipped => Self::Skipped(SkipReason::DestinationOff),
+            RouteOutcome::Held(limit) => Self::Held(limit),
+            RouteOutcome::Muted(mute) => Self::Muted(mute),
+            RouteOutcome::QuietSkipped => Self::QuietSkipped,
+            RouteOutcome::Digested { digest, cause } => Self::Digested { digest, cause },
+            RouteOutcome::Pending(_) => Self::Pending,
+        }
+    }
+
+    /// Whether the row may still be sent: pending, leased or retrying. A later transition to
+    /// the same destination waits while an earlier one is unfinished (A §7.2).
+    #[must_use]
+    pub const fn is_unfinished(self) -> bool {
+        matches!(self, Self::Pending | Self::Leased | Self::Retrying(_))
+    }
+}
+
+/// A delivery row as the alert page shows it (A §7.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SkipReason {}
+pub struct DeliveryRecord {
+    /// The row.
+    pub id: DeliveryId,
+    /// The transition it delivers.
+    pub transition: TransitionId,
+    /// The destination.
+    pub destination: DestinationId,
+    /// Where it stands.
+    pub status: DeliveryStatus,
+    /// Requests sent.
+    pub attempts: u32,
+    /// The receiver's id for it, once sent.
+    pub external_id: Option<ExternalId>,
+    /// When it was committed.
+    pub created_at: UtcMillis,
+    /// When the latest request was sent.
+    pub last_attempt_at: Option<UtcMillis>,
+    /// When a pending or retrying row is due.
+    pub next_attempt_at: Option<UtcMillis>,
+}
 
 /// A digest window whose close time has passed: tenant, destination and digest id.
-/// Fields: U08.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DueDigest {}
+pub struct DueDigest {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The destination.
+    pub destination: DestinationId,
+    /// The window.
+    pub digest: DigestId,
+    /// When it was due to close.
+    pub closes_at: UtcMillis,
+}
 
 /// One member of an open digest window: its delivery row, alert and transition, and the facts
-/// mutes match on. Fields: U08.
+/// mutes match on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DigestMember {}
+pub struct DigestMember {
+    /// The member's delivery row.
+    pub delivery: DeliveryId,
+    /// Its commit order.
+    pub seq: Seq,
+    /// The alert's fact.
+    pub fact_key: FactKey,
+    /// The transition, with the alert, rule, severity and facts.
+    pub transition: AlertTransition,
+}
 
 /// The closer's decision for one digest window: the member set it read with
 /// `DeliveryQueue::digest_members`, and the outcome of each member its re-check excluded, such
-/// as `RouteOutcome::Muted(MuteId)`. Fields: U08.
+/// as `RouteOutcome::Muted(MuteId)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DigestClose {}
+pub struct DigestClose {
+    /// The members read, by delivery row.
+    pub members: Vec<DeliveryId>,
+    /// Members the re-check excluded, each with a final outcome: `Filtered`, `Skipped`,
+    /// `Held`, `Muted` or `QuietSkipped`.
+    pub excluded: Vec<(DeliveryId, RouteOutcome)>,
+    /// The destination's kind.
+    pub destination_kind: DestinationKind,
+    /// The destination's `config_generation` now.
+    pub destination_generation: u64,
+    /// The digest's format.
+    pub render_spec: Value,
+    /// Whether the digest raises a push notification.
+    pub notify: Notify,
+}
 
 /// Whether a fenced write applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -208,4 +528,98 @@ pub trait DeliveryQueue: Send + Sync {
         destination: DestinationId,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_errors_round_trip_through_their_stored_names() {
+        let errors = [
+            DeliveryError::Http(100),
+            DeliveryError::Http(429),
+            DeliveryError::Http(599),
+            DeliveryError::Timeout,
+            DeliveryError::Network,
+            DeliveryError::Egress,
+            DeliveryError::Render,
+        ];
+        for error in errors {
+            assert_eq!(error.to_string().parse(), Ok(error), "{error}");
+        }
+        assert_eq!(DeliveryError::Http(503).to_string(), "http_503");
+        for bad in [
+            "",
+            "http_",
+            "http_99",
+            "http_600",
+            "http_0503",
+            "http_50",
+            "HTTP_503",
+            "tls",
+        ] {
+            assert!(bad.parse::<DeliveryError>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn skip_reasons_round_trip_and_unknown_names_are_refused() {
+        for reason in [SkipReason::DestinationOff, SkipReason::DestinationChanged] {
+            assert_eq!(reason.as_str().parse(), Ok(reason));
+        }
+        assert_eq!(
+            "destination_gone".parse::<SkipReason>(),
+            Err(UnknownOutboxName("destination_gone".to_owned()))
+        );
+    }
+
+    #[test]
+    fn external_ids_are_one_to_256_characters() {
+        let longest = "é".repeat(ExternalId::MAX_CHARS);
+        assert_eq!(
+            longest
+                .parse::<ExternalId>()
+                .map(|id| id.as_str().to_owned()),
+            Ok(longest)
+        );
+        assert_eq!("".parse::<ExternalId>(), Err(BadExternalId));
+        let too_long = "x".repeat(ExternalId::MAX_CHARS + 1);
+        assert_eq!(too_long.parse::<ExternalId>(), Err(BadExternalId));
+    }
+
+    #[test]
+    fn claim_tokens_differ_and_round_trip_through_their_bytes() {
+        let now = UtcMillis::from_millis(1_764_000_000_000);
+        let (one, two) = (ClaimToken::new(now), ClaimToken::new(now));
+        assert_ne!(one, two);
+        assert_eq!(ClaimToken::from_bytes(*one.as_bytes()), one);
+    }
+
+    #[test]
+    fn only_pending_leased_and_retrying_rows_are_unfinished() {
+        let unfinished = [
+            DeliveryStatus::Pending,
+            DeliveryStatus::Leased,
+            DeliveryStatus::Retrying(None),
+        ];
+        for status in unfinished {
+            assert!(status.is_unfinished(), "{status:?}");
+        }
+        let finished = [
+            DeliveryStatus::Filtered,
+            DeliveryStatus::QuietSkipped,
+            DeliveryStatus::Sent,
+            DeliveryStatus::Expired,
+            DeliveryStatus::Failed(DeliveryError::Render),
+            DeliveryStatus::Skipped(SkipReason::DestinationChanged),
+        ];
+        for status in finished {
+            assert!(!status.is_unfinished(), "{status:?}");
+        }
+        assert_eq!(
+            DeliveryStatus::of(RouteOutcome::Skipped),
+            DeliveryStatus::Skipped(SkipReason::DestinationOff)
+        );
+    }
 }

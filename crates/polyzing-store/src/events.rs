@@ -1,41 +1,175 @@
-//! Connector and system events, connector dedup, and the retention marks of the two streams
-//! (A §3.7, §7.6, §8.1).
+//! Connector and system events, connector dedup, the retention marks of the two streams, and the
+//! opaque cursor that pull and SSE hand out (A §3.7, §7.6, §8.1).
 //!
-//! Stub: U08 fills the types and the SQLite implementation. Events are written only by
-//! `commit_batch` (`BatchItem::Event`).
+//! Events are written only by `commit_batch` (`BatchItem::Event`).
 
+use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::str::FromStr;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::ids::{EventId, Seq, TenantId};
+use polyzing_core::event::connector::DedupKey;
+use polyzing_core::event::fact::{ContentHash, FactKey};
+use polyzing_core::ids::{EventId, Seq, SourceId, TenantId};
+use polyzing_core::severity::Severity;
+use serde_json::Value;
 
 use crate::error::StoreResult;
 
 /// An event to record in a batch: a tenant's connector or system event (`events`, with a
 /// `seq`), or a public fact an alert references or a followed wallet is part of
-/// (`public_events`). Fields: U08.
+/// (`public_events`).
+///
+/// A tenant event conflicts with a committed one of the same id, fact key, or tenant, source
+/// and client dedup key; a public fact with a committed one of the same fact key and revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewEvent {}
+pub struct NewEvent {
+    /// The event's id.
+    pub id: EventId,
+    /// Whose event it is and where it came from.
+    pub origin: EventOrigin,
+    /// The fact it reports: `evt:<id>` for tenant events.
+    pub fact_key: FactKey,
+    /// The fact's revision.
+    pub revision: u16,
+    /// The connector's `kind`, the `system.*` kind, or a public fact's type name.
+    pub kind: String,
+    /// When it happened.
+    pub occurred_at: UtcMillis,
+    /// When PolyZing received it.
+    pub observed_at: UtcMillis,
+    /// Its `polyzing.event/v1` payload.
+    pub payload: Value,
+    /// The hash of its content, which tells a duplicate from a conflict (A §3.7).
+    pub content_hash: ContentHash,
+}
 
-/// A stored connector or system event as pull, SSE, explain and the inbox read it: id, `seq`,
-/// fact key, kind, severity, times, payload and content hash. Fields: U08.
+/// Whose event a [`NewEvent`] is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredEvent {}
+pub enum EventOrigin {
+    /// A connector source's event. A client `dedup_key` is unique per tenant and source while
+    /// the event is retained; a server-assigned key never matches another event.
+    Connector {
+        /// The tenant.
+        tenant: TenantId,
+        /// The source, from the API key that sent it.
+        source: SourceId,
+        /// The event's dedup key.
+        dedup_key: DedupKey,
+        /// Its severity.
+        severity: Severity,
+    },
+    /// An event PolyZing raised about the tenant.
+    System {
+        /// The tenant.
+        tenant: TenantId,
+        /// Its severity.
+        severity: Severity,
+    },
+    /// Public market data, shared by every tenant.
+    Public,
+}
 
-/// One connector dedup key to look up: tenant, source and `dedup_key`. Fields: U08.
+/// A stored connector or system event as pull, SSE, explain and the inbox read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredEvent {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The event's id.
+    pub id: EventId,
+    /// Its commit order.
+    pub seq: Seq,
+    /// The connector source; `None` for a system event.
+    pub source: Option<SourceId>,
+    /// The client's dedup key, when it sent one.
+    pub dedup_key: Option<DedupKey>,
+    /// Its fact key, `evt:<id>`.
+    pub fact_key: FactKey,
+    /// The connector's `kind` or the `system.*` kind.
+    pub kind: String,
+    /// Its severity.
+    pub severity: Severity,
+    /// When it happened.
+    pub occurred_at: UtcMillis,
+    /// When PolyZing received it.
+    pub observed_at: UtcMillis,
+    /// Its `polyzing.event/v1` payload.
+    pub payload: Value,
+    /// The hash of its content.
+    pub content_hash: ContentHash,
+}
+
+/// One connector dedup key to look up: tenant, source and `dedup_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DedupLookup {}
+pub struct DedupLookup {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The source.
+    pub source: SourceId,
+    /// The key. A server-assigned key never has a hit.
+    pub key: DedupKey,
+}
 
 /// A retained event found under a looked-up dedup key: the key, the event's id and its content
-/// hash, from which the engine tells a duplicate from a conflict. Fields: U08.
+/// hash, from which the engine tells a duplicate from a conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DedupHit {}
+pub struct DedupHit {
+    /// The key that was looked up.
+    pub lookup: DedupLookup,
+    /// The retained event.
+    pub event: EventId,
+    /// Its content hash.
+    pub content_hash: ContentHash,
+}
 
 /// Filters of the event pull and stream: kinds (exact or trailing glob) and sources (A §8.1).
-/// Fields: U08.
+/// An empty list selects everything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EventFilter {}
+pub struct EventFilter {
+    /// Events whose kind matches any of these.
+    pub kinds: Vec<KindPattern>,
+    /// Events from any of these connector sources.
+    pub sources: Vec<SourceId>,
+}
+
+/// A kind filter: `deploy.finished` matches that kind only, `deploy.*` every kind starting with
+/// `deploy.`, and `*` every kind.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KindPattern {
+    /// This kind.
+    Exact(String),
+    /// Every kind starting with this text.
+    Prefix(String),
+}
+
+/// A kind filter that is not 1 to 64 of `a-z`, `0-9`, `_`, `.` and `-` with an optional
+/// trailing `*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("a kind filter is 1 to 64 of a-z, 0-9, _, . and -, optionally ending in *")]
+pub struct BadKindPattern;
+
+impl FromStr for KindPattern {
+    type Err = BadKindPattern;
+
+    fn from_str(text: &str) -> Result<Self, BadKindPattern> {
+        let (body, glob) = text
+            .strip_suffix('*')
+            .map_or((text, false), |body| (body, true));
+        let allowed = |byte: u8| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        };
+        if text.len() > 64 || (body.is_empty() && !glob) || !body.bytes().all(allowed) {
+            return Err(BadKindPattern);
+        }
+        let body = body.to_owned();
+        Ok(if glob {
+            Self::Prefix(body)
+        } else {
+            Self::Exact(body)
+        })
+    }
+}
 
 /// The two streams a cursor reads (A §7.6). Each has its own retention mark per tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +178,70 @@ pub enum StreamTopic {
     Alerts,
     /// Connector and system events.
     Events,
+}
+
+impl StreamTopic {
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Alerts => "alerts",
+            Self::Events => "events",
+        }
+    }
+}
+
+/// The opaque cursor of pull and SSE (the SSE `id:`, `Last-Event-ID` and `?after=`): a `seq`,
+/// written `c1_` and 16 lowercase hex digits so clients never read a number into it. The `c1`
+/// names the format, so a later one can be told apart. One cursor has one text form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SeqCursor(Seq);
+
+/// Text that is not a [`SeqCursor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("not a cursor this server handed out")]
+pub struct BadCursor;
+
+impl SeqCursor {
+    /// The cursor before every row.
+    pub const START: Self = Self(Seq::ZERO);
+
+    const PREFIX: &'static str = "c1_";
+
+    /// The cursor after `seq`.
+    #[must_use]
+    pub const fn after(seq: Seq) -> Self {
+        Self(seq)
+    }
+
+    /// The `seq` rows must be above.
+    #[must_use]
+    pub const fn seq(self) -> Seq {
+        self.0
+    }
+}
+
+impl fmt::Display for SeqCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{:016x}", Self::PREFIX, self.0.get())
+    }
+}
+
+impl FromStr for SeqCursor {
+    type Err = BadCursor;
+
+    fn from_str(text: &str) -> Result<Self, BadCursor> {
+        let digits = text.strip_prefix(Self::PREFIX).ok_or(BadCursor)?;
+        let canonical = digits.len() == 16
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !canonical {
+            return Err(BadCursor);
+        }
+        let value = i64::from_str_radix(digits, 16).map_err(|_| BadCursor)?;
+        Seq::new(value).map(Self).ok_or(BadCursor)
+    }
 }
 
 /// Reads of connector and system events.
@@ -97,4 +295,46 @@ pub trait EventStore: Send + Sync {
         tenant: TenantId,
         topic: StreamTopic,
     ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_patterns_are_exact_or_trailing_globs() {
+        let cases = [
+            (
+                "deploy.finished",
+                KindPattern::Exact("deploy.finished".to_owned()),
+            ),
+            ("deploy.*", KindPattern::Prefix("deploy.".to_owned())),
+            ("deploy*", KindPattern::Prefix("deploy".to_owned())),
+            ("*", KindPattern::Prefix(String::new())),
+            ("a_b-c.9", KindPattern::Exact("a_b-c.9".to_owned())),
+        ];
+        for (text, pattern) in cases {
+            assert_eq!(text.parse(), Ok(pattern), "{text:?}");
+        }
+        let longest = "x".repeat(64);
+        assert!(longest.parse::<KindPattern>().is_ok());
+        let too_long = "x".repeat(65);
+        for bad in [
+            "",
+            "**",
+            "*.deploy",
+            "de*ploy",
+            "Deploy",
+            "deploy finished",
+            too_long.as_str(),
+        ] {
+            assert_eq!(bad.parse::<KindPattern>(), Err(BadKindPattern), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn topics_have_stored_names() {
+        assert_eq!(StreamTopic::Alerts.as_str(), "alerts");
+        assert_eq!(StreamTopic::Events.as_str(), "events");
+    }
 }

@@ -1,64 +1,271 @@
 //! Alerts and their transitions (A §3.7, §6.7, §7.8).
 //!
-//! Stub: U08 fills the types and the SQLite implementation. Alerts and transitions are written
-//! only by `commit_batch` (`BatchItem::Alert`, `Transition` and `AlertFinality`); the one other
-//! write is acknowledging.
+//! Alerts and transitions are written only by `commit_batch` (`BatchItem::Alert`, `Transition`
+//! and `AlertFinality`); the one other write is acknowledging.
 
 use std::future::Future;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::event::fact::FactKey;
-use polyzing_core::ids::{AlertId, RuleId, Seq, TenantId};
+use polyzing_core::event::alert::{AlertTransition, TransitionKind};
+use polyzing_core::event::envelope::Finality;
+use polyzing_core::event::fact::{ContentHash, FactKey};
+use polyzing_core::ids::{AlertId, DestinationId, RuleId, RuleVersion, Seq, TenantId};
+use polyzing_core::rules::policy::DigestWindow;
+use polyzing_core::severity::Severity;
 
 use crate::error::StoreResult;
+use crate::outbox::{DeliveryRecord, DeliveryStatus, NewDelivery};
 
 /// A new alert in a batch: the alert row, its `fired` transition (n = 1, with `facts_json` and
 /// a `seq`), and one delivery row per destination with its route outcome. Ids are UUIDv8 of
-/// natural keys, computed before the commit (A §3.7). Fields: U08.
+/// natural keys, computed before the commit (A §3.7).
+///
+/// The alert's id and rule are the firing's. It conflicts with a committed alert of the same id,
+/// or of the same tenant, rule and fact key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewAlert {}
+pub struct NewAlert {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The fact it is about.
+    pub fact_key: FactKey,
+    /// The fact revision it reflects.
+    pub fact_revision: u16,
+    /// The content hash of that revision.
+    pub content_hash: ContentHash,
+    /// How settled the fact is.
+    pub finality: Finality,
+    /// What raised it.
+    pub origin: AlertOrigin,
+    /// Its firing: n = 1, kind `Fired`.
+    pub fired: AlertTransition,
+    /// The firing's delivery rows.
+    pub deliveries: Vec<NewDelivery>,
+}
+
+/// What raised an alert, as far as the store reads it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlertOrigin {
+    /// A rule matched a fact.
+    Rule,
+    /// `POST /v1/rules/{id}/test` made a synthetic alert, shown with a TEST badge.
+    Test,
+    /// A Human destination's flood guard tripped: the durable `system.flood` alert that
+    /// `AlertStore::flood_trips_since` reads back (A §6.5).
+    FloodTrip {
+        /// The destination that tripped.
+        destination: DestinationId,
+        /// The trip held the destination on digest until acknowledged.
+        until_acknowledged: bool,
+    },
+}
 
 /// A later transition of an existing alert in a batch: `updated`, `cleared` or `retracted`, with
 /// the alert row's new fact revision, content hash and severity, and the delivery rows of the
-/// destinations its firing used (A §6.7, §7.1). Fields: U08.
+/// destinations its firing used (A §6.7, §7.1).
+///
+/// It must be the alert's next transition: a committed alert of another tenant or rule, or one
+/// whose latest transition is not `n - 1`, is a conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewTransition {}
+pub struct NewTransition {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The fact revision the alert now reflects.
+    pub fact_revision: u16,
+    /// Its content hash.
+    pub content_hash: ContentHash,
+    /// How settled the fact now is.
+    pub finality: Finality,
+    /// The transition; its severity and rule version become the alert's.
+    pub transition: AlertTransition,
+    /// Its delivery rows.
+    pub deliveries: Vec<NewDelivery>,
+}
 
 /// A change of an alert's finality that leaves its content alone: the alert row only, no
-/// transition (A §6.7 Revisions). Fields: U08.
+/// transition (A §6.7 Revisions). A missing alert is a conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlertFinalityChange {}
+pub struct AlertFinalityChange {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The alert.
+    pub alert: AlertId,
+    /// Its new finality.
+    pub finality: Finality,
+}
+
+/// Where an alert stands, from its latest transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlertState {
+    /// Fired or updated.
+    Open,
+    /// A detector condition cleared.
+    Cleared,
+    /// Its fact was retracted.
+    Retracted,
+}
+
+impl AlertState {
+    /// The state a transition of `kind` leaves.
+    #[must_use]
+    pub const fn after(kind: TransitionKind) -> Self {
+        match kind {
+            TransitionKind::Fired | TransitionKind::Updated => Self::Open,
+            TransitionKind::Cleared => Self::Cleared,
+            TransitionKind::Retracted => Self::Retracted,
+        }
+    }
+}
 
 /// An existing alert found for a fact key: tenant, rule and version, fact revision, content
 /// hash, finality, whether it is open or retracted, and the destinations and outcomes of its
-/// firing, which corrections follow (A §6.7 step 3, §7.1). Fields: U08.
+/// firing, which corrections follow (A §6.7 step 3, §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlertMatch {}
+pub struct AlertMatch {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The alert.
+    pub id: AlertId,
+    /// Its rule.
+    pub rule: RuleId,
+    /// The rule version of its latest transition.
+    pub rule_version: RuleVersion,
+    /// Its fact.
+    pub fact_key: FactKey,
+    /// The fact revision it reflects.
+    pub fact_revision: u16,
+    /// That revision's content hash.
+    pub content_hash: ContentHash,
+    /// How settled the fact is.
+    pub finality: Finality,
+    /// Its severity at its latest transition.
+    pub severity: Severity,
+    /// Where it stands.
+    pub state: AlertState,
+    /// What raised it.
+    pub origin: AlertOrigin,
+    /// The number of its latest transition; the next one is `last_n + 1`.
+    pub last_n: NonZeroU32,
+    /// Its firing.
+    pub firing: Firing,
+}
+
+/// An alert's firing as corrections read it: the rule version and severity that decided its
+/// routes, and its delivery rows (A §7.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Firing {
+    /// The rule version of the firing.
+    pub rule_version: RuleVersion,
+    /// The alert's severity at the firing.
+    pub severity: Severity,
+    /// When it fired.
+    pub at: UtcMillis,
+    /// One row per destination, in destination order.
+    pub deliveries: Vec<FiringDelivery>,
+}
+
+/// One delivery row of a firing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FiringDelivery {
+    /// The destination.
+    pub destination: DestinationId,
+    /// Where the row stands now.
+    pub status: DeliveryStatus,
+    /// The window a digested firing row belongs to now.
+    pub digest: Option<DigestWindow>,
+}
 
 /// Filters of the alert pull, stream and inbox: rule, minimum severity, acknowledged state,
-/// test alerts (A §7.6, §8.1). Fields: U08.
+/// test alerts (A §7.6, §8.1). An empty list or `None` selects everything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AlertFilter {}
+pub struct AlertFilter {
+    /// Alerts of any of these rules.
+    pub rules: Vec<RuleId>,
+    /// Transitions (or, in the inbox, alerts) at or above this severity.
+    pub min_severity: Option<Severity>,
+    /// Only acknowledged alerts (`Some(true)`) or only unacknowledged ones (`Some(false)`).
+    pub acknowledged: Option<bool>,
+    /// Only test alerts (`Some(true)`) or only real ones (`Some(false)`).
+    pub test: Option<bool>,
+}
 
-/// An alert as the inbox lists it: severity, rule, latest transition, badges. Fields: U08.
+/// An alert as the inbox lists it: severity, rule, latest transition, badges.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlertSummary {}
+pub struct AlertSummary {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The alert.
+    pub id: AlertId,
+    /// Its rule.
+    pub rule: RuleId,
+    /// The rule version of its latest transition.
+    pub rule_version: RuleVersion,
+    /// Its fact.
+    pub fact_key: FactKey,
+    /// Its severity at its latest transition.
+    pub severity: Severity,
+    /// Where it stands.
+    pub state: AlertState,
+    /// How settled its fact is.
+    pub finality: Finality,
+    /// What raised it.
+    pub origin: AlertOrigin,
+    /// When it fired.
+    pub created_at: UtcMillis,
+    /// When it was first acknowledged.
+    pub acknowledged_at: Option<UtcMillis>,
+    /// Its latest transition's number.
+    pub last_n: NonZeroU32,
+    /// Its latest transition's kind.
+    pub last_kind: TransitionKind,
+    /// When its latest transition was committed.
+    pub last_at: UtcMillis,
+    /// Its latest transition's `seq`; the inbox pages by it.
+    pub last_seq: Seq,
+}
 
 /// One alert with its transitions (and their `facts_json`) and every delivery row with status,
-/// reason, attempts and external id (A §7.8). Fields: U08.
+/// reason, attempts and external id (A §7.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlertDetail {}
+pub struct AlertDetail {
+    /// The alert.
+    pub summary: AlertSummary,
+    /// Its transitions, in order.
+    pub transitions: Vec<TransitionRow>,
+    /// Its delivery rows, by transition, then destination.
+    pub deliveries: Vec<DeliveryRecord>,
+}
 
-/// A committed transition as pull and SSE read it, with its `seq`. Fields: U08.
+/// A committed transition as pull and SSE read it, with its `seq`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransitionRow {}
+pub struct TransitionRow {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// Its commit order.
+    pub seq: Seq,
+    /// The alert's fact.
+    pub fact_key: FactKey,
+    /// The transition.
+    pub transition: AlertTransition,
+}
 
 /// A flood-guard trip of one Human destination, read from its durable `system.flood` alert:
 /// tenant, destination, the alert's id, the trip time and `acknowledged_at` (A §6.5).
-/// Fields: U08.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloodTrip {}
+pub struct FloodTrip {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The destination that tripped.
+    pub destination: DestinationId,
+    /// The `system.flood` alert.
+    pub alert: AlertId,
+    /// When it tripped: the alert's firing time.
+    pub at: UtcMillis,
+    /// The trip held the destination on digest until acknowledged.
+    pub until_acknowledged: bool,
+    /// When the alert was acknowledged.
+    pub acknowledged_at: Option<UtcMillis>,
+}
 
 /// Reads of alerts, and acknowledgement.
 pub trait AlertStore: Send + Sync {
