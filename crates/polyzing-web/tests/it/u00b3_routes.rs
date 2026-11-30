@@ -72,7 +72,8 @@ async fn send(app: &Router, method: Method, path: &str) -> TestResult<(StatusCod
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body = to_bytes(response.into_body(), 64 * 1024).await?;
+    // GET /v1/openapi.yaml serves the whole document, about 70 KB, so the cap sits well above it.
+    let body = to_bytes(response.into_body(), 1024 * 1024).await?;
     let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
     Ok((status, content_type, json))
 }
