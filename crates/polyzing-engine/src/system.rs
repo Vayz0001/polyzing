@@ -1,11 +1,17 @@
 //! System events: the built-in system rule, `system.*` alerts at `warn` and above routed to the
-//! ops destination, and the flood guard's `system.flood` (A §6.5, §7.3).
+//! ops destination, the flood guard's `system.flood` (A §6.5, §7.3), and
+//! `system.rule_route_dropped` for the routes activation leaves out.
 //!
 //! A system event reaches only its tenant's rules. It is stored as the tenant's event, so pull
 //! and SSE see it, and the built-in system rule (`warn` and above) turns it into an alert whose
 //! one route is the tenant's ops destination, as compiled at activation. A flood trip is such an
 //! alert too, stored with origin `FloodTrip`, which `AlertStore::flood_trips_since` reads back
 //! to rebuild the holds after a restart or an acknowledgement.
+//!
+//! A `system.rule_route_dropped` is raised once per rule version and destination: its event id,
+//! and so its fact key and alert id, derive from that pair, and activation skips the ones already
+//! stored. Two activations racing past that check meet the stored event as a commit conflict,
+//! which leaves the second one out of its batch.
 
 use std::collections::HashSet;
 
@@ -14,7 +20,7 @@ use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRe
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
-use polyzing_core::ids::{EventId, TenantId};
+use polyzing_core::ids::{AlertId, DestinationId, EventId, RuleId, RuleVersion, TenantId, fact_id};
 use polyzing_core::rules::catalog::facts;
 use polyzing_core::rules::firing::FloodTripped;
 use polyzing_core::severity::{Scope, Severity};
@@ -143,6 +149,80 @@ impl Planner<'_> {
     }
 }
 
+/// Why activation left a route of a rule's installed version out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DropReason {
+    /// The route's destination was deleted.
+    DestinationDeleted,
+    /// The destination exists but no longer accepts the route, such as a digest route to a
+    /// destination switched to Machine.
+    DestinationUnusable,
+}
+
+impl DropReason {
+    /// The API name, the `reason` of the event's details.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationDeleted => "destination_deleted",
+            Self::DestinationUnusable => "destination_unusable",
+        }
+    }
+
+    /// The event's one-line title.
+    const fn title(self) -> &'static str {
+        match self {
+            Self::DestinationDeleted => "A rule lost a route: its destination was deleted",
+            Self::DestinationUnusable => {
+                "A rule lost a route: its destination no longer accepts it"
+            }
+        }
+    }
+}
+
+/// A route the installed version of a rule lost at activation, one per destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DroppedRoute {
+    pub(crate) rule: RuleId,
+    pub(crate) version: RuleVersion,
+    pub(crate) destination: DestinationId,
+    pub(crate) reason: DropReason,
+}
+
+impl DroppedRoute {
+    /// The id of its `system.rule_route_dropped`, the same for every activation of the rule
+    /// version, so a repeat is a duplicate of the stored event.
+    pub(crate) fn event_id(&self) -> EventId {
+        // `EventId` is a UUIDv7 kind with no digest constructor and `FactIdKind` is sealed, so
+        // the stable UUID is the `AlertId` digest of a key no alert is made from.
+        let key = format!(
+            "rule_route_dropped|{}|{}|{}",
+            self.rule,
+            self.version.get(),
+            self.destination
+        );
+        EventId::from_uuid(fact_id::<AlertId>(&key).as_uuid())
+    }
+
+    /// Its `system.rule_route_dropped` warning about `tenant`, raised at `now`.
+    pub(crate) fn envelope(&self, tenant: TenantId, now: UtcMillis) -> Envelope {
+        let mut details = Map::new();
+        details.insert("rule_id".to_owned(), self.rule.to_string().into());
+        details.insert("rule_version".to_owned(), self.version.get().into());
+        details.insert(
+            "destination_id".to_owned(),
+            self.destination.to_string().into(),
+        );
+        details.insert("reason".to_owned(), self.reason.as_str().into());
+        let event = SystemEvent {
+            kind: SystemKind::RuleRouteDropped,
+            severity: Severity::Warn,
+            title: self.reason.title().to_owned(),
+            details,
+        };
+        system_envelope(tenant, self.event_id(), now, event)
+    }
+}
+
 /// The envelope of a system event PolyZing raises about `tenant`.
 pub(crate) fn system_envelope(
     tenant: TenantId,
@@ -166,6 +246,30 @@ pub(crate) fn system_envelope(
 }
 
 impl<S: EngineStore> Core<S> {
+    /// Raises one `system.rule_route_dropped` for each route in `dropped`, as the tenant's facts:
+    /// the built-in system rule routes them to the ops destination.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError`] when a batch meets a fatal commit error.
+    pub(crate) async fn raise_dropped_routes(
+        &mut self,
+        tenant: TenantId,
+        dropped: &[DroppedRoute],
+    ) -> Result<(), EngineError> {
+        let now = self.clock.now();
+        let mut items: Vec<Item> = dropped
+            .iter()
+            .map(|route| Item::Fact(Box::new(route.envelope(tenant, now))))
+            .collect();
+        while !items.is_empty() {
+            let rest = items.split_off(items.len().min(BATCH_EVENTS));
+            self.run_batch(items).await?;
+            items = rest;
+        }
+        Ok(())
+    }
+
     /// Clears every detector alert the previous run left open, with reason `restart`: their
     /// detectors start over, and a condition still true fires again at its next crossing
     /// (A §6.4).
@@ -185,5 +289,83 @@ impl<S: EngineStore> Core<S> {
             items = rest;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::event::json::event_v1;
+
+    use super::*;
+
+    /// `polyzing.event/v1` of a `system.rule_route_dropped`, byte for byte as pull and SSE
+    /// return it.
+    const GOLDEN: &str = r#"{
+  "delayed": false,
+  "fact_key": "evt:evt_5844cd2e801e894080a8a1f8439046fd",
+  "finality": "not_applicable",
+  "id": "evt_5844cd2e801e894080a8a1f8439046fd",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T12:00:00.000Z",
+  "payload": {
+    "details": {
+      "destination_id": "dst_0190f0e4000070008000000000000005",
+      "reason": "destination_deleted",
+      "rule_id": "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f",
+      "rule_version": 3
+    },
+    "kind": "system.rule_route_dropped",
+    "severity": "warn",
+    "title": "A rule lost a route: its destination was deleted"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "system"
+  },
+  "type": "system"
+}
+"#;
+
+    fn route(version: u32, destination: &str, reason: DropReason) -> DroppedRoute {
+        DroppedRoute {
+            rule: "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f".parse().unwrap(),
+            version: RuleVersion::new(version).unwrap(),
+            destination: destination.parse().unwrap(),
+            reason,
+        }
+    }
+
+    const DESTINATION: &str = "dst_0190f0e4000070008000000000000005";
+    const OTHER_DESTINATION: &str = "dst_0190f0e4000070008000000000000006";
+
+    #[test]
+    fn a_rule_route_dropped_payload_matches_its_golden() {
+        let tenant: TenantId = "ten_0190f0e4000070008000000000000001".parse().unwrap();
+        let at = UtcMillis::from_millis(1_764_504_000_000);
+        let envelope = route(3, DESTINATION, DropReason::DestinationDeleted).envelope(tenant, at);
+        let rendered = serde_json::to_string_pretty(&event_v1(&envelope).unwrap()).unwrap() + "\n";
+        assert_eq!(rendered, GOLDEN, "{rendered}");
+    }
+
+    #[test]
+    fn the_event_id_is_stable_for_one_rule_version_and_destination_only() {
+        let id = |version, destination, reason| route(version, destination, reason).event_id();
+        let deleted = id(3, DESTINATION, DropReason::DestinationDeleted);
+        assert_eq!(deleted, id(3, DESTINATION, DropReason::DestinationDeleted));
+        // The reason is not part of the identity: one warning per rule version and destination.
+        assert_eq!(deleted, id(3, DESTINATION, DropReason::DestinationUnusable));
+        assert_ne!(deleted, id(4, DESTINATION, DropReason::DestinationDeleted));
+        assert_ne!(
+            deleted,
+            id(3, OTHER_DESTINATION, DropReason::DestinationDeleted)
+        );
+        let mut other_rule = route(3, DESTINATION, DropReason::DestinationDeleted);
+        other_rule.rule = "rul_0190f0e4b9a87c3d8e2f1a2b3c4d5e70".parse().unwrap();
+        assert_ne!(deleted, other_rule.event_id());
+        let envelope = route(3, DESTINATION, DropReason::DestinationDeleted)
+            .envelope(TenantId::new(UtcMillis::UNIX_EPOCH), UtcMillis::UNIX_EPOCH);
+        assert_eq!(envelope.id, deleted);
+        assert_eq!(envelope.fact_key, FactKey::event(deleted));
     }
 }

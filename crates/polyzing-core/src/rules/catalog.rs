@@ -141,7 +141,7 @@ pub const POSITION_ACTIONS: [PositionChangeKind; 10] = [
 ];
 
 /// Every `system.*` kind, in the order of [`SystemKind`].
-pub const SYSTEM_KINDS: [SystemKind; 7] = [
+pub const SYSTEM_KINDS: [SystemKind; 8] = [
     SystemKind::FeedStale,
     SystemKind::FeedDegraded,
     SystemKind::ClockSkew,
@@ -149,6 +149,7 @@ pub const SYSTEM_KINDS: [SystemKind; 7] = [
     SystemKind::DeliveriesExpired,
     SystemKind::Flood,
     SystemKind::LimitReached,
+    SystemKind::RuleRouteDropped,
 ];
 
 const ROLES: &[&str] = &["taker", "maker"];

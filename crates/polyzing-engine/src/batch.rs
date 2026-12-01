@@ -162,7 +162,8 @@ pub(crate) struct Core<S> {
 
 impl<S: EngineStore> Core<S> {
     /// Activates every tenant, rebuilds flood holds, restores the flood guards' last minute of
-    /// immediate deliveries and clears open detector alerts (A §6.4, §6.5).
+    /// immediate deliveries, clears open detector alerts (A §6.4, §6.5) and raises the
+    /// `system.rule_route_dropped` warnings activation found still to raise.
     pub(crate) async fn start(
         store: S,
         clock: Arc<dyn Clock>,
@@ -185,14 +186,17 @@ impl<S: EngineStore> Core<S> {
             scratch: Scratch::new(),
         };
         let tenants = core.store.tenants().await.map_err(EngineError::Failed)?;
+        let mut dropped = Vec::new();
         for tenant in tenants {
             let limits = core.entitlements.limits(tenant.id);
             let now = core.clock.now();
             let known = core.known_versions();
             let compiled = prepare(Arc::clone(&core.store), tenant.id, limits, known, now).await;
-            core.install_compiled(*compiled.1.map_err(EngineError::Failed)?)
+            let lost = core
+                .install_compiled(*compiled.1.map_err(EngineError::Failed)?)
                 .await
                 .map_err(EngineError::Failed)?;
+            dropped.push((tenant.id, lost));
         }
         let trips = core
             .store
@@ -204,6 +208,10 @@ impl<S: EngineStore> Core<S> {
             .await
             .map_err(EngineError::Failed)?;
         core.clear_open_signals().await?;
+        // After the flood windows are restored, so the warnings' deliveries count in them once.
+        for (tenant, lost) in dropped {
+            core.raise_dropped_routes(tenant, &lost).await?;
+        }
         Ok(core)
     }
 
