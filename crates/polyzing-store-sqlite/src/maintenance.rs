@@ -11,11 +11,13 @@
 //! oneshot. Timing is the caller's, through its `Clock`.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -370,9 +372,10 @@ impl Maintenance {
 
     /// Writes a consistent copy of the database to `target` with `VACUUM INTO`, after checking
     /// that `target`'s file system has [`backup_space_needed`] bytes free. The copy is written
-    /// next to `target` as `<target>.partial` (a stale one is replaced), synced, then hard-linked as
-    /// `target`, which never replaces a file there, so `target` only ever holds a complete backup.
-    /// The writer keeps committing meanwhile.
+    /// next to `target` into a staging file of its own (`<target>.<pid>-<n>.partial`, created
+    /// exclusively, mode 0600; see [`staging_owner`]), synced, then hard-linked as `target`,
+    /// which never replaces a file there, so `target` only ever holds a complete backup and
+    /// concurrent backups never share a file. The writer keeps committing meanwhile.
     ///
     /// # Errors
     ///
@@ -467,13 +470,21 @@ fn backup(conn: &Connection, space: &dyn FreeSpace, target: &Path) -> Result<Bac
     if available < needed {
         return Err(BackupError::InsufficientSpace { needed, available });
     }
-    let mut partial = target.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    if exists(&partial)? {
-        fs::remove_file(&partial)?;
-    }
+    remove_legacy_staging(target)?;
+    let partial = staging_path(target);
+    // Created here, empty, mode 0600 and exclusive: no other backup ever writes this file, and
+    // VACUUM INTO fills an empty file it finds.
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)?;
+    drop(created);
+    // Other backups' read transactions contend briefly for the WAL's read marks; a backup waits
+    // for them rather than failing as a checkpoint would.
+    conn.busy_timeout(pragmas::BUSY_TIMEOUT)?;
     let written = write_copy(conn, &partial, target, dir);
+    let restored = conn.busy_timeout(Duration::ZERO);
     if written.is_err()
         && let Err(error) = fs::remove_file(&partial)
         && error.kind() != io::ErrorKind::NotFound
@@ -481,6 +492,7 @@ fn backup(conn: &Connection, space: &dyn FreeSpace, target: &Path) -> Result<Bac
         tracing::warn!(%error, path = %partial.display(), "removing a failed backup");
     }
     written?;
+    restored?;
     Ok(Backup {
         path: target.to_owned(),
         bytes: fs::metadata(target)?.len(),
@@ -499,7 +511,9 @@ fn write_copy(
         io::Error::new(io::ErrorKind::InvalidInput, "the backup path is not UTF-8")
     })?;
     conn.execute("VACUUM INTO ?1", [into])?;
-    File::open(partial)?.sync_all()?;
+    let copy = File::open(partial)?;
+    copy.set_permissions(Permissions::from_mode(0o600))?;
+    copy.sync_all()?;
     publish(partial, target)?;
     File::open(dir)?.sync_all()?;
     Ok(())
@@ -511,8 +525,8 @@ fn write_copy(
 fn publish(partial: &Path, target: &Path) -> Result<(), BackupError> {
     match fs::hard_link(partial, target) {
         Ok(()) => {
-            // The backup is published; a partial copy left behind is only clutter, replaced by
-            // the next backup to this target.
+            // The backup is published; a staging file left behind is only clutter, which the
+            // backups component deletes once its process has ended.
             if let Err(error) = fs::remove_file(partial) {
                 tracing::warn!(%error, path = %partial.display(), "removing a published backup's partial copy");
             }
@@ -533,6 +547,46 @@ fn publish(partial: &Path, target: &Path) -> Result<(), BackupError> {
             Ok(fs::rename(partial, target)?)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// The suffix of every staging file.
+const STAGING_SUFFIX: &str = ".partial";
+
+/// Numbers this process's staging files.
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A staging file for a backup to `target` that no other backup uses:
+/// `<target>.<pid>-<n>.partial`, `n` counting this process's staging files.
+fn staging_path(target: &Path) -> PathBuf {
+    let n = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut path = target.as_os_str().to_owned();
+    path.push(format!(".{}-{n}{STAGING_SUFFIX}", std::process::id()));
+    PathBuf::from(path)
+}
+
+/// For the name of a staging file a backup writes, the name of the backup it stages and the
+/// process that writes it; `None` for any other name. A staging file whose process has ended
+/// is abandoned.
+#[must_use]
+pub fn staging_owner(name: &str) -> Option<(&str, u32)> {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let (target, tag) = name.strip_suffix(STAGING_SUFFIX)?.rsplit_once('.')?;
+    let (pid, n) = tag.split_once('-')?;
+    if target.is_empty() || !digits(pid) || !digits(n) {
+        return None;
+    }
+    Some((target, pid.parse().ok()?))
+}
+
+/// Deletes `<target>.partial`, the staging file older builds shared between all backups to
+/// `target`: one is only ever left by a crash, as no backup of this build writes it.
+fn remove_legacy_staging(target: &Path) -> io::Result<()> {
+    let mut legacy = target.as_os_str().to_owned();
+    legacy.push(STAGING_SUFFIX);
+    match fs::remove_file(PathBuf::from(legacy)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -581,6 +635,99 @@ mod tests {
             "header\n/dev/sda1 1 2 -3 20% /\n",
         ] {
             assert_eq!(parse_df_available(output), None, "{output:?}");
+        }
+    }
+
+    /// Space enough for any backup.
+    #[derive(Debug)]
+    struct Plenty;
+
+    impl FreeSpace for Plenty {
+        fn available_bytes(&self, _dir: &Path) -> io::Result<u64> {
+            Ok(u64::MAX)
+        }
+    }
+
+    fn staging_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn concurrent_backups_stage_apart_and_publish_only_private_complete_copies() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use polyzing_core::clock::UtcMillis;
+        use polyzing_testkit::clock::ManualClock;
+        use polyzing_testkit::tempdir::TempDir;
+
+        use crate::store::SqliteStore;
+
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(UtcMillis::from_millis(1_764_000_000_000)));
+        let store = SqliteStore::open(&dir.path().join("db.sqlite"), clock)
+            .await
+            .unwrap();
+        let first = Maintenance::spawn(store.path(), Arc::new(Plenty)).unwrap();
+        let second = Maintenance::spawn(store.path(), Arc::new(Plenty)).unwrap();
+        for round in 0..20 {
+            let target = dir.path().join(format!("same-{round}.db"));
+            let (a, b) = tokio::join!(first.backup(&target), second.backup(&target));
+            let (won, lost) = match (a, b) {
+                (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+                (a, b) => {
+                    assert!(
+                        a.is_ok() != b.is_ok(),
+                        "round {round}: exactly one wins: {a:?} {b:?}"
+                    );
+                    continue;
+                }
+            };
+            assert!(
+                matches!(lost, BackupError::TargetExists(ref path) if *path == target),
+                "{lost:?}"
+            );
+            let published = fs::metadata(&won.path).unwrap();
+            assert_eq!(published.len(), won.bytes);
+            assert_eq!(published.permissions().mode() & 0o777, 0o600);
+            let mut header = [0_u8; 16];
+            File::open(&won.path)
+                .unwrap()
+                .read_exact(&mut header)
+                .unwrap();
+            assert_eq!(&header, b"SQLite format 3\0");
+            assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+        }
+        first.close().await;
+        second.close().await;
+        store.close().await.unwrap();
+    }
+
+    #[test]
+    fn every_staging_file_is_its_own_and_names_its_writer() {
+        let target = Path::new("/backups/polyzing-20261201T033000.000Z.db");
+        let (a, b) = (staging_path(target), staging_path(target));
+        assert_ne!(a, b);
+        for path in [&a, &b] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(
+                staging_owner(name),
+                Some(("polyzing-20261201T033000.000Z.db", std::process::id()))
+            );
+        }
+        for other in [
+            "polyzing-20261201T033000.000Z.db",
+            "polyzing-20261201T033000.000Z.db.partial",
+            "x.db.12.partial",
+            "x.db.-1.partial",
+            "x.db.12-.partial",
+            "x.db.a-1.partial",
+            ".12-1.partial",
+        ] {
+            assert_eq!(staging_owner(other), None, "{other}");
         }
     }
 
