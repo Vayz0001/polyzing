@@ -1,0 +1,52 @@
+{#- The destinations list (U22): kind, class, status, auto_route, digest cadence and quiet schedule,
+    and the ops destination that system alerts also go to. Forms post with htmx and the session's
+    CSRF token in X-CSRF-Token; the answer is this page again, of which #main is swapped in. Names
+    are the owner's and escaped by default; no filter turns that off. No config is shown here. -#}
+{%- extends "base.html" -%}
+{%- block title %}Destinations · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<h1>Destinations</h1>
+<p><a href="/destinations/new">New Discord webhook</a> · <a href="/destinations/new?kind=webhook">New webhook</a></p>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+{%- if rows.is_empty() %}
+<p>No destinations yet. Alerts show in the inbox; add a Discord webhook or a webhook to send them on.</p>
+{%- else %}
+<table class="destinations">
+  <thead>
+    <tr><th scope="col">Destination</th><th scope="col">Kind</th><th scope="col">Class</th><th scope="col">Status</th><th scope="col">New rules route here</th><th scope="col">Digest every</th><th scope="col">Quiet hours</th></tr>
+  </thead>
+  <tbody>
+  {%- for row in rows %}
+    <tr>
+      <th scope="row"><a href="/destinations/{{ row.id }}">{{ row.name }}</a>{% if row.is_ops %} <small>(ops)</small>{% endif %}</th>
+      <td>{{ row.kind }}</td>
+      <td>{{ row.class }}</td>
+      <td>{{ row.status }}{% if let Some(reason) = row.status_reason %}<br><small>{{ reason }}</small>{% endif %}</td>
+      <td>{% if row.auto_route %}yes{% else %}no{% endif %}</td>
+      <td>{{ row.digest }}</td>
+      <td>{{ row.quiet }}</td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endif %}
+<h2>Ops destination</h2>
+<form method="post" action="/destinations" hx-post="/destinations" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  <label for="ops-destination">System alerts (a failing destination, a stalled source) show in the inbox banner, and also go to</label>
+  <select id="ops-destination" name="ops_destination">
+    <option value=""{% if ops.is_empty() %} selected{% endif %}>nowhere else</option>
+    {%- for choice in choices %}
+    <option value="{{ choice.id }}"{% if choice.id == ops %} selected{% endif %}>{{ choice.name }}</option>
+    {%- endfor %}
+  </select>
+  <button type="submit">Save</button>
+</form>
+</div>
+{%- endblock %}
