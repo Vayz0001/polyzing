@@ -1,21 +1,21 @@
-//! \`/v1/destinations\`: create, list, get, change and delete through the \`DestinationKindOps\` of
-//! each kind, verify, and replay of \`skipped(destination_changed)\` rows (A §7.1, §8.1).
+//! `/v1/destinations`: create, list, get, change and delete through the `DestinationKindOps` of
+//! each kind, verify, and replay of `skipped(destination_changed)` rows (A §7.1, §8.1).
 //!
-//! Every endpoint needs \`destinations:manage\`. A destination's config is the kind's: create and a
-//! config change hand it to the kind's \`prepare\`, which checks and seals it for the destination's
-//! id (minted here, never taken from the request), and reads show the kind's \`public_config\`,
+//! Every endpoint needs `destinations:manage`. A destination's config is the kind's: create and a
+//! config change hand it to the kind's `prepare`, which checks and seals it for the destination's
+//! id (minted here, never taken from the request), and reads show the kind's `public_config`,
 //! secrets masked. A secret the kind makes, such as a webhook's signing secret, is shown once as
-//! \`secret\` in the answer that made it, with \`Cache-Control: no-store\`; nothing else ever shows
+//! `secret` in the answer that made it, with `Cache-Control: no-store`; nothing else ever shows
 //! one. A kind this process does not build answers 501 naming the unit that builds it; a read
-//! shows such a destination with \`config: null\` and says why in \`config_error\`.
+//! shows such a destination with `config: null` and says why in `config_error`.
 //!
-//! A change holds the destination's lock (\`destinations_webhook::lock_destination\`, shared with
-//! the secret rotation) across the read, the kind's \`prepare\` and the write, so two changes never
-//! seal from one read. \`status\` (\`active\` or \`disabled\`) changes in a PATCH of its own;
-//! \`suspended\` is the plan's. Webhooks stay Machine-class until their Human body presets (U49),
+//! A change holds the destination's lock (`destinations_webhook::lock_destination`, shared with
+//! the secret rotation) across the read, the kind's `prepare` and the write, so two changes never
+//! seal from one read. `status` (`active` or `disabled`) changes in a PATCH of its own;
+//! `suspended` is the plan's. Webhooks stay Machine-class until their Human body presets (U49),
 //! and quiet-hours schedules are refused until U23 builds them. Changes answer with the
 //! destination and how activation went. Replay re-queues the destination's
-//! \`skipped(destination_changed)\` rows for its current config, while it is active.
+//! `skipped(destination_changed)` rows for its current config, while it is active.
 
 use std::convert::Infallible;
 use std::num::NonZeroU32;
@@ -70,13 +70,13 @@ const MAX_DIGEST_EVERY: Duration = Duration::from_secs(24 * 3_600);
 const MAX_DIGEST_ITEMS: u32 = 100;
 
 /// This module's routes:
-/// - \`GET /v1/destinations\`
-/// - \`POST /v1/destinations\`
-/// - \`GET /v1/destinations/{id}\`
-/// - \`PATCH /v1/destinations/{id}\`
-/// - \`DELETE /v1/destinations/{id}\`
-/// - \`POST /v1/destinations/{id}/verify\`
-/// - \`POST /v1/destinations/{id}/replay\`
+/// - `GET /v1/destinations`
+/// - `POST /v1/destinations`
+/// - `GET /v1/destinations/{id}`
+/// - `PATCH /v1/destinations/{id}`
+/// - `DELETE /v1/destinations/{id}`
+/// - `POST /v1/destinations/{id}/verify`
+/// - `POST /v1/destinations/{id}/replay`
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
     Router::new()
         .route("/v1/destinations", get(list::<S>).post(create::<S>))
@@ -88,7 +88,7 @@ pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
         .route("/v1/destinations/{id}/replay", post(replay::<S>))
 }
 
-/// \`GET /v1/destinations\`: \`{"destinations": [...]}\`, oldest first.
+/// `GET /v1/destinations`: `{"destinations": [...]}`, oldest first.
 async fn list<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -> Reply {
     allow(&principal, ApiScope::DestinationsManage)?;
     let tenant = principal.tenant();
@@ -100,7 +100,7 @@ async fn list<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -
     Ok(Json(json!({ "destinations": destinations })).into_response())
 }
 
-/// \`GET /v1/destinations/{id}\`.
+/// `GET /v1/destinations/{id}`.
 async fn show<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -117,7 +117,7 @@ async fn show<S: WebStore>(
     .into_response())
 }
 
-/// \`POST /v1/destinations\`: 201 with the destination, active, and the secret the kind made.
+/// `POST /v1/destinations`: 201 with the destination, active, and the secret the kind made.
 async fn create<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -215,7 +215,7 @@ impl Change {
     }
 }
 
-/// \`PATCH /v1/destinations/{id}\`: a member left out keeps its value; \`null\` resets the digest
+/// `PATCH /v1/destinations/{id}`: a member left out keeps its value; `null` resets the digest
 /// cadence and size to their defaults and clears the default format and quiet schedule.
 async fn update<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
@@ -270,7 +270,7 @@ async fn update<S: WebStore>(
     Ok(revealing(StatusCode::OK, body, reveal.as_ref()))
 }
 
-/// Turns \`current\` on or off, unless the plan suspended it.
+/// Turns `current` on or off, unless the plan suspended it.
 async fn set_status<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
@@ -293,7 +293,7 @@ async fn set_status<S: WebStore>(
         .map_err(store_error)
 }
 
-/// Applies \`change\` to \`current\` while \`held\`: the kind seals a new config from the stored one,
+/// Applies `change` to `current` while `held`: the kind seals a new config from the stored one,
 /// and the write releases the lock once the store has answered. Returns the saved revision and
 /// the secret the kind made, if it made one.
 async fn changed<S: WebStore>(
@@ -348,7 +348,7 @@ async fn changed<S: WebStore>(
     Ok((revision, reveal))
 }
 
-/// The kind's new sealed config for \`current\` from the \`config\` a PATCH sent.
+/// The kind's new sealed config for `current` from the `config` a PATCH sent.
 async fn prepare_change<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
@@ -363,10 +363,10 @@ async fn prepare_change<S: WebStore>(
         .map_err(|error| config_refused(error, Exists::Yes))
 }
 
-/// Writes \`patch\` to \`tenant\`'s \`destination\` in a task of its own that releases \`held\` once
+/// Writes `patch` to `tenant`'s `destination` in a task of its own that releases `held` once
 /// the store has answered. The writer commits a queued job whether or not anyone still awaits it,
 /// so the lock must outlive a request dropped mid-write: otherwise the next change would read the
-/// config this write is about to replace. The rotation (\`destinations_webhook\`) writes the same
+/// config this write is about to replace. The rotation (`destinations_webhook`) writes the same
 /// way.
 async fn write_under<S: DestinationStore + 'static>(
     store: Arc<S>,
@@ -389,7 +389,7 @@ async fn write_under<S: DestinationStore + 'static>(
         .map_err(store_error)
 }
 
-/// \`DELETE /v1/destinations/{id}\`: 204. Its delivery log stays; its queued rows are skipped.
+/// `DELETE /v1/destinations/{id}`: 204. Its delivery log stays; its queued rows are skipped.
 async fn remove<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -408,7 +408,7 @@ async fn remove<S: WebStore>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// \`POST /v1/destinations/{id}/verify\`: the kind sends a test message, \`{"verified", "detail"}\`.
+/// `POST /v1/destinations/{id}/verify`: the kind sends a test message, `{"verified", "detail"}`.
 async fn verify<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -427,7 +427,7 @@ async fn verify<S: WebStore>(
     Ok(Json(body).into_response())
 }
 
-/// \`POST /v1/destinations/{id}/replay\`: \`{"requeued": n}\`, the \`skipped(destination_changed)\`
+/// `POST /v1/destinations/{id}/replay`: `{"requeued": n}`, the `skipped(destination_changed)`
 /// rows queued again for the current config.
 async fn replay<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
@@ -450,7 +450,7 @@ async fn replay<S: WebStore>(
     Ok(Json(json!({ "requeued": requeued })).into_response())
 }
 
-/// The tenant's destination \`id\`, or 404.
+/// The tenant's destination `id`, or 404.
 async fn stored<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
@@ -463,7 +463,7 @@ async fn stored<S: WebStore>(
         .ok_or_else(not_found)
 }
 
-/// \`body\` with \`code\`; with the secret the kind made, shown this once and never cached.
+/// `body` with `code`; with the secret the kind made, shown this once and never cached.
 fn revealing(code: StatusCode, body: Value, reveal: Option<&SecretString>) -> Response {
     match reveal {
         Some(secret) => {
@@ -505,7 +505,7 @@ fn check_class(
     Ok(())
 }
 
-/// Refuses \`style\` and \`fields\` in the default format of a Machine-class destination, whose
+/// Refuses `style` and `fields` in the default format of a Machine-class destination, whose
 /// payloads always carry the full facts (A §7.5, §7.9).
 fn check_format(
     class: DestinationClass,
@@ -529,9 +529,9 @@ enum Exists {
     Yes,
 }
 
-/// A config the kind refused. For an existing destination, a refused \`rotate_secret\` conflicts
+/// A config the kind refused. For an existing destination, a refused `rotate_secret` conflicts
 /// with the stored config (a rotation still in its overlap) and is 409; every other problem is
-/// \`/validation\` under \`/config\`.
+/// `/validation` under `/config`.
 fn config_refused(error: PrepareError, exists: Exists) -> ApiError {
     match error {
         PrepareError::Unavailable(detail) => Problem::Unavailable { retry_after: None }
@@ -558,8 +558,8 @@ fn config_refused(error: PrepareError, exists: Exists) -> ApiError {
     }
 }
 
-/// \`destination\` as the API shows it: its config as the kind shows it, secrets masked, or
-/// \`null\` with \`config_error\` saying why (\`kind_unavailable\`, \`unreadable\`).
+/// `destination` as the API shows it: its config as the kind shows it, secrets masked, or
+/// `null` with `config_error` saying why (`kind_unavailable`, `unreadable`).
 fn destination_json(
     kinds: &KindOpsRegistry,
     tenant: TenantId,
@@ -599,7 +599,7 @@ fn destination_json(
 }
 
 /// A digest cadence as the API writes it: whole seconds in the largest unit that divides them,
-/// such as \`1h\` or \`90m\`, so it reads back as the same cadence.
+/// such as `1h` or `90m`, so it reads back as the same cadence.
 fn duration_text(every: Duration) -> String {
     let seconds = every.as_secs();
     let (amount, unit) = [(86_400, 'd'), (3_600, 'h'), (60, 'm')]
@@ -611,9 +611,9 @@ fn duration_text(every: Duration) -> String {
 
 // --- Request members -------------------------------------------------------------------------------
 
-/// A JSON object body read member by member, keeping an absent member apart from \`null\` (which a
-/// PATCH uses to clear a value), and collecting a [\`FieldError\`] for every member at fault so
-/// one \`/validation\` names them all. Members left unread are unknown fields.
+/// A JSON object body read member by member, keeping an absent member apart from `null` (which a
+/// PATCH uses to clear a value), and collecting a [`FieldError`] for every member at fault so
+/// one `/validation` names them all. Members left unread are unknown fields.
 pub(super) struct Members {
     fields: Map<String, Value>,
     errors: Vec<FieldError>,
@@ -631,8 +631,8 @@ impl Members {
         }
     }
 
-    /// The member \`name\`: \`None\` when absent, \`Some(None)\` when \`null\`, and \`None\` once a
-    /// problem is recorded too, which [\`Members::finish\`] reports.
+    /// The member `name`: `None` when absent, `Some(None)` when `null`, and `None` once a
+    /// problem is recorded too, which [`Members::finish`] reports.
     fn take<T>(
         &mut self,
         name: &str,
@@ -654,7 +654,7 @@ impl Members {
         }
     }
 
-    /// The member \`name\`, which must be present and not \`null\`.
+    /// The member `name`, which must be present and not `null`.
     pub(super) fn required<T>(
         &mut self,
         name: &str,
@@ -675,7 +675,7 @@ impl Members {
         }
     }
 
-    /// The member \`name\`, which may be left out but is never \`null\`.
+    /// The member `name`, which may be left out but is never `null`.
     pub(super) fn optional<T>(
         &mut self,
         name: &str,
@@ -690,7 +690,7 @@ impl Members {
         }
     }
 
-    /// The member \`name\` of a change: \`None\` when left out, \`Some(None)\` when \`null\` (clear it).
+    /// The member `name` of a change: `None` when left out, `Some(None)` when `null` (clear it).
     pub(super) fn clearable<T>(
         &mut self,
         name: &str,
@@ -706,11 +706,11 @@ impl Members {
         });
     }
 
-    /// Ends the read with \`value\`, built from the members read.
+    /// Ends the read with `value`, built from the members read.
     ///
     /// # Errors
     ///
-    /// \`/validation\` naming every problem recorded and every member left unread.
+    /// `/validation` naming every problem recorded and every member left unread.
     pub(super) fn finish<T>(mut self, value: Option<T>) -> Result<T, ApiError> {
         let unknown: Vec<String> = self.fields.keys().cloned().collect();
         for name in unknown {
@@ -724,7 +724,7 @@ impl Members {
     }
 }
 
-/// \`value\` read as a \`T\`, with the pointer of its first problem relative to the member.
+/// `value` read as a `T`, with the pointer of its first problem relative to the member.
 pub(super) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, FieldError> {
     parse_json(&value).map_err(|error| FieldError {
         pointer: error.pointer,
@@ -741,7 +741,7 @@ fn member_error(detail: impl Into<String>) -> FieldError {
 }
 
 /// Refuses a quiet-hours schedule: schedules are built by U23, and quiet hours cannot be
-/// evaluated until they are. \`null\` (none) is accepted where a member may be cleared.
+/// evaluated until they are. `null` (none) is accepted where a member may be cleared.
 pub(super) fn quiet_schedule_refused(_: Value) -> Result<Infallible, FieldError> {
     Err(member_error(
         "quiet-hours schedules are not built yet (U23); leave this out",
@@ -758,13 +758,13 @@ struct MentionsIn {
     users: Vec<MentionId>,
 }
 
-/// The member \`mentions\`: \`{"roles": [...], "users": [...]}\`, at most 25 distinct ids each.
+/// The member `mentions`: `{"roles": [...], "users": [...]}`, at most 25 distinct ids each.
 fn allowed_mentions(value: Value) -> Result<AllowedMentions, FieldError> {
     let lists: MentionsIn = typed(value)?;
     AllowedMentions::new(lists.roles, lists.users).map_err(|error| member_error(error.to_string()))
 }
 
-/// The member \`digest_every\`: a duration such as \`1h\`, from 5 minutes to 24 hours.
+/// The member `digest_every`: a duration such as `1h`, from 5 minutes to 24 hours.
 fn digest_every(value: Value) -> Result<Duration, FieldError> {
     let every = typed::<RuleDuration>(value)?.as_duration();
     if (MIN_DIGEST_EVERY..=MAX_DIGEST_EVERY).contains(&every) {
@@ -774,7 +774,7 @@ fn digest_every(value: Value) -> Result<Duration, FieldError> {
     }
 }
 
-/// The member \`digest_max_items\`: 1 to [\`MAX_DIGEST_ITEMS\`].
+/// The member `digest_max_items`: 1 to [`MAX_DIGEST_ITEMS`].
 fn digest_max_items(value: Value) -> Result<NonZeroU32, FieldError> {
     let items = typed::<u32>(value)?;
     NonZeroU32::new(items)
@@ -782,7 +782,7 @@ fn digest_max_items(value: Value) -> Result<NonZeroU32, FieldError> {
         .ok_or_else(|| member_error(format!("outside 1 to {MAX_DIGEST_ITEMS}")))
 }
 
-/// The member \`status\`: \`active\` or \`disabled\`; the plan sets \`suspended\`.
+/// The member `status`: `active` or `disabled`; the plan sets `suspended`.
 fn status_in(value: Value) -> Result<DestinationStatus, FieldError> {
     match typed::<DestinationStatus>(value)? {
         DestinationStatus::Suspended => Err(member_error(

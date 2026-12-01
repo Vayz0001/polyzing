@@ -1,8 +1,8 @@
-//! \`/v1/tenant\`: the ops destination and the default quiet schedule (A §8.1; session Owner only).
+//! `/v1/tenant`: the ops destination and the default quiet schedule (A §8.1; session Owner only).
 //!
 //! The ops destination is where system alerts go besides the inbox banner (A §7.3); it must be
-//! one of the tenant's destinations, and \`null\` clears it. The default quiet schedule is refused
-//! until U23 builds schedules, except \`null\`. A change answers with the settings and how
+//! one of the tenant's destinations, and `null` clears it. The default quiet schedule is refused
+//! until U23 builds schedules, except `null`. A change answers with the settings and how
 //! activation went.
 
 use axum::body::Bytes;
@@ -22,13 +22,13 @@ use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 
 /// This module's routes:
-/// - \`GET /v1/tenant\`
-/// - \`PATCH /v1/tenant\`
+/// - `GET /v1/tenant`
+/// - `PATCH /v1/tenant`
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
     Router::new().route("/v1/tenant", get(show::<S>).patch(update::<S>))
 }
 
-/// \`GET /v1/tenant\`.
+/// `GET /v1/tenant`.
 async fn show<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -> Reply {
     owner_only(&principal)?;
     let settings = ctx
@@ -39,7 +39,7 @@ async fn show<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -
     Ok(Json(settings_json(&settings)).into_response())
 }
 
-/// \`PATCH /v1/tenant\`: a member left out keeps its value, \`null\` clears it.
+/// `PATCH /v1/tenant`: a member left out keeps its value, `null` clears it.
 async fn update<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,

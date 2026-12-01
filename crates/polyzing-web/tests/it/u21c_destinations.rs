@@ -1,7 +1,7 @@
-//! U21c: \`/v1/destinations\` and \`/v1/tenant\` through the real router and layers, over a real
+//! U21c: `/v1/destinations` and `/v1/tenant` through the real router and layers, over a real
 //! SQLite store, with API keys and an Owner session for credentials.
 //!
-//! The webhook kind here is a fake that checks a small config (\`url\`, \`rotate_secret\`), seals it
+//! The webhook kind here is a fake that checks a small config (`url`, `rotate_secret`), seals it
 //! as JSON bound to its tenant and destination, and records what it is asked; the real kind is
 //! tested in polyzing-delivery. No other kind is built, so Discord kinds answer 501.
 
@@ -72,7 +72,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 // --- The webhook kind --------------------------------------------------------------------------
 
-/// One \`prepare\` call: tenant, destination id, the config sent, and the stored sealed config.
+/// One `prepare` call: tenant, destination id, the config sent, and the stored sealed config.
 type Call = (TenantId, DestinationId, Value, Option<Vec<u8>>);
 
 /// What the fake kind seals: its config bound to a tenant and destination.
@@ -91,8 +91,8 @@ impl Sealed {
     }
 }
 
-/// A webhook kind that records every call; a test can hold the next \`prepare\`, refuse
-/// rotations as one in progress, and choose what \`verify\` reports.
+/// A webhook kind that records every call; a test can hold the next `prepare`, refuse
+/// rotations as one in progress, and choose what `verify` reports.
 struct FakeKind {
     calls: watch::Sender<Vec<Call>>,
     hold: Mutex<Option<Arc<Gate>>>,
@@ -143,13 +143,13 @@ fn problem(pointer: &str, detail: &str) -> PrepareError {
     }])
 }
 
-/// The secret the fake kind's \`n\`th call makes.
+/// The secret the fake kind's `n`th call makes.
 fn secret(n: usize) -> String {
     format!("whsec_fake-secret-{n}")
 }
 
 impl FakeKind {
-    /// The fake's config check: \`url\` (https) and \`rotate_secret\` (true, for a change only).
+    /// The fake's config check: `url` (https) and `rotate_secret` (true, for a change only).
     fn check(
         &self,
         tenant: TenantId,
@@ -312,7 +312,7 @@ struct Harness {
     tenant: TenantId,
     other: TenantId,
     master: MasterKey,
-    /// A key of \`tenant\` with \`destinations:manage\`.
+    /// A key of `tenant` with `destinations:manage`.
     key: String,
     _dir: TempDir,
 }
@@ -331,7 +331,7 @@ struct Browser {
     csrf: String,
 }
 
-/// An answer: status, \`Cache-Control\`, body as text and as JSON (\`Null\` when empty).
+/// An answer: status, `Cache-Control`, body as text and as JSON (`Null` when empty).
 #[derive(Debug)]
 struct Reply {
     status: StatusCode,
@@ -398,7 +398,7 @@ async fn harness_with(limits: Limits) -> TestResult<Harness> {
 }
 
 impl Harness {
-    /// A new key of \`tenant\` with \`scopes\`, as its text.
+    /// A new key of `tenant` with `scopes`, as its text.
     async fn key_for(&self, tenant: TenantId, scopes: &[ApiScope]) -> TestResult<String> {
         let key = ApiKey::generate()?;
         let scopes: ApiScopes = scopes.iter().copied().collect();
@@ -430,7 +430,7 @@ impl Harness {
         })
     }
 
-    /// A destination of \`tenant\` of \`kind\`, stored directly with the fake kind's sealed config.
+    /// A destination of `tenant` of `kind`, stored directly with the fake kind's sealed config.
     async fn stored_destination(
         &self,
         tenant: TenantId,
@@ -479,12 +479,12 @@ impl Harness {
         send_to(self.app.clone(), method, path.to_owned(), body, auth).await
     }
 
-    /// A request with the harness's \`destinations:manage\` key.
+    /// A request with the harness's `destinations:manage` key.
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> TestResult<Reply> {
         self.send(method, path, body, Auth::Key(&self.key)).await
     }
 
-    /// \`POST /v1/destinations\` of a webhook named \`name\` at \`URL_A\`, which must succeed.
+    /// `POST /v1/destinations` of a webhook named `name` at `URL_A`, which must succeed.
     async fn create(&self, name: &str) -> TestResult<Reply> {
         let body = json!({ "kind": "webhook", "name": name, "config": { "url": URL_A } });
         let reply = self
@@ -502,7 +502,7 @@ impl Harness {
             .ok_or("gone")?)
     }
 
-    /// Commits a firing whose delivery row goes to \`destination\` at \`generation\`.
+    /// Commits a firing whose delivery row goes to `destination` at `generation`.
     async fn commit_row(
         &self,
         destination: DestinationId,
@@ -557,8 +557,8 @@ impl Harness {
         Ok((alert, id))
     }
 
-    /// Does what an actor does with \`destination\`'s due rows after its config moved to
-    /// \`current\`: claims them and skips each as \`destination_changed\`.
+    /// Does what an actor does with `destination`'s due rows after its config moved to
+    /// `current`: claims them and skips each as `destination_changed`.
     async fn skip_changed(&self, destination: DestinationId, current: u64) -> TestResult<usize> {
         let now = self.clock.now();
         let token = ClaimToken::new(now);
@@ -600,7 +600,7 @@ impl Harness {
     }
 }
 
-/// A request to \`app\`, owning what it needs so a test can spawn it.
+/// A request to `app`, owning what it needs so a test can spawn it.
 async fn send_to(
     app: Router,
     method: Method,
@@ -656,7 +656,7 @@ fn id_of(reply: &Reply) -> TestResult<DestinationId> {
     Ok(reply.json["id"].as_str().ok_or("no id")?.parse()?)
 }
 
-/// The pointers of a \`/validation\` answer.
+/// The pointers of a `/validation` answer.
 fn pointers(reply: &Reply) -> Vec<String> {
     reply.json["errors"]
         .as_array()
