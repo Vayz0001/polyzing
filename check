@@ -84,11 +84,10 @@ if [ -n "$bypasses" ]; then
 fi
 
 # A real YAML parse: line-by-line greps let an invalid scalar through once.
-# The Rust workspace has no YAML parser, so PyYAML does it. Set YAML_CHECK_ROOT to point at a scratch tree.
+# The Rust workspace has no YAML parser, so PyYAML does it.
 step "docs YAML parses (openapi.yaml and docs/openapi)"
-yaml_root="${YAML_CHECK_ROOT:-.}"
-[ -f "$yaml_root/docs/openapi.yaml" ] || { echo "missing $yaml_root/docs/openapi.yaml"; exit 1; }
-find "$yaml_root/docs/openapi.yaml" "$yaml_root/docs/openapi" -type f \( -name '*.yaml' -o -name '*.yml' \) -print0 |
+[ -f docs/openapi.yaml ] || { echo "missing docs/openapi.yaml"; exit 1; }
+find docs/openapi.yaml docs/openapi -type f \( -name '*.yaml' -o -name '*.yml' \) -print0 |
   xargs -0 python3 -c '
 import sys, yaml
 bad = 0
