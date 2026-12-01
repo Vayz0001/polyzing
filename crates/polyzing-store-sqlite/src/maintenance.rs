@@ -11,11 +11,13 @@
 //! oneshot. Timing is the caller's, through its `Clock`.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -370,9 +372,12 @@ impl Maintenance {
 
     /// Writes a consistent copy of the database to `target` with `VACUUM INTO`, after checking
     /// that `target`'s file system has [`backup_space_needed`] bytes free. The copy is written
-    /// next to `target` as `<target>.partial` (a stale one is replaced), synced, then hard-linked as
-    /// `target`, which never replaces a file there, so `target` only ever holds a complete backup.
-    /// The writer keeps committing meanwhile.
+    /// next to `target` into a staging file of its own (`<target>.<pid>-<n>.partial`, created
+    /// exclusively, mode 0600), synced, then hard-linked as `target`, which never replaces a file
+    /// there, so `target` only ever holds a complete backup. Every backup holds the exclusive
+    /// lock on [`BACKUP_LOCK_FILE`] in `target`'s directory throughout, waiting for one that
+    /// holds it, and deletes the staging files a crash left there first. The writer keeps
+    /// committing meanwhile.
     ///
     /// # Errors
     ///
@@ -453,13 +458,17 @@ fn checkpoint(conn: &Connection) -> rusqlite::Result<Checkpoint> {
 }
 
 fn backup(conn: &Connection, space: &dyn FreeSpace, target: &Path) -> Result<Backup, BackupError> {
-    if exists(target)? {
-        return Err(BackupError::TargetExists(target.to_owned()));
-    }
     let dir = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
+    // Held until this returns: no other backup to `dir` runs meanwhile, so every staging file
+    // there was left by a crash, and the publication below cannot race.
+    let _lock = lock_backup_dir(dir)?;
+    remove_staging(dir, target)?;
+    if exists(target)? {
+        return Err(BackupError::TargetExists(target.to_owned()));
+    }
     let needed = backup_space_needed(database_bytes(conn)?);
     let available = space
         .available_bytes(dir)
@@ -467,13 +476,12 @@ fn backup(conn: &Connection, space: &dyn FreeSpace, target: &Path) -> Result<Bac
     if available < needed {
         return Err(BackupError::InsufficientSpace { needed, available });
     }
-    let mut partial = target.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    if exists(&partial)? {
-        fs::remove_file(&partial)?;
-    }
+    let partial = create_staging(target)?;
+    // Other backups' read transactions contend briefly for the WAL's read marks; a backup waits
+    // for them rather than failing as a checkpoint would.
+    conn.busy_timeout(pragmas::BUSY_TIMEOUT)?;
     let written = write_copy(conn, &partial, target, dir);
+    let restored = conn.busy_timeout(Duration::ZERO);
     if written.is_err()
         && let Err(error) = fs::remove_file(&partial)
         && error.kind() != io::ErrorKind::NotFound
@@ -481,6 +489,7 @@ fn backup(conn: &Connection, space: &dyn FreeSpace, target: &Path) -> Result<Bac
         tracing::warn!(%error, path = %partial.display(), "removing a failed backup");
     }
     written?;
+    restored?;
     Ok(Backup {
         path: target.to_owned(),
         bytes: fs::metadata(target)?.len(),
@@ -499,7 +508,9 @@ fn write_copy(
         io::Error::new(io::ErrorKind::InvalidInput, "the backup path is not UTF-8")
     })?;
     conn.execute("VACUUM INTO ?1", [into])?;
-    File::open(partial)?.sync_all()?;
+    let copy = File::open(partial)?;
+    copy.set_permissions(Permissions::from_mode(0o600))?;
+    copy.sync_all()?;
     publish(partial, target)?;
     File::open(dir)?.sync_all()?;
     Ok(())
@@ -507,12 +518,12 @@ fn write_copy(
 
 /// Makes `partial` the backup at `target` without ever replacing what is there: a hard link
 /// fails atomically when `target` exists, unlike a rename. On a file system without hard links
-/// it checks again and renames, so a file created at `target` in between would be replaced.
+/// it checks again and renames; the backup lock keeps every other backup out meanwhile.
 fn publish(partial: &Path, target: &Path) -> Result<(), BackupError> {
     match fs::hard_link(partial, target) {
         Ok(()) => {
-            // The backup is published; a partial copy left behind is only clutter, replaced by
-            // the next backup to this target.
+            // The backup is published; a staging file left behind is only clutter, which the
+            // next backup to this directory deletes.
             if let Err(error) = fs::remove_file(partial) {
                 tracing::warn!(%error, path = %partial.display(), "removing a published backup's partial copy");
             }
@@ -534,6 +545,116 @@ fn publish(partial: &Path, target: &Path) -> Result<(), BackupError> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// The lock file in a backup directory: every backup to the directory holds an exclusive lock
+/// on it from start to publish.
+pub const BACKUP_LOCK_FILE: &str = ".lock";
+
+/// The suffix of every staging file.
+const STAGING_SUFFIX: &str = ".partial";
+
+/// Numbers this process's staging files.
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// How many staging names a backup tries before giving up.
+const STAGING_TRIES: usize = 16;
+
+/// Takes the exclusive lock on `dir`'s [`BACKUP_LOCK_FILE`], waiting for a backup that holds
+/// it; dropping the file releases it. The file is created mode 0600 and never deleted.
+fn lock_backup_dir(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(BACKUP_LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Creates an empty staging file for a backup to `target`, mode 0600 and exclusive:
+/// `<target>.<pid>-<n>.partial`, `n` counting this process's staging files. A name already
+/// taken is passed over for the next `n`. VACUUM INTO fills an empty file it finds.
+fn create_staging(target: &Path) -> io::Result<PathBuf> {
+    let mut taken = None;
+    for _ in 0..STAGING_TRIES {
+        let n = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut path = target.as_os_str().to_owned();
+        path.push(format!(".{}-{n}{STAGING_SUFFIX}", std::process::id()));
+        let path = PathBuf::from(path);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(taken.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+}
+
+/// Every PolyZing backup's file name starts with this, then its UTC time.
+pub const BACKUP_PREFIX: &str = "polyzing-";
+
+/// Every PolyZing backup's file name ends with this.
+pub const BACKUP_SUFFIX: &str = ".db";
+
+/// Whether `name` is a PolyZing backup's file name, `polyzing-YYYYMMDDTHHMMSS.mmmZ.db`, as the
+/// backups component names them.
+#[must_use]
+pub fn is_backup_name(name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(BACKUP_PREFIX)
+        .and_then(|rest| rest.strip_suffix(BACKUP_SUFFIX))
+    else {
+        return false;
+    };
+    // YYYYMMDD T HHMMSS . mmm Z
+    stamp.len() == 20
+        && stamp.char_indices().all(|(i, c)| match i {
+            8 => c == 'T',
+            15 => c == '.',
+            19 => c == 'Z',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// Whether `name` is the staging file of a PolyZing backup: `<backup>.<pid>-<n>.partial` with
+/// `<backup>` an [`is_backup_name`].
+fn is_staging_name(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    name.strip_suffix(STAGING_SUFFIX)
+        .and_then(|rest| rest.rsplit_once('.'))
+        .and_then(|(backup, tag)| Some((backup, tag.split_once('-')?)))
+        .is_some_and(|(backup, (pid, n))| is_backup_name(backup) && digits(pid) && digits(n))
+}
+
+/// Deletes the staging files of PolyZing backups in `dir` ([`is_staging_name`]), and
+/// `<target>.partial`, the staging name earlier builds of this unit used. No other `*.partial`
+/// file is touched. The caller holds `dir`'s backup lock, and every backup takes it, so none of
+/// them is being written: each was left by a crash. No released build stages any other way, so
+/// no process of an older build can be writing one without the lock.
+fn remove_staging(dir: &Path, target: &Path) -> io::Result<()> {
+    let legacy = target
+        .file_name()
+        .map(|name| format!("{}{STAGING_SUFFIX}", name.to_string_lossy()));
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (is_staging_name(&name) || legacy.as_deref() == Some(&*name))
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+            tracing::info!(path = %entry.path().display(), "backups: deleted a staging file a crash left");
+        }
+    }
+    Ok(())
 }
 
 /// The database's size as this connection sees it, WAL frames included.
@@ -581,6 +702,177 @@ mod tests {
             "header\n/dev/sda1 1 2 -3 20% /\n",
         ] {
             assert_eq!(parse_df_available(output), None, "{output:?}");
+        }
+    }
+
+    /// Space enough for any backup.
+    #[derive(Debug)]
+    struct Plenty;
+
+    impl FreeSpace for Plenty {
+        fn available_bytes(&self, _dir: &Path) -> io::Result<u64> {
+            Ok(u64::MAX)
+        }
+    }
+
+    fn staging_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn concurrent_backups_stage_apart_and_publish_only_private_complete_copies() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use polyzing_core::clock::UtcMillis;
+        use polyzing_testkit::clock::ManualClock;
+        use polyzing_testkit::tempdir::TempDir;
+
+        use crate::store::SqliteStore;
+
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(UtcMillis::from_millis(1_764_000_000_000)));
+        let store = SqliteStore::open(&dir.path().join("db.sqlite"), clock)
+            .await
+            .unwrap();
+        let first = Maintenance::spawn(store.path(), Arc::new(Plenty)).unwrap();
+        let second = Maintenance::spawn(store.path(), Arc::new(Plenty)).unwrap();
+        for round in 0..20 {
+            let target = dir.path().join(format!("same-{round}.db"));
+            let (a, b) = tokio::join!(first.backup(&target), second.backup(&target));
+            let (won, lost) = match (a, b) {
+                (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+                (a, b) => {
+                    assert!(
+                        a.is_ok() != b.is_ok(),
+                        "round {round}: exactly one wins: {a:?} {b:?}"
+                    );
+                    continue;
+                }
+            };
+            assert!(
+                matches!(lost, BackupError::TargetExists(ref path) if *path == target),
+                "{lost:?}"
+            );
+            let published = fs::metadata(&won.path).unwrap();
+            assert_eq!(published.len(), won.bytes);
+            assert_eq!(published.permissions().mode() & 0o777, 0o600);
+            let mut header = [0_u8; 16];
+            File::open(&won.path)
+                .unwrap()
+                .read_exact(&mut header)
+                .unwrap();
+            assert_eq!(&header, b"SQLite format 3\0");
+            assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+        }
+        first.close().await;
+        second.close().await;
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backups_to_one_directory_wait_for_its_lock_and_clean_leftover_stages_under_it() {
+        use polyzing_core::clock::UtcMillis;
+        use polyzing_testkit::clock::ManualClock;
+        use polyzing_testkit::tempdir::TempDir;
+
+        use crate::store::SqliteStore;
+
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(UtcMillis::from_millis(1_764_000_000_000)));
+        let store = SqliteStore::open(&dir.path().join("db.sqlite"), clock)
+            .await
+            .unwrap();
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        // Left by a crash of another backup, of another target.
+        let leftover = backups.join("polyzing-20261130T033000.000Z.db.4242-7.partial");
+        fs::write(&leftover, b"half a copy").unwrap();
+        // Shaped like staging files, but not PolyZing backups': never touched.
+        for name in [
+            "older.db.4242-7.partial",
+            "notes.partial",
+            "other.db.partial",
+        ] {
+            fs::write(backups.join(name), b"someone else's").unwrap();
+        }
+        let held = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(backups.join(BACKUP_LOCK_FILE))
+            .unwrap();
+        held.lock().unwrap();
+        let first = Maintenance::spawn(store.path(), Arc::new(Plenty)).unwrap();
+        let second = Maintenance::spawn(store.path(), Arc::new(Plenty)).unwrap();
+        let (a, b) = (backups.join("a.db"), backups.join("b.db"));
+        let both = async { tokio::join!(first.backup(&a), second.backup(&b)) };
+        tokio::pin!(both);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut both).await;
+        assert!(early.is_err(), "a backup ran while another held the lock");
+        assert!(leftover.exists(), "cleanup ran without the lock");
+        held.unlock().unwrap();
+        let (a_done, b_done) = both.await;
+        for done in [a_done.unwrap(), b_done.unwrap()] {
+            assert_eq!(fs::metadata(&done.path).unwrap().len(), done.bytes);
+        }
+        assert!(
+            !leftover.exists(),
+            "the leftover stage is cleaned under the lock"
+        );
+        let mut kept = staging_files(&backups);
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "notes.partial",
+                "older.db.4242-7.partial",
+                "other.db.partial"
+            ]
+        );
+        first.close().await;
+        second.close().await;
+        store.close().await.unwrap();
+    }
+
+    #[test]
+    fn a_staging_name_already_taken_is_passed_over() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let backup = "polyzing-20261201T033000.000Z.db";
+        let target = dir.path().join(backup);
+        let next = STAGING_SEQ.load(Ordering::Relaxed);
+        let taken: Vec<PathBuf> = (next..next + 4)
+            .map(|n| {
+                dir.path()
+                    .join(format!("{backup}.{}-{n}.partial", std::process::id()))
+            })
+            .collect();
+        for path in &taken {
+            fs::write(path, b"someone's").unwrap();
+        }
+        let staged = create_staging(&target).unwrap();
+        assert!(!taken.contains(&staged), "{staged:?}");
+        assert_eq!(fs::metadata(&staged).unwrap().len(), 0);
+        for path in &taken {
+            assert_eq!(fs::read(path).unwrap(), b"someone's");
+        }
+        let name = staged.file_name().unwrap().to_str().unwrap();
+        assert!(is_staging_name(name), "{name}");
+        for other in [
+            "polyzing-20261201T033000.000Z.db",
+            "polyzing-20261201T033000.000Z.db.partial",
+            "polyzing-20261201T033000.000Z.db.12.partial",
+            "polyzing-20261201T033000.000Z.db.-1.partial",
+            "polyzing-20261201T033000.000Z.db.12-.partial",
+            "polyzing-20261201T033000.000Z.db.a-1.partial",
+            "polyzing-2026120xT033000.000Z.db.12-1.partial",
+            "x.db.12-1.partial",
+            ".12-1.partial",
+        ] {
+            assert!(!is_staging_name(other), "{other}");
         }
     }
 

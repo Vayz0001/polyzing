@@ -8,7 +8,9 @@
 //! older binary never runs on a newer schema.
 
 use polyzing_core::clock::UtcMillis;
-use rusqlite::{Connection, TransactionBehavior};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 /// One migration file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +143,47 @@ pub fn migrate(
     Ok(done)
 }
 
+/// [`pending`] for a caller holding no lock (`polyzing migrate --check`): the database at `path`
+/// is opened read-only, in whatever journal mode it is (a restored backup is in rollback mode),
+/// and neither the database nor its history table is written or created; a database without
+/// one has every written migration pending. In WAL mode SQLite may create the `-wal` and
+/// `-shm` files, which hold no data of their own, and a read-only directory then fails to open
+/// with SQLite's error. A plain open, never `immutable`, so a writer's commits still in its WAL
+/// are seen, through a symlink too. Blocking.
+///
+/// # Errors
+///
+/// As [`pending`], and any error opening the database.
+pub fn pending_read_only<'m>(
+    path: &Path,
+    migrations: &'m [Migration],
+) -> Result<Vec<&'m Migration>, MigrateError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let has_history: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    let applied = if has_history {
+        applied(&conn)?
+    } else {
+        Vec::new()
+    };
+    verify(&applied, migrations)?;
+    Ok(migrations
+        .iter()
+        .filter(|migration| !migration.is_stub())
+        .filter(|migration| {
+            !applied
+                .iter()
+                .any(|(version, _)| *version == i64::from(migration.version))
+        })
+        .collect())
+}
+
 fn create_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -200,6 +243,86 @@ fn apply(conn: &mut Connection, migration: &Migration, now: UtcMillis) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A database at `path` in `mode` with every migration applied, closed.
+    fn migrated(path: &Path, mode: &str) {
+        let mut conn = Connection::open(path).unwrap();
+        let _: String = conn
+            .pragma_update_and_check(None, "journal_mode", mode, |row| row.get(0))
+            .unwrap();
+        migrate(&mut conn, MIGRATIONS, UtcMillis::from_millis(0)).unwrap();
+        conn.close().unwrap();
+    }
+
+    /// Whether the database at `path` has a migration history table.
+    fn has_history(path: &Path) -> bool {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_read_only_check_never_writes_the_database_in_either_journal_mode() {
+        for mode in ["wal", "delete"] {
+            let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+            let path = dir.path().join("polyzing.db");
+            migrated(&path, mode);
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                pending_read_only(&path, MIGRATIONS).unwrap().is_empty(),
+                "{mode}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_check_of_a_database_without_history_creates_none() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let path = dir.path().join("polyzing.db");
+        let conn = Connection::open(&path).unwrap();
+        let _: String = conn
+            .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+            .unwrap();
+        conn.close().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let pending = pending_read_only(&path, MIGRATIONS).unwrap();
+        let written = MIGRATIONS.iter().filter(|migration| !migration.is_stub());
+        assert_eq!(pending.len(), written.count());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!has_history(&path));
+    }
+
+    #[test]
+    fn a_read_only_check_sees_what_a_live_writer_committed_to_its_wal() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let path = dir.path().join("polyzing.db");
+        migrated(&path, "wal");
+        // A running writer: its WAL holds a commit no checkpoint has copied yet.
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute("DELETE FROM schema_migrations WHERE version = 1", [])
+            .unwrap();
+        // Through a symlink elsewhere too, whose name has no -wal beside it.
+        let elsewhere = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let link = elsewhere.path().join("linked.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for opened in [&path, &link] {
+            let pending: Vec<u32> = pending_read_only(opened, MIGRATIONS)
+                .unwrap()
+                .into_iter()
+                .map(|migration| migration.version)
+                .collect();
+            assert_eq!(pending, [1], "{}", opened.display());
+        }
+        drop(writer);
+    }
 
     #[test]
     fn embedded_migrations_are_numbered_in_order_after_their_files() {
