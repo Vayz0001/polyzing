@@ -16,15 +16,14 @@
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, transition_id};
 use polyzing_core::event::envelope::{Envelope, Finality, SourceKind};
 use polyzing_core::event::fact::{ContentHash, FactKey};
-use polyzing_core::event::kinds::{Edge, RetractReason, SignalEdge, Tag};
-use polyzing_core::ids::{ConditionId, EventId, RuleVersion, SourceId, Wallet};
-use polyzing_core::money::{Usdc, parse_strict};
+use polyzing_core::event::kinds::{Edge, RetractReason, SignalEdge};
+use polyzing_core::ids::{EventId, RuleVersion};
 use polyzing_core::rules::ast::{Label, OnUnknown};
 use polyzing_core::rules::catalog::{TriggerKind, facts};
 use polyzing_core::rules::compile::CompiledRoute;
 use polyzing_core::rules::eval::{eval_where, severity};
 use polyzing_core::rules::firing::Matched;
-use polyzing_core::rules::mute::AlertSubjects;
+use polyzing_core::rules::mute::FactSubjects;
 use polyzing_core::rules::policy::{FiringRow, correction_targets, route_for};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertFinalityChange, AlertMatch, AlertState, NewTransition};
@@ -201,13 +200,13 @@ impl Planner<'_> {
             .map(|rule| rule.rule.labels.as_slice())
             .or_else(|| fired_by.map(|info| info.labels.as_slice()))
             .unwrap_or_default();
-        let subjects = FactSubjects::of(&transition.facts);
+        let facts = FactSubjects::of(&transition.facts);
         let deliveries = self.deliveries(
             alert.tenant,
             kind,
             &targets,
             &transition,
-            &subjects.of_alert(alert, labels, source_kind),
+            &facts.subjects(alert.rule, labels, source_kind),
         );
         self.lookups.record_alert(AlertMatch {
             rule_version: transition.rule_version,
@@ -387,56 +386,6 @@ const fn advances(from: Finality, to: Finality) -> bool {
     matches!((rank(from), rank(to)), (Some(from), Some(to)) if to > from)
 }
 
-/// What mutes can select in an alert, read from its facts (A §6.1): the wallet, market, market
-/// tags, connector source and trade notional it was raised with. A fact that is absent, null or
-/// does not parse selects nothing.
-struct FactSubjects {
-    wallet: Option<Wallet>,
-    market: Option<ConditionId>,
-    tags: Vec<Tag>,
-    source: Option<SourceId>,
-    notional: Option<Usdc>,
-}
-
-impl FactSubjects {
-    fn of(facts: &Map<String, Value>) -> Self {
-        let text = |key: &str| facts.get(key).and_then(Value::as_str);
-        Self {
-            wallet: text("wallet").and_then(|wallet| wallet.parse().ok()),
-            market: text("market").and_then(|market| market.parse().ok()),
-            tags: facts
-                .get("market_tags")
-                .and_then(Value::as_array)
-                .map(|tags| {
-                    tags.iter()
-                        .filter_map(|tag| tag.as_str()?.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            source: text("source").and_then(|source| source.parse().ok()),
-            notional: text("notional_usd").and_then(|notional| parse_strict(notional).ok()),
-        }
-    }
-
-    fn of_alert<'a>(
-        &'a self,
-        alert: &AlertMatch,
-        labels: &'a [Label],
-        source_kind: SourceKind,
-    ) -> AlertSubjects<'a> {
-        AlertSubjects {
-            rule: alert.rule,
-            labels,
-            wallet: self.wallet,
-            market: self.market,
-            tags: &self.tags,
-            source: self.source,
-            source_kind,
-            notional: self.notional,
-        }
-    }
-}
-
 /// The trigger kind an alert's facts were made for, when no version of its rule is known any
 /// more (a rule deleted before a restart): from its fact key, and for detector and tenant events
 /// from the keys its facts carry.
@@ -488,32 +437,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn mute_subjects_come_from_the_alerts_facts() {
-        let facts = serde_json::json!({
-            "wallet": "0x1111111111111111111111111111111111111111",
-            "market": format!("0x{}", "cc".repeat(32)),
-            "market_tags": ["weather", 7, "europe"],
-            "source": null,
-            "notional_usd": "60000.000000",
-        });
-        let subjects = FactSubjects::of(facts.as_object().unwrap());
-        assert_eq!(
-            subjects.wallet,
-            "0x1111111111111111111111111111111111111111".parse().ok()
-        );
-        assert_eq!(subjects.market, Some(ConditionId::from_bytes([0xcc; 32])));
-        let tags: Vec<&str> = subjects.tags.iter().map(Tag::as_str).collect();
-        assert_eq!(tags, ["weather", "europe"]);
-        assert_eq!(subjects.source, None);
-        assert_eq!(subjects.notional, Usdc::from_micros(60_000_000_000));
-        let empty = FactSubjects::of(&Map::new());
-        assert!(empty.wallet.is_none() && empty.market.is_none() && empty.tags.is_empty());
-        let bad = serde_json::json!({"wallet": "not a wallet", "notional_usd": "1e5"});
-        let bad = FactSubjects::of(bad.as_object().unwrap());
-        assert!(bad.wallet.is_none() && bad.notional.is_none());
     }
 
     #[test]

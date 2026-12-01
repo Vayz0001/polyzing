@@ -54,10 +54,9 @@ use polyzing_core::event::envelope::SourceKind;
 use polyzing_core::ids::{
     AlertId, DeliveryId, DestinationId, DigestId, RuleId, RuleVersion, ScheduleId, TenantId,
 };
-use polyzing_core::money::parse_strict;
 use polyzing_core::render::format::{HumanFormat, RenderSpec};
 use polyzing_core::rules::ast::{FormatStyle, Label, RouteQuiet};
-use polyzing_core::rules::mute::{AlertSubjects, MuteSet};
+use polyzing_core::rules::mute::{FactSubjects, MuteSet};
 use polyzing_core::rules::policy::{DEFAULT_DIGEST_EVERY, DigestWindow, Notify, RouteOutcome};
 use polyzing_core::schedule::{QuietBehaviour, QuietWindow, quiet_window};
 use polyzing_core::seams::StopSignal;
@@ -68,7 +67,7 @@ use polyzing_store::rules::{
     DestinationStore, MuteStore, RuleStore, ScheduleStore, StoredDestination, StoredMute,
     StoredRuleVersion, StoredSchedule, TenantSettings, TenantSettingsStore,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::actor::{DeliveryFatal, Wakes};
 
@@ -344,8 +343,9 @@ fn fate(ctx: &FlushCtx<'_>, member: &DigestMember, route: &MemberRoute<'_>) -> A
         return AlertFate::Excluded(RouteOutcome::Skipped);
     }
     let transition = &member.transition;
-    let subjects = FactSubjects::of(&transition.facts);
-    let subjects = subjects.of_member(member, route.labels);
+    let facts = FactSubjects::of(&transition.facts);
+    let source_kind = source_kind_of(member, &facts);
+    let subjects = facts.subjects(transition.rule_id, route.labels, source_kind);
     if let Some(mute) = ctx.mutes.covering(
         &subjects,
         ctx.destination,
@@ -391,60 +391,23 @@ fn quiet_behaviour(
     Some((behaviour, ends_at))
 }
 
-/// What mutes can select in a member, read from its facts: the wallet, market, market tags,
-/// connector source and trade notional it carries. A fact that is absent, null or does not parse
-/// selects nothing.
-struct FactSubjects {
-    wallet: Option<polyzing_core::ids::Wallet>,
-    market: Option<polyzing_core::ids::ConditionId>,
-    tags: Vec<polyzing_core::event::kinds::Tag>,
-    source: Option<polyzing_core::ids::SourceId>,
-    notional: Option<polyzing_core::money::Usdc>,
-}
-
-impl FactSubjects {
-    fn of(facts: &Map<String, Value>) -> Self {
-        let text = |key: &str| facts.get(key).and_then(Value::as_str);
-        Self {
-            wallet: text("wallet").and_then(|wallet| wallet.parse().ok()),
-            market: text("market").and_then(|market| market.parse().ok()),
-            tags: facts
-                .get("market_tags")
-                .and_then(Value::as_array)
-                .map(|tags| {
-                    tags.iter()
-                        .filter_map(|tag| tag.as_str()?.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            source: text("source").and_then(|source| source.parse().ok()),
-            notional: text("notional_usd").and_then(|notional| parse_strict(notional).ok()),
-        }
-    }
-
-    fn of_member<'a>(&'a self, member: &DigestMember, labels: &'a [Label]) -> AlertSubjects<'a> {
-        let key = member.fact_key.as_str();
-        let source_kind = if key.starts_with("leg:") || key.starts_with("pos:") {
-            SourceKind::Chain
-        } else if key.starts_with("sig:") {
-            SourceKind::Clob
-        } else if key.starts_with("mkt:") {
-            SourceKind::Gamma
-        } else if self.source.is_some() {
-            SourceKind::Connector
-        } else {
-            SourceKind::System
-        };
-        AlertSubjects {
-            rule: member.transition.rule_id,
-            labels,
-            wallet: self.wallet,
-            market: self.market,
-            tags: &self.tags,
-            source: self.source,
-            source_kind,
-            notional: self.notional,
-        }
+/// The kind of source a member's fact came from, which `source_kind` mutes select: a trade or
+/// position counts as the chain, a detector edge as the CLOB, a market stage as Gamma, and an
+/// event as its connector when its facts name one, else as PolyZing itself. The engine matches
+/// the envelope's own kind at commit, and a member does not carry it, so a trade leg read from
+/// the Data API or a market stage read from the chain is read differently here.
+fn source_kind_of(member: &DigestMember, facts: &FactSubjects) -> SourceKind {
+    let key = member.fact_key.as_str();
+    if key.starts_with("leg:") || key.starts_with("pos:") {
+        SourceKind::Chain
+    } else if key.starts_with("sig:") {
+        SourceKind::Clob
+    } else if key.starts_with("mkt:") {
+        SourceKind::Gamma
+    } else if facts.source().is_some() {
+        SourceKind::Connector
+    } else {
+        SourceKind::System
     }
 }
 

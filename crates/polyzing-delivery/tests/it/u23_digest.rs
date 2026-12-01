@@ -13,11 +13,11 @@ use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::{
     AlertTransition, TransitionKind, alert_id, delivery_id, transition_id,
 };
-use polyzing_core::event::envelope::Finality;
+use polyzing_core::event::envelope::{Finality, SourceKind};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::ids::{
     AlertId, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion, ScheduleId,
-    TenantId,
+    SourceId, TenantId,
 };
 use polyzing_core::render::format::{HumanAlert, digest_layout};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
@@ -501,6 +501,63 @@ async fn a_wallet_mute_matches_the_members_facts() {
         .unwrap();
     assert_eq!(h.status(&whale).await, DeliveryStatus::Muted(mute));
     assert_eq!(digest_members(&h.claim(chat).await), [other.delivery]);
+}
+
+#[tokio::test]
+async fn a_source_kind_mute_made_after_members_joined_selects_the_kind_they_fired_from() {
+    let h = Harness::open().await;
+    let chat = h.discord("chat").await;
+    let window = DigestWindow::closing(chat, at(3_600));
+    // A connector event's facts name its source; a system event's name none.
+    let mut facts = Map::new();
+    facts.insert("source".to_owned(), SourceId::new(at(0)).to_string().into());
+    let decision = digested(window, DigestCause::Route);
+    let rule = RuleId::new(at(1));
+    let connector = h
+        .fire_with(chat, rule, Severity::Warn, facts, decision)
+        .await;
+    let system = h.fire(chat, window).await;
+    let mute = |kind| MuteBody {
+        subject: MuteSubject::SourceKind(kind),
+        target: MuteTarget::Human,
+        spare_at: Severity::Critical,
+        expires_at: None,
+    };
+    let (muted, _) = h
+        .store
+        .create_mute(h.tenant, &mute(SourceKind::Connector), at(10))
+        .await
+        .unwrap();
+    // Kinds no member came from select nothing.
+    for kind in [
+        SourceKind::Chain,
+        SourceKind::DataApi,
+        SourceKind::Gamma,
+        SourceKind::Clob,
+    ] {
+        h.store
+            .create_mute(h.tenant, &mute(kind), at(10))
+            .await
+            .unwrap();
+    }
+    h.advance_to(at(3_600));
+    let closed = close_window(&h.store, &h.due(chat, window), h.clock.now()).await;
+    assert!(matches!(closed, Ok(Closing::Sent(_))), "{closed:?}");
+    assert_eq!(h.status(&connector).await, DeliveryStatus::Muted(muted));
+    assert_eq!(digest_members(&h.claim(chat).await), [system.delivery]);
+
+    // A system mute made later selects the system event's member of the next window.
+    let next = DigestWindow::closing(chat, at(7_200));
+    let later = h.fire(chat, next).await;
+    let (system_mute, _) = h
+        .store
+        .create_mute(h.tenant, &mute(SourceKind::System), at(3_700))
+        .await
+        .unwrap();
+    h.advance_to(at(7_200));
+    let closed = close_window(&h.store, &h.due(chat, next), h.clock.now()).await;
+    assert_eq!(closed.unwrap(), Closing::Empty);
+    assert_eq!(h.status(&later).await, DeliveryStatus::Muted(system_mute));
 }
 
 #[tokio::test]
