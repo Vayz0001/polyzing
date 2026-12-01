@@ -1,0 +1,138 @@
+{#- The rule editor (U21d): one form in sections. Every button posts the whole form with htmx and
+    the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main is
+    swapped in, and nothing is saved until Save. The JSON textareas check the rule as they change
+    and swap only #rule-check. Text the owner typed is escaped by default; no filter turns that
+    off. -#}
+{%- extends "base.html" -%}
+{%- block title %}{{ heading }} · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<h1>{{ heading }}</h1>
+<p><a href="/rules">All rules</a></p>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+{#- Its buttons are disabled while a request runs, so a double click cannot save twice. #}
+<form id="rule-editor" class="rule-editor" method="post" action="{{ post_to }}" hx-post="{{ post_to }}" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-disabled-elt="#rule-editor button">
+  {#- Enter in a field presses the first submit button: this one only shows the form again. #}
+  <button type="submit" name="action" value="refresh" hidden>Update</button>
+  <div id="rule-check">
+    {%- if let Some(summary) = valid %}
+    <p role="status">Valid: {{ summary }}</p>
+    {%- endif %}
+    {%- if !errors.is_empty() %}
+    <ul role="alert">
+      {%- for error in errors %}
+      <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+      {%- endfor %}
+    </ul>
+    {%- endif %}
+  </div>
+  <fieldset>
+    <legend>Rule</legend>
+    <label for="rule-name">Name</label>
+    <input id="rule-name" name="name" maxlength="100" value="{{ draft.name }}">
+    {%- if let Some(status) = status %}
+    {#- A save keeps an existing rule's status, so the rule's own enabled member is only carried. #}
+    <input type="hidden" name="enabled" value="{% if draft.enabled %}true{% endif %}">
+    <p>Status: {{ status }}. Saving keeps it.</p>
+    {%- else %}
+    <label><input type="checkbox" name="enabled" value="true"{% if draft.enabled %} checked{% endif %}> Active when saved</label>
+    {%- endif %}
+    {%- for error in self.errors_in("/name") %}
+    <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+    {%- endfor %}
+  </fieldset>
+  <fieldset>
+    <legend>Trigger and condition</legend>
+    {%- match draft.watch %}
+    {%- when Watch::Form with (form) %}
+    <input type="hidden" name="tw_mode" value="form">
+    <label for="rule-source">Connector source</label>
+    <select id="rule-source" name="source">
+      {%- for choice in self.sources() %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+    </select>
+    <label for="rule-kinds">Event kinds, comma-separated, such as app.* for every kind starting with app.; empty matches every kind</label>
+    <input id="rule-kinds" name="event_kinds" value="{{ form.event_kinds }}">
+    <table class="conditions">
+      <caption>Conditions: every row must hold. A value starting with [ is a JSON list.</caption>
+      <thead>
+        <tr><th scope="col">Field</th><th scope="col">Operator</th><th scope="col">Value</th><th scope="col"></th></tr>
+      </thead>
+      <tbody>
+      {%- for condition in form.conditions %}
+        {%- let index = loop.index0 %}
+        <tr>
+          <td><input aria-label="Field" name="cond.{{ index }}.field" value="{{ condition.field }}"></td>
+          <td><input aria-label="Operator" name="cond.{{ index }}.op" value="{{ condition.op }}"></td>
+          <td><input aria-label="Value" name="cond.{{ index }}.value" value="{{ condition.value }}"></td>
+          <td><button type="submit" name="action" value="remove_condition.{{ index }}">Remove</button></td>
+        </tr>
+      {%- endfor %}
+      </tbody>
+    </table>
+    {%- if self.can_add_condition() %}
+    <button type="submit" name="action" value="add_condition">Add a condition</button>
+    {%- endif %}
+    <button type="submit" name="action" value="to_json">Edit as JSON</button>
+    {%- when Watch::Json with (json) %}
+    <input type="hidden" name="tw_mode" value="json">
+    <label for="rule-trigger">Trigger (JSON)</label>
+    <textarea id="rule-trigger" name="trigger_json" rows="8" spellcheck="false" hx-post="{{ post_to }}" hx-vals='{"action": "validate"}' hx-trigger="input changed delay:600ms" hx-target="#rule-check" hx-select="#rule-check" hx-swap="outerHTML">{{ json.trigger }}</textarea>
+    <label for="rule-where">Condition (JSON); empty matches every event</label>
+    <textarea id="rule-where" name="where_json" rows="8" spellcheck="false" hx-post="{{ post_to }}" hx-vals='{"action": "validate"}' hx-trigger="input changed delay:600ms" hx-target="#rule-check" hx-select="#rule-check" hx-swap="outerHTML">{{ json.condition }}</textarea>
+    <button type="submit" name="action" value="to_form">Edit as a form</button>
+    {%- endmatch %}
+    {%- for error in self.errors_in("/trigger") %}
+    <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+    {%- endfor %}
+    {%- for error in self.errors_in("/where") %}
+    <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+    {%- endfor %}
+  </fieldset>
+  {% include "_severity_tiers.html" %}
+  {% include "_frequency.html" %}
+  <fieldset>
+    <legend>Routes</legend>
+    {%- if draft.routes.is_empty() %}
+    <p>No routes: alerts show in the inbox, the stream and pull only.</p>
+    {%- endif %}
+    {%- for row in self.routes() %}
+    {% include "_route_row.html" %}
+    {%- endfor %}
+    {%- for error in self.errors_at("/routes") %}
+    <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+    {%- endfor %}
+    {%- if self.can_add_route() %}
+    <button type="submit" name="action" value="add_route">Add a route</button>
+    {%- endif %}
+    <fieldset>
+      <legend>+ New Discord webhook</legend>
+      <label for="new-dest-name">Name</label>
+      <input id="new-dest-name" name="new_dest_name" maxlength="100" value="{{ draft.new_destination }}">
+      <label for="new-dest-url">Webhook URL, from the channel's Integrations settings in Discord</label>
+      <input id="new-dest-url" name="new_dest_url" autocomplete="off">
+      <button type="submit" name="action" value="new_destination">Add it and route to it</button>
+    </fieldset>
+  </fieldset>
+  <details{% if !draft.extra.is_empty() %} open{% endif %}>
+    <summary>Other settings (JSON): labels, on_unknown, expires_at</summary>
+    <label for="rule-extra">Other settings</label>
+    <textarea id="rule-extra" name="extra" rows="3" spellcheck="false">{{ draft.extra }}</textarea>
+    {%- for error in self.errors_at("") %}
+    <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+    {%- endfor %}
+  </details>
+  <p>
+    <button type="submit" name="action" value="validate">Check</button>
+    <button type="submit" name="action" value="save">Save</button>
+  </p>
+</form>
+</div>
+{%- endblock %}

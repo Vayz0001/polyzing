@@ -1,0 +1,51 @@
+{#- The severity section of the rule editor (U21d), included by rule_edit.html: the mode, the
+    level, and the tiers as a {field, op, value, level} table. A tier whose condition is not one
+    leaf keeps it as JSON in its row. -#}
+<fieldset>
+  <legend>Severity</legend>
+  <label for="rule-severity-mode">Severity</label>
+  <select id="rule-severity-mode" name="severity_mode">
+    {%- for choice in self.severity_modes() %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="rule-severity-level">Level; with tiers, the level when no tier matches</label>
+  <select id="rule-severity-level" name="severity_level">
+    {%- for choice in self.levels(draft.severity_level.as_str(), "") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <table class="tiers">
+    <caption>Tiers, used when severity is by tiers: the first that matches sets the level.</caption>
+    <thead>
+      <tr><th scope="col">Field</th><th scope="col">Operator</th><th scope="col">Value</th><th scope="col">Level</th><th scope="col"></th></tr>
+    </thead>
+    <tbody>
+    {%- for tier in draft.tiers %}
+      {%- let index = loop.index0 %}
+      <tr>
+      {%- if tier.when.is_empty() %}
+        <td><input aria-label="Field" name="tier.{{ index }}.field" value="{{ tier.leaf.field }}"></td>
+        <td><input aria-label="Operator" name="tier.{{ index }}.op" value="{{ tier.leaf.op }}"></td>
+        <td><input aria-label="Value" name="tier.{{ index }}.value" value="{{ tier.leaf.value }}"></td>
+      {%- else %}
+        <td colspan="3"><label for="tier-{{ index }}-when">Condition (JSON)</label>
+          <textarea id="tier-{{ index }}-when" name="tier.{{ index }}.when" rows="3" spellcheck="false">{{ tier.when }}</textarea></td>
+      {%- endif %}
+        <td><select aria-label="Level" name="tier.{{ index }}.level">
+          {%- for choice in self.levels(tier.level.as_str(), "") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+        </select></td>
+        <td><button type="submit" name="action" value="remove_tier.{{ index }}">Remove</button></td>
+      </tr>
+    {%- endfor %}
+    </tbody>
+  </table>
+  {%- if self.can_add_tier() %}
+  <button type="submit" name="action" value="add_tier">Add a tier</button>
+  {%- endif %}
+  {%- for error in self.errors_in("/severity") %}
+  <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+  {%- endfor %}
+</fieldset>

@@ -1,0 +1,77 @@
+{#- One route of the rule editor (U21d), included by rule_edit.html in its loop over
+    self.routes() as `row`. Fields are named route.<index>.<member>. Changing the destination shows
+    the form again with the mention roles that destination allows. -#}
+<fieldset class="route">
+  <legend>Route {{ row.index + 1 }}</legend>
+  <label for="route-{{ row.index }}-destination">Destination</label>
+  <select id="route-{{ row.index }}-destination" name="route.{{ row.index }}.destination" hx-post="{{ post_to }}" hx-trigger="change" hx-vals='{"action": "refresh"}'>
+    {%- for choice in row.destinations %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="route-{{ row.index }}-delivery">Delivery</label>
+  <select id="route-{{ row.index }}-delivery" name="route.{{ row.index }}.delivery">
+    {%- for choice in self.deliveries(row.route.delivery.as_str()) %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="route-{{ row.index }}-min">Lowest severity sent</label>
+  <select id="route-{{ row.index }}-min" name="route.{{ row.index }}.min_severity">
+    {%- for choice in self.levels(row.route.min_severity.as_str(), "info (default)") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="route-{{ row.index }}-quiet">Quiet hours</label>
+  <select id="route-{{ row.index }}-quiet" name="route.{{ row.index }}.quiet">
+    {%- for choice in self.quiet_options(row.route.quiet.as_str()) %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="route-{{ row.index }}-silent">Send without a notification below</label>
+  <select id="route-{{ row.index }}-silent" name="route.{{ row.index }}.silent_below">
+    {%- for choice in self.levels(row.route.silent_below.as_str(), "Never silent (default)") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="route-{{ row.index }}-clear">Send when a detector alert clears</label>
+  <select id="route-{{ row.index }}-clear" name="route.{{ row.index }}.notify_clear">
+    {%- for choice in self.yes_no(row.route.notify_clear.as_str(), "Yes (default)") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <fieldset>
+    <legend>Mention</legend>
+    {%- if row.roles.is_empty() %}
+    <p>This destination allows no role mentions.</p>
+    {%- endif %}
+    {%- for role in row.roles %}
+    <label><input type="checkbox" name="route.{{ row.index }}.mention_roles" value="{{ role.value }}"{% if role.selected %} checked{% endif %}> Role {{ role.label }}</label>
+    {%- endfor %}
+    <input type="hidden" name="route.{{ row.index }}.mention_users" value="{{ row.route.mention_users }}">
+    <label for="route-{{ row.index }}-mention-min">Lowest severity that pings</label>
+    <select id="route-{{ row.index }}-mention-min" name="route.{{ row.index }}.mention_min">
+      {%- for choice in self.levels(row.route.mention_min.as_str(), "Every alert pings") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+    </select>
+  </fieldset>
+  <label for="route-{{ row.index }}-style">Message style</label>
+  <select id="route-{{ row.index }}-style" name="route.{{ row.index }}.style">
+    {%- for choice in self.styles(row.route.style.as_str()) %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="route-{{ row.index }}-fields">Fields shown, comma-separated; empty is the destination's default</label>
+  <input id="route-{{ row.index }}-fields" name="route.{{ row.index }}.fields" value="{{ row.route.fields }}">
+  <label><input type="checkbox" name="route.{{ row.index }}.no_fields" value="true"{% if row.route.no_fields %} checked{% endif %}> Show no fields</label>
+  <label for="route-{{ row.index }}-event">Programs: include the event in the payload</label>
+  <select id="route-{{ row.index }}-event" name="route.{{ row.index }}.include_event">
+    {%- for choice in self.yes_no(row.route.include_event.as_str(), "No (default)") %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  {%- for error in row.errors %}
+  <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+  {%- endfor %}
+  <button type="submit" name="action" value="remove_route.{{ row.index }}">Remove route</button>
+</fieldset>
