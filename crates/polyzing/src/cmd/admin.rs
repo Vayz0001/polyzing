@@ -4,13 +4,13 @@
 //! `setup-url` reads the one-time token from `data_dir/setup-token`, which first boot writes, and
 //! prints `<POLYZING_PUBLIC_URL or http://127.0.0.1:18080>/setup?token=<token>` to its own stdout.
 //! It never contacts the server, so nothing about the link reaches the server's log. The file must
-//! be what first boot writes: a regular file, mode 0600 or stricter, holding a token. Once setup is
+//! be what first boot writes (`polyzing_app::run::read_setup_token`). Once setup is
 //! done the file is gone and the command says so.
 //!
 //! `set-password` reads the Owner's password from stdin, never from a terminal (it would be shown
 //! as typed): pipe it in, such as `polyzing admin set-password < password-file`. One trailing
-//! newline is dropped, and it needs `MIN_PASSWORD_CHARS` (the setup page's) characters, as the
-//! setup page does. It takes the instance lock, so it refuses while `serve` runs, and on a fresh
+//! newline is dropped, and it is held to the setup page's rules
+//! (`polyzing_app::run::admin_password`), as `POLYZING_ADMIN_PASSWORD_FILE` is. It takes the instance lock, so it refuses while `serve` runs, and on a fresh
 //! data directory it makes the master key and the database first, as `serve` would, for
 //! unattended installs. It creates the Owner, deleting the setup token, or replaces the Owner's
 //! password and ends every session. It refuses while migrations are pending.
@@ -18,14 +18,13 @@
 //! Frozen by U00b3: the signatures below.
 
 use std::io::{self, IsTerminal as _, Read as _};
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use polyzing_app::config::Env;
 use polyzing_app::config::core::{CoreConfig, DEFAULT_BIND};
 use polyzing_app::keys::{self, KeyOrigin};
-use polyzing_app::run::MIN_PASSWORD_CHARS;
+use polyzing_app::run::{MAX_PASSWORD_BYTES, TokenFileError, admin_password, read_setup_token};
 use polyzing_app::start::backups::{exists, pending};
 use polyzing_core::clock::{Clock as _, SystemClock};
 use polyzing_core::crypto::{PasswordHash, SetupToken};
@@ -33,19 +32,12 @@ use polyzing_store::auth::{AuditActor, UserStore as _};
 use polyzing_store::error::StoreError;
 use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
-use secrecy::SecretString;
 use url::Url;
 use zeroize::Zeroizing;
 
 use super::config::{load, report, say};
 use super::migrate::{held, lock};
 use crate::cli::Exit;
-
-/// The longest password read from stdin, in bytes.
-const MAX_PASSWORD_BYTES: u64 = 1_024;
-
-/// The longest setup token file read: a token is 43 characters and a newline.
-const MAX_TOKEN_FILE_BYTES: u64 = 64;
 
 /// Sets the Owner's password, read from stdin.
 pub async fn set_password(env: Env) -> Exit {
@@ -96,7 +88,8 @@ enum Changed {
     },
 }
 
-/// Reads the password from stdin and hashes it. The reason it is refused names no part of it.
+/// Reads the password from stdin, as [`admin_password`] takes it, and hashes it. The reason it
+/// is refused names no part of it.
 async fn read_password() -> Result<PasswordHash, String> {
     tokio::task::spawn_blocking(|| {
         let mut bytes = Zeroizing::new(Vec::new());
@@ -105,32 +98,11 @@ async fn read_password() -> Result<PasswordHash, String> {
             .take(MAX_PASSWORD_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("reading the password from stdin: {error}"))?;
-        let password = password(&bytes)?;
+        let password = admin_password(&bytes).map_err(|refusal| refusal.to_string())?;
         PasswordHash::hash(&password).map_err(|error| format!("hashing the password: {error}"))
     })
     .await
     .map_err(|error| format!("reading the password: {error}"))?
-}
-
-/// The password in `bytes`, one trailing newline dropped, checked against the setup page's
-/// rules.
-fn password(bytes: &[u8]) -> Result<SecretString, String> {
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PASSWORD_BYTES {
-        return Err(format!(
-            "the password is longer than {MAX_PASSWORD_BYTES} bytes"
-        ));
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| "the password is not UTF-8".to_owned())?;
-    let text = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    if text.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(format!(
-            "the password needs at least {MIN_PASSWORD_CHARS} characters"
-        ));
-    }
-    Ok(SecretString::from(text.to_owned()))
 }
 
 /// Opens the store, making the master key first on a fresh data directory, and sets the
@@ -214,7 +186,7 @@ pub async fn setup_url(env: Env) -> Exit {
     };
     let path = cfg.core.setup_token_path();
     let shown = path.clone();
-    let token = tokio::task::spawn_blocking(move || read_token(&path))
+    let token = tokio::task::spawn_blocking(move || read_setup_token(&path))
         .await
         .map_err(|error| TokenFileError::Unreadable(io::Error::other(error)))
         .and_then(|token| token);
@@ -225,44 +197,6 @@ pub async fn setup_url(env: Env) -> Exit {
             Exit::Failure
         }
     }
-}
-
-/// Why there is no setup link.
-#[derive(Debug, thiserror::Error)]
-enum TokenFileError {
-    /// No file: setup is done, or `serve` never started on this data directory.
-    #[error(
-        "no setup token: setup is done, or polyzing serve has not started on this data directory yet"
-    )]
-    Missing,
-    /// Not what first boot writes.
-    #[error(
-        "not a setup token file: it must be a regular file of mode 0600 that polyzing serve wrote"
-    )]
-    Unusable,
-    /// It could not be read.
-    #[error(transparent)]
-    Unreadable(#[from] io::Error),
-}
-
-/// The token in the file at `path`, checked as `/setup` checks it. Blocking.
-fn read_token(path: &Path) -> Result<SetupToken, TokenFileError> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(TokenFileError::Missing);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 {
-        return Err(TokenFileError::Unusable);
-    }
-    let mut text = Zeroizing::new(String::new());
-    std::fs::File::open(path)?
-        .take(MAX_TOKEN_FILE_BYTES)
-        .read_to_string(&mut text)?;
-    SetupToken::parse(text.strip_suffix('\n').unwrap_or(&text))
-        .map_err(|_| TokenFileError::Unusable)
 }
 
 /// `<public_url or http://127.0.0.1:18080>/setup?token=<token>`. A token is base64url, which a
@@ -313,35 +247,5 @@ mod tests {
                 "{public}"
             );
         }
-    }
-
-    #[test]
-    fn the_password_drops_one_newline_and_needs_twelve_characters() {
-        use secrecy::ExposeSecret as _;
-
-        let read = |bytes: &[u8]| password(bytes).map(|secret| secret.expose_secret().to_owned());
-        assert_eq!(read(b"twelve chars").unwrap(), "twelve chars");
-        assert_eq!(read(b"twelve chars\n").unwrap(), "twelve chars");
-        assert_eq!(read(b"twelve chars\r\n").unwrap(), "twelve chars");
-        assert_eq!(read(b"twelve chars\n\n").unwrap(), "twelve chars\n");
-        assert_eq!(
-            read(
-                "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"
-                    .as_bytes()
-            )
-            .unwrap()
-            .chars()
-            .count(),
-            12
-        );
-        for short in [&b""[..], b"\n", b"eleven char", b"eleven char\n"] {
-            let error = password(short).unwrap_err();
-            assert!(error.contains("12"), "{error}");
-        }
-        assert!(password(&[0xff; 20]).is_err());
-        let longest = vec![b'a'; 1_024];
-        assert!(password(&longest).is_ok());
-        let error = password(&[b'a'; 1_025]).unwrap_err();
-        assert!(!error.contains("aaaa"), "{error}");
     }
 }

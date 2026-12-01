@@ -442,10 +442,46 @@ async fn first_owner(
     Ok(())
 }
 
-/// The longest admin password file read; a password is far shorter.
-const MAX_PASSWORD_FILE_BYTES: u64 = 1_024;
+/// The longest admin password read, from `POLYZING_ADMIN_PASSWORD_FILE` or from stdin by
+/// `polyzing admin set-password`; a password is far shorter.
+pub const MAX_PASSWORD_BYTES: u64 = 1_024;
 
-/// The hash of the password in `file`, one trailing newline dropped. Blocking: reads the file
+/// Why an admin password was refused. Names no part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PasswordRefusal {
+    /// More than [`MAX_PASSWORD_BYTES`].
+    #[error("the password is longer than {MAX_PASSWORD_BYTES} bytes")]
+    TooLong,
+    /// Not UTF-8.
+    #[error("the password is not UTF-8")]
+    NotUnicode,
+    /// Fewer than [`MIN_PASSWORD_CHARS`] characters.
+    #[error("the password needs at least {MIN_PASSWORD_CHARS} characters")]
+    TooShort,
+}
+
+/// The admin password in `bytes`, as read from the password file or stdin: one trailing
+/// newline (`\n` or `\r\n`) dropped, held to the setup page's rules.
+///
+/// # Errors
+///
+/// [`PasswordRefusal`] for a password the setup page would refuse, or one too long to be one.
+pub fn admin_password(bytes: &[u8]) -> Result<SecretString, PasswordRefusal> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PASSWORD_BYTES {
+        return Err(PasswordRefusal::TooLong);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| PasswordRefusal::NotUnicode)?;
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if text.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(PasswordRefusal::TooShort);
+    }
+    Ok(SecretString::from(text.to_owned()))
+}
+
+/// The hash of the password in `file`, as [`admin_password`] reads it. Blocking: reads the file
 /// and runs argon2.
 fn password_from_file(file: &Path) -> Result<PasswordHash, StartError> {
     let invalid = |reason: String| {
@@ -476,26 +512,10 @@ fn password_from_file(file: &Path) -> Result<PasswordHash, StartError> {
     }
     let mut bytes = Zeroizing::new(Vec::new());
     opened
-        .take(MAX_PASSWORD_FILE_BYTES + 1)
+        .take(MAX_PASSWORD_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PASSWORD_FILE_BYTES {
-        return Err(invalid(format!(
-            "the file is longer than {MAX_PASSWORD_FILE_BYTES} bytes"
-        )));
-    }
-    let text =
-        std::str::from_utf8(&bytes).map_err(|_| invalid("the password is not UTF-8".to_owned()))?;
-    let text = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    if text.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(invalid(format!(
-            "the password needs at least {MIN_PASSWORD_CHARS} characters"
-        )));
-    }
-    let password = SecretString::from(text.to_owned());
+    let password = admin_password(&bytes).map_err(|refusal| invalid(refusal.to_string()))?;
     PasswordHash::hash(&password).map_err(|error| StartError::Io {
         what: "hashing the admin password",
         source: io::Error::other(error),
@@ -542,16 +562,51 @@ fn temporary(path: &Path) -> PathBuf {
 
 /// Whether `path` is a token file `/setup` accepts. Never logs or returns the token.
 fn usable_token(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
+    read_setup_token(path).is_ok()
+}
+
+/// Why there is no usable setup token.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenFileError {
+    /// No file: setup is done, or `serve` never started on this data directory.
+    #[error(
+        "no setup token: setup is done, or polyzing serve has not started on this data directory yet"
+    )]
+    Missing,
+    /// Not what first boot writes.
+    #[error(
+        "not a setup token file: it must be a regular file of mode 0600 that polyzing serve wrote"
+    )]
+    Unusable,
+    /// It could not be read.
+    #[error(transparent)]
+    Unreadable(#[from] io::Error),
+}
+
+/// The token in the setup token file at `path`, which must be what first boot writes: a
+/// regular file, not a symlink, of mode 0600 or stricter, holding a token and a newline.
+/// Blocking. Never logs the token.
+///
+/// # Errors
+///
+/// [`TokenFileError`]: no file, not such a file, or unreadable.
+pub fn read_setup_token(path: &Path) -> Result<SetupToken, TokenFileError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(TokenFileError::Missing);
+        }
+        Err(error) => return Err(error.into()),
     };
     if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 {
-        return false;
+        return Err(TokenFileError::Unusable);
     }
     let mut text = Zeroizing::new(String::new());
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_TOKEN_FILE_BYTES).read_to_string(&mut text));
-    read.is_ok() && SetupToken::parse(text.strip_suffix('\n').unwrap_or(&text)).is_ok()
+    std::fs::File::open(path)?
+        .take(MAX_TOKEN_FILE_BYTES)
+        .read_to_string(&mut text)?;
+    SetupToken::parse(text.strip_suffix('\n').unwrap_or(&text))
+        .map_err(|_| TokenFileError::Unusable)
 }
 
 /// Deletes a setup token file that outlived setup; a failure is logged, as setup refuses once
@@ -639,6 +694,72 @@ mod tests {
         let released = InstanceLock::acquire(other.path()).unwrap();
         release(released, true);
         drop(InstanceLock::acquire(other.path()).unwrap());
+    }
+
+    #[test]
+    fn an_admin_password_drops_one_newline_and_needs_twelve_characters() {
+        use secrecy::ExposeSecret as _;
+
+        let read =
+            |bytes: &[u8]| admin_password(bytes).map(|secret| secret.expose_secret().to_owned());
+        assert_eq!(read(b"twelve chars").unwrap(), "twelve chars");
+        assert_eq!(read(b"twelve chars\n").unwrap(), "twelve chars");
+        assert_eq!(read(b"twelve chars\r\n").unwrap(), "twelve chars");
+        assert_eq!(read(b"twelve chars\n\n").unwrap(), "twelve chars\n");
+        let accents = "\u{e9}".repeat(12);
+        assert_eq!(read(accents.as_bytes()).unwrap(), accents);
+        for short in [&b""[..], b"\n", b"eleven char", b"eleven char\n"] {
+            assert_eq!(
+                admin_password(short).unwrap_err(),
+                PasswordRefusal::TooShort
+            );
+        }
+        assert_eq!(
+            admin_password(&[0xff; 20]).unwrap_err(),
+            PasswordRefusal::NotUnicode
+        );
+        assert!(admin_password(&[b'a'; 1_024]).is_ok());
+        let refused = admin_password(&[b'a'; 1_025]).unwrap_err();
+        assert_eq!(refused, PasswordRefusal::TooLong);
+        assert!(!refused.to_string().contains("aaaa"));
+        assert!(PasswordRefusal::TooShort.to_string().contains("12"));
+    }
+
+    #[test]
+    fn a_setup_token_is_read_only_from_a_private_regular_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let path = dir.path().join("setup-token");
+        assert!(matches!(
+            read_setup_token(&path),
+            Err(TokenFileError::Missing)
+        ));
+        ensure_setup_token(&path).unwrap();
+        let token = read_setup_token(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(format!("{}\n", token.expose_secret()), text);
+        assert!(usable_token(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            read_setup_token(&path),
+            Err(TokenFileError::Unusable)
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(matches!(
+            read_setup_token(&link),
+            Err(TokenFileError::Unusable)
+        ));
+        std::fs::write(&path, b"not a token\n").unwrap();
+        assert!(matches!(
+            read_setup_token(&path),
+            Err(TokenFileError::Unusable)
+        ));
+        assert!(!usable_token(&path));
+        let error = read_setup_token(&dir.path().join("absent")).unwrap_err();
+        assert!(error.to_string().contains("no setup token"), "{error}");
     }
 
     #[test]
