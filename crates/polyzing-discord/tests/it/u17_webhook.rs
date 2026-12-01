@@ -782,6 +782,22 @@ async fn a_webhook_url_with_another_host_extra_path_or_bad_id_is_refused() {
             WebhookUrlError::Path,
         ),
         (
+            format!("https://discord.com/api/webhooks/1/x/.\t./{id}"),
+            WebhookUrlError::NotAUrl,
+        ),
+        (
+            format!("https://discord.com/api/webhooks/1/x/%2e\n%2e/{id}"),
+            WebhookUrlError::NotAUrl,
+        ),
+        (
+            format!("https://discord.com/api/web\rhooks/{id}/{token}"),
+            WebhookUrlError::NotAUrl,
+        ),
+        (
+            format!("https://discord.com/api/webhooks/{id}/{token}\u{7f}"),
+            WebhookUrlError::NotAUrl,
+        ),
+        (
             format!("https://discord.com/api/webhooks/9/%2E%2e/{id}/{token}"),
             WebhookUrlError::Path,
         ),
@@ -983,7 +999,7 @@ async fn each_mention_id_is_sent_once() {
 }
 
 #[tokio::test]
-async fn one_request_at_a_time_reaches_a_webhook_whatever_destination_or_verify_sends_it() {
+async fn sends_behind_a_busy_webhook_back_off_at_once_instead_of_queueing() {
     let h = harness().await;
     let (first, row) = h.routed(Value::Null, Notify::Push).await;
     let mut second = h.create().await;
@@ -1007,34 +1023,51 @@ async fn one_request_at_a_time_reaches_a_webhook_whatever_destination_or_verify_
         delivery,
         now: h.clock.now(),
     };
-    let both = async {
-        tokio::join!(
-            h.sender.send(request(&first, &row)),
-            h.sender.send(request(&second, &second_row)),
-            h.kind.verify(h.tenant, &first),
-        )
-    };
-    let release = async {
+    let in_flight = h.sender.send(request(&first, &row));
+    let behind = async {
         h.fake.wait_for(1).await;
-        let more = tokio::time::timeout(Duration::from_millis(300), h.fake.wait_for(2)).await;
-        assert!(
-            more.is_err(),
-            "a second request reached the webhook while one was in flight"
-        );
+        // Queued sends would wait for the held request and reach the actor's send limit as
+        // timeouts without being sent; each must come back at once instead.
+        let waiting = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut outcomes = Vec::new();
+            for n in 0..6 {
+                let (destination, delivery) = if n % 2 == 0 {
+                    (&first, &row)
+                } else {
+                    (&second, &second_row)
+                };
+                outcomes.push(h.sender.send(request(destination, delivery)).await);
+            }
+            let verified = h.kind.verify(h.tenant, &first).await;
+            (outcomes, verified)
+        })
+        .await;
         h.fake.release();
+        waiting
     };
-    let ((sent, also_sent, verified), ()) =
-        tokio::time::timeout(PATIENCE, async { tokio::join!(both, release) })
-            .await
-            .unwrap();
+    let (sent, waiting) = tokio::time::timeout(PATIENCE, async { tokio::join!(in_flight, behind) })
+        .await
+        .unwrap();
+    let (outcomes, verified) = waiting.expect("sends queued behind the busy webhook");
+    for outcome in outcomes {
+        assert_eq!(
+            outcome,
+            retry(Some(Duration::from_secs(1)), DeliveryError::Http(429))
+        );
+    }
+    let VerifyOutcome::Failed { detail } = verified else {
+        unreachable!("a busy webhook verified")
+    };
+    assert!(detail.contains("1 s"), "{detail}");
     assert!(matches!(sent, SendOutcome::Sent(Some(_))), "{sent:?}");
-    assert!(
-        matches!(also_sent, SendOutcome::Sent(Some(_))),
-        "{also_sent:?}"
-    );
-    assert_eq!(verified, VerifyOutcome::Verified);
-    assert_eq!(h.fake.received().len(), 3);
+    assert_eq!(h.fake.received().len(), 1, "nothing else was sent");
     assert_eq!(h.fake.load().max, 1);
+
+    assert_eq!(
+        h.send(&second, &second_row).await,
+        message_id(FIRST_MESSAGE_ID + 1),
+        "the turn is free again"
+    );
 }
 
 #[tokio::test]

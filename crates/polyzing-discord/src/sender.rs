@@ -21,7 +21,9 @@
 //! or a 429, holds that webhook until its reset: a row sent to it before then gets
 //! `Retry(after)` at once, as a 429 would, without a request. One request at a time reaches a
 //! webhook (A §7.3), whichever destination names it, test messages included: a send takes the
-//! webhook's turn, then checks the hold again, since the request before it may have set one.
+//! webhook's turn, then checks the hold again, since the request before it may have set one. A
+//! send that finds the turn taken does not queue, which could outlast the actor's send limit
+//! unsent: it gets `Retry(after)` at once, after [`BUSY_RETRY`] or the hold, whichever is longer.
 //!
 //! The token is in the request path only: it is never logged, and `Debug` of a request shows the
 //! origin alone.
@@ -58,12 +60,17 @@ use url::Url;
 
 use crate::errors::{bucket_wait, outcome};
 use crate::webhook::{DiscordWebhook, open};
+use polyzing_delivery::webhook::MIN_RETRY_AFTER;
 
 /// The most alerts a digest message lists when its destination does not say (A §7.7).
 pub const DEFAULT_DIGEST_ITEMS: NonZeroUsize = match NonZeroUsize::new(25) {
     Some(items) => items,
     None => NonZeroUsize::MIN,
 };
+
+/// How long a send waits when another request to the same webhook is in flight. A 429 uses
+/// none of a row's tries, so this backs off without counting.
+pub const BUSY_RETRY: Duration = MIN_RETRY_AFTER;
 
 /// Reads the rule version an alert was made with; every `RuleStore` is one.
 pub trait RuleVersions: Send + Sync {
@@ -111,7 +118,7 @@ pub(crate) enum Attempt {
     Answered(Result<Response, HttpError>),
 }
 
-/// A webhook's turn to send; the map forgets the webhook when nobody else waits for it.
+/// A webhook's turn to send; the map forgets the webhook when the turn ends.
 struct Turn<'a> {
     turns: &'a Mutex<HashMap<NonZeroU64, Arc<AsyncMutex<()>>>>,
     webhook: NonZeroU64,
@@ -121,8 +128,8 @@ struct Turn<'a> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        // The map's and this guard's are the only references when nobody waits: waiters clone
-        // theirs under this same lock.
+        // Turns are only taken under this same lock and never waited for, so nobody else holds
+        // a reference: the map's and this guard's are all there are.
         if Arc::strong_count(OwnedMutexGuard::mutex(&self.guard)) == 2 {
             turns.remove(&self.webhook);
         }
@@ -207,7 +214,12 @@ impl DiscordSender {
         body: &impl Serialize,
     ) -> Result<Attempt, BuildError> {
         let request = self.request(webhook, body)?;
-        let _turn = self.turn(webhook.id()).await;
+        // Waiting for a busy turn could outlast the actor's send limit and count as a timed-out
+        // try that never reached Discord, so a busy webhook backs off like a held one.
+        let Some(_turn) = self.try_turn(webhook.id()) else {
+            let wait = self.held_for(webhook.id(), self.clock.now());
+            return Ok(Attempt::Held(wait.unwrap_or(BUSY_RETRY).max(BUSY_RETRY)));
+        };
         if let Some(wait) = self.held_for(webhook.id(), self.clock.now()) {
             return Ok(Attempt::Held(wait));
         }
@@ -220,17 +232,17 @@ impl DiscordSender {
         Ok(Attempt::Answered(sent))
     }
 
-    /// Waits for `webhook`'s turn to send.
-    async fn turn(&self, webhook: NonZeroU64) -> Turn<'_> {
-        let lock = {
-            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(turns.entry(webhook).or_default())
-        };
-        Turn {
+    /// `webhook`'s turn to send, or `None` while another request to it is in flight.
+    fn try_turn(&self, webhook: NonZeroU64) -> Option<Turn<'_>> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = Arc::clone(turns.entry(webhook).or_default())
+            .try_lock_owned()
+            .ok()?;
+        Some(Turn {
             turns: &self.turns,
             webhook,
-            guard: lock.lock_owned().await,
-        }
+            guard,
+        })
     }
 
     /// The execute-webhook request of `body`, built by twilight-http, on this sender's origin.

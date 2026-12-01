@@ -60,7 +60,7 @@ pub struct DiscordWebhook {
 /// Why a pasted text is not a Discord webhook URL. Never echoes the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum WebhookUrlError {
-    /// Not an absolute URL.
+    /// Not an absolute URL, or one holding a control character such as a tab or newline.
     #[error("is not a URL")]
     NotAUrl,
     /// Not https.
@@ -88,7 +88,13 @@ impl DiscordWebhook {
     /// [`WebhookUrlError`] for anything else: another scheme, host or port, credentials, a path
     /// with more or other segments, a query or fragment, a non-numeric id or a malformed token.
     pub fn parse_url(text: &str) -> Result<Self, WebhookUrlError> {
-        let url = Url::parse(text.trim()).map_err(|_| WebhookUrlError::NotAUrl)?;
+        let text = text.trim();
+        // URL parsing drops tabs and newlines before it resolves the path, so `.\t.` would become
+        // a `..` segment that the raw-text check below never saw.
+        if text.chars().any(|c| c.is_ascii_control()) {
+            return Err(WebhookUrlError::NotAUrl);
+        }
+        let url = Url::parse(text).map_err(|_| WebhookUrlError::NotAUrl)?;
         if url.scheme() != "https" {
             return Err(WebhookUrlError::Scheme);
         }
