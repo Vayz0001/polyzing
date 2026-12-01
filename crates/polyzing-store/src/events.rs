@@ -288,6 +288,15 @@ pub trait EventStore: Send + Sync {
         id: EventId,
     ) -> impl Future<Output = StoreResult<Option<StoredEvent>>> + Send;
 
+    /// Which of `ids` are stored events of the tenant, in one read however many there are, in no
+    /// particular order and each at most once. An id of another tenant, or of no event, is not
+    /// among them.
+    fn events_present(
+        &self,
+        tenant: TenantId,
+        ids: &[EventId],
+    ) -> impl Future<Output = StoreResult<Vec<EventId>>> + Send;
+
     /// The highest `seq` the pruner has removed from the tenant's `topic`, or `None` before
     /// its first prune. A cursor below it gets a `gap` event with a restart cursor (A §7.6).
     fn pruned_through(

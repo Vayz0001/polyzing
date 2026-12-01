@@ -37,12 +37,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::try_join_all;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationClass, DestinationKind};
 use polyzing_core::entitlements::{Cap, Limits};
 use polyzing_core::ids::{
-    ConfigRevision, DestinationId, ListId, RuleId, RuleVersion, ScheduleId, SourceId,
+    ConfigRevision, DestinationId, EventId, ListId, RuleId, RuleVersion, ScheduleId, SourceId,
     StateGeneration, TenantId,
 };
 use polyzing_core::rules::ast::{
@@ -59,6 +58,7 @@ use polyzing_core::rules::policy::{DestinationPolicy, PolicySnapshot};
 use polyzing_core::seams::Activation;
 use polyzing_core::severity::Severity;
 use polyzing_store::error::StoreError;
+use polyzing_store::events::EventStore;
 use polyzing_store::rules::{
     ConfigSnapshot, RuleStateRow, StoredDestination, StoredList, StoredRule,
 };
@@ -237,22 +237,20 @@ async fn prepare_tenant<S: EngineStore>(
 }
 
 /// The routes of `dropped` whose `system.rule_route_dropped` is not stored yet.
-async fn unraised<S: EngineStore>(
+async fn unraised<S: EventStore>(
     store: &S,
     tenant: TenantId,
     dropped: Vec<DroppedRoute>,
 ) -> Result<Vec<DroppedRoute>, StoreError> {
-    let stored = try_join_all(
-        dropped
-            .iter()
-            .map(|route| store.event(tenant, route.event_id())),
-    )
-    .await?;
+    let ids: Vec<EventId> = dropped.iter().map(DroppedRoute::event_id).collect();
+    let stored: HashSet<EventId> = store
+        .events_present(tenant, &ids)
+        .await?
+        .into_iter()
+        .collect();
     Ok(dropped
         .into_iter()
-        .zip(stored)
-        .filter(|(_, stored)| stored.is_none())
-        .map(|(route, _)| route)
+        .filter(|route| !stored.contains(&route.event_id()))
         .collect())
 }
 
@@ -984,8 +982,12 @@ fn add_counts<K: Ord>(total: &mut BTreeMap<K, u32>, counts: BTreeMap<K, u32>) {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use polyzing_core::entitlements::ConfigEntitlements;
-    use polyzing_core::ids::SourceId;
+    use polyzing_core::ids::{Seq, SourceId};
+    use polyzing_store::events::{DedupHit, DedupLookup, EventFilter, StoredEvent, StreamTopic};
     use polyzing_store::rules::RuleStore;
     use polyzing_store::tenancy::TenantStore;
     use polyzing_store_sqlite::store::SqliteStore;
@@ -1037,6 +1039,98 @@ mod tests {
         cache.insert(key(5), info());
         cache.evict(0, |held| *held == key(5));
         assert_eq!(cache.keys(), HashSet::from([key(5)]));
+    }
+
+    /// An event store that counts the reads of stored events and forwards them.
+    struct CountingEvents {
+        inner: SqliteStore,
+        reads: AtomicUsize,
+    }
+
+    impl EventStore for CountingEvents {
+        async fn lookup_dedup(&self, keys: &[DedupLookup]) -> Result<Vec<DedupHit>, StoreError> {
+            self.inner.lookup_dedup(keys).await
+        }
+
+        async fn events_after(
+            &self,
+            tenant: TenantId,
+            after: Seq,
+            filter: &EventFilter,
+            limit: NonZeroU32,
+        ) -> Result<Vec<StoredEvent>, StoreError> {
+            self.inner.events_after(tenant, after, filter, limit).await
+        }
+
+        async fn events_between(
+            &self,
+            tenant: TenantId,
+            from: UtcMillis,
+            to: UtcMillis,
+            limit: NonZeroU32,
+        ) -> Result<Vec<StoredEvent>, StoreError> {
+            self.inner.events_between(tenant, from, to, limit).await
+        }
+
+        async fn event(
+            &self,
+            tenant: TenantId,
+            id: EventId,
+        ) -> Result<Option<StoredEvent>, StoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.event(tenant, id).await
+        }
+
+        async fn events_present(
+            &self,
+            tenant: TenantId,
+            ids: &[EventId],
+        ) -> Result<Vec<EventId>, StoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.events_present(tenant, ids).await
+        }
+
+        async fn pruned_through(
+            &self,
+            tenant: TenantId,
+            topic: StreamTopic,
+        ) -> Result<Option<Seq>, StoreError> {
+            self.inner.pruned_through(tenant, topic).await
+        }
+    }
+
+    #[tokio::test]
+    async fn many_dropped_routes_cost_one_read_of_stored_events() {
+        let dir = TempDir::new().unwrap();
+        let clock = ManualClock::new(START);
+        let inner = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::new(clock))
+            .await
+            .unwrap();
+        let tenant = inner.ensure_default_tenant(START).await.unwrap();
+        let store = CountingEvents {
+            inner,
+            reads: AtomicUsize::new(0),
+        };
+        let rule = RuleId::new(START);
+        let dropped: Vec<DroppedRoute> = (1..=50)
+            .map(|version| DroppedRoute {
+                rule,
+                version: RuleVersion::new(version).unwrap(),
+                destination: DestinationId::new(START),
+                reason: DropReason::DestinationDeleted,
+            })
+            .collect();
+
+        let left = unraised(&store, tenant, dropped.clone()).await.unwrap();
+
+        assert_eq!(left.len(), dropped.len());
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        assert!(
+            unraised(&store, tenant, Vec::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

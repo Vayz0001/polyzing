@@ -1,7 +1,7 @@
 //! U08: the events contract suite on SQLite, and dedup lookups larger than one statement.
 
 use polyzing_core::event::connector::DedupKey;
-use polyzing_core::ids::{EventId, SourceId};
+use polyzing_core::ids::{EventId, SourceId, TenantId};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::contract::alerts::{T0, at};
 use polyzing_store::contract::events::connector;
@@ -19,6 +19,52 @@ async fn the_events_suite_passes() {
         cases: 15,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
+}
+
+/// Which of many ids are stored is one answer: other tenants' and unknown ids are absent, a
+/// repeated id is found once, and a request larger than one statement is complete.
+#[tokio::test]
+async fn events_present_answers_for_the_tenant_once_across_chunks() {
+    let backend = SqliteBackend::default();
+    let store = backend.open().await.unwrap();
+    let tenant = store.ensure_default_tenant(T0).await.unwrap();
+    let source = SourceId::new(T0);
+    let events: Vec<_> = (0..650)
+        .map(|n| {
+            connector(
+                tenant,
+                source,
+                format!("p{n}").parse().unwrap(),
+                "bulk.item",
+                at(n),
+            )
+        })
+        .collect();
+    store
+        .commit_batch(Batch {
+            items: events.iter().cloned().map(BatchItem::Event).collect(),
+            lane: BatchLane::Facts,
+        })
+        .await
+        .unwrap();
+    let stored: Vec<EventId> = events.iter().map(|event| event.id).collect();
+    let mut asked = stored.clone();
+    asked.push(EventId::new(T0));
+    asked.push(stored[0]);
+    let mut found = store.events_present(tenant, &asked).await.unwrap();
+    found.sort_unstable();
+    let mut expected = stored.clone();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    let other = TenantId::new(T0);
+    assert!(
+        store
+            .events_present(other, &stored)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.events_present(tenant, &[]).await.unwrap().is_empty());
 }
 
 /// A dedup lookup larger than one statement finds every retained key once, and only client keys,
