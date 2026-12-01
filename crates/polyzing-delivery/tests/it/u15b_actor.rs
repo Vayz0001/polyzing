@@ -762,6 +762,7 @@ impl Harness {
 
     async fn destination(&self, kind: DestinationKind, name: &str) -> Target {
         let new = NewDestination {
+            id: DestinationId::new(self.clock.now()),
             kind,
             class: kind.default_class(),
             name: name.parse().unwrap(),

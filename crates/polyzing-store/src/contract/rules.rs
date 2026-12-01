@@ -8,7 +8,9 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationKind, DestinationStatus};
 use polyzing_core::entitlements::{Cap, LimitExceeded, LimitKind, Limits};
 use polyzing_core::event::fact::FactKey;
-use polyzing_core::ids::{ConfigRevision, RuleId, RuleVersion, StateGeneration, TenantId};
+use polyzing_core::ids::{
+    ConfigRevision, DestinationId, RuleId, RuleVersion, StateGeneration, TenantId,
+};
 use polyzing_core::rules::ast::{
     ListBody, ListItem, ListKind, ListMember, MuteBody, MuteSubject, MuteTarget, Route, RuleBody,
     RuleStatus,
@@ -105,7 +107,7 @@ where
     let other = TenantSlug::new("other").map_err(|error| suite.failure("a slug", error))?;
     let b = suite.ok("create_tenant", store.create_tenant(&other, T0).await)?;
 
-    suite.case("a destination starts at config generation 1");
+    suite.case("a destination starts at config generation 1 under the id its creator supplied");
     let discord = new_destination(&suite, DestinationKind::DiscordWebhook, true, "discord/1")?;
     let (discord_id, revision) = suite.ok(
         "create_destination",
@@ -131,6 +133,39 @@ where
     suite.eq("config generation", &1, &stored.config_generation)?;
     suite.eq("status", &DestinationStatus::Active, &stored.status)?;
     suite.eq("mentions", &discord.mentions, &stored.mentions)?;
+
+    // The id is the creator's, and a second destination of any tenant cannot take it.
+    suite.eq("the supplied id", &discord.id, &discord_id)?;
+    suite.eq("the supplied id", &hook.id, &hook_id)?;
+    let reused = NewDestination {
+        id: discord_id,
+        ..new_destination(
+            &suite,
+            DestinationKind::Webhook,
+            false,
+            "https://hook.test/b",
+        )?
+    };
+    refused(
+        &suite,
+        store.create_destination(a, &reused, &limits, at(1)).await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    refused(
+        &suite,
+        store.create_destination(b, &reused, &limits, at(1)).await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    let kept = suite.ok("destination", store.destination(a, discord_id).await)?;
+    suite.eq(
+        "the first destination's sealed config",
+        &Some(&discord.config.sealed),
+        &kept.as_ref().map(|kept| &kept.config_enc),
+    )?;
+    let theirs = suite.ok("destinations", store.destinations(b).await)?;
+    suite.eq("the other tenant's destinations", &0, &theirs.len())?;
 
     suite.case("a rule without routes gets the auto_route destinations");
     let first = rule_body(&suite, trade_rule(WALLET_A, "50000", None))?;
@@ -1109,6 +1144,7 @@ fn new_destination(
     target: &str,
 ) -> Result<NewDestination, ContractFailure> {
     Ok(NewDestination {
+        id: DestinationId::new(T0),
         kind,
         class: kind.default_class(),
         name: text(suite, "Main")?,

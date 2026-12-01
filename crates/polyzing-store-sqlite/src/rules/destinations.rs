@@ -15,7 +15,7 @@ use polyzing_store::rules::{
     StoredDestination,
 };
 use polyzing_store::tenancy::TenantStatus;
-use rusqlite::{Row, Transaction, params};
+use rusqlite::{Row, Transaction, ffi, params};
 
 use super::{
     Fail, bump, control, count, found, invalid, json_at, millis_at, on_foreign_key, opt_json_at,
@@ -178,6 +178,19 @@ pub(super) fn read_destinations(
     .collect()
 }
 
+/// A failed destination insert: an id another destination (of any tenant) already has is
+/// `Conflict`, a quiet schedule that is not the tenant's is `NotFound`. The job's savepoint rolls
+/// back with it, the revision bump included.
+fn insert_error(error: rusqlite::Error) -> Fail {
+    match error.sqlite_error().map(|error| error.extended_code) {
+        Some(ffi::SQLITE_CONSTRAINT_PRIMARYKEY | ffi::SQLITE_CONSTRAINT_UNIQUE) => {
+            Fail::Store(StoreError::Conflict)
+        }
+        Some(ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => Fail::Store(StoreError::NotFound),
+        _ => Fail::Sqlite(error),
+    }
+}
+
 impl DestinationStore for SqliteStore {
     async fn create_destination(
         &self,
@@ -190,6 +203,16 @@ impl DestinationStore for SqliteStore {
         let limits = limits.clone();
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
+            // A reused id is the caller's mistake whatever the plan allows, so it is refused
+            // before the limits are checked.
+            let taken = count(
+                tx,
+                "SELECT count(*) FROM destinations WHERE id = ?1",
+                [uuid_key(new.id.as_uuid())],
+            )?;
+            if taken > 0 {
+                return Err(Fail::Store(StoreError::Conflict));
+            }
             let existing = count(
                 tx,
                 "SELECT count(*) FROM destinations WHERE tenant_id = ?1",
@@ -202,7 +225,7 @@ impl DestinationStore for SqliteStore {
                     existing,
                 },
             )?;
-            let id = DestinationId::new(now);
+            let id = new.id;
             let inserted = tx.execute(
                 "INSERT INTO destinations (tenant_id, id, kind, class, name, auto_route, config_enc,
                      target_hash, config_generation, status, mentions_json, digest_every_ms,
@@ -227,7 +250,7 @@ impl DestinationStore for SqliteStore {
                     now.as_millis(),
                 ],
             );
-            on_foreign_key(inserted, StoreError::NotFound)?;
+            inserted.map_err(insert_error)?;
             Ok((id, revision))
         })
         .await

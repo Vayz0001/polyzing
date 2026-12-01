@@ -26,6 +26,7 @@ const TARGET: &str = "https://hooks.test/path?key=s3cr3t-token-value";
 #[cfg(test)]
 pub(crate) fn destination(kind: DestinationKind, target: &str) -> NewDestination {
     NewDestination {
+        id: DestinationId::new(NOW),
         kind,
         class: kind.default_class(),
         name: "Main".parse().unwrap(),
@@ -182,12 +183,18 @@ async fn destination_limits_refuse_past_the_plan() {
         .create_destination(tenant, &hook, &one, NOW)
         .await
         .unwrap();
+    let another = destination(DestinationKind::Webhook, "https://b.test");
     assert!(matches!(
-        store.create_destination(tenant, &hook, &one, NOW).await,
+        store.create_destination(tenant, &another, &one, NOW).await,
         Err(StoreError::Limit(LimitExceeded {
             kind: LimitKind::Destinations,
             max: 1
         }))
+    ));
+    // A reused id is refused as such, whatever the plan allows.
+    assert!(matches!(
+        store.create_destination(tenant, &hook, &one, NOW).await,
+        Err(StoreError::Conflict)
     ));
     let discord_only = Limits {
         destination_kinds: DestinationKinds::none().with(DestinationKind::DiscordWebhook),
@@ -195,7 +202,7 @@ async fn destination_limits_refuse_past_the_plan() {
     };
     assert!(matches!(
         store
-            .create_destination(tenant, &hook, &discord_only, NOW)
+            .create_destination(tenant, &another, &discord_only, NOW)
             .await,
         Err(StoreError::Limit(LimitExceeded {
             kind: LimitKind::DestinationKind(DestinationKind::Webhook),
@@ -216,11 +223,21 @@ async fn active_destinations_leave_out_suspended_tenants_and_inactive_destinatio
         .await
         .unwrap();
     let (paused, _) = store
-        .create_destination(tenant, &hook, &limits, NOW)
+        .create_destination(
+            tenant,
+            &destination(DestinationKind::Webhook, "https://a.test"),
+            &limits,
+            NOW,
+        )
         .await
         .unwrap();
     store
-        .create_destination(other, &hook, &limits, NOW)
+        .create_destination(
+            other,
+            &destination(DestinationKind::Webhook, "https://a.test"),
+            &limits,
+            NOW,
+        )
         .await
         .unwrap();
     let pause = DestinationStatusChange {

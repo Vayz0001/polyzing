@@ -359,8 +359,10 @@ async fn deleting_a_destination_skips_its_unfinished_rows() {
         .create_destination(tenant, &config, &Limits::default(), T0)
         .await
         .unwrap();
+    let kept_config =
+        crate::u12_destinations::destination(DestinationKind::Webhook, "https://hooks.test/a");
     let (kept, _) = store
-        .create_destination(tenant, &config, &Limits::default(), T0)
+        .create_destination(tenant, &kept_config, &Limits::default(), T0)
         .await
         .unwrap();
     let rule = RuleId::new(T0);

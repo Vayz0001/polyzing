@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use polyzing_core::destination::DestinationKind;
-use polyzing_core::ids::TenantId;
+use polyzing_core::ids::{DestinationId, TenantId};
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::StoredDestination;
 use secrecy::SecretString;
@@ -80,22 +80,28 @@ pub enum VerifyOutcome {
 /// What one destination kind provides to the generic destinations API (U21c).
 pub trait DestinationKindOps: Send + Sync {
     /// Parses and checks a config as the API received it, with unknown fields rejected, and seals
-    /// it. `current` is the stored destination when the config of an existing one changes, so a
-    /// kind can keep what the request leaves out, such as a webhook's signing secret.
+    /// it for `tenant`'s destination `id`. For a new destination the caller mints `id`
+    /// (`DestinationId::new(now)`), never from the request, and stores it as `NewDestination::id`.
+    /// `current` is the stored destination when the config of an existing one changes, so a kind
+    /// can keep what the request leaves out, such as a webhook's signing secret; a `current` whose
+    /// id is not `id` is refused as [`PrepareError::Invalid`] before anything is opened.
     fn prepare<'a>(
         &'a self,
         tenant: TenantId,
+        id: DestinationId,
         config: &'a serde_json::Value,
         current: Option<&'a StoredDestination>,
     ) -> BoxFuture<'a, Result<PreparedConfig, PrepareError>>;
 
-    /// The stored destination's config as the API and pages show it, secrets masked.
+    /// `tenant`'s stored destination's config as the API and pages show it, secrets masked.
     ///
     /// # Errors
     ///
-    /// [`ConfigUnreadable`] when the sealed config cannot be opened.
+    /// [`ConfigUnreadable`] when the sealed config cannot be opened, as for a destination of
+    /// another tenant.
     fn public_config(
         &self,
+        tenant: TenantId,
         destination: &StoredDestination,
     ) -> Result<serde_json::Value, ConfigUnreadable>;
 
