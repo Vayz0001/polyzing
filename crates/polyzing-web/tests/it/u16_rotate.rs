@@ -336,7 +336,7 @@ impl Harness {
         };
         let (id, _) = self
             .store
-            .create_destination(tenant, &new, &Limits::default(), NOW)
+            .create_destination(tenant, &new, &Limits::default(), AuditActor::System, NOW)
             .await?;
         Ok(self
             .store

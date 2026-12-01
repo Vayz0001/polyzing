@@ -35,6 +35,7 @@ use polyzing_delivery::actor::{ActorDeps, DeliveryFatal, LEASE, Wakes, run_actor
 use polyzing_delivery::kinds::KindRegistry;
 use polyzing_delivery::registry::{FailureScope, SendOutcome, SendRequest, Sender};
 use polyzing_store::alerts::{AlertOrigin, AlertStore, NewAlert, NewTransition};
+use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::error::StoreResult;
 use polyzing_store::outbox::{
@@ -599,10 +600,11 @@ impl DestinationStore for Gated {
         tenant: TenantId,
         destination: &NewDestination,
         limits: &Limits,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<(DestinationId, ConfigRevision)> {
         self.inner
-            .create_destination(tenant, destination, limits, now)
+            .create_destination(tenant, destination, limits, actor, now)
             .await
     }
 
@@ -611,9 +613,25 @@ impl DestinationStore for Gated {
         tenant: TenantId,
         id: DestinationId,
         patch: &DestinationPatch,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<(ConfigRevision, StoredDestination)> {
-        self.inner.update_destination(tenant, id, patch, now).await
+        self.inner
+            .update_destination(tenant, id, patch, actor, now)
+            .await
+    }
+
+    async fn rotate_destination_secret(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        patch: &DestinationPatch,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<(ConfigRevision, StoredDestination)> {
+        self.inner
+            .rotate_destination_secret(tenant, id, patch, actor, now)
+            .await
     }
 
     async fn set_destination_status(
@@ -621,10 +639,11 @@ impl DestinationStore for Gated {
         tenant: TenantId,
         id: DestinationId,
         change: &DestinationStatusChange,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
         self.inner
-            .set_destination_status(tenant, id, change, now)
+            .set_destination_status(tenant, id, change, actor, now)
             .await
     }
 
@@ -632,9 +651,10 @@ impl DestinationStore for Gated {
         &self,
         tenant: TenantId,
         id: DestinationId,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
-        self.inner.delete_destination(tenant, id, now).await
+        self.inner.delete_destination(tenant, id, actor, now).await
     }
 
     async fn destination(
@@ -826,7 +846,13 @@ impl Harness {
         };
         let (id, _) = self
             .store
-            .create_destination(self.tenant, &new, &Limits::default(), self.clock.now())
+            .create_destination(
+                self.tenant,
+                &new,
+                &Limits::default(),
+                AuditActor::System,
+                self.clock.now(),
+            )
             .await
             .unwrap();
         let stored = self.stored(id).await;
@@ -855,7 +881,13 @@ impl Harness {
             ..DestinationPatch::default()
         };
         self.store
-            .update_destination(self.tenant, to.id, &patch, self.clock.now())
+            .update_destination(
+                self.tenant,
+                to.id,
+                &patch,
+                AuditActor::System,
+                self.clock.now(),
+            )
             .await
             .unwrap();
         let moved = Target {
@@ -1689,7 +1721,7 @@ async fn rows_of_a_destination_disabled_while_down_are_not_stranded() {
         reason: None,
     };
     h.store
-        .set_destination_status(h.tenant, discord.id, &off, T0)
+        .set_destination_status(h.tenant, discord.id, &off, AuditActor::System, T0)
         .await
         .unwrap();
     h.start();
@@ -2582,7 +2614,7 @@ async fn a_webhook_turned_back_on_counts_its_failures_afresh() {
         reason: None,
     };
     h.store
-        .set_destination_status(h.tenant, hook.id, &on, h.clock.now())
+        .set_destination_status(h.tenant, hook.id, &on, AuditActor::System, h.clock.now())
         .await
         .unwrap();
     let (again, item) = h.alert(hook);
@@ -2702,7 +2734,7 @@ async fn a_webhook_turned_back_on_with_a_request_out_counts_afresh() {
         reason: None,
     };
     h.store
-        .set_destination_status(h.tenant, hook.id, &on, h.clock.now())
+        .set_destination_status(h.tenant, hook.id, &on, AuditActor::System, h.clock.now())
         .await
         .unwrap();
     let (again, item) = h.alert(hook);
@@ -2881,7 +2913,7 @@ async fn a_refusal_authorized_before_a_re_enable_does_not_disable_again() {
         reason: None,
     };
     h.store
-        .set_destination_status(h.tenant, hook.id, &on, h.clock.now())
+        .set_destination_status(h.tenant, hook.id, &on, AuditActor::System, h.clock.now())
         .await
         .unwrap();
     let (after, item) = h.alert(hook);

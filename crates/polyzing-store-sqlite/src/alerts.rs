@@ -775,6 +775,7 @@ mod tests {
     use polyzing_core::rules::catalog::TriggerKind;
     use polyzing_core::rules::policy::{DigestCause, RouteDecision};
     use polyzing_store::alerts::{AlertOrigin, AlertStore, FloodAssignment};
+    use polyzing_store::auth::AuditActor;
     use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
     use polyzing_store::contract::alerts::{
         PUSH, T0, deliveries, digested, fact, new_alert, new_transition, nth, transition,
@@ -839,7 +840,13 @@ mod tests {
             };
             let (id, _) = self
                 .store
-                .create_destination(tenant, &destination, &Limits::default(), T0)
+                .create_destination(
+                    tenant,
+                    &destination,
+                    &Limits::default(),
+                    AuditActor::System,
+                    T0,
+                )
                 .await
                 .unwrap();
             id
@@ -1116,7 +1123,7 @@ mod tests {
         let never = DestinationId::new(T0);
         // A destination deleted after the engine routed to it is still the tenant's.
         f.store
-            .delete_destination(f.tenant, deleted, T0)
+            .delete_destination(f.tenant, deleted, AuditActor::System, T0)
             .await
             .unwrap();
         let items = [own, deleted, foreign, never]

@@ -9,6 +9,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
 use polyzing_core::entitlements::{Action, Limits, check};
 use polyzing_core::ids::{ConfigRevision, DestinationId, ScheduleId, TenantId};
+use polyzing_store::auth::{AuditAction, AuditActor, AuditTarget};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::rules::{
     ActiveDestination, DestinationPatch, DestinationStatusChange, DestinationStore, NewDestination,
@@ -21,6 +22,7 @@ use super::{
     Fail, bump, control, count, found, invalid, json_at, millis_at, on_foreign_key, opt_json_at,
     opt_parsed_at, opt_uuid_at, parsed_at, to_json, u64_at, uuid_at, uuid_key,
 };
+use crate::auth::{audited, insert_audit};
 use crate::outbox::finalize_deleted_destination;
 use crate::store::SqliteStore;
 use crate::tenancy::tenant_key;
@@ -191,12 +193,111 @@ fn insert_error(error: rusqlite::Error) -> Fail {
     }
 }
 
+/// What [`write_patch`] did: the destination as the write left it, and whether its target
+/// changed.
+struct Patched {
+    written: StoredDestination,
+    retargeted: bool,
+}
+
+/// Writes `patch` to the tenant's destination `id` in `tx`, bumping `config_generation` when the
+/// target changes: `NotFound` when the tenant has no such destination, or the patch names a quiet
+/// schedule that is not the tenant's.
+fn write_patch(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    id: DestinationId,
+    patch: DestinationPatch,
+    now: UtcMillis,
+) -> Result<Patched, Fail> {
+    let (current, stored_hash) = tx
+        .query_row(
+            &format!(
+                "SELECT {DESTINATION_COLUMNS} FROM destinations
+                 WHERE tenant_id = ?1 AND id = ?2"
+            ),
+            (tenant_key(tenant), uuid_key(id.as_uuid())),
+            |row| Ok((destination_row(row)?, row.get::<_, Vec<u8>>(15)?)),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Fail::Store(StoreError::NotFound),
+            error => Fail::Sqlite(error),
+        })?;
+    let (config_enc, hash) = match patch.config {
+        Some(config) => (config.sealed, target_hash(&config.target)),
+        None => (current.config_enc, stored_hash.clone()),
+    };
+    let retargeted = hash != stored_hash;
+    let generation = if retargeted {
+        current
+            .config_generation
+            .checked_add(1)
+            .ok_or(Fail::Store(StoreError::Conflict))?
+    } else {
+        current.config_generation
+    };
+    let default_format = patch.default_format.unwrap_or(current.default_format);
+    let updated = tx.execute(
+        "UPDATE destinations SET name = ?3, class = ?4, auto_route = ?5, config_enc = ?6,
+             target_hash = ?7, config_generation = ?8, mentions_json = ?9,
+             digest_every_ms = ?10, digest_max_items = ?11, default_format_json = ?12,
+             quiet_schedule_id = ?13, updated_at = ?14
+         WHERE tenant_id = ?1 AND id = ?2",
+        params![
+            tenant_key(tenant),
+            uuid_key(id.as_uuid()),
+            patch.name.unwrap_or(current.name).as_str(),
+            class_name(patch.class.unwrap_or(current.class)),
+            patch.auto_route.unwrap_or(current.auto_route),
+            config_enc,
+            hash,
+            i64::try_from(generation).map_err(|_| Fail::Store(StoreError::Conflict))?,
+            to_json(&patch.mentions.unwrap_or(current.mentions))?,
+            cadence_millis(patch.digest_every.unwrap_or(current.digest_every))?,
+            patch
+                .digest_max_items
+                .unwrap_or(current.digest_max_items)
+                .map(NonZeroU32::get),
+            default_format.as_ref().map(to_json).transpose()?,
+            patch
+                .quiet_schedule
+                .unwrap_or(current.quiet_schedule)
+                .map(|schedule| uuid_key(schedule.as_uuid())),
+            now.as_millis(),
+        ],
+    );
+    found(on_foreign_key(updated, StoreError::NotFound)?)?;
+    let written = read_destinations(tx, tenant, Some(id))?
+        .pop()
+        .ok_or(Fail::Store(StoreError::NotFound))?;
+    Ok(Patched {
+        written,
+        retargeted,
+    })
+}
+
+/// Appends `actor`'s `action` on the tenant's destination `id` to the audit log in `tx`: ids and
+/// the action only.
+fn audit(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    actor: AuditActor,
+    action: AuditAction,
+    id: DestinationId,
+    now: UtcMillis,
+) -> Result<(), Fail> {
+    let entry = audited(actor, action, AuditTarget::Destination(id), now);
+    insert_audit(tx, tenant, &entry)?;
+    Ok(())
+}
+
 impl DestinationStore for SqliteStore {
     async fn create_destination(
         &self,
         tenant: TenantId,
         destination: &NewDestination,
         limits: &Limits,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<(DestinationId, ConfigRevision)> {
         let new = destination.clone();
@@ -251,6 +352,7 @@ impl DestinationStore for SqliteStore {
                 ],
             );
             inserted.map_err(insert_error)?;
+            audit(tx, tenant, actor, AuditAction::DestinationCreated, id, now)?;
             Ok((id, revision))
         })
         .await
@@ -261,74 +363,50 @@ impl DestinationStore for SqliteStore {
         tenant: TenantId,
         id: DestinationId,
         patch: &DestinationPatch,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<(ConfigRevision, StoredDestination)> {
         let patch = patch.clone();
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
-            let (current, stored_hash) = tx
-                .query_row(
-                    &format!(
-                        "SELECT {DESTINATION_COLUMNS} FROM destinations
-                         WHERE tenant_id = ?1 AND id = ?2"
-                    ),
-                    (tenant_key(tenant), uuid_key(id.as_uuid())),
-                    |row| Ok((destination_row(row)?, row.get::<_, Vec<u8>>(15)?)),
-                )
-                .map_err(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Fail::Store(StoreError::NotFound),
-                    error => Fail::Sqlite(error),
-                })?;
-            let (config_enc, hash, generation) = match patch.config {
-                Some(config) => {
-                    let hash = target_hash(&config.target);
-                    let generation = if hash == stored_hash {
-                        current.config_generation
-                    } else {
-                        current
-                            .config_generation
-                            .checked_add(1)
-                            .ok_or(Fail::Store(StoreError::Conflict))?
-                    };
-                    (config.sealed, hash, generation)
-                }
-                None => (current.config_enc, stored_hash, current.config_generation),
-            };
-            let default_format = patch.default_format.unwrap_or(current.default_format);
-            let updated = tx.execute(
-                "UPDATE destinations SET name = ?3, class = ?4, auto_route = ?5, config_enc = ?6,
-                     target_hash = ?7, config_generation = ?8, mentions_json = ?9,
-                     digest_every_ms = ?10, digest_max_items = ?11, default_format_json = ?12,
-                     quiet_schedule_id = ?13, updated_at = ?14
-                 WHERE tenant_id = ?1 AND id = ?2",
-                params![
-                    tenant_key(tenant),
-                    uuid_key(id.as_uuid()),
-                    patch.name.unwrap_or(current.name).as_str(),
-                    class_name(patch.class.unwrap_or(current.class)),
-                    patch.auto_route.unwrap_or(current.auto_route),
-                    config_enc,
-                    hash,
-                    i64::try_from(generation).map_err(|_| Fail::Store(StoreError::Conflict))?,
-                    to_json(&patch.mentions.unwrap_or(current.mentions))?,
-                    cadence_millis(patch.digest_every.unwrap_or(current.digest_every))?,
-                    patch
-                        .digest_max_items
-                        .unwrap_or(current.digest_max_items)
-                        .map(NonZeroU32::get),
-                    default_format.as_ref().map(to_json).transpose()?,
-                    patch
-                        .quiet_schedule
-                        .unwrap_or(current.quiet_schedule)
-                        .map(|schedule| uuid_key(schedule.as_uuid())),
-                    now.as_millis(),
-                ],
-            );
-            found(on_foreign_key(updated, StoreError::NotFound)?)?;
-            let written = read_destinations(tx, tenant, Some(id))?
-                .pop()
-                .ok_or(Fail::Store(StoreError::NotFound))?;
-            Ok((revision, written))
+            let patched = write_patch(tx, tenant, id, patch, now)?;
+            audit(tx, tenant, actor, AuditAction::DestinationChanged, id, now)?;
+            Ok((revision, patched.written))
+        })
+        .await
+    }
+
+    async fn rotate_destination_secret(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        patch: &DestinationPatch,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<(ConfigRevision, StoredDestination)> {
+        if patch.config.is_none() {
+            return Err(StoreError::Conflict);
+        }
+        let besides_secret = DestinationPatch {
+            config: None,
+            ..patch.clone()
+        } != DestinationPatch::default();
+        let patch = patch.clone();
+        control(self, move |tx| {
+            let revision = bump(tx, tenant)?;
+            let patched = write_patch(tx, tenant, id, patch, now)?;
+            audit(
+                tx,
+                tenant,
+                actor,
+                AuditAction::DestinationSecretRotated,
+                id,
+                now,
+            )?;
+            if besides_secret || patched.retargeted {
+                audit(tx, tenant, actor, AuditAction::DestinationChanged, id, now)?;
+            }
+            Ok((revision, patched.written))
         })
         .await
     }
@@ -338,6 +416,7 @@ impl DestinationStore for SqliteStore {
         tenant: TenantId,
         id: DestinationId,
         change: &DestinationStatusChange,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
         let change = change.clone();
@@ -371,6 +450,7 @@ impl DestinationStore for SqliteStore {
                     status_name(DestinationStatus::Active),
                 ),
             )?)?;
+            audit(tx, tenant, actor, AuditAction::DestinationStatusChanged, id, now)?;
             Ok(revision)
         })
         .await
@@ -380,6 +460,7 @@ impl DestinationStore for SqliteStore {
         &self,
         tenant: TenantId,
         id: DestinationId,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<ConfigRevision> {
         control(self, move |tx| {
@@ -391,6 +472,7 @@ impl DestinationStore for SqliteStore {
             // In the same transaction: it invalidates every outstanding lease on the destination's
             // rows, so no new request starts; a request already in flight cannot be recalled.
             finalize_deleted_destination(tx, tenant, id, now)?;
+            audit(tx, tenant, actor, AuditAction::DestinationDeleted, id, now)?;
             Ok(revision)
         })
         .await

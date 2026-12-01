@@ -184,6 +184,7 @@ impl DestinationStore for NullStore {
             TenantId,
             &NewDestination,
             &Limits,
+            AuditActor,
             UtcMillis
         ) -> (DestinationId, ConfigRevision);
         fn update_destination(
@@ -191,6 +192,15 @@ impl DestinationStore for NullStore {
             TenantId,
             DestinationId,
             &DestinationPatch,
+            AuditActor,
+            UtcMillis
+        ) -> (ConfigRevision, StoredDestination);
+        fn rotate_destination_secret(
+            &self,
+            TenantId,
+            DestinationId,
+            &DestinationPatch,
+            AuditActor,
             UtcMillis
         ) -> (ConfigRevision, StoredDestination);
         fn set_destination_status(
@@ -198,9 +208,16 @@ impl DestinationStore for NullStore {
             TenantId,
             DestinationId,
             &DestinationStatusChange,
+            AuditActor,
             UtcMillis
         ) -> ConfigRevision;
-        fn delete_destination(&self, TenantId, DestinationId, UtcMillis) -> ConfigRevision;
+        fn delete_destination(
+            &self,
+            TenantId,
+            DestinationId,
+            AuditActor,
+            UtcMillis
+        ) -> ConfigRevision;
         fn destination(&self, TenantId, DestinationId) -> Option<StoredDestination>;
         fn destinations(&self, TenantId) -> Vec<StoredDestination>;
         fn active_destinations(&self) -> Vec<ActiveDestination>;
@@ -635,6 +652,7 @@ impl DestinationStore for TestStore {
             tenant: TenantId,
             destination: &NewDestination,
             limits: &Limits,
+            actor: AuditActor,
             now: UtcMillis
         ) -> (DestinationId, ConfigRevision);
         fn update_destination(
@@ -642,6 +660,15 @@ impl DestinationStore for TestStore {
             tenant: TenantId,
             id: DestinationId,
             patch: &DestinationPatch,
+            actor: AuditActor,
+            now: UtcMillis
+        ) -> (ConfigRevision, StoredDestination);
+        fn rotate_destination_secret(
+            &self,
+            tenant: TenantId,
+            id: DestinationId,
+            patch: &DestinationPatch,
+            actor: AuditActor,
             now: UtcMillis
         ) -> (ConfigRevision, StoredDestination);
         fn set_destination_status(
@@ -649,12 +676,14 @@ impl DestinationStore for TestStore {
             tenant: TenantId,
             id: DestinationId,
             change: &DestinationStatusChange,
+            actor: AuditActor,
             now: UtcMillis
         ) -> ConfigRevision;
         fn delete_destination(
             &self,
             tenant: TenantId,
             id: DestinationId,
+            actor: AuditActor,
             now: UtcMillis
         ) -> ConfigRevision;
         fn destination(&self, tenant: TenantId, id: DestinationId) -> Option<StoredDestination>;

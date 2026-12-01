@@ -4,6 +4,7 @@
 //! `support` is shared by all of them. U00b3 declared the tree, so units fill their files and
 //! never add modules here.
 
+mod f5_destination_audit;
 mod support;
 mod u00b3_payloads;
 mod u00b3_routes;

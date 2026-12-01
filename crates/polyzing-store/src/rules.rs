@@ -29,6 +29,7 @@ use polyzing_core::rules::firing::{GroupState, StateKey, Suppression};
 use polyzing_core::schedule::QuietSchedule;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::AuditActor;
 use crate::error::StoreResult;
 
 /// Why a rule or destination has its status, such as a plan downgrade: 1 to 200 characters.
@@ -680,46 +681,84 @@ pub trait ListStore: Send + Sync {
 }
 
 /// Destinations (A §7, §10.2).
+///
+/// Every mutation here takes an [`AuditActor`] and appends its own audit entry, targeting the
+/// destination, in the transaction that makes the change, as `UserStore` describes: a failed
+/// entry rolls the change back, and a failed call writes none. An entry holds ids and the action
+/// only, never a config, target or secret.
 pub trait DestinationStore: Send + Sync {
     /// Creates the destination `destination.id` with `config_generation` 1, checking
     /// `Limits::destinations` and `Limits::destination_kinds` in the same transaction, and returns
     /// that id with the new revision. `StoreError::Conflict` when a destination of any tenant
-    /// already has the id; nothing is written then.
+    /// already has the id; nothing is written then. Audited as [`DestinationCreated`].
+    ///
+    /// [`DestinationCreated`]: crate::auth::AuditAction::DestinationCreated
     fn create_destination(
         &self,
         tenant: TenantId,
         destination: &NewDestination,
         limits: &Limits,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<(DestinationId, ConfigRevision)>> + Send;
 
     /// Changes a destination. `config_generation` is bumped when the target changes (a new URL or
     /// channel), not on a rename or a secret rotation (A §7.1). Returns the new revision and the
     /// destination as the write left it, read in the same transaction: its status and reason
-    /// as they stand, whoever set them, and the `config_generation` the write decided.
+    /// as they stand, whoever set them, and the `config_generation` the write decided. Audited
+    /// as [`DestinationChanged`]; a config with a new secret goes through
+    /// [`rotate_destination_secret`](Self::rotate_destination_secret) instead.
+    ///
+    /// [`DestinationChanged`]: crate::auth::AuditAction::DestinationChanged
     fn update_destination(
         &self,
         tenant: TenantId,
         id: DestinationId,
         patch: &DestinationPatch,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<(ConfigRevision, StoredDestination)>> + Send;
+
+    /// Changes a destination as [`update_destination`](Self::update_destination) does, where
+    /// `patch.config` is a config sealed with a new secret, such as a webhook's rotated signing
+    /// secret. Audited as [`DestinationSecretRotated`] and, in the same transaction, as
+    /// [`DestinationChanged`] too when the patch changes anything else: another field, or the
+    /// target. A patch without a config has no secret to rotate and is `StoreError::Conflict`;
+    /// nothing is written then.
+    ///
+    /// [`DestinationSecretRotated`]: crate::auth::AuditAction::DestinationSecretRotated
+    /// [`DestinationChanged`]: crate::auth::AuditAction::DestinationChanged
+    fn rotate_destination_secret(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        patch: &DestinationPatch,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<(ConfigRevision, StoredDestination)>> + Send;
 
     /// Changes a destination's status: its owner pausing it, or an actor disabling it after
-    /// permanent failures (A §7.3).
+    /// permanent failures (A §7.3). Audited as [`DestinationStatusChanged`], without the reason.
+    ///
+    /// [`DestinationStatusChanged`]: crate::auth::AuditAction::DestinationStatusChanged
     fn set_destination_status(
         &self,
         tenant: TenantId,
         id: DestinationId,
         change: &DestinationStatusChange,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<ConfigRevision>> + Send;
 
-    /// Deletes a destination. Its committed delivery rows stay for the delivery log.
+    /// Deletes a destination. Its committed delivery rows stay for the delivery log. Audited as
+    /// [`DestinationDeleted`].
+    ///
+    /// [`DestinationDeleted`]: crate::auth::AuditAction::DestinationDeleted
     fn delete_destination(
         &self,
         tenant: TenantId,
         id: DestinationId,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<ConfigRevision>> + Send;
 

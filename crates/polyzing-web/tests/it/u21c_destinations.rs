@@ -297,7 +297,7 @@ impl EngineControl for Engine {
                     .map_err(|_| EngineUnavailable::Failed)?;
                 for destination in all {
                     store
-                        .delete_destination(tenant, destination.id, NOW)
+                        .delete_destination(tenant, destination.id, AuditActor::System, NOW)
                         .await
                         .map_err(|_| EngineUnavailable::Failed)?;
                 }
@@ -494,7 +494,7 @@ impl Harness {
             quiet_schedule: None,
         };
         self.store
-            .create_destination(tenant, &new, &Limits::default(), NOW)
+            .create_destination(tenant, &new, &Limits::default(), AuditActor::System, NOW)
             .await?;
         Ok(self
             .store
@@ -1187,7 +1187,7 @@ async fn status_turns_a_destination_off_and_on_and_replay_waits_for_on() -> Test
         reason: Some("over the plan".parse()?),
     };
     h.store
-        .set_destination_status(h.tenant, id, &change, NOW)
+        .set_destination_status(h.tenant, id, &change, AuditActor::System, NOW)
         .await?;
     let lift = h
         .api(Method::PATCH, &path(id), Some(json!({"status": "active"})))
@@ -1357,7 +1357,7 @@ async fn a_config_sealed_for_another_destination_is_shown_as_unreadable() -> Tes
         ..polyzing_store::rules::DestinationPatch::default()
     };
     h.store
-        .update_destination(h.tenant, mine.id, &patch, NOW)
+        .update_destination(h.tenant, mine.id, &patch, AuditActor::System, NOW)
         .await?;
     let reply = h.api(Method::GET, &path(mine.id), None).await?;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
@@ -1724,7 +1724,7 @@ async fn a_disable_during_a_change_is_answered_as_stored() -> TestResult {
         reason: Some("HTTP 410".parse()?),
     };
     h.store
-        .set_destination_status(h.tenant, id, &disable, NOW)
+        .set_destination_status(h.tenant, id, &disable, AuditActor::System, NOW)
         .await?;
     gate.notify_one();
     let reply = tokio::time::timeout(PATIENCE, patch).await???;
@@ -1786,7 +1786,13 @@ async fn a_change_whose_answer_cannot_be_written_changes_nothing() -> TestResult
         quiet_schedule: None,
     };
     h.store
-        .create_destination(h.tenant, &new, &Limits::default(), YEAR_10000)
+        .create_destination(
+            h.tenant,
+            &new,
+            &Limits::default(),
+            AuditActor::System,
+            YEAR_10000,
+        )
         .await?;
     let before = h.stored(id).await?;
     let saved = h.store.config_revision(h.tenant).await?;

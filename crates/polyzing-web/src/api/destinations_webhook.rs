@@ -8,7 +8,8 @@
 //! carries the destination id, the new secret (the only time it is shown), the public config and
 //! how activation went, with `Cache-Control: no-store`. A destination of another kind is 409, and
 //! so is a rotation while the secret the last one replaced still signs, saying until when; a
-//! process that builds no webhook kind, or a stored config that does not open, answers 503.
+//! process that builds no webhook kind, or a stored config that does not open, answers 503. The
+//! store audits the write as the principal's secret rotation.
 //!
 //! The store writes a destination's whole sealed config and has no compare-and-set, so two
 //! changes prepared from one read would lose one of them: a secret already shown, or a new URL.
@@ -31,7 +32,7 @@ use polyzing_core::destination::DestinationKind;
 use polyzing_core::ids::{ConfigRevision, DestinationId, TenantId};
 use polyzing_delivery::kinds::PrepareError;
 use polyzing_delivery::webhook::ROTATE_SECRET;
-use polyzing_store::auth::ApiScope;
+use polyzing_store::auth::{ApiScope, AuditActor};
 use polyzing_store::error::StoreResult;
 use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig, StoredDestination};
 use secrecy::ExposeSecret as _;
@@ -94,7 +95,9 @@ async fn rotate<S: WebStore>(
         ..DestinationPatch::default()
     };
     let now = ctx.clock.now();
-    let (revision, _) = write_under(Arc::clone(&ctx.store), held, tenant, id, patch, now)
+    let write = ConfigWrite::SecretRotation;
+    let actor = principal.audit_actor();
+    let (revision, _) = write_under(Arc::clone(&ctx.store), held, patch, write, actor, now)
         .await
         .map_err(|error| internal(format!("the rotation's write failed to finish: {error}")))?
         .map_err(store_error)?;
@@ -135,10 +138,20 @@ fn prepare_error(error: PrepareError) -> ApiError {
     }
 }
 
-/// Writes `patch` to `tenant`'s `destination` in a task of its own that releases `held` once
-/// the store has answered. The SQLite writer commits a queued job whether or not anyone still
-/// awaits it, so the lock must outlive a request dropped mid-write (its client gone): otherwise
-/// the next change would read the config this write is about to replace.
+/// Which store write a destination change is, and so how the audit log records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigWrite {
+    /// A change: `DestinationStore::update_destination`.
+    Change,
+    /// A change whose config carries a new secret: `DestinationStore::rotate_destination_secret`.
+    SecretRotation,
+}
+
+/// Writes `patch` as `write` by `actor` to the destination `held` locks, in a task of its own
+/// that releases `held` once the store has answered. The SQLite writer commits a queued job
+/// whether or not anyone still awaits it, so the lock must outlive a request dropped mid-write
+/// (its client gone): otherwise the next change would read the config this write is about to
+/// replace.
 ///
 /// # Errors
 ///
@@ -146,22 +159,32 @@ fn prepare_error(error: PrepareError) -> ApiError {
 pub(crate) async fn write_under<S>(
     store: Arc<S>,
     held: DestinationLock,
-    tenant: TenantId,
-    destination: DestinationId,
     patch: DestinationPatch,
+    write: ConfigWrite,
+    actor: AuditActor,
     now: UtcMillis,
 ) -> Result<StoreResult<(ConfigRevision, StoredDestination)>, JoinError>
 where
     S: DestinationStore + 'static,
 {
-    let write = tokio::spawn(async move {
-        let written = store
-            .update_destination(tenant, destination, &patch, now)
-            .await;
+    let (tenant, destination) = held.key;
+    let task = tokio::spawn(async move {
+        let written = match write {
+            ConfigWrite::Change => {
+                store
+                    .update_destination(tenant, destination, &patch, actor, now)
+                    .await
+            }
+            ConfigWrite::SecretRotation => {
+                store
+                    .rotate_destination_secret(tenant, destination, &patch, actor, now)
+                    .await
+            }
+        };
         drop(held);
         written
     });
-    write.await
+    task.await
 }
 
 /// This process's destination locks by tenant and destination. An entry is live while a request
@@ -257,8 +280,20 @@ mod tests {
             _: TenantId,
             _: &NewDestination,
             _: &Limits,
+            _: AuditActor,
             _: UtcMillis,
         ) -> StoreResult<(DestinationId, ConfigRevision)> {
+            Err(StoreError::Closed)
+        }
+
+        async fn rotate_destination_secret(
+            &self,
+            _: TenantId,
+            _: DestinationId,
+            _: &DestinationPatch,
+            _: AuditActor,
+            _: UtcMillis,
+        ) -> StoreResult<(ConfigRevision, StoredDestination)> {
             Err(StoreError::Closed)
         }
 
@@ -267,6 +302,7 @@ mod tests {
             _: TenantId,
             id: DestinationId,
             patch: &DestinationPatch,
+            _: AuditActor,
             now: UtcMillis,
         ) -> StoreResult<(ConfigRevision, StoredDestination)> {
             self.started.send_replace(true);
@@ -300,6 +336,7 @@ mod tests {
             _: TenantId,
             _: DestinationId,
             _: &DestinationStatusChange,
+            _: AuditActor,
             _: UtcMillis,
         ) -> StoreResult<ConfigRevision> {
             Err(StoreError::Closed)
@@ -309,6 +346,7 @@ mod tests {
             &self,
             _: TenantId,
             _: DestinationId,
+            _: AuditActor,
             _: UtcMillis,
         ) -> StoreResult<ConfigRevision> {
             Err(StoreError::Closed)
@@ -353,9 +391,9 @@ mod tests {
         let write = write_under(
             Arc::clone(&store),
             held,
-            tenant,
-            destination,
             patch,
+            ConfigWrite::Change,
+            AuditActor::System,
             UtcMillis::UNIX_EPOCH,
         );
         // The request waits while its write is under way, and then its client goes away.

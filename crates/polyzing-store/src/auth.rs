@@ -16,7 +16,7 @@ use std::time::Duration;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::{ApiKeyMac, PasswordHash, SessionTokenHash};
 use polyzing_core::entitlements::Limits;
-use polyzing_core::ids::{ApiKeyId, SourceId, TenantId, UserId};
+use polyzing_core::ids::{ApiKeyId, DestinationId, SourceId, TenantId, UserId};
 
 use crate::error::StoreResult;
 
@@ -591,6 +591,17 @@ named_enum! {
         ApiKeyCreated = "api_key.created",
         /// An API key was revoked.
         ApiKeyRevoked = "api_key.revoked",
+        /// A destination was created.
+        DestinationCreated = "destination.created",
+        /// A destination's settings or config were changed: a name, a class, a target, anything
+        /// but its status alone.
+        DestinationChanged = "destination.changed",
+        /// A destination was paused, resumed, disabled or suspended.
+        DestinationStatusChanged = "destination.status_changed",
+        /// A destination was deleted.
+        DestinationDeleted = "destination.deleted",
+        /// A destination's secret, such as a webhook's signing secret, was replaced by a new one.
+        DestinationSecretRotated = "destination.secret_rotated",
     }
 }
 
@@ -603,6 +614,8 @@ pub enum AuditTarget {
     Source(SourceId),
     /// An API key.
     ApiKey(ApiKeyId),
+    /// A destination.
+    Destination(DestinationId),
 }
 
 /// An audit entry to append: actor, action, target, time.
@@ -633,13 +646,13 @@ pub struct StoredAuditEntry {
 
 /// Users, memberships and the local password identity.
 ///
-/// Every mutation of this trait, [`SessionStore`], [`SourceStore`] and [`ApiKeyStore`] that
-/// takes an [`AuditActor`] appends its own audit entry (actor, the method's fixed
-/// [`AuditAction`] and target, time) in the transaction that makes the change: the change and
-/// its entry commit together, and when the entry cannot be written the change rolls back and
-/// the error is returned. A call that fails (`NotFound`, `Conflict`, a limit) writes no
-/// entry. [`AuditLog::append_audit`] is only for events that change no row, such as a
-/// refused login.
+/// Every mutation of this trait, [`SessionStore`], [`SourceStore`], [`ApiKeyStore`] and
+/// [`DestinationStore`](crate::rules::DestinationStore) that takes an [`AuditActor`] appends its
+/// own audit entry (actor, the method's fixed [`AuditAction`] and target, time) in the
+/// transaction that makes the change: the change and its entry commit together, and when the
+/// entry cannot be written the change rolls back and the error is returned. A call that fails
+/// (`NotFound`, `Conflict`, a limit) writes no entry. [`AuditLog::append_audit`] is only for
+/// events that change no row, such as a refused login.
 pub trait UserStore: Send + Sync {
     /// Creates the tenant's Owner with a local password identity (first-boot setup);
     /// `StoreError::Conflict` when the tenant already has one. Audited as
