@@ -24,8 +24,9 @@ use std::sync::Arc;
 use polyzing_app::config::Env;
 use polyzing_app::config::core::{CoreConfig, DEFAULT_BIND};
 use polyzing_app::keys::{self, KeyOrigin};
+use polyzing_app::lock::InstanceLock;
 use polyzing_app::run::{MAX_PASSWORD_BYTES, TokenFileError, admin_password, read_setup_token};
-use polyzing_app::start::backups::{exists, pending};
+use polyzing_app::start::backups::{exists, pending_locked};
 use polyzing_core::clock::{Clock as _, SystemClock};
 use polyzing_core::crypto::{PasswordHash, SetupToken};
 use polyzing_store::auth::{AuditActor, UserStore as _};
@@ -58,7 +59,7 @@ pub async fn set_password(env: Env) -> Exit {
         }
     };
     let outcome = match read_password().await {
-        Ok(password) => replace_password(&cfg.core, password).await,
+        Ok(password) => replace_password(&cfg.core, password, &lock).await,
         Err(reason) => Err(reason),
     };
     drop(lock);
@@ -107,7 +108,11 @@ async fn read_password() -> Result<PasswordHash, String> {
 
 /// Opens the store, making the master key first on a fresh data directory, and sets the
 /// Owner's password. The caller holds the instance lock.
-async fn replace_password(core: &CoreConfig, password: PasswordHash) -> Result<Changed, String> {
+async fn replace_password(
+    core: &CoreConfig,
+    password: PasswordHash,
+    lock: &InstanceLock,
+) -> Result<Changed, String> {
     let data_dir = core.data_dir.clone();
     let origin = tokio::task::spawn_blocking(move || keys::load_or_create(&data_dir))
         .await
@@ -121,10 +126,12 @@ async fn replace_password(core: &CoreConfig, password: PasswordHash) -> Result<C
         ));
     }
     let database = core.database_path();
-    let waiting = pending(&database)
-        .await
-        .map_err(|error| format!("cannot read the applied migrations: {error}"))?;
-    if exists(&database).await.map_err(|error| error.to_string())? && !waiting.is_empty() {
+    if exists(&database).await.map_err(|error| error.to_string())?
+        && !pending_locked(&database, lock)
+            .await
+            .map_err(|error| format!("cannot read the applied migrations: {error}"))?
+            .is_empty()
+    {
         return Err("migrations are pending; run polyzing migrate first".to_owned());
     }
     let store = SqliteStore::open(&database, Arc::new(SystemClock))

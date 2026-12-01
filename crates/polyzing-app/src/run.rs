@@ -165,7 +165,7 @@ pub async fn run_with(cfg: Config, deps: Deps) -> Result<RunningApp, StartError>
     let data_dir = cfg.core.data_dir.clone();
     let (lock, keys) = blocking("the data directory", move || lock_and_keys(&data_dir)).await?;
     let metrics = telemetry::metrics();
-    backup_before_migrating(&cfg.core, clock.now()).await?;
+    backup_before_migrating(&cfg.core, clock.now(), &lock).await?;
     let store = SqliteStore::open(&cfg.core.database_path(), Arc::clone(&clock)).await?;
     let mut supervisor = Supervisor::new();
     match start_all(&cfg, &store, &clock, keys, metrics, &mut supervisor).await {
@@ -233,8 +233,12 @@ fn lock_and_keys(data_dir: &Path) -> Result<(InstanceLock, SubKeys), StartError>
 
 /// Writes a backup when the database has pending migrations, before they are applied
 /// (A §10.3); a failed backup stops the start, so nothing is migrated without one.
-async fn backup_before_migrating(core: &CoreConfig, now: UtcMillis) -> Result<(), StartError> {
-    let written = backups::before_migrating(&core.data_dir, &core.database_path(), now)
+async fn backup_before_migrating(
+    core: &CoreConfig,
+    now: UtcMillis,
+    lock: &InstanceLock,
+) -> Result<(), StartError> {
+    let written = backups::before_migrating(&core.data_dir, &core.database_path(), now, lock)
         .await
         .map_err(|error| StartError::Io {
             what: "the backup before migrating",
@@ -565,7 +569,8 @@ fn usable_token(path: &Path) -> bool {
     read_setup_token(path).is_ok()
 }
 
-/// Why there is no usable setup token.
+/// Why there is no usable setup token. The rules are the setup page's
+/// (`polyzing_web::setup`), so `polyzing admin setup-url` never prints a link `/setup` refuses.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenFileError {
     /// No file: setup is done, or `serve` never started on this data directory.
@@ -573,40 +578,68 @@ pub enum TokenFileError {
         "no setup token: setup is done, or polyzing serve has not started on this data directory yet"
     )]
     Missing,
-    /// Not what first boot writes.
+    /// A symlink, a directory or anything else but a regular file.
+    #[error("not a regular file; polyzing serve writes the setup token as one")]
+    NotRegular,
+    /// A mode other than 0600 or stricter.
     #[error(
-        "not a setup token file: it must be a regular file of mode 0600 that polyzing serve wrote"
+        "its mode lets others read it or carries more bits than 0600; it must be 0600 or stricter"
     )]
-    Unusable,
+    Exposed,
+    /// Owned by another user than this process's.
+    #[error("it belongs to another user; run this as the user polyzing serve runs as")]
+    ForeignOwner,
+    /// This process's user cannot be found out (no `/proc/self`).
+    #[error("this process's user cannot be found out from /proc/self")]
+    UnknownUser,
+    /// The file opened is not the one checked: it was replaced in between.
+    #[error("the file was replaced while it was read")]
+    Replaced,
+    /// It does not hold a token.
+    #[error("it does not hold a setup token")]
+    Malformed,
     /// It could not be read.
     #[error(transparent)]
     Unreadable(#[from] io::Error),
 }
 
-/// The token in the setup token file at `path`, which must be what first boot writes: a
-/// regular file, not a symlink, of mode 0600 or stricter, holding a token and a newline.
-/// Blocking. Never logs the token.
+/// The token in the setup token file at `path`, checked by the setup page's rules: checked
+/// without following a symlink, a regular file of mode 0600 or stricter owned by this process's
+/// user, and the file opened is the one checked. One trailing newline is allowed. Blocking.
+/// Never logs the token.
 ///
 /// # Errors
 ///
-/// [`TokenFileError`]: no file, not such a file, or unreadable.
+/// [`TokenFileError`] naming the rule the file breaks.
 pub fn read_setup_token(path: &Path) -> Result<SetupToken, TokenFileError> {
-    let metadata = match std::fs::symlink_metadata(path) {
+    let checked = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(TokenFileError::Missing);
         }
         Err(error) => return Err(error.into()),
     };
-    if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 {
-        return Err(TokenFileError::Unusable);
+    if !checked.file_type().is_file() {
+        return Err(TokenFileError::NotRegular);
+    }
+    if checked.mode() & 0o7777 & !0o600 != 0 {
+        return Err(TokenFileError::Exposed);
+    }
+    let user = std::fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid())
+        .map_err(|_| TokenFileError::UnknownUser)?;
+    if checked.uid() != user {
+        return Err(TokenFileError::ForeignOwner);
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+        return Err(TokenFileError::Replaced);
     }
     let mut text = Zeroizing::new(String::new());
-    std::fs::File::open(path)?
-        .take(MAX_TOKEN_FILE_BYTES)
-        .read_to_string(&mut text)?;
+    file.take(MAX_TOKEN_FILE_BYTES).read_to_string(&mut text)?;
     SetupToken::parse(text.strip_suffix('\n').unwrap_or(&text))
-        .map_err(|_| TokenFileError::Unusable)
+        .map_err(|_| TokenFileError::Malformed)
 }
 
 /// Deletes a setup token file that outlived setup; a failure is logged, as setup refuses once
@@ -740,22 +773,31 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(format!("{}\n", token.expose_secret()), text);
         assert!(usable_token(&path));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(matches!(
-            read_setup_token(&path),
-            Err(TokenFileError::Unusable)
-        ));
+        // The rules of the setup page: 0600 or stricter, so no execute bit either.
+        for exposed in [0o640, 0o700, 0o604, 0o4600, 0o610] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(exposed)).unwrap();
+            assert!(
+                matches!(read_setup_token(&path), Err(TokenFileError::Exposed)),
+                "{exposed:o}"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(read_setup_token(&path).is_ok());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(matches!(
             read_setup_token(&link),
-            Err(TokenFileError::Unusable)
+            Err(TokenFileError::NotRegular)
+        ));
+        assert!(matches!(
+            read_setup_token(dir.path()),
+            Err(TokenFileError::NotRegular)
         ));
         std::fs::write(&path, b"not a token\n").unwrap();
         assert!(matches!(
             read_setup_token(&path),
-            Err(TokenFileError::Unusable)
+            Err(TokenFileError::Malformed)
         ));
         assert!(!usable_token(&path));
         let error = read_setup_token(&dir.path().join("absent")).unwrap_err();

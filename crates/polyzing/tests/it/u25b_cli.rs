@@ -19,15 +19,16 @@ use polyzing_app::config::limits::{
     DESTINATIONS, DETECTORS_PER_TOKEN, MARKETS, MEMBERS, RULES, SOURCES, WALLETS,
 };
 use polyzing_app::config::webhooks::ALLOWED_CIDRS;
-use polyzing_app::keys::master_key_path;
+use polyzing_app::keys::{self, master_key_path};
 use polyzing_app::start::backups::backups_dir;
 use polyzing_core::clock::{Clock as _, SystemClock};
+use polyzing_core::ids::Seq;
 use polyzing_e2e::app::{Auth, Client, Method, Session};
 use polyzing_e2e::process::{Binary, Serve};
 use polyzing_store::error::StoreError;
 use polyzing_store_sqlite::migrate::MIGRATIONS;
 use polyzing_store_sqlite::store::SqliteStore;
-use polyzing_store_sqlite::writer::WriteLane;
+use polyzing_store_sqlite::writer::{WriteLane, Writer};
 use polyzing_testkit::fake_webhook::{FakeWebhook, Received, Verdict};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
@@ -573,14 +574,15 @@ async fn post_event(client: &Client, key: &str, title: &str) -> TestResult<Value
     }
 }
 
-/// The first request `fake` received whose body mentions `title`, waiting for more until one
-/// does, at most [`DELIVERY`] for each.
-async fn delivered(fake: &FakeWebhook, title: &str) -> TestResult<Received> {
-    let mut count = 1;
+/// The first request `fake` received after its first `after` whose body mentions `title`,
+/// waiting for more until one does, at most [`DELIVERY`] for each.
+async fn delivered(fake: &FakeWebhook, after: usize, title: &str) -> TestResult<Received> {
+    let mut count = after + 1;
     loop {
         let received = timeout(DELIVERY, fake.wait_for(count)).await?;
         if let Some(found) = received
             .iter()
+            .skip(after)
             .find(|request| String::from_utf8_lossy(&request.body).contains(title))
         {
             return Ok(found.clone());
@@ -626,6 +628,9 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
     stopped(stop(running).await.unwrap());
     let written = backups(&data).unwrap();
     assert_eq!(written.len(), 1, "{written:?}");
+    // Only what the restored server sends counts from here on.
+    let restore_point = fake.received().len();
+    assert_eq!(restore_point, 1, "the original server sent once");
 
     // Restore into a new data directory: the backup as the database, and the master key.
     let restored = dir.path().join("restored");
@@ -644,9 +649,14 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
     assert!(alerts.text().contains(&alert_id), "{}", alerts.text());
     // The key still verifies and the sealed webhook secret still signs.
     post_event(&client, &key, "after-restore").await.unwrap();
-    let after = delivered(&fake, "after-restore").await.unwrap();
+    let after = delivered(&fake, restore_point, "after-restore")
+        .await
+        .unwrap();
     assert_eq!(after.verdict, Verdict::Verified);
-    let resent = delivered(&fake, "before-backup").await.unwrap();
+    // The delivery under way at the backup is sent again by the restored server.
+    let resent = delivered(&fake, restore_point, "before-backup")
+        .await
+        .unwrap();
     assert_eq!(resent.verdict, Verdict::Verified);
     stopped(stop(running).await.unwrap());
 }
@@ -778,7 +788,30 @@ async fn serve_backs_up_before_it_applies_pending_migrations() {
     // The backup is the database from before the migration: migrating a copy applies exactly it.
     let restored = dir.path().join("restored");
     std::fs::create_dir(&restored).unwrap();
-    std::fs::copy(&written[0], restored.join("polyzing.db")).unwrap();
+    let copy = restored.join("polyzing.db");
+    std::fs::copy(&written[0], &copy).unwrap();
+    // A backup is in rollback mode: --check cannot read it without writing, so it says so and
+    // leaves it untouched.
+    let before = std::fs::read(&copy).unwrap();
+    let check = cli(
+        &[(DATA_DIR, text(&restored).unwrap())],
+        &["migrate", "--check"],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(check.code, Some(1), "{}", check.output());
+    assert!(
+        check.stderr.contains("polyzing migrate"),
+        "{}",
+        check.output()
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), before, "--check wrote");
+    assert!(!restored.join("polyzing.db-wal").exists());
+    assert!(
+        !restored.join("polyzing.lock").exists(),
+        "--check took the lock"
+    );
     let migrated = cli(&[(DATA_DIR, text(&restored).unwrap())], &["migrate"], None)
         .await
         .unwrap();
@@ -787,6 +820,46 @@ async fn serve_backs_up_before_it_applies_pending_migrations() {
         migrated.stdout.contains(&format!("Applied: {UNDONE}")),
         "{}",
         migrated.output()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_recovers_a_first_start_interrupted_before_migrating() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    // The first start made the master key and switched the new database to WAL, then stopped.
+    keys::load_or_create(&data).unwrap();
+    let database = data.join("polyzing.db");
+    let writer = Writer::spawn(&database, Seq::ZERO).unwrap();
+    writer.shutdown().await.unwrap();
+    let before = std::fs::read(&database).unwrap();
+    let env = [(DATA_DIR, text(&data).unwrap())];
+    let check = cli(&env, &["migrate", "--check"], None).await.unwrap();
+    assert_eq!(check.code, Some(0), "{}", check.output());
+    for migration in MIGRATIONS.iter().filter(|migration| !migration.is_stub()) {
+        assert!(check.stdout.contains(migration.name), "{}", check.output());
+    }
+    assert_eq!(std::fs::read(&database).unwrap(), before, "--check wrote");
+
+    let (running, addr) = serve(&dir, &data, "recovered").await.unwrap();
+    assert_eq!(
+        backups(&data).unwrap().len(),
+        1,
+        "a backup before migrating"
+    );
+    let client = Client::new(addr).unwrap();
+    client
+        .setup(&setup_token(&data).unwrap(), PASSWORD)
+        .await
+        .unwrap();
+    client.login(PASSWORD).await.unwrap();
+    stopped(stop(running).await.unwrap());
+    let check = cli(&env, &["migrate", "--check"], None).await.unwrap();
+    assert!(
+        check.stdout.contains("no pending migrations"),
+        "{}",
+        check.output()
     );
 }
 

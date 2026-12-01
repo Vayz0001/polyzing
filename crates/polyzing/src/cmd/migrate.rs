@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use polyzing_app::config::{Config, Env};
 use polyzing_app::lock::{InstanceLock, LockError};
-use polyzing_app::start::backups::{exists, pending, write};
+use polyzing_app::start::backups::{exists, pending, pending_locked, write};
 use polyzing_core::clock::{Clock as _, SystemClock};
 use polyzing_store_sqlite::migrate::Migration;
 use polyzing_store_sqlite::store::SqliteStore;
@@ -45,7 +45,7 @@ async fn check(cfg: &Config) -> Exit {
 }
 
 async fn apply(cfg: &Config) -> Exit {
-    let _lock = match lock(&cfg.core.data_dir).await {
+    let lock = match lock(&cfg.core.data_dir).await {
         Ok(lock) => lock,
         Err(error) => {
             report(&held(&error));
@@ -66,7 +66,7 @@ async fn apply(cfg: &Config) -> Exit {
             return Exit::Failure;
         }
     }
-    let pending = match pending(&database).await {
+    let pending = match pending_locked(&database, &lock).await {
         Ok(pending) if pending.is_empty() => return say(&listed(&pending)),
         Ok(pending) => pending,
         Err(error) => {
