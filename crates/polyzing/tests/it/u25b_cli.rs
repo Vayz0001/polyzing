@@ -800,8 +800,36 @@ fn the_systemd_unit_restarts_on_failure_and_on_exit_75() {
         "Restart=on-failure",
         "RestartForceExitStatus=75",
         "ExecStart=/usr/local/bin/polyzing serve",
+        "EnvironmentFile=-/etc/polyzing/polyzing.env",
+        "UMask=0077",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "ProtectSystem=strict",
+        "ProtectProc=invisible",
+        "ProtectClock=yes",
+        "ProtectHostname=yes",
+        "ProtectKernelLogs=yes",
+        "RestrictNamespaces=yes",
+        "RestrictRealtime=yes",
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+        "MemoryDenyWriteExecute=yes",
+        "RemoveIPC=yes",
+        "SystemCallArchitectures=native",
+        "SystemCallFilter=@system-service",
     ] {
         assert!(lines.contains(&wanted), "{wanted} missing");
+    }
+    // The CLI runs as the service does: its user, its environment file, output kept off the
+    // journal.
+    for wanted in [
+        "systemd-run --pipe",
+        "-p User=polyzing",
+        "-p EnvironmentFile=-/etc/polyzing/polyzing.env",
+    ] {
+        assert!(
+            UNIT.contains(wanted),
+            "{wanted} missing from the instructions"
+        );
     }
     let Ok(found) = Process::new("systemd-analyze").arg("--version").output() else {
         eprintln!("NOTICE: systemd-analyze is not installed; the unit was not verified");

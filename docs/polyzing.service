@@ -5,9 +5,32 @@
 #   cp polyzing.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now polyzing
 #
-# Settings go in /etc/polyzing/polyzing.env as POLYZING_* lines (see docs/self-hosting.md).
-# The first-boot setup link, printed for this terminal only:
-#   sudo -u polyzing env POLYZING_DATA_DIR=/var/lib/polyzing polyzing admin setup-url
+# Settings go in /etc/polyzing/polyzing.env as POLYZING_* lines (see docs/self-hosting.md); it
+# may be readable by root only.
+#
+# Run every CLI command as the service runs: as the polyzing user, with this unit's environment
+# and /etc/polyzing/polyzing.env. As root, through a transient unit, such as this shell function:
+#
+#   pz() {
+#     systemd-run --pipe --wait --collect --quiet \
+#       -p User=polyzing -p Group=polyzing -p UMask=0077 \
+#       -p Environment=POLYZING_DATA_DIR=/var/lib/polyzing \
+#       -p Environment=POLYZING_BIND=127.0.0.1:18080 \
+#       -p EnvironmentFile=-/etc/polyzing/polyzing.env \
+#       /usr/local/bin/polyzing "$@"
+#   }
+#
+#   pz admin setup-url                   the first-boot setup link, to this terminal only
+#   pz admin set-password < password     the Owner's password, from a file or a pipe
+#   pz backup                            a backup now, beside the running service
+#   pz migrate --check                   the pending migrations
+#   systemctl stop polyzing && pz migrate && systemctl start polyzing
+#
+# --pipe keeps the output on this terminal and out of the journal, which matters for the setup
+# link. Running a write command (migrate, admin set-password, backup) as root instead would leave
+# files the service cannot open, and without this environment it would work on another data
+# directory: never run them as plain root or without the environment file. migrate and
+# set-password refuse while the service runs.
 #
 # Exit code 75 means a fatal storage error: memory is rebuilt from the database on restart.
 # Restart=on-failure already restarts on it; RestartForceExitStatus=75 keeps that true if
@@ -35,16 +58,31 @@ TimeoutStopSec=20
 StateDirectory=polyzing
 StateDirectoryMode=0700
 UMask=0077
+# Sandboxing. PolyZing needs TCP and a Unix socket or two, runs df before backups, and uses no
+# JIT, so none of this gets in its way.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
