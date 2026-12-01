@@ -1311,3 +1311,26 @@ async fn a_mute_without_spare_at_spares_the_default_schedules_bypass_at() -> Tes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_deleted_rule_has_no_versions_and_no_test_alert() -> TestResult {
+    let h = harness().await?;
+    let id = h.create_rule(&trade_rule("Big", "50000")).await?;
+    let versions = format!("/v1/rules/{id}/versions");
+    assert_eq!(h.get(&versions).await?.status, StatusCode::OK);
+
+    assert_eq!(
+        h.delete(&format!("/v1/rules/{id}")).await?.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.get(&format!("/v1/rules/{id}")).await?.status,
+        StatusCode::NOT_FOUND
+    );
+    let gone = h.get(&versions).await?;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{:?}", gone.json);
+    let test = h.post(&format!("/v1/rules/{id}/test"), &json!({})).await?;
+    assert_eq!(test.status, StatusCode::NOT_FOUND);
+    assert!(h.engine.tests().is_empty());
+    Ok(())
+}

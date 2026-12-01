@@ -241,15 +241,18 @@ async fn versions<S: WebStore>(
 ) -> Reply {
     allow(&principal, ApiScope::RulesRead)?;
     let id = parse_id::<RuleId>(&id)?;
+    // The store keeps a deleted rule's versions so retrying deliveries can render them, so
+    // the live rule is checked first: a deleted rule answers like an unknown one.
+    ctx.store
+        .rule(principal.tenant(), id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(not_found)?;
     let versions = ctx
         .store
         .rule_versions(principal.tenant(), id)
         .await
         .map_err(store_error)?;
-    // Every rule has a first version, so none means no such rule.
-    if versions.is_empty() {
-        return Err(not_found());
-    }
     let versions = versions
         .iter()
         .map(version_json)
@@ -264,6 +267,12 @@ async fn test_rule<S: WebStore>(
 ) -> Reply {
     allow(&principal, ApiScope::RulesWrite)?;
     let id = parse_id::<RuleId>(&id)?;
+    // The engine may still run a just-deleted rule until the next activation lands.
+    ctx.store
+        .rule(principal.tenant(), id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(not_found)?;
     match ctx.engine.test_rule(principal.tenant(), id).await {
         Ok(RuleTest::Fired(alert)) => Ok((
             StatusCode::CREATED,
