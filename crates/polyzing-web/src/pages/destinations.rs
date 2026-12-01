@@ -38,9 +38,9 @@ use polyzing_store::rules::{StoredDestination, StoredSchedule};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api};
+use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api, failed};
 use super::login::page;
-use super::rules::{Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
+use super::rules::{NoFields, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{FieldError, about_blank};
@@ -521,11 +521,15 @@ fn id_list(text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The API body for the form: every member the page edits, from `input`.
+/// The API body for the form: every member the page edits, from `input`. The default format
+/// starts from `stored_format`, the stored one's members, and sets only the member the form
+/// edits (a Discord webhook's `style`, a webhook's `include_event`), so members the form does not
+/// show, such as `fields`, are kept.
 fn request_body(
     kind: FormKind,
     input: &DestinationIn,
     write: Write,
+    stored_format: &Map<String, Value>,
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
     let mut body = Map::new();
     let mut errors = Vec::new();
@@ -567,14 +571,25 @@ fn request_body(
         });
         None
     };
-    let format = match kind {
-        FormKind::Discord if !input.style.is_empty() => {
-            Some(json!({ "style": input.style.as_str() }))
-        }
-        FormKind::Webhook if input.include_event.is_some() => {
-            Some(json!({ "include_event": true }))
-        }
-        FormKind::Discord | FormKind::Webhook => empty(),
+    let (member, value) = match kind {
+        FormKind::Discord => (
+            "style",
+            (!input.style.is_empty()).then(|| Value::from(input.style.as_str())),
+        ),
+        FormKind::Webhook => (
+            "include_event",
+            input.include_event.is_some().then_some(Value::Bool(true)),
+        ),
+    };
+    let mut format = stored_format.clone();
+    match value {
+        Some(value) => format.insert(member.to_owned(), value),
+        None => format.remove(member),
+    };
+    let format = if format.is_empty() {
+        empty()
+    } else {
+        Some(Value::Object(format))
     };
     let quiet = input.quiet_schedule.trim();
     let quiet = if quiet.is_empty() {
@@ -596,6 +611,17 @@ fn request_body(
         Ok(body)
     } else {
         Err(errors)
+    }
+}
+
+/// The members of `destination`'s default format, as the API writes them.
+fn format_members(destination: &StoredDestination) -> Result<Map<String, Value>, Stop> {
+    let Some(format) = &destination.default_format else {
+        return Ok(Map::new());
+    };
+    match serde_json::to_value(format).map_err(|error| failed(&error))? {
+        Value::Object(members) => Ok(members),
+        _ => Err(failed(&"a default format is not a JSON object")),
     }
 }
 
@@ -774,7 +800,7 @@ async fn create<S: WebStore>(
     let tenant = principal.tenant();
     let Form(input) = form.map_err(|_| unreadable_form())?;
     let kind = FormKind::parse(&input.kind).ok_or_else(unreadable_form)?;
-    let body = match request_body(kind, &input, Write::Create) {
+    let body = match request_body(kind, &input, Write::Create, &Map::new()) {
         Ok(body) => Value::Object(body),
         Err(errors) => {
             let fields = FormFields::of_input(&input);
@@ -846,7 +872,8 @@ async fn save<S: WebStore>(
             Some(notice),
         )
     };
-    let body = match request_body(kind, &input, Write::Change) {
+    let stored_format = format_members(&destination)?;
+    let body = match request_body(kind, &input, Write::Change, &stored_format) {
         Ok(body) => Value::Object(body),
         Err(errors) => {
             let notice = Notice::error("Not saved: check the fields marked below.");
@@ -869,10 +896,12 @@ async fn verify<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let (destination, _) = stored(&ctx, tenant, &id).await?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let uri = format!("/v1/destinations/{}/verify", destination.id);
     let answer = call_api(&ctx, &headers, Method::POST, &uri, None).await?;
     let notice = if !answer.is_success() {
@@ -900,10 +929,12 @@ async fn rotate<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let (destination, _) = stored(&ctx, tenant, &id).await?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let uri = format!("/v1/destinations/{}/rotate-secret", destination.id);
     let answer = call_api(&ctx, &headers, Method::POST, &uri, None).await?;
     if !answer.is_success() {
@@ -962,10 +993,12 @@ async fn delete<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let (destination, _) = stored(&ctx, tenant, &id).await?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let uri = format!("/v1/destinations/{}", destination.id);
     let answer = call_api(&ctx, &headers, Method::DELETE, &uri, None).await?;
     if answer.is_success() {
@@ -986,6 +1019,8 @@ async fn delete<S: WebStore>(
 
 #[cfg(test)]
 mod tests {
+    use polyzing_core::rules::ast::RouteFormat;
+
     use super::*;
 
     fn input() -> DestinationIn {
@@ -1009,7 +1044,7 @@ mod tests {
     fn a_new_discord_webhook_sends_its_url_mentions_and_settings() {
         let mut new = input();
         new.url = " https://discord.com/api/webhooks/1/token ".to_owned();
-        let body = request_body(FormKind::Discord, &new, Write::Create).unwrap();
+        let body = request_body(FormKind::Discord, &new, Write::Create, &Map::new()).unwrap();
         assert_eq!(
             Value::Object(body),
             json!({
@@ -1031,7 +1066,7 @@ mod tests {
         change.digest_every = "  ".to_owned();
         change.style = String::new();
         change.auto_route = None;
-        let body = request_body(FormKind::Discord, &change, Write::Change).unwrap();
+        let body = request_body(FormKind::Discord, &change, Write::Change, &Map::new()).unwrap();
         assert!(
             !body.contains_key("config"),
             "an empty URL keeps the stored one"
@@ -1052,11 +1087,11 @@ mod tests {
     fn a_webhook_has_no_mentions_and_its_format_is_include_event() {
         let mut webhook = input();
         webhook.include_event = Some("on".to_owned());
-        let body = request_body(FormKind::Webhook, &webhook, Write::Create).unwrap();
+        let body = request_body(FormKind::Webhook, &webhook, Write::Create, &Map::new()).unwrap();
         assert!(!body.contains_key("mentions"));
         assert_eq!(body["default_format"], json!({"include_event": true}));
         webhook.include_event = None;
-        let body = request_body(FormKind::Webhook, &webhook, Write::Create).unwrap();
+        let body = request_body(FormKind::Webhook, &webhook, Write::Create, &Map::new()).unwrap();
         assert!(!body.contains_key("default_format"));
     }
 
@@ -1065,17 +1100,60 @@ mod tests {
         for bad in ["ten", "-1", "1.5", "99999999999"] {
             let mut change = input();
             bad.clone_into(&mut change.digest_max_items);
-            let errors = request_body(FormKind::Discord, &change, Write::Change).unwrap_err();
+            let errors =
+                request_body(FormKind::Discord, &change, Write::Change, &Map::new()).unwrap_err();
             assert_eq!(errors[0].pointer, "/digest_max_items", "{bad}");
         }
         let mut zero = input();
         "0".clone_into(&mut zero.digest_max_items);
-        let body = request_body(FormKind::Discord, &zero, Write::Change).unwrap();
+        let body = request_body(FormKind::Discord, &zero, Write::Change, &Map::new()).unwrap();
         assert_eq!(
             body["digest_max_items"],
             json!(0),
             "the API checks the range"
         );
+    }
+
+    /// A stored default format's members, through `RouteFormat` as the store holds it.
+    fn stored(format: Value) -> Map<String, Value> {
+        let format: RouteFormat = serde_json::from_value(format).unwrap();
+        serde_json::to_value(&format)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_change_keeps_the_format_members_the_form_does_not_edit() {
+        let limited = stored(json!({"style": "detailed", "fields": ["event.title"]}));
+        let mut change = input();
+        change.style = "compact".to_owned();
+        let body = request_body(FormKind::Discord, &change, Write::Change, &limited).unwrap();
+        assert_eq!(
+            body["default_format"],
+            json!({"style": "compact", "fields": ["event.title"]})
+        );
+        change.style = String::new();
+        let body = request_body(FormKind::Discord, &change, Write::Change, &limited).unwrap();
+        assert_eq!(body["default_format"], json!({"fields": ["event.title"]}));
+        let only_style = stored(json!({"style": "compact"}));
+        let body = request_body(FormKind::Discord, &change, Write::Change, &only_style).unwrap();
+        assert_eq!(
+            body["default_format"],
+            Value::Null,
+            "nothing left resets it"
+        );
+        let event = stored(json!({"include_event": true}));
+        let body = request_body(FormKind::Webhook, &change, Write::Change, &event).unwrap();
+        assert_eq!(
+            body["default_format"],
+            Value::Null,
+            "unticked include_event"
+        );
+        change.include_event = Some("on".to_owned());
+        let body = request_body(FormKind::Webhook, &change, Write::Change, &event).unwrap();
+        assert_eq!(body["default_format"], json!({"include_event": true}));
     }
 
     #[test]

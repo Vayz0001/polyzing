@@ -2,11 +2,13 @@
     key and (ticked by default) the rule "every event from this source", and a new key. A key is
     shown once, in the answer that made it, with snippets holding the base URL and that key. Forms
     post with htmx and the session's CSRF token in X-CSRF-Token; the answer is this page again, of
-    which #main is swapped in. Text is escaped by default; no filter turns that off. -#}
+    which #main is swapped in. Text is escaped by default; no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and tenant settings, which must not stay in browser storage after logout. -#}
 {%- extends "base.html" -%}
 {%- block title %}Connector · PolyZing{% endblock -%}
 {%- block content %}
-<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
 <h1>Connector</h1>
 <p>Your own apps send events to PolyZing with an API key; rules turn them into alerts.</p>
 {%- if let Some(notice) = notice %}
@@ -30,12 +32,16 @@
 <h2 id="created-key">Your new key</h2>
 <p><strong>Copy it now: it is shown only this once.</strong> Scopes: {{ created.scopes }}.</p>
 <pre><code>{{ created.key }}</code></pre>
+  {%- if let Some(snippets) = created.snippets %}
 <h3>curl</h3>
-<pre><code>{{ created.snippets.curl }}</code></pre>
+<pre><code>{{ snippets.curl }}</code></pre>
 <h3>Python</h3>
-<pre><code>{{ created.snippets.python }}</code></pre>
+<pre><code>{{ snippets.python }}</code></pre>
 <h3>TypeScript</h3>
-<pre><code>{{ created.snippets.typescript }}</code></pre>
+<pre><code>{{ snippets.typescript }}</code></pre>
+  {%- else %}
+<p>{{ created.why_none }}</p>
+  {%- endif %}
 </section>
 {%- endif %}
 <h2>Sources</h2>

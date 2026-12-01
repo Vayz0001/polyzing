@@ -2,7 +2,9 @@
     quiet-hours schedules, one form each; and the tenant's default schedule. Forms post with htmx and
     the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main is
     swapped in, with a refused form shown as typed beside its errors. Text is escaped by default;
-    no filter turns that off. -#}
+    no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and tenant settings, which must not stay in browser storage after logout. -#}
 {%- extends "base.html" -%}
 {%- block title %}Mutes and quiet hours · PolyZing{% endblock -%}
 {%- macro schedule_form(schedule, behaviours, severities) %}
@@ -42,7 +44,7 @@
 </form>
 {%- endmacro %}
 {%- block content %}
-<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
 <h1>Mutes and quiet hours</h1>
 {%- if let Some(notice) = notice %}
   {%- if notice.is_error %}

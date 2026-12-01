@@ -4,20 +4,22 @@
 //! that a pasted URL or a made secret never comes back in a later page.
 
 use std::error::Error;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Request, StatusCode};
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, SystemClock};
-use polyzing_core::crypto::PasswordHash;
-use polyzing_core::destination::{DestinationKind, DestinationStatus};
-use polyzing_core::entitlements::{ConfigEntitlements, Limits};
+use polyzing_core::crypto::{ApiKey, ApiKeyPepper, PasswordHash};
+use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
+use polyzing_core::entitlements::{Cap, ConfigEntitlements, Limits};
 use polyzing_core::ids::{DestinationId, SourceId, TenantId};
-use polyzing_core::rules::ast::{FormatStyle, MuteSubject, MuteTarget};
+use polyzing_core::rules::ast::{FormatStyle, MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::seams::{StopTrigger, stop_signal};
 use polyzing_core::severity::Severity;
 use polyzing_delivery::kinds::{
@@ -27,19 +29,22 @@ use polyzing_delivery::kinds::{
 use polyzing_engine::engine::{Engine, EngineDeps};
 use polyzing_store::alerts::{AlertFilter, AlertStore};
 use polyzing_store::auth::{
-    ApiKeyStore, AuditActor, NewSource, SourceName, SourceStore, UserStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey, NewSource, SourceName,
+    SourceStore, UserStore,
 };
 use polyzing_store::rules::{
-    DestinationStore, MuteStore, RuleStore, ScheduleStore, StoredDestination, TenantSettingsStore,
+    AllowedMentions, DestinationStore, MuteStore, NewDestination, NewSchedule, RuleStore,
+    ScheduleStore, SealedConfig, StoredDestination, TenantSettingsStore,
 };
-use polyzing_store::tenancy::TenantStore;
+use polyzing_store::tenancy::{TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::tempdir::TempDir;
-use polyzing_web::ctx::AppCtx;
+use polyzing_web::ctx::{AppCtx, WebSettings};
 use polyzing_web::server;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
+use url::Url;
 
 use crate::support;
 
@@ -159,6 +164,7 @@ impl DestinationKindOps for FakeWebhook {
 
 struct Harness {
     app: Router,
+    peer: SocketAddr,
     store: SqliteStore,
     tenant: TenantId,
     session: String,
@@ -192,7 +198,22 @@ impl Page {
     }
 }
 
+/// What a harness is set up with.
+#[derive(Default)]
+struct Setup {
+    /// `POLYZING_PUBLIC_URL`.
+    public_url: Option<&'static str>,
+    limits: Limits,
+}
+
+/// The peer address of a browser on this machine.
+const LOOPBACK_PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
+
 async fn harness() -> TestResult<Harness> {
+    harness_with(Setup::default()).await
+}
+
+async fn harness_with(setup: Setup) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&clock)).await?;
@@ -202,7 +223,7 @@ async fn harness() -> TestResult<Harness> {
     store
         .create_owner(tenant, &hash, AuditActor::System, now)
         .await?;
-    let entitlements = Arc::new(ConfigEntitlements::new(Limits::default()));
+    let entitlements = Arc::new(ConfigEntitlements::new(setup.limits));
     let (engine, handle) = Engine::new();
     let (stop, signal) = stop_signal();
     let deps = EngineDeps {
@@ -233,11 +254,15 @@ async fn harness() -> TestResult<Harness> {
         public_replay: base.public_replay,
         destination_kinds: Arc::new(KindRegistry::from_contributions(kinds)?),
         api_key_pepper: base.api_key_pepper,
-        settings: base.settings,
+        settings: Arc::new(WebSettings {
+            public_url: setup.public_url.map(Url::parse).transpose()?,
+            setup_token_path: base.settings.setup_token_path.clone(),
+        }),
         metrics: base.metrics,
     };
     let mut harness = Harness {
         app: server::app(ctx),
+        peer: LOOPBACK_PEER,
         store,
         tenant,
         session: String::new(),
@@ -326,7 +351,22 @@ impl Harness {
         if let Some(csrf) = csrf {
             request = request.header("x-csrf-token", csrf);
         }
-        self.send(request.body(Body::from(body))?).await
+        let mut request = request.body(Body::from(body))?;
+        request.extensions_mut().insert(ConnectInfo(self.peer));
+        self.send(request).await
+    }
+
+    /// A post with the session and CSRF header, and any body.
+    async fn post_raw(&self, path: &str, content_type: &str, body: String) -> TestResult<Page> {
+        let mut request = Request::post(path)
+            .header(HOST, "localhost:18080")
+            .header(ORIGIN, SITE)
+            .header(COOKIE, format!("__Host-pz_session={}", self.session))
+            .header("x-csrf-token", self.csrf.as_str())
+            .header(CONTENT_TYPE, content_type)
+            .body(Body::from(body))?;
+        request.extensions_mut().insert(ConnectInfo(self.peer));
+        self.send(request).await
     }
 
     async fn post(&self, path: &str, fields: &[(&str, &str)]) -> TestResult<Page> {
@@ -1048,5 +1088,352 @@ async fn keys_are_made_with_their_scopes_and_revoked() -> TestResult {
     assert!(revoked.html.contains("revoked 20"), "{}", revoked.html);
     assert!(!revoked.html.contains(&key));
     assert!(h.store.api_keys(h.tenant).await?[0].revoked_at.is_some());
+    Ok(())
+}
+
+// --- Review round 1 -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn snippets_name_this_instance_only_when_it_is_known() -> TestResult {
+    // A browser on this machine reaching the server directly: its own origin.
+    let h = harness().await?;
+    let direct = h
+        .post("/connector/keys", &[("alerts_read", "on")])
+        .await?
+        .ok()?;
+    assert!(
+        direct.html.contains("http://localhost:18080/v1/alerts"),
+        "{}",
+        direct.html
+    );
+
+    // Through a proxy on this machine that rewrote the Host: the request looks local, but the
+    // peer is not, so no snippet names an address, and the key is still shown.
+    let mut proxied = harness().await?;
+    proxied.peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 40_000);
+    let page = proxied
+        .post("/connector/keys", &[("alerts_read", "on")])
+        .await?
+        .ok()?;
+    assert!(key_in(&page.html).is_some(), "{}", page.html);
+    assert!(!page.html.contains("/v1/alerts"), "{}", page.html);
+    assert!(!page.html.contains("<h3>curl</h3>"), "{}", page.html);
+    assert!(page.html.contains("POLYZING_PUBLIC_URL"), "{}", page.html);
+
+    // The configured public URL wins.
+    let public = harness_with(Setup {
+        public_url: Some("https://alerts.example/pz/"),
+        ..Setup::default()
+    })
+    .await?;
+    let page = public
+        .post("/connector/keys", &[("alerts_read", "on")])
+        .await?
+        .ok()?;
+    assert!(
+        page.html.contains("https://alerts.example/pz/v1/alerts"),
+        "{}",
+        page.html
+    );
+    assert!(!page.html.contains("localhost:18080/v1"), "{}", page.html);
+
+    // A configured URL that cannot go into a snippet is an error, not a fallback.
+    let broken = harness_with(Setup {
+        public_url: Some("https://alerts.example/it's"),
+        ..Setup::default()
+    })
+    .await?;
+    let page = broken
+        .post("/connector/keys", &[("alerts_read", "on")])
+        .await?
+        .ok()?;
+    assert!(key_in(&page.html).is_some(), "{}", page.html);
+    let alert = page.alert().ok_or("no error notice")?;
+    assert!(alert.contains("POLYZING_PUBLIC_URL"), "{alert}");
+    assert!(!page.html.contains("/v1/alerts"), "{}", page.html);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rename_keeps_the_format_members_the_form_does_not_edit() -> TestResult {
+    let h = harness().await?;
+    let body = json!({
+        "kind": "discord_webhook",
+        "name": "Desk",
+        "config": {"url": format!("https://discord.com/api/webhooks/1/{TOKEN}")},
+        "default_format": {"style": "detailed", "fields": ["event.title"]},
+    });
+    let made = h
+        .post_raw("/v1/destinations", "application/json", body.to_string())
+        .await?;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.html);
+    let id = h.only_destination().await?.id;
+    let path = format!("/destinations/{id}");
+    let form = h.get(&path).await?.ok()?;
+    assert!(
+        form.html.contains("<option value=\"detailed\" selected>"),
+        "{}",
+        form.html
+    );
+    let fields_of = |destination: &StoredDestination| {
+        destination
+            .default_format
+            .as_ref()
+            .and_then(|format| format.fields.as_ref())
+            .map(|fields| serde_json::to_value(fields).unwrap_or_default())
+    };
+    for style in ["detailed", "compact", ""] {
+        h.post(
+            &path,
+            &[("name", "Desk 2"), ("class", "human"), ("style", style)],
+        )
+        .await?
+        .ok()?;
+        let stored = h.only_destination().await?;
+        assert_eq!(stored.name.as_str(), "Desk 2");
+        assert_eq!(
+            fields_of(&stored),
+            Some(json!(["event.title"])),
+            "style {style:?}"
+        );
+    }
+    let stored = h.only_destination().await?;
+    assert_eq!(stored.default_format.and_then(|format| format.style), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn action_posts_refuse_a_body_they_do_not_expect() -> TestResult {
+    let h = harness().await?;
+    let destination = h.discord("Desk").await?;
+    let delete = format!("/destinations/{destination}/delete");
+    for (content_type, body) in [
+        ("application/x-www-form-urlencoded", "x=1".to_owned()),
+        ("application/json", "{}".to_owned()),
+    ] {
+        let refused = h.post_raw(&delete, content_type, body).await?;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{content_type}");
+    }
+    assert_eq!(h.destinations().await?.len(), 1);
+
+    let source = h.source("Deploys").await?;
+    h.post(
+        "/mutes",
+        &[
+            ("subject", &format!("source:{source}")),
+            ("target", "human"),
+            ("spare_at", "critical"),
+            ("duration", "1h"),
+        ],
+    )
+    .await?
+    .ok()?;
+    let now = SystemClock.now();
+    let mute = h.store.mutes(h.tenant, now).await?[0].id;
+    let refused = h
+        .post_raw(
+            &format!("/mutes/{mute}/delete"),
+            "application/x-www-form-urlencoded",
+            "a=1&a=1".to_owned(),
+        )
+        .await?;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(h.store.mutes(h.tenant, now).await?.len(), 1);
+
+    h.post("/connector/keys", &[("alerts_read", "on")])
+        .await?
+        .ok()?;
+    let key = h.store.api_keys(h.tenant).await?[0].id;
+    let oversized = format!("x={}", "a".repeat(70 * 1024));
+    let refused = h
+        .post_raw(
+            &format!("/connector/keys/{key}/revoke"),
+            "application/x-www-form-urlencoded",
+            oversized,
+        )
+        .await?;
+    assert!(refused.status.is_client_error(), "{}", refused.status);
+    assert!(h.store.api_keys(h.tenant).await?[0].revoked_at.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_pages_keep_no_htmx_history() -> TestResult {
+    let h = harness().await?;
+    let id = h.discord("Desk").await?;
+    let detail = format!("/destinations/{id}");
+    for path in [
+        "/destinations",
+        "/destinations/new",
+        detail.as_str(),
+        "/mutes",
+        "/connector",
+    ] {
+        let page = h.get(path).await?.ok()?;
+        assert!(page.html.contains("hx-history=\"false\""), "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_key_is_shown_even_when_a_later_step_fails() -> TestResult {
+    let h = harness_with(Setup {
+        limits: Limits {
+            rules: Cap::AtMost(0),
+            ..Limits::default()
+        },
+        ..Setup::default()
+    })
+    .await?;
+    let page = h
+        .post(
+            "/connector/sources",
+            &[("name", "Deploys"), ("default_rule", "on")],
+        )
+        .await?
+        .ok()?;
+    assert!(key_in(&page.html).is_some(), "{}", page.html);
+    let alert = page.alert().ok_or("no error notice")?;
+    assert!(alert.contains("rule was not created"), "{alert}");
+    assert_eq!(h.store.api_keys(h.tenant).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_tenants_rows_are_neither_shown_nor_touched() -> TestResult {
+    let h = harness().await?;
+    let now = SystemClock.now();
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other")?, now)
+        .await?;
+    let source = h
+        .store
+        .create_source(
+            other,
+            &NewSource {
+                name: SourceName::new("Their app")?,
+            },
+            &Limits::default(),
+            AuditActor::System,
+            now,
+        )
+        .await?;
+    let key = ApiKey::generate()?;
+    let pepper = support::app_ctx()?.api_key_pepper;
+    let new_key = NewApiKey {
+        id: key.id(),
+        mac: key.mac(&ApiKeyPepper::from_bytes(&pepper)),
+        grant: KeyGrant::new(ApiScopes::empty().with(ApiScope::EventsWrite), Some(source))?,
+        expires_at: None,
+    };
+    h.store
+        .create_api_key(other, &new_key, AuditActor::System, now)
+        .await?;
+    let destination = DestinationId::new(now);
+    let new_destination = NewDestination {
+        id: destination,
+        kind: DestinationKind::DiscordWebhook,
+        class: DestinationClass::Human,
+        name: "Their desk".parse()?,
+        auto_route: false,
+        config: SealedConfig {
+            sealed: b"https://discord.com/api/webhooks/2/theirs".to_vec(),
+            target: "2".to_owned(),
+        },
+        mentions: AllowedMentions::default(),
+        digest_every: None,
+        digest_max_items: None,
+        default_format: None,
+        quiet_schedule: None,
+    };
+    h.store
+        .create_destination(other, &new_destination, &Limits::default(), now)
+        .await?;
+    let schedule: NewSchedule = NewSchedule {
+        name: serde_json::from_value(json!("Their nights"))?,
+        schedule: serde_json::from_value(json!({"tz": "UTC", "days": [], "behaviour": "skip"}))?,
+    };
+    let (schedule, _) = h.store.create_schedule(other, &schedule, now).await?;
+    let mute = MuteBody {
+        subject: MuteSubject::Source(source),
+        target: MuteTarget::Human,
+        spare_at: Severity::Critical,
+        expires_at: None,
+    };
+    let (mute, _) = h.store.create_mute(other, &mute, now).await?;
+
+    for path in ["/destinations", "/mutes", "/connector"] {
+        let page = h.get(path).await?.ok()?;
+        for theirs in [
+            "Their app",
+            "Their desk",
+            "Their nights",
+            &source.to_string(),
+            &key.id().to_string(),
+            &destination.to_string(),
+            &schedule.to_string(),
+            &mute.to_string(),
+        ] {
+            assert!(!page.html.contains(theirs), "{path} shows {theirs}");
+        }
+    }
+    assert_eq!(
+        h.get(&format!("/destinations/{destination}")).await?.status,
+        StatusCode::NOT_FOUND
+    );
+    for path in [
+        format!("/destinations/{destination}/delete"),
+        format!("/destinations/{destination}/verify"),
+    ] {
+        assert_eq!(
+            h.post(&path, &[]).await?.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let save = h
+        .post(
+            &format!("/destinations/{destination}"),
+            &[("name", "Mine now"), ("class", "human")],
+        )
+        .await?;
+    assert_eq!(save.status, StatusCode::NOT_FOUND);
+    for path in [
+        format!("/mutes/{mute}/delete"),
+        format!("/mutes/schedules/{schedule}/delete"),
+        format!("/connector/keys/{}/revoke", key.id()),
+        format!("/connector/sources/{source}/test-event"),
+    ] {
+        let page = h.post(&path, &[]).await?;
+        assert!(
+            page.alert().is_some() || page.status == StatusCode::NOT_FOUND,
+            "{path}: {}",
+            page.html
+        );
+    }
+    let set_ops = h
+        .post(
+            "/destinations",
+            &[("ops_destination", &destination.to_string())],
+        )
+        .await?
+        .ok()?;
+    assert!(set_ops.alert().is_some(), "{}", set_ops.html);
+    assert_eq!(
+        h.store.tenant_settings(h.tenant).await?.ops_destination,
+        None
+    );
+    assert_eq!(h.store.mutes(other, now).await?.len(), 1);
+    assert_eq!(h.store.schedules(other).await?.len(), 1);
+    assert!(h.store.api_keys(other).await?[0].revoked_at.is_none());
+    let theirs = h.store.destinations(other).await?;
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].name.as_str(), "Their desk");
+    let events = h
+        .store
+        .recent_alerts(other, None, &AlertFilter::default(), 10.try_into()?)
+        .await?;
+    assert!(events.is_empty());
     Ok(())
 }

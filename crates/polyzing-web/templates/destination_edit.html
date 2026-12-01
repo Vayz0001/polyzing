@@ -2,11 +2,13 @@
     with its status, its config as the kind shows it (secrets masked) and its actions; or, once, a
     signing secret the API just made. A pasted URL is never put back into the form. Forms post with
     htmx and the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main
-    is swapped in. Text is escaped by default; no filter turns that off. -#}
+    is swapped in. Text is escaped by default; no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and tenant settings, which must not stay in browser storage after logout. -#}
 {%- extends "base.html" -%}
 {%- block title %}Destination · PolyZing{% endblock -%}
 {%- block content %}
-<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
 <p><a href="/destinations">All destinations</a></p>
 {%- if let Some(notice) = notice %}
   {%- if notice.is_error %}

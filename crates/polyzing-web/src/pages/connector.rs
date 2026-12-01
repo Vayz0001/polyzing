@@ -6,25 +6,28 @@
 //! (`POST /v1/sources`), its first `events:write` key (`POST /v1/keys`) and, unless unticked, the
 //! rule (`POST /v1/rules` with the "every event from a source" preset, which like any new rule
 //! routes to the `auto_route` destinations). A key is shown once, in the answer that made it
-//! (`no-store`, like every page), with snippets holding the instance's base URL and that key and
-//! no other secret. The base URL is `POLYZING_PUBLIC_URL`, else the request's origin; a URL with a
+//! (`no-store`, like every page), even when a later step fails, with snippets holding the
+//! instance's base URL and that key and no other secret, and only for a call the key's scopes
+//! allow. The base URL is `POLYZING_PUBLIC_URL`, else that of a browser on this machine reaching
+//! the server directly ([`snippet_base`]); otherwise no snippet names an address. A URL with a
 //! character that could end a shell, Python or TypeScript string is never put into a snippet. The
 //! test event goes through ingest and the engine and is answered after its commit, so the alert
 //! it raised, if a rule matched, is already stored and is found by its fact `evt:<event id>`.
-//! Writes need the CSRF header that htmx sends from `hx-headers`, so a plain form post gets 403.
+//! Writes need the CSRF header that htmx sends from `hx-headers`, so a plain form post gets 403,
+//! and an action button's post that carries any field is 400.
 
-use std::num::NonZeroU32;
+use std::net::SocketAddr;
 
 use askama::Template;
+use axum::Extension;
 use axum::Router;
 use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Path, State};
-use axum::http::header::{HOST, ORIGIN};
+use axum::extract::{ConnectInfo, Form, Path, State};
+use axum::http::header::ORIGIN;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{get, post};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{AlertId, ApiKeyId, EventId, SourceId, TenantId};
-use polyzing_store::alerts::AlertFilter;
 use polyzing_store::auth::{ApiScope, ApiScopes, SourceStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,18 +37,13 @@ use super::api_call::{ApiAnswer, call_api};
 use super::destinations::{Choice, api_path, time_text};
 use super::login::page;
 use super::presets::Preset;
-use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
+use super::rules::{
+    Applied, NoFields, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form,
+};
+use crate::csrf;
 use crate::ctx::{AppCtx, WebSettings, WebStore};
 use crate::principal::Principal;
 use crate::problem::{FieldError, about_blank};
-
-/// The base URL in snippets when neither the public URL nor the request gives a usable one: the
-/// default bind.
-const DEFAULT_BASE: &str = "http://127.0.0.1:18080";
-
-/// How many of the newest alerts are searched for a test event's alert. It was committed just
-/// before the search, so it is among the newest unless that many others committed in between.
-const RECENT_ALERTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(49);
 
 /// This module's routes:
 /// - `GET /connector`
@@ -64,42 +62,45 @@ pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
 
 // --- Snippets ----------------------------------------------------------------------------------
 
-/// What a key's snippets do: send an event with an `events:write` key, else read what it may.
+/// What a key's snippets do: send an event with an `events:write` key, else read something its
+/// scopes allow; `None` for scopes no read is open to, such as `rules:write` alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Ingest,
     Read(&'static str),
+    None,
 }
 
 impl Call {
     fn of(scopes: ApiScopes) -> Self {
-        let reads = [
-            (ApiScope::EventsWrite, None),
-            (ApiScope::AlertsRead, Some("/v1/alerts?limit=10")),
-            (ApiScope::EventsRead, Some("/v1/events?limit=10")),
-            (ApiScope::RulesRead, Some("/v1/rules")),
-            (ApiScope::RulesWrite, Some("/v1/rules")),
-            (ApiScope::DestinationsManage, Some("/v1/destinations")),
+        let calls = [
+            (ApiScope::EventsWrite, Self::Ingest),
+            (ApiScope::AlertsRead, Self::Read("/v1/alerts?limit=10")),
+            (ApiScope::EventsRead, Self::Read("/v1/events?limit=10")),
+            (ApiScope::RulesRead, Self::Read("/v1/rules")),
+            (ApiScope::DestinationsManage, Self::Read("/v1/destinations")),
         ];
-        reads
+        calls
             .into_iter()
             .find(|(scope, _)| scopes.contains(*scope))
-            .and_then(|(_, path)| path)
-            .map_or(Self::Ingest, Self::Read)
+            .map_or(Self::None, |(_, call)| call)
     }
 }
 
-/// A key's snippets: curl, Python (standard library) and TypeScript (`fetch`).
+/// A key's snippets: curl, Python (standard library) and TypeScript (`fetch`). None of them
+/// sends the key on after a redirect: curl follows none without `-L`, Python's
+/// `add_unredirected_header` is not copied onto a redirected request, and `fetch` fails on one.
 struct Snippets {
     curl: String,
     python: String,
     typescript: String,
 }
 
-/// The snippets for `key` at `base`, which [`plain_base`] has checked.
-fn snippets(base: &str, key: &str, call: Call) -> Snippets {
+/// The snippets for `key` at `base`, which [`plain_base`] has checked, or `None` when the
+/// key's scopes allow no example.
+fn snippets(base: &str, key: &str, call: Call) -> Option<Snippets> {
     match call {
-        Call::Ingest => Snippets {
+        Call::Ingest => Some(Snippets {
             curl: format!(
                 "curl -sS -X POST '{base}/v1/events' \\\n  -H 'Authorization: Bearer {key}' \\\n  \
                  -H 'Content-Type: application/json' \\\n  \
@@ -109,31 +110,36 @@ fn snippets(base: &str, key: &str, call: Call) -> Snippets {
                 "import json\nimport urllib.request\n\nrequest = urllib.request.Request(\n    \
                  \"{base}/v1/events\",\n    \
                  data=json.dumps({{\"kind\": \"app.deploy\", \"title\": \"Deployed\", \"severity\": \"info\"}}).encode(),\n    \
-                 headers={{\"Authorization\": \"Bearer {key}\", \"Content-Type\": \"application/json\"}},\n    \
-                 method=\"POST\",\n)\nwith urllib.request.urlopen(request, timeout=10) as response:\n    \
+                 headers={{\"Content-Type\": \"application/json\"}},\n    \
+                 method=\"POST\",\n)\n\
+                 request.add_unredirected_header(\"Authorization\", \"Bearer {key}\")\n\
+                 with urllib.request.urlopen(request, timeout=10) as response:\n    \
                  print(response.status, response.read().decode())"
             ),
             typescript: format!(
                 "const response = await fetch(\"{base}/v1/events\", {{\n  method: \"POST\",\n  \
                  headers: {{ Authorization: \"Bearer {key}\", \"Content-Type\": \"application/json\" }},\n  \
                  body: JSON.stringify({{ kind: \"app.deploy\", title: \"Deployed\", severity: \"info\" }}),\n  \
+                 redirect: \"error\",\n  \
                  signal: AbortSignal.timeout(10_000),\n}});\nconsole.log(response.status, await response.json());"
             ),
-        },
-        Call::Read(path) => Snippets {
+        }),
+        Call::Read(path) => Some(Snippets {
             curl: format!("curl -sS '{base}{path}' \\\n  -H 'Authorization: Bearer {key}'"),
             python: format!(
-                "import urllib.request\n\nrequest = urllib.request.Request(\n    \
-                 \"{base}{path}\",\n    headers={{\"Authorization\": \"Bearer {key}\"}},\n)\n\
+                "import urllib.request\n\nrequest = urllib.request.Request(\"{base}{path}\")\n\
+                 request.add_unredirected_header(\"Authorization\", \"Bearer {key}\")\n\
                  with urllib.request.urlopen(request, timeout=10) as response:\n    \
                  print(response.status, response.read().decode())"
             ),
             typescript: format!(
                 "const response = await fetch(\"{base}{path}\", {{\n  \
                  headers: {{ Authorization: \"Bearer {key}\" }},\n  \
+                 redirect: \"error\",\n  \
                  signal: AbortSignal.timeout(10_000),\n}});\nconsole.log(response.status, await response.json());"
             ),
-        },
+        }),
+        Call::None => None,
     }
 }
 
@@ -154,24 +160,43 @@ fn plain_base(text: &str) -> Option<String> {
     (clean && plain).then(|| base.to_owned())
 }
 
-/// The base URL for snippets: `POLYZING_PUBLIC_URL`, else the request's origin (`Origin`, else
-/// `http://` and `Host`), else the default bind.
-fn base_url(settings: &WebSettings, headers: &HeaderMap) -> String {
-    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let from_request = || {
-        header(ORIGIN)
-            .filter(|origin| *origin != "null")
-            .map(str::to_owned)
-            .or_else(|| header(HOST).map(|host| format!("http://{host}")))
-    };
-    settings
-        .public_url
-        .as_ref()
-        .map(|url| url.as_str().to_owned())
-        .or_else(from_request)
-        .and_then(|text| plain_base(&text))
-        .unwrap_or_else(|| DEFAULT_BASE.to_owned())
+/// Where a new key's snippets send it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Base {
+    /// A checked base URL.
+    Known(String),
+    /// No address is known for sure: snippets are left out.
+    Unknown,
+    /// `POLYZING_PUBLIC_URL` is set but cannot go into a snippet: an error, never a fallback.
+    Unusable,
 }
+
+/// The base URL for a key's snippets. `POLYZING_PUBLIC_URL` when it is set. Without it, only a
+/// browser on this machine reaching the server directly: a loopback peer whose `Origin` is
+/// `http://` and the loopback `Host` it sent the request to, which the CSRF check also accepts
+/// as direct loopback access. Behind a proxy, which may rewrite the `Host`, the address users
+/// reach is not knowable, so no snippet names one. Handlers cannot see the listener's own address
+/// (`serve` passes only the peer), so the port is the one the browser used.
+fn snippet_base(settings: &WebSettings, headers: &HeaderMap, peer: Option<SocketAddr>) -> Base {
+    if let Some(url) = &settings.public_url {
+        return plain_base(url.as_str()).map_or(Base::Unusable, Base::Known);
+    }
+    let direct = peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback());
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|origin| origin.to_str().ok())
+        .filter(|origin| *origin != "null");
+    match origin {
+        Some(origin) if direct && csrf::check_origin(headers, None).is_ok() => {
+            plain_base(origin).map_or(Base::Unknown, Base::Known)
+        }
+        _ => Base::Unknown,
+    }
+}
+
+/// What the page says when `POLYZING_PUBLIC_URL` cannot go into a snippet.
+const UNUSABLE_PUBLIC_URL: &str = "POLYZING_PUBLIC_URL cannot be put into a snippet: it must be an \
+     http or https URL with no credentials, query, fragment or quotes. Fix it and restart PolyZing.";
 
 // --- The page ----------------------------------------------------------------------------------
 
@@ -244,7 +269,9 @@ impl KeyForm {
 struct CreatedKey {
     key: String,
     scopes: String,
-    snippets: Snippets,
+    /// `None` when no example can be shown, and `why_none` says why.
+    snippets: Option<Snippets>,
+    why_none: &'static str,
 }
 
 /// A test event and the alert it raised.
@@ -285,8 +312,21 @@ async fn render<S: WebStore>(
     shown: Shown,
 ) -> PageReply {
     let now = ctx.clock.now();
-    let (sources, keys) = tokio::try_join!(ctx.store.sources(tenant), ctx.store.api_keys(tenant))
-        .map_err(store_failure)?;
+    let mut shown = shown;
+    let read = tokio::try_join!(ctx.store.sources(tenant), ctx.store.api_keys(tenant));
+    let (sources, keys) = match read {
+        Ok(read) => read,
+        // A key just made is shown whatever else fails: this answer holds its only copy.
+        Err(error) if shown.created.is_some() => {
+            tracing::warn!(%error, "connector page: sources and keys could not be read");
+            shown.notice = Some(with_error(
+                shown.notice,
+                "The sources and keys could not be read: copy the key, then reload the page.",
+            ));
+            (Vec::new(), Vec::new())
+        }
+        Err(error) => return Err(store_failure(error)),
+    };
     let source_name = |id: SourceId| {
         sources
             .iter()
@@ -359,8 +399,16 @@ fn malformed() -> Stop {
     Stop::from(about_blank(StatusCode::INTERNAL_SERVER_ERROR, None))
 }
 
-/// The key a `POST /v1/keys` answer made, with its snippets.
-fn created_key(answer: &ApiAnswer, base: &str) -> CreatedKey {
+/// `notice` with `text` added, as an error.
+fn with_error(notice: Option<Notice>, text: &str) -> Notice {
+    Notice::error(notice.map_or_else(
+        || text.to_owned(),
+        |notice| format!("{} {text}", notice.text),
+    ))
+}
+
+/// The key a `POST /v1/keys` answer made, with its snippets for `base`.
+fn created_key(answer: &ApiAnswer, base: &Base) -> CreatedKey {
     let scopes: ApiScopes = answer
         .body
         .get("scopes")
@@ -370,11 +418,32 @@ fn created_key(answer: &ApiAnswer, base: &str) -> CreatedKey {
         .filter_map(|scope| scope.as_str()?.parse().ok())
         .collect();
     let key = answer.text("key");
-    let snippets = snippets(base, &key, Call::of(scopes));
+    let call = Call::of(scopes);
+    let (snippets, why_none) = match base {
+        Base::Known(base) => (
+            snippets(base, &key, call),
+            "There is no example request for these scopes alone.",
+        ),
+        Base::Unknown | Base::Unusable => (
+            None,
+            "Set POLYZING_PUBLIC_URL to the address you reach PolyZing at to see ready-to-run \
+             curl, Python and TypeScript snippets.",
+        ),
+    };
     CreatedKey {
         key,
         scopes: scopes.to_string(),
         snippets,
+        why_none,
+    }
+}
+
+/// The notice for a key just made: `done`, or an error when `POLYZING_PUBLIC_URL` is unusable.
+fn key_notice(base: &Base, done: String, failed: bool) -> Notice {
+    match (base, failed) {
+        (Base::Unusable, _) => Notice::error(format!("{done} {UNUSABLE_PUBLIC_URL}")),
+        (_, true) => Notice::error(done),
+        (_, false) => Notice::ok(done),
     }
 }
 
@@ -392,6 +461,7 @@ async fn create_source<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     form: Result<Form<SourceIn>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
@@ -421,24 +491,35 @@ async fn create_source<S: WebStore>(
         "source": source.to_string(),
     });
     let key = call_api(&ctx, &headers, Method::POST, "/v1/keys", Some(&key_body)).await?;
+    let base = snippet_base(
+        &ctx.settings,
+        &headers,
+        peer.map(|Extension(ConnectInfo(at))| at),
+    );
     let created = if key.is_success() {
-        Some(created_key(&key, &base_url(&ctx.settings, &headers)))
+        Some(created_key(&key, &base))
     } else {
         failed = true;
         said.push(key.refusal("Its key was not made")?.0.text);
         None
     };
     if input.default_rule.is_some() {
-        let (text, rule_failed) = default_rule(&ctx, &headers, source, &source_name).await?;
+        // Once a key is made nothing may stop the page: it holds the key's only copy.
+        let (text, rule_failed) = default_rule(&ctx, &headers, source, &source_name)
+            .await
+            .unwrap_or_else(|_| {
+                let text = "The rule was not created: PolyZing could not finish the request.";
+                (text.to_owned(), true)
+            });
         failed |= rule_failed;
         said.push(text);
     }
-    let text = said.join(" ");
-    let notice = if failed {
-        Notice::error(text)
+    let base = if created.is_some() {
+        base
     } else {
-        Notice::ok(text)
+        Base::Unknown
     };
+    let notice = key_notice(&base, said.join(" "), failed);
     let shown = Shown {
         notice: Some(notice),
         created,
@@ -495,12 +576,14 @@ async fn test_event<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let tenant = principal.tenant();
     let source: SourceId = id
         .parse()
         .map_err(|_| Stop::from(about_blank(StatusCode::NOT_FOUND, None)))?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let uri = format!("/v1/sources/{source}/test-event");
     let answer = call_api(&ctx, &headers, Method::POST, &uri, None).await?;
     if !answer.is_success() {
@@ -529,21 +612,21 @@ async fn test_event<S: WebStore>(
     render(&ctx, tenant, csrf, shown).await
 }
 
-/// The alert `event` raised, if a rule matched it: the newest alert on its fact.
+/// An alert `event` raised, if a rule matched it: found by its fact, `evt:<event id>`, in the
+/// tenant, however many alerts committed since.
 async fn alert_of<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
     event: EventId,
 ) -> Result<Option<AlertId>, Stop> {
-    let fact = FactKey::event(event);
-    let recent = ctx
+    let found = ctx
         .store
-        .recent_alerts(tenant, None, &AlertFilter::default(), RECENT_ALERTS)
+        .alerts_for_facts(&[FactKey::event(event)])
         .await
         .map_err(store_failure)?;
-    Ok(recent
+    Ok(found
         .iter()
-        .find(|alert| alert.fact_key == fact)
+        .find(|alert| alert.tenant == tenant)
         .map(|alert| alert.id))
 }
 
@@ -605,6 +688,7 @@ async fn create_key<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     form: Result<Form<KeyIn>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
@@ -619,9 +703,14 @@ async fn create_key<S: WebStore>(
     )
     .await?;
     let shown = if answer.is_success() {
+        let base = snippet_base(
+            &ctx.settings,
+            &headers,
+            peer.map(|Extension(ConnectInfo(at))| at),
+        );
         Shown {
-            notice: Some(Notice::ok("Created the key.")),
-            created: Some(created_key(&answer, &base_url(&ctx.settings, &headers))),
+            notice: Some(key_notice(&base, "Created the key.".to_owned(), false)),
+            created: Some(created_key(&answer, &base)),
             ..Shown::default()
         }
     } else {
@@ -641,9 +730,11 @@ async fn revoke_key<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let uri = api_path::<ApiKeyId>("/v1/keys", &id)?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let answer = call_api(&ctx, &headers, Method::DELETE, &uri, None).await?;
     let notice = if answer.is_success() {
         Notice::ok("The key was revoked.")
@@ -659,13 +750,17 @@ async fn revoke_key<S: WebStore>(
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
 
+    use axum::http::header::HOST;
     use axum::http::{HeaderName, HeaderValue};
 
     use super::*;
 
     const KEY: &str = "pzk_KEYID_secret-part";
+
+    const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 
     fn settings(public_url: Option<&str>) -> WebSettings {
         WebSettings {
@@ -682,23 +777,108 @@ mod tests {
         headers
     }
 
+    fn known(base: &str) -> Base {
+        Base::Known(base.to_owned())
+    }
+
     #[test]
-    fn the_public_url_wins_then_the_origin_then_the_host() {
-        let request = headers(&[(ORIGIN, "http://127.0.0.1:18090"), (HOST, "localhost:1")]);
+    fn the_public_url_wins_and_an_unusable_one_is_never_replaced() {
+        let local = headers(&[
+            (ORIGIN, "http://localhost:18080"),
+            (HOST, "localhost:18080"),
+        ]);
+        let public = settings(Some("https://alerts.example/pz/"));
         assert_eq!(
-            base_url(&settings(Some("https://alerts.example/pz/")), &request),
-            "https://alerts.example/pz"
+            snippet_base(&public, &local, Some(LOCAL)),
+            known("https://alerts.example/pz")
         );
         assert_eq!(
-            base_url(&settings(None), &request),
-            "http://127.0.0.1:18090"
+            snippet_base(&public, &HeaderMap::new(), None),
+            known("https://alerts.example/pz")
         );
-        let host_only = headers(&[(ORIGIN, "null"), (HOST, "localhost:18080")]);
+        for unusable in [
+            "https://alerts.example/it's",
+            "https://alerts.example/?x=1",
+            "https://u:p@alerts.example",
+        ] {
+            let settings = settings(Some(unusable));
+            assert_eq!(
+                snippet_base(&settings, &local, Some(LOCAL)),
+                Base::Unusable,
+                "{unusable}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_public_url_only_direct_loopback_access_names_an_address() {
+        let none = settings(None);
+        let local = headers(&[
+            (ORIGIN, "http://localhost:18080"),
+            (HOST, "localhost:18080"),
+        ]);
         assert_eq!(
-            base_url(&settings(None), &host_only),
-            "http://localhost:18080"
+            snippet_base(&none, &local, Some(LOCAL)),
+            known("http://localhost:18080")
         );
-        assert_eq!(base_url(&settings(None), &HeaderMap::new()), DEFAULT_BASE);
+        let v6 = headers(&[(ORIGIN, "http://[::1]:18090"), (HOST, "[::1]:18090")]);
+        let v6_peer = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
+        assert_eq!(
+            snippet_base(&none, &v6, Some(v6_peer)),
+            known("http://[::1]:18090")
+        );
+        let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 1);
+        assert_eq!(
+            snippet_base(&none, &local, Some(mapped)),
+            known("http://localhost:18080")
+        );
+
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 1);
+        let cases = [
+            (
+                "a remote peer, the Host rewritten by a proxy",
+                local.clone(),
+                Some(remote),
+            ),
+            ("no peer known", local.clone(), None),
+            (
+                "an origin that is not the Host",
+                headers(&[(ORIGIN, "http://localhost:18080"), (HOST, "localhost:1")]),
+                Some(LOCAL),
+            ),
+            (
+                "a host that is not loopback",
+                headers(&[
+                    (ORIGIN, "http://alerts.lan:18080"),
+                    (HOST, "alerts.lan:18080"),
+                ]),
+                Some(LOCAL),
+            ),
+            (
+                "no origin",
+                headers(&[
+                    (HOST, "localhost:18080"),
+                    (HeaderName::from_static("sec-fetch-site"), "same-origin"),
+                ]),
+                Some(LOCAL),
+            ),
+            (
+                "a null origin",
+                headers(&[(ORIGIN, "null"), (HOST, "localhost:18080")]),
+                Some(LOCAL),
+            ),
+            (
+                "https on loopback",
+                headers(&[
+                    (ORIGIN, "https://localhost:18080"),
+                    (HOST, "localhost:18080"),
+                ]),
+                Some(LOCAL),
+            ),
+        ];
+        for (case, headers, peer) in cases {
+            assert_eq!(snippet_base(&none, &headers, peer), Base::Unknown, "{case}");
+        }
     }
 
     #[test]
@@ -725,8 +905,6 @@ mod tests {
             plain_base("http://[::1]:18080/").as_deref(),
             Some("http://[::1]:18080")
         );
-        let request = headers(&[(HOST, "evil';rm -rf ~;'")]);
-        assert_eq!(base_url(&settings(None), &request), DEFAULT_BASE);
     }
 
     #[test]
@@ -744,16 +922,26 @@ mod tests {
     }
 
     #[test]
+    fn a_key_gets_only_the_snippets_its_scopes_allow() {
+        let write_rules = ApiScopes::empty().with(ApiScope::RulesWrite);
+        assert_eq!(Call::of(write_rules), Call::None);
+        assert!(snippets("http://h", KEY, Call::None).is_none());
+        let read_rules = write_rules.with(ApiScope::RulesRead);
+        assert_eq!(Call::of(read_rules), Call::Read("/v1/rules"));
+        assert_eq!(Call::of(ApiScopes::empty()), Call::None);
+    }
+
+    #[test]
     fn snippets_hold_the_base_and_the_key_and_nothing_else_secret() {
         for call in [Call::Ingest, Call::Read("/v1/alerts?limit=10")] {
-            let snippets = snippets("https://alerts.example", KEY, call);
+            let snippets = snippets("https://alerts.example", KEY, call).unwrap();
             for text in [&snippets.curl, &snippets.python, &snippets.typescript] {
                 assert!(text.contains("https://alerts.example/v1/"), "{text}");
                 assert_eq!(text.matches(KEY).count(), 1, "{text}");
                 assert!(text.contains("Bearer "), "{text}");
             }
         }
-        let ingest = snippets("http://h", KEY, Call::Ingest);
+        let ingest = snippets("http://h", KEY, Call::Ingest).unwrap();
         assert!(
             ingest
                 .curl
@@ -761,6 +949,31 @@ mod tests {
         );
         assert!(ingest.python.contains("timeout=10"));
         assert!(ingest.typescript.contains("AbortSignal.timeout(10_000)"));
+    }
+
+    #[test]
+    fn no_snippet_sends_the_key_on_after_a_redirect() {
+        for call in [Call::Ingest, Call::Read("/v1/alerts?limit=10")] {
+            let snippet = snippets("http://h", KEY, call).unwrap();
+            assert!(!snippet.curl.contains(" -L"), "{}", snippet.curl);
+            assert!(
+                snippet.python.contains(&format!(
+                    "add_unredirected_header(\"Authorization\", \"Bearer {KEY}\")"
+                )),
+                "{}",
+                snippet.python
+            );
+            assert!(
+                !snippet.python.contains("\"Authorization\":"),
+                "{}",
+                snippet.python
+            );
+            assert!(
+                snippet.typescript.contains("redirect: \"error\""),
+                "{}",
+                snippet.typescript
+            );
+        }
     }
 
     #[test]

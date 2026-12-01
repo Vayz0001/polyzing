@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::api_call::call_api;
 use super::destinations::{Choice, api_path, time_text};
 use super::login::page;
-use super::rules::{Notice, PageReply, page_csrf, store_failure, unreadable_form};
+use super::rules::{NoFields, Notice, PageReply, page_csrf, store_failure, unreadable_form};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::FieldError;
@@ -685,16 +685,12 @@ async fn delete_mute<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
-    let answer = call_api(
-        &ctx,
-        &headers,
-        Method::DELETE,
-        &api_path::<MuteId>("/v1/mutes", &id)?,
-        None,
-    )
-    .await?;
+    let uri = api_path::<MuteId>("/v1/mutes", &id)?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
+    let answer = call_api(&ctx, &headers, Method::DELETE, &uri, None).await?;
     let notice = if answer.is_success() {
         Notice::ok("The mute was removed.")
     } else {
@@ -782,9 +778,11 @@ async fn delete_schedule<S: WebStore>(
     principal: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    form: Result<Form<NoFields>, FormRejection>,
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let uri = api_path::<ScheduleId>("/v1/schedules", &id)?;
+    let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let answer = call_api(&ctx, &headers, Method::DELETE, &uri, None).await?;
     let notice = if answer.is_success() {
         Notice::ok("The schedule was deleted.")
