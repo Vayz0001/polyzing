@@ -453,7 +453,7 @@ fn version_json(version: &StoredRuleVersion) -> Result<Value, ApiError> {
 // --- Shared by the rules, lists and mutes modules ----------------------------------------------
 
 /// The problem that stopped a handler, boxed so every `Err` stays small.
-pub(super) struct ApiError(Box<Response>);
+pub(crate) struct ApiError(Box<Response>);
 
 impl From<Response> for ApiError {
     fn from(response: Response) -> Self {
@@ -539,7 +539,7 @@ pub(super) fn conflict(detail: &str) -> ApiError {
 
 /// A store failure as a response. `NotFound` and `Conflict` get generic answers; callers that
 /// know what a conflict means say so with [`conflict`] instead.
-pub(super) fn store_error(error: StoreError) -> ApiError {
+pub(crate) fn store_error(error: StoreError) -> ApiError {
     match error {
         StoreError::NotFound => not_found(),
         StoreError::Conflict => Problem::Conflict.into(),
@@ -581,7 +581,7 @@ pub(super) fn time(at: UtcMillis) -> Result<Value, ApiError> {
 /// went (A §6.3): `saved_revision`, `active_revision` and `activation`, which is `active`,
 /// `pending` after 2 s, or `unavailable` when the engine did not take the request. The save
 /// stands in every case and activates when the engine next compiles the tenant.
-pub(super) async fn activation<S>(
+pub(crate) async fn activation<S>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
     saved: ConfigRevision,

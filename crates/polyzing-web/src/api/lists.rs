@@ -210,7 +210,7 @@ async fn remove_member<S: WebStore>(
 
 /// A member of a `kind` list in its path form: a 0x wallet, a condition id, a token id or a
 /// tag.
-fn parse_item(kind: ListKind, text: &str) -> Option<ListItem> {
+pub(crate) fn parse_item(kind: ListKind, text: &str) -> Option<ListItem> {
     match kind {
         ListKind::Wallets => text.parse().ok().map(ListItem::Wallet),
         ListKind::Markets => text.parse().ok().map(ListItem::Market),

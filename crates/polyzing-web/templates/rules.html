@@ -1,0 +1,74 @@
+{#- The rules list (U21b): status, counters over the last days and snooze. Every form posts with
+    htmx and the session's CSRF token in X-CSRF-Token; the answer is this page again, of which
+    #main is swapped in. -#}
+{%- extends "base.html" -%}
+{%- block title %}Rules · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<h1>Rules</h1>
+<p><a href="/rules/new">New rule</a></p>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+{%- if rules.is_empty() %}
+<p>No rules yet. Start from a preset below or a blank rule.</p>
+{%- else %}
+<table class="rules">
+  <caption>Counters cover the last {{ counter_days }} days.</caption>
+  <thead>
+    <tr><th scope="col">Rule</th><th scope="col">Status</th><th scope="col">Matches</th><th scope="col">Fires</th><th scope="col">Stopped</th><th scope="col">Snooze</th></tr>
+  </thead>
+  <tbody>
+  {%- for rule in rules %}
+    <tr>
+      <th scope="row">
+        <a href="/rules/{{ rule.id }}/edit">{{ rule.name }}</a>
+        {%- if rule.built_in %} <small>(built in)</small>{% endif %}
+        <br><small>{{ rule.summary }}</small>
+      </th>
+      <td>{{ rule.status }}
+        {%- if let Some(reason) = rule.reason %}<br><small>{{ reason }}</small>{% endif %}</td>
+      {%- if let Some(counts) = rule.counts %}
+      <td>{{ counts.matches }}</td><td>{{ counts.fires }}</td><td>{{ counts.suppressions }}</td>
+      {%- else %}
+      <td colspan="3">unavailable</td>
+      {%- endif %}
+      <td>
+        {%- match rule.snoozed %}
+        {%- when Snoozed::Until with (until) %}
+        Snoozed until {{ until }}
+        {%- when Snoozed::Forever %}
+        Snoozed forever
+        {%- when Snoozed::No %}
+        {%- endmatch %}
+        <form method="post" action="/rules/{{ rule.id }}/snooze" hx-post="/rules/{{ rule.id }}/snooze" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+          <label for="snooze-{{ rule.id }}">Snooze for</label>
+          <select id="snooze-{{ rule.id }}" name="duration">
+            <option value="1h">1 hour</option>
+            <option value="4h">4 hours</option>
+            <option value="24h">24 hours</option>
+            <option value="7d">7 days</option>
+            <option value="forever">forever</option>
+          </select>
+          <button type="submit">Snooze</button>
+        </form>
+        {%- match rule.snoozed %}
+        {%- when Snoozed::No %}
+        {%- else %}
+        <form method="post" action="/rules/{{ rule.id }}/unsnooze" hx-post="/rules/{{ rule.id }}/unsnooze" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+          <button type="submit">Unsnooze</button>
+        </form>
+        {%- endmatch %}
+      </td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endif %}
+{% include "_presets.html" %}
+</div>
+{%- endblock %}
