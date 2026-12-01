@@ -25,7 +25,7 @@ use polyzing_core::clock::{Clock as _, SystemClock};
 use polyzing_e2e::app::{Auth, Client, Method, Session};
 use polyzing_e2e::process::{Binary, Serve};
 use polyzing_store_sqlite::migrate::MIGRATIONS;
-use polyzing_testkit::fake_webhook::{FakeWebhook, Verdict};
+use polyzing_testkit::fake_webhook::{FakeWebhook, Received, Verdict};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -570,6 +570,22 @@ async fn post_event(client: &Client, key: &str, title: &str) -> TestResult<Value
     }
 }
 
+/// The first request `fake` received whose body mentions `title`, waiting for more until one
+/// does, at most [`DELIVERY`] for each.
+async fn delivered(fake: &FakeWebhook, title: &str) -> TestResult<Received> {
+    let mut count = 1;
+    loop {
+        let received = timeout(DELIVERY, fake.wait_for(count)).await?;
+        if let Some(found) = received
+            .iter()
+            .find(|request| String::from_utf8_lossy(&request.body).contains(title))
+        {
+            return Ok(found.clone());
+        }
+        count = received.len() + 1;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and_serves_the_inbox()
 {
@@ -584,6 +600,9 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
         .unwrap();
     let session = client.login(PASSWORD).await.unwrap();
     let key = configure(&client, &session, &fake).await.unwrap();
+    // The receiver holds its answer until after the backup, so the backup catches the first
+    // delivery under way and the restored server sends it again (at-least-once).
+    fake.hold();
     post_event(&client, &key, "before-backup").await.unwrap();
     let sent = timeout(DELIVERY, fake.wait_for(1)).await.unwrap();
     assert_eq!(sent[0].verdict, Verdict::Verified);
@@ -600,6 +619,7 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
         .await
         .unwrap();
     assert_eq!(backup.code, Some(0), "{}", backup.output());
+    fake.release();
     stopped(stop(running).await.unwrap());
     let written = backups(&data).unwrap();
     assert_eq!(written.len(), 1, "{written:?}");
@@ -621,10 +641,10 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
     assert!(alerts.text().contains(&alert_id), "{}", alerts.text());
     // The key still verifies and the sealed webhook secret still signs.
     post_event(&client, &key, "after-restore").await.unwrap();
-    let sent = timeout(DELIVERY, fake.wait_for(2)).await.unwrap();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[1].verdict, Verdict::Verified);
-    assert!(String::from_utf8_lossy(&sent[1].body).contains("after-restore"));
+    let after = delivered(&fake, "after-restore").await.unwrap();
+    assert_eq!(after.verdict, Verdict::Verified);
+    let resent = delivered(&fake, "before-backup").await.unwrap();
+    assert_eq!(resent.verdict, Verdict::Verified);
     stopped(stop(running).await.unwrap());
 }
 
