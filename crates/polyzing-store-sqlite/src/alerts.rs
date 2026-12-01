@@ -1,5 +1,5 @@
 //! Alerts and transitions on SQLite: the `alerts` and `alert_transitions` tables of migration
-//! 0002, the flood guard's `flood_assignments` of 0011, and `AlertStore` on `SqliteStore`.
+//! 0002, the flood guard's `flood_assignments` of 0010, and `AlertStore` on `SqliteStore`.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -773,6 +773,7 @@ mod tests {
 
         async fn destination(&self, kind: DestinationKind, name: &str) -> DestinationId {
             let destination = NewDestination {
+                id: DestinationId::new(T0),
                 kind,
                 class: kind.default_class(),
                 name: name.parse().unwrap(),
