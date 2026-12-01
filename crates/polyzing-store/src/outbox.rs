@@ -2,13 +2,22 @@
 //! fenced lease, and digest windows (A §7.2, §7.7).
 //!
 //! Every per-row operation is fenced by the claim token: a holder whose lease was reclaimed gets
-//! `LeaseOutcome::Lost` and its write changes nothing. `mark_sent` is also refused once the lease
-//! has expired, so a holder that overran its lease never sends while another may have claimed
-//! the row. The queue counts usage as it goes: `deliveries_ok` on `complete`,
+//! `LeaseOutcome::Lost` (or `AttemptCommit::Lost`) and its write changes nothing. `mark_sent` is
+//! the point that authorizes a request: it is refused once the lease has expired, so a holder that
+//! overran its lease never sends while another may have claimed the row, and unless the
+//! destination is still active at the row's generation, so an edit or a disable committed before
+//! it stops the request. The queue counts usage as it goes: `deliveries_ok` on `complete`,
 //! `deliveries_failed` on `fail` and `expire`, and `webhook_attempts` on a webhook row's
-//! `mark_sent`. In the same transaction, `complete`, `retry_at` and `fail` of a webhook row sent
-//! under the claim being finalized extend or reset its destination's [`FailureStreak`], which
-//! claims hand back to the actor.
+//! `mark_sent`.
+//!
+//! The store also decides when a failing destination is disabled (A §7.3). In the transaction
+//! that records an attempt's outcome, `complete`, `retry_at` and `fail` extend or reset a
+//! webhook destination's [`FailureStreak`] and disable the destination, bumping the tenant's
+//! config revision, once the streak reaches [`WEBHOOK_FAILURE_LIMIT`] or the receiver refused the
+//! destination ([`FailDisposition::Refused`]). Only an outcome of a request `mark_sent`
+//! authorized under the claim being finalized, at the destination's current generation and
+//! activation, counts: a request authorized before an edit or a re-enable never touches the new
+//! streak.
 
 use std::fmt;
 use std::future::Future;
@@ -22,7 +31,7 @@ use polyzing_core::entitlements::LimitKind;
 use polyzing_core::event::alert::AlertTransition;
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
-    DeliveryId, DestinationId, DigestId, MuteId, Seq, TenantId, TransitionId,
+    ConfigRevision, DeliveryId, DestinationId, DigestId, MuteId, Seq, TenantId, TransitionId,
 };
 use polyzing_core::rules::policy::{
     DigestCause, DigestWindow, Notify, RouteDecision, RouteOutcome,
@@ -127,9 +136,8 @@ pub struct ClaimedDelivery {
     /// The destination's failure streak when the row was claimed, for a webhook row whose
     /// `destination_generation` is still the destination's current `config_generation`: `None`
     /// when the latest attempt outcome recorded at that generation was a success, or none was
-    /// recorded, and always for a row of an older generation or another kind. The store extends or
-    /// resets it with every attempt's outcome; the actor adds the outcomes it records after the
-    /// claim (A §7.3).
+    /// recorded, and always for a row of an older generation or another kind. What the store's
+    /// disable rule counts, as of the claim; the store applies the rule itself (A §7.3).
     pub failure_streak: Option<FailureStreak>,
     /// When this lease ends.
     pub lease_until: UtcMillis,
@@ -141,22 +149,52 @@ pub struct ClaimedDelivery {
     pub content: DeliveryContent,
 }
 
-/// A webhook destination's run of failed attempts at one config generation (A §7.3): the actor
-/// disables the destination once it has failed for 24 h and 20 attempts in a row.
+/// A webhook destination's run of failed attempts at one config generation (A §7.3): the store
+/// disables the destination once it reaches [`WEBHOOK_FAILURE_LIMIT`].
 ///
 /// Only an attempt counts: an outcome of a row for which a request was sent (`mark_sent`) under
 /// the claim being finalized, so a reclaimed row's outcome without a new `mark_sent` changes
-/// nothing. `retry_at` and `fail` extend it, except for `DeliveryError::Render`, which is a bug
-/// of ours and reaches no receiver; `complete` resets it. Only an outcome at the destination's
-/// current `config_generation` is recorded: the first one after an edit starts the streak over,
-/// and a late one at an older generation changes nothing.
+/// nothing. `retry_at` and `fail` extend it (a 429 included), except for
+/// `DeliveryError::Render`, which is a bug of ours and reaches no receiver; `complete` resets it.
+/// Outcomes count in the order the store records them. Only an outcome at the destination's
+/// current `config_generation` and activation is recorded: the first one after an edit starts the
+/// streak over, turning the destination back on starts it over, and a late one of a request
+/// authorized before either changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FailureStreak {
-    /// When the streak's first failed attempt was sent.
+    /// When the streak's earliest failed attempt was sent.
     pub since: UtcMillis,
     /// Attempts that failed in a row since.
     pub failures: NonZeroU32,
 }
+
+/// When the store disables a destination that keeps failing: at the attempt outcome that makes
+/// its streak this many failures in a row, sent at least `failing_for` apart from the earliest to
+/// the latest (A §7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailureLimit {
+    /// Failed attempts in a row.
+    pub failures: u32,
+    /// How long the destination has been failing, by when its failed requests were sent.
+    pub failing_for: Duration,
+}
+
+impl FailureLimit {
+    /// Whether `streak`, whose latest failed attempt was sent at `latest`, reaches the limit.
+    /// Send times decide, not when outcomes are recorded, so a failure answered late does not
+    /// stretch the streak and one sent before another but recorded after it does not shorten it.
+    #[must_use]
+    pub fn reached(&self, streak: FailureStreak, latest: UtcMillis) -> bool {
+        streak.failures.get() >= self.failures
+            && latest.saturating_duration_since(streak.since) >= self.failing_for
+    }
+}
+
+/// Webhooks are disabled after 24 h failing and 20 failed attempts in a row (A §7.3).
+pub const WEBHOOK_FAILURE_LIMIT: FailureLimit = FailureLimit {
+    failures: 20,
+    failing_for: Duration::from_secs(24 * 3_600),
+};
 
 /// What a delivery row sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,9 +307,9 @@ pub enum SkipReason {
     /// The destination's `config_generation` changed since the row was committed (a new URL or
     /// channel); `/replay` can resend it.
     DestinationChanged {
-        /// The destination's generation when the row was skipped. A replay pins the newest
-        /// generation the store has seen for the destination, so an edit after the replay skips
-        /// the row again.
+        /// The destination's generation when the row was skipped. A replay pins the
+        /// destination's generation as it stands then, so an edit after the replay skips the row
+        /// again.
         current: u64,
     },
 }
@@ -423,8 +461,68 @@ pub struct DigestClose {
 pub enum LeaseOutcome {
     /// The caller still held the lease and the row changed.
     Applied,
+    /// The lease expired and was reclaimed or the row moved on; nothing changed. `mark_sent` also
+    /// answers it when it skipped the row because its destination changed or is off: no request
+    /// is authorized.
+    Lost,
+}
+
+/// How a row's final failure bears on its destination (A §7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailDisposition {
+    /// The row has had its tries, or only it failed: one more failed attempt of a webhook
+    /// destination's [`FailureStreak`].
+    Final,
+    /// The receiver refused the destination itself, such as Discord's 401, 403 or 404: the store
+    /// disables the destination at once.
+    Refused,
+}
+
+/// Why the store disabled a destination (A §7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DisableCause {
+    /// The failure whose outcome disabled it.
+    pub error: DeliveryError,
+    /// The failed attempts in a row that reached [`WEBHOOK_FAILURE_LIMIT`], or `None` when the
+    /// receiver refused the destination.
+    pub failures: Option<NonZeroU32>,
+}
+
+impl fmt::Display for DisableCause {
+    /// In words, for a status reason or a title: `HTTP 404`, or `20 failures in a row, the last
+    /// HTTP 503`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let error = match self.error {
+            DeliveryError::Http(status) => format!("HTTP {status}"),
+            DeliveryError::Timeout => "a timeout".to_owned(),
+            DeliveryError::Network => "a network error".to_owned(),
+            DeliveryError::Egress => "an egress refusal".to_owned(),
+            DeliveryError::Render => "a render error".to_owned(),
+        };
+        match self.failures {
+            Some(failures) => write!(f, "{failures} failures in a row, the last {error}"),
+            None => f.write_str(&error),
+        }
+    }
+}
+
+/// What a fenced write of an attempt's outcome (`complete`, `retry_at`, `fail`) committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttemptCommit {
     /// The lease expired and was reclaimed or the row moved on; nothing changed.
     Lost,
+    /// The outcome was recorded.
+    Applied,
+    /// The outcome was recorded and, in the same transaction, disabled the destination, which was
+    /// active at the row's generation and activation, and bumped the tenant's config revision.
+    /// Only the write that turns the destination off answers this, so it comes once per disable:
+    /// the actor activates `revision` and raises one `system.destination_disabled`.
+    Disabled {
+        /// The tenant's config revision the disable saved.
+        revision: ConfigRevision,
+        /// Why.
+        cause: DisableCause,
+    },
 }
 
 /// The delivery queue of each destination, used by its delivery actor.
@@ -447,7 +545,16 @@ pub trait DeliveryQueue: Send + Sync {
         max: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<ClaimedDelivery>>> + Send;
 
-    /// Records that a request for the row is about to be sent: `attempts` grows only here.
+    /// Authorizes one request for the row and records that it is about to be sent: `attempts`
+    /// grows only here (A §7.2).
+    ///
+    /// `Applied` only while `token` holds a live lease and the row's destination is one of the
+    /// tenant's, active, at the row's `destination_generation`; the destination's current
+    /// activation is captured, so the request's outcome counts toward its streak only while that
+    /// holds. Otherwise `Lost`, with no attempt or usage counted: when the lease is still held,
+    /// the row is skipped in the same transaction, as `destination_changed` with the
+    /// destination's generation when it was edited, or `destination_off` when it is off or gone.
+    /// An edit committed after this cannot recall the request it authorized.
     fn mark_sent(
         &self,
         tenant: TenantId,
@@ -456,8 +563,8 @@ pub trait DeliveryQueue: Send + Sync {
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 
-    /// The receiver accepted the row: `sent`, with its external id when it gave one. A webhook
-    /// row's success resets its destination's [`FailureStreak`].
+    /// The receiver accepted the row at `now`: `sent`, with its external id when it gave one. A
+    /// webhook row's success resets its destination's [`FailureStreak`].
     fn complete(
         &self,
         tenant: TenantId,
@@ -465,11 +572,12 @@ pub trait DeliveryQueue: Send + Sync {
         token: &ClaimToken,
         external: Option<&ExternalId>,
         now: UtcMillis,
-    ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
+    ) -> impl Future<Output = StoreResult<AttemptCommit>> + Send;
 
-    /// The attempt failed and may succeed later: `retrying` at `at`, lease released (on 429, `at`
-    /// honours `retry_after`; an actor never sleeps holding a lease). A webhook row's failure
-    /// extends its destination's [`FailureStreak`].
+    /// The attempt failed at `now` and may succeed later: `retrying` at `at`, lease released (on
+    /// 429, `at` honours `retry_after`; an actor never sleeps holding a lease). A webhook row's
+    /// failure extends its destination's [`FailureStreak`], which may disable the destination
+    /// in the same transaction (`AttemptCommit::Disabled`).
     fn retry_at(
         &self,
         tenant: TenantId,
@@ -477,18 +585,22 @@ pub trait DeliveryQueue: Send + Sync {
         token: &ClaimToken,
         at: UtcMillis,
         error: &DeliveryError,
-    ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<AttemptCommit>> + Send;
 
-    /// The row failed for good: `failed(error)`. A webhook row's failure extends its
-    /// destination's [`FailureStreak`].
+    /// The row failed for good at `now`: `failed(error)`. A webhook row's failure extends its
+    /// destination's [`FailureStreak`], and in the same transaction the store disables the
+    /// destination (`AttemptCommit::Disabled`) when the streak reaches [`WEBHOOK_FAILURE_LIMIT`]
+    /// or `disposition` is `Refused`.
     fn fail(
         &self,
         tenant: TenantId,
         delivery: DeliveryId,
         token: &ClaimToken,
         error: &DeliveryError,
+        disposition: FailDisposition,
         now: UtcMillis,
-    ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
+    ) -> impl Future<Output = StoreResult<AttemptCommit>> + Send;
 
     /// The row outlived the destination's `max_delivery_delay`: `expired` (A §7.3).
     fn expire(
@@ -575,10 +687,11 @@ pub trait DeliveryQueue: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send;
 
     /// Re-queues the destination's `skipped(destination_changed)` rows as due at `now` and
-    /// counts them (`POST /v1/destinations/{id}/replay`, U21c). Each is pinned to the newest
-    /// destination generation the store has seen (committed rows, skips, closes), so an edit
-    /// after the replay skips it again, and is queued at `now` (`ClaimedDelivery::queued_at`),
-    /// so `max_delivery_delay` counts from the replay. A deleted destination's rows stay skipped.
+    /// counts them (`POST /v1/destinations/{id}/replay`, U21c), only while the destination is
+    /// active. Each is pinned to the destination's current `config_generation`, read in the same
+    /// transaction, so an edit after the replay skips it again, and is queued at `now`
+    /// (`ClaimedDelivery::queued_at`), so `max_delivery_delay` counts from the replay. The rows
+    /// of a deleted, disabled or suspended destination stay skipped and count nothing.
     fn requeue_skipped(
         &self,
         tenant: TenantId,
@@ -618,6 +731,57 @@ mod tests {
         ] {
             assert!(bad.parse::<DeliveryError>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_webhook_limit_needs_twenty_failures_sent_a_day_apart() {
+        let limit = WEBHOOK_FAILURE_LIMIT;
+        let start = UtcMillis::from_millis(1_764_000_000_000);
+        let day = start.saturating_add(Duration::from_secs(24 * 3_600));
+        let streak = |failures| FailureStreak {
+            since: start,
+            failures: NonZeroU32::new(failures).unwrap_or(NonZeroU32::MIN),
+        };
+        assert!(!limit.reached(streak(19), day), "19 failures");
+        assert!(!limit.reached(streak(20), day.saturating_sub(Duration::from_millis(1))));
+        assert!(limit.reached(streak(20), day));
+        assert!(limit.reached(streak(u32::MAX), day));
+        // A clock behind the streak's start never reaches it.
+        assert!(!limit.reached(streak(20), start.saturating_sub(Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn disable_causes_read_as_words() {
+        let refused = DisableCause {
+            error: DeliveryError::Http(404),
+            failures: None,
+        };
+        assert_eq!(refused.to_string(), "HTTP 404");
+        let failing = DisableCause {
+            error: DeliveryError::Timeout,
+            failures: NonZeroU32::new(20),
+        };
+        assert_eq!(
+            failing.to_string(),
+            "20 failures in a row, the last a timeout"
+        );
+        let words: Vec<String> = [
+            DeliveryError::Network,
+            DeliveryError::Egress,
+            DeliveryError::Render,
+        ]
+        .map(|error| {
+            DisableCause {
+                error,
+                failures: None,
+            }
+            .to_string()
+        })
+        .into();
+        assert_eq!(
+            words,
+            ["a network error", "an egress refusal", "a render error"]
+        );
     }
 
     #[test]

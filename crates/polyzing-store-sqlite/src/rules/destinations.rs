@@ -342,7 +342,8 @@ impl DestinationStore for SqliteStore {
             let revision = bump(tx, tenant)?;
             if change.status == DestinationStatus::Active {
                 // Turned back on, it counts failed attempts afresh (A §7.3), in the transaction
-                // that turns it on.
+                // that turns it on; the activation epoch bumped below keeps the outcomes of
+                // requests authorized before out of the new streak.
                 tx.execute(
                     "DELETE FROM delivery_failure_streaks WHERE tenant_id = ?1 AND destination_id = ?2
                        AND EXISTS (SELECT 1 FROM destinations WHERE tenant_id = ?1 AND id = ?2
@@ -355,7 +356,8 @@ impl DestinationStore for SqliteStore {
                 )?;
             }
             found(tx.execute(
-                "UPDATE destinations SET status = ?3, status_reason = ?4, updated_at = ?5
+                "UPDATE destinations SET status = ?3, status_reason = ?4, updated_at = ?5,
+                     activation_epoch = activation_epoch + (status <> ?6 AND ?3 = ?6)
                  WHERE tenant_id = ?1 AND id = ?2",
                 (
                     tenant_key(tenant),
@@ -363,6 +365,7 @@ impl DestinationStore for SqliteStore {
                     status_name(change.status),
                     change.reason.as_ref().map(|reason| reason.as_str()),
                     now.as_millis(),
+                    status_name(DestinationStatus::Active),
                 ),
             )?)?;
             Ok(revision)
