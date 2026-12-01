@@ -41,7 +41,9 @@ use polyzing_store::outbox::DeliveryQueue as _;
 use polyzing_store::rules::RuleStore as _;
 use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
-use polyzing_web::setup::MIN_PASSWORD_CHARS;
+/// The fewest characters the Owner's password may have, from the setup page; the admin password
+/// file and `polyzing admin set-password` hold to it too.
+pub use polyzing_web::setup::MIN_PASSWORD_CHARS;
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
@@ -296,8 +298,7 @@ async fn start_all(
     let ctx = StartCtx {
         store: store.clone(),
         clock: Arc::clone(clock),
-        // POLYZING_LIMIT_* is not built yet, so every tenant is unlimited (A §11).
-        entitlements: Arc::new(ConfigEntitlements::new(Limits::default())),
+        entitlements: Arc::new(ConfigEntitlements::new(limits(cfg))),
         engine: handle,
         keys: Arc::new(keys),
         public_url: cfg.core.public_url.clone(),
@@ -357,6 +358,14 @@ async fn start_all(
     let started = web::start(&ctx, &cfg.core, parts.complete(), kinds, metrics).await?;
     supervisor.watch(started.component);
     Ok(started.local_addr)
+}
+
+/// The limits every tenant gets: `POLYZING_LIMIT_*`, or the defaults while that section is not
+/// built (A §11).
+fn limits(cfg: &Config) -> Limits {
+    cfg.limits
+        .as_ref()
+        .map_or_else(Limits::default, |section| section.limits.clone())
 }
 
 /// The links lifecycle shares with sources, which start first.

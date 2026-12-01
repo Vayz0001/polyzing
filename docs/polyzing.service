@@ -1,0 +1,50 @@
+# PolyZing under systemd: `polyzing serve` as a service, restarted on failure.
+#
+# Install (as root), after putting the binary at /usr/local/bin/polyzing:
+#   useradd --system --home-dir /var/lib/polyzing --shell /usr/sbin/nologin polyzing
+#   cp polyzing.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now polyzing
+#
+# Settings go in /etc/polyzing/polyzing.env as POLYZING_* lines (see docs/self-hosting.md).
+# The first-boot setup link, printed for this terminal only:
+#   sudo -u polyzing env POLYZING_DATA_DIR=/var/lib/polyzing polyzing admin setup-url
+#
+# Exit code 75 means a fatal storage error: memory is rebuilt from the database on restart.
+# Restart=on-failure already restarts on it; RestartForceExitStatus=75 keeps that true if
+# Restart= is ever changed. Back up /var/lib/polyzing/keys/master.key apart from the backups
+# in /var/lib/polyzing/backups: they cannot be opened without it.
+
+[Unit]
+Description=PolyZing, a self-hosted Polymarket notification hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=polyzing
+Group=polyzing
+Environment=POLYZING_DATA_DIR=/var/lib/polyzing
+Environment=POLYZING_BIND=127.0.0.1:18080
+EnvironmentFile=-/etc/polyzing/polyzing.env
+ExecStart=/usr/local/bin/polyzing serve
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=5
+# Shutdown takes at most 10 s (stop intake, drain, flush, stop senders).
+TimeoutStopSec=20
+StateDirectory=polyzing
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
