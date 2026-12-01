@@ -213,6 +213,22 @@ impl DiscordOrigin {
         matches!(self.0, Origin::Replacement(_))
     }
 
+    /// Whether `url` is on this origin: the same scheme, host and effective port. A Discord
+    /// client refuses any other before resolving or connecting, so an http replacement origin
+    /// never opens plain http to another host.
+    #[must_use]
+    pub fn admits(&self, url: &Url) -> bool {
+        let (scheme, host, port) = match &self.0 {
+            Origin::Discord => ("https", Some("discord.com"), Some(443)),
+            Origin::Replacement(origin) => (
+                origin.scheme(),
+                origin.host_str(),
+                origin.port_or_known_default(),
+            ),
+        };
+        url.scheme() == scheme && url.host_str() == host && url.port_or_known_default() == port
+    }
+
     /// Whether requests go over https: always for Discord's own origin.
     #[must_use]
     pub fn is_https(&self) -> bool {
@@ -383,7 +399,8 @@ pub enum HttpError {
     /// The process-wide TLS provider is not PolyZing's.
     #[error(transparent)]
     Tls(#[from] TlsError),
-    /// reqwest refused the client's configuration.
+    /// reqwest refused the client's configuration, or a Discord client was given a request off
+    /// its origin. Nothing was sent; the text never holds the URL.
     #[error("building the HTTP client failed: {0}")]
     Build(String),
     /// The egress policy refused the target at send.
@@ -457,7 +474,12 @@ impl HttpClient {
             ClientKind::Discord(origin) => {
                 let system = staggered(Arc::new(SystemResolver));
                 let https_only = origin.is_https();
-                (build(builder(&kind, system).https_only(https_only))?, None)
+                // reqwest retries protocol NACKs such as HTTP/2 REFUSED_STREAM by default; a
+                // Discord send is tried once and the actor decides what follows.
+                let discord = builder(&kind, system)
+                    .https_only(https_only)
+                    .retry(reqwest::retry::never());
+                (build(discord)?, None)
             }
             ClientKind::Egress(policy) => {
                 let https_names = EgressResolver::new(policy.clone(), Scheme::Https);
@@ -513,8 +535,15 @@ impl HttpClient {
     }
 
     fn client_for(&self, url: &Url) -> Result<&reqwest::Client, HttpError> {
-        let ClientKind::Egress(policy) = &self.kind else {
-            return Ok(&self.client);
+        let policy = match &self.kind {
+            ClientKind::Polymarket | ClientKind::Rpc => return Ok(&self.client),
+            ClientKind::Discord(origin) if origin.admits(url) => return Ok(&self.client),
+            ClientKind::Discord(_) => {
+                return Err(HttpError::Build(
+                    "the request is not on the Discord client's origin".to_owned(),
+                ));
+            }
+            ClientKind::Egress(policy) => policy,
         };
         match policy.check_before_send(url)? {
             Scheme::Https => Ok(&self.client),
@@ -1036,6 +1065,56 @@ mod tests {
                 "{path:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_discord_client_refuses_requests_off_its_origin_before_any_io() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = DiscordOrigin::replacement(&format!("http://{addr}")).unwrap();
+        let replaced =
+            HttpClient::new(ClientKind::Discord(origin), Arc::new(clock.clone())).unwrap();
+        let discord = HttpClient::new(
+            ClientKind::Discord(DiscordOrigin::discord()),
+            Arc::new(clock),
+        )
+        .unwrap();
+        let other_port = addr.port().wrapping_add(1);
+        let cases = [
+            (
+                &replaced,
+                format!("http://127.0.0.2:{}/api/s3cr3t", addr.port()),
+            ),
+            (
+                &replaced,
+                format!("http://127.0.0.1:{other_port}/api/s3cr3t"),
+            ),
+            (&replaced, format!("https://{addr}/api/s3cr3t")),
+            (
+                &replaced,
+                format!("http://localhost:{}/api/s3cr3t", addr.port()),
+            ),
+            (&replaced, "http://evil.example/api/s3cr3t".to_owned()),
+            (&discord, "http://discord.com/api/s3cr3t".to_owned()),
+            (&discord, "https://discord.com:8443/api/s3cr3t".to_owned()),
+            (&discord, "https://cdn.discord.com/api/s3cr3t".to_owned()),
+            (&discord, "https://127.0.0.1/api/s3cr3t".to_owned()),
+        ];
+        for (client, url) in cases {
+            let request = Request::get(Url::parse(&url).unwrap());
+            let refused = tokio::time::timeout(Duration::from_secs(5), client.send(request))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(refused, HttpError::Build(_)), "{url}: {refused:?}");
+            assert!(refused.never_sent());
+            for shown in [refused.to_string(), format!("{refused:?}")] {
+                assert!(!shown.contains("s3cr3t"), "{shown}");
+            }
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "nothing connected");
     }
 
     #[tokio::test]
