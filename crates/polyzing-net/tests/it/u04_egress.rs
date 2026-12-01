@@ -17,7 +17,7 @@ use polyzing_net::http::{ClientKind, HttpClient, HttpError, Request, TransportEr
 use polyzing_testkit::clock::ManualClock;
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
@@ -513,11 +513,11 @@ async fn redirects_are_returned_not_followed() {
 
 #[tokio::test]
 async fn transport_errors_never_show_the_resolved_peer() {
-    // A port nothing listens on: the resolved peer refuses the connection.
-    let closed = {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // A bound socket that never listens: the kernel refuses every connection to it, and holding
+    // it keeps the port from being handed to another test (a freed port could answer 200).
+    let refusing = TcpSocket::new_v4().unwrap();
+    refusing.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let closed = refusing.local_addr().unwrap().port();
     let clock = clock();
     let dns = FakeDns::default().with("refused.test", Answer::Addresses(vec![ip("127.0.0.1")]));
     let client = egress_client(policy(&clock, &["127.0.0.1/32"], dns), &clock);
@@ -540,6 +540,7 @@ async fn transport_errors_never_show_the_resolved_peer() {
         "{err:?}"
     );
     let port = closed.to_string();
+    drop(refusing);
     for shown in [err.to_string(), format!("{err:?}")] {
         for secret in ["127.0.0.1", port.as_str(), "refused.test", "secret-path"] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
