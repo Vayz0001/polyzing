@@ -1,0 +1,11 @@
+# Deny by default, then allow what the build reads. Keeps .git, target/, data/ and any
+# .env out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!.cargo
+!crates
+# polyzing-web embeds the OpenAPI document with include_str!.
+!docs/openapi.yaml
+!docs/openapi
