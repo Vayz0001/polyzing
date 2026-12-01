@@ -1,0 +1,116 @@
+{#- One alert (U20): facts, rule version, transitions, the delivery log with reasons, and
+    one-click mutes. The mute forms post with htmx and the session's CSRF token; the answer is
+    this page with a notice, of which #main is swapped in. -#}
+{%- extends "base.html" -%}
+{%- block title %}Alert · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<p><a href="/">Back to the inbox</a></p>
+<h1>{{ headline }}</h1>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+<p>
+  <span class="severity">{{ severity }}</span> · {{ state }}
+  {%- for badge in badges %} <span class="badge">{{ badge }}</span>{% endfor %}
+</p>
+<dl class="alert-summary">
+  <dt>Rule</dt><dd><a href="/rules/{{ rule_id }}/edit">{{ rule }}</a>, version {{ rule_version }}</dd>
+  <dt>Raised by</dt><dd>{{ origin }}</dd>
+  <dt>Finality</dt><dd>{{ finality }}</dd>
+  <dt>Fired</dt><dd><time datetime="{{ created }}">{{ created }}</time></dd>
+  {%- if let Some(acknowledged) = acknowledged %}
+  <dt>Acknowledged</dt><dd><time datetime="{{ acknowledged }}">{{ acknowledged }}</time></dd>
+  {%- endif %}
+</dl>
+
+<h2>Mute</h2>
+<p>Critical alerts still get through a mute.</p>
+<form method="post" action="/alerts/{{ id }}/mute" hx-post="/alerts/{{ id }}/mute" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  <input type="hidden" name="subject" value="rule">
+  <input type="hidden" name="duration" value="1h">
+  <input type="hidden" name="target" value="human">
+  <button type="submit">Mute 1 h</button> <small>this rule on every Human route</small>
+</form>
+<form method="post" action="/alerts/{{ id }}/mute" hx-post="/alerts/{{ id }}/mute" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  <label for="mute-subject">Mute</label>
+  <select id="mute-subject" name="subject">
+    {%- for subject in subjects %}
+    <option value="{{ subject.value }}">{{ subject.label }}</option>
+    {%- endfor %}
+  </select>
+  <label for="mute-target">on</label>
+  <select id="mute-target" name="target">
+    {%- for target in targets %}
+    <option value="{{ target.value }}">{{ target.label }}</option>
+    {%- endfor %}
+  </select>
+  <label for="mute-duration">for</label>
+  <select id="mute-duration" name="duration">
+    <option value="1h">1 hour</option>
+    <option value="4h">4 hours</option>
+    <option value="24h">24 hours</option>
+    <option value="7d">7 days</option>
+    <option value="forever">forever</option>
+  </select>
+  <button type="submit">Mute</button>
+</form>
+
+<h2>Facts</h2>
+{%- if facts.is_empty() %}
+<p>No facts.</p>
+{%- else %}
+<dl class="facts">
+  {%- for (key, value) in facts %}
+  <dt>{{ key }}</dt><dd>{{ value }}</dd>
+  {%- endfor %}
+</dl>
+{%- endif %}
+
+<h2>Transitions</h2>
+<table class="transitions">
+  <thead>
+    <tr><th scope="col">#</th><th scope="col">What</th><th scope="col">When</th><th scope="col">Severity</th><th scope="col">Rule version</th></tr>
+  </thead>
+  <tbody>
+  {%- for transition in transitions %}
+    <tr>
+      <td>{{ transition.n }}</td>
+      <td>{{ transition.kind }}{% if let Some(corrects) = transition.corrects %}<br><small>corrects {{ corrects }}</small>{% endif %}</td>
+      <td><time datetime="{{ transition.at }}">{{ transition.at }}</time></td>
+      <td>{{ transition.severity }}</td>
+      <td>{{ transition.rule_version }}</td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+
+<h2>Deliveries</h2>
+{%- if deliveries.is_empty() %}
+<p>This alert was not routed to any destination.</p>
+{%- else %}
+<table class="deliveries">
+  <thead>
+    <tr><th scope="col">Transition</th><th scope="col">Destination</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">Last attempt</th><th scope="col">Next attempt</th><th scope="col">Receiver's id</th></tr>
+  </thead>
+  <tbody>
+  {%- for delivery in deliveries %}
+    <tr>
+      <td>{{ delivery.transition }}</td>
+      <td>{{ delivery.destination }}</td>
+      <td>{{ delivery.status }}{% if let Some(reason) = delivery.reason %}<br><small>{{ reason }}</small>{% endif %}</td>
+      <td>{{ delivery.attempts }}</td>
+      <td>{% if let Some(at) = delivery.last_attempt %}<time datetime="{{ at }}">{{ at }}</time>{% endif %}</td>
+      <td>{% if let Some(at) = delivery.next_attempt %}<time datetime="{{ at }}">{{ at }}</time>{% endif %}</td>
+      <td>{% if let Some(id) = delivery.external_id %}{{ id }}{% endif %}</td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endif %}
+</div>
+{%- endblock %}

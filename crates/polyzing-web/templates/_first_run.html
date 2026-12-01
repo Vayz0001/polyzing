@@ -1,0 +1,19 @@
+{#- The first-run checklist (U20), in the order of A §9; shown until every step is done. -#}
+{%- if let Some(steps) = checklist %}
+<section class="first-run" aria-labelledby="first-run-title">
+  <h2 id="first-run-title">Getting started</h2>
+  <ol>
+    {%- for step in steps %}
+    <li>
+      {%- if step.done %}
+      <s>{{ step.title }}</s> <small>(done)</small>
+      {%- else %}
+      <a href="{{ step.href }}">{{ step.title }}</a>
+      {%- endif %}
+      <br><small>{{ step.detail }}</small>
+    </li>
+    {%- endfor %}
+  </ol>
+  <p><small>Managing PolyZing from another machine needs a TLS reverse proxy in front of it, such as Caddy.</small></p>
+</section>
+{%- endif %}

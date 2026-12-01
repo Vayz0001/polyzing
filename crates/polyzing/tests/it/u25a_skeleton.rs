@@ -25,10 +25,10 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::time::timeout;
 
 /// The Owner's password in every test.
-const PASSWORD: &str = "correct horse battery staple";
+pub(super) const PASSWORD: &str = "correct horse battery staple";
 
 /// The longest a run may take to listen.
-const START: Duration = Duration::from_secs(60);
+pub(super) const START: Duration = Duration::from_secs(60);
 
 /// The resend after a restart must come within this, well inside the 60 s lease (A §7.2).
 const RESEND: Duration = Duration::from_secs(30);
@@ -37,7 +37,7 @@ const RESEND: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_secs(2);
 
 /// What a helper failed on, outside the assertions.
-type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(super) type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn mode(path: &Path) -> TestResult<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
@@ -47,7 +47,7 @@ fn text(path: &Path) -> TestResult<&str> {
     Ok(path.to_str().ok_or("the temp dir's path is not UTF-8")?)
 }
 
-fn binary(dir: &TempDir, data: &Path) -> TestResult<Binary> {
+pub(super) fn binary(dir: &TempDir, data: &Path) -> TestResult<Binary> {
     Ok(Binary::new(env!("CARGO_BIN_EXE_polyzing"), dir.path())
         .env(DATA_DIR, text(data)?)
         .env(BIND, "127.0.0.1:0")
@@ -56,13 +56,13 @@ fn binary(dir: &TempDir, data: &Path) -> TestResult<Binary> {
 }
 
 /// The Discord webhook the fake Discord knows.
-const DISCORD_WEBHOOK: u64 = 1_200_000_000_000_000_042;
+pub(super) const DISCORD_WEBHOOK: u64 = 1_200_000_000_000_000_042;
 
 /// Its token.
-const DISCORD_TOKEN: &str = "skeleton-token_0123456789";
+pub(super) const DISCORD_TOKEN: &str = "skeleton-token_0123456789";
 
 /// Sends `body` and checks the status, returning the JSON answer.
-async fn call(
+pub(super) async fn call(
     client: &Client,
     method: Method,
     path: &str,
@@ -76,7 +76,7 @@ async fn call(
 }
 
 /// The string at `field` of `value`.
-fn string(value: &Value, field: &str) -> TestResult<String> {
+pub(super) fn string(value: &Value, field: &str) -> TestResult<String> {
     Ok(value[field]
         .as_str()
         .ok_or_else(|| format!("no {field} in {value}"))?
@@ -86,7 +86,7 @@ fn string(value: &Value, field: &str) -> TestResult<String> {
 /// The Owner's setup through the API: a source, an ingest key, a webhook destination, a Discord
 /// webhook destination and a connector rule routed to both. Returns the key and the webhook
 /// destination's id.
-async fn configure(
+pub(super) async fn configure(
     client: &Client,
     session: &Session,
     fake: &FakeWebhook,
@@ -144,7 +144,12 @@ async fn configure(
 }
 
 /// Posts one event with `dedup_key` and checks the status: 201 new, 200 duplicate.
-async fn post_event(client: &Client, key: &str, dedup_key: &str, status: u16) -> TestResult<Value> {
+pub(super) async fn post_event(
+    client: &Client,
+    key: &str,
+    dedup_key: &str,
+    status: u16,
+) -> TestResult<Value> {
     // The title names the event, as a Machine payload carries the facts and not the event.
     let event = json!({"kind": "app.deploy", "title": dedup_key, "severity": "warn", "dedup_key": dedup_key});
     call(
@@ -159,7 +164,7 @@ async fn post_event(client: &Client, key: &str, dedup_key: &str, status: u16) ->
 }
 
 /// Waits for the fake to have received `count` requests.
-async fn received(fake: &FakeWebhook, count: usize, limit: Duration) -> Vec<Received> {
+pub(super) async fn received(fake: &FakeWebhook, count: usize, limit: Duration) -> Vec<Received> {
     timeout(limit, fake.wait_for(count))
         .await
         .unwrap_or_else(|_| fake.received())
@@ -198,7 +203,7 @@ async fn sent(client: &Client, session: &Session, alert: &str) -> TestResult<Vec
 }
 
 /// The alert id in a webhook body.
-fn alert_id(request: &Received) -> TestResult<String> {
+pub(super) fn alert_id(request: &Received) -> TestResult<String> {
     string(&serde_json::from_slice(&request.body)?, "alert_id")
 }
 

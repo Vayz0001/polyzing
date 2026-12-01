@@ -1,0 +1,18 @@
+{#- The sticky banner of unacknowledged system alerts (U20, A §7.3). Each button posts to the
+    alerts API with the page's CSRF token; once that request ends, its entry reloads the page
+    into #main, so the acknowledged alert leaves the banner. -#}
+{%- if !banner.is_empty() %}
+<section class="system-banner" role="alert" aria-labelledby="system-banner-title">
+  <h2 id="system-banner-title">System alerts</h2>
+  <ul>
+    {%- for alert in banner %}
+    <li hx-get="/" hx-trigger="htmx:afterRequest from:find button" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+      <span class="severity">{{ alert.severity }}</span>
+      <a href="/alerts/{{ alert.id }}">{{ alert.headline }}</a>
+      <small><time datetime="{{ alert.at }}">{{ alert.at }}</time></small>
+      <button type="button" hx-post="/v1/alerts/{{ alert.id }}/ack">Acknowledge</button>
+    </li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
