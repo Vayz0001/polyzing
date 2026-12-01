@@ -156,6 +156,27 @@ fn lookup_dedup(tx: &Transaction<'_>, keys: &[DedupLookup]) -> rusqlite::Result<
     Ok(hits)
 }
 
+/// The ids among `ids` of the tenant's stored events, each once.
+fn events_present(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    ids: &[EventId],
+) -> rusqlite::Result<Vec<EventId>> {
+    let mut ids: Vec<EventId> = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut present = Vec::new();
+    for chunk in ids.chunks(CHUNK) {
+        let mut query = Query::new("SELECT id FROM events WHERE tenant_id = ");
+        query.bind(tenant_key(tenant).to_vec()).any_of(
+            "id",
+            chunk.iter().map(|id| id.as_uuid().as_bytes().to_vec()),
+        );
+        present.extend(query.rows(tx, |row| Ok(EventId::from_uuid(col::uuid(row, 0)?)))?);
+    }
+    Ok(present)
+}
+
 fn events_after(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -264,6 +285,16 @@ impl EventStore for SqliteStore {
                 )
                 .optional()
             })
+            .await
+    }
+
+    async fn events_present(&self, tenant: TenantId, ids: &[EventId]) -> StoreResult<Vec<EventId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = ids.to_vec();
+        self.reads()
+            .with(move |tx| events_present(tx, tenant, &ids))
             .await
     }
 

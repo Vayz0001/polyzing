@@ -286,6 +286,7 @@ impl EventStore for NullStore {
         fn events_after(&self, TenantId, Seq, &EventFilter, NonZeroU32) -> Vec<StoredEvent>;
         fn events_between(&self, TenantId, UtcMillis, UtcMillis, NonZeroU32) -> Vec<StoredEvent>;
         fn event(&self, TenantId, EventId) -> Option<StoredEvent>;
+        fn events_present(&self, TenantId, &[EventId]) -> Vec<EventId>;
         fn pruned_through(&self, TenantId, StreamTopic) -> Option<Seq>;
     }
 }
@@ -788,6 +789,7 @@ impl EventStore for TestStore {
             limit: NonZeroU32
         ) -> Vec<StoredEvent>;
         fn event(&self, tenant: TenantId, id: EventId) -> Option<StoredEvent>;
+        fn events_present(&self, tenant: TenantId, ids: &[EventId]) -> Vec<EventId>;
         fn pruned_through(&self, tenant: TenantId, topic: StreamTopic) -> Option<Seq>;
     }
 }

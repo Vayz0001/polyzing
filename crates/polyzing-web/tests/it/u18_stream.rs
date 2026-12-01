@@ -791,6 +791,14 @@ impl EventStore for Interleaving {
         self.sqlite.event(tenant, id)
     }
 
+    fn events_present(
+        &self,
+        tenant: TenantId,
+        ids: &[EventId],
+    ) -> impl Future<Output = StoreResult<Vec<EventId>>> + Send {
+        self.sqlite.events_present(tenant, ids)
+    }
+
     fn pruned_through(
         &self,
         tenant: TenantId,

@@ -2305,6 +2305,13 @@ impl EventStore for Faulty {
         self.inner.event(tenant, id).await
     }
 
+    async fn events_present(&self, tenant: TenantId, ids: &[EventId]) -> StoreResult<Vec<EventId>> {
+        if self.faults.events_hidden.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        self.inner.events_present(tenant, ids).await
+    }
+
     async fn pruned_through(
         &self,
         tenant: TenantId,
