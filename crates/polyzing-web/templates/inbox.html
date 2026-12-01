@@ -1,0 +1,60 @@
+{#- The inbox (U20): system-alert banner, first-run checklist, filters and the alerts, newest
+    first, 50 a page. On the first page the list is live: the htmx SSE extension opens
+    /inbox/stream and puts each inbox-row fragment at the top of the list. -#}
+{%- extends "base.html" -%}
+{%- block title %}Inbox · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<h1>Inbox</h1>
+{% include "_system_banner.html" %}
+{% include "_first_run.html" %}
+<form method="get" action="/" class="inbox-filters" aria-label="Filters">
+  <label for="filter-severity">At least</label>
+  <select id="filter-severity" name="min_severity">
+    <option value="">any severity</option>
+    {%- for (name, selected) in severities %}
+    <option value="{{ name }}"{% if *selected %} selected{% endif %}>{{ name }}</option>
+    {%- endfor %}
+  </select>
+  <label for="filter-rule">Rule</label>
+  <select id="filter-rule" name="rule">
+    <option value="">every rule</option>
+    {%- for rule in rules %}
+    <option value="{{ rule.id }}"{% if rule.selected %} selected{% endif %}>{{ rule.name }}</option>
+    {%- endfor %}
+  </select>
+  <label for="filter-test">Test alerts</label>
+  <select id="filter-test" name="test">
+    <option value="all"{% if test == "all" %} selected{% endif %}>shown</option>
+    <option value="hide"{% if test == "hide" %} selected{% endif %}>hidden</option>
+    <option value="only"{% if test == "only" %} selected{% endif %}>only</option>
+  </select>
+  <button type="submit">Filter</button>
+  {%- if filtered %} <a href="/">Clear filters</a>{% endif %}
+</form>
+{%- if paged %}
+<p><a href="/">Back to the newest alerts</a></p>
+{%- endif %}
+{%- if rows.is_empty() %}
+<p id="inbox-empty">{% if filtered || paged %}No alerts match.{% else %}No alerts yet. New alerts appear here as they fire.{% endif %}</p>
+{%- endif %}
+{%- if let Some(stream) = stream %}
+<div hx-ext="sse" sse-connect="{{ stream }}">
+<ol id="inbox-rows" class="alerts" sse-swap="inbox-row" hx-swap="afterbegin">
+{%- for row in rows %}
+{% include "_alert_row.html" %}
+{%- endfor %}
+</ol>
+</div>
+{%- else %}
+<ol id="inbox-rows" class="alerts">
+{%- for row in rows %}
+{% include "_alert_row.html" %}
+{%- endfor %}
+</ol>
+{%- endif %}
+{%- if let Some(older) = older %}
+<p><a href="{{ older }}" rel="next">Older alerts</a></p>
+{%- endif %}
+</div>
+{%- endblock %}

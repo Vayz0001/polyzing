@@ -1,0 +1,12 @@
+{#- One alert in the inbox list (U20). The live tail sends it with live set: the markup before
+    it removes the alert's earlier row and the empty-inbox note (htmx out-of-band deletes), so
+    an updated alert moves to the top. -#}
+{%- if live %}<li id="alert-{{ row.id }}" hx-swap-oob="delete"></li><p id="inbox-empty" hx-swap-oob="delete"></p>{% endif -%}
+<li id="alert-{{ row.id }}" class="alert severity-{{ row.severity }}">
+  <span class="severity">{{ row.severity }}</span>
+  <a href="/alerts/{{ row.id }}">{{ row.headline }}</a>
+  <small>{{ row.rule }} · {{ row.transition }} · <time datetime="{{ row.at }}">{{ row.at }}</time></small>
+  {%- for badge in row.badges %}
+  <span class="badge">{{ badge }}</span>
+  {%- endfor %}
+</li>

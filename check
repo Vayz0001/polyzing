@@ -55,8 +55,29 @@ fi
 step "dependencies (cargo-deny)"; cargo deny --locked check
 
 step "templates never bypass escaping"
-if grep -rnF '|safe' --include='*.html' crates 2>/dev/null; then
-  echo "askama's |safe filter is banned: it turns off HTML escaping"
+# askama filters that turn off HTML escaping: |safe, and |escape or its alias |e with the "none"
+# or "txt" escaper, in either quote style. Each file is read whole, so a filter split across lines
+# is caught; "||" is a logical or, not a filter. Prints "file: match" per hit.
+escape_bypass="while (/(?<!\\|)\\|(?!\\|)\\s*(?:safe\\b|(?:e|escape)\\s*\\(\\s*([\"\\x27])(?:none|txt)\\1)/g) { print \"\$ARGV: \$&\\n\" }"
+# Self-test, so the guard cannot quietly stop matching.
+for sample in '{{ x|safe }}' '{{ x | safe }}' '{{ x|escape("none") }}' "{{ x|escape('none') }}" \
+  '{{ x|e("txt") }}' "{{ x|e('txt') }}" $'{{ x|escape(\n  "none") }}' $'{{ x\n| e (\n\'none\'\n) }}'; do
+  if [ -z "$(printf '%s' "$sample" | perl -0777 -ne "$escape_bypass")" ]; then
+    echo "the escape guard misses: $sample"
+    exit 1
+  fi
+done
+for sample in '{{ enabled || safe_mode }}' '{{ a || safe }}' '{{ x|safe_text }}' '{{ x|e }}' \
+  '{{ x|escape }}' '{{ x|escape("html") }}' '{{ x|e("nonesuch") }}' '{{ x }}'; do
+  if [ -n "$(printf '%s' "$sample" | perl -0777 -ne "$escape_bypass")" ]; then
+    echo "the escape guard refuses a safe template: $sample"
+    exit 1
+  fi
+done
+bypasses=$(find crates -type f -name '*.html' -exec perl -0777 -ne "$escape_bypass" {} +)
+if [ -n "$bypasses" ]; then
+  printf '%s\n' "$bypasses"
+  echo "askama's |safe and the \"none\" and \"txt\" escapers are banned: they turn off HTML escaping"
   exit 1
 fi
 
