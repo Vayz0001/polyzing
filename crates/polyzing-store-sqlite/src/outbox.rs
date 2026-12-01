@@ -989,12 +989,13 @@ fn disable(
 /// Counts an expired row into its destination's expiry report (A §7.3): into the latest report
 /// while it is not raised and more than [`EXPIRY_REPORT_SEAL`] from due at `now`, else into a new
 /// one due [`EXPIRY_REPORT_GATHER`] after `now`, or [`EXPIRY_REPORT_EVERY`] after the latest
-/// report when that is later. A new report replaces the raised ones before it, which only timed
-/// it.
+/// report when that is later, keeping `max_delivery_delay`. A new report replaces the raised ones
+/// before it, which only timed it.
 fn count_expiry(
     tx: &Transaction<'_>,
     tenant: TenantId,
     row: &Fenced,
+    max_delivery_delay: Duration,
     now: UtcMillis,
 ) -> rusqlite::Result<()> {
     let tenant = tenant_key(tenant);
@@ -1024,10 +1025,12 @@ fn count_expiry(
              AND kind = 'deliveries_expired' AND raised = 1",
     )?
     .execute(params![tenant, row.destination])?;
+    let delay = i64::try_from(max_delivery_delay.as_millis())
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     tx.prepare_cached(
         "INSERT INTO system_notices (tenant_id, event_id, destination_id, destination_kind, kind,
-             due_at, expired)
-         VALUES (?1, ?2, ?3, ?4, 'deliveries_expired', ?5, 1)",
+             due_at, expired, max_delivery_delay_ms)
+         VALUES (?1, ?2, ?3, ?4, 'deliveries_expired', ?5, 1, ?6)",
     )?
     .execute(params![
         tenant,
@@ -1035,6 +1038,7 @@ fn count_expiry(
         row.destination,
         col::destination_kind_name(row.kind),
         due_at.as_millis(),
+        delay,
     ])?;
     Ok(())
 }
@@ -1329,7 +1333,7 @@ fn due_notices(
 ) -> rusqlite::Result<Vec<SystemNotice>> {
     let mut rows = tx.prepare_cached(
         "SELECT tenant_id, event_id, destination_id, destination_kind, due_at, kind, expired,
-             error, failures
+             error, failures, max_delivery_delay_ms
          FROM system_notices
          WHERE tenant_id = ?1 AND raised = 0 AND due_at <= ?2
          ORDER BY due_at, event_id LIMIT ?3",
@@ -1344,6 +1348,7 @@ fn due_notices(
                     NoticeKind::DeliveriesExpired {
                         expired: NonZeroU64::new(expired)
                             .ok_or(rusqlite::Error::IntegralValueOutOfRange(6, 0))?,
+                        max_delivery_delay: Duration::from_millis(col::int(row, 9)?),
                     }
                 }
                 "destination_disabled" => NoticeKind::DestinationDisabled(DisableCause {
@@ -1552,6 +1557,7 @@ impl DeliveryQueue for SqliteStore {
         tenant: TenantId,
         delivery: DeliveryId,
         token: &ClaimToken,
+        max_delivery_delay: Duration,
         now: UtcMillis,
     ) -> StoreResult<LeaseOutcome> {
         let token = token.clone();
@@ -1566,7 +1572,7 @@ impl DeliveryQueue for SqliteStore {
                 &[],
             )?;
             if let Some(row) = &applied {
-                count_expiry(tx, tenant, row, now)?;
+                count_expiry(tx, tenant, row, max_delivery_delay, now)?;
             }
             Ok(counted(
                 tx,

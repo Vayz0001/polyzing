@@ -43,6 +43,9 @@ use crate::usage::UsageStore;
 /// The lease every claim takes.
 const LEASE: Duration = Duration::from_secs(60);
 
+/// The `max_delivery_delay` fixture rows expire under: a webhook's.
+const DELAY: Duration = Duration::from_secs(24 * 3_600);
+
 /// The ids of claimed rows.
 fn ids(claimed: &[ClaimedDelivery]) -> Vec<DeliveryId> {
     claimed.iter().map(|row| row.id).collect()
@@ -869,7 +872,7 @@ where
         &suite,
         "stale expire",
         LeaseOutcome::Lost,
-        store.expire(a, x3.delivery, &stale, at(461)).await,
+        store.expire(a, x3.delivery, &stale, DELAY, at(461)).await,
     )?;
     lease_outcome(
         &suite,
@@ -1000,7 +1003,7 @@ where
         &suite,
         "expire",
         LeaseOutcome::Applied,
-        store.expire(b, x5.delivery, &token, at(601)).await,
+        store.expire(b, x5.delivery, &token, DELAY, at(601)).await,
     )?;
     suite.eq(
         "failed",
@@ -2875,7 +2878,10 @@ fn report(
         tenant,
         DestinationKind::Webhook,
         at,
-        NoticeKind::DeliveriesExpired { expired },
+        NoticeKind::DeliveriesExpired {
+            expired,
+            max_delivery_delay: DELAY,
+        },
     )
 }
 
@@ -2916,7 +2922,7 @@ async fn expire_one<S: BatchCommitter + DeliveryQueue>(
         suite,
         "expire",
         LeaseOutcome::Applied,
-        store.expire(target.tenant, row, &token, now).await,
+        store.expire(target.tenant, row, &token, DELAY, now).await,
     )
 }
 
@@ -2987,7 +2993,13 @@ where
         "an expire without the lease",
         LeaseOutcome::Lost,
         store
-            .expire(a, stale.delivery, &ClaimToken::new(after(49)), after(49))
+            .expire(
+                a,
+                stale.delivery,
+                &ClaimToken::new(after(49)),
+                DELAY,
+                after(49),
+            )
             .await,
     )?;
     complete_all(suite, &store, a, &[stale.delivery], &token, after(49)).await?;

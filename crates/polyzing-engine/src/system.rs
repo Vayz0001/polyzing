@@ -251,8 +251,13 @@ pub(crate) fn notice_envelope(notice: &SystemNotice) -> Envelope {
     );
     let label = label(notice.destination_kind);
     let (kind, title) = match notice.kind {
-        NoticeKind::DeliveriesExpired { expired } => {
+        NoticeKind::DeliveriesExpired {
+            expired,
+            max_delivery_delay,
+        } => {
             details.insert("expired".to_owned(), expired.get().into());
+            let delay = max_delivery_delay.as_secs();
+            details.insert("max_delivery_delay_s".to_owned(), delay.into());
             let title = format!("{label}: {expired} deliveries expired unsent");
             (SystemKind::DeliveriesExpired, title)
         }
@@ -541,11 +546,62 @@ mod tests {
         }
     }
 
+    /// `polyzing.event/v1` of a `system.deliveries_expired` report, byte for byte as pull and
+    /// SSE return it: the details the delivery actor raised before the report became durable
+    /// (`destination_id`, `expired`, `max_delivery_delay_s`), and its title.
+    const EXPIRED_GOLDEN: &str = r#"{
+  "delayed": false,
+  "fact_key": "evt:evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e70",
+  "finality": "not_applicable",
+  "id": "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e70",
+  "observed_at": "2025-11-30T12:00:00.000Z",
+  "occurred_at": "2025-11-30T12:00:00.000Z",
+  "payload": {
+    "details": {
+      "destination_id": "dst_0190f0e4000070008000000000000005",
+      "expired": 3,
+      "max_delivery_delay_s": 600
+    },
+    "kind": "system.deliveries_expired",
+    "severity": "warn",
+    "title": "Discord webhook: 3 deliveries expired unsent"
+  },
+  "revision": 0,
+  "schema": "polyzing.event/v1",
+  "source": {
+    "kind": "system"
+  },
+  "type": "system"
+}
+"#;
+
+    #[test]
+    fn an_expiry_report_payload_matches_its_golden() {
+        let notice = SystemNotice {
+            tenant: "ten_0190f0e4000070008000000000000001".parse().unwrap(),
+            event: "evt_0190f0e4b9a87c3d8e2f1a2b3c4d5e70".parse().unwrap(),
+            destination: DESTINATION.parse().unwrap(),
+            destination_kind: DestinationKind::DiscordWebhook,
+            at: UtcMillis::from_millis(1_764_504_000_000),
+            kind: NoticeKind::DeliveriesExpired {
+                expired: NonZeroU64::new(3).unwrap(),
+                max_delivery_delay: Duration::from_secs(600),
+            },
+        };
+        let envelope = notice_envelope(&notice);
+        let rendered = serde_json::to_string_pretty(&event_v1(&envelope).unwrap()).unwrap() + "\n";
+        assert_eq!(rendered, EXPIRED_GOLDEN, "{rendered}");
+    }
+
     #[test]
     fn a_notice_is_raised_as_its_tenants_own_event_under_its_id_and_time() {
         let expired = NonZeroU64::new(3).unwrap();
+        let max_delivery_delay = Duration::from_secs(600);
         let notice = notice(
-            NoticeKind::DeliveriesExpired { expired },
+            NoticeKind::DeliveriesExpired {
+                expired,
+                max_delivery_delay,
+            },
             DestinationKind::DiscordWebhook,
         );
         let envelope = notice_envelope(&notice);
@@ -561,7 +617,11 @@ mod tests {
                 SystemKind::DeliveriesExpired,
                 Severity::Warn,
                 "Discord webhook: 3 deliveries expired unsent".to_owned(),
-                json!({"destination_id": notice.destination.to_string(), "expired": 3}),
+                json!({
+                    "destination_id": notice.destination.to_string(),
+                    "expired": 3,
+                    "max_delivery_delay_s": 600,
+                }),
             ))
         );
     }

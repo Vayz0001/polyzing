@@ -40,6 +40,9 @@ use crate::u06b_tenancy::SqliteBackend;
 
 const LEASE: Duration = Duration::from_secs(60);
 
+/// The `max_delivery_delay` rows expire under: a webhook's.
+const DELAY: Duration = Duration::from_secs(24 * 3_600);
+
 #[tokio::test]
 async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
@@ -1003,7 +1006,7 @@ async fn an_expiry_counts_into_its_report_or_not_at_all() {
     let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
 
     raw(&store, REFUSE_NOTICES).await;
-    let expired = store.expire(tenant, row, &token, at(5)).await;
+    let expired = store.expire(tenant, row, &token, DELAY, at(5)).await;
     raw(&store, "DROP TRIGGER refuse").await;
     assert!(expired.is_err(), "{expired:?}");
     assert_eq!(
@@ -1013,7 +1016,7 @@ async fn an_expiry_counts_into_its_report_or_not_at_all() {
     assert_eq!(failed_deliveries(&store, tenant).await, 0);
     assert_eq!(notices(&store, tenant, at(100_000)).await, Vec::new());
 
-    applied(store.expire(tenant, row, &token, at(5)).await);
+    applied(store.expire(tenant, row, &token, DELAY, at(5)).await);
     assert_eq!(
         status_of(&store, tenant, alert, row).await,
         DeliveryStatus::Expired
@@ -1027,7 +1030,8 @@ async fn an_expiry_counts_into_its_report_or_not_at_all() {
             hook,
             due_at,
             NoticeKind::DeliveriesExpired {
-                expired: NonZeroU64::MIN
+                expired: NonZeroU64::MIN,
+                max_delivery_delay: DELAY,
             }
         )
     );
@@ -1064,7 +1068,7 @@ async fn a_notice_retires_with_its_event_or_not_at_all() {
     let to = (hook, DestinationKind::Webhook, 1);
     let (_, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
     let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
-    applied(store.expire(tenant, row, &token, at(5)).await);
+    applied(store.expire(tenant, row, &token, DELAY, at(5)).await);
     let due_at = at(5).saturating_add(EXPIRY_REPORT_GATHER);
     let due = notices(&store, tenant, due_at).await;
     let [notice] = due.as_slice() else {

@@ -310,7 +310,7 @@ impl DeliveryQueue for NullStore {
             FailDisposition,
             UtcMillis
         ) -> AttemptCommit;
-        fn expire(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
+        fn expire(&self, TenantId, DeliveryId, &ClaimToken, Duration, UtcMillis) -> LeaseOutcome;
         fn skip(&self, TenantId, DeliveryId, &ClaimToken, &SkipReason, UtcMillis) -> LeaseOutcome;
         fn renew(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
         fn next_due(&self, TenantId, DestinationId) -> Option<UtcMillis>;
@@ -810,6 +810,7 @@ impl DeliveryQueue for TestStore {
             tenant: TenantId,
             delivery: DeliveryId,
             token: &ClaimToken,
+            max_delivery_delay: Duration,
             now: UtcMillis
         ) -> LeaseOutcome;
         fn skip(

@@ -1355,6 +1355,9 @@ async fn a_destination_disabled_event_creates_a_system_alert_routed_to_the_ops_d
 /// How long the tests' stand-in delivery actor leases rows.
 const LEASE: Duration = Duration::from_secs(60);
 
+/// The `max_delivery_delay` the stand-in actor expires webhook rows under.
+const DELAY: Duration = Duration::from_secs(24 * 3_600);
+
 /// Makes a new webhook destination of `tenant` the one its system alerts go to and activates
 /// the tenant: the destination and the built-in system rule.
 #[cfg(test)]
@@ -1420,8 +1423,8 @@ async fn claim_queued(
 async fn expire_queued(world: &World, tenant: TenantId, destination: DestinationId) -> usize {
     let (token, rows) = claim_queued(world, tenant, destination).await;
     for row in &rows {
-        let expired = world.store.expire(tenant, *row, &token, world.now()).await;
-        assert_eq!(expired.unwrap(), LeaseOutcome::Applied);
+        let expired = world.store.expire(tenant, *row, &token, DELAY, world.now());
+        assert_eq!(expired.await.unwrap(), LeaseOutcome::Applied);
     }
     rows.len()
 }
@@ -1522,6 +1525,7 @@ async fn an_expiry_report_survives_a_restart_and_is_raised_once() {
     let details = &event.payload["payload"]["details"];
     assert_eq!(details["destination_id"], chat.to_string());
     assert_eq!(details["expired"], 3);
+    assert_eq!(details["max_delivery_delay_s"], 24 * 3_600);
     assert_eq!((event.occurred_at, event.severity), (due, Severity::Warn));
     assert_eq!(
         ops_rows(&world, system_rule, event).await,
@@ -2464,9 +2468,12 @@ impl DeliveryQueue for Faulty {
         tenant: TenantId,
         delivery: DeliveryId,
         token: &ClaimToken,
+        max_delivery_delay: Duration,
         now: UtcMillis,
     ) -> StoreResult<LeaseOutcome> {
-        self.inner.expire(tenant, delivery, token, now).await
+        self.inner
+            .expire(tenant, delivery, token, max_delivery_delay, now)
+            .await
     }
 
     async fn skip(

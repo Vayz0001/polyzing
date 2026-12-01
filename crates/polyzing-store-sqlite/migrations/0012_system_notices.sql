@@ -7,7 +7,8 @@
 -- was committed, so every retry raises the same event. The transaction that disables a
 -- destination enqueues its destination_disabled notice. A deliveries_expired notice is one expiry
 -- report of a destination: expire counts each expired row into the latest report until
--- EXPIRY_REPORT_SEAL before it is due, then starts the next, due at least an hour after it. A
+-- EXPIRY_REPORT_SEAL before it is due, then starts the next, due at least an hour after it, with the
+-- max_delivery_delay its actor applied (the report's details name it). A
 -- destination is not a foreign key: its notices outlive its deletion.
 CREATE TABLE system_notices (
     tenant_id BLOB NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
@@ -18,10 +19,12 @@ CREATE TABLE system_notices (
     kind TEXT NOT NULL CHECK (kind IN ('deliveries_expired', 'destination_disabled')),
     due_at INTEGER NOT NULL,
     expired INTEGER CHECK (expired IS NULL OR expired >= 1),
+    max_delivery_delay_ms INTEGER CHECK (max_delivery_delay_ms IS NULL OR max_delivery_delay_ms >= 0),
     error TEXT,
     failures INTEGER CHECK (failures IS NULL OR failures >= 1),
     raised INTEGER NOT NULL DEFAULT 0 CHECK (raised IN (0, 1)),
     CHECK ((kind = 'deliveries_expired') = (expired IS NOT NULL)),
+    CHECK ((kind = 'deliveries_expired') = (max_delivery_delay_ms IS NOT NULL)),
     CHECK ((kind = 'destination_disabled') = (error IS NOT NULL)),
     CHECK (kind = 'destination_disabled' OR failures IS NULL)
 ) STRICT;

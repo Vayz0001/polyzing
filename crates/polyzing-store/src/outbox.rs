@@ -249,6 +249,8 @@ pub enum NoticeKind {
     DeliveriesExpired {
         /// How many rows.
         expired: NonZeroU64,
+        /// The `max_delivery_delay` they outlived, as their delivery actor applied it.
+        max_delivery_delay: Duration,
     },
     /// `system.destination_disabled`: the store disabled the destination for this cause.
     DestinationDisabled(DisableCause),
@@ -667,12 +669,14 @@ pub trait DeliveryQueue: Send + Sync {
     /// in the same transaction: into the latest report while that is not yet raised and more than
     /// [`EXPIRY_REPORT_SEAL`] from due at `now`, else into a new one due at
     /// `now + EXPIRY_REPORT_GATHER`, or [`EXPIRY_REPORT_EVERY`] after the latest report when that
-    /// is later.
+    /// is later. A new report keeps `max_delivery_delay`, the delay the actor applied to the row,
+    /// which is its destination kind's and so the same for every row of the report.
     fn expire(
         &self,
         tenant: TenantId,
         delivery: DeliveryId,
         token: &ClaimToken,
+        max_delivery_delay: Duration,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 

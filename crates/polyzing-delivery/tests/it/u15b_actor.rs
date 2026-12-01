@@ -213,7 +213,7 @@ fn reports(notices: &[SystemNotice]) -> Vec<(UtcMillis, u64)> {
     notices
         .iter()
         .filter_map(|notice| match notice.kind {
-            NoticeKind::DeliveriesExpired { expired } => Some((notice.at, expired.get())),
+            NoticeKind::DeliveriesExpired { expired, .. } => Some((notice.at, expired.get())),
             NoticeKind::DestinationDisabled(_) => None,
         })
         .collect()
@@ -530,9 +530,12 @@ impl DeliveryQueue for Gated {
         tenant: TenantId,
         delivery: DeliveryId,
         token: &ClaimToken,
+        max_delivery_delay: Duration,
         now: UtcMillis,
     ) -> StoreResult<LeaseOutcome> {
-        self.inner.expire(tenant, delivery, token, now).await
+        self.inner
+            .expire(tenant, delivery, token, max_delivery_delay, now)
+            .await
     }
 
     async fn skip(
@@ -1306,6 +1309,13 @@ async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
     assert_eq!(
         (notices[0].destination, notices[0].destination_kind),
         (discord.id, DestinationKind::DiscordWebhook)
+    );
+    // The report keeps the delay the actor applied: Discord's ten minutes.
+    let ten_minutes = Duration::from_secs(10 * 60);
+    assert!(
+        matches!(notices[0].kind, NoticeKind::DeliveriesExpired { max_delivery_delay, .. }
+            if max_delivery_delay == ten_minutes),
+        "{notices:?}"
     );
 
     // Two more are rate limited past their ten minutes.

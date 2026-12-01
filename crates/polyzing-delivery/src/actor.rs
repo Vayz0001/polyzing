@@ -598,7 +598,11 @@ where
                     }
                     Verdict::Expire => {
                         self.limited.remove(&row.id);
-                        if self.store.expire(self.tenant, row.id, &token, now).await?
+                        let delay = self.policy.max_delivery_delay;
+                        if self
+                            .store
+                            .expire(self.tenant, row.id, &token, delay, now)
+                            .await?
                             == LeaseOutcome::Applied
                         {
                             metrics::counter!("deliveries_expired_total").increment(1);
@@ -756,7 +760,8 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         };
         let now = self.clock.now();
         if self.policy.is_expired(self.row.queued_at, now) {
-            return match self.store.expire(tenant, id, token, now).await {
+            let delay = self.policy.max_delivery_delay;
+            return match self.store.expire(tenant, id, token, delay, now).await {
                 Ok(LeaseOutcome::Applied) => Requested::finished(Outcome::Expired, None),
                 Ok(LeaseOutcome::Lost) => Requested::finished(Outcome::Uncounted, None),
                 Err(error) => Requested::finished(Outcome::Store(error), again),
