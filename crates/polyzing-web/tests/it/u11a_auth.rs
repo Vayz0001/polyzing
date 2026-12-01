@@ -28,8 +28,8 @@ use polyzing_core::crypto::{ApiKey, ApiKeyPepper, MasterKey, PasswordHash, Setup
 use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{TenantId, UserId};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiScope, ApiScopes, AuditAction, AuditActor, AuditLog, KeyGrant, NewApiKey,
-    NewSource, SourceName, SourceStore, UserStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditAction, AuditActor, AuditLog, AuditTarget, KeyGrant,
+    NewApiKey, NewSource, SourceName, SourceStore, UserStore,
 };
 use polyzing_store::tenancy::TenantStore;
 use polyzing_testkit::clock::ManualClock;
@@ -474,8 +474,30 @@ async fn setup_needs_the_token_sets_the_password_and_deletes_the_token() -> Test
     assert_eq!(done.status, StatusCode::SEE_OTHER);
     assert_eq!(done.header(LOCATION), Some("/login"));
     assert!(!h.token_path.exists(), "the token is deleted after use");
-    assert!(h.store.owner_credentials(h.tenant).await?.is_some());
+    let owner = h
+        .store
+        .owner_credentials(h.tenant)
+        .await?
+        .ok_or("no owner after setup")?
+        .user;
     assert_eq!(h.audit().await?, [AuditAction::Setup]);
+    let limit = NonZeroU32::new(10).ok_or("zero")?;
+    let entries: Vec<_> = h
+        .store
+        .audit_entries(h.tenant, limit)
+        .await?
+        .into_iter()
+        .map(|entry| (entry.actor, entry.action, entry.target))
+        .collect();
+    assert_eq!(
+        entries,
+        [(
+            AuditActor::Unauthenticated,
+            AuditAction::Setup,
+            Some(AuditTarget::User(owner))
+        )],
+        "the setup link holds no account: the entry names no actor"
+    );
 
     let reused = h
         .send(fields(

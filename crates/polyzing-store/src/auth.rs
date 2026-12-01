@@ -573,7 +573,9 @@ named_enum! {
         LoginFailed = "auth.login_failed",
         /// Repeated failures locked logins out for a while (A §9).
         LockedOut = "auth.locked_out",
-        /// A logout deleted a session.
+        /// A session was ended (`SessionStore::delete_session`): by its user logging out, or
+        /// because a login replaced it. It records the session's end, not that the user asked
+        /// to log out.
         Logout = "auth.logout",
         /// A password was changed; its user's sessions were deleted.
         PasswordChanged = "auth.password_changed",

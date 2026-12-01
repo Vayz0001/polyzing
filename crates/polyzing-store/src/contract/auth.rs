@@ -817,28 +817,30 @@ where
                 .await,
         )?,
     );
+    // Only events that change no row are appended on their own; every actor and target kind
+    // round-trips.
     let entries = [
         AuditEntry {
             actor: AuditActor::System,
-            action: AuditAction::Setup,
+            action: AuditAction::LockedOut,
             target: Some(AuditTarget::User(owner_a)),
             at: T0,
         },
         AuditEntry {
             actor: AuditActor::User(owner_a),
-            action: AuditAction::ApiKeyCreated,
+            action: AuditAction::LoginFailed,
             target: Some(AuditTarget::ApiKey(write_key.id)),
             at: at(MILLI),
         },
         AuditEntry {
             actor: AuditActor::User(owner_a),
-            action: AuditAction::SourceDeleted,
+            action: AuditAction::LockedOut,
             target: Some(AuditTarget::Source(src_worker)),
             at: at(MILLI),
         },
         AuditEntry {
             actor: AuditActor::ApiKey(write_key.id),
-            action: AuditAction::Logout,
+            action: AuditAction::LoginFailed,
             target: None,
             at: at(MINUTE),
         },
@@ -859,9 +861,9 @@ where
         suite.ok("append_audit", store.append_audit(c, entry).await)?;
     }
     let entry_b = AuditEntry {
-        actor: AuditActor::User(owner_b),
-        action: AuditAction::PasswordChanged,
-        target: Some(AuditTarget::User(owner_b)),
+        actor: AuditActor::Unauthenticated,
+        action: AuditAction::LoginFailed,
+        target: None,
         at: changed,
     };
     suite.ok("append_audit", store.append_audit(d, &entry_b).await)?;
@@ -1048,6 +1050,7 @@ where
         .map(|credentials| credentials.password);
     suite.eq("a's password", &Some(password_a), &credentials)?;
     not_found(&suite, store.touch_session(b, &s2.token, changed).await)?;
+    let b_entries = suite.ok("audit_entries", store.audit_entries(b, all).await)?;
     not_found(
         &suite,
         store
@@ -1061,6 +1064,12 @@ where
             .await,
     )?;
     suite.eq("a's sessions deleted from b", &0, &deleted)?;
+    let found = suite.ok("audit_entries", store.audit_entries(b, all).await)?;
+    suite.eq(
+        "b's entries after naming a's session and user",
+        &b_entries,
+        &found,
+    )?;
     live(&suite, &store, &s2.token, changed).await?;
     not_found(
         &suite,
