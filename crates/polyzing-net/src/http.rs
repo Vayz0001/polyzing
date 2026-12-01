@@ -617,6 +617,10 @@ fn builder(kind: &ClientKind, resolver: StaggeredResolver) -> reqwest::ClientBui
         .pool_idle_timeout(POOL_IDLE)
         .redirect(redirect::Policy::none())
         .no_proxy()
+        // reqwest resends some protocol failures itself (HTTP/2 REFUSED_STREAM). The caller's
+        // retry policy must be the only retry, or attempts are miscounted and a webhook can be
+        // delivered twice outside the dedup window.
+        .retry(reqwest::retry::never())
         .dns_resolver(resolver)
 }
 
@@ -629,6 +633,7 @@ fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, HttpError> 
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use polyzing_testkit::clock::ManualClock;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -652,6 +657,107 @@ mod tests {
         );
         for hidden in ["services", "a8Qk4Vn2", "s3cr3t"] {
             assert!(!debug.contains(hidden), "{debug}");
+        }
+    }
+
+    const FRAME_SETTINGS: u8 = 4;
+    const FRAME_HEADERS: u8 = 1;
+    const FRAME_RST_STREAM: u8 = 3;
+    const FLAG_ACK: u8 = 1;
+    const FLAG_END_STREAM_AND_HEADERS: u8 = 0x5;
+    const REFUSED_STREAM: u32 = 7;
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len()).unwrap();
+        let mut out = Vec::from(&len.to_be_bytes()[1..]);
+        out.extend_from_slice(&[kind, flags]);
+        out.extend_from_slice(&stream.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A cleartext HTTP/2 server that refuses the first request stream it sees with
+    /// REFUSED_STREAM and answers every later one with 200. Returns its address and the number
+    /// of request streams it received.
+    async fn refusing_h2_server() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let mut preface = [0_u8; 24];
+                    if stream.read_exact(&mut preface).await.is_err()
+                        || stream
+                            .write_all(&frame(FRAME_SETTINGS, 0, 0, &[]))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let mut head = [0_u8; 9];
+                        if stream.read_exact(&mut head).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                        let mut payload = vec![0_u8; len as usize];
+                        if stream.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        let id = u32::from_be_bytes([head[5] & 0x7f, head[6], head[7], head[8]]);
+                        let reply = match head[3] {
+                            FRAME_SETTINGS if head[4] & FLAG_ACK == 0 => {
+                                frame(FRAME_SETTINGS, FLAG_ACK, 0, &[])
+                            }
+                            FRAME_HEADERS if counted.fetch_add(1, Ordering::SeqCst) == 0 => {
+                                frame(FRAME_RST_STREAM, 0, id, &REFUSED_STREAM.to_be_bytes())
+                            }
+                            // HPACK static table entry 8 is `:status: 200`.
+                            FRAME_HEADERS => {
+                                frame(FRAME_HEADERS, FLAG_END_STREAM_AND_HEADERS, id, &[0x88])
+                            }
+                            _ => continue,
+                        };
+                        if stream.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn no_client_kind_lets_reqwest_resend_a_refused_stream() {
+        ensure_provider().unwrap();
+        let clock: Arc<dyn Clock> =
+            Arc::new(ManualClock::new(UtcMillis::from_millis(1_700_000_000_000)));
+        let policy = EgressPolicy::new(Vec::new(), Arc::clone(&clock));
+        for kind in [
+            ClientKind::Polymarket,
+            ClientKind::Rpc,
+            ClientKind::Egress(policy),
+        ] {
+            let (addr, seen) = refusing_h2_server().await;
+            let stagger = Arc::new(Stagger::new(Arc::clone(&clock), STAGGER));
+            let resolver = StaggeredResolver {
+                inner: Arc::new(SystemResolver),
+                stagger,
+            };
+            let client = builder(&kind, resolver)
+                .http2_prior_knowledge()
+                .build()
+                .unwrap();
+            let outcome = client.get(format!("http://{addr}/")).send().await;
+            assert!(outcome.is_err(), "{kind:?}: the refused stream was resent");
+            assert_eq!(seen.load(Ordering::SeqCst), 1, "{kind:?}");
         }
     }
 
