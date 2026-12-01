@@ -31,7 +31,9 @@ use polyzing_core::ids::Seq;
 use polyzing_core::seams::StopSignal;
 use polyzing_core::time::{TimeError, format_rfc3339};
 use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store_sqlite::maintenance::{Backup, BackupError, DfFreeSpace, Maintenance};
+use polyzing_store_sqlite::maintenance::{
+    BACKUP_PREFIX, BACKUP_SUFFIX, Backup, BackupError, DfFreeSpace, Maintenance, is_backup_name,
+};
 use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
 use polyzing_store_sqlite::pragmas::PragmaError;
 use polyzing_store_sqlite::read_pool::EngineReader;
@@ -46,12 +48,6 @@ pub const BUILT: bool = true;
 
 /// The backups directory in the data directory.
 pub const BACKUPS_DIR: &str = "backups";
-
-/// Every backup's file name starts with this, then its UTC time.
-const FILE_PREFIX: &str = "polyzing-";
-
-/// Every backup's file name ends with this.
-const FILE_SUFFIX: &str = ".db";
 
 /// A day in milliseconds.
 const DAY_MILLIS: i64 = 86_400_000;
@@ -72,25 +68,7 @@ pub fn file_name(at: UtcMillis) -> Result<String, TimeError> {
         .chars()
         .filter(|c| !matches!(c, '-' | ':'))
         .collect();
-    Ok(format!("{FILE_PREFIX}{stamp}{FILE_SUFFIX}"))
-}
-
-/// Whether `name` is one [`file_name`] makes.
-fn is_backup_name(name: &str) -> bool {
-    let Some(stamp) = name
-        .strip_prefix(FILE_PREFIX)
-        .and_then(|rest| rest.strip_suffix(FILE_SUFFIX))
-    else {
-        return false;
-    };
-    // YYYYMMDD T HHMMSS . mmm Z
-    stamp.len() == 20
-        && stamp.char_indices().all(|(i, c)| match i {
-            8 => c == 'T',
-            15 => c == '.',
-            19 => c == 'Z',
-            _ => c.is_ascii_digit(),
-        })
+    Ok(format!("{BACKUP_PREFIX}{stamp}{BACKUP_SUFFIX}"))
 }
 
 /// Writes a backup of the database `maintenance` serves to `dir`, named for `at`, or for the
@@ -696,8 +674,6 @@ mod tests {
             before,
             "nothing was written"
         );
-        let wal = PathBuf::from(format!("{}-wal", backup.path.display()));
-        assert!(!wal.exists());
     }
 
     #[tokio::test]

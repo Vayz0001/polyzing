@@ -598,18 +598,47 @@ fn create_staging(target: &Path) -> io::Result<PathBuf> {
     Err(taken.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
 }
 
-/// Whether `name` is a staging file's: `<backup>.<pid>-<n>.partial`.
+/// Every PolyZing backup's file name starts with this, then its UTC time.
+pub const BACKUP_PREFIX: &str = "polyzing-";
+
+/// Every PolyZing backup's file name ends with this.
+pub const BACKUP_SUFFIX: &str = ".db";
+
+/// Whether `name` is a PolyZing backup's file name, `polyzing-YYYYMMDDTHHMMSS.mmmZ.db`, as the
+/// backups component names them.
+#[must_use]
+pub fn is_backup_name(name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(BACKUP_PREFIX)
+        .and_then(|rest| rest.strip_suffix(BACKUP_SUFFIX))
+    else {
+        return false;
+    };
+    // YYYYMMDD T HHMMSS . mmm Z
+    stamp.len() == 20
+        && stamp.char_indices().all(|(i, c)| match i {
+            8 => c == 'T',
+            15 => c == '.',
+            19 => c == 'Z',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// Whether `name` is the staging file of a PolyZing backup: `<backup>.<pid>-<n>.partial` with
+/// `<backup>` an [`is_backup_name`].
 fn is_staging_name(name: &str) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     name.strip_suffix(STAGING_SUFFIX)
         .and_then(|rest| rest.rsplit_once('.'))
         .and_then(|(backup, tag)| Some((backup, tag.split_once('-')?)))
-        .is_some_and(|(backup, (pid, n))| !backup.is_empty() && digits(pid) && digits(n))
+        .is_some_and(|(backup, (pid, n))| is_backup_name(backup) && digits(pid) && digits(n))
 }
 
-/// Deletes every staging file in `dir`, and `<target>.partial`, the staging file older builds
-/// shared between all backups to `target`. The caller holds `dir`'s backup lock, so none of
-/// them is being written: each was left by a crash.
+/// Deletes the staging files of PolyZing backups in `dir` ([`is_staging_name`]), and
+/// `<target>.partial`, the staging name earlier builds of this unit used. No other `*.partial`
+/// file is touched. The caller holds `dir`'s backup lock, and every backup takes it, so none of
+/// them is being written: each was left by a crash. No released build stages any other way, so
+/// no process of an older build can be writing one without the lock.
 fn remove_staging(dir: &Path, target: &Path) -> io::Result<()> {
     let legacy = target
         .file_name()
@@ -760,8 +789,16 @@ mod tests {
         let backups = dir.path().join("backups");
         fs::create_dir(&backups).unwrap();
         // Left by a crash of another backup, of another target.
-        let leftover = backups.join("older.db.4242-7.partial");
+        let leftover = backups.join("polyzing-20261130T033000.000Z.db.4242-7.partial");
         fs::write(&leftover, b"half a copy").unwrap();
+        // Shaped like staging files, but not PolyZing backups': never touched.
+        for name in [
+            "older.db.4242-7.partial",
+            "notes.partial",
+            "other.db.partial",
+        ] {
+            fs::write(backups.join(name), b"someone else's").unwrap();
+        }
         let held = OpenOptions::new()
             .write(true)
             .create(true)
@@ -786,7 +823,16 @@ mod tests {
             !leftover.exists(),
             "the leftover stage is cleaned under the lock"
         );
-        assert_eq!(staging_files(&backups), Vec::<String>::new());
+        let mut kept = staging_files(&backups);
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "notes.partial",
+                "older.db.4242-7.partial",
+                "other.db.partial"
+            ]
+        );
         first.close().await;
         second.close().await;
         store.close().await.unwrap();
@@ -795,12 +841,13 @@ mod tests {
     #[test]
     fn a_staging_name_already_taken_is_passed_over() {
         let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
-        let target = dir.path().join("x.db");
+        let backup = "polyzing-20261201T033000.000Z.db";
+        let target = dir.path().join(backup);
         let next = STAGING_SEQ.load(Ordering::Relaxed);
         let taken: Vec<PathBuf> = (next..next + 4)
             .map(|n| {
                 dir.path()
-                    .join(format!("x.db.{}-{n}.partial", std::process::id()))
+                    .join(format!("{backup}.{}-{n}.partial", std::process::id()))
             })
             .collect();
         for path in &taken {
@@ -815,12 +862,14 @@ mod tests {
         let name = staged.file_name().unwrap().to_str().unwrap();
         assert!(is_staging_name(name), "{name}");
         for other in [
-            "x.db",
-            "x.db.partial",
-            "x.db.12.partial",
-            "x.db.-1.partial",
-            "x.db.12-.partial",
-            "x.db.a-1.partial",
+            "polyzing-20261201T033000.000Z.db",
+            "polyzing-20261201T033000.000Z.db.partial",
+            "polyzing-20261201T033000.000Z.db.12.partial",
+            "polyzing-20261201T033000.000Z.db.-1.partial",
+            "polyzing-20261201T033000.000Z.db.12-.partial",
+            "polyzing-20261201T033000.000Z.db.a-1.partial",
+            "polyzing-2026120xT033000.000Z.db.12-1.partial",
+            "x.db.12-1.partial",
             ".12-1.partial",
         ] {
             assert!(!is_staging_name(other), "{other}");
