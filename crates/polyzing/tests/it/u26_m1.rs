@@ -40,8 +40,9 @@ const LATER_UNITS: [&str; 25] = [
     "U35", "U36", "U37", "U38", "U39", "U41", "U42", "U43", "U44", "U45", "U48", "U49",
 ];
 
-/// What a stub's `#[expect]` reason starts with, built so this file is not a stub site itself.
-const STUB_REASON: &str = concat!("reason = \"", "stub: ");
+/// What a stub's `#[expect]` reason starts with: the pattern ./check greps for, built so this
+/// file is not a stub site itself.
+const STUB_REASON: &str = concat!("reason = \"", "stub:");
 
 /// The title of the alert a webhook request carries.
 fn title(request: &Received) -> String {
@@ -215,13 +216,13 @@ async fn no_milestone_1_operation_answers_501_on_the_real_binary() {
     assert_eq!(status.code(), Some(0), "{}", serve.output().unwrap());
 }
 
-/// Every `.rs` file under `dir`.
+/// Every file under `dir`, as ./check's `grep -r` reads them.
 fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
             sources(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else {
             found.push(path);
         }
     }
@@ -233,10 +234,15 @@ fn stub_sites(crates: &Path) -> Vec<(String, String)> {
     sources(crates, &mut files);
     let mut sites = Vec::new();
     for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
         for (line, content) in text.lines().enumerate() {
             if let Some((_, rest)) = content.split_once(STUB_REASON) {
-                let unit = rest.split('"').next().unwrap_or_default().to_owned();
+                let unit = rest
+                    .trim_start()
+                    .split('"')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
                 sites.push((unit, format!("{}:{}", file.display(), line + 1)));
             }
         }
@@ -264,13 +270,18 @@ fn a_stub_site_is_found_with_its_unit() {
     let dir = TempDir::new().unwrap();
     let nested = dir.path().join("a").join("src");
     std::fs::create_dir_all(&nested).unwrap();
-    let site = format!("#[expect(clippy::todo, {STUB_REASON}U13\")]\nfn f() {{}}\n");
-    std::fs::write(nested.join("lib.rs"), &site).unwrap();
-    std::fs::write(nested.join("notes.txt"), &site).unwrap();
+    // ./check's pattern has no space after the colon, and it greps every file.
+    let spaced = format!("#[expect(clippy::todo, {STUB_REASON} U13\")]\nfn f() {{}}\n");
+    let tight = format!("fn g() {{}}\n#[expect(clippy::todo, {STUB_REASON}U14\")]\n");
+    std::fs::write(nested.join("lib.rs"), &spaced).unwrap();
+    std::fs::write(nested.join("notes.txt"), &tight).unwrap();
     std::fs::write(nested.join("other.rs"), "fn g() {}\n").unwrap();
-    let sites = stub_sites(dir.path());
-    assert_eq!(sites.len(), 1, "{sites:?}");
+    let mut sites = stub_sites(dir.path());
+    sites.sort();
+    assert_eq!(sites.len(), 2, "{sites:?}");
     assert_eq!(sites[0].0, "U13");
     assert!(sites[0].1.ends_with("lib.rs:1"), "{sites:?}");
+    assert_eq!(sites[1].0, "U14");
+    assert!(sites[1].1.ends_with("notes.txt:2"), "{sites:?}");
     assert!(!LATER_UNITS.contains(&"U13"));
 }

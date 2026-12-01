@@ -310,25 +310,33 @@ async fn severity_tiers_pick_the_level_and_only_critical_mentions_the_role() {
     let app = world.start().await;
     let (client, _, setup) = world.set_up(&app).await;
     let cases = [
-        ("small", "250", "warn"),
-        ("large", "50000", "error"),
-        ("huge", "2000000", "critical"),
+        ("pay-small", "250", "warn"),
+        ("pay-large", "50000", "error"),
+        ("pay-huge", "2000000", "critical"),
     ];
-    for (count, (key, usd, _)) in cases.iter().enumerate() {
+    for (key, usd, _) in cases {
         ingested(&client, &setup.key, &payment(key, usd), 201)
             .await
             .unwrap();
-        // One at a time, so the messages come in the order of the cases.
-        world.chat(count + 1).await;
     }
+    // Both receivers take several requests at once, so each case finds its own by its title.
     let hooks = world.hooked(cases.len()).await;
     let chat = world.chat(cases.len()).await;
-    for ((key, _, severity), (hook, message)) in cases.iter().zip(hooks.iter().zip(&chat)) {
-        assert_eq!(hook["facts"]["title"], *key, "{hook:#}");
-        assert_eq!(hook["severity"], *severity, "{key}: {hook:#}");
-        assert!(message.to_string().contains(key), "{message:#}");
+    for (key, _, severity) in cases {
+        let titled: Vec<&Value> = hooks
+            .iter()
+            .filter(|hook| hook["facts"]["title"] == key)
+            .collect();
+        assert_eq!(titled.len(), 1, "{key}: {hooks:#?}");
+        assert_eq!(titled[0]["severity"], severity, "{key}: {:#}", titled[0]);
+        let messages: Vec<&Value> = chat
+            .iter()
+            .filter(|message| message.to_string().contains(key))
+            .collect();
+        assert_eq!(messages.len(), 1, "{key}: {chat:#?}");
+        let message = messages[0];
         let content = message["content"].as_str().unwrap_or_default();
-        if *severity == "critical" {
+        if severity == "critical" {
             assert!(content.contains(&format!("<@&{ROLE}>")), "{message:#}");
             assert_eq!(pinged(message), [json!(ROLE)], "{message:#}");
         } else {
@@ -480,7 +488,18 @@ async fn the_flood_guard_digests_discord_while_the_webhook_keeps_delivering() {
     let hooks = world.hooked(titles.len()).await;
     world.chat(20).await;
     world.chat_stays_at(20).await;
-    for hook in &hooks[20..] {
+    // Ingest commits one event at a time, so the last two titles are the ones over the limit;
+    // the webhook sends up to 4 at once, so its arrival order says nothing.
+    let flooded: Vec<&Value> = hooks
+        .iter()
+        .filter(|hook| {
+            titles[20..]
+                .iter()
+                .any(|title| hook["facts"]["title"] == title.as_str())
+        })
+        .collect();
+    assert_eq!(flooded.len(), 2, "{hooks:?}");
+    for hook in flooded {
         let alert = string(hook, "alert_id");
         let rows = settled(&client, setup.reading(), &alert, 2, PATIENCE)
             .await
@@ -550,6 +569,9 @@ async fn a_discord_401_disables_it_with_a_banner_and_a_message_to_the_ops_destin
         notice["facts"]["kind"], "system.destination_disabled",
         "{notice:#}"
     );
+    // The clock moved on in steps past the app's idle limit for pooled connections.
+    let client = fresh(&app);
+    let session = client.login(PASSWORD).await.unwrap();
     let path = format!("/v1/destinations/{}", setup.chat);
     let chat = get(&client, &path, Auth::Session(&session))
         .await
