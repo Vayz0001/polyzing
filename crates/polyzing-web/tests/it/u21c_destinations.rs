@@ -1797,3 +1797,47 @@ async fn a_change_whose_answer_cannot_be_written_changes_nothing() -> TestResult
     assert_eq!(h.store.config_revision(h.tenant).await?, saved);
     Ok(())
 }
+
+// --- Review round 2, from U17 ------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_discord_webhook_is_never_machine_class() -> TestResult {
+    let h = harness().await?;
+    let body = json!({"kind": "discord_webhook", "name": "Chat", "class": "machine", "config": {}});
+    let reply = h.api(Method::POST, "/v1/destinations", Some(body)).await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text
+    );
+    assert_eq!(pointers(&reply), ["/class"]);
+    assert!(h.store.destinations(h.tenant).await?.is_empty());
+
+    let discord = h
+        .stored_destination(h.tenant, DestinationKind::DiscordWebhook)
+        .await?;
+    let saved = h.store.config_revision(h.tenant).await?;
+    let change = json!({"class": "machine"});
+    let reply = h
+        .api(Method::PATCH, &path(discord.id), Some(change))
+        .await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text
+    );
+    assert_eq!(pointers(&reply), ["/class"]);
+    assert_eq!(h.stored(discord.id).await?, discord);
+    assert_eq!(h.store.config_revision(h.tenant).await?, saved);
+
+    // Its own class is still accepted.
+    let change = json!({"class": "human"});
+    let reply = h
+        .api(Method::PATCH, &path(discord.id), Some(change))
+        .await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json["class"], "human");
+    Ok(())
+}

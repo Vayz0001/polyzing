@@ -2575,7 +2575,8 @@ components:
       description: |-
         A new destination (U21c). `config` is the kind's: a webhook takes `{"url": ...}` and
         makes its signing secret. A kind this process does not build answers 501 naming the unit
-        that builds it. Webhooks are Machine-class until their Human body presets (U49).
+        that builds it. Webhooks are Machine-class until their Human body presets (U49), and
+        Discord webhooks are always Human-class; another class is a 422 at `/class`.
         Quiet-hours schedules are refused until U23 builds them. A member other than `kind`,
         `name` and `config` that is `null` takes its default. Unknown fields are rejected.
       additionalProperties: false

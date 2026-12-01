@@ -147,12 +147,12 @@ async fn create<S: WebStore>(
         .zip(config)
         .map(|((kind, name), config)| (kind, name, config));
     let (kind, name, config) = body.finish(required).map_err(refused)?;
-    let Some(ops) = ctx.destination_kinds.get(kind) else {
-        return Err(not_implemented::response(kind_unit(kind)).into());
-    };
     let class = class.unwrap_or_else(|| kind.default_class());
     check_class(kind, class, "/class")?;
     check_format(class, default_format.as_ref(), "/default_format")?;
+    let Some(ops) = ctx.destination_kinds.get(kind) else {
+        return Err(not_implemented::response(kind_unit(kind)).into());
+    };
     let now = ctx.clock.now();
     let created_at = time(now)?;
     let id = DestinationId::new(now);
@@ -535,20 +535,25 @@ const fn kind_unit(kind: DestinationKind) -> &'static str {
     }
 }
 
-/// Refuses a Human-class webhook: its Human body presets come with U49, and until then a
-/// digest row for a webhook cannot be rendered.
+/// Refuses a class the kind cannot be. A Human-class webhook waits for its Human body presets
+/// (U49): until then a digest row for a webhook cannot be rendered. A Discord webhook is read by
+/// people, so it is never Machine-class: Machine routes skip the flood guard and quiet hours but
+/// would still notify its channel.
 fn check_class(
     kind: DestinationKind,
     class: DestinationClass,
     pointer: &str,
 ) -> Result<(), ApiError> {
-    if kind == DestinationKind::Webhook && class == DestinationClass::Human {
-        return Err(invalid(
-            pointer,
-            "webhooks are Machine-class until their Human body presets are built (U49)",
-        ));
-    }
-    Ok(())
+    let refusal = match (kind, class) {
+        (DestinationKind::Webhook, DestinationClass::Human) => {
+            Some("webhooks are Machine-class until their Human body presets are built (U49)")
+        }
+        (DestinationKind::DiscordWebhook, DestinationClass::Machine) => {
+            Some("Discord webhooks are read by people, so they are Human-class")
+        }
+        _ => None,
+    };
+    refusal.map_or(Ok(()), |detail| Err(invalid(pointer, detail)))
 }
 
 /// Refuses `style` and `fields` in the default format of a Machine-class destination, whose
