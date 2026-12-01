@@ -2529,31 +2529,301 @@ components:
       description: Defined by U23 when it builds the endpoint.
     DestinationList:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: The tenant's destinations, oldest first, secrets masked (U21c).
+      required: [destinations]
+      properties:
+        destinations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Destination'
+    DestinationMentions:
+      type: object
+      description: |-
+        The Discord role and user ids routes to the destination may mention, at most 25
+        distinct ids each; a list left out is empty (U21c).
+      additionalProperties: false
+      properties:
+        roles:
+          type: array
+          items:
+            type: string
+            pattern: '^[1-9][0-9]*$'
+        users:
+          type: array
+          items:
+            type: string
+            pattern: '^[1-9][0-9]*$'
+    DestinationFormat:
+      type: object
+      description: |-
+        The format routes to the destination use unless they set their own (A §7.9). Only
+        Human-class destinations take `style` and `fields`; Machine payloads read only
+        `include_event`.
+      additionalProperties: false
+      properties:
+        style:
+          type: string
+          enum: [compact, detailed]
+        fields:
+          type: array
+          items:
+            type: string
+        include_event:
+          type: boolean
     DestinationBody:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: |-
+        A new destination (U21c). `config` is the kind's: a webhook takes `{"url": ...}` and
+        makes its signing secret. A kind this process does not build answers 501 naming the unit
+        that builds it. Webhooks are Machine-class until their Human body presets (U49), and
+        Discord webhooks are always Human-class; another class is a 422 at `/class`.
+        Quiet-hours schedules are refused until U23 builds them. A member other than `kind`,
+        `name` and `config` that is `null` takes its default. Unknown fields are rejected.
+      additionalProperties: false
+      required: [kind, name, config]
+      properties:
+        kind:
+          type: string
+          enum: [webhook, discord_webhook, discord_bot_channel]
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        class:
+          type: [string, 'null']
+          enum: [human, machine, null]
+          description: Defaults to the kind's class (Machine for webhooks, Human for Discord).
+        auto_route:
+          type: [boolean, 'null']
+          default: false
+          description: Rules saved without `routes` route here.
+        config:
+          type: object
+          description: The kind's config; problems come back under `/config`.
+        mentions:
+          oneOf:
+            - $ref: '#/components/schemas/DestinationMentions'
+            - type: 'null'
+        digest_every:
+          type: [string, 'null']
+          pattern: '^[0-9]{1,6}[smhd]$'
+          description: The digest cadence, 5m to 24h; left out or null, 1 h.
+        digest_max_items:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 100
+          description: The most alerts one digest lists; left out or null, 25.
+        default_format:
+          oneOf:
+            - $ref: '#/components/schemas/DestinationFormat'
+            - type: 'null'
+        quiet_schedule:
+          type: 'null'
+          description: Only null until U23 builds schedules.
     Destination:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: |-
+        A destination, secrets masked (U21c). `config` is the kind's public view, or null when
+        this process does not build the kind (`config_error: kind_unavailable`) or the stored
+        config cannot be opened (`unreadable`). A create or change answers it with the
+        SaveActivation fields added, and with `secret` (sent with `Cache-Control: no-store`)
+        when the kind made one: the only time a secret is shown. A change answers it as its write
+        left it, status and `config_generation` included.
+      required:
+        - id
+        - kind
+        - class
+        - name
+        - auto_route
+        - status
+        - status_reason
+        - config
+        - config_error
+        - config_generation
+        - mentions
+        - digest_every
+        - digest_max_items
+        - default_format
+        - quiet_schedule
+        - created_at
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [webhook, discord_webhook, discord_bot_channel]
+        class:
+          type: string
+          enum: [human, machine]
+        name:
+          type: string
+        auto_route:
+          type: boolean
+        status:
+          type: string
+          enum: [active, disabled, suspended]
+        status_reason:
+          type: [string, 'null']
+        config:
+          type: [object, 'null']
+        config_error:
+          type: [string, 'null']
+          enum: [kind_unavailable, unreadable, null]
+        config_generation:
+          type: integer
+          minimum: 1
+          description: Bumped when the target (URL or channel) changes; queued rows are then skipped.
+        mentions:
+          type: object
+          required: [roles, users]
+          properties:
+            roles:
+              type: array
+              items:
+                type: string
+            users:
+              type: array
+              items:
+                type: string
+        digest_every:
+          type: [string, 'null']
+          description: Null is the default, 1 h.
+        digest_max_items:
+          type: [integer, 'null']
+          description: Null is the default, 25.
+        default_format:
+          oneOf:
+            - $ref: '#/components/schemas/DestinationFormat'
+            - type: 'null'
+        quiet_schedule:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        secret:
+          type: string
+          description: A secret the kind made, shown this once.
+        saved_revision:
+          type: integer
+          minimum: 1
+        active_revision:
+          type: [integer, 'null']
+        activation:
+          type: string
+          enum: [active, pending, unavailable]
     DestinationPatch:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: |-
+        A change (U21c): a member left out keeps its value. `null` resets `digest_every` and
+        `digest_max_items` to their defaults and clears `default_format` and `quiet_schedule`;
+        on any other member it is the same as leaving the member out. A `rotate_secret` that is
+        not a boolean is a 422.
+        `status` changes alone, in a PATCH of its own; `suspended` is set by the plan. A
+        `config` goes to the kind with the stored one, so a webhook keeps a URL or secret left
+        out, and `{"rotate_secret": true}` rotates its secret (409 while the last rotation's
+        overlap lasts). Unknown fields, `kind` included, are rejected.
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 100
+        class:
+          type: [string, 'null']
+          enum: [human, machine, null]
+        auto_route:
+          type: [boolean, 'null']
+        config:
+          type: [object, 'null']
+        mentions:
+          oneOf:
+            - $ref: '#/components/schemas/DestinationMentions'
+            - type: 'null'
+        digest_every:
+          type: [string, 'null']
+          pattern: '^[0-9]{1,6}[smhd]$'
+        digest_max_items:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 100
+        default_format:
+          oneOf:
+            - $ref: '#/components/schemas/DestinationFormat'
+            - type: 'null'
+        quiet_schedule:
+          type: 'null'
+          description: Only null until U23 builds schedules.
+        status:
+          type: [string, 'null']
+          enum: [active, disabled, null]
     VerifyResult:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: What the receiver did with the test message (U21c).
+      required: [verified, detail]
+      properties:
+        verified:
+          type: boolean
+        detail:
+          type: [string, 'null']
+          description: Why it failed, such as an HTTP status; null when verified.
     ReplayResult:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: |-
+        How many `skipped(destination_changed)` rows were queued again for the current config
+        (U21c). A destination that is not active answers 409.
+      required: [requeued]
+      properties:
+        requeued:
+          type: integer
+          minimum: 0
     TenantSettings:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: |-
+        The tenant's settings (U21c). A change answers them with the SaveActivation fields
+        added.
+      required: [ops_destination, default_quiet_schedule]
+      properties:
+        ops_destination:
+          type: [string, 'null']
+          description: Where system alerts go besides the inbox banner (A §7.3).
+        default_quiet_schedule:
+          type: [string, 'null']
     TenantSettingsPatch:
       type: object
-      description: Defined by U21c when it builds the endpoint.
+      description: |-
+        A change (U21c): a member left out keeps its value, null clears it. The ops destination
+        must be one of the tenant's; a default quiet schedule is refused until U23 builds
+        schedules.
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        ops_destination:
+          type: [string, 'null']
+        default_quiet_schedule:
+          type: 'null'
     RotatedSecret:
       type: object
-      description: Defined by U16 when it builds the endpoint.
+      description: |-
+        A webhook's new signing secret, shown this once with `Cache-Control: no-store`; the one
+        it replaced keeps signing for 24 h (U16).
+      required: [id, secret, config, saved_revision, active_revision, activation]
+      properties:
+        id:
+          type: string
+        secret:
+          type: string
+        config:
+          type: object
+          description: The public config, secrets masked.
+        saved_revision:
+          type: integer
+          minimum: 1
+        active_revision:
+          type: [integer, 'null']
+        activation:
+          type: string
+          enum: [active, pending, unavailable]
     SourceList:
       type: object
       required: [sources]

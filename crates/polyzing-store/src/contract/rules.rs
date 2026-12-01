@@ -482,13 +482,18 @@ where
         config: Some(moved),
         ..DestinationPatch::default()
     };
-    suite.ok(
+    let (_, written) = suite.ok(
         "update_destination",
         store
             .update_destination(a, discord_id, &retarget, at(14))
             .await,
     )?;
     let moved = suite.ok("destination", store.destination(a, discord_id).await)?;
+    suite.eq(
+        "update_destination returns the destination as written",
+        &moved,
+        &Some(written),
+    )?;
     suite.eq(
         "generation after a new target",
         &Some(2),

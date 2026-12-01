@@ -1,22 +1,95 @@
 //! `/v1/tenant`: the ops destination and the default quiet schedule (A §8.1; session Owner only).
 //!
-//! Stub: U21c. Frozen by U00b3: the signature of `routes` and the paths it registers.
+//! The ops destination is where system alerts go besides the inbox banner (A §7.3); it must be
+//! one of the tenant's destinations, and `null` clears it. The default quiet schedule is refused
+//! until U23 builds schedules, except `null`. A change answers with the settings and how
+//! activation went.
 
-use axum::Router;
+use axum::extract::{Request, State};
+use axum::response::IntoResponse;
 use axum::routing::get;
+use axum::{Json, Router};
+use polyzing_core::ids::DestinationId;
+use polyzing_store::error::StoreError;
+use polyzing_store::rules::{TenantSettings, TenantSettingsPatch};
+use serde_json::{Value, json};
 
+use super::destinations::{members, quiet_schedule_refused, refused, typed};
+use super::rules::{ApiError, Reply, activation, invalid, store_error, with};
 use crate::ctx::{AppCtx, WebStore};
-use crate::not_implemented::not_implemented;
-
-/// The unit that builds this module's endpoints.
-const UNIT: &str = "U21c";
+use crate::principal::Principal;
 
 /// This module's routes:
 /// - `GET /v1/tenant`
 /// - `PATCH /v1/tenant`
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
-    Router::new().route(
-        "/v1/tenant",
-        get(not_implemented(UNIT)).patch(not_implemented(UNIT)),
-    )
+    Router::new().route("/v1/tenant", get(show::<S>).patch(update::<S>))
+}
+
+/// `GET /v1/tenant`.
+async fn show<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -> Reply {
+    owner_only(&principal)?;
+    let settings = ctx
+        .store
+        .tenant_settings(principal.tenant())
+        .await
+        .map_err(store_error)?;
+    Ok(Json(settings_json(&settings)).into_response())
+}
+
+/// `PATCH /v1/tenant`: a member left out keeps its value, `null` clears it.
+async fn update<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    request: Request,
+) -> Reply {
+    owner_only(&principal)?;
+    let tenant = principal.tenant();
+    let mut body = members(request).await?;
+    let ops_destination = body.clearable("ops_destination", typed::<DestinationId>);
+    let quiet = body.clearable("default_quiet_schedule", quiet_schedule_refused);
+    let patch = TenantSettingsPatch {
+        ops_destination,
+        default_quiet_schedule: quiet.map(|_| None),
+    };
+    let patch = body.finish(Some(patch)).map_err(refused)?;
+    if patch == TenantSettingsPatch::default() {
+        return Err(invalid("", "nothing to change"));
+    }
+    let revision = ctx
+        .store
+        .update_tenant_settings(tenant, &patch, ctx.clock.now())
+        .await
+        .map_err(|error| match error {
+            // Only a named destination can be missing: a schedule is never named yet.
+            StoreError::NotFound => invalid("/ops_destination", "no such destination"),
+            error => store_error(error),
+        })?;
+    let activation = activation(&ctx, tenant, revision).await;
+    let settings = ctx
+        .store
+        .tenant_settings(tenant)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(with(settings_json(&settings), activation)).into_response())
+}
+
+/// Refuses every principal but the Owner's session: tenant settings are never changed with a
+/// key (A §8.1).
+fn owner_only(principal: &Principal) -> Result<(), ApiError> {
+    principal.owner().map(drop).map_err(|problem| {
+        problem
+            .response(Some(
+                "Tenant settings are managed from the Owner's session.",
+            ))
+            .into()
+    })
+}
+
+/// The settings as the API shows them.
+fn settings_json(settings: &TenantSettings) -> Value {
+    json!({
+        "ops_destination": settings.ops_destination,
+        "default_quiet_schedule": settings.default_quiet_schedule,
+    })
 }

@@ -612,7 +612,7 @@ impl DestinationStore for Gated {
         id: DestinationId,
         patch: &DestinationPatch,
         now: UtcMillis,
-    ) -> StoreResult<ConfigRevision> {
+    ) -> StoreResult<(ConfigRevision, StoredDestination)> {
         self.inner.update_destination(tenant, id, patch, now).await
     }
 

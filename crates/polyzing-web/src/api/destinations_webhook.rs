@@ -33,7 +33,7 @@ use polyzing_delivery::kinds::PrepareError;
 use polyzing_delivery::webhook::ROTATE_SECRET;
 use polyzing_store::auth::ApiScope;
 use polyzing_store::error::StoreResult;
-use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig};
+use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig, StoredDestination};
 use secrecy::ExposeSecret as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -94,7 +94,7 @@ async fn rotate<S: WebStore>(
         ..DestinationPatch::default()
     };
     let now = ctx.clock.now();
-    let revision = write_under(Arc::clone(&ctx.store), held, tenant, id, patch, now)
+    let (revision, _) = write_under(Arc::clone(&ctx.store), held, tenant, id, patch, now)
         .await
         .map_err(|error| internal(format!("the rotation's write failed to finish: {error}")))?
         .map_err(store_error)?;
@@ -143,14 +143,14 @@ fn prepare_error(error: PrepareError) -> ApiError {
 /// # Errors
 ///
 /// [`JoinError`] when the task panicked.
-async fn write_under<S>(
+pub(crate) async fn write_under<S>(
     store: Arc<S>,
     held: DestinationLock,
     tenant: TenantId,
     destination: DestinationId,
     patch: DestinationPatch,
     now: UtcMillis,
-) -> Result<StoreResult<ConfigRevision>, JoinError>
+) -> Result<StoreResult<(ConfigRevision, StoredDestination)>, JoinError>
 where
     S: DestinationStore + 'static,
 {
@@ -230,10 +230,11 @@ mod tests {
     use std::pin::pin;
     use std::time::Duration;
 
+    use polyzing_core::destination::{DestinationClass, DestinationStatus};
     use polyzing_core::entitlements::Limits;
     use polyzing_store::error::StoreError;
     use polyzing_store::rules::{
-        ActiveDestination, DestinationStatusChange, NewDestination, StoredDestination,
+        ActiveDestination, AllowedMentions, DestinationStatusChange, NewDestination,
     };
     use tokio::sync::{Notify, watch};
 
@@ -264,18 +265,34 @@ mod tests {
         async fn update_destination(
             &self,
             _: TenantId,
-            _: DestinationId,
+            id: DestinationId,
             patch: &DestinationPatch,
-            _: UtcMillis,
-        ) -> StoreResult<ConfigRevision> {
+            now: UtcMillis,
+        ) -> StoreResult<(ConfigRevision, StoredDestination)> {
             self.started.send_replace(true);
             self.release.notified().await;
-            if let Some(config) = &patch.config {
-                config
-                    .sealed
-                    .clone_into(&mut self.config.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(written) = &patch.config {
+                written.sealed.clone_into(&mut config);
             }
-            Ok(ConfigRevision::new(2))
+            let written = StoredDestination {
+                id,
+                kind: DestinationKind::Webhook,
+                class: DestinationClass::Machine,
+                name: "Held".parse().map_err(|_| StoreError::Closed)?,
+                auto_route: false,
+                config_enc: config.clone(),
+                config_generation: 1,
+                status: DestinationStatus::Active,
+                status_reason: None,
+                mentions: AllowedMentions::default(),
+                digest_every: None,
+                digest_max_items: None,
+                default_format: None,
+                quiet_schedule: None,
+                created_at: now,
+            };
+            Ok((ConfigRevision::new(2), written))
         }
 
         async fn set_destination_status(
