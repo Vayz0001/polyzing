@@ -1,0 +1,142 @@
+{#- The mutes and quiet-hours page (U22): mutes with subject, target, spare_at and expiry; the
+    quiet-hours schedules, one form each; and the tenant's default schedule. Forms post with htmx and
+    the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main is
+    swapped in, with a refused form shown as typed beside its errors. Text is escaped by default;
+    no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and tenant settings, which must not stay in browser storage after logout. -#}
+{%- extends "base.html" -%}
+{%- block title %}Mutes and quiet hours · PolyZing{% endblock -%}
+{%- macro schedule_form(schedule, behaviours, severities) %}
+<form method="post" action="{{ schedule.action() }}" hx-post="{{ schedule.action() }}" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !schedule.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in schedule.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- let key = schedule.id.as_deref().unwrap_or("new") %}
+  <label for="schedule-name-{{ key }}">Name</label>
+  <input id="schedule-name-{{ key }}" name="name" maxlength="100" required value="{{ schedule.name }}">
+  <label for="schedule-tz-{{ key }}">Time zone (IANA), such as Europe/Lisbon or America/New_York</label>
+  <input id="schedule-tz-{{ key }}" name="tz" required value="{{ schedule.tz }}">
+  <fieldset>
+    <legend>Quiet ranges</legend>
+    {%- for day in schedule.days %}
+    <label for="schedule-{{ day.day }}-{{ key }}">{{ day.day }}</label>
+    <input id="schedule-{{ day.day }}-{{ key }}" name="{{ day.day }}" value="{{ day.ranges }}" placeholder="22:00-07:00">
+    {%- endfor %}
+  </fieldset>
+  <label for="schedule-behaviour-{{ key }}">During quiet hours, alerts below "bypass at" are</label>
+  <select id="schedule-behaviour-{{ key }}" name="behaviour">
+    {%- for behaviour in behaviours %}
+    <option value="{{ behaviour }}"{% if *behaviour == schedule.behaviour %} selected{% endif %}>{% if *behaviour == "skip" %}skipped{% else if *behaviour == "digest" %}held for one digest{% else %}sent silently{% endif %}</option>
+    {%- endfor %}
+  </select>
+  <label for="schedule-bypass-{{ key }}">Bypass at</label>
+  <select id="schedule-bypass-{{ key }}" name="bypass_at">
+    {%- for severity in severities %}
+    <option value="{{ severity }}"{% if severity.as_str() == schedule.bypass_at %} selected{% endif %}>{{ severity }} and above</option>
+    {%- endfor %}
+  </select>
+  <button type="submit">{% if schedule.id.is_some() %}Save schedule{% else %}Add schedule{% endif %}</button>
+</form>
+{%- endmacro %}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
+<h1>Mutes and quiet hours</h1>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+<h2>Mutes</h2>
+<p>A mute never stops an alert: it still reaches the inbox, and alerts at or above "still deliver at" go through.</p>
+{%- if mutes.is_empty() %}
+<p>Nothing is muted.</p>
+{%- else %}
+<table class="mutes">
+  <thead><tr><th scope="col">Muted</th><th scope="col">Where</th><th scope="col">Still deliver at</th><th scope="col">Until</th><th scope="col"></th></tr></thead>
+  <tbody>
+  {%- for mute in mutes %}
+    <tr>
+      <th scope="row">{{ mute.subject }}</th>
+      <td>{{ mute.target }}</td>
+      <td>{{ mute.spare_at }}</td>
+      <td>{{ mute.until }}</td>
+      <td>
+        <form method="post" action="/mutes/{{ mute.id }}/delete" hx-post="/mutes/{{ mute.id }}/delete" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+          <button type="submit">Unmute</button>
+        </form>
+      </td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endif %}
+<h3>New mute</h3>
+<form method="post" action="/mutes" hx-post="/mutes" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !mute_form.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in mute_form.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  <label for="mute-subject">Mute</label>
+  <select id="mute-subject" name="subject" required>
+    <option value=""{% if mute_form.subject.is_empty() %} selected{% endif %}>choose</option>
+    {%- for subject in subjects %}
+    <option value="{{ subject.value }}"{% if subject.value == mute_form.subject %} selected{% endif %}>{{ subject.label }}</option>
+    {%- endfor %}
+  </select>
+  <label for="mute-value">Value, for "Other" choices</label>
+  <input id="mute-value" name="value" value="{{ mute_form.value }}">
+  <label for="mute-target">Where</label>
+  <select id="mute-target" name="target">
+    {%- for target in targets %}
+    <option value="{{ target.value }}"{% if target.value == mute_form.target %} selected{% endif %}>{{ target.label }}</option>
+    {%- endfor %}
+  </select>
+  <label for="mute-spare">Still deliver at (default: {{ default_spare }}, what the default quiet hours let through)</label>
+  <select id="mute-spare" name="spare_at">
+    {%- for severity in severities %}
+    <option value="{{ severity }}"{% if severity.as_str() == mute_form.spare_at %} selected{% endif %}>{{ severity }} and above</option>
+    {%- endfor %}
+  </select>
+  <label for="mute-duration">For</label>
+  <select id="mute-duration" name="duration">
+    {%- for duration in durations %}
+    <option value="{{ duration.value }}"{% if duration.value == mute_form.duration %} selected{% endif %}>{{ duration.label }}</option>
+    {%- endfor %}
+  </select>
+  <button type="submit">Mute</button>
+</form>
+<h2>Quiet hours</h2>
+<p>A schedule's ranges are wall-clock times in its zone, such as 22:00-07:00, 12:00-13:00; a range belongs to the day it starts on and may run past midnight. During quiet hours alerts below "bypass at" are skipped, held for one digest, or sent silently.</p>
+<form method="post" action="/mutes/default-schedule" hx-post="/mutes/default-schedule" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  <label for="default-schedule">Destinations without their own quiet hours follow</label>
+  <select id="default-schedule" name="default_schedule">
+    <option value=""{% if default_schedule.is_empty() %} selected{% endif %}>no quiet hours</option>
+    {%- for choice in schedule_choices %}
+    <option value="{{ choice.id }}"{% if choice.id == default_schedule %} selected{% endif %}>{{ choice.name }}</option>
+    {%- endfor %}
+  </select>
+  <button type="submit">Save</button>
+</form>
+{%- for schedule in schedules %}
+<h3>{{ schedule.name }}</h3>
+{%- call schedule_form(schedule, behaviours, severities) %}{% endcall %}
+  {%- if let Some(id) = schedule.id %}
+<form method="post" action="/mutes/schedules/{{ id }}/delete" hx-post="/mutes/schedules/{{ id }}/delete" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-confirm="Delete this schedule?">
+  <button type="submit">Delete schedule</button>
+</form>
+  {%- endif %}
+{%- endfor %}
+<h3>New schedule</h3>
+{%- call schedule_form(new_schedule, behaviours, severities) %}{% endcall %}
+</div>
+{%- endblock %}

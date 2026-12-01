@@ -22,7 +22,7 @@ use polyzing_core::schedule::default_bypass;
 use polyzing_core::severity::Severity;
 use polyzing_store::auth::ApiScope;
 use polyzing_store::error::StoreError;
-use polyzing_store::rules::StoredMute;
+use polyzing_store::rules::{StoredMute, StoredSchedule, TenantSettings};
 use serde_json::Value;
 
 use super::rules::{
@@ -108,9 +108,7 @@ async fn delete_mute<S: WebStore>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `spare_at` when a mute does not say (A §6.1): the `bypass_at` of the tenant's default quiet
-/// schedule, or [`default_bypass`] (critical) when the tenant has none. A default naming a
-/// schedule that is gone counts as none, as route policy reads it.
+/// `spare_at` when a mute does not say (A §6.1), read from the store: see [`spare_at_of`].
 ///
 /// # Errors
 ///
@@ -119,19 +117,23 @@ pub(crate) async fn default_spare_at<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
 ) -> Result<Severity, StoreError> {
-    let Some(id) = ctx
-        .store
-        .tenant_settings(tenant)
-        .await?
-        .default_quiet_schedule
-    else {
-        return Ok(default_bypass());
+    let settings = ctx.store.tenant_settings(tenant).await?;
+    let Some(id) = settings.default_quiet_schedule else {
+        return Ok(spare_at_of(&settings, &[]));
     };
-    Ok(ctx
-        .store
-        .schedule(tenant, id)
-        .await?
-        .map_or_else(default_bypass, |stored| stored.schedule.bypass_at()))
+    let schedule = ctx.store.schedule(tenant, id).await?;
+    Ok(spare_at_of(&settings, schedule.as_slice()))
+}
+
+/// `spare_at` when a mute does not say (A §6.1), from a tenant's `settings` and its `schedules`
+/// (all of them, or just the default one): the `bypass_at` of the default quiet schedule, or
+/// [`default_bypass`] (critical) when the tenant has none. A default naming a schedule that is
+/// not among `schedules`, because it is gone, counts as none, as route policy reads it.
+pub(crate) fn spare_at_of(settings: &TenantSettings, schedules: &[StoredSchedule]) -> Severity {
+    settings
+        .default_quiet_schedule
+        .and_then(|id| schedules.iter().find(|schedule| schedule.id == id))
+        .map_or_else(default_bypass, |schedule| schedule.schedule.bypass_at())
 }
 
 /// Checks that the rule or source the subject names, and the destination the target names, are

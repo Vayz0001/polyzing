@@ -1,0 +1,137 @@
+{#- The connector page (U22): sources with "Send test event", keys, a new source with its first
+    key and (ticked by default) the rule "every event from this source", and a new key. A key is
+    shown once, in the answer that made it, with snippets holding the base URL and that key. Forms
+    post with htmx and the session's CSRF token in X-CSRF-Token; the answer is this page again, of
+    which #main is swapped in. Text is escaped by default; no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and tenant settings, which must not stay in browser storage after logout. -#}
+{%- extends "base.html" -%}
+{%- block title %}Connector · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
+<h1>Connector</h1>
+<p>Your own apps send events to PolyZing with an API key; rules turn them into alerts.</p>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+{%- if let Some(test) = test %}
+<p role="status">Sent a test event from {{ test.source }} (<code>{{ test.event }}</code>).
+  {%- if let Some(alert) = test.alert %}
+  <a href="/alerts/{{ alert }}">Open the alert it raised</a>.
+  {%- else %}
+  No rule fired for it: add the rule "every event from this source" to see it as an alert.
+  {%- endif %}
+</p>
+{%- endif %}
+{%- if let Some(created) = created %}
+<section class="created-key" aria-labelledby="created-key">
+<h2 id="created-key">Your new key</h2>
+<p><strong>Copy it now: it is shown only this once.</strong> Scopes: {{ created.scopes }}.</p>
+<pre><code>{{ created.key }}</code></pre>
+  {%- if let Some(snippets) = created.snippets %}
+<p>The examples never hold the key: curl asks for it without showing it, and Python and TypeScript read it from the POLYZING_KEY environment variable. Keep it out of your code.</p>
+<h3>curl</h3>
+<pre><code>{{ snippets.curl }}</code></pre>
+<h3>Python</h3>
+<pre><code>{{ snippets.python }}</code></pre>
+<h3>TypeScript</h3>
+<pre><code>{{ snippets.typescript }}</code></pre>
+  {%- else %}
+<p>{{ created.why_none }}</p>
+  {%- endif %}
+</section>
+{%- endif %}
+<h2>Sources</h2>
+{%- if sources.is_empty() %}
+<p>No sources yet.</p>
+{%- else %}
+<table class="sources">
+  <thead><tr><th scope="col">Source</th><th scope="col">Id</th><th scope="col">Status</th><th scope="col"></th></tr></thead>
+  <tbody>
+  {%- for source in sources %}
+    <tr>
+      <th scope="row">{{ source.name }}</th>
+      <td><code>{{ source.id }}</code></td>
+      <td>{{ source.status }}</td>
+      <td>
+        {%- if source.is_active %}
+        <form method="post" action="/connector/sources/{{ source.id }}/test-event" hx-post="/connector/sources/{{ source.id }}/test-event" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+          <button type="submit">Send test event</button>
+        </form>
+        {%- endif %}
+      </td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endif %}
+<h3>New source</h3>
+<form method="post" action="/connector/sources" hx-post="/connector/sources" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !source_form.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in source_form.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  <label for="source-name">Name</label>
+  <input id="source-name" name="name" maxlength="64" required value="{{ source_form.name }}">
+  <label><input type="checkbox" name="default_rule" value="on"{% if source_form.default_rule %} checked{% endif %}> Add the rule "every event from this source, severity from the event"</label>
+  <button type="submit">Create source and key</button>
+</form>
+<h2>Keys</h2>
+{%- if keys.is_empty() %}
+<p>No keys yet.</p>
+{%- else %}
+<table class="keys">
+  <thead><tr><th scope="col">Key id</th><th scope="col">Scopes</th><th scope="col">Source</th><th scope="col">Created</th><th scope="col">State</th><th scope="col"></th></tr></thead>
+  <tbody>
+  {%- for key in keys %}
+    <tr>
+      <th scope="row"><code>{{ key.id }}</code></th>
+      <td>{{ key.scopes }}</td>
+      <td>{{ key.source }}</td>
+      <td>{{ key.created }}</td>
+      <td>{{ key.state }}</td>
+      <td>
+        {%- if key.is_live %}
+        <form method="post" action="/connector/keys/{{ key.id }}/revoke" hx-post="/connector/keys/{{ key.id }}/revoke" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-confirm="Revoke this key? Apps using it stop at once.">
+          <button type="submit">Revoke</button>
+        </form>
+        {%- endif %}
+      </td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endif %}
+<h3>New key</h3>
+<form method="post" action="/connector/keys" hx-post="/connector/keys" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !key_form.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in key_form.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  <fieldset>
+    <legend>Scopes</legend>
+    {%- for scope in key_form.scopes %}
+    <label><input type="checkbox" name="{{ scope.field }}" value="on"{% if scope.checked %} checked{% endif %}> {{ scope.scope }}</label>
+    {%- endfor %}
+  </fieldset>
+  <label for="key-source">Source, for an events:write key only</label>
+  <select id="key-source" name="source">
+    <option value=""{% if key_form.source.is_empty() %} selected{% endif %}>none</option>
+    {%- for choice in source_choices %}
+    <option value="{{ choice.id }}"{% if choice.id == key_form.source %} selected{% endif %}>{{ choice.name }}</option>
+    {%- endfor %}
+  </select>
+  <button type="submit">Create key</button>
+</form>
+</div>
+{%- endblock %}

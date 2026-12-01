@@ -870,6 +870,14 @@ impl AlertStore for Interleaving {
         self.sqlite.alert_for_fact(tenant, rule, fact)
     }
 
+    fn newest_alert_on_fact(
+        &self,
+        tenant: TenantId,
+        fact: &FactKey,
+    ) -> impl Future<Output = StoreResult<Option<AlertId>>> + Send {
+        self.sqlite.newest_alert_on_fact(tenant, fact)
+    }
+
     fn acknowledge(
         &self,
         tenant: TenantId,

@@ -2,11 +2,13 @@
     the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main is
     swapped in, and nothing is saved until Save. The JSON textareas check the rule as they change
     and swap only #rule-check. Text the owner typed is escaped by default; no filter turns that
-    off. -#}
+    off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and the rule being edited, which must not stay in browser storage after logout. -#}
 {%- extends "base.html" -%}
 {%- block title %}{{ heading }} · PolyZing{% endblock -%}
 {%- block content %}
-<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
 <h1>{{ heading }}</h1>
 <p><a href="/rules">All rules</a></p>
 {%- if let Some(notice) = notice %}

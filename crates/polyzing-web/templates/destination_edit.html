@@ -1,0 +1,128 @@
+{#- A destination's page (U22): the form for a new Discord webhook or webhook, or for a stored one
+    with its status, its config as the kind shows it (secrets masked) and its actions; or, once, a
+    signing secret the API just made. A pasted URL is never put back into the form. Forms post with
+    htmx and the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main
+    is swapped in. Text is escaped by default; no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token and tenant settings, which must not stay in browser storage after logout. -#}
+{%- extends "base.html" -%}
+{%- block title %}Destination · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
+<p><a href="/destinations">All destinations</a></p>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
+{%- match view %}
+{%- when EditView::Secret with (revealed) %}
+<h1>{{ revealed.name }}</h1>
+<p><strong>Copy the signing secret now: it is shown only this once.</strong> Receivers check the webhook-signature header with it (Standard Webhooks).</p>
+<pre><code>{{ revealed.secret }}</code></pre>
+<p><a href="/destinations/{{ revealed.id }}">Continue to the destination</a></p>
+{%- when EditView::Form with (form) %}
+  {%- if let Some(existing) = form.existing %}
+<h1>{{ form.fields.name }}</h1>
+<p>{{ form.kind_label }}, {{ existing.status }}{% if let Some(reason) = existing.status_reason %} ({{ reason }}){% endif %}.</p>
+    {%- match existing.config %}
+    {%- when Ok with (config) %}
+<dl class="config">
+      {%- for (name, value) in config %}
+  <dt>{{ name }}</dt><dd><code>{{ value }}</code></dd>
+      {%- endfor %}
+</dl>
+    {%- when Err with (why) %}
+<p role="alert">Its config is not shown: {{ why }}.</p>
+    {%- endmatch %}
+<div class="actions">
+  <form method="post" action="/destinations/{{ existing.id }}/verify" hx-post="/destinations/{{ existing.id }}/verify" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+    <button type="submit">{% if form.kind.is_webhook() %}Send a signed ping{% else %}Send a test message{% endif %}</button>
+  </form>
+    {%- if !existing.is_suspended %}
+  <form method="post" action="/destinations/{{ existing.id }}/status" hx-post="/destinations/{{ existing.id }}/status" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+      {%- if existing.is_active %}
+    <input type="hidden" name="status" value="disabled">
+    <button type="submit">Turn off</button>
+      {%- else %}
+    <input type="hidden" name="status" value="active">
+    <button type="submit">Turn on</button>
+      {%- endif %}
+  </form>
+    {%- endif %}
+    {%- if form.kind.is_webhook() %}
+  <form method="post" action="/destinations/{{ existing.id }}/rotate-secret" hx-post="/destinations/{{ existing.id }}/rotate-secret" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-confirm="Make a new signing secret? The old one keeps signing for 24 hours.">
+    <button type="submit">Rotate the signing secret</button>
+  </form>
+    {%- endif %}
+  <form method="post" action="/destinations/{{ existing.id }}/delete" hx-post="/destinations/{{ existing.id }}/delete" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-confirm="Delete this destination? Its queued deliveries are skipped.">
+    <button type="submit">Delete</button>
+  </form>
+</div>
+<h2>Settings</h2>
+  {%- else %}
+<h1>New {{ form.kind_label }}</h1>
+    {%- if form.kind.is_webhook() %}
+<p>Or a <a href="/destinations/new">Discord webhook</a>.</p>
+    {%- else %}
+<p>Or a <a href="/destinations/new?kind=webhook">webhook</a>.</p>
+    {%- endif %}
+  {%- endif %}
+<form method="post" action="{{ form.action() }}" hx-post="{{ form.action() }}" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+  {%- if !form.errors.is_empty() %}
+  <ul role="alert">
+    {%- for error in form.errors %}
+    <li><code>{{ error.pointer }}</code> {{ error.detail }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- if form.existing.is_none() %}
+  <input type="hidden" name="kind" value="{% if form.kind.is_webhook() %}webhook{% else %}discord_webhook{% endif %}">
+  {%- endif %}
+  <label for="destination-name">Name</label>
+  <input id="destination-name" name="name" maxlength="100" required value="{{ form.fields.name }}">
+  {%- if form.kind.is_webhook() %}
+  <label for="destination-url">Endpoint URL (https){% if form.existing.is_some() %}; leave empty to keep the current one{% endif %}</label>
+  {%- else %}
+  <label for="destination-url">Discord webhook URL, from the channel's Integrations settings{% if form.existing.is_some() %}; leave empty to keep the current one{% endif %}</label>
+  {%- endif %}
+  <input id="destination-url" name="url" type="url" autocomplete="off" spellcheck="false"{% if form.existing.is_none() %} required{% endif %} value="">
+  <label for="destination-class">Class</label>
+  <select id="destination-class" name="class">
+    <option value="human"{% if form.fields.class == "human" %} selected{% endif %}>human: people read it (quiet hours, mutes and the flood guard apply)</option>
+    <option value="machine"{% if form.fields.class == "machine" %} selected{% endif %}>machine: a program reads it (the full payload, no quiet hours)</option>
+  </select>
+  <label><input type="checkbox" name="auto_route" value="on"{% if form.fields.auto_route %} checked{% endif %}> New rules route here</label>
+  {%- if form.kind.is_webhook() %}
+  <label><input type="checkbox" name="include_event" value="on"{% if form.fields.include_event %} checked{% endif %}> Payloads carry the event too (include_event)</label>
+  {%- else %}
+  <label for="destination-roles">Role ids rules may mention, digits, comma-separated (Discord: Server Settings, Roles, Copy Role ID)</label>
+  <input id="destination-roles" name="roles" inputmode="numeric" value="{{ form.fields.roles }}">
+  <label for="destination-users">User ids rules may mention, digits, comma-separated</label>
+  <input id="destination-users" name="users" inputmode="numeric" value="{{ form.fields.users }}">
+  <label for="destination-style">Default message style</label>
+  <select id="destination-style" name="style">
+    <option value=""{% if form.fields.style.is_empty() %} selected{% endif %}>the renderer's default</option>
+    <option value="compact"{% if form.fields.style == "compact" %} selected{% endif %}>compact</option>
+    <option value="detailed"{% if form.fields.style == "detailed" %} selected{% endif %}>detailed</option>
+  </select>
+  {%- endif %}
+  <label for="destination-digest-every">Digest every, 5m to 24h, such as 1h; empty for the default (1h)</label>
+  <input id="destination-digest-every" name="digest_every" value="{{ form.fields.digest_every }}">
+  <label for="destination-digest-items">Most alerts in one digest, 1 to 100; empty for the default (25)</label>
+  <input id="destination-digest-items" name="digest_max_items" inputmode="numeric" value="{{ form.fields.digest_max_items }}">
+  <label for="destination-quiet">Quiet hours</label>
+  <select id="destination-quiet" name="quiet_schedule">
+    <option value=""{% if form.fields.quiet_schedule.is_empty() %} selected{% endif %}>the tenant default</option>
+    {%- for choice in form.schedules %}
+    <option value="{{ choice.id }}"{% if choice.id == form.fields.quiet_schedule %} selected{% endif %}>{{ choice.name }}</option>
+    {%- endfor %}
+  </select>
+  <p><a href="/mutes">Edit quiet-hours schedules</a></p>
+  <button type="submit">{% if form.existing.is_some() %}Save{% else %}Create{% endif %}</button>
+</form>
+{%- endmatch %}
+</div>
+{%- endblock %}
