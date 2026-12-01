@@ -59,6 +59,8 @@ pub const MIGRATIONS: &[Migration] = &migrations![
     7 "0007_positions",
     8 "0008_discord_bot",
     9 "0009_delivery_followups",
+    10 "0010_reserved",
+    11 "0011_flood_assignments",
 ];
 
 /// Why the database cannot be migrated. Every variant stops startup.

@@ -27,7 +27,7 @@ use polyzing_core::money::Usdc;
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::catalog::{TriggerKind, example_envelope};
-use polyzing_core::rules::firing::Suppression;
+use polyzing_core::rules::firing::{FLOOD_LIMIT, Suppression};
 use polyzing_core::rules::interest::SourcePart;
 use polyzing_core::rules::policy::DigestCause;
 use polyzing_core::seams::{
@@ -37,8 +37,8 @@ use polyzing_core::seams::{
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_engine::engine::{Engine, EngineDeps, EngineError, EngineHandle, EngineStore};
 use polyzing_store::alerts::{
-    AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodTrip,
-    NewAlert, TransitionRow,
+    AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodAssignment,
+    FloodTrip, NewAlert, TransitionRow,
 };
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, CommitError, Committed};
 use polyzing_store::error::{StoreError, StoreResult};
@@ -1742,6 +1742,10 @@ impl AlertStore for Faulty {
         self.inner.flood_trips_since(since).await
     }
 
+    async fn recent_flood_assignments(&self, now: UtcMillis) -> StoreResult<Vec<FloodAssignment>> {
+        self.inner.recent_flood_assignments(now).await
+    }
+
     async fn open_signal_alerts(&self) -> StoreResult<Vec<AlertMatch>> {
         self.count("open_signal_alerts");
         let gate = self
@@ -2793,5 +2797,111 @@ async fn with_every_web_read_connection_busy_a_restart_still_clears_open_detecto
     let facts = &detail.transitions.last().unwrap().transition.facts;
     assert_eq!(facts.get("clear_reason"), Some(&json!("restart")));
     assert_eq!(facts.get("price"), Some(&json!("0.420000")));
+    running.stop().await;
+}
+
+/// A Human destination and an every-time connector rule that routes only to it, activated.
+#[cfg(test)]
+async fn human_only(world: &World, running: &Running) -> (RuleId, DestinationId) {
+    let human = world
+        .destination(DestinationKind::DiscordWebhook, "discord")
+        .await;
+    let routes = json!([{"destination": human.to_string()}]);
+    let (rule, revision) = world
+        .rule(connector_rule(world.source, every_time(), routes))
+        .await;
+    running.activate(world.tenant, revision).await;
+    (rule, human)
+}
+
+/// Whether the Human row of the alert `rule` fired on connector event `id` went to a flood
+/// digest; panics on any status but that or pending.
+#[cfg(test)]
+async fn flood_digested(world: &World, rule: RuleId, id: EventId) -> bool {
+    let rows = world
+        .rows(alert_id(world.tenant, rule, &FactKey::event(id)), 1)
+        .await;
+    let pending = matches!(rows.as_slice(), [(_, DeliveryStatus::Pending)]);
+    let flood = matches!(
+        rows.as_slice(),
+        [(
+            _,
+            DeliveryStatus::Digested {
+                cause: DigestCause::Flood,
+                ..
+            }
+        )]
+    );
+    assert!(
+        pending || flood,
+        "one pending or flood-digested row, not {rows:?}"
+    );
+    flood
+}
+
+/// Submits `count` events and returns whether the last one went to a flood digest.
+#[cfg(test)]
+async fn last_flood_digested(world: &World, running: &Running, rule: RuleId, count: usize) -> bool {
+    let ids = world.burst(running, count).await;
+    flood_digested(world, rule, *ids.last().unwrap()).await
+}
+
+#[tokio::test]
+async fn twenty_immediate_human_sends_then_a_restart_then_one_more_trips_the_flood_guard() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, _) = human_only(&world, &running).await;
+    assert!(!last_flood_digested(&world, &running, rule, FLOOD_LIMIT).await);
+
+    world.clock.advance(Duration::from_secs(30));
+    running.stop().await;
+    let running = world.start();
+    assert!(last_flood_digested(&world, &running, rule, 1).await);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn restored_flood_entries_expire_one_by_one_after_a_minute() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, _) = human_only(&world, &running).await;
+    let half = FLOOD_LIMIT / 2;
+    assert!(!last_flood_digested(&world, &running, rule, half).await);
+    world.clock.advance(Duration::from_secs(30));
+    assert!(!last_flood_digested(&world, &running, rule, half).await);
+    running.stop().await;
+
+    // A minute and a second after the first half: only the second half still counts.
+    world.clock.advance(Duration::from_secs(31));
+    let running = world.start();
+    assert!(!last_flood_digested(&world, &running, rule, half).await);
+    assert!(last_flood_digested(&world, &running, rule, 1).await);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_flood_acknowledgement_after_a_restart_restores_nothing_again() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, _) = human_only(&world, &running).await;
+    let half = FLOOD_LIMIT / 2;
+    assert!(!last_flood_digested(&world, &running, rule, half).await);
+    running.stop().await;
+
+    let running = world.start();
+    let unknown = alert_id(
+        world.tenant,
+        rule,
+        &FactKey::event(EventId::new(world.now())),
+    );
+    timeout(
+        PATIENCE,
+        running.handle.acknowledge_flood(world.tenant, unknown),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!last_flood_digested(&world, &running, rule, half).await);
+    assert!(last_flood_digested(&world, &running, rule, 1).await);
     running.stop().await;
 }

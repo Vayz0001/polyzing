@@ -278,6 +278,19 @@ pub struct FloodTrip {
     pub acknowledged_at: Option<UtcMillis>,
 }
 
+/// An immediate delivery a Human destination was assigned, as the engine's flood guard counted
+/// it (A §6.5): recorded when its batch commits, from the route outcome, so a row the store then
+/// moved into a digest window still counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FloodAssignment {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The Human destination.
+    pub destination: DestinationId,
+    /// The batch time it was assigned at.
+    pub at: UtcMillis,
+}
+
 /// Reads of alerts, and acknowledgement.
 pub trait AlertStore: Send + Sync {
     /// Every alert on any of `keys`, across tenants, in one query on the engine's reader
@@ -291,12 +304,22 @@ pub trait AlertStore: Send + Sync {
     /// Every flood-guard trip at or after `since`, across tenants, read from the durable
     /// `system.flood` alerts. The engine rebuilds each Human destination's flood hold from them
     /// at start and after an acknowledgement (a third trip in 24 h holds until acknowledged,
-    /// A §6.5), so the guard needs no table or batch item of its own. The acknowledgement
+    /// A §6.5), so trips and holds need no table or batch item of their own. The acknowledgement
     /// reaches the engine through a U00b3 `EngineHandle` seam.
     fn flood_trips_since(
         &self,
         since: UtcMillis,
     ) -> impl Future<Output = StoreResult<Vec<FloodTrip>>> + Send;
+
+    /// The immediate deliveries Human destinations were assigned within `FLOOD_WINDOW` up to
+    /// `now` (`at` in `(now - FLOOD_WINDOW, now]`), across tenants, oldest first, at most the
+    /// latest `FLOOD_LIMIT` per destination; duplicates of one batch time all count. The engine
+    /// seeds its flood guards from them once at start, so a restart keeps each destination's
+    /// rolling window (A §6.5).
+    fn recent_flood_assignments(
+        &self,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<FloodAssignment>>> + Send;
 
     /// Every detector alert, across tenants, that has fired and not cleared or been retracted.
     /// On restart the engine clears them with reason `restart` (A §6.4).

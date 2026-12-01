@@ -1,7 +1,8 @@
 //! The engine task and its handle (A §2, §6.7).
 //!
 //! [`Engine::new`] makes the three lanes and the first [`EngineHandle`]; [`Engine::run`]
-//! activates every tenant, rebuilds flood holds and clears open detector alerts, then loops:
+//! activates every tenant, rebuilds flood holds, restores the flood guards' last minute of
+//! immediate deliveries and clears open detector alerts, then loops:
 //! between batches it installs compiled rule sets and answers activations; then it takes what is
 //! queued, control first, then edges, then facts, until the batch holds [`BATCH_EVENTS`] events
 //! (an ingest request counts each of its events), and runs that batch to its commit before taking
@@ -183,8 +184,9 @@ impl Engine {
     /// Runs the engine until `deps.stop` fires, then drains its lanes and returns.
     ///
     /// At start it activates every tenant's rule set, rebuilds flood holds from
-    /// `AlertStore::flood_trips_since` and clears open detector alerts with reason `restart`
-    /// (A §6.4).
+    /// `AlertStore::flood_trips_since`, restores each Human destination's rolling window of
+    /// immediate deliveries from `AlertStore::recent_flood_assignments` (A §6.5) and clears open
+    /// detector alerts with reason `restart` (A §6.4).
     ///
     /// # Errors
     ///

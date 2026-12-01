@@ -27,7 +27,8 @@ use polyzing_core::seams::{
 };
 use polyzing_delivery::kinds::{DuplicateKind, KindRegistry};
 use polyzing_store::alerts::{
-    AlertDetail, AlertFilter, AlertMatch, AlertStore, AlertSummary, FloodTrip, TransitionRow,
+    AlertDetail, AlertFilter, AlertMatch, AlertStore, AlertSummary, FloodAssignment, FloodTrip,
+    TransitionRow,
 };
 use polyzing_store::auth::{
     ApiKeyStore, ApiKeySummary, AuditActor, AuditEntry, AuditLog, KeyUse, NewApiKey, NewSession,
@@ -245,6 +246,7 @@ impl AlertStore for NullStore {
     closed! {
         fn alerts_for_facts(&self, &[FactKey]) -> Vec<AlertMatch>;
         fn flood_trips_since(&self, UtcMillis) -> Vec<FloodTrip>;
+        fn recent_flood_assignments(&self, UtcMillis) -> Vec<FloodAssignment>;
         fn open_signal_alerts(&self) -> Vec<AlertMatch>;
         fn transitions_after(&self, TenantId, Seq, &AlertFilter, NonZeroU32) -> Vec<TransitionRow>;
         fn recent_alerts(
@@ -707,6 +709,7 @@ impl AlertStore for TestStore {
     forward! {
         fn alerts_for_facts(&self, keys: &[FactKey]) -> Vec<AlertMatch>;
         fn flood_trips_since(&self, since: UtcMillis) -> Vec<FloodTrip>;
+        fn recent_flood_assignments(&self, now: UtcMillis) -> Vec<FloodAssignment>;
         fn open_signal_alerts(&self) -> Vec<AlertMatch>;
         fn transitions_after(
             &self,
