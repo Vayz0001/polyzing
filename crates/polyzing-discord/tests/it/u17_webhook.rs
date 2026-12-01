@@ -1058,6 +1058,10 @@ async fn sends_behind_a_busy_webhook_back_off_at_once_instead_of_queueing() {
         unreachable!("a busy webhook verified")
     };
     assert!(detail.contains("1 s"), "{detail}");
+    assert!(
+        !detail.contains("rate limit") && !detail.contains("429"),
+        "{detail}"
+    );
     assert!(matches!(sent, SendOutcome::Sent(Some(_))), "{sent:?}");
     assert_eq!(h.fake.received().len(), 1, "nothing else was sent");
     assert_eq!(h.fake.load().max, 1);

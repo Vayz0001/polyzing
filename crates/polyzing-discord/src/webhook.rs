@@ -323,6 +323,12 @@ impl DiscordWebhookKind {
                     whole_seconds(wait)
                 ));
             }
+            Ok(Attempt::Busy(wait)) => {
+                return failed(format!(
+                    "Another request to this webhook is still in progress; try again in {} s.",
+                    whole_seconds(wait)
+                ));
+            }
             Ok(Attempt::Answered(Err(error))) => {
                 return failed(format!("The test message was not delivered: {error}."));
             }

@@ -109,11 +109,15 @@ pub struct DiscordSender {
     turns: Mutex<HashMap<NonZeroU64, Arc<AsyncMutex<()>>>>,
 }
 
-/// What an execution came to: held back by the webhook's empty bucket, or answered.
+/// What an execution came to: held back by the webhook's empty bucket, passed over for a busy
+/// turn, or answered.
 #[derive(Debug)]
 pub(crate) enum Attempt {
     /// Nothing was sent: the webhook's bucket refills after this.
     Held(Duration),
+    /// Nothing was sent: another request to the webhook is in flight, so Discord was not asked.
+    /// The wait is the longer of [`BUSY_RETRY`] and the webhook's hold.
+    Busy(Duration),
     /// Sent once; Discord's answer or what failed.
     Answered(Result<Response, HttpError>),
 }
@@ -218,7 +222,7 @@ impl DiscordSender {
         // try that never reached Discord, so a busy webhook backs off like a held one.
         let Some(_turn) = self.try_turn(webhook.id()) else {
             let wait = self.held_for(webhook.id(), self.clock.now());
-            return Ok(Attempt::Held(wait.unwrap_or(BUSY_RETRY).max(BUSY_RETRY)));
+            return Ok(Attempt::Busy(wait.unwrap_or(BUSY_RETRY).max(BUSY_RETRY)));
         };
         if let Some(wait) = self.held_for(webhook.id(), self.clock.now()) {
             return Ok(Attempt::Held(wait));
@@ -402,6 +406,16 @@ impl Sender for DiscordSender {
                     after: Some(wait),
                     error: DeliveryError::Http(429),
                 },
+                Ok(Attempt::Busy(wait)) => {
+                    // The outcome stays `Http(429)` so the actor spends none of the row's tries,
+                    // but Discord never answered: log and count it apart from a real 429.
+                    tracing::debug!(%destination, %delivery, ?wait, "a Discord webhook is busy with another request: the send backs off without a request");
+                    metrics::counter!("discord_webhook_busy_total").increment(1);
+                    SendOutcome::Retry {
+                        after: Some(wait),
+                        error: DeliveryError::Http(429),
+                    }
+                }
                 Ok(Attempt::Answered(sent)) => outcome(&sent),
                 Err(error) => {
                     tracing::error!(%error, %destination, %delivery, "a Discord request cannot be built");
@@ -497,6 +511,37 @@ mod tests {
         ) -> BoxFuture<'_, StoreResult<Option<StoredRuleVersion>>> {
             Box::pin(async { Ok(None) })
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_turn_is_not_a_held_bucket() {
+        let sender = DiscordSender::new(
+            MasterKey::generate().unwrap().secret_cipher().unwrap(),
+            DiscordOrigin::discord(),
+            Arc::new(ManualClock::new(UtcMillis::UNIX_EPOCH)),
+            Arc::new(NoRules),
+            None,
+        )
+        .unwrap();
+        let webhook =
+            DiscordWebhook::parse_url("https://discordapp.com/api/webhooks/42/t0k-En_").unwrap();
+        let body = serde_json::json!({"content": "hi"});
+        let _turn = sender.try_turn(webhook.id()).unwrap();
+        let attempt = sender.execute(&webhook, &body).await.unwrap();
+        assert!(
+            matches!(attempt, Attempt::Busy(wait) if wait == BUSY_RETRY),
+            "{attempt:?}"
+        );
+
+        sender.hold(
+            webhook.id(),
+            UtcMillis::UNIX_EPOCH.saturating_add(Duration::from_secs(7)),
+        );
+        let attempt = sender.execute(&webhook, &body).await.unwrap();
+        assert!(
+            matches!(attempt, Attempt::Busy(wait) if wait == Duration::from_secs(7)),
+            "{attempt:?}"
+        );
     }
 
     #[tokio::test]
