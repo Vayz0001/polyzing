@@ -20,7 +20,8 @@ use polyzing_core::seams::{Activation, EngineControl, EngineUnavailable, RuleTes
 use polyzing_store::auth::{ApiKeyStore, AuditActor, SourceName};
 use polyzing_store::auth::{ApiScope, ApiScopes, KeyGrant, NewApiKey, NewSource, SourceStore};
 use polyzing_store::rules::{
-    AllowedMentions, DestinationStore, NewDestination, RuleStore, SealedConfig,
+    AllowedMentions, DestinationPatch, DestinationStore, NewDestination, RuleStore, SealedConfig,
+    TenantSettingsPatch, TenantSettingsStore,
 };
 use polyzing_store::tenancy::{TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
@@ -1125,5 +1126,182 @@ async fn deleting_a_mute_ends_it() -> TestResult {
     assert_eq!(h.get("/v1/mutes").await?.json, json!({"mutes": []}));
     let activations: HashSet<_> = h.engine.activations().into_iter().map(|(t, _)| t).collect();
     assert_eq!(activations, HashSet::from([h.tenant]));
+    Ok(())
+}
+
+// --- Quiet hours and mute defaults (F1) ---------------------------------------------------------
+
+impl Harness {
+    /// A quiet schedule of the tenant, made through the API: Mondays 22:00 to 07:00 UTC with
+    /// `behaviour` and `bypass_at`.
+    async fn schedule(&self, behaviour: &str, bypass_at: &str) -> TestResult<String> {
+        let schedule = json!({
+            "name": format!("{behaviour} at {bypass_at}"),
+            "tz": "UTC",
+            "days": [{"day": "mon", "ranges": [{"start": "22:00", "end": "07:00"}]}],
+            "behaviour": behaviour,
+            "bypass_at": bypass_at,
+        });
+        let created = self.post("/v1/schedules", &schedule).await?;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json);
+        Ok(created.json["id"].as_str().ok_or("no id")?.to_owned())
+    }
+
+    /// Makes `schedule` the tenant's default, or clears the default.
+    async fn default_schedule(&self, schedule: Option<&str>) -> TestResult {
+        let patch = TenantSettingsPatch {
+            default_quiet_schedule: Some(schedule.map(str::parse).transpose()?),
+            ..TenantSettingsPatch::default()
+        };
+        self.store
+            .update_tenant_settings(self.tenant, &patch, NOW)
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_machine_route_inheriting_a_digest_schedule_is_refused_at_its_quiet_pointer() -> TestResult
+{
+    let h = harness().await?;
+    let source = h.source(h.tenant).await?;
+    let hook = h.destination(h.tenant, false, true).await?;
+    let digest = h.schedule("digest", "critical").await?;
+    h.default_schedule(Some(&digest)).await?;
+    let routes = |quiet: Option<&str>| {
+        let mut route = json!({"destination": hook.to_string()});
+        if let Some(quiet) = quiet {
+            route["quiet"] = json!(quiet);
+        }
+        Some(json!([{"destination": hook.to_string(), "quiet": "ignore"}, route]))
+    };
+
+    // The webhook inherits the tenant's default digest schedule.
+    let inherit = connector_rule("Deploys", source, routes(Some("inherit")));
+    for path in ["/v1/rules", "/v1/rules/validate"] {
+        let refused = h.post(path, &inherit).await?;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {:?}",
+            refused.json
+        );
+        assert_eq!(refused.json["type"], "/validation", "{path}");
+        assert_eq!(refused.pointers(), ["/routes/1/quiet"], "{path}");
+    }
+    assert_eq!(h.get("/v1/rules").await?.json["rules"], json!([]));
+
+    // A Machine route ignores quiet hours unless it says otherwise.
+    let id = h
+        .create_rule(&connector_rule("Deploys", source, routes(None)))
+        .await?;
+    // Saving a version that inherits is refused the same way, and keeps the stored version.
+    let saved = h
+        .call(Method::PUT, &format!("/v1/rules/{id}"), Some(&inherit))
+        .await?;
+    assert_eq!(
+        saved.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        saved.json
+    );
+    assert_eq!(saved.pointers(), ["/routes/1/quiet"]);
+    let versions = h.get(&format!("/v1/rules/{id}/versions")).await?;
+    assert_eq!(versions.json["versions"].as_array().map(Vec::len), Some(1));
+
+    // The destination's own schedule comes before the tenant's: one that skips is fine.
+    let skip = h.schedule("skip", "critical").await?;
+    let own = DestinationPatch {
+        quiet_schedule: Some(Some(skip.parse()?)),
+        ..DestinationPatch::default()
+    };
+    h.store
+        .update_destination(h.tenant, hook, &own, NOW)
+        .await?;
+    let accepted = h
+        .call(Method::PUT, &format!("/v1/rules/{id}"), Some(&inherit))
+        .await?;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json);
+
+    // With no schedule anywhere there is nothing to inherit.
+    let none = DestinationPatch {
+        quiet_schedule: Some(None),
+        ..DestinationPatch::default()
+    };
+    h.store
+        .update_destination(h.tenant, hook, &none, NOW)
+        .await?;
+    h.default_schedule(None).await?;
+    let created = h.post("/v1/rules", &inherit).await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mute_without_spare_at_spares_the_default_schedules_bypass_at() -> TestResult {
+    let h = harness().await?;
+    let hook = h.destination(h.tenant, false, true).await?;
+    let mute = |spare_at: Option<&str>| {
+        let mut mute = json!({"subject": {"wallet": wallet('a')}, "target": "human"});
+        if let Some(spare_at) = spare_at {
+            mute["spare_at"] = json!(spare_at);
+        }
+        mute
+    };
+    let spare_at = |answer: &Answer| answer.json["spare_at"].clone();
+
+    // A schedule a destination names is not the tenant's default: still critical.
+    let own = h.schedule("skip", "warn").await?;
+    let patch = DestinationPatch {
+        quiet_schedule: Some(Some(own.parse()?)),
+        ..DestinationPatch::default()
+    };
+    h.store
+        .update_destination(h.tenant, hook, &patch, NOW)
+        .await?;
+    assert_eq!(
+        spare_at(&h.post("/v1/mutes", &mute(None)).await?),
+        "critical"
+    );
+
+    let default = h.schedule("digest", "error").await?;
+    h.default_schedule(Some(&default)).await?;
+    let defaulted = h.post("/v1/mutes", &mute(None)).await?;
+    assert_eq!(
+        defaulted.status,
+        StatusCode::CREATED,
+        "{:?}",
+        defaulted.json
+    );
+    assert_eq!(spare_at(&defaulted), "error");
+    // A mute that says keeps what it says, below or above the default.
+    assert_eq!(
+        spare_at(&h.post("/v1/mutes", &mute(Some("info"))).await?),
+        "info"
+    );
+    assert_eq!(
+        spare_at(&h.post("/v1/mutes", &mute(Some("critical"))).await?),
+        "critical"
+    );
+    // Listed as stored (made in the same millisecond, so in no particular order).
+    let listed = h.get("/v1/mutes").await?;
+    let mut stored: Vec<&str> = listed.json["mutes"]
+        .as_array()
+        .map(|mutes| {
+            mutes
+                .iter()
+                .filter_map(|mute| mute["spare_at"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    stored.sort_unstable();
+    assert_eq!(stored, ["critical", "critical", "error", "info"]);
+
+    // Back to critical once the tenant has no default.
+    h.default_schedule(None).await?;
+    assert_eq!(
+        spare_at(&h.post("/v1/mutes", &mute(None)).await?),
+        "critical"
+    );
     Ok(())
 }

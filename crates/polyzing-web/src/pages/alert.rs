@@ -3,8 +3,9 @@
 //!
 //! A mute is made from the alert: its subject is this alert's rule, or the source, wallet or market
 //! its facts name; its target is every Human route (the default) or one destination this alert was
-//! routed to; it lasts from 1 hour to forever, and critical alerts still get through (`spare_at`
-//! critical, as the mutes API defaults it). The server reads the subject and destination from the
+//! routed to; it lasts from 1 hour to forever, and alerts at or above the `spare_at` the mutes API
+//! defaults to still get through (the tenant's quiet `bypass_at`, critical without one), as the
+//! page says. The server reads the subject and destination from the
 //! stored alert, never from the form, so a form names only which of them to use, and then checks
 //! them as `/v1/mutes` does: a source or destination that is not the tenant's is refused. A rule
 //! test's alert offers only its rule, as its facts are the catalog's example with made-up ids. The form posts
@@ -40,15 +41,13 @@ use super::inbox::{
 };
 use super::login::page;
 use super::rules::{
-    Notice, PageReply, Stop, apply, page_csrf, refusal_text, store_failure, unreadable_form,
+    Notice, PageReply, Stop, apply, page_csrf, refusal_text, spared_text, store_failure,
+    unreadable_form,
 };
-use crate::api::mutes::check_references;
+use crate::api::mutes::{check_references, default_spare_at};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{about_blank, limit_kind_name};
-
-/// `spare_at` of a one-click mute: critical alerts still deliver (A §9).
-const SPARE_AT: Severity = Severity::Critical;
 
 /// Why a mute naming a gone or foreign rule, source or destination is refused.
 const NOT_OURS: &str =
@@ -202,6 +201,8 @@ struct AlertPage {
     rule_id: String,
     rule: String,
     rule_version: u32,
+    /// Which alerts a mute made here spares.
+    spared: &'static str,
     created: String,
     acknowledged: Option<String>,
     badges: Vec<Badge>,
@@ -224,7 +225,7 @@ async fn show<S: WebStore>(
     render(&ctx, tenant, csrf, &detail, None).await
 }
 
-/// `POST /alerts/{id}/mute`: a mute made from the alert, with `spare_at` critical.
+/// `POST /alerts/{id}/mute`: a mute made from the alert, with the default `spare_at`.
 async fn mute<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -241,8 +242,11 @@ async fn mute<S: WebStore>(
         .await
         .map_err(store_failure)?;
     let rule = rule_name(&rule_names(rule.as_slice()), detail.summary.rule);
+    let spare_at = default_spare_at(&ctx, tenant)
+        .await
+        .map_err(store_failure)?;
     let now = ctx.clock.now();
-    let notice = match mute_body(&detail, &input, &rule, now) {
+    let notice = match mute_body(&detail, &input, &rule, spare_at, now) {
         Err(problem) => Notice::error(problem),
         Ok((mute, what)) => match foreign_reference(&ctx, tenant, &mute).await? {
             Some(refused) => refused,
@@ -253,7 +257,8 @@ async fn mute<S: WebStore>(
                         |at| format!("until {}", time_text(at)),
                     );
                     apply(&ctx, tenant, revision).await.notice(format!(
-                        "Muted {what} {until}. Critical alerts still get through."
+                        "Muted {what} {until}. {}.",
+                        spared_text(mute.spare_at)
                     ))
                 }
                 Err(StoreError::NotFound) => Notice::error(NOT_OURS),
@@ -286,11 +291,12 @@ async fn foreign_reference<S: WebStore>(
 }
 
 /// The mute the form asks for and how the page names it, or what is wrong with the form.
-/// `rule` is the name of the alert's rule.
+/// `rule` is the name of the alert's rule; the mute spares alerts at or above `spare_at`.
 fn mute_body(
     detail: &AlertDetail,
     input: &MuteForm,
     rule: &str,
+    spare_at: Severity,
     now: UtcMillis,
 ) -> Result<(MuteBody, String), &'static str> {
     let duration = MuteFor::parse(&input.duration)
@@ -312,7 +318,7 @@ fn mute_body(
     let mute = MuteBody {
         subject,
         target,
-        spare_at: SPARE_AT,
+        spare_at,
         expires_at: duration.ends(now),
     };
     Ok((mute, format!("{} on {place}", choice.label(detail, rule))))
@@ -351,9 +357,10 @@ async fn render<S: WebStore>(
     notice: Option<Notice>,
 ) -> PageReply {
     let alert = &detail.summary;
-    let (rule, destinations) = tokio::try_join!(
+    let (rule, destinations, spare_at) = tokio::try_join!(
         ctx.store.rule(tenant, alert.rule),
-        ctx.store.destinations(tenant)
+        ctx.store.destinations(tenant),
+        default_spare_at(ctx, tenant)
     )
     .map_err(store_failure)?;
     let rule = rule_name(&rule_names(rule.as_slice()), alert.rule);
@@ -392,6 +399,7 @@ async fn render<S: WebStore>(
         rule_id: alert.rule.to_string(),
         rule: rule.clone(),
         rule_version: alert.rule_version.get(),
+        spared: spared_text(spare_at),
         created: time_text(alert.created_at),
         acknowledged: alert.acknowledged_at.map(time_text),
         badges: badges(detail),

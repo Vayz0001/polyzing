@@ -53,9 +53,9 @@ use polyzing_store::outbox::{
 };
 use polyzing_store::rules::{
     AllowedMentions, ConfigSnapshot, DestinationPatch, DestinationStore, MuteStore, NewDestination,
-    RuleCounters, RuleStateRow, RuleStateStore, RuleStatusChange, RuleStore, SavedRule,
-    SealedConfig, StoredRule, StoredRuleVersion, SuppressionRow, TenantSettingsPatch,
-    TenantSettingsStore,
+    NewSchedule, RuleCounters, RuleStateRow, RuleStateStore, RuleStatusChange, RuleStore,
+    SavedRule, ScheduleStore, SealedConfig, StoredRule, StoredRuleVersion, SuppressionRow,
+    TenantSettingsPatch, TenantSettingsStore,
 };
 use polyzing_store::seen::{SeenFact, SeenFacts};
 use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStore};
@@ -2753,6 +2753,55 @@ async fn a_retraction_after_a_pause_still_goes_to_the_firing_destinations() {
         world.rows(alert, 2).await,
         vec![(discord, DeliveryStatus::Pending)]
     );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_machine_route_whose_inherited_schedule_became_a_digest_still_delivers_now() {
+    let world = World::new().await;
+    let running = world.start();
+    let hook = world.destination(DestinationKind::Webhook, "hook").await;
+    let routes = json!([{"destination": hook.to_string(), "quiet": "inherit"}]);
+    let (rule, _) = world
+        .rule(connector_rule(world.source, every_time(), routes))
+        .await;
+    // Quiet all day, digesting: saving the rule now would be refused, but a schedule given to the
+    // destination after the save re-checks no rule (U12), and activation keeps the route.
+    let days: Vec<Value> = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        .iter()
+        .map(|day| json!({"day": day, "ranges": [{"start": "00:00", "end": "23:59"}]}))
+        .collect();
+    let schedule = json!({"tz": "UTC", "days": days, "behaviour": "digest"});
+    let new = NewSchedule {
+        name: "Always".parse().unwrap(),
+        schedule: serde_json::from_value(schedule).unwrap(),
+    };
+    let (schedule, _) = world
+        .store
+        .create_schedule(world.tenant, &new, world.now())
+        .await
+        .unwrap();
+    let quiet = DestinationPatch {
+        quiet_schedule: Some(Some(schedule)),
+        ..DestinationPatch::default()
+    };
+    let (revision, _) = world
+        .store
+        .update_destination(world.tenant, hook, &quiet, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+
+    let event = world.event(json!({"kind": "app.deploy", "title": "Deployed"}));
+    let id = event.id;
+    running.submit(world.batch(vec![event])).await.unwrap();
+    let alert = alert_id(world.tenant, rule, &FactKey::event(id));
+    assert_eq!(
+        world.rows(alert, 1).await,
+        vec![(hook, DeliveryStatus::Pending)]
+    );
+    let dropped = events_of(&world, world.tenant, "system.rule_route_dropped").await;
+    assert!(dropped.is_empty(), "{dropped:?}");
     running.stop().await;
 }
 

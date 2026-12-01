@@ -568,6 +568,10 @@ impl RefResolver for SnapshotRefs<'_> {
                 class: destination.class,
                 mention_roles: destination.mentions.roles(),
                 mention_users: destination.mentions.users(),
+                // Saves refuse a Machine route that inherits a digest schedule. A schedule or
+                // destination changed after the save is not a reason to drop the route here:
+                // route policy sends such a delivery now instead (rules::policy), so the
+                // installed set never re-checks inherited quiet behaviour.
                 inherited_quiet: None,
             })
     }

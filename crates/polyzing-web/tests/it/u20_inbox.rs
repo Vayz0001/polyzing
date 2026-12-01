@@ -24,8 +24,9 @@ use polyzing_store::auth::{
 };
 use polyzing_store::batch::{BatchItem, BatchLane};
 use polyzing_store::rules::{
-    AllowedMentions, DestinationStore as _, MuteStore as _, NewDestination, RuleStore as _,
-    SealedConfig,
+    AllowedMentions, DestinationStore as _, MuteStore as _, NewDestination, NewSchedule,
+    RuleStore as _, ScheduleStore as _, SealedConfig, TenantSettingsPatch,
+    TenantSettingsStore as _,
 };
 use serde_json::Value;
 use tokio::time::timeout;
@@ -853,6 +854,54 @@ async fn a_mute_from_the_alert_page_needs_the_csrf_token_and_spares_critical() {
     .unwrap();
     assert_eq!(page.status, StatusCode::NOT_FOUND);
     assert_eq!(h.store.mutes(h.other, NOW).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn alert_page_mutes_spare_the_bypass_at_of_the_tenants_default_schedule() {
+    let h = Harness::new().await.unwrap();
+    let browser = login(&h).await.unwrap();
+    let source = h.source("deploys").await.unwrap();
+    let rule = create_rule(&h, &browser, source).await.unwrap();
+    let (id, _, alert) = h.new_alert(h.tenant, rule, Severity::Warn, AlertOrigin::Rule);
+    commit(&h, vec![alert]).await.unwrap();
+    let schedule = serde_json::json!({
+        "tz": "UTC",
+        "days": [{"day": "mon", "ranges": [{"start": "22:00", "end": "07:00"}]}],
+        "behaviour": "silent",
+        "bypass_at": "error",
+    });
+    let new = NewSchedule {
+        name: "Nights".parse().unwrap(),
+        schedule: serde_json::from_value(schedule).unwrap(),
+    };
+    let (schedule, _) = h.store.create_schedule(h.tenant, &new, NOW).await.unwrap();
+    let patch = TenantSettingsPatch {
+        default_quiet_schedule: Some(Some(schedule)),
+        ..TenantSettingsPatch::default()
+    };
+    h.store
+        .update_tenant_settings(h.tenant, &patch, NOW)
+        .await
+        .unwrap();
+
+    let detail = get(&h, &browser, &format!("/alerts/{id}")).await.unwrap();
+    assert_eq!(detail.status, StatusCode::OK);
+    assert!(
+        detail
+            .html
+            .contains("<p>Error and critical alerts still get through a mute.</p>"),
+        "{}",
+        detail.html
+    );
+    assert!(!detail.html.contains("Critical alerts still get through"));
+    let one_hour = [("subject", "rule"), ("duration", "1h"), ("target", "human")];
+    let path = format!("/alerts/{id}/mute");
+    let page = post(&h, &browser, &path, &one_hour, true).await.unwrap();
+    assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    let mutes = h.store.mutes(h.tenant, NOW).await.unwrap();
+    assert_eq!(mutes.len(), 1);
+    assert_eq!(mutes[0].body.subject, MuteSubject::Rule(rule));
+    assert_eq!(mutes[0].body.spare_at, Severity::Error);
 }
 
 #[tokio::test]

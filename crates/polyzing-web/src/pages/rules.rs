@@ -31,6 +31,7 @@ use serde_json::Value;
 
 use super::login::page;
 use super::presets::{self, PresetsView};
+use crate::api::mutes::default_spare_at;
 use crate::api::rules::{activation, store_error};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
@@ -39,8 +40,15 @@ use crate::problem::about_blank;
 /// The counters on the page cover this many days, today included.
 const COUNTER_DAYS: u64 = 7;
 
-/// `spare_at` of a snooze: critical alerts still deliver, as the mutes API defaults it.
-const SNOOZE_SPARE_AT: Severity = Severity::Critical;
+/// How a page says which alerts a mute spares: those at or above `spare_at`.
+pub(super) const fn spared_text(spare_at: Severity) -> &'static str {
+    match spare_at {
+        Severity::Critical => "Critical alerts still get through",
+        Severity::Error => "Error and critical alerts still get through",
+        Severity::Warn => "Warn, error and critical alerts still get through",
+        Severity::Info => "Every alert still gets through",
+    }
+}
 
 /// A page handler's answer: the page, or the response that stopped it.
 pub(super) type PageReply = Result<Response, Stop>;
@@ -318,10 +326,14 @@ async fn snooze<S: WebStore>(
         return render(&ctx, tenant, csrf, Some(notice)).await;
     };
     let now = ctx.clock.now();
+    // A snooze spares what the mutes API spares by default.
+    let spare_at = default_spare_at(&ctx, tenant)
+        .await
+        .map_err(store_failure)?;
     let mute = MuteBody {
         subject: MuteSubject::Rule(rule.id),
         target: MuteTarget::Human,
-        spare_at: SNOOZE_SPARE_AT,
+        spare_at,
         expires_at: length.ends(now),
     };
     // Replacing a snooze is several writes (create the new mute, delete the old ones): the store
