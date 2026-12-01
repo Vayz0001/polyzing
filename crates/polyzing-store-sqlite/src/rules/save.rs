@@ -16,13 +16,14 @@ use polyzing_core::rules::compile::{
     AnyRules, CompiledRule, DestinationRef, RefResolver, RuleError, RuleProblem, compile,
     state_generation_changes,
 };
+use polyzing_core::schedule::{QuietBehaviour, QuietSchedule};
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{AllowedMentions, SavedRule};
 use rusqlite::{OptionalExtension, Transaction};
 
 use super::destinations::class_at;
 use super::lists::list_kind_at;
-use super::{Fail, bump, count, json_at, to_json, uuid_at, uuid_key, version_row};
+use super::{Fail, bump, count, json_at, opt_json_at, to_json, uuid_at, uuid_key, version_row};
 use crate::tenancy::tenant_key;
 
 /// The built-in system rule (A §7.3): every `system` event at `warn` or above becomes an
@@ -256,14 +257,22 @@ fn selected_lists(body: &RuleBody) -> Vec<ListId> {
 
 /// The tenant's config compile reads in the save transaction. Connector sources are U09's rows,
 /// which the API's compile checks (U21a); a reference to one that is deleted meanwhile only
-/// matches nothing. A destination's inherited quiet behaviour stays `None` until
-/// `QuietSchedule` carries its behaviour (U23). The instance-wide `any` cap is the operator's
-/// setting, which the API checks; plan limits are checked here.
+/// matches nothing. A destination's inherited quiet behaviour is that of its own schedule, else
+/// of the tenant's default one (A §7.7). The instance-wide `any` cap is the operator's setting,
+/// which the API checks; plan limits are checked here.
 struct SaveRefs {
-    destinations: Vec<(DestinationId, DestinationClass, AllowedMentions)>,
+    destinations: Vec<SaveDestination>,
     lists: Vec<(ListId, ListKind)>,
     auto_route: Vec<DestinationId>,
     any: AnyRules,
+}
+
+/// What compile reads of one destination in the save transaction.
+struct SaveDestination {
+    id: DestinationId,
+    class: DestinationClass,
+    mentions: AllowedMentions,
+    inherited_quiet: Option<QuietBehaviour>,
 }
 
 impl SaveRefs {
@@ -272,8 +281,13 @@ impl SaveRefs {
         let mut destinations = Vec::new();
         let mut auto_route = Vec::new();
         let mut rows = tx.prepare(
-            "SELECT id, class, mentions_json, auto_route FROM destinations WHERE tenant_id = ?1
-             ORDER BY created_at, id",
+            "SELECT d.id, d.class, d.mentions_json, d.auto_route, s.schedule_json
+             FROM destinations d
+             LEFT JOIN schedules s ON s.tenant_id = d.tenant_id
+                 AND s.id = coalesce(d.quiet_schedule_id,
+                     (SELECT default_quiet_schedule_id FROM tenants WHERE id = d.tenant_id))
+             WHERE d.tenant_id = ?1
+             ORDER BY d.created_at, d.id",
         )?;
         let mut found = rows.query([tenant_key(tenant)])?;
         while let Some(row) = found.next()? {
@@ -281,7 +295,13 @@ impl SaveRefs {
             if row.get::<_, bool>(3)? {
                 auto_route.push(id);
             }
-            destinations.push((id, class_at(row, 1)?, json_at(row, 2)?));
+            let quiet: Option<QuietSchedule> = opt_json_at(row, 4)?;
+            destinations.push(SaveDestination {
+                id,
+                class: class_at(row, 1)?,
+                mentions: json_at(row, 2)?,
+                inherited_quiet: quiet.map(|schedule| schedule.behaviour()),
+            });
         }
         let mut rows = tx.prepare("SELECT id, kind FROM lists WHERE tenant_id = ?1")?;
         let lists = rows
@@ -313,12 +333,12 @@ impl RefResolver for SaveRefs {
     fn destination(&self, id: DestinationId) -> Option<DestinationRef<'_>> {
         self.destinations
             .iter()
-            .find(|(candidate, _, _)| *candidate == id)
-            .map(|(_, class, mentions)| DestinationRef {
-                class: *class,
-                mention_roles: mentions.roles(),
-                mention_users: mentions.users(),
-                inherited_quiet: None,
+            .find(|destination| destination.id == id)
+            .map(|destination| DestinationRef {
+                class: destination.class,
+                mention_roles: destination.mentions.roles(),
+                mention_users: destination.mentions.users(),
+                inherited_quiet: destination.inherited_quiet,
             })
     }
 

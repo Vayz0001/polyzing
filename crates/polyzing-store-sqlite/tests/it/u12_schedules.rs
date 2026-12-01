@@ -3,7 +3,8 @@
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{DestinationId, ScheduleId, TenantId};
-use polyzing_core::schedule::QuietSchedule;
+use polyzing_core::schedule::{QuietBehaviour, QuietSchedule};
+use polyzing_core::severity::Severity;
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{
     DestinationStore, NewSchedule, ScheduleStore, TenantSettings, TenantSettingsPatch,
@@ -18,7 +19,8 @@ use crate::u12_rules::{NOW, at, open, other_tenant};
 fn schedule(name: &str) -> NewSchedule {
     NewSchedule {
         name: name.parse().unwrap(),
-        schedule: QuietSchedule {},
+        schedule: QuietSchedule::new("UTC", Vec::new(), QuietBehaviour::Skip, Severity::Critical)
+            .unwrap(),
     }
 }
 
