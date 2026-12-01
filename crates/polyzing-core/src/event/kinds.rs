@@ -347,6 +347,9 @@ pub enum SystemKind {
     Flood,
     /// A tenant reached a plan or instance limit.
     LimitReached,
+    /// The installed version of a rule lost a route at activation: its destination was deleted
+    /// or no longer accepts the route. Raised once per rule version and destination.
+    RuleRouteDropped,
 }
 
 impl SystemKind {
@@ -361,6 +364,7 @@ impl SystemKind {
             Self::DeliveriesExpired => "system.deliveries_expired",
             Self::Flood => "system.flood",
             Self::LimitReached => "system.limit_reached",
+            Self::RuleRouteDropped => "system.rule_route_dropped",
         }
     }
 }

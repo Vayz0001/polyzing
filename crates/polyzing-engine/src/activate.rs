@@ -29,12 +29,15 @@
 //! A stored rule that no longer compiles only because of some of its routes (U12 does not re-check
 //! rules when a destination is deleted or changes class) is installed without those routes; one
 //! that fails anywhere else is left out. Both are logged as warnings, and one bad rule never
-//! stops the others.
+//! stops the others. Installing a set also raises one `system.rule_route_dropped` per installed
+//! rule version and destination it left a route out for, unless one is stored already; a
+//! described older version never raises one.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::try_join_all;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationClass, DestinationKind};
 use polyzing_core::entitlements::{Cap, Limits};
@@ -56,13 +59,16 @@ use polyzing_core::rules::policy::{DestinationPolicy, PolicySnapshot};
 use polyzing_core::seams::Activation;
 use polyzing_core::severity::Severity;
 use polyzing_store::error::StoreError;
-use polyzing_store::rules::{ConfigSnapshot, RuleStateRow, StoredDestination, StoredList};
+use polyzing_store::rules::{
+    ConfigSnapshot, RuleStateRow, StoredDestination, StoredList, StoredRule,
+};
 use tokio::task::{Id, JoinSet};
 use tracing::{error, warn};
 
 use crate::batch::{Core, Item};
 use crate::dedup::SignalKey;
 use crate::engine::{EngineError, EngineStore, Reply};
+use crate::system::{DropReason, DroppedRoute};
 
 /// How long an activation request waits for its revision (A §6.3).
 pub(crate) const ACTIVATION_WAIT: Duration = Duration::from_secs(2);
@@ -178,6 +184,8 @@ pub(crate) struct Compiled {
     limits: Limits,
     /// Stored versions of the tenant's rules not described before, of any status.
     described: Vec<((RuleId, RuleVersion), VersionInfo)>,
+    /// The routes the set's rule versions lost, without those already raised.
+    dropped: Vec<DroppedRoute>,
 }
 
 /// A finished compile: the tenant and its set, or why there is none.
@@ -224,7 +232,28 @@ async fn prepare_tenant<S: EngineStore>(
         .map(|rule| (rule.id, rule.generation))
         .collect();
     compiled.state = store.load_rule_state(tenant, &generations).await?;
+    compiled.dropped = unraised(store, tenant, std::mem::take(&mut compiled.dropped)).await?;
     Ok(compiled)
+}
+
+/// The routes of `dropped` whose `system.rule_route_dropped` is not stored yet.
+async fn unraised<S: EngineStore>(
+    store: &S,
+    tenant: TenantId,
+    dropped: Vec<DroppedRoute>,
+) -> Result<Vec<DroppedRoute>, StoreError> {
+    let stored = try_join_all(
+        dropped
+            .iter()
+            .map(|route| store.event(tenant, route.event_id())),
+    )
+    .await?;
+    Ok(dropped
+        .into_iter()
+        .zip(stored)
+        .filter(|(_, stored)| stored.is_none())
+        .map(|(route, _)| route)
+        .collect())
 }
 
 /// The newest [`RECENT_VERSIONS`] stored versions, not in `known`, of each of the tenant's rules
@@ -281,17 +310,19 @@ fn build(
     let mut rules = Vec::with_capacity(snapshot.rules.len());
     let mut versions = Vec::with_capacity(snapshot.rules.len());
     let mut system_rule = None;
+    let mut dropped = Vec::new();
     for stored in &snapshot.rules {
         let mode = match stored.status {
             RuleStatus::Active => RuleMode::Active,
             RuleStatus::Shadow => RuleMode::Shadow,
             RuleStatus::Paused | RuleStatus::Suspended => continue,
         };
-        let Some(mut rule) =
+        let Some((mut rule, failed)) =
             compile_stored(stored.id, &stored.current.body, &refs, &compile_limits)
         else {
             continue;
         };
+        dropped.extend(dropped_routes(stored, &failed, &snapshot.destinations));
         if stored.built_in {
             system_rule = Some(stored.id);
             // The built-in rule routes nowhere itself: system alerts go to the ops destination
@@ -326,7 +357,8 @@ fn build(
     let described = undescribed
         .iter()
         .map(|(rule, version, body)| {
-            let compiled = compile_stored(*rule, body, &refs, &compile_limits);
+            let compiled =
+                compile_stored(*rule, body, &refs, &compile_limits).map(|(rule, _)| rule);
             let info = VersionInfo {
                 kind: body.trigger.kind,
                 labels: compiled
@@ -361,20 +393,55 @@ fn build(
         state: Vec::new(),
         limits,
         described,
+        dropped,
     }))
 }
 
-/// Compiles one stored rule body. A body that no longer compiles only because of some of its
-/// routes (a destination deleted, or switched to a class those routes do not suit) is installed
-/// without them; one that fails anywhere else is left out.
+/// The routes at `failed` of a stored rule's current version, one per destination, with why each
+/// was left out.
+fn dropped_routes(
+    stored: &StoredRule,
+    failed: &HashSet<usize>,
+    destinations: &[StoredDestination],
+) -> Vec<DroppedRoute> {
+    let routes = stored.current.body.routes.as_deref().unwrap_or_default();
+    let lost: BTreeMap<DestinationId, DropReason> = failed
+        .iter()
+        .filter_map(|index| routes.get(*index))
+        .map(|route| {
+            let exists = destinations
+                .iter()
+                .any(|destination| destination.id == route.destination);
+            let reason = if exists {
+                DropReason::DestinationUnusable
+            } else {
+                DropReason::DestinationDeleted
+            };
+            (route.destination, reason)
+        })
+        .collect();
+    lost.into_iter()
+        .map(|(destination, reason)| DroppedRoute {
+            rule: stored.id,
+            version: stored.current.version,
+            destination,
+            reason,
+        })
+        .collect()
+}
+
+/// Compiles one stored rule body, with the indices of the routes it left out. A body that no
+/// longer compiles only because of some of its routes (a destination deleted, or switched to a
+/// class those routes do not suit) is compiled without them; one that fails anywhere else is
+/// left out.
 fn compile_stored(
     id: RuleId,
     body: &RuleBody,
     refs: &SnapshotRefs<'_>,
     limits: &Limits,
-) -> Option<CompiledRule> {
+) -> Option<(CompiledRule, HashSet<usize>)> {
     let errors = match compile(body, refs, limits) {
-        Ok(rule) => return Some(rule),
+        Ok(rule) => return Some((rule, HashSet::new())),
         Err(errors) => errors,
     };
     let failed: Option<HashSet<usize>> = errors
@@ -406,6 +473,7 @@ fn compile_stored(
             warn!(rule = %id, ?errors, "a stored rule no longer compiles; it is left out");
         })
         .ok()
+        .map(|rule| (rule, failed))
 }
 
 /// The index of the route a compile error's JSON pointer is inside, as in `/routes/2/delivery`.
@@ -655,9 +723,10 @@ impl<S: EngineStore> Core<S> {
             Err(error) => Err(error),
         };
         match installed {
-            Ok(()) => {
+            Ok(dropped) => {
                 self.activations.retries.remove(&tenant);
                 self.retire_superseded(tenant).await?;
+                self.raise_dropped_routes(tenant, &dropped).await?;
             }
             Err(StoreError::NotFound) => {
                 // The tenant is gone: nothing of it runs any more, and nothing is tried again.
@@ -730,12 +799,16 @@ impl<S: EngineStore> Core<S> {
 
     /// Installs `compiled` if its revision is newer than the installed one: records first
     /// activation times, then keeps the rule state of generations that stay, restores the stored
-    /// state of generations new to the tenant and drops the rest.
+    /// state of generations new to the tenant and drops the rest. Returns the routes the installed
+    /// set lost that are still to raise; none when it was not installed.
     ///
     /// # Errors
     ///
     /// The store's error when first activation times could not be recorded; nothing changed.
-    pub(crate) async fn install_compiled(&mut self, compiled: Compiled) -> Result<(), StoreError> {
+    pub(crate) async fn install_compiled(
+        &mut self,
+        compiled: Compiled,
+    ) -> Result<Vec<DroppedRoute>, StoreError> {
         let Compiled {
             tenant,
             set,
@@ -745,6 +818,7 @@ impl<S: EngineStore> Core<S> {
             state,
             limits,
             described,
+            dropped,
         } = compiled;
         // Installed versions, the old and the new set's, are never dropped from the descriptions.
         let installed: HashSet<(RuleId, RuleVersion)> = self
@@ -763,7 +837,7 @@ impl<S: EngineStore> Core<S> {
             .active_revision(tenant)
             .is_some_and(|active| active >= set.revision())
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // First activation times are stored before anything runs on them (A §3.3).
         let now = self.clock.now();
@@ -825,7 +899,7 @@ impl<S: EngineStore> Core<S> {
             },
         );
         self.publish_interest();
-        Ok(())
+        Ok(dropped)
     }
 
     /// The earliest time an activation stops waiting or a failed one is tried again.

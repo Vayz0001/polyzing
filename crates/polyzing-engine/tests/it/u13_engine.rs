@@ -1612,6 +1612,8 @@ struct Faults {
     commits: Mutex<VecDeque<Fault>>,
     /// Whether recording first activations answers a full writer queue.
     activation_saturated: AtomicBool,
+    /// Whether `event` answers that no event has the id, as a read racing a commit would.
+    events_hidden: AtomicBool,
     /// How many times each counted store method was called, and a wake-up for each call.
     calls: Mutex<std::collections::HashMap<&'static str, usize>>,
     called: tokio::sync::Notify,
@@ -1690,6 +1692,10 @@ impl Faulty {
         let gate = Arc::new(tokio::sync::Notify::new());
         *self.faults.open_signals.lock().unwrap() = Some(Arc::clone(&gate));
         gate
+    }
+
+    fn hide_events(&self, hidden: bool) {
+        self.faults.events_hidden.store(hidden, Ordering::SeqCst);
     }
 
     fn saturate_activations(&self, saturated: bool) {
@@ -1828,6 +1834,9 @@ impl EventStore for Faulty {
     }
 
     async fn event(&self, tenant: TenantId, id: EventId) -> StoreResult<Option<StoredEvent>> {
+        if self.faults.events_hidden.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         self.inner.event(tenant, id).await
     }
 
@@ -2958,5 +2967,292 @@ async fn a_flood_window_leaves_out_sends_routed_as_machine_though_saved_as_human
     // The restart activates the Human class; the Machine sends before it never counted.
     let running = world.start();
     assert!(!last_flood_digested(&world, &running, rule, 1).await);
+    running.stop().await;
+}
+
+/// The tenant's `system.rule_route_dropped` events, oldest first.
+#[cfg(test)]
+async fn dropped_routes(world: &World) -> Vec<StoredEvent> {
+    let limit = NonZeroU32::new(1_000).unwrap();
+    let to = world.now().saturating_add(Duration::from_secs(3_600));
+    world
+        .store
+        .events_between(world.tenant, UtcMillis::UNIX_EPOCH, to, limit)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == SystemKind::RuleRouteDropped.as_str())
+        .collect()
+}
+
+/// Makes `ops` the tenant's ops destination, activates, and returns the built-in system rule.
+#[cfg(test)]
+async fn ops_destination(world: &World, running: &Running, ops: DestinationId) -> RuleId {
+    let patch = TenantSettingsPatch {
+        ops_destination: Some(Some(ops)),
+        ..TenantSettingsPatch::default()
+    };
+    let revision = world
+        .store
+        .update_tenant_settings(world.tenant, &patch, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+    world
+        .store
+        .ensure_system_rule(world.tenant, world.now())
+        .await
+        .unwrap()
+}
+
+/// A connector rule of `world`'s source routed to `destinations`.
+fn routed_to(world: &World, destinations: &[DestinationId]) -> Value {
+    let routes: Vec<Value> = destinations
+        .iter()
+        .map(|destination| json!({"destination": destination.to_string()}))
+        .collect();
+    connector_rule(world.source, every_time(), Value::Array(routes))
+}
+
+/// Deletes `destination` and activates the revision that deleted it.
+#[cfg(test)]
+async fn delete_and_activate(world: &World, running: &Running, destination: DestinationId) {
+    let revision = world
+        .store
+        .delete_destination(world.tenant, destination, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+}
+
+#[tokio::test]
+async fn deleting_a_routed_destination_raises_one_rule_route_dropped_warning_to_the_ops_destination()
+ {
+    let world = World::new().await;
+    let running = world.start();
+    let ops = world.destination(DestinationKind::Webhook, "ops").await;
+    let system_rule = ops_destination(&world, &running, ops).await;
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    let kept = world.destination(DestinationKind::Webhook, "kept").await;
+    let (rule, revision) = world.rule(routed_to(&world, &[doomed, kept])).await;
+    running.activate(world.tenant, revision).await;
+    assert!(dropped_routes(&world).await.is_empty());
+
+    delete_and_activate(&world, &running, doomed).await;
+
+    let raised = dropped_routes(&world).await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    let event = raised.first().unwrap();
+    assert_eq!(event.severity, Severity::Warn);
+    assert_eq!(
+        event.payload["payload"]["kind"],
+        json!("system.rule_route_dropped")
+    );
+    assert_eq!(event.payload["payload"]["severity"], json!("warn"));
+    assert_eq!(
+        event.payload["payload"]["details"],
+        json!({
+            "destination_id": doomed.to_string(),
+            "reason": "destination_deleted",
+            "rule_id": rule.to_string(),
+            "rule_version": 1,
+        })
+    );
+    let alert = world
+        .detail(alert_id(world.tenant, system_rule, &event.fact_key))
+        .await
+        .unwrap();
+    assert_eq!(alert.summary.severity, Severity::Warn);
+    let deliveries: Vec<_> = alert
+        .deliveries
+        .iter()
+        .map(|row| (row.destination, row.status))
+        .collect();
+    assert_eq!(deliveries, vec![(ops, DeliveryStatus::Pending)]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_destination_that_no_longer_suits_a_route_raises_destination_unusable() {
+    let world = World::new().await;
+    let running = world.start();
+    let digest = world
+        .destination(DestinationKind::DiscordWebhook, "digest")
+        .await;
+    let routes = json!([{"destination": digest.to_string(), "delivery": {"mode": "digest"}}]);
+    let (rule, revision) = world
+        .rule(connector_rule(world.source, every_time(), routes))
+        .await;
+    running.activate(world.tenant, revision).await;
+
+    // A Machine destination takes no digest route; U12 does not re-check the rule.
+    let to_machine = DestinationPatch {
+        class: Some(DestinationClass::Machine),
+        ..DestinationPatch::default()
+    };
+    let revision = world
+        .store
+        .update_destination(world.tenant, digest, &to_machine, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+
+    let raised = dropped_routes(&world).await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(
+        raised.first().unwrap().payload["payload"]["details"],
+        json!({
+            "destination_id": digest.to_string(),
+            "reason": "destination_unusable",
+            "rule_id": rule.to_string(),
+            "rule_version": 1,
+        })
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_dropped_route_is_raised_once_across_later_activations_and_a_restart() {
+    let world = World::new().await;
+    let running = world.start();
+    let ops = world.destination(DestinationKind::Webhook, "ops").await;
+    ops_destination(&world, &running, ops).await;
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    let kept = world.destination(DestinationKind::Webhook, "kept").await;
+    let (_, revision) = world.rule(routed_to(&world, &[doomed, kept])).await;
+    running.activate(world.tenant, revision).await;
+    delete_and_activate(&world, &running, doomed).await;
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+    let alerts = world.alert_count().await;
+
+    // Another save activates the same rule version again.
+    let (_, revision) = world.rule(routed_to(&world, &[kept])).await;
+    running.activate(world.tenant, revision).await;
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+
+    running.stop().await;
+    let running = world.start();
+    world.flush(&running.handle).await;
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+    assert_eq!(world.alert_count().await, alerts);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_dropped_route_is_raised_once_across_a_failed_activation_and_its_retry() {
+    let world = World::new().await;
+    let store = world.faulty();
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    world.rule(routed_to(&world, &[doomed])).await;
+    let running = world.start_on(store.clone());
+    running.activate(world.tenant, ConfigRevision::new(0)).await;
+    world
+        .store
+        .delete_destination(world.tenant, doomed, world.now())
+        .await
+        .unwrap();
+    // A new rule's first activation cannot be recorded, so the set without the route waits.
+    let (_, revision) = world.rule(routed_to(&world, &[])).await;
+    store.saturate_activations(true);
+    let waiting = tokio::spawn({
+        let (handle, tenant) = (running.handle.clone(), world.tenant);
+        async move { handle.activate(tenant, revision).await }
+    });
+    // Startup recorded the first rule; the second attempt is the new set's, refused.
+    store.activation_attempts(2).await;
+    timeout(PATIENCE, world.clock.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    assert!(
+        dropped_routes(&world).await.is_empty(),
+        "a set that was not installed raises nothing"
+    );
+
+    store.saturate_activations(false);
+    world.clock.advance(Duration::from_secs(1));
+    let answer = timeout(PATIENCE, waiting).await.unwrap().unwrap();
+    assert!(matches!(answer, Ok(Activation::Active(_))), "{answer:?}");
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+
+    let (_, revision) = world.rule(routed_to(&world, &[])).await;
+    running.activate(world.tenant, revision).await;
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_rule_whose_routes_are_all_valid_raises_no_rule_route_dropped() {
+    let world = World::new().await;
+    let running = world.start();
+    let unused = world.destination(DestinationKind::Webhook, "unused").await;
+    let kept = world.destination(DestinationKind::Webhook, "kept").await;
+    let (_, revision) = world.rule(routed_to(&world, &[kept])).await;
+    running.activate(world.tenant, revision).await;
+    delete_and_activate(&world, &running, unused).await;
+    assert!(dropped_routes(&world).await.is_empty());
+
+    running.stop().await;
+    let running = world.start();
+    world.flush(&running.handle).await;
+    assert!(dropped_routes(&world).await.is_empty());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_historical_version_that_lost_a_route_raises_no_rule_route_dropped() {
+    let world = World::new().await;
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    let kept = world.destination(DestinationKind::Webhook, "kept").await;
+    let (rule, _) = world.rule(routed_to(&world, &[doomed, kept])).await;
+    let current: RuleBody = serde_json::from_value(routed_to(&world, &[kept])).unwrap();
+    world
+        .store
+        .save_rule(
+            world.tenant,
+            rule,
+            &current,
+            &Limits::default(),
+            world.now(),
+        )
+        .await
+        .unwrap();
+    world
+        .store
+        .delete_destination(world.tenant, doomed, world.now())
+        .await
+        .unwrap();
+
+    // Startup describes version 1 too, which no longer compiles with its route to `doomed`.
+    let running = world.start();
+    world.flush(&running.handle).await;
+    let versions = world.store.rule_versions(world.tenant, rule).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert!(dropped_routes(&world).await.is_empty());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_dropped_route_raised_again_past_the_stored_check_is_a_duplicate_the_store_refuses() {
+    let world = World::new().await;
+    let store = world.faulty();
+    let running = world.start_on(store.clone());
+    let ops = world.destination(DestinationKind::Webhook, "ops").await;
+    ops_destination(&world, &running, ops).await;
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    let (_, revision) = world.rule(routed_to(&world, &[doomed])).await;
+    running.activate(world.tenant, revision).await;
+    delete_and_activate(&world, &running, doomed).await;
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+    let alerts = world.alert_count().await;
+
+    // An activation whose check cannot see the stored warning raises it again: its stable fact
+    // key makes the commit refuse it, and the engine leaves it out and carries on.
+    store.hide_events(true);
+    let (_, revision) = world.rule(routed_to(&world, &[])).await;
+    running.activate(world.tenant, revision).await;
+    store.hide_events(false);
+    world.flush(&running.handle).await;
+    assert_eq!(dropped_routes(&world).await.len(), 1);
+    assert_eq!(world.alert_count().await, alerts);
     running.stop().await;
 }
