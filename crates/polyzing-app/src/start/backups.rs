@@ -2,10 +2,12 @@
 //! `POLYZING_BACKUP_KEEP` (A §10.5); and the backup steps `polyzing backup` and
 //! `polyzing migrate` share with it.
 //!
-//! Every backup goes to `data_dir/backups/polyzing-<UTC time>.db` (directory mode 0700), so the
-//! names sort by time, through the store's maintenance thread: a read transaction, so the writer
-//! keeps committing, after the free-space check (the host's `df`). After each daily backup the
-//! oldest backups past `POLYZING_BACKUP_KEEP` are deleted, whichever command wrote them; nothing
+//! Every backup goes to `data_dir/backups/polyzing-<UTC time>.db` (directory mode 0700, file mode
+//! 0600), so the names sort by time, through a maintenance connection: a read transaction, so the
+//! writer keeps committing, after the free-space check (the host's `df`). `serve` also writes
+//! one before it applies pending migrations ([`before_migrating`]). After each daily backup the
+//! oldest backups past `POLYZING_BACKUP_KEEP` are deleted, whichever command wrote them, except
+//! any dated after the clock; partial copies a crash left are deleted at a later backup; nothing
 //! else in the directory is touched. A failed backup is logged and the next day's runs as usual:
 //! it never stops the app.
 //!
@@ -16,17 +18,21 @@
 //!
 //! Frozen by U00b3: the signature of `start` and `BUILT`.
 
-use std::fs::DirBuilder;
+use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::seams::StopSignal;
 use polyzing_core::time::{TimeError, format_rfc3339};
-use polyzing_store_sqlite::maintenance::{Backup, BackupError, Maintenance};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store_sqlite::maintenance::{Backup, BackupError, DfFreeSpace, Maintenance};
+use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
+use polyzing_store_sqlite::read_pool::EngineReader;
 
 use super::{Component, ComponentName, StartCtx, StartError, Task};
 use crate::config::backup::{BackupConfig, TimeOfDay};
@@ -83,8 +89,12 @@ fn is_backup_name(name: &str) -> bool {
         })
 }
 
-/// Writes a backup of the database `maintenance` serves to `dir` (created, mode 0700), named
-/// for `at`.
+/// Writes a backup of the database `maintenance` serves to `dir`, named for `at`.
+///
+/// `dir` is created if needed and kept at mode 0700, and the backup is made mode 0600 once
+/// written: SQLite writes the copy with the process's default mode. Partial copies left in `dir`
+/// by a crash, dated more than [`STALE_PARTIAL_AGE`] before `at`, are deleted first; a newer one
+/// may belong to a backup still under way.
 ///
 /// # Errors
 ///
@@ -95,19 +105,66 @@ pub async fn take(
     dir: &Path,
     at: UtcMillis,
 ) -> Result<Backup, BackupError> {
-    let made = dir.to_owned();
-    blocking(move || DirBuilder::new().recursive(true).mode(0o700).create(made)).await?;
     let name = file_name(at).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    maintenance.backup(&dir.join(name)).await
+    let stale_before = file_name(at.saturating_sub(STALE_PARTIAL_AGE))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let prepared = dir.to_owned();
+    blocking(move || {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&prepared)?;
+        std::fs::set_permissions(&prepared, Permissions::from_mode(0o700))?;
+        remove_stale_partials(&prepared, &stale_before)
+    })
+    .await?;
+    let backup = maintenance.backup(&dir.join(name)).await?;
+    let written = backup.path.clone();
+    blocking(move || std::fs::set_permissions(written, Permissions::from_mode(0o600))).await?;
+    Ok(backup)
 }
 
-/// Deletes the oldest backups in `dir` past the newest `keep` and returns their paths. Other
-/// files, partial copies included, are left alone.
+/// How old a partial copy must be before a later backup deletes it: no backup takes this long.
+pub const STALE_PARTIAL_AGE: Duration = Duration::from_secs(3_600);
+
+/// The suffix of a copy still being written, as the maintenance thread names it.
+const PARTIAL_SUFFIX: &str = ".partial";
+
+/// Deletes the partial copies in `dir` of backups named before `before`. Blocking.
+fn remove_stale_partials(dir: &Path, before: &str) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(backup) = name.strip_suffix(PARTIAL_SUFFIX) else {
+            continue;
+        };
+        if is_backup_name(backup) && backup < before && entry.file_type()?.is_file() {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    tracing::info!(path = %entry.path().display(), "backups: deleted a partial copy a crash left")
+                }
+                // Another backup's cleanup got to it first.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the oldest backups in `dir` past the newest `keep` and returns their paths.
+/// Backups dated after `now` (written before the host clock stepped back) are neither counted
+/// nor deleted, so the backup just written is never the one pruned. Other files, partial copies
+/// included, are left alone.
 ///
 /// # Errors
 ///
 /// Any error listing the directory or deleting a file; deletions already made stay made.
-pub async fn prune(dir: &Path, keep: NonZeroU32) -> io::Result<Vec<PathBuf>> {
+pub async fn prune(dir: &Path, keep: NonZeroU32, now: UtcMillis) -> io::Result<Vec<PathBuf>> {
+    let latest =
+        file_name(now).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let dir = dir.to_owned();
     blocking(move || {
         let mut names = Vec::new();
@@ -115,6 +172,7 @@ pub async fn prune(dir: &Path, keep: NonZeroU32) -> io::Result<Vec<PathBuf>> {
             let entry = entry?;
             if let Ok(name) = entry.file_name().into_string()
                 && is_backup_name(&name)
+                && name <= latest
                 && entry.file_type()?.is_file()
             {
                 names.push(name);
@@ -129,6 +187,80 @@ pub async fn prune(dir: &Path, keep: NonZeroU32) -> io::Result<Vec<PathBuf>> {
             .collect()
     })
     .await
+}
+
+/// Writes one backup of the database at `database`, which must exist, to `data_dir/backups`,
+/// named for `at`, through a maintenance connection of its own: `polyzing backup`,
+/// `polyzing migrate` and `serve` before migrating. A read transaction, so it runs beside a
+/// writer.
+///
+/// # Errors
+///
+/// [`BackupError`]: the database cannot be opened, too little space, or the copy failed.
+pub async fn write(data_dir: &Path, database: &Path, at: UtcMillis) -> Result<Backup, BackupError> {
+    let opened = database.to_owned();
+    let maintenance = tokio::task::spawn_blocking(move || {
+        Maintenance::spawn(&opened, Arc::new(DfFreeSpace::default()))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let written = take(&maintenance, &backups_dir(data_dir), at).await;
+    maintenance.close().await;
+    written
+}
+
+/// When the database at `database` exists and has pending migrations, writes a backup of it
+/// (as [`write`]) and returns it; `None` when there is nothing to migrate (A §10.3).
+///
+/// # Errors
+///
+/// [`BackupError`] when the pending migrations cannot be read or the backup fails.
+pub async fn before_migrating(
+    data_dir: &Path,
+    database: &Path,
+    at: UtcMillis,
+) -> Result<Option<Backup>, BackupError> {
+    if !exists(database).await? || pending(database).await?.is_empty() {
+        return Ok(None);
+    }
+    write(data_dir, database, at).await.map(Some)
+}
+
+/// The written migrations the database at `database` has not applied, in order; every written
+/// one when there is no database yet. Zero-byte stubs are never pending. Reads only.
+///
+/// # Errors
+///
+/// [`StoreError::Backend`] when the database cannot be read, its history does not match this
+/// build, or it is not in WAL.
+pub async fn pending(database: &Path) -> StoreResult<Vec<&'static Migration>> {
+    if !exists(database)
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))?
+    {
+        return Ok(MIGRATIONS
+            .iter()
+            .filter(|migration| !migration.is_stub())
+            .collect());
+    }
+    let opened = database.to_owned();
+    let reader = tokio::task::spawn_blocking(move || EngineReader::open(&opened))
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))??;
+    reader
+        .with(|tx| Ok(migrate::pending(tx, MIGRATIONS)))
+        .await?
+        .map_err(|error| StoreError::Backend(error.into()))
+}
+
+/// Whether anything is at `path`, found out on a blocking thread.
+///
+/// # Errors
+///
+/// Any error but `NotFound` finding out.
+pub async fn exists(path: &Path) -> io::Result<bool> {
+    let path = path.to_owned();
+    blocking(move || path.try_exists()).await
 }
 
 /// Runs blocking file I/O on a blocking thread.
@@ -221,7 +353,8 @@ impl Daily {
 
     /// One backup, then the pruning after it. Failures are logged.
     async fn once(&self) {
-        match take(&self.maintenance, &self.dir, self.clock.now()).await {
+        let at = self.clock.now();
+        match take(&self.maintenance, &self.dir, at).await {
             Ok(backup) => tracing::info!(
                 path = %backup.path.display(),
                 bytes = backup.bytes,
@@ -232,7 +365,7 @@ impl Daily {
                 return;
             }
         }
-        match prune(&self.dir, self.cfg.keep).await {
+        match prune(&self.dir, self.cfg.keep, at).await {
             Ok(removed) => {
                 for path in removed {
                     tracing::info!(path = %path.display(), "backups: deleted an old backup");
@@ -387,6 +520,60 @@ mod tests {
         assert_eq!(wait_for(&dir, &next).await, next);
         trigger.stop();
         task.await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn backups_are_private_old_partials_go_and_future_dated_ones_are_ignored() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let data = TempDir::new().unwrap();
+        let now = at("2026-12-01T03:30:00Z");
+        let clock = Arc::new(ManualClock::new(now));
+        let store = SqliteStore::open(&data.path().join("polyzing.db"), clock)
+            .await
+            .unwrap();
+        let dir = backups_dir(data.path());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A crash left the first partial copy a day ago; the second may be another backup's,
+        // still being written.
+        let stale_partial = "polyzing-20261130T033000.000Z.db.partial";
+        let fresh_partial = "polyzing-20261201T032900.000Z.db.partial";
+        // Written before the host clock stepped back a year.
+        let future = "polyzing-20271201T033000.000Z.db";
+        let oldest = "polyzing-20261129T033000.000Z.db";
+        let older = "polyzing-20261130T033000.000Z.db";
+        for name in [stale_partial, fresh_partial, future, oldest, older] {
+            std::fs::write(dir.join(name), b"old").unwrap();
+        }
+        let backup = take(store.maintenance(), &dir, now).await.unwrap();
+        assert_eq!(backup.path, dir.join("polyzing-20261201T033000.000Z.db"));
+        assert_eq!(mode(&backup.path), 0o600, "a backup is private");
+        assert_eq!(mode(&dir), 0o700, "the backups directory is private");
+        assert!(
+            !dir.join(stale_partial).exists(),
+            "an old partial copy is cleaned up"
+        );
+        assert!(
+            dir.join(fresh_partial).exists(),
+            "a recent partial copy is left alone"
+        );
+        let keep = NonZeroU32::new(2).unwrap();
+        let removed = prune(&dir, keep, now).await.unwrap();
+        assert_eq!(removed, [dir.join(oldest)]);
+        assert!(backup.path.exists(), "the fresh backup is kept");
+        assert!(dir.join(older).exists());
+        assert!(
+            dir.join(future).exists(),
+            "a future-dated backup is not counted or deleted"
+        );
         store.close().await.unwrap();
     }
 

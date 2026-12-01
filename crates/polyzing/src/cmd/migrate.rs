@@ -14,13 +14,12 @@ use std::sync::Arc;
 
 use polyzing_app::config::{Config, Env};
 use polyzing_app::lock::{InstanceLock, LockError};
-use polyzing_core::clock::SystemClock;
-use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
-use polyzing_store_sqlite::read_pool::EngineReader;
+use polyzing_app::start::backups::{exists, pending, write};
+use polyzing_core::clock::{Clock as _, SystemClock};
+use polyzing_store_sqlite::migrate::Migration;
 use polyzing_store_sqlite::store::SqliteStore;
 
-use super::backup::{announce, exists, write};
+use super::backup::announce;
 use super::config::{load, report, say};
 use crate::cli::{Exit, MigrateMode};
 
@@ -75,7 +74,7 @@ async fn apply(cfg: &Config) -> Exit {
             return Exit::Failure;
         }
     };
-    match write(&cfg.core).await {
+    match write(&cfg.core.data_dir, &database, SystemClock.now()).await {
         Ok(backup) => {
             if announce(&cfg.core, &backup) != Exit::Success {
                 return Exit::Failure;
@@ -117,33 +116,6 @@ fn listed(pending: &[&Migration]) -> String {
     text
 }
 
-/// The written migrations the database at `database` has not applied, in order; every written
-/// one when there is no database yet. Zero-byte stubs are never pending. Reads only.
-///
-/// # Errors
-///
-/// [`StoreError::Backend`] when the database cannot be read, its history does not match this
-/// build, or it is not in WAL.
-pub(crate) async fn pending(database: &Path) -> StoreResult<Vec<&'static Migration>> {
-    if !exists(database)
-        .await
-        .map_err(|error| StoreError::Backend(error.into()))?
-    {
-        return Ok(MIGRATIONS
-            .iter()
-            .filter(|migration| !migration.is_stub())
-            .collect());
-    }
-    let database = database.to_owned();
-    let reader = tokio::task::spawn_blocking(move || EngineReader::open(&database))
-        .await
-        .map_err(|error| StoreError::Backend(error.into()))??;
-    reader
-        .with(|tx| Ok(migrate::pending(tx, MIGRATIONS)))
-        .await?
-        .map_err(|error| StoreError::Backend(error.into()))
-}
-
 /// Takes the instance lock of `data_dir` without waiting.
 ///
 /// # Errors
@@ -169,6 +141,8 @@ pub(crate) fn held(error: &LockError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use polyzing_store_sqlite::migrate::MIGRATIONS;
+
     use super::*;
 
     #[test]

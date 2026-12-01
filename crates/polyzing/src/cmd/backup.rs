@@ -8,16 +8,12 @@
 //!
 //! Frozen by U00b3: the signatures below.
 
-use std::io;
-use std::path::Path;
-use std::sync::Arc;
-
 use polyzing_app::config::Env;
 use polyzing_app::config::core::CoreConfig;
 use polyzing_app::keys::master_key_path;
-use polyzing_app::start::backups::{backups_dir, take};
+use polyzing_app::start::backups::{exists, write};
 use polyzing_core::clock::{Clock as _, SystemClock};
-use polyzing_store_sqlite::maintenance::{Backup, BackupError, DfFreeSpace, Maintenance};
+use polyzing_store_sqlite::maintenance::Backup;
 
 use super::config::{load, report, say};
 use crate::cli::Exit;
@@ -42,36 +38,13 @@ pub async fn run(env: Env) -> Exit {
             return Exit::Failure;
         }
     }
-    match write(&cfg.core).await {
+    match write(&cfg.core.data_dir, &database, SystemClock.now()).await {
         Ok(backup) => announce(&cfg.core, &backup),
         Err(error) => {
             report(&format_args!("no backup was written: {error}"));
             Exit::Failure
         }
     }
-}
-
-/// Writes one backup of `core`'s database, which the caller found exists, to
-/// `data_dir/backups`.
-///
-/// # Errors
-///
-/// [`BackupError`]: the database cannot be opened, too little space, or the copy failed.
-pub(crate) async fn write(core: &CoreConfig) -> Result<Backup, BackupError> {
-    let database = core.database_path();
-    let maintenance = tokio::task::spawn_blocking(move || {
-        Maintenance::spawn(&database, Arc::new(DfFreeSpace::default()))
-    })
-    .await
-    .map_err(io::Error::other)??;
-    let written = take(
-        &maintenance,
-        &backups_dir(&core.data_dir),
-        SystemClock.now(),
-    )
-    .await;
-    maintenance.close().await;
-    written
 }
 
 /// Prints where `backup` is, and that the master key must be kept apart from it.
@@ -84,12 +57,4 @@ pub(crate) fn announce(core: &CoreConfig, backup: &Backup) -> Exit {
         backup.bytes,
         master_key_path(&core.data_dir).display(),
     ))
-}
-
-/// Whether anything is at `path`, found out on a blocking thread.
-pub(crate) async fn exists(path: &Path) -> io::Result<bool> {
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || path.try_exists())
-        .await
-        .map_err(io::Error::other)?
 }

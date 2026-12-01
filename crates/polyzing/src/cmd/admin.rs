@@ -26,6 +26,7 @@ use polyzing_app::config::Env;
 use polyzing_app::config::core::{CoreConfig, DEFAULT_BIND};
 use polyzing_app::keys::{self, KeyOrigin};
 use polyzing_app::run::MIN_PASSWORD_CHARS;
+use polyzing_app::start::backups::{exists, pending};
 use polyzing_core::clock::{Clock as _, SystemClock};
 use polyzing_core::crypto::{PasswordHash, SetupToken};
 use polyzing_store::auth::{AuditActor, UserStore as _};
@@ -36,9 +37,8 @@ use secrecy::SecretString;
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::backup::exists;
 use super::config::{load, report, say};
-use super::migrate::{held, lock, pending};
+use super::migrate::{held, lock};
 use crate::cli::Exit;
 
 /// The longest password read from stdin, in bytes.
