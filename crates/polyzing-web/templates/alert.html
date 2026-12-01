@@ -29,7 +29,7 @@
 </dl>
 
 <h2>Mute</h2>
-<p>Critical alerts still get through a mute.</p>
+<p>{{ spared }} a mute.</p>
 <form method="post" action="/alerts/{{ id }}/mute" hx-post="/alerts/{{ id }}/mute" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
   <input type="hidden" name="subject" value="rule">
   <input type="hidden" name="duration" value="1h">

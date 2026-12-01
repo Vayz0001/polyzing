@@ -24,13 +24,16 @@ use axum::{Json, Router};
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationClass;
 use polyzing_core::entitlements::{Cap, Limits};
-use polyzing_core::ids::{ConfigRevision, DestinationId, ListId, RuleId, SourceId, TenantId};
+use polyzing_core::ids::{
+    ConfigRevision, DestinationId, ListId, RuleId, ScheduleId, SourceId, TenantId,
+};
 use polyzing_core::rules::ast::{ListKind, Route, RuleBody, RuleStatus};
 use polyzing_core::rules::compile::{
     AnyRules, CompiledRule, DestinationRef, RefResolver, RuleError, RuleProblem, compile,
     parse_json,
 };
 use polyzing_core::rules::summary::summary;
+use polyzing_core::schedule::QuietBehaviour;
 use polyzing_core::seams::{Activation, EngineUnavailable, RuleTest};
 use polyzing_core::time::format_rfc3339;
 use polyzing_store::auth::ApiScope;
@@ -327,22 +330,42 @@ async fn checked<S: WebStore>(
 
 /// The tenant's config a rule compiles against in the API. Every lookup is the tenant's own, so
 /// another tenant's id is not found. Unlike the save transaction's resolver, this one checks
-/// connector sources (U09's rows), which the store does not.
+/// connector sources (U09's rows), which the store does not. A destination's inherited quiet
+/// behaviour is resolved as the save resolves it, so a route the save would refuse is a
+/// `/validation` problem at its pointer here.
 struct TenantRefs {
-    destinations: Vec<(DestinationId, DestinationClass, AllowedMentions)>,
+    destinations: Vec<RefDestination>,
     lists: Vec<(ListId, ListKind)>,
     sources: Vec<SourceId>,
     auto_route: Vec<DestinationId>,
 }
 
+/// What compile reads of one destination in the API.
+struct RefDestination {
+    id: DestinationId,
+    class: DestinationClass,
+    mentions: AllowedMentions,
+    /// The behaviour of its schedule, else of the tenant's default one (A §7.7).
+    inherited_quiet: Option<QuietBehaviour>,
+}
+
 impl TenantRefs {
     async fn load<S: WebStore>(ctx: &AppCtx<S>, tenant: TenantId) -> Result<Self, ApiError> {
-        let (destinations, lists, sources) = tokio::try_join!(
+        let (destinations, lists, sources, schedules, settings) = tokio::try_join!(
             ctx.store.destinations(tenant),
             ctx.store.lists(tenant),
-            ctx.store.sources(tenant)
+            ctx.store.sources(tenant),
+            ctx.store.schedules(tenant),
+            ctx.store.tenant_settings(tenant)
         )
         .map_err(store_error)?;
+        let behaviour = |id: Option<ScheduleId>| {
+            let id = id.or(settings.default_quiet_schedule)?;
+            schedules
+                .iter()
+                .find(|stored| stored.id == id)
+                .map(|stored| stored.schedule.behaviour())
+        };
         let auto_route = destinations
             .iter()
             .filter(|destination| destination.auto_route)
@@ -351,7 +374,12 @@ impl TenantRefs {
         Ok(Self {
             destinations: destinations
                 .into_iter()
-                .map(|destination| (destination.id, destination.class, destination.mentions))
+                .map(|destination| RefDestination {
+                    id: destination.id,
+                    class: destination.class,
+                    inherited_quiet: behaviour(destination.quiet_schedule),
+                    mentions: destination.mentions,
+                })
                 .collect(),
             lists: lists
                 .into_iter()
@@ -367,13 +395,12 @@ impl RefResolver for TenantRefs {
     fn destination(&self, id: DestinationId) -> Option<DestinationRef<'_>> {
         self.destinations
             .iter()
-            .find(|(candidate, _, _)| *candidate == id)
-            .map(|(_, class, mentions)| DestinationRef {
-                class: *class,
-                mention_roles: mentions.roles(),
-                mention_users: mentions.users(),
-                // Schedules carry no behaviour until U23 fills QuietSchedule, as in the store.
-                inherited_quiet: None,
+            .find(|destination| destination.id == id)
+            .map(|destination| DestinationRef {
+                class: destination.class,
+                mention_roles: destination.mentions.roles(),
+                mention_users: destination.mentions.users(),
+                inherited_quiet: destination.inherited_quiet,
             })
     }
 

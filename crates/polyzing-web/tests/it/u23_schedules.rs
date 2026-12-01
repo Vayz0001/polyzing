@@ -438,12 +438,18 @@ async fn a_machine_route_cannot_inherit_a_digest_schedule() -> TestResult {
             "routes": [{"destination": hook.to_string(), "quiet": quiet}],
         })
     };
-    // The save's compile reads the inherited behaviour and refuses it. The API's own compile
-    // does not read schedules (api/rules.rs, U21a), so the refusal is the store's conflict.
+    // The API's compile reads the inherited behaviour, as the save's does, and refuses it with
+    // a pointer at the route's quiet setting.
     let refused = h
         .call(Method::POST, "/v1/rules", Some(&rule("inherit")))
         .await?;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.json);
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.json
+    );
+    assert_eq!(refused.pointers(), ["/routes/0/quiet"], "{}", refused.json);
     let rules = h.call(Method::GET, "/v1/rules", None).await?;
     assert_eq!(rules.json["rules"], json!([]), "{}", rules.json);
     // Ignoring quiet hours is fine, and so is inheriting a schedule that does not digest.

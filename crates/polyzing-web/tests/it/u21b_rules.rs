@@ -19,7 +19,9 @@ use polyzing_core::seams::{
     MarketSearchError, MarketSlug, PartHealth, PartState, RuleTest, SourceHealth, SourcePart,
 };
 use polyzing_store::auth::{AuditActor, NewSource, SourceName, SourceStore, UserStore};
-use polyzing_store::rules::RuleStore;
+use polyzing_store::rules::{
+    NewSchedule, RuleStore, ScheduleStore as _, TenantSettingsPatch, TenantSettingsStore as _,
+};
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
@@ -521,6 +523,39 @@ async fn snooze_creates_a_human_mute_with_an_expiry() -> TestResult {
     assert_eq!(mutes[0]["spare_at"], "critical");
     assert_eq!(mutes[0]["expires_at"], "2025-11-24T17:00:00.000Z");
     assert_eq!(h.engine.count(), before + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_snooze_spares_the_bypass_at_of_the_tenants_default_schedule() -> TestResult {
+    let h = harness().await?;
+    let id = h.rule("Checkout errors").await?;
+    let schedule = json!({
+        "tz": "UTC",
+        "days": [{"day": "mon", "ranges": [{"start": "22:00", "end": "07:00"}]}],
+        "behaviour": "skip",
+        "bypass_at": "error",
+    });
+    let new = NewSchedule {
+        name: "Nights".parse()?,
+        schedule: serde_json::from_value(schedule)?,
+    };
+    let (schedule, _) = h.store.create_schedule(h.tenant, &new, NOW).await?;
+    let patch = TenantSettingsPatch {
+        default_quiet_schedule: Some(Some(schedule)),
+        ..TenantSettingsPatch::default()
+    };
+    h.store
+        .update_tenant_settings(h.tenant, &patch, NOW)
+        .await?;
+    let page = h
+        .post(&format!("/rules/{id}/snooze"), &[("duration", "1h")])
+        .await?;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    let mutes = h.mutes().await?;
+    assert_eq!(mutes.len(), 1, "{mutes:?}");
+    assert_eq!(mutes[0]["subject"], json!({"rule": id}));
+    assert_eq!(mutes[0]["spare_at"], "error");
     Ok(())
 }
 

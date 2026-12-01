@@ -3,7 +3,9 @@
 //!
 //! A mute targets every Human route (`"human"`) or one destination (`{"destination": ...}`);
 //! there is no "everywhere", because stopping a rule everywhere is pausing it. A mute never stops
-//! a fire: covered routes below `spare_at` are `muted` (A §7.1). The rule, source and destination
+//! a fire: covered routes below `spare_at` are `muted` (A §7.1), and a mute that leaves it out
+//! spares what quiet hours spare: the `bypass_at` of the tenant's default schedule, critical
+//! without one (A §6.1, [`default_spare_at`]). The rule, source and destination
 //! a mute names must be the tenant's, and an expiry must be in the future. Every change activates
 //! the tenant's config and answers how that went, as rule saves do.
 
@@ -16,8 +18,10 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use polyzing_core::ids::{MuteId, TenantId};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
+use polyzing_core::schedule::default_bypass;
 use polyzing_core::severity::Severity;
 use polyzing_store::auth::ApiScope;
+use polyzing_store::error::StoreError;
 use polyzing_store::rules::StoredMute;
 use serde_json::Value;
 
@@ -27,10 +31,6 @@ use super::rules::{
 };
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
-
-/// `spare_at` when a mute does not say: A §6.1 defaults it to the tenant's quiet `bypass_at`,
-/// which is critical until quiet-hours schedules carry their own (U23).
-const DEFAULT_SPARE_AT: Severity = Severity::Critical;
 
 /// This module's routes:
 /// - `GET /v1/mutes`
@@ -64,10 +64,8 @@ async fn create_mute<S: WebStore>(
     if let Some(fields) = json.as_object_mut()
         && !fields.contains_key("spare_at")
     {
-        fields.insert(
-            "spare_at".to_owned(),
-            Value::from(DEFAULT_SPARE_AT.as_str()),
-        );
+        let spare_at = default_spare_at(&ctx, tenant).await.map_err(store_error)?;
+        fields.insert("spare_at".to_owned(), Value::from(spare_at.as_str()));
     }
     let mute: MuteBody = parse_body(&json)?;
     let now = ctx.clock.now();
@@ -108,6 +106,32 @@ async fn delete_mute<S: WebStore>(
         .map_err(store_error)?;
     activation(&ctx, tenant, revision).await;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `spare_at` when a mute does not say (A §6.1): the `bypass_at` of the tenant's default quiet
+/// schedule, or [`default_bypass`] (critical) when the tenant has none. A default naming a
+/// schedule that is gone counts as none, as route policy reads it.
+///
+/// # Errors
+///
+/// The store's error.
+pub(crate) async fn default_spare_at<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+) -> Result<Severity, StoreError> {
+    let Some(id) = ctx
+        .store
+        .tenant_settings(tenant)
+        .await?
+        .default_quiet_schedule
+    else {
+        return Ok(default_bypass());
+    };
+    Ok(ctx
+        .store
+        .schedule(tenant, id)
+        .await?
+        .map_or_else(default_bypass, |stored| stored.schedule.bypass_at()))
 }
 
 /// Checks that the rule or source the subject names, and the destination the target names, are
