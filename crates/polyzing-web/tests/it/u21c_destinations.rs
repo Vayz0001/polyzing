@@ -37,7 +37,7 @@ use polyzing_delivery::kinds::{
 };
 use polyzing_store::alerts::{AlertOrigin, AlertStore, NewAlert};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiScope, ApiScopes, KeyGrant, NewApiKey, SessionStore, UserStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey, SessionStore, UserStore,
 };
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::outbox::{
@@ -435,14 +435,19 @@ impl Harness {
             grant: KeyGrant::new(scopes, None)?,
             expires_at: None,
         };
-        self.store.create_api_key(tenant, &new, NOW).await?;
+        self.store
+            .create_api_key(tenant, &new, AuditActor::System, NOW)
+            .await?;
         Ok(key.expose_secret().to_owned())
     }
 
     /// Creates the Owner of the default tenant and signs a browser in, as login would.
     async fn browser(&self) -> TestResult<Browser> {
         let password = PasswordHash::hash(&"correct horse battery staple".to_owned().into())?;
-        let user = self.store.create_owner(self.tenant, &password, NOW).await?;
+        let user = self
+            .store
+            .create_owner(self.tenant, &password, AuditActor::System, NOW)
+            .await?;
         let revision = self
             .store
             .owner_credentials(self.tenant)
@@ -450,7 +455,9 @@ impl Harness {
             .ok_or("no owner")?
             .revision;
         let (token, new) = session::new_session(user, revision, NOW)?;
-        self.store.create_session(self.tenant, &new).await?;
+        self.store
+            .create_session(self.tenant, &new, AuditActor::System)
+            .await?;
         Ok(Browser {
             cookie: format!("{}={}", session::SESSION_COOKIE, token.expose_secret()),
             csrf: csrf::encode(&new.csrf),
