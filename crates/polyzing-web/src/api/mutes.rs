@@ -112,7 +112,7 @@ async fn delete_mute<S: WebStore>(
 
 /// Checks that the rule or source the subject names, and the destination the target names, are
 /// the tenant's: `/validation` at the id's pointer otherwise.
-async fn check_references<S: WebStore>(
+pub(crate) async fn check_references<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
     mute: &MuteBody,

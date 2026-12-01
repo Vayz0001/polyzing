@@ -5,7 +5,9 @@
 //! its facts name; its target is every Human route (the default) or one destination this alert was
 //! routed to; it lasts from 1 hour to forever, and critical alerts still get through (`spare_at`
 //! critical, as the mutes API defaults it). The server reads the subject and destination from the
-//! stored alert, never from the form, so a form names only which of them to use. The form posts
+//! stored alert, never from the form, so a form names only which of them to use, and then checks
+//! them as `/v1/mutes` does: a source or destination that is not the tenant's is refused. A rule
+//! test's alert offers only its rule, as its facts are the catalog's example with made-up ids. The form posts
 //! with htmx and the session's CSRF token in `X-CSRF-Token` (a plain form post has no token and
 //! gets 403), and the answer is this page with a notice, swapped into `#main` (200 even for a
 //! refusal, as htmx swaps no 4xx answer).
@@ -20,6 +22,7 @@ use axum::Router;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::IntoResponse as _;
 use axum::routing::{get, post};
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::{DestinationId, TenantId};
@@ -39,12 +42,17 @@ use super::login::page;
 use super::rules::{
     Notice, PageReply, Stop, apply, page_csrf, refusal_text, store_failure, unreadable_form,
 };
+use crate::api::mutes::check_references;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{about_blank, limit_kind_name};
 
 /// `spare_at` of a one-click mute: critical alerts still deliver (A §9).
 const SPARE_AT: Severity = Severity::Critical;
+
+/// Why a mute naming a gone or foreign rule, source or destination is refused.
+const NOT_OURS: &str =
+    "That source or destination does not exist or is not one of yours, so nothing was muted.";
 
 /// The form value of the target "every Human route".
 const HUMAN: &str = "human";
@@ -88,6 +96,10 @@ impl SubjectChoice {
     fn subject(self, detail: &AlertDetail) -> Option<MuteSubject> {
         if self == Self::Rule {
             return Some(MuteSubject::Rule(detail.summary.rule));
+        }
+        // A rule test's facts are the catalog's example, whose ids are made up.
+        if detail.summary.origin == AlertOrigin::Test {
+            return None;
         }
         let value = fact(detail, self.name())?.as_str()?;
         serde_json::from_value(json!({ self.name(): value })).ok()
@@ -232,26 +244,45 @@ async fn mute<S: WebStore>(
     let now = ctx.clock.now();
     let notice = match mute_body(&detail, &input, &rule, now) {
         Err(problem) => Notice::error(problem),
-        Ok((mute, what)) => match ctx.store.create_mute(tenant, &mute, now).await {
-            Ok((_, revision)) => {
-                let until = mute.expires_at.map_or_else(
-                    || "forever".to_owned(),
-                    |at| format!("until {}", time_text(at)),
-                );
-                apply(&ctx, tenant, revision).await.notice(format!(
-                    "Muted {what} {until}. Critical alerts still get through."
-                ))
-            }
-            Err(StoreError::NotFound) => {
-                Notice::error("That destination no longer exists. Choose another.")
-            }
-            Err(error) => match refusal_text(&error) {
-                Some(text) => Notice::error(text),
-                None => return Err(store_failure(error)),
+        Ok((mute, what)) => match foreign_reference(&ctx, tenant, &mute).await? {
+            Some(refused) => refused,
+            None => match ctx.store.create_mute(tenant, &mute, now).await {
+                Ok((_, revision)) => {
+                    let until = mute.expires_at.map_or_else(
+                        || "forever".to_owned(),
+                        |at| format!("until {}", time_text(at)),
+                    );
+                    apply(&ctx, tenant, revision).await.notice(format!(
+                        "Muted {what} {until}. Critical alerts still get through."
+                    ))
+                }
+                Err(StoreError::NotFound) => Notice::error(NOT_OURS),
+                Err(error) => match refusal_text(&error) {
+                    Some(text) => Notice::error(text),
+                    None => return Err(store_failure(error)),
+                },
             },
         },
     };
     render(&ctx, tenant, csrf, &detail, Some(notice)).await
+}
+
+/// `None` when the rule, source and destination the mute names are the tenant's, as
+/// `/v1/mutes` checks; else the notice that refuses it. A failed read stops the page.
+async fn foreign_reference<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    mute: &MuteBody,
+) -> Result<Option<Notice>, Stop> {
+    let Err(error) = check_references(ctx, tenant, mute).await else {
+        return Ok(None);
+    };
+    let response = error.into_response();
+    if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+        Ok(Some(Notice::error(NOT_OURS)))
+    } else {
+        Err(Stop::from(response))
+    }
 }
 
 /// The mute the form asks for and how the page names it, or what is wrong with the form.

@@ -14,12 +14,14 @@ use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::delivery_id;
 use polyzing_core::event::envelope::Finality;
 use polyzing_core::event::fact::FactKey;
-use polyzing_core::ids::{AlertId, DestinationId, EventId, RuleId, Seq};
+use polyzing_core::ids::{AlertId, DestinationId, EventId, RuleId, Seq, SourceId};
 use polyzing_core::rules::ast::{MuteSubject, MuteTarget};
 use polyzing_core::rules::policy::RouteOutcome;
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertOrigin, NewAlert};
-use polyzing_store::auth::{ApiScope, AuditActor, UserStore as _};
+use polyzing_store::auth::{
+    ApiScope, AuditActor, NewSource, SourceName, SourceStore as _, UserStore as _,
+};
 use polyzing_store::batch::{BatchItem, BatchLane};
 use polyzing_store::rules::{
     AllowedMentions, DestinationStore as _, MuteStore as _, NewDestination, RuleStore as _,
@@ -162,6 +164,30 @@ fn alert_titled(h: &Harness, rule: RuleId, severity: Severity, title: &str) -> (
     (id, alert)
 }
 
+/// Creates the rule "Deploys" on `source` through the API, as the Owner.
+async fn create_rule(h: &Harness, browser: &Browser, source: SourceId) -> TestResult<RuleId> {
+    let rule = serde_json::json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Deploys",
+        "trigger": {"kind": "connector", "sources": {"ids": [source.to_string()]}},
+        "severity": "from_event",
+        "routes": [],
+    });
+    let request = Request::post("/v1/rules")
+        .header("host", HOST_NAME)
+        .header("origin", SITE)
+        .header("cookie", &browser.cookie)
+        .header("x-csrf-token", &browser.csrf)
+        .header("content-type", "application/json")
+        .body(Body::from(rule.to_string()))?;
+    let created = send(h, request).await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.html);
+    Ok(serde_json::from_str::<Value>(&created.html)?["id"]
+        .as_str()
+        .ok_or("no rule id")?
+        .parse()?)
+}
+
 /// A webhook destination named `name`, its config an opaque stand-in.
 fn destination(name: &str) -> TestResult<NewDestination> {
     Ok(NewDestination {
@@ -272,28 +298,7 @@ async fn the_checklist_marks_steps_done_and_hides_once_all_are() {
         !page.html.contains("(done)"),
         "a source without its rule is not done"
     );
-    let rule = serde_json::json!({
-        "schema": "polyzing.rule/v1",
-        "name": "Deploys",
-        "trigger": {"kind": "connector", "sources": {"ids": [source.to_string()]}},
-        "severity": "from_event",
-        "routes": [],
-    });
-    let request = Request::post("/v1/rules")
-        .header("host", HOST_NAME)
-        .header("origin", SITE)
-        .header("cookie", &browser.cookie)
-        .header("x-csrf-token", &browser.csrf)
-        .header("content-type", "application/json")
-        .body(Body::from(rule.to_string()))
-        .unwrap();
-    let created = send(&h, request).await.unwrap();
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.html);
-    let rule: RuleId = serde_json::from_str::<Value>(&created.html).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let rule = create_rule(&h, &browser, source).await.unwrap();
     let page = get(&h, &browser, "/").await.unwrap();
     assert_eq!(page.html.matches("(done)").count(), 1, "{}", page.html);
     assert!(
@@ -685,7 +690,9 @@ async fn the_live_tail_keeps_the_filters_of_its_page() {
 async fn a_mute_from_the_alert_page_needs_the_csrf_token_and_spares_critical() {
     let h = Harness::new().await.unwrap();
     let browser = login(&h).await.unwrap();
-    let rule = RuleId::new(NOW);
+    // A stored rule: the page checks what a mute names, as /v1/mutes does.
+    let source = h.source("deploys").await.unwrap();
+    let rule = create_rule(&h, &browser, source).await.unwrap();
     let chat = h
         .store
         .create_destination(
@@ -779,7 +786,7 @@ async fn a_mute_from_the_alert_page_needs_the_csrf_token_and_spares_critical() {
                 ("duration", "1h"),
                 ("target", gone.as_str()),
             ],
-            "That destination no longer exists",
+            "That source or destination does not exist",
         ),
         (
             [
@@ -888,4 +895,143 @@ async fn system_alerts_stay_in_the_banner_until_acknowledged() {
     assert!(!page.html.contains("system-banner"), "{}", page.html);
     // It is still in the list.
     assert_eq!(row_ids(&page.html), [alarm.id.to_string()]);
+}
+
+#[tokio::test]
+async fn the_live_tail_leaves_out_another_tenants_transitions() {
+    let h = Harness::new().await.unwrap();
+    let browser = login(&h).await.unwrap();
+    let rule = RuleId::new(NOW);
+    let mut frames = open(&h, &browser, "/inbox/stream", None).await.unwrap();
+    // The other tenant's alert commits first, so a leak would be the first frame.
+    let (theirs, _, other) = h.new_alert(h.other, rule, Severity::Critical, AlertOrigin::Rule);
+    commit(&h, vec![other]).await.unwrap();
+    let (ours, alert) = alert_titled(&h, rule, Severity::Info, "ours");
+    commit(&h, vec![alert]).await.unwrap();
+    let frame = frames.next(&h).await.unwrap();
+    assert!(
+        data(&frame).contains(&format!("<li id=\"alert-{ours}\" class")),
+        "{frame}"
+    );
+    assert!(!frame.contains(&theirs.to_string()), "{frame}");
+    // Nor does the page list it.
+    let page = get(&h, &browser, "/").await.unwrap();
+    assert_eq!(row_ids(&page.html), [ours.to_string()]);
+}
+
+/// A rule alert of the default tenant whose facts name `source` and a wallet.
+fn alert_naming(h: &Harness, origin: AlertOrigin, source: SourceId) -> (AlertId, NewAlert) {
+    let (id, _, mut alert) = h.new_alert(h.tenant, RuleId::new(NOW), Severity::Warn, origin);
+    let facts = &mut alert.fired.facts;
+    facts.insert("source".to_owned(), Value::from(source.to_string()));
+    facts.insert(
+        "wallet".to_owned(),
+        Value::from("0x1111111111111111111111111111111111111111"),
+    );
+    (id, alert)
+}
+
+#[tokio::test]
+async fn mutes_name_only_what_the_tenant_owns_and_test_alerts_only_their_rule() {
+    let h = Harness::new().await.unwrap();
+    let browser = login(&h).await.unwrap();
+    let own = h.source("deploys").await.unwrap();
+    let foreign = h
+        .store
+        .create_source(
+            h.other,
+            &NewSource {
+                name: SourceName::new("theirs").unwrap(),
+            },
+            &Limits::default(),
+            AuditActor::System,
+            NOW,
+        )
+        .await
+        .unwrap();
+    // A rule test carries the catalog's example facts: made-up ids.
+    let (test, test_alert) = alert_naming(&h, AlertOrigin::Test, SourceId::new(NOW));
+    let (foreign_alert, foreign_facts) = alert_naming(&h, AlertOrigin::Rule, foreign);
+    let (example_alert, example_facts) = alert_naming(&h, AlertOrigin::Rule, SourceId::new(NOW));
+    let (own_alert, own_facts) = alert_naming(&h, AlertOrigin::Rule, own);
+    commit(
+        &h,
+        vec![test_alert, foreign_facts, example_facts, own_facts],
+    )
+    .await
+    .unwrap();
+
+    // A test alert offers only its rule, and a forged post for anything else is refused.
+    let page = get(&h, &browser, &format!("/alerts/{test}")).await.unwrap();
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.html.contains("<option value=\"rule\">"),
+        "{}",
+        page.html
+    );
+    for subject in ["source", "wallet", "market"] {
+        assert!(
+            !page.html.contains(&format!("<option value=\"{subject}\">")),
+            "{subject}: {}",
+            page.html
+        );
+        let fields = [
+            ("subject", subject),
+            ("duration", "1h"),
+            ("target", "human"),
+        ];
+        let refused = post(&h, &browser, &format!("/alerts/{test}/mute"), &fields, true)
+            .await
+            .unwrap();
+        assert_eq!(refused.status, StatusCode::OK);
+        assert!(
+            refused
+                .html
+                .contains("<p role=\"alert\">This alert does not name that"),
+            "{subject}: {}",
+            refused.html
+        );
+    }
+    assert!(h.store.mutes(h.tenant, NOW).await.unwrap().is_empty());
+
+    // A source that is another tenant's, or no one's, is refused as /v1/mutes refuses it.
+    let source = [
+        ("subject", "source"),
+        ("duration", "1h"),
+        ("target", "human"),
+    ];
+    for alert in [foreign_alert, example_alert] {
+        let refused = post(
+            &h,
+            &browser,
+            &format!("/alerts/{alert}/mute"),
+            &source,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused.status, StatusCode::OK);
+        assert!(
+            refused.html.contains("<p role=\"alert\">That source"),
+            "{}",
+            refused.html
+        );
+    }
+    assert!(h.store.mutes(h.tenant, NOW).await.unwrap().is_empty());
+    assert!(h.store.mutes(h.other, NOW).await.unwrap().is_empty());
+
+    // The tenant's own source is muted.
+    let made = post(
+        &h,
+        &browser,
+        &format!("/alerts/{own_alert}/mute"),
+        &source,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(made.status, StatusCode::OK, "{}", made.html);
+    let mutes = h.store.mutes(h.tenant, NOW).await.unwrap();
+    assert_eq!(mutes.len(), 1, "{}", made.html);
+    assert_eq!(mutes[0].body.subject, MuteSubject::Source(own));
 }
