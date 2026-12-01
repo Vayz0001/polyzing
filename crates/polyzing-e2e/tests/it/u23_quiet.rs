@@ -136,6 +136,12 @@ impl World {
     }
 }
 
+/// A client with no pooled connection: the app cuts connections idle for longer than its limit,
+/// which virtual hours passing between calls always exceed.
+fn fresh(app: &InProcess) -> Client {
+    Client::new(app.addr()).unwrap()
+}
+
 /// The title of a Discord message's first embed.
 fn title(message: &Received) -> String {
     message.json()["embeds"][0]["title"]
@@ -177,23 +183,22 @@ async fn statuses(client: &Client, world: &World) -> Vec<String> {
 async fn quiet_hours_send_one_digest_when_they_end_even_after_a_restart() {
     let world = World::new().await;
     let app = world.start().await;
-    let (client, _session, configured) = world.set_up(&app).await;
+    let (_, _, configured) = world.set_up(&app).await;
 
     // 23:00: inside quiet hours. The webhook (Machine) gets the alert now; Discord gets nothing.
     world.advance_to("2026-01-05T23:00:00Z");
-    post_event(&client, &configured.key, "deploy-1")
+    post_event(&fresh(&app), &configured.key, "deploy-1")
         .await
         .unwrap();
     world.hooked(1).await;
     world.chat_stays_at(0).await;
-    assert_eq!(statuses(&client, &world).await, ["digested", "sent"]);
+    assert_eq!(statuses(&fresh(&app), &world).await, ["digested", "sent"]);
 
     // A restart inside the window keeps it.
     app.stop().await.unwrap().unwrap();
     let app = world.start().await;
-    let client = Client::new(app.addr()).unwrap();
     world.advance_to("2026-01-06T01:00:00Z");
-    post_event(&client, &configured.key, "deploy-2")
+    post_event(&fresh(&app), &configured.key, "deploy-2")
         .await
         .unwrap();
     world.hooked(2).await;
@@ -209,11 +214,11 @@ async fn quiet_hours_send_one_digest_when_they_end_even_after_a_restart() {
     assert_eq!(chat.len(), 1, "no digest when quiet hours ended");
     assert_eq!(title(&chat[0]), "Digest: 2 alerts", "{:?}", chat[0]);
     world.chat_stays_at(1).await;
-    assert_eq!(statuses(&client, &world).await, ["digested", "sent"]);
+    assert_eq!(statuses(&fresh(&app), &world).await, ["digested", "sent"]);
 
     // After quiet hours an alert goes to Discord at once.
     world.advance_to("2026-01-06T09:00:00Z");
-    post_event(&client, &configured.key, "deploy-3")
+    post_event(&fresh(&app), &configured.key, "deploy-3")
         .await
         .unwrap();
     world.hooked(3).await;
@@ -232,9 +237,9 @@ async fn quiet_hours_send_one_digest_when_they_end_even_after_a_restart() {
 async fn a_crash_between_window_close_and_send_still_delivers_the_digest_once() {
     let world = World::new().await;
     let app = world.start().await;
-    let (client, _session, configured) = world.set_up(&app).await;
+    let (_, _, configured) = world.set_up(&app).await;
     world.advance_to("2026-01-05T23:30:00Z");
-    post_event(&client, &configured.key, "deploy-1")
+    post_event(&fresh(&app), &configured.key, "deploy-1")
         .await
         .unwrap();
     world.hooked(1).await;
