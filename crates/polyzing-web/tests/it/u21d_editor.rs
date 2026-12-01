@@ -272,6 +272,18 @@ impl Harness {
         self.send(request.body(Body::from(body))?).await
     }
 
+    /// A JSON request to the API with the session, as a script in the page would send it.
+    async fn api(&self, path: &str, body: &Value) -> TestResult<Page> {
+        let request = Request::post(path)
+            .header(HOST, "localhost:18080")
+            .header(ORIGIN, SITE)
+            .header(COOKIE, format!("__Host-pz_session={}", self.session))
+            .header("x-csrf-token", self.csrf.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))?;
+        self.send(request).await
+    }
+
     async fn post(&self, path: &str, fields: &Form) -> TestResult<Page> {
         self.post_as(path, fields, Some(&self.csrf)).await
     }
@@ -1261,5 +1273,266 @@ async fn app_warnings_to_discord_pinging_a_role_on_critical_without_json() -> Te
     assert_eq!(form.all("route.0.mention_roles"), [ROLE]);
     assert_eq!(form.get("route.0.mention_min"), Some("critical"));
     round_trips(&h, id).await?;
+    Ok(())
+}
+
+// --- Review round 1 ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_empty_fields_list_survives_an_edit_of_another_section() -> TestResult {
+    let h = harness().await?;
+    let source = h.source("app").await?;
+    let chat = h
+        .destination("chat", DestinationKind::DiscordWebhook, false, &[])
+        .await?;
+    let rule = connector_rule(
+        source,
+        json!([{"destination": chat.to_string(), "format": {"fields": []}}]),
+    );
+    let created = h.api("/v1/rules", &rule).await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.html);
+    let id: RuleId = serde_json::from_str::<Value>(&created.html)?["id"]
+        .as_str()
+        .ok_or("no id")?
+        .parse()?;
+    let mut form = form_of(&h.get(&edit_path(id)).await?.html)?;
+    form.set("name", "Renamed");
+    let saved = h.submit(&edit_path(id), &form, "save").await?;
+    assert!(saved.html.contains("role=\"status\""), "{}", saved.html);
+    let body = serde_json::to_value(h.body_of(id).await?)?;
+    assert_eq!(body["name"], "Renamed");
+    assert_eq!(body["routes"][0]["format"], json!({"fields": []}));
+
+    // Ticking "no fields" while also listing some is refused rather than guessed.
+    let mut both = form_of(&h.get(&edit_path(id)).await?.html)?;
+    assert!(both.has("route.0.no_fields"));
+    both.set("route.0.fields", "event.title");
+    let page = h.submit(&edit_path(id), &both, "save").await?;
+    assert!(
+        page.html.contains("<code>/routes/0/format/fields</code>"),
+        "{}",
+        page.html
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_where_of_all_with_one_leaf_stays_json() -> TestResult {
+    let h = harness().await?;
+    let source = h.source("app").await?;
+    let mut rule = connector_rule(source, json!([]));
+    rule["where"] = json!({"all": [{"field": "event.severity", "op": "gte", "value": "warn"}]});
+    let id = h.rule(&rule).await?;
+    let form = form_of(&h.get(&edit_path(id)).await?.html)?;
+    assert_eq!(form.get("tw_mode"), Some("json"));
+    round_trips(&h, id).await?;
+    assert_eq!(
+        serde_json::to_value(h.body_of(id).await?)?["where"],
+        rule["where"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn buttons_are_disabled_while_a_request_runs() -> TestResult {
+    let h = harness().await?;
+    let page = h.get("/rules/new").await?;
+    let start = page.html.find("id=\"rule-editor\"").ok_or("no form")?;
+    let tag = &page.html[start..start + page.html[start..].find('>').ok_or("tag")?];
+    assert!(
+        tag.contains("hx-disabled-elt=\"#rule-editor button\""),
+        "a double click must not post twice: {tag}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_enabled_box_is_only_on_new_rules() -> TestResult {
+    let h = harness().await?;
+    let new = h.get("/rules/new").await?;
+    assert!(new.html.contains("type=\"checkbox\" name=\"enabled\""));
+    let source = h.source("app").await?;
+    for enabled in [true, false] {
+        let mut rule = connector_rule(source, json!([]));
+        rule["enabled"] = json!(enabled);
+        let id = h.rule(&rule).await?;
+        let page = h.get(&edit_path(id)).await?;
+        assert!(
+            !page.html.contains("type=\"checkbox\" name=\"enabled\""),
+            "saving keeps the status, so the edit form has no box: {}",
+            page.html
+        );
+        assert!(page.html.contains("Status: active"), "{}", page.html);
+        round_trips(&h, id).await?;
+        assert_eq!(h.body_of(id).await?.enabled, enabled);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pointers_name_the_rows_as_shown() -> TestResult {
+    let h = harness().await?;
+    let source = h.source("app").await?;
+    let page = h
+        .get(&format!("/rules/new?preset=app_warnings&source={source}"))
+        .await?;
+    let mut form = form_of(&page.html)?;
+    for (index, value) in [(1, ""), (2, "error")] {
+        form.set(
+            &format!("cond.{index}.field"),
+            if value.is_empty() {
+                ""
+            } else {
+                "event.severity"
+            },
+        );
+        form.set(
+            &format!("cond.{index}.op"),
+            if value.is_empty() { "" } else { "gte" },
+        );
+        form.set(&format!("cond.{index}.value"), value);
+    }
+    let page = h.submit("/rules/new", &form, "save").await?;
+    assert!(
+        page.html.contains("<code>/where/all/1</code>"),
+        "{}",
+        page.html
+    );
+
+    let mut bad = form.clone();
+    bad.set("cond.1.field", "event.severity");
+    bad.set("cond.1.op", "gte");
+    bad.set("cond.1.value", "warn");
+    bad.set("cond.2.value", "loudest");
+    let page = h.submit("/rules/new", &bad, "save").await?;
+    assert!(
+        page.html.contains("<code>/where/all/2/value</code>"),
+        "{}",
+        page.html
+    );
+
+    let mut tiers = bad.clone();
+    tiers.set("cond.2.value", "error");
+    tiers.set("severity_mode", "tiered");
+    tiers.set("severity_level", "info");
+    for (name, value) in [
+        ("tier.0.field", "event.severity"),
+        ("tier.0.op", "eq"),
+        ("tier.0.value", "critical"),
+        ("tier.0.level", "critical"),
+        ("tier.1.field", ""),
+        ("tier.1.op", ""),
+        ("tier.1.value", ""),
+        ("tier.1.level", "info"),
+    ] {
+        tiers.set(name, value);
+    }
+    let page = h.submit("/rules/new", &tiers, "save").await?;
+    assert!(
+        page.html.contains("<code>/severity/tiers/1/when</code>"),
+        "{}",
+        page.html
+    );
+    assert!(h.user_rules().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_text_value_with_a_newline_round_trips_as_json_text() -> TestResult {
+    let h = harness().await?;
+    let source = h.source("app").await?;
+    let mut rule = connector_rule(source, json!([]));
+    rule["where"] =
+        json!({"field": "event.title", "op": "contains_text", "value": "line one\nline two"});
+    rule["severity"] = json!({
+        "default": "info",
+        "tiers": [{"when": {"field": "event.title", "op": "contains_text", "value": "a\r\nb"}, "level": "warn"}],
+    });
+    let id = h.rule(&rule).await?;
+    let form = form_of(&h.get(&edit_path(id)).await?.html)?;
+    assert_eq!(form.get("tw_mode"), Some("form"));
+    assert_eq!(form.get("cond.0.value"), Some(r#""line one\nline two""#));
+    assert_eq!(form.get("tier.0.value"), Some(r#""a\r\nb""#));
+    round_trips(&h, id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_tenants_rules_destinations_and_sources_are_not_reachable() -> TestResult {
+    let h = harness().await?;
+    let other = h
+        .store
+        .create_tenant(&polyzing_store::tenancy::TenantSlug::new("other")?, NOW)
+        .await?;
+    let their_source = h
+        .store
+        .create_source(
+            other,
+            &NewSource {
+                name: SourceName::new("their app")?,
+            },
+            &Limits::default(),
+            AuditActor::System,
+            NOW,
+        )
+        .await?;
+    let their_destination = DestinationId::new(NOW);
+    h.store
+        .create_destination(
+            other,
+            &NewDestination {
+                id: their_destination,
+                kind: DestinationKind::DiscordWebhook,
+                class: DestinationClass::Human,
+                name: "their chat".parse()?,
+                auto_route: true,
+                config: SealedConfig {
+                    sealed: b"{}".to_vec(),
+                    target: "https://example.com/theirs".to_owned(),
+                },
+                mentions: AllowedMentions::default(),
+                digest_every: None,
+                digest_max_items: None,
+                default_format: None,
+                quiet_schedule: None,
+            },
+            &Limits::default(),
+            NOW,
+        )
+        .await?;
+    let body: RuleBody = parse_json(&connector_rule(their_source, json!([])))?;
+    let theirs = h
+        .store
+        .create_rule(other, &body, RuleStatus::Active, &Limits::default(), NOW)
+        .await?
+        .rule;
+
+    // Their rule is not found, to read or to save.
+    assert_eq!(
+        h.get(&edit_path(theirs)).await?.status,
+        StatusCode::NOT_FOUND
+    );
+    let page = h.get("/rules/new").await?;
+    let mut form = form_of(&page.html)?;
+    assert_eq!(
+        h.post(&edit_path(theirs), &form).await?.status,
+        StatusCode::NOT_FOUND
+    );
+    let stored = h.store.rule(other, theirs).await?.ok_or("gone")?;
+    assert_eq!(stored.current.body, body);
+
+    // Their destination and source are neither offered nor accepted.
+    assert!(!page.html.contains(&their_destination.to_string()));
+    assert!(!page.html.contains(&their_source.to_string()));
+    assert!(
+        !form.has("route.0.destination"),
+        "their auto_route is not ours"
+    );
+    form.set("name", "Mine");
+    form.set("source", &their_source.to_string());
+    form.set("route.0.destination", &their_destination.to_string());
+    let page = h.submit("/rules/new", &form, "save").await?;
+    assert!(page.html.contains("role=\"alert\""), "{}", page.html);
+    assert!(h.user_rules().await?.is_empty());
     Ok(())
 }

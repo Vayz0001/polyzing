@@ -63,6 +63,7 @@
   </select>
   <label for="route-{{ row.index }}-fields">Fields shown, comma-separated; empty is the destination's default</label>
   <input id="route-{{ row.index }}-fields" name="route.{{ row.index }}.fields" value="{{ row.route.fields }}">
+  <label><input type="checkbox" name="route.{{ row.index }}.no_fields" value="true"{% if row.route.no_fields %} checked{% endif %}> Show no fields</label>
   <label for="route-{{ row.index }}-event">Programs: include the event in the payload</label>
   <select id="route-{{ row.index }}-event" name="route.{{ row.index }}.include_event">
     {%- for choice in self.yes_no(row.route.include_event.as_str(), "No (default)") %}

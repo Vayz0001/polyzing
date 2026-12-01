@@ -16,7 +16,8 @@
 <p role="status">{{ notice.text }}</p>
   {%- endif %}
 {%- endif %}
-<form id="rule-editor" class="rule-editor" method="post" action="{{ post_to }}" hx-post="{{ post_to }}" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+{#- Its buttons are disabled while a request runs, so a double click cannot save twice. #}
+<form id="rule-editor" class="rule-editor" method="post" action="{{ post_to }}" hx-post="{{ post_to }}" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-disabled-elt="#rule-editor button">
   {#- Enter in a field presses the first submit button: this one only shows the form again. #}
   <button type="submit" name="action" value="refresh" hidden>Update</button>
   <div id="rule-check">
@@ -35,7 +36,13 @@
     <legend>Rule</legend>
     <label for="rule-name">Name</label>
     <input id="rule-name" name="name" maxlength="100" value="{{ draft.name }}">
-    <label><input type="checkbox" name="enabled" value="true"{% if draft.enabled %} checked{% endif %}> Enabled</label>
+    {%- if let Some(status) = status %}
+    {#- A save keeps an existing rule's status, so the rule's own enabled member is only carried. #}
+    <input type="hidden" name="enabled" value="{% if draft.enabled %}true{% endif %}">
+    <p>Status: {{ status }}. Saving keeps it.</p>
+    {%- else %}
+    <label><input type="checkbox" name="enabled" value="true"{% if draft.enabled %} checked{% endif %}> Active when saved</label>
+    {%- endif %}
     {%- for error in self.errors_in("/name") %}
     <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
     {%- endfor %}

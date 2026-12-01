@@ -33,6 +33,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use polyzing_core::destination::DestinationClass;
 use polyzing_core::ids::{RuleId, SourceId, TenantId};
+use polyzing_core::rules::ast::RuleStatus;
 use polyzing_core::rules::catalog::TriggerKind;
 use polyzing_core::rules::compile::{MAX_LEAVES, MAX_ROUTES, MAX_TIERS};
 use polyzing_core::severity::Severity;
@@ -202,6 +203,8 @@ struct RouteRow {
     mention_min: String,
     style: String,
     fields: String,
+    /// `format.fields: []`: show no fields, which an empty `fields` text cannot say.
+    no_fields: bool,
     include_event: String,
 }
 
@@ -291,7 +294,12 @@ fn pretty(value: &Value) -> String {
 /// show exactly, such as a number.
 fn operand_text(value: &Value) -> Option<String> {
     match value {
-        Value::String(text) if !text.is_empty() && !text.starts_with(['[', '{', '"']) => {
+        // A text input drops line breaks, so text holding a control character is shown as JSON.
+        Value::String(text)
+            if !text.is_empty()
+                && !text.starts_with(['[', '{', '"'])
+                && !text.chars().any(char::is_control) =>
+        {
             Some(text.clone())
         }
         Value::String(_) | Value::Array(_) => Some(value.to_string()),
@@ -470,10 +478,6 @@ impl TierRow {
             },
         }
     }
-
-    fn is_blank(&self) -> bool {
-        self.leaf.is_blank() && self.when.trim().is_empty()
-    }
 }
 
 impl FrequencyFields {
@@ -524,6 +528,9 @@ impl RouteRow {
             mention_min: text(mention("min_severity")),
             style: text(format("style")),
             fields: list_text(format("fields")),
+            no_fields: format("fields")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty),
             include_event: text(format("include_event")),
         }
     }
@@ -608,7 +615,7 @@ impl Draft {
     }
 
     fn severity(&self, problems: &mut Problems) -> Option<Value> {
-        let tiers: Vec<&TierRow> = self.tiers.iter().filter(|tier| !tier.is_blank()).collect();
+        let tiers = &self.tiers;
         if self.severity_mode != SeverityMode::Tiered && !tiers.is_empty() {
             problems.add(
                 "/severity",
@@ -700,14 +707,10 @@ impl WatchForm {
         Value::Object(trigger)
     }
 
-    /// One row is the condition; more must all hold. Blank rows are left out.
+    /// One row is the condition; more must all hold. Every row shown is a leaf, so a pointer's
+    /// index is the row's own, and an empty row is a problem rather than skipped.
     fn condition(&self, problems: &mut Problems) -> Option<Value> {
-        let rows: Vec<&LeafRow> = self
-            .conditions
-            .iter()
-            .filter(|row| !row.is_blank())
-            .collect();
-        match rows.as_slice() {
+        match self.conditions.as_slice() {
             [] => None,
             [row] => Some(row.json("/where", problems)),
             rows => {
@@ -723,6 +726,9 @@ impl WatchForm {
 
 impl LeafRow {
     fn json(&self, pointer: &str, problems: &mut Problems) -> Value {
+        if self.is_blank() {
+            problems.add(pointer, "an empty row: fill it in or remove it");
+        }
         let mut leaf = Map::new();
         leaf.insert("field".to_owned(), json!(self.field));
         leaf.insert("op".to_owned(), json!(self.op));
@@ -741,6 +747,7 @@ impl TierRow {
     fn json(&self, index: usize, problems: &mut Problems) -> Value {
         let pointer = format!("/severity/tiers/{index}/when");
         let when = if self.when.trim().is_empty() {
+            // An empty tier is a problem at its own index, as for conditions.
             self.leaf.json(&pointer, problems)
         } else {
             problems.json(&self.when, &pointer).unwrap_or(Value::Null)
@@ -807,8 +814,18 @@ impl RouteRow {
         let mut format = Map::new();
         put(&mut format, "style", &self.style);
         let fields = split_list(&self.fields);
-        if !fields.is_empty() {
-            format.insert("fields".to_owned(), json!(fields));
+        match (self.no_fields, fields.is_empty()) {
+            (true, true) => {
+                format.insert("fields".to_owned(), json!([]));
+            }
+            (true, false) => problems.add(
+                pointer("format/fields"),
+                "Untick \"show no fields\", or clear the fields listed.",
+            ),
+            (false, false) => {
+                format.insert("fields".to_owned(), json!(fields));
+            }
+            (false, true) => {}
         }
         if let Some(flag) = problems.flag(&self.include_event, pointer("format/include_event")) {
             format.insert("include_event".to_owned(), flag);
@@ -926,6 +943,7 @@ impl RouteRow {
             mention_min: one("mention_min")?,
             style: one("style")?,
             fields: one("fields")?,
+            no_fields: !one("no_fields")?.is_empty(),
             include_event: one("include_event")?,
             mention_roles: fields.many(&format!("{at}mention_roles")),
         })
@@ -1201,6 +1219,8 @@ struct RouteView<'a> {
 struct EditorPage {
     csrf: String,
     heading: &'static str,
+    /// An existing rule's status; `None` for a new rule, whose `enabled` box sets it.
+    status: Option<&'static str>,
     /// Where the form posts: this page.
     post_to: String,
     draft: Draft,
@@ -1436,14 +1456,15 @@ fn trigger_kind(watch: &Watch) -> Option<TriggerKind> {
 #[derive(Clone, Copy)]
 enum Target {
     New,
-    Existing(RuleId),
+    /// The rule and its status, which saving keeps.
+    Existing(RuleId, RuleStatus),
 }
 
 impl Target {
     fn page(self) -> String {
         match self {
             Self::New => "/rules/new".to_owned(),
-            Self::Existing(id) => format!("/rules/{id}/edit"),
+            Self::Existing(id, _) => format!("/rules/{id}/edit"),
         }
     }
 }
@@ -1460,7 +1481,11 @@ async fn render<S: WebStore>(
         csrf,
         heading: match target {
             Target::New => "New rule",
-            Target::Existing(_) => "Edit rule",
+            Target::Existing(..) => "Edit rule",
+        },
+        status: match target {
+            Target::New => None,
+            Target::Existing(_, status) => Some(status.as_str()),
         },
         post_to: target.page(),
         trigger_kind: trigger_kind(&view.draft.watch),
@@ -1561,7 +1586,14 @@ async fn edit_rule<S: WebStore>(
     let tenant = principal.tenant();
     let rule = stored_rule(&ctx, tenant, rule_id(&id)?).await?;
     let view = View::of(draft_of(&rule)?);
-    render(&ctx, tenant, csrf, Target::Existing(rule.id), view).await
+    render(
+        &ctx,
+        tenant,
+        csrf,
+        Target::Existing(rule.id, rule.status),
+        view,
+    )
+    .await
 }
 
 /// `POST /rules/new`.
@@ -1583,7 +1615,8 @@ async fn post_edit<S: WebStore>(
     body: Result<Bytes, BytesRejection>,
 ) -> PageReply {
     let rule = stored_rule(&ctx, principal.tenant(), rule_id(&id)?).await?;
-    submit(&ctx, &principal, &headers, Target::Existing(rule.id), body).await
+    let target = Target::Existing(rule.id, rule.status);
+    submit(&ctx, &principal, &headers, target, body).await
 }
 
 /// Applies the button pressed on a posted editor and answers with the editor again.
@@ -1658,7 +1691,7 @@ async fn save<S: WebStore>(
     };
     let (method, uri) = match target {
         Target::New => (Method::POST, "/v1/rules".to_owned()),
-        Target::Existing(id) => (Method::PUT, format!("/v1/rules/{id}")),
+        Target::Existing(id, _) => (Method::PUT, format!("/v1/rules/{id}")),
     };
     let answer = call_api(ctx, headers, method, &uri, &rule).await?;
     if !answer.status.is_success() {
@@ -1684,7 +1717,7 @@ async fn show_saved<S: WebStore>(
     let rule = stored_rule(ctx, tenant, id).await?;
     let mut view = View::of(draft_of(&rule)?);
     view.notice = Some(applied.notice(format!("Saved {}.", rule.current.body.name)));
-    let target = Target::Existing(id);
+    let target = Target::Existing(id, rule.status);
     let mut response = render(ctx, tenant, csrf, target, view).await?;
     if let Ok(address) = HeaderValue::from_str(&target.page()) {
         response.headers_mut().insert(HX_PUSH_URL, address);
