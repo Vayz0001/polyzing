@@ -1,0 +1,37 @@
+# Copy to docker-compose.yml next to the Dockerfile and run `docker compose up -d`.
+# See docs/self-hosting.md.
+services:
+  polyzing:
+    build: .
+    image: polyzing:local
+    restart: unless-stopped
+    # Published on the host's loopback only. Put a TLS reverse proxy in front for remote access.
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - polyzing-data:/data
+    environment:
+      # Set this when you reach PolyZing through a reverse proxy (it is the origin the CSRF check
+      # accepts), for example https://alerts.example.com
+      # POLYZING_PUBLIC_URL: "https://alerts.example.com"
+      POLYZING_LOG: "info"
+    # Unattended setup and the Discord bot token (milestone 2), from files and never from the
+    # environment. A `file:` secret is a bind mount that keeps the host file's owner and mode, and
+    # the container runs as UID 65532: chown the file to 65532, or make it 0444 in a directory
+    # only you can enter. Keep the files outside the checkout (docs/self-hosting.md).
+    # Uncomment the two lines below, the `secrets:` keys and the top-level `secrets:` block.
+    # secrets:
+    #   - polyzing_admin_password
+    #   - polyzing_discord_token
+    # and add to environment:
+    #   POLYZING_ADMIN_PASSWORD_FILE: /run/secrets/polyzing_admin_password
+    #   POLYZING_DISCORD_TOKEN_FILE: /run/secrets/polyzing_discord_token
+
+volumes:
+  polyzing-data:
+
+# secrets:
+#   polyzing_admin_password:
+#     file: /srv/polyzing-secrets/admin_password
+#   polyzing_discord_token:
+#     file: /srv/polyzing-secrets/discord_token
