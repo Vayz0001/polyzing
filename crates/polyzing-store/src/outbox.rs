@@ -24,8 +24,9 @@
 //! the row into its destination's `system.deliveries_expired` report, the first due
 //! [`EXPIRY_REPORT_GATHER`] after its first expiry and the next no sooner than
 //! [`EXPIRY_REPORT_EVERY`] later. The engine reads due notices with
-//! `DeliveryQueue::due_system_notices` and stores each one's event in the `commit_batch`
-//! transaction that retires it, so a notice is raised exactly once, across crashes and restarts.
+//! `DeliveryQueue::due_system_notices`, which seals them, and stores each one's event in the
+//! `commit_batch` transaction that retires it, so a notice is raised exactly once, with every
+//! expiry it counts, across crashes and restarts.
 
 use std::fmt;
 use std::future::Future;
@@ -212,10 +213,6 @@ pub const EXPIRY_REPORT_EVERY: Duration = Duration::from_secs(3_600);
 /// How long after the first expiry since its destination's last report hour the next report is
 /// due, so rows that expire together, as after an outage, count into one report.
 pub const EXPIRY_REPORT_GATHER: Duration = Duration::from_secs(60);
-
-/// How long before it is due an expiry report stops counting expiries: a later one counts into
-/// the next report, so no count lands after the engine has read the report it would join.
-pub const EXPIRY_REPORT_SEAL: Duration = Duration::from_secs(10);
 
 /// A system event delivery committed with its cause, kept until the engine raises it (A §7.3).
 ///
@@ -666,10 +663,10 @@ pub trait DeliveryQueue: Send + Sync {
     /// The row outlived the destination's `max_delivery_delay`: `expired` (A §7.3).
     ///
     /// When it applies, the row counts into its destination's `system.deliveries_expired` report
-    /// in the same transaction: into the latest report while that is not yet raised and more than
-    /// [`EXPIRY_REPORT_SEAL`] from due at `now`, else into a new one due at
-    /// `now + EXPIRY_REPORT_GATHER`, or [`EXPIRY_REPORT_EVERY`] after the latest report when that
-    /// is later. A new report keeps `max_delivery_delay`, the delay the actor applied to the row,
+    /// in the same transaction: into the latest report until `due_system_notices` has read it,
+    /// else into a new one due at `now + EXPIRY_REPORT_GATHER`, or [`EXPIRY_REPORT_EVERY`] after
+    /// the latest report when that is later. So a report counts every expiry committed before it
+    /// was read and none after, whatever clock the expiry was stamped with. A new report keeps `max_delivery_delay`, the delay the actor applied to the row,
     /// which is its destination kind's and so the same for every row of the report.
     fn expire(
         &self,
@@ -771,9 +768,11 @@ pub trait DeliveryQueue: Send + Sync {
     /// The tenant's [`SystemNotice`]s due by `now` whose event is not stored yet, at most
     /// `limit`, by due time then event id: each `system.destination_disabled` the store
     /// committed and each expiry report whose time has come, whether its destination is on, off
-    /// or deleted (A §7.3); a `now` far ahead lists those still to come too. Storing a notice's
-    /// event, under its id and for its tenant, retires it in that transaction. Read on the
-    /// engine's own connection.
+    /// or deleted (A §7.3). A deleted destination's reports are due from its deletion on.
+    ///
+    /// The read seals what it returns, in the writer: an expiry committed after it counts into
+    /// the next report, so the content read is final. Storing a notice's event, under its id and
+    /// for its tenant, retires it in that transaction.
     fn due_system_notices(
         &self,
         tenant: TenantId,

@@ -153,8 +153,9 @@ pub(crate) struct Core<S> {
     newest_block: Option<UtcMillis>,
     /// When the engine last looked for system notices that came due.
     pub(crate) notices_looked: UtcMillis,
-    /// Whether that look left notices to raise later.
-    pub(crate) notices_pending: bool,
+    /// Whether the engine must look again: a tenant has had a destination since the last look, or
+    /// that look left notices it could not raise.
+    pub(crate) notices_watched: bool,
     /// Deliveries assigned per tenant on the current UTC day, for `Limits::deliveries_per_day`.
     /// Kept in memory only, so it starts again from zero after a restart; that matters only under
     /// a plan with a daily cap, and self-host is unlimited by default.
@@ -187,7 +188,7 @@ impl<S: EngineStore> Core<S> {
             signals: HashMap::new(),
             newest_block: None,
             notices_looked: UtcMillis::UNIX_EPOCH,
-            notices_pending: false,
+            notices_watched: false,
             delivered: HashMap::new(),
             versions: VersionCache::default(),
             scratch: Scratch::new(),

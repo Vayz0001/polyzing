@@ -790,9 +790,7 @@ impl Harness {
     /// The tenant's system notices not raised yet, in due order: what delivery committed for the
     /// engine to raise (U08d).
     async fn notices(&self) -> Vec<SystemNotice> {
-        let end = UtcMillis::from_millis(i64::MAX);
-        let all = NonZeroU32::new(1_000).unwrap();
-        let notices = self.store.due_system_notices(self.tenant, end, all);
+        let notices = self.store.unraised_system_notices(self.tenant);
         notices.await.unwrap()
     }
 
@@ -809,6 +807,17 @@ impl Harness {
         })
         .await;
         waited.expect("timed out waiting for system notices")
+    }
+
+    /// Has the store hand the engine the reports due by `at`, as the engine does once they are
+    /// due, which closes them to later expiries, and checks they are `expected`.
+    async fn engine_reads(&self, at: UtcMillis, expected: &[(UtcMillis, u64)]) {
+        let read = self
+            .store
+            .due_system_notices(self.tenant, at, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reports(&read), expected);
     }
 
     /// Waits until the expiry reports count `rows` in all, and returns them.
@@ -1282,8 +1291,9 @@ async fn a_row_failure_fails_only_that_row() {
 }
 
 /// Rows that outlived `max_delivery_delay` while the process was down expire unsent into one
-/// `system.deliveries_expired` report, due a minute after they expired; rows expiring later
-/// within the hour are counted into the next one, due an hour after the first.
+/// `system.deliveries_expired` report, due a minute after they expired; once the engine has read
+/// it, rows expiring later within the hour are counted into the next one, due an hour after the
+/// first.
 #[tokio::test]
 async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
     let mut h = Harness::open().await;
@@ -1317,6 +1327,7 @@ async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
             if max_delivery_delay == ten_minutes),
         "{notices:?}"
     );
+    h.engine_reads(at(12 * 60), &[(at(12 * 60), 3)]).await;
 
     // Two more are rate limited past their ten minutes.
     let mut limited = Vec::new();
@@ -1740,6 +1751,7 @@ async fn stopping_within_the_hour_reports_no_expiries_early() {
     h.start();
     h.settled(&old, |record| record.status == DeliveryStatus::Expired)
         .await;
+    h.engine_reads(at(12 * 60), &[(at(12 * 60), 1)]).await;
 
     let (limited, item) = h.alert(discord);
     h.sender.script(

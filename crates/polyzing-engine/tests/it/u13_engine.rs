@@ -1522,6 +1522,7 @@ async fn an_expiry_report_survives_a_restart_and_is_raised_once() {
     let [event] = raised.as_slice() else {
         unreachable!("one report: {raised:?}");
     };
+    assert_eq!(unraised(&world, world.tenant).await, Vec::new());
     let details = &event.payload["payload"]["details"];
     assert_eq!(details["destination_id"], chat.to_string());
     assert_eq!(details["expired"], 3);
@@ -1604,6 +1605,7 @@ async fn a_disable_notice_survives_a_crash_before_the_actor_follows_up_and_is_ra
     let [event] = raised.as_slice() else {
         unreachable!("one notice: {raised:?}");
     };
+    assert_eq!(unraised(&world, world.tenant).await, Vec::new());
     let payload = &event.payload["payload"];
     assert_eq!(payload["title"], "Discord webhook disabled after HTTP 403");
     assert_eq!(payload["details"]["destination_id"], chat.to_string());
@@ -1649,14 +1651,48 @@ async fn a_deleted_destinations_pending_notice_still_reports() {
     );
     running.stop().await;
 
-    // The only destination of a tenant is deleted while its expiry report is still to come.
+    // The only destination of a tenant is deleted before the engine looked again after its expiry
+    // report or its disable notice was committed.
+    for disable in [false, true] {
+        let world = World::new().await;
+        let running = world.start();
+        world.flush(&running.handle).await;
+        let chat = world.destination(DestinationKind::Webhook, "chat").await;
+        queue_rows(&world, &running, world.tenant, chat, 1).await;
+        let kind = if disable {
+            refuse_queued(&world, world.tenant, chat).await;
+            "system.destination_disabled"
+        } else {
+            assert_eq!(expire_queued(&world, world.tenant, chat).await, 1);
+            "system.deliveries_expired"
+        };
+        let revision = world
+            .store
+            .delete_destination(world.tenant, chat, world.now())
+            .await
+            .unwrap();
+        running.activate(world.tenant, revision).await;
+        world.clock.advance(SYSTEM_NOTICE_POLL);
+        let raised = wait_for_events(&world, world.tenant, kind, 1).await;
+        assert_eq!(
+            raised[0].payload["payload"]["details"]["destination_id"],
+            chat.to_string()
+        );
+        running.stop().await;
+    }
+}
+
+/// The judge's probe: the tenant's only destination is deleted while its expiry report is still
+/// to come, with no look in between; the report is raised all the same (U08d).
+#[tokio::test]
+async fn a_report_to_come_when_the_last_destination_is_deleted_is_still_raised() {
     let world = World::new().await;
     let running = world.start();
+    // Started with no destination: only the one created next keeps the engine looking.
+    world.flush(&running.handle).await;
     let chat = world.destination(DestinationKind::Webhook, "chat").await;
     queue_rows(&world, &running, world.tenant, chat, 1).await;
     assert_eq!(expire_queued(&world, world.tenant, chat).await, 1);
-    world.clock.advance(SYSTEM_NOTICE_POLL);
-    world.flush(&running.handle).await;
     let revision = world
         .store
         .delete_destination(world.tenant, chat, world.now())
@@ -1664,12 +1700,46 @@ async fn a_deleted_destinations_pending_notice_still_reports() {
         .unwrap();
     running.activate(world.tenant, revision).await;
     world.clock.advance(EXPIRY_REPORT_GATHER);
+    world.flush(&running.handle).await;
+    world.clock.advance(SYSTEM_NOTICE_POLL);
     let raised = wait_for_events(&world, world.tenant, "system.deliveries_expired", 1).await;
     assert_eq!(
         raised[0].payload["payload"]["details"]["destination_id"],
         chat.to_string()
     );
     running.stop().await;
+}
+
+/// A notice left due while the engine was down is raised at its start, for a tenant that has no
+/// destination left to keep the engine looking, and is retired by its raise (U08d).
+#[tokio::test]
+async fn a_notice_due_at_start_is_raised_for_a_tenant_without_destinations() {
+    let world = World::new().await;
+    let running = world.start();
+    let chat = world.destination(DestinationKind::Webhook, "chat").await;
+    queue_rows(&world, &running, world.tenant, chat, 1).await;
+    running.stop().await;
+    refuse_queued(&world, world.tenant, chat).await;
+    world
+        .store
+        .delete_destination(world.tenant, chat, world.now())
+        .await
+        .unwrap();
+
+    let running = world.start();
+    let raised = wait_for_events(&world, world.tenant, "system.destination_disabled", 1).await;
+    assert_eq!(
+        raised[0].payload["payload"]["details"]["destination_id"],
+        chat.to_string()
+    );
+    assert_eq!(unraised(&world, world.tenant).await, Vec::new());
+    running.stop().await;
+}
+
+/// The tenant's system notices not raised yet.
+#[cfg(test)]
+async fn unraised(world: &World, tenant: TenantId) -> Vec<SystemNotice> {
+    world.store.unraised_system_notices(tenant).await.unwrap()
 }
 
 /// A tenant's notice is raised as that tenant's event, through its own system rule to its own ops

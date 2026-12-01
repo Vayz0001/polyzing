@@ -15,11 +15,13 @@
 //!
 //! Delivery's `system.destination_disabled` and `system.deliveries_expired` are durable
 //! notices in the store (A §7.3). The engine raises the due ones of every installed tenant at
-//! start, and looks again every [`SYSTEM_NOTICE_POLL`] while a tenant has a destination (only
-//! delivery to one commits notices) or notices are still to come, whether their destination is
-//! on, off or deleted. Each is raised under the event id, time and content the notice keeps, and
-//! storing its event retires it in the batch's transaction, so a notice is raised once: a retry or
-//! a restart finds it retired, and a repeated insert of its event is a commit conflict.
+//! start, and looks again [`SYSTEM_NOTICE_POLL`] after each look while a tenant has had a
+//! destination since the previous one (only delivery to a destination commits notices, before
+//! its deletion, which makes its report due) or that look left notices it could not raise,
+//! whether their destination is on, off or deleted. Each is raised under the event id, time and
+//! content the notice keeps, and storing its event retires it in the batch's transaction, so a
+//! notice is raised once: a retry or a restart finds it retired, and a repeated insert of its
+//! event is a commit conflict.
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -47,9 +49,6 @@ use crate::engine::{BATCH_EVENTS, EngineError, EngineStore};
 
 /// How often the running engine looks for system notices that came due (A §7.3).
 pub const SYSTEM_NOTICE_POLL: Duration = Duration::from_secs(10);
-
-/// The end of time: notices due by then are every notice not raised yet.
-const LATEST: UtcMillis = UtcMillis::from_millis(i64::MAX);
 
 impl Planner<'_> {
     /// A tenant's own fact from the facts lane: a system event is stored as the tenant's event,
@@ -339,15 +338,21 @@ impl<S: EngineStore> Core<S> {
     }
 
     /// When the engine next looks for system notices: [`SYSTEM_NOTICE_POLL`] after its last look,
-    /// while a tenant has a destination, whose delivery may commit notices, or that look left
-    /// notices to raise later; `None` otherwise, so an engine without either sets no timer.
-    pub(crate) fn notices_due(&self) -> Option<UtcMillis> {
-        let watched = self.notices_pending
-            || self
-                .tenants
-                .values()
-                .any(|installed| !installed.destinations.is_empty());
-        watched.then(|| self.notices_looked.saturating_add(SYSTEM_NOTICE_POLL))
+    /// while a tenant has had a destination since then, whose delivery may have committed notices
+    /// before it was deleted, or that look left notices to raise; `None` otherwise, so an engine
+    /// without either sets no timer. Called before each wait of the engine loop, so a destination
+    /// installed even for one turn of it is seen.
+    pub(crate) fn notices_due(&mut self) -> Option<UtcMillis> {
+        self.notices_watched |= self.has_destinations();
+        self.notices_watched
+            .then(|| self.notices_looked.saturating_add(SYSTEM_NOTICE_POLL))
+    }
+
+    /// Whether an installed tenant has a destination.
+    fn has_destinations(&self) -> bool {
+        self.tenants
+            .values()
+            .any(|installed| !installed.destinations.is_empty())
     }
 
     /// Raises the system notices due now of every installed tenant, a batch at a time. Each
@@ -366,16 +371,16 @@ impl<S: EngineStore> Core<S> {
             .unwrap_or(NonZeroU32::MIN);
         let mut tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
         tenants.sort_unstable();
-        let mut pending = false;
+        let mut left = false;
         for tenant in tenants {
-            pending |= self.raise_tenant_notices(tenant, now, page).await?;
+            left |= self.raise_tenant_notices(tenant, now, page).await?;
         }
-        self.notices_pending = pending;
+        self.notices_watched = left || self.has_destinations();
         Ok(())
     }
 
-    /// Raises the tenant's notices due by `now`, `page` at a time, and says whether any are left
-    /// to raise later.
+    /// Raises the tenant's notices due by `now`, `page` at a time, and says whether it left some
+    /// it could not read or raise.
     async fn raise_tenant_notices(
         &mut self,
         tenant: TenantId,
@@ -386,9 +391,8 @@ impl<S: EngineStore> Core<S> {
         // and the next look tries it again.
         let mut taken = HashSet::new();
         loop {
-            // Read past `now`, so the look also learns whether notices are still to come.
-            let unraised = match self.store.due_system_notices(tenant, LATEST, page).await {
-                Ok(unraised) => unraised,
+            let due = match self.store.due_system_notices(tenant, now, page).await {
+                Ok(due) => due,
                 Err(error) => {
                     warn!(
                         %tenant,
@@ -398,21 +402,18 @@ impl<S: EngineStore> Core<S> {
                     return Ok(true);
                 }
             };
-            let full = u32::try_from(unraised.len()).is_ok_and(|read| read >= page.get());
-            let later = unraised.iter().any(|notice| notice.at > now);
-            let items: Vec<Item> = unraised
+            let full = u32::try_from(due.len()).is_ok_and(|read| read >= page.get());
+            let items: Vec<Item> = due
                 .iter()
-                .filter(|notice| notice.at <= now && taken.insert(notice.event))
+                .filter(|notice| taken.insert(notice.event))
                 .map(|notice| Item::Fact(Box::new(notice_envelope(notice))))
                 .collect();
             if items.is_empty() {
-                return Ok(!unraised.is_empty());
+                return Ok(!due.is_empty());
             }
             self.run_batch(items).await?;
-            // Notices come earliest first: a page that reached past `now`, or was not full, held
-            // every one due.
-            if later || !full {
-                return Ok(later);
+            if !full {
+                return Ok(false);
             }
         }
     }

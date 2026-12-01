@@ -2951,11 +2951,11 @@ fn notice_event(notice: &SystemNotice) -> NewEvent {
 }
 
 /// The system notices delivery commits for the engine (U08d): expiries count into a report due a
-/// minute after the first and then at most hourly, sealed 10 s before it is due; a disable
-/// enqueues one notice in its transaction; storing a notice's event retires it in that
-/// transaction and a rolled-back batch leaves it due; a deleted destination's notices still
-/// report; each tenant reads only its own, oldest first, up to the limit; and notices keep their
-/// event ids across a reopen.
+/// minute after the first and then at most hourly, until it is read, and a report once read
+/// counts no later expiry; a disable enqueues one notice in its transaction; storing a notice's
+/// event retires it in that transaction and a rolled-back batch leaves it due; a deleted
+/// destination's notices still report, its report to come at once; each tenant reads only its
+/// own, oldest first, up to the limit; and notices keep their event ids across a reopen.
 async fn system_notices<B>(
     suite: &mut Suite,
     backend: &B,
@@ -2972,7 +2972,7 @@ where
     let start = at(400_000);
     let after = |seconds: u64| start.saturating_add(Duration::from_secs(seconds));
 
-    suite.case("an expiry counts into a report due a minute later, sealed 10 s before it is due");
+    suite.case("expiries count into a report due a minute after the first, until it is read");
     let te = new_target(suite, &store, ta).await?;
     expire_one(suite, &store, &te, start).await?;
     suite.eq(
@@ -3003,11 +3003,11 @@ where
             .await,
     )?;
     complete_all(suite, &store, a, &[stale.delivery], &token, after(49)).await?;
-    expire_one(suite, &store, &te, after(50)).await?;
+    expire_one(suite, &store, &te, after(59)).await?;
     let first = notices_of(suite, &store, &te, after(60)).await?;
     suite.eq(
         "the first report",
-        &vec![report(a, after(60), 2)],
+        &vec![report(a, after(60), 3)],
         &said(&first),
     )?;
     suite.eq(
@@ -3015,10 +3015,15 @@ where
         &first,
         &notices_of(suite, &store, &te, after(3_659)).await?,
     )?;
+
+    suite.case("a report once read counts no later expiry, whatever the expiring clock says");
+    // Read before it was due by the expiring clock: an expire whose write lands after the read
+    // opens the next report, so the report read keeps its count.
+    expire_one(suite, &store, &te, after(30)).await?;
     suite.eq(
-        "the sealed expiry, in the next report an hour after the first",
-        &vec![report(a, after(60), 2), report(a, after(3_660), 1)],
-        &said(&notices_of(suite, &store, &te, after(3_660)).await?),
+        "the report read, unchanged",
+        &first,
+        &notices_of(suite, &store, &te, after(3_659)).await?,
     )?;
 
     suite.case("storing a notice's event retires it in that transaction, and only then");
@@ -3052,9 +3057,9 @@ where
     )?;
     commit(suite, &store, vec![BatchItem::Event(notice_event(raised))]).await?;
     suite.eq(
-        "only the next report is left",
-        &vec![report(a, after(3_660), 1)],
-        &said(&notices_of(suite, &store, &te, after(3_660)).await?),
+        "nothing due once it is retired",
+        &0,
+        &notices_of(suite, &store, &te, after(3_659)).await?.len(),
     )?;
     conflict(
         suite,
@@ -3065,12 +3070,12 @@ where
     .await?;
 
     suite.case(
-        "the report after a raised one is due an hour after it, or a minute after a later expiry",
+        "the report after a read one is due an hour after it, or a minute after a later expiry",
     );
     expire_one(suite, &store, &te, after(600)).await?;
     let second = notices_of(suite, &store, &te, after(3_660)).await?;
     suite.eq(
-        "the open report counts it",
+        "the next report counts the expiry after the read and a later one",
         &vec![report(a, after(3_660), 2)],
         &said(&second),
     )?;
@@ -3146,7 +3151,7 @@ where
         &said(&notices_of(suite, &store, &tw, a_day).await?),
     )?;
 
-    suite.case("a deleted destination's notices still report");
+    suite.case("a deleted destination's notices still report, its report to come at once");
     suite.ok(
         "delete_destination",
         store.delete_destination(a, tr.destination, a_day).await,
@@ -3155,6 +3160,21 @@ where
         "the disable notice",
         &vec![(a, DestinationKind::Webhook, disabled_at, refused)],
         &said(&notices_of(suite, &store, &tr, a_day).await?),
+    )?;
+    let tx = new_target(suite, &store, ta).await?;
+    let expired_at = at(600_000);
+    expire_one(suite, &store, &tx, expired_at).await?;
+    let deleted_at = expired_at.saturating_add(Duration::from_secs(10));
+    suite.ok(
+        "delete_destination",
+        store
+            .delete_destination(a, tx.destination, deleted_at)
+            .await,
+    )?;
+    suite.eq(
+        "the report due at the deletion",
+        &vec![report(a, deleted_at, 1)],
+        &said(&notices_of(suite, &store, &tx, deleted_at).await?),
     )?;
 
     suite.case("each tenant reads only its own notices, oldest first, up to the limit");

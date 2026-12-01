@@ -36,8 +36,8 @@ use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue,
     DeliveryStatus, DigestClose, DigestMember, DisableCause, DueDigest, EXPIRY_REPORT_EVERY,
-    EXPIRY_REPORT_GATHER, EXPIRY_REPORT_SEAL, ExternalId, FailDisposition, FailureStreak,
-    LeaseOutcome, NewDelivery, NoticeKind, SkipReason, SystemNotice, WEBHOOK_FAILURE_LIMIT,
+    EXPIRY_REPORT_GATHER, ExternalId, FailDisposition, FailureStreak, LeaseOutcome, NewDelivery,
+    NoticeKind, SkipReason, SystemNotice, WEBHOOK_FAILURE_LIMIT,
 };
 use polyzing_store::usage::UtcDay;
 use rusqlite::{OptionalExtension, Row, Transaction, named_params, params};
@@ -962,20 +962,13 @@ fn disable(
         return Ok(AttemptCommit::Applied);
     }
     let revision = bump_config_revision(tx, tenant)?;
-    let tenant = tenant_key(tenant);
-    // A raised notice of an earlier disable has nothing left to do.
-    tx.prepare_cached(
-        "DELETE FROM system_notices WHERE tenant_id = ?1 AND destination_id = ?2
-             AND kind = 'destination_disabled' AND raised = 1",
-    )?
-    .execute(params![tenant, destination])?;
     tx.prepare_cached(
         "INSERT INTO system_notices (tenant_id, event_id, destination_id, destination_kind, kind,
              due_at, error, failures)
          VALUES (?1, ?2, ?3, ?4, 'destination_disabled', ?5, ?6, ?7)",
     )?
     .execute(params![
-        tenant,
+        tenant_key(tenant),
         EventId::new(now).as_uuid().as_bytes(),
         destination,
         col::destination_kind_name(row.kind),
@@ -987,10 +980,11 @@ fn disable(
 }
 
 /// Counts an expired row into its destination's expiry report (A §7.3): into the latest report
-/// while it is not raised and more than [`EXPIRY_REPORT_SEAL`] from due at `now`, else into a new
-/// one due [`EXPIRY_REPORT_GATHER`] after `now`, or [`EXPIRY_REPORT_EVERY`] after the latest
-/// report when that is later, keeping `max_delivery_delay`. A new report replaces the raised ones
-/// before it, which only timed it.
+/// until `due_system_notices` has read and sealed it, else into a new one due
+/// [`EXPIRY_REPORT_GATHER`] after `now`, or [`EXPIRY_REPORT_EVERY`] after the latest report when
+/// that is later, keeping `max_delivery_delay`. The seal is read in this writer transaction, so a
+/// report counts exactly the expiries committed before it was read. A new report replaces the
+/// raised ones before it, which only timed it.
 fn count_expiry(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1001,7 +995,7 @@ fn count_expiry(
     let tenant = tenant_key(tenant);
     let latest: Option<([u8; 16], UtcMillis, bool)> = tx
         .prepare_cached(
-            "SELECT event_id, due_at, raised FROM system_notices
+            "SELECT event_id, due_at, sealed OR raised FROM system_notices
              WHERE tenant_id = ?1 AND destination_id = ?2 AND kind = 'deliveries_expired'
              ORDER BY due_at DESC LIMIT 1",
         )?
@@ -1009,9 +1003,7 @@ fn count_expiry(
             Ok((found.get(0)?, col::millis(found, 1)?, found.get(2)?))
         })
         .optional()?;
-    if let Some((event, due_at, false)) = latest
-        && due_at > now.saturating_add(EXPIRY_REPORT_SEAL)
-    {
+    if let Some((event, _, false)) = latest {
         tx.prepare_cached("UPDATE system_notices SET expired = expired + 1 WHERE event_id = ?1")?
             .execute([event])?;
         return Ok(());
@@ -1057,6 +1049,9 @@ const RELEASE: &str = "claim_token = NULL, lease_until = NULL";
 /// Every outstanding lease on its rows is invalidated: a holder's fenced writes return `Lost`, so
 /// it starts no new request; a request already in flight cannot be recalled.
 ///
+/// Its system notices not raised yet stay to be raised, its expiry report still to come due at
+/// once; a raised report, which only timed the next one, goes.
+///
 /// # Errors
 ///
 /// Any SQLite failure.
@@ -1095,10 +1090,16 @@ pub(crate) fn finalize_deleted_destination(
         "DELETE FROM delivery_failure_streaks WHERE tenant_id = ?1 AND destination_id = ?2",
     )?
     .execute(params![tenant, destination])?;
+    // Its raised report only timed the next one, and a report still to come is due at once.
     tx.prepare_cached(
         "DELETE FROM system_notices WHERE tenant_id = ?1 AND destination_id = ?2 AND raised = 1",
     )?
     .execute(params![tenant, destination])?;
+    tx.prepare_cached(
+        "UPDATE system_notices SET due_at = min(due_at, ?3)
+         WHERE tenant_id = ?1 AND destination_id = ?2",
+    )?
+    .execute(params![tenant, destination, now.as_millis()])?;
     Ok(())
 }
 
@@ -1324,55 +1325,63 @@ fn requeue_skipped(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
-/// The tenant's notices due by `now`, at most `limit`, by due time then event id.
-fn due_notices(
+/// The columns [`notice`] decodes, in order.
+const NOTICE_COLUMNS: &str = "tenant_id, event_id, destination_id, destination_kind, due_at, kind,
+    expired, error, failures, max_delivery_delay_ms";
+
+/// The notice in the [`NOTICE_COLUMNS`] of `row`.
+fn notice(row: &Row<'_>) -> rusqlite::Result<SystemNotice> {
+    let kind: String = row.get(5)?;
+    let kind = match kind.as_str() {
+        "deliveries_expired" => {
+            let expired: u64 = col::int(row, 6)?;
+            NoticeKind::DeliveriesExpired {
+                expired: NonZeroU64::new(expired)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(6, 0))?,
+                max_delivery_delay: Duration::from_millis(col::int(row, 9)?),
+            }
+        }
+        "destination_disabled" => NoticeKind::DestinationDisabled(DisableCause {
+            error: col::parsed(row, 7)?,
+            failures: col::opt_int::<u32>(row, 8)?.and_then(NonZeroU32::new),
+        }),
+        _ => return Err(col::undecodable(5, col::UnknownName(kind))),
+    };
+    Ok(SystemNotice {
+        tenant: TenantId::from_uuid(col::uuid(row, 0)?),
+        event: EventId::from_uuid(col::uuid(row, 1)?),
+        destination: DestinationId::from_uuid(col::uuid(row, 2)?),
+        destination_kind: col::name_of(row, 3, &DESTINATION_KINDS, col::destination_kind_name)?,
+        at: col::millis(row, 4)?,
+        kind,
+    })
+}
+
+/// The tenant's notices due by `now` and not raised, at most `limit`, by due time then event
+/// id, sealed as they are read: an expiry committed after this transaction counts into the next
+/// report (`count_expiry`), so what the engine raises is what it read.
+fn seal_due_notices(
     tx: &Transaction<'_>,
     tenant: TenantId,
     now: UtcMillis,
     limit: NonZeroU32,
 ) -> rusqlite::Result<Vec<SystemNotice>> {
-    let mut rows = tx.prepare_cached(
-        "SELECT tenant_id, event_id, destination_id, destination_kind, due_at, kind, expired,
-             error, failures, max_delivery_delay_ms
-         FROM system_notices
-         WHERE tenant_id = ?1 AND raised = 0 AND due_at <= ?2
-         ORDER BY due_at, event_id LIMIT ?3",
-    )?;
-    rows.query_map(
-        params![tenant_key(tenant), now.as_millis(), limit.get()],
-        |row| {
-            let kind: String = row.get(5)?;
-            let kind = match kind.as_str() {
-                "deliveries_expired" => {
-                    let expired: u64 = col::int(row, 6)?;
-                    NoticeKind::DeliveriesExpired {
-                        expired: NonZeroU64::new(expired)
-                            .ok_or(rusqlite::Error::IntegralValueOutOfRange(6, 0))?,
-                        max_delivery_delay: Duration::from_millis(col::int(row, 9)?),
-                    }
-                }
-                "destination_disabled" => NoticeKind::DestinationDisabled(DisableCause {
-                    error: col::parsed(row, 7)?,
-                    failures: col::opt_int::<u32>(row, 8)?.and_then(NonZeroU32::new),
-                }),
-                _ => return Err(col::undecodable(5, col::UnknownName(kind))),
-            };
-            Ok(SystemNotice {
-                tenant: TenantId::from_uuid(col::uuid(row, 0)?),
-                event: EventId::from_uuid(col::uuid(row, 1)?),
-                destination: DestinationId::from_uuid(col::uuid(row, 2)?),
-                destination_kind: col::name_of(
-                    row,
-                    3,
-                    &DESTINATION_KINDS,
-                    col::destination_kind_name,
-                )?,
-                at: col::millis(row, 4)?,
-                kind,
-            })
-        },
-    )?
-    .collect()
+    let mut rows = tx.prepare_cached(&format!(
+        "UPDATE system_notices SET sealed = 1
+         WHERE event_id IN (SELECT event_id FROM system_notices
+                            WHERE tenant_id = ?1 AND raised = 0 AND due_at <= ?2
+                            ORDER BY due_at, event_id LIMIT ?3)
+         RETURNING {NOTICE_COLUMNS}"
+    ))?;
+    let mut sealed = rows
+        .query_map(
+            params![tenant_key(tenant), now.as_millis(), limit.get()],
+            notice,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // RETURNING follows no order.
+    sealed.sort_by_key(|notice| (notice.at, notice.event));
+    Ok(sealed)
 }
 
 fn tx_error(error: TxError) -> StoreError {
@@ -1383,6 +1392,27 @@ fn tx_error(error: TxError) -> StoreError {
 }
 
 impl SqliteStore {
+    /// The tenant's system notices not raised yet, due or not, by due time then event id, as they
+    /// stand: an inspection that seals nothing, unlike `DeliveryQueue::due_system_notices`.
+    ///
+    /// # Errors
+    ///
+    /// The read pool's error.
+    pub async fn unraised_system_notices(
+        &self,
+        tenant: TenantId,
+    ) -> StoreResult<Vec<SystemNotice>> {
+        self.reads()
+            .with(move |tx| {
+                let mut rows = tx.prepare_cached(&format!(
+                    "SELECT {NOTICE_COLUMNS} FROM system_notices
+                     WHERE tenant_id = ?1 AND raised = 0 ORDER BY due_at, event_id"
+                ))?;
+                rows.query_map([tenant_key(tenant)], notice)?.collect()
+            })
+            .await
+    }
+
     /// Runs one fenced update on the control lane, with everything it decides in its transaction.
     async fn fence<T, F>(&self, update: F) -> StoreResult<T>
     where
@@ -1750,8 +1780,10 @@ impl DeliveryQueue for SqliteStore {
         now: UtcMillis,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<SystemNotice>> {
-        self.engine_reader()
-            .with(move |tx| due_notices(tx, tenant, now, limit))
+        self.writer()
+            .run(WriteLane::Control, move |tx, _| {
+                seal_due_notices(tx, tenant, now, limit).map_err(store_error)
+            })
             .await
     }
 }

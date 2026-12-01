@@ -48,7 +48,7 @@ async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 36,
+        cases: 37,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -1098,6 +1098,84 @@ async fn a_notice_retires_with_its_event_or_not_at_all() {
         store.commit_batch(batch()).await,
         Err(CommitError::Conflict(0))
     ));
+}
+
+/// The tenant's `system_notices` rows about `destination`, raised or not.
+#[cfg(test)]
+async fn notice_rows(store: &SqliteStore, tenant: TenantId, destination: DestinationId) -> i64 {
+    store
+        .writer()
+        .run(WriteLane::Control, move |tx, _| {
+            tx.query_row(
+                "SELECT count(*) FROM system_notices WHERE tenant_id = ?1 AND destination_id = ?2",
+                (
+                    tenant.as_uuid().as_bytes(),
+                    destination.as_uuid().as_bytes(),
+                ),
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap()
+}
+
+/// A raised notice leaves no row behind unless it times the next report: a disable's notice and
+/// the reports of a deleted destination go once raised, and a live destination keeps only its
+/// latest raised report.
+#[tokio::test]
+async fn raised_notices_leave_no_row_but_the_one_that_times_the_next_report() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let live = webhook(&store, tenant).await;
+    let gone = webhook(&store, tenant).await;
+    let (_, expiring) = commit_row(
+        &store,
+        tenant,
+        (live, DestinationKind::Webhook, 1),
+        PUSH,
+        at(0),
+    )
+    .await;
+    let (token, _) = claim_streaks(&store, tenant, live, at(0)).await;
+    applied(store.expire(tenant, expiring, &token, DELAY, at(5)).await);
+    let to = (gone, DestinationKind::Webhook, 1);
+    let (_, expiring) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (_, refused) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, gone, at(0)).await;
+    applied(store.expire(tenant, expiring, &token, DELAY, at(5)).await);
+    applied(store.mark_sent(tenant, refused, &token, at(5)).await);
+    let disabled = store
+        .fail(
+            tenant,
+            refused,
+            &token,
+            &DeliveryError::Http(404),
+            FailDisposition::Refused,
+            at(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(disabled, AttemptCommit::Disabled { .. }),
+        "{disabled:?}"
+    );
+    store
+        .delete_destination(tenant, gone, at(10))
+        .await
+        .unwrap();
+
+    let due = notices(&store, tenant, at(65)).await;
+    assert_eq!(due.len(), 3, "{due:?}");
+    for notice in &due {
+        let batch = Batch {
+            items: vec![BatchItem::Event(notice_event(notice))],
+            lane: BatchLane::Facts,
+        };
+        store.commit_batch(batch).await.unwrap();
+    }
+    assert_eq!(notices(&store, tenant, at(100_000)).await, Vec::new());
+    assert_eq!(notice_rows(&store, tenant, gone).await, 0);
+    assert_eq!(notice_rows(&store, tenant, live).await, 1);
 }
 
 /// A disable commits in the transaction that records the outcome which caused it, with the
