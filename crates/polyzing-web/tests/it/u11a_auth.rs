@@ -28,8 +28,8 @@ use polyzing_core::crypto::{ApiKey, ApiKeyPepper, MasterKey, PasswordHash, Setup
 use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{TenantId, UserId};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiScope, ApiScopes, AuditAction, AuditLog, KeyGrant, NewApiKey, NewSource,
-    SourceName, SourceStore, UserStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditAction, AuditActor, AuditLog, AuditTarget, KeyGrant,
+    NewApiKey, NewSource, SourceName, SourceStore, UserStore,
 };
 use polyzing_store::tenancy::TenantStore;
 use polyzing_testkit::clock::ManualClock;
@@ -146,7 +146,10 @@ impl Harness {
     /// Creates the Owner with `password`, as setup would.
     async fn owner(&self, password: &str) -> TestResult<UserId> {
         let hash = PasswordHash::hash(&password.to_owned().into())?;
-        Ok(self.store.create_owner(self.tenant, &hash, NOW).await?)
+        Ok(self
+            .store
+            .create_owner(self.tenant, &hash, AuditActor::System, NOW)
+            .await?)
     }
 
     /// Logs in with `password` and returns the answer.
@@ -154,12 +157,17 @@ impl Harness {
         self.send(form("/login", &[("password", password)])?).await
     }
 
-    /// The tenant's audit actions, oldest first.
+    /// The tenant's audit actions, oldest first, without the entries of the harness's own
+    /// store writes, which act as `AuditActor::System`.
     async fn audit(&self) -> TestResult<Vec<AuditAction>> {
         let limit = NonZeroU32::new(100).ok_or("zero")?;
         let mut entries = self.store.audit_entries(self.tenant, limit).await?;
         entries.reverse();
-        Ok(entries.into_iter().map(|entry| entry.action).collect())
+        Ok(entries
+            .into_iter()
+            .filter(|entry| entry.actor != AuditActor::System)
+            .map(|entry| entry.action)
+            .collect())
     }
 
     fn write_setup_token(&self) -> TestResult<String> {
@@ -219,7 +227,13 @@ impl Harness {
             let source = NewSource { name };
             Some(
                 self.store
-                    .create_source(self.tenant, &source, &Limits::default(), NOW)
+                    .create_source(
+                        self.tenant,
+                        &source,
+                        &Limits::default(),
+                        AuditActor::System,
+                        NOW,
+                    )
                     .await?,
             )
         } else {
@@ -231,7 +245,9 @@ impl Harness {
             grant: KeyGrant::new(scopes, source)?,
             expires_at: None,
         };
-        self.store.create_api_key(self.tenant, &new, NOW).await?;
+        self.store
+            .create_api_key(self.tenant, &new, AuditActor::System, NOW)
+            .await?;
         Ok(key)
     }
 }
@@ -458,8 +474,30 @@ async fn setup_needs_the_token_sets_the_password_and_deletes_the_token() -> Test
     assert_eq!(done.status, StatusCode::SEE_OTHER);
     assert_eq!(done.header(LOCATION), Some("/login"));
     assert!(!h.token_path.exists(), "the token is deleted after use");
-    assert!(h.store.owner_credentials(h.tenant).await?.is_some());
+    let owner = h
+        .store
+        .owner_credentials(h.tenant)
+        .await?
+        .ok_or("no owner after setup")?
+        .user;
     assert_eq!(h.audit().await?, [AuditAction::Setup]);
+    let limit = NonZeroU32::new(10).ok_or("zero")?;
+    let entries: Vec<_> = h
+        .store
+        .audit_entries(h.tenant, limit)
+        .await?
+        .into_iter()
+        .map(|entry| (entry.actor, entry.action, entry.target))
+        .collect();
+    assert_eq!(
+        entries,
+        [(
+            AuditActor::Unauthenticated,
+            AuditAction::Setup,
+            Some(AuditTarget::User(owner))
+        )],
+        "the setup link holds no account: the entry names no actor"
+    );
 
     let reused = h
         .send(fields(
@@ -578,7 +616,11 @@ async fn login_sets_a_host_only_strict_cookie_and_a_new_session_each_time() -> T
         .send(with_session(get("/login")?, &second_session)?)
         .await?;
     assert_eq!(new.status, StatusCode::SEE_OTHER);
-    assert_eq!(h.audit().await?, [AuditAction::Login, AuditAction::Login]);
+    // Ending the replaced session is a logout of its own, written with the delete.
+    assert_eq!(
+        h.audit().await?,
+        [AuditAction::Login, AuditAction::Logout, AuditAction::Login]
+    );
     Ok(())
 }
 
@@ -835,7 +877,9 @@ async fn api_keys_skip_csrf_and_never_read_cookies() -> TestResult {
     let session_as_owner = with_session(get("/v1/owner-only")?, &browser.session)?;
     assert_eq!(h.send(session_as_owner).await?.status, StatusCode::OK);
 
-    h.store.revoke_api_key(h.tenant, reader.id(), NOW).await?;
+    h.store
+        .revoke_api_key(h.tenant, reader.id(), AuditActor::System, NOW)
+        .await?;
     let revoked = h
         .send(with_key(get("/v1/whoami")?, reader.expose_secret())?)
         .await?;
@@ -953,7 +997,9 @@ async fn keys_made_with_the_master_keys_pepper_verify_through_the_subkey() -> Te
         grant: KeyGrant::new(ApiScopes::empty().with(ApiScope::AlertsRead), None)?,
         expires_at: None,
     };
-    h.store.create_api_key(h.tenant, &new, NOW).await?;
+    h.store
+        .create_api_key(h.tenant, &new, AuditActor::System, NOW)
+        .await?;
     let answer = h
         .send(with_key(get("/v1/whoami")?, foreign.expose_secret())?)
         .await?;

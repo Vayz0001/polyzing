@@ -27,12 +27,13 @@ use polyzing_core::seams::{
 };
 use polyzing_delivery::kinds::{DuplicateKind, KindRegistry};
 use polyzing_store::alerts::{
-    AlertDetail, AlertFilter, AlertMatch, AlertStore, AlertSummary, FloodTrip, TransitionRow,
+    AlertDetail, AlertFilter, AlertMatch, AlertStore, AlertSummary, FloodAssignment, FloodTrip,
+    TransitionRow,
 };
 use polyzing_store::auth::{
-    ApiKeyStore, ApiKeySummary, AuditEntry, AuditLog, KeyUse, NewApiKey, NewSession, NewSource,
-    OwnerCredentials, Role, SessionStore, SourcePatch, SourceStore, StoredApiKey, StoredAuditEntry,
-    StoredSession, StoredSource, StoredUser, UserStore,
+    ApiKeyStore, ApiKeySummary, AuditActor, AuditEntry, AuditLog, KeyUse, NewApiKey, NewSession,
+    NewSource, OwnerCredentials, Role, SessionStore, SourcePatch, SourceStore, StoredApiKey,
+    StoredAuditEntry, StoredSession, StoredSource, StoredUser, UserStore,
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{
@@ -86,9 +87,9 @@ impl TenantStore for NullStore {
 
 impl UserStore for NullStore {
     closed! {
-        fn create_owner(&self, TenantId, &PasswordHash, UtcMillis) -> UserId;
+        fn create_owner(&self, TenantId, &PasswordHash, AuditActor, UtcMillis) -> UserId;
         fn owner_credentials(&self, TenantId) -> Option<OwnerCredentials>;
-        fn set_password(&self, TenantId, UserId, &PasswordHash, UtcMillis) -> u64;
+        fn set_password(&self, TenantId, UserId, &PasswordHash, AuditActor, UtcMillis) -> u64;
         fn user(&self, TenantId, UserId) -> Option<StoredUser>;
         fn role(&self, TenantId, UserId) -> Option<Role>;
     }
@@ -96,19 +97,19 @@ impl UserStore for NullStore {
 
 impl SessionStore for NullStore {
     closed! {
-        fn create_session(&self, TenantId, &NewSession) -> ();
+        fn create_session(&self, TenantId, &NewSession, AuditActor) -> ();
         fn session(&self, &SessionTokenHash, UtcMillis) -> Option<StoredSession>;
         fn touch_session(&self, TenantId, &SessionTokenHash, UtcMillis) -> ();
-        fn delete_session(&self, TenantId, &SessionTokenHash) -> ();
-        fn delete_user_sessions(&self, TenantId, UserId) -> u64;
+        fn delete_session(&self, TenantId, &SessionTokenHash, AuditActor, UtcMillis) -> ();
+        fn delete_user_sessions(&self, TenantId, UserId, AuditActor, UtcMillis) -> u64;
     }
 }
 
 impl SourceStore for NullStore {
     closed! {
-        fn create_source(&self, TenantId, &NewSource, &Limits, UtcMillis) -> SourceId;
-        fn update_source(&self, TenantId, SourceId, &SourcePatch, UtcMillis) -> ();
-        fn delete_source(&self, TenantId, SourceId) -> ();
+        fn create_source(&self, TenantId, &NewSource, &Limits, AuditActor, UtcMillis) -> SourceId;
+        fn update_source(&self, TenantId, SourceId, &SourcePatch, AuditActor, UtcMillis) -> ();
+        fn delete_source(&self, TenantId, SourceId, AuditActor, UtcMillis) -> ();
         fn source(&self, TenantId, SourceId) -> Option<StoredSource>;
         fn sources(&self, TenantId) -> Vec<StoredSource>;
     }
@@ -116,10 +117,10 @@ impl SourceStore for NullStore {
 
 impl ApiKeyStore for NullStore {
     closed! {
-        fn create_api_key(&self, TenantId, &NewApiKey, UtcMillis) -> ();
+        fn create_api_key(&self, TenantId, &NewApiKey, AuditActor, UtcMillis) -> ();
         fn api_key(&self, ApiKeyId, UtcMillis) -> Option<StoredApiKey>;
         fn api_keys(&self, TenantId) -> Vec<ApiKeySummary>;
-        fn revoke_api_key(&self, TenantId, ApiKeyId, UtcMillis) -> ();
+        fn revoke_api_key(&self, TenantId, ApiKeyId, AuditActor, UtcMillis) -> ();
         fn record_key_uses(&self, &[KeyUse]) -> ();
     }
 }
@@ -245,6 +246,7 @@ impl AlertStore for NullStore {
     closed! {
         fn alerts_for_facts(&self, &[FactKey]) -> Vec<AlertMatch>;
         fn flood_trips_since(&self, UtcMillis) -> Vec<FloodTrip>;
+        fn recent_flood_assignments(&self, UtcMillis) -> Vec<FloodAssignment>;
         fn open_signal_alerts(&self) -> Vec<AlertMatch>;
         fn transitions_after(&self, TenantId, Seq, &AlertFilter, NonZeroU32) -> Vec<TransitionRow>;
         fn recent_alerts(
@@ -361,11 +363,13 @@ impl TestStore {
         &self,
         tenant: TenantId,
         token: &SessionTokenHash,
+        actor: AuditActor,
+        now: UtcMillis,
     ) -> StoreResult<()> {
         if self.refuse_deletes.load(Ordering::SeqCst) {
             return Err(StoreError::Saturated);
         }
-        self.sqlite.delete_session(tenant, token).await
+        self.sqlite.delete_session(tenant, token, actor, now).await
     }
 }
 
@@ -403,13 +407,20 @@ impl TenantStore for TestStore {
 
 impl UserStore for TestStore {
     forward! {
-        fn create_owner(&self, tenant: TenantId, password: &PasswordHash, now: UtcMillis) -> UserId;
+        fn create_owner(
+            &self,
+            tenant: TenantId,
+            password: &PasswordHash,
+            actor: AuditActor,
+            now: UtcMillis
+        ) -> UserId;
         fn owner_credentials(&self, tenant: TenantId) -> Option<OwnerCredentials>;
         fn set_password(
             &self,
             tenant: TenantId,
             user: UserId,
             password: &PasswordHash,
+            actor: AuditActor,
             now: UtcMillis
         ) -> u64;
         fn user(&self, tenant: TenantId, user: UserId) -> Option<StoredUser>;
@@ -419,18 +430,26 @@ impl UserStore for TestStore {
 
 impl SessionStore for TestStore {
     forward! {
-        fn create_session(&self, tenant: TenantId, session: &NewSession) -> ();
+        fn create_session(&self, tenant: TenantId, session: &NewSession, actor: AuditActor) -> ();
         fn session(&self, token: &SessionTokenHash, now: UtcMillis) -> Option<StoredSession>;
         fn touch_session(&self, tenant: TenantId, token: &SessionTokenHash, now: UtcMillis) -> ();
-        fn delete_user_sessions(&self, tenant: TenantId, user: UserId) -> u64;
+        fn delete_user_sessions(
+            &self,
+            tenant: TenantId,
+            user: UserId,
+            actor: AuditActor,
+            now: UtcMillis
+        ) -> u64;
     }
 
     fn delete_session(
         &self,
         tenant: TenantId,
         token: &SessionTokenHash,
+        actor: AuditActor,
+        now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.delete_or_refuse(tenant, token)
+        self.delete_or_refuse(tenant, token, actor, now)
     }
 }
 
@@ -441,6 +460,7 @@ impl SourceStore for TestStore {
             tenant: TenantId,
             source: &NewSource,
             limits: &Limits,
+            actor: AuditActor,
             now: UtcMillis
         ) -> SourceId;
         fn update_source(
@@ -448,9 +468,16 @@ impl SourceStore for TestStore {
             tenant: TenantId,
             id: SourceId,
             patch: &SourcePatch,
+            actor: AuditActor,
             now: UtcMillis
         ) -> ();
-        fn delete_source(&self, tenant: TenantId, id: SourceId) -> ();
+        fn delete_source(
+            &self,
+            tenant: TenantId,
+            id: SourceId,
+            actor: AuditActor,
+            now: UtcMillis
+        ) -> ();
         fn source(&self, tenant: TenantId, id: SourceId) -> Option<StoredSource>;
         fn sources(&self, tenant: TenantId) -> Vec<StoredSource>;
     }
@@ -458,10 +485,22 @@ impl SourceStore for TestStore {
 
 impl ApiKeyStore for TestStore {
     forward! {
-        fn create_api_key(&self, tenant: TenantId, key: &NewApiKey, now: UtcMillis) -> ();
+        fn create_api_key(
+            &self,
+            tenant: TenantId,
+            key: &NewApiKey,
+            actor: AuditActor,
+            now: UtcMillis
+        ) -> ();
         fn api_key(&self, id: ApiKeyId, now: UtcMillis) -> Option<StoredApiKey>;
         fn api_keys(&self, tenant: TenantId) -> Vec<ApiKeySummary>;
-        fn revoke_api_key(&self, tenant: TenantId, id: ApiKeyId, now: UtcMillis) -> ();
+        fn revoke_api_key(
+            &self,
+            tenant: TenantId,
+            id: ApiKeyId,
+            actor: AuditActor,
+            now: UtcMillis
+        ) -> ();
         fn record_key_uses(&self, uses: &[KeyUse]) -> ();
     }
 }
@@ -670,6 +709,7 @@ impl AlertStore for TestStore {
     forward! {
         fn alerts_for_facts(&self, keys: &[FactKey]) -> Vec<AlertMatch>;
         fn flood_trips_since(&self, since: UtcMillis) -> Vec<FloodTrip>;
+        fn recent_flood_assignments(&self, now: UtcMillis) -> Vec<FloodAssignment>;
         fn open_signal_alerts(&self) -> Vec<AlertMatch>;
         fn transitions_after(
             &self,

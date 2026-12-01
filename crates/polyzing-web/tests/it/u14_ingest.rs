@@ -27,12 +27,12 @@ use polyzing_core::crypto::{ApiKey, ApiKeyPepper, PasswordHash};
 use polyzing_core::entitlements::{ApiRate, Cap, ConfigEntitlements, Limits};
 use polyzing_core::event::connector::{DedupKey, ItemOutcome};
 use polyzing_core::event::fact::ContentHash;
-use polyzing_core::ids::{EventId, SourceId, TenantId};
+use polyzing_core::ids::{ApiKeyId, EventId, SourceId, TenantId};
 use polyzing_core::seams::{EngineUnavailable, IngestBatch, IngestSink, Lane, SubmitOutcome};
 use polyzing_core::severity::Severity;
 use polyzing_store::auth::{
-    ApiKeyStore, ApiScope, AuditAction, AuditLog, KeyGrant, NewApiKey, NewSource, SessionStore,
-    SourceName, SourcePatch, SourceStatus, SourceStore, UserStore,
+    ApiKeyStore, ApiScope, AuditAction, AuditActor, AuditLog, AuditTarget, KeyGrant, NewApiKey,
+    NewSource, SessionStore, SourceName, SourcePatch, SourceStatus, SourceStore, UserStore,
 };
 use polyzing_store::tenancy::TenantStore;
 use polyzing_testkit::clock::ManualClock;
@@ -228,7 +228,13 @@ impl Harness {
         };
         Ok(self
             .store
-            .create_source(self.tenant, &source, &Limits::default(), NOW)
+            .create_source(
+                self.tenant,
+                &source,
+                &Limits::default(),
+                AuditActor::System,
+                NOW,
+            )
             .await?)
     }
 
@@ -241,7 +247,9 @@ impl Harness {
             grant: KeyGrant::new(scopes.iter().copied().collect(), source)?,
             expires_at: None,
         };
-        self.store.create_api_key(self.tenant, &new, NOW).await?;
+        self.store
+            .create_api_key(self.tenant, &new, AuditActor::System, NOW)
+            .await?;
         Ok(key)
     }
 
@@ -257,7 +265,10 @@ impl Harness {
     /// Creates the Owner and signs a browser in, as login would.
     async fn browser(&self) -> TestResult<Browser> {
         let password = PasswordHash::hash(&"correct horse battery staple".to_owned().into())?;
-        let user = self.store.create_owner(self.tenant, &password, NOW).await?;
+        let user = self
+            .store
+            .create_owner(self.tenant, &password, AuditActor::System, NOW)
+            .await?;
         let revision = self
             .store
             .owner_credentials(self.tenant)
@@ -265,19 +276,26 @@ impl Harness {
             .ok_or("no owner")?
             .revision;
         let (token, new) = session::new_session(user, revision, NOW)?;
-        self.store.create_session(self.tenant, &new).await?;
+        self.store
+            .create_session(self.tenant, &new, AuditActor::System)
+            .await?;
         Ok(Browser {
             cookie: format!("{}={}", session::SESSION_COOKIE, token.expose_secret()),
             csrf: csrf::encode(&new.csrf),
         })
     }
 
-    /// The tenant's audit actions, oldest first.
+    /// The tenant's audit actions, oldest first, without the entries of the harness's own
+    /// store writes, which act as `AuditActor::System`.
     async fn audit(&self) -> TestResult<Vec<AuditAction>> {
         let limit = NonZeroU32::new(100).ok_or("zero")?;
         let mut entries = self.store.audit_entries(self.tenant, limit).await?;
         entries.reverse();
-        Ok(entries.into_iter().map(|entry| entry.action).collect())
+        Ok(entries
+            .into_iter()
+            .filter(|entry| entry.actor != AuditActor::System)
+            .map(|entry| entry.action)
+            .collect())
     }
 }
 
@@ -678,7 +696,9 @@ async fn only_an_events_write_key_of_an_active_source_ingests() -> TestResult {
         status: Some(SourceStatus::Paused),
         ..SourcePatch::default()
     };
-    h.store.update_source(h.tenant, source, &pause, NOW).await?;
+    h.store
+        .update_source(h.tenant, source, &pause, AuditActor::System, NOW)
+        .await?;
     let paused = h.send(ingest(&key, MINIMAL)?).await?;
     let problem = paused.problem(StatusCode::FORBIDDEN, "/forbidden-scope")?;
     assert_eq!(problem["detail"], "The key's source is paused.");
@@ -687,7 +707,7 @@ async fn only_an_events_write_key_of_an_active_source_ingests() -> TestResult {
         ..SourcePatch::default()
     };
     h.store
-        .update_source(h.tenant, source, &resume, NOW)
+        .update_source(h.tenant, source, &resume, AuditActor::System, NOW)
         .await?;
     let answer = h.send(ingest(&key, MINIMAL)?).await?;
     assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
@@ -697,12 +717,16 @@ async fn only_an_events_write_key_of_an_active_source_ingests() -> TestResult {
     answer.problem(StatusCode::FORBIDDEN, "/tenant-suspended")?;
     h.store.suspended.store(false, Ordering::SeqCst);
 
-    h.store.revoke_api_key(h.tenant, key.id(), NOW).await?;
+    h.store
+        .revoke_api_key(h.tenant, key.id(), AuditActor::System, NOW)
+        .await?;
     let answer = h.send(ingest(&key, MINIMAL)?).await?;
     answer.problem(StatusCode::UNAUTHORIZED, "/unauthenticated")?;
 
     let (other, other_key) = h.writer("other").await?;
-    h.store.delete_source(h.tenant, other).await?;
+    h.store
+        .delete_source(h.tenant, other, AuditActor::System, NOW)
+        .await?;
     let answer = h.send(ingest(&other_key, MINIMAL)?).await?;
     answer.problem(StatusCode::UNAUTHORIZED, "/unauthenticated")?;
     assert_eq!(h.sink.batches().len(), 1);
@@ -934,7 +958,9 @@ async fn a_test_event_is_ingested_as_source_test_and_its_id_returned() -> TestRe
         status: Some(SourceStatus::Paused),
         ..SourcePatch::default()
     };
-    h.store.update_source(h.tenant, source, &pause, NOW).await?;
+    h.store
+        .update_source(h.tenant, source, &pause, AuditActor::System, NOW)
+        .await?;
     let paused = h.send(send()?).await?;
     paused.problem(StatusCode::CONFLICT, "/conflict")?;
 
@@ -1214,5 +1240,82 @@ async fn problem_examples_equal_the_handler_output() -> TestResult {
         "problem_limit_exceeded",
         &answer.problem(StatusCode::FORBIDDEN, "/limit-exceeded")?,
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_and_key_changes_are_audited_once_as_the_owner() -> TestResult {
+    let h = harness().await?;
+    let browser = h.browser().await?;
+    let owner_user = h
+        .store
+        .owner_credentials(h.tenant)
+        .await?
+        .ok_or("no owner")?
+        .user;
+    let owner = |method: Method, path: &str, body: &str| {
+        as_owner(request(method, path, body.to_owned())?, &browser)
+    };
+    let created = h
+        .send(owner(Method::POST, "/v1/sources", r#"{"name":"My app"}"#)?)
+        .await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let id = created.json()?["id"].as_str().ok_or("no id")?.to_owned();
+    let source: SourceId = id.parse()?;
+    let path = format!("/v1/sources/{id}");
+    let paused = h
+        .send(owner(Method::PATCH, &path, r#"{"status":"paused"}"#)?)
+        .await?;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    let body = format!(r#"{{"scopes":["events:write"],"source":"{id}"}}"#);
+    let key = h.send(owner(Method::POST, "/v1/keys", &body)?).await?;
+    assert_eq!(key.status, StatusCode::CREATED, "{}", key.text());
+    let key_id: ApiKeyId = key.json()?["id"].as_str().ok_or("no key id")?.parse()?;
+    let revoked = h
+        .send(owner(Method::DELETE, &format!("/v1/keys/{key_id}"), "")?)
+        .await?;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.text());
+    let deleted = h.send(owner(Method::DELETE, &path, "")?).await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+
+    let limit = NonZeroU32::new(100).ok_or("zero")?;
+    let mut entries = h.store.audit_entries(h.tenant, limit).await?;
+    entries.reverse();
+    let found: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| entry.actor != AuditActor::System)
+        .map(|entry| (entry.actor, entry.action, entry.target))
+        .collect();
+    let by_owner = AuditActor::User(owner_user);
+    assert_eq!(
+        found,
+        [
+            (
+                by_owner,
+                AuditAction::SourceCreated,
+                Some(AuditTarget::Source(source))
+            ),
+            (
+                by_owner,
+                AuditAction::SourceUpdated,
+                Some(AuditTarget::Source(source))
+            ),
+            (
+                by_owner,
+                AuditAction::ApiKeyCreated,
+                Some(AuditTarget::ApiKey(key_id))
+            ),
+            (
+                by_owner,
+                AuditAction::ApiKeyRevoked,
+                Some(AuditTarget::ApiKey(key_id))
+            ),
+            (
+                by_owner,
+                AuditAction::SourceDeleted,
+                Some(AuditTarget::Source(source))
+            ),
+        ]
+    );
     Ok(())
 }

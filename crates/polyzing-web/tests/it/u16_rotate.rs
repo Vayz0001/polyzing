@@ -25,7 +25,7 @@ use polyzing_delivery::kinds::{
     ConfigProblem, ConfigUnreadable, DestinationKindOps, KindRegistry, PrepareError,
     PreparedConfig, VerifyOutcome,
 };
-use polyzing_store::auth::{ApiKeyStore, ApiScope, ApiScopes, KeyGrant, NewApiKey};
+use polyzing_store::auth::{ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey};
 use polyzing_store::rules::{
     AllowedMentions, DestinationStore, NewDestination, SealedConfig, StoredDestination,
 };
@@ -306,7 +306,9 @@ impl Harness {
             grant: KeyGrant::new(scopes, None)?,
             expires_at: None,
         };
-        self.store.create_api_key(tenant, &new, NOW).await?;
+        self.store
+            .create_api_key(tenant, &new, AuditActor::System, NOW)
+            .await?;
         Ok(key.expose_secret().to_owned())
     }
 

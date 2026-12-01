@@ -35,7 +35,8 @@ use polyzing_core::seams::{Activation, EngineControl, EngineUnavailable, RuleTes
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertFilter, AlertOrigin, AlertStore, NewAlert, NewTransition};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiScope, ApiScopes, KeyGrant, NewApiKey, NewSource, SourceName, SourceStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey, NewSource, SourceName,
+    SourceStore,
 };
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::error::{StoreError, StoreResult};
@@ -283,7 +284,9 @@ impl Harness {
             grant: KeyGrant::new(scopes, None)?,
             expires_at: None,
         };
-        self.store.create_api_key(tenant, &new, NOW).await?;
+        self.store
+            .create_api_key(tenant, &new, AuditActor::System, NOW)
+            .await?;
         Ok(key.expose_secret().to_owned())
     }
 
@@ -304,7 +307,13 @@ impl Harness {
         };
         Ok(self
             .store
-            .create_source(self.tenant, &source, &Limits::default(), NOW)
+            .create_source(
+                self.tenant,
+                &source,
+                &Limits::default(),
+                AuditActor::System,
+                NOW,
+            )
             .await?)
     }
 

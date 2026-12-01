@@ -1,24 +1,29 @@
 //! Alerts and transitions on SQLite: the `alerts` and `alert_transitions` tables of migration
-//! 0002 and `AlertStore` on `SqliteStore`.
+//! 0002, the flood guard's `flood_assignments` of 0010, and `AlertStore` on `SqliteStore`.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::destination::DestinationClass;
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, delivery_id};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
     AlertId, DeliveryId, DestinationId, DigestId, EventId, RuleId, Seq, TenantId, TransitionId,
 };
-use polyzing_core::rules::policy::DigestWindow;
+use polyzing_core::rules::firing::{FLOOD_LIMIT, FLOOD_WINDOW};
+use polyzing_core::rules::policy::{DigestWindow, RouteOutcome};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{
     AlertDetail, AlertFilter, AlertFinalityChange, AlertMatch, AlertOrigin, AlertState, AlertStore,
-    AlertSummary, Firing, FiringDelivery, FloodTrip, NewAlert, NewTransition, TransitionRow,
+    AlertSummary, Firing, FiringDelivery, FloodAssignment, FloodTrip, NewAlert, NewTransition,
+    TransitionRow,
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{DeliveryRecord, NewDelivery};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
+use serde::Deserialize as _;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::batch::TxError;
@@ -88,7 +93,7 @@ pub fn insert_alert(
         return Err(TxError::Conflict);
     }
     insert_transition_row(tx, alert.tenant, fired, seq, alert.event)?;
-    insert_bound_deliveries(tx, fired, &alert.deliveries)
+    insert_bound_deliveries(tx, alert.tenant, fired, &alert.deliveries)
 }
 
 /// Inserts a later transition of a batch (`BatchItem::Transition`) with the next `seq`, updates
@@ -136,14 +141,15 @@ pub fn insert_transition(
         return Err(TxError::Conflict);
     }
     insert_transition_row(tx, transition.tenant, t, seq, transition.event)?;
-    insert_bound_deliveries(tx, t, &transition.deliveries)
+    insert_bound_deliveries(tx, transition.tenant, t, &transition.deliveries)
 }
 
 /// Inserts the delivery rows of `transition`, refusing any row that names another transition or
 /// does not carry the natural-key id of its destination, so an item never writes a row for
-/// another alert or tenant.
+/// another alert or tenant, then records the flood guard's assignments among them.
 fn insert_bound_deliveries(
     tx: &Transaction<'_>,
+    tenant: TenantId,
     transition: &AlertTransition,
     deliveries: &[NewDelivery],
 ) -> Result<(), TxError> {
@@ -155,7 +161,58 @@ fn insert_bound_deliveries(
             "a delivery row belongs to the transition it is committed with",
         ));
     }
-    outbox::insert_deliveries(tx, deliveries)
+    outbox::insert_deliveries(tx, deliveries)?;
+    record_flood_assignments(tx, tenant, transition.at, deliveries)
+}
+
+/// Records each row route policy assigned as an immediate delivery to a destination it routed
+/// as Human (`AlertStore::recent_flood_assignments`), whatever the outbox made of it, and
+/// deletes the records that have left the flood window by `at`, the batch time. The class is
+/// the one the engine routed with, read from the row's render spec, never the destination's
+/// current class, which a saved but not yet activated change may already have moved. Only a
+/// destination of the row's tenant is recorded, whether it still exists or was deleted since
+/// routing: the engine restores the window by destination id alone, so a row naming another
+/// tenant's destination must never count towards that destination's guard.
+fn record_flood_assignments(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    at: UtcMillis,
+    deliveries: &[NewDelivery],
+) -> Result<(), TxError> {
+    let mut immediate = deliveries
+        .iter()
+        .filter(|row| matches!(row.decision.outcome, RouteOutcome::Pending(_)))
+        .filter(|row| routed_class(&row.render_spec) == Some(DestinationClass::Human))
+        .peekable();
+    if immediate.peek().is_none() {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO flood_assignments (delivery_id, tenant_id, destination_id, at)
+         SELECT ?1, ?2, ?3, ?4
+         WHERE EXISTS (SELECT 1 FROM destinations WHERE tenant_id = ?2 AND id = ?3)
+             OR EXISTS (SELECT 1 FROM deleted_destinations
+                        WHERE tenant_id = ?2 AND destination_id = ?3)",
+    )?;
+    for row in immediate {
+        insert.execute(params![
+            row.id.as_uuid().as_bytes(),
+            tenant_key(tenant),
+            row.destination.as_uuid().as_bytes(),
+            at.as_millis(),
+        ])?;
+    }
+    tx.prepare_cached("DELETE FROM flood_assignments WHERE at <= ?1")?
+        .execute([at.saturating_sub(FLOOD_WINDOW).as_millis()])?;
+    Ok(())
+}
+
+/// The class a delivery row was routed for: the `class` tag of the `RenderSpec` the engine
+/// resolved with the class it routed with. The store keeps the rest of the spec opaque; a spec
+/// without the tag names no class, so its row is never counted.
+fn routed_class(spec: &Value) -> Option<DestinationClass> {
+    spec.get("class")
+        .and_then(|class| DestinationClass::deserialize(class).ok())
 }
 
 fn insert_transition_row(
@@ -556,6 +613,38 @@ impl AlertStore for SqliteStore {
             .await
     }
 
+    async fn recent_flood_assignments(&self, now: UtcMillis) -> StoreResult<Vec<FloodAssignment>> {
+        let (after, limit) = (now.saturating_sub(FLOOD_WINDOW), FLOOD_LIMIT);
+        self.engine_reader()
+            .with(move |tx| {
+                let mut rows = tx.prepare_cached(
+                    "SELECT tenant_id, destination_id, at FROM (
+                         SELECT tenant_id, destination_id, at, delivery_id, row_number() OVER (
+                             PARTITION BY destination_id ORDER BY at DESC, delivery_id DESC
+                         ) AS newest
+                         FROM flood_assignments WHERE at > ?1 AND at <= ?2)
+                     WHERE newest <= ?3
+                     ORDER BY at, delivery_id",
+                )?;
+                rows.query_map(
+                    params![
+                        after.as_millis(),
+                        now.as_millis(),
+                        i64::try_from(limit).unwrap_or(i64::MAX)
+                    ],
+                    |row| {
+                        Ok(FloodAssignment {
+                            tenant: TenantId::from_uuid(col::uuid(row, 0)?),
+                            destination: DestinationId::from_uuid(col::uuid(row, 1)?),
+                            at: col::millis(row, 2)?,
+                        })
+                    },
+                )?
+                .collect()
+            })
+            .await
+    }
+
     async fn open_signal_alerts(&self) -> StoreResult<Vec<AlertMatch>> {
         self.engine_reader()
             .with(|tx| {
@@ -651,5 +740,337 @@ impl AlertStore for SqliteStore {
                 Ok(())
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use polyzing_core::destination::DestinationKind;
+    use polyzing_core::entitlements::Limits;
+    use polyzing_core::event::alert::alert_id;
+    use polyzing_core::render::format::RenderSpec;
+    use polyzing_core::rules::catalog::TriggerKind;
+    use polyzing_core::rules::policy::{DigestCause, RouteDecision};
+    use polyzing_store::alerts::{AlertOrigin, AlertStore, FloodAssignment};
+    use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+    use polyzing_store::contract::alerts::{
+        PUSH, T0, deliveries, digested, fact, new_alert, new_transition, nth, transition,
+    };
+    use polyzing_store::outbox::DeliveryStatus;
+    use polyzing_store::rules::{AllowedMentions, DestinationStore, NewDestination, SealedConfig};
+    use polyzing_store::tenancy::{TenantSlug, TenantStore};
+    use polyzing_testkit::clock::ManualClock;
+    use polyzing_testkit::tempdir::TempDir;
+    use serde_json::json;
+
+    use super::*;
+
+    struct Fixture {
+        store: SqliteStore,
+        tenant: TenantId,
+        rule: RuleId,
+        _dir: TempDir,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let clock = Arc::new(ManualClock::new(T0));
+            let store = SqliteStore::open(&dir.path().join("polyzing.db"), clock)
+                .await
+                .unwrap();
+            let tenant = store.ensure_default_tenant(T0).await.unwrap();
+            Self {
+                store,
+                tenant,
+                rule: RuleId::new(T0),
+                _dir: dir,
+            }
+        }
+
+        async fn destination(&self, kind: DestinationKind, name: &str) -> DestinationId {
+            self.destination_of(self.tenant, kind, name).await
+        }
+
+        async fn destination_of(
+            &self,
+            tenant: TenantId,
+            kind: DestinationKind,
+            name: &str,
+        ) -> DestinationId {
+            let destination = NewDestination {
+                id: DestinationId::new(T0),
+                kind,
+                class: kind.default_class(),
+                name: name.parse().unwrap(),
+                auto_route: false,
+                config: SealedConfig {
+                    sealed: b"sealed".to_vec(),
+                    target: format!("https://hooks.test/{name}"),
+                },
+                mentions: AllowedMentions::default(),
+                digest_every: None,
+                digest_max_items: None,
+                default_format: None,
+                quiet_schedule: None,
+            };
+            let (id, _) = self
+                .store
+                .create_destination(tenant, &destination, &Limits::default(), T0)
+                .await
+                .unwrap();
+            id
+        }
+
+        async fn commit(&self, items: Vec<BatchItem>) {
+            let batch = Batch {
+                items,
+                lane: BatchLane::Facts,
+            };
+            self.store.commit_batch(batch).await.unwrap();
+        }
+
+        /// A new alert fired at `at` whose rows go to `to`, each routed as Human.
+        fn alert(&self, at: UtcMillis, to: &[(DestinationId, RouteDecision)]) -> BatchItem {
+            let humans: Vec<DestinationId> = to.iter().map(|(id, _)| *id).collect();
+            self.alert_with(at, to, |rows| routed(rows, &humans))
+        }
+
+        /// A new alert fired at `at` whose rows go to `to`, with render specs from `specs`.
+        fn alert_with(
+            &self,
+            at: UtcMillis,
+            to: &[(DestinationId, RouteDecision)],
+            specs: impl FnOnce(Vec<NewDelivery>) -> Vec<NewDelivery>,
+        ) -> BatchItem {
+            let key = fact(at);
+            let fired = transition(
+                self.tenant,
+                self.rule,
+                &key,
+                nth(1),
+                TransitionKind::Fired,
+                at,
+                Severity::Info,
+            );
+            let rows = specs(deliveries(&fired, to, at));
+            BatchItem::Alert(new_alert(self.tenant, &key, fired, AlertOrigin::Rule, rows))
+        }
+
+        fn assigned(&self, destination: DestinationId, at: UtcMillis) -> FloodAssignment {
+            FloodAssignment {
+                tenant: self.tenant,
+                destination,
+                at,
+            }
+        }
+    }
+
+    /// `rows` with the render spec the engine resolves for the class it routed each with:
+    /// Human for a destination in `humans`, Machine for any other.
+    fn routed(rows: Vec<NewDelivery>, humans: &[DestinationId]) -> Vec<NewDelivery> {
+        rows.into_iter()
+            .map(|row| {
+                let class = if humans.contains(&row.destination) {
+                    DestinationClass::Human
+                } else {
+                    DestinationClass::Machine
+                };
+                let spec = RenderSpec::resolve(TriggerKind::Connector, class, None, None);
+                NewDelivery {
+                    render_spec: serde_json::to_value(spec).unwrap(),
+                    ..row
+                }
+            })
+            .collect()
+    }
+
+    fn after(offset: Duration) -> UtcMillis {
+        T0.saturating_add(offset)
+    }
+
+    #[tokio::test]
+    async fn a_correction_moved_into_its_firings_window_still_counts_as_assigned() {
+        let f = Fixture::new().await;
+        let human = f
+            .destination(DestinationKind::DiscordWebhook, "discord")
+            .await;
+        let machine = f.destination(DestinationKind::Webhook, "webhook").await;
+        let window = DigestWindow::closing(human, after(Duration::from_secs(600)));
+        let key = fact(T0);
+        let fired = transition(
+            f.tenant,
+            f.rule,
+            &key,
+            nth(1),
+            TransitionKind::Fired,
+            T0,
+            Severity::Info,
+        );
+        let to = [
+            (human, digested(window, DigestCause::Route)),
+            (machine, PUSH),
+        ];
+        let rows = routed(deliveries(&fired, &to, T0), &[human]);
+        f.commit(vec![BatchItem::Alert(new_alert(
+            f.tenant,
+            &key,
+            fired,
+            AlertOrigin::Rule,
+            rows,
+        ))])
+        .await;
+        assert_eq!(f.store.recent_flood_assignments(T0).await.unwrap(), []);
+
+        // Route policy sent the update now; the outbox holds it back in the firing's window.
+        let later = after(Duration::from_secs(10));
+        let update = transition(
+            f.tenant,
+            f.rule,
+            &key,
+            nth(2),
+            TransitionKind::Updated,
+            later,
+            Severity::Info,
+        );
+        let rows = routed(
+            deliveries(&update, &[(human, PUSH), (machine, PUSH)], later),
+            &[human],
+        );
+        let human_row = rows.first().unwrap().id;
+        f.commit(vec![BatchItem::Transition(new_transition(
+            f.tenant, update, rows,
+        ))])
+        .await;
+        let detail = f
+            .store
+            .alert(f.tenant, alert_id(f.tenant, f.rule, &key))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = detail
+            .deliveries
+            .iter()
+            .find(|row| row.id == human_row)
+            .map(|row| row.status);
+        assert!(
+            matches!(
+                status,
+                Some(DeliveryStatus::Digested {
+                    cause: DigestCause::Correction,
+                    ..
+                })
+            ),
+            "{status:?}"
+        );
+        assert_eq!(
+            f.store.recent_flood_assignments(later).await.unwrap(),
+            [f.assigned(human, later)]
+        );
+    }
+
+    #[tokio::test]
+    async fn assignments_are_read_for_one_minute_and_at_most_the_latest_twenty_per_destination() {
+        let f = Fixture::new().await;
+        let human = f
+            .destination(DestinationKind::DiscordWebhook, "discord")
+            .await;
+        let other = f
+            .destination(DestinationKind::DiscordWebhook, "other")
+            .await;
+        let second = after(Duration::from_secs(1));
+        let mut items: Vec<BatchItem> = (0..FLOOD_LIMIT + 5)
+            .map(|_| f.alert(T0, &[(human, PUSH)]))
+            .collect();
+        items.extend((0..3).map(|_| f.alert(second, &[(other, PUSH)])));
+        f.commit(items).await;
+
+        let mut expected = vec![f.assigned(human, T0); FLOOD_LIMIT];
+        expected.extend([f.assigned(other, second); 3]);
+        let last = after(FLOOD_WINDOW).saturating_sub(Duration::from_millis(1));
+        assert_eq!(
+            f.store.recent_flood_assignments(last).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            f.store
+                .recent_flood_assignments(after(FLOOD_WINDOW))
+                .await
+                .unwrap(),
+            [f.assigned(other, second); 3],
+            "each entry leaves the window a minute after its own batch"
+        );
+        assert_eq!(
+            f.store
+                .recent_flood_assignments(T0.saturating_sub(Duration::from_millis(1)))
+                .await
+                .unwrap(),
+            [],
+            "nothing after now"
+        );
+
+        // A commit two minutes on deletes what no window can hold any more.
+        let much_later = after(FLOOD_WINDOW * 2);
+        f.commit(vec![f.alert(much_later, &[(human, PUSH)])]).await;
+        assert_eq!(f.store.recent_flood_assignments(second).await.unwrap(), []);
+        assert_eq!(
+            f.store.recent_flood_assignments(much_later).await.unwrap(),
+            [f.assigned(human, much_later)]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_destination_of_the_rows_own_tenant_is_recorded() {
+        let f = Fixture::new().await;
+        let other = f
+            .store
+            .create_tenant(&TenantSlug::new("other").unwrap(), T0)
+            .await
+            .unwrap();
+        let own = f.destination(DestinationKind::DiscordWebhook, "own").await;
+        let deleted = f
+            .destination(DestinationKind::DiscordWebhook, "deleted")
+            .await;
+        let foreign = f
+            .destination_of(other, DestinationKind::DiscordWebhook, "foreign")
+            .await;
+        let never = DestinationId::new(T0);
+        // A destination deleted after the engine routed to it is still the tenant's.
+        f.store
+            .delete_destination(f.tenant, deleted, T0)
+            .await
+            .unwrap();
+        let items = [own, deleted, foreign, never]
+            .into_iter()
+            .map(|destination| f.alert(T0, &[(destination, PUSH)]))
+            .collect();
+        f.commit(items).await;
+        let mut recorded = f.store.recent_flood_assignments(T0).await.unwrap();
+        recorded.sort_unstable_by_key(|assigned| assigned.destination);
+        let mut expected = vec![f.assigned(own, T0), f.assigned(deleted, T0)];
+        expected.sort_unstable_by_key(|assigned| assigned.destination);
+        assert_eq!(recorded, expected);
+    }
+
+    #[tokio::test]
+    async fn a_render_spec_without_a_class_records_nothing() {
+        let f = Fixture::new().await;
+        let human = f
+            .destination(DestinationKind::DiscordWebhook, "discord")
+            .await;
+        let unclassed = |rows: Vec<NewDelivery>| {
+            rows.into_iter()
+                .map(|row| NewDelivery {
+                    render_spec: json!({"style": "compact", "fields": []}),
+                    ..row
+                })
+                .collect()
+        };
+        f.commit(vec![f.alert_with(T0, &[(human, PUSH)], unclassed)])
+            .await;
+        assert_eq!(f.store.recent_flood_assignments(T0).await.unwrap(), []);
     }
 }

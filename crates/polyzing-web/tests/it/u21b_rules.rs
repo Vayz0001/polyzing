@@ -18,7 +18,7 @@ use polyzing_core::seams::{
     Activation, EngineControl, EngineUnavailable, HealthView, MarketHit, MarketQuery, MarketSearch,
     MarketSearchError, MarketSlug, PartHealth, PartState, RuleTest, SourceHealth, SourcePart,
 };
-use polyzing_store::auth::{NewSource, SourceName, SourceStore, UserStore};
+use polyzing_store::auth::{AuditActor, NewSource, SourceName, SourceStore, UserStore};
 use polyzing_store::rules::RuleStore;
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
@@ -202,7 +202,9 @@ async fn harness_full(
     );
     let tenant = store.ensure_default_tenant(NOW).await?;
     let hash = PasswordHash::hash(&PASSWORD.to_owned().into())?;
-    store.create_owner(tenant, &hash, NOW).await?;
+    store
+        .create_owner(tenant, &hash, AuditActor::System, NOW)
+        .await?;
     let engine = Arc::new(FakeEngine::default());
     let base = support::app_ctx()?;
     let market_search = catalogue.unwrap_or(base.market_search);
@@ -337,7 +339,13 @@ impl Harness {
         };
         Ok(self
             .store
-            .create_source(self.tenant, &new, &Limits::default(), NOW)
+            .create_source(
+                self.tenant,
+                &new,
+                &Limits::default(),
+                AuditActor::System,
+                NOW,
+            )
             .await?)
     }
 

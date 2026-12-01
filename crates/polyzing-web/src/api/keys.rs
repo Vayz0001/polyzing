@@ -6,7 +6,7 @@
 //! expiry; `events:write` needs a `source`, and only it may have one, so a consumer-only app gets
 //! an `alerts:read` key without a source. Several keys per source allow rotation. A listing shows
 //! ids, scopes, sources and times, never a secret or its MAC. Revoking takes effect at once and
-//! again changes nothing; deleting a source stops its keys. Every change is audited.
+//! again changes nothing; deleting a source stops its keys. Every change is audited in the transaction that makes it.
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -19,8 +19,7 @@ use polyzing_core::crypto::{ApiKey, ApiKeyPepper};
 use polyzing_core::ids::{ApiKeyId, SourceId};
 use polyzing_core::time::parse_rfc3339;
 use polyzing_store::auth::{
-    ApiKeySummary, ApiScope, ApiScopes, AuditAction, AuditTarget, InvalidKeyGrant, KeyGrant,
-    NewApiKey,
+    ApiKeySummary, ApiScope, ApiScopes, InvalidKeyGrant, KeyGrant, NewApiKey,
 };
 use polyzing_store::error::StoreError;
 use serde_json::{Map, Value, json};
@@ -28,7 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::api::events_in::{
     ObjectBody, Refusal, field_error, internal, not_found, read_body, store_problem, time_json,
 };
-use crate::api::sources::{audit, owner_only};
+use crate::api::sources::owner_only;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{FieldError, Problem};
@@ -94,21 +93,13 @@ async fn create<S: WebStore>(
         expires_at,
     };
     ctx.store
-        .create_api_key(tenant, &new, now)
+        .create_api_key(tenant, &new, principal.audit_actor(), now)
         .await
         .map_err(|error| match error {
             // The grant's source is not one of the tenant's.
             StoreError::NotFound => invalid("/source", "no such source"),
             error => store_problem(error),
         })?;
-    audit(
-        &ctx,
-        &principal,
-        AuditAction::ApiKeyCreated,
-        AuditTarget::ApiKey(new.id),
-        now,
-    )
-    .await;
     let summary = ApiKeySummary {
         id: new.id,
         grant,
@@ -138,17 +129,9 @@ async fn revoke<S: WebStore>(
     let id: ApiKeyId = id.parse().map_err(|_| not_found())?;
     let now = ctx.clock.now();
     ctx.store
-        .revoke_api_key(principal.tenant(), id, now)
+        .revoke_api_key(principal.tenant(), id, principal.audit_actor(), now)
         .await
         .map_err(store_problem)?;
-    audit(
-        &ctx,
-        &principal,
-        AuditAction::ApiKeyRevoked,
-        AuditTarget::ApiKey(id),
-        now,
-    )
-    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

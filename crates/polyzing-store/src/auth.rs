@@ -573,7 +573,9 @@ named_enum! {
         LoginFailed = "auth.login_failed",
         /// Repeated failures locked logins out for a while (A §9).
         LockedOut = "auth.locked_out",
-        /// A logout deleted a session.
+        /// A session was ended (`SessionStore::delete_session`): by its user logging out, or
+        /// because a login replaced it. It records the session's end, not that the user asked
+        /// to log out.
         Logout = "auth.logout",
         /// A password was changed; its user's sessions were deleted.
         PasswordChanged = "auth.password_changed",
@@ -630,13 +632,23 @@ pub struct StoredAuditEntry {
 }
 
 /// Users, memberships and the local password identity.
+///
+/// Every mutation of this trait, [`SessionStore`], [`SourceStore`] and [`ApiKeyStore`] that
+/// takes an [`AuditActor`] appends its own audit entry (actor, the method's fixed
+/// [`AuditAction`] and target, time) in the transaction that makes the change: the change and
+/// its entry commit together, and when the entry cannot be written the change rolls back and
+/// the error is returned. A call that fails (`NotFound`, `Conflict`, a limit) writes no
+/// entry. [`AuditLog::append_audit`] is only for events that change no row, such as a
+/// refused login.
 pub trait UserStore: Send + Sync {
     /// Creates the tenant's Owner with a local password identity (first-boot setup);
-    /// `StoreError::Conflict` when the tenant already has one.
+    /// `StoreError::Conflict` when the tenant already has one. Audited as
+    /// [`AuditAction::Setup`] of the new user.
     fn create_owner(
         &self,
         tenant: TenantId,
         password: &PasswordHash,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<UserId>> + Send;
 
@@ -649,12 +661,14 @@ pub trait UserStore: Send + Sync {
     /// Replaces a user's password hash and, in the same transaction, deletes every session of
     /// that user, returning how many it deleted. No old session outlives a password change, even
     /// across a crash or restart; the caller then creates the session the change is made from
-    /// anew (A §9: a new id on password change).
+    /// anew (A §9: a new id on password change). Audited as [`AuditAction::PasswordChanged`]
+    /// of `user`.
     fn set_password(
         &self,
         tenant: TenantId,
         user: UserId,
         password: &PasswordHash,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 
@@ -675,11 +689,13 @@ pub trait UserStore: Send + Sync {
 
 /// Server-side sessions (A §9).
 pub trait SessionStore: Send + Sync {
-    /// Stores a new session; login and password change always create a new one.
+    /// Stores a new session; login and password change always create a new one. Audited as
+    /// [`AuditAction::Login`] of the session's user, at its `created_at`.
     fn create_session(
         &self,
         tenant: TenantId,
         session: &NewSession,
+        actor: AuditActor,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// The session with this token hash if it is live at `now` (neither its idle nor its
@@ -698,47 +714,59 @@ pub trait SessionStore: Send + Sync {
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
-    /// Deletes one session (logout).
+    /// Deletes one session (logout, or the session a login replaces). Audited as
+    /// [`AuditAction::Logout`] of the session's user.
     fn delete_session(
         &self,
         tenant: TenantId,
         token: &SessionTokenHash,
+        actor: AuditActor,
+        now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Deletes every session of a user ("log out everywhere") and counts them. A password
-    /// change does this itself (`UserStore::set_password`).
+    /// change does this itself (`UserStore::set_password`). Audited as
+    /// [`AuditAction::SessionsRevoked`] of `user`, even when it deleted none; a user of another
+    /// tenant deletes nothing and gets no entry.
     fn delete_user_sessions(
         &self,
         tenant: TenantId,
         user: UserId,
+        actor: AuditActor,
+        now: UtcMillis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
 /// Connector sources.
 pub trait SourceStore: Send + Sync {
-    /// Creates a source, checking `Limits::sources` in the same transaction.
+    /// Creates a source, checking `Limits::sources` in the same transaction. Audited as
+    /// [`AuditAction::SourceCreated`].
     fn create_source(
         &self,
         tenant: TenantId,
         source: &NewSource,
         limits: &Limits,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<SourceId>> + Send;
 
-    /// Changes a source.
+    /// Changes a source. Audited as [`AuditAction::SourceUpdated`].
     fn update_source(
         &self,
         tenant: TenantId,
         id: SourceId,
         patch: &SourcePatch,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
-    /// Deletes a source; its keys stop working.
+    /// Deletes a source; its keys stop working. Audited as [`AuditAction::SourceDeleted`].
     fn delete_source(
         &self,
         tenant: TenantId,
         id: SourceId,
+        actor: AuditActor,
+        now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// One source of the tenant.
@@ -759,10 +787,12 @@ pub trait SourceStore: Send + Sync {
 pub trait ApiKeyStore: Send + Sync {
     /// Stores a key generated and hashed in core. A `NewApiKey` carries a source exactly when
     /// its scopes include `events:write` (A §8.3), so the store has no invalid key to refuse.
+    /// Audited as [`AuditAction::ApiKeyCreated`].
     fn create_api_key(
         &self,
         tenant: TenantId,
         key: &NewApiKey,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
@@ -782,11 +812,13 @@ pub trait ApiKeyStore: Send + Sync {
         tenant: TenantId,
     ) -> impl Future<Output = StoreResult<Vec<ApiKeySummary>>> + Send;
 
-    /// Revokes a key at `now`.
+    /// Revokes a key at `now`. Audited as [`AuditAction::ApiKeyRevoked`], also when the key was
+    /// revoked already (which keeps the first time).
     fn revoke_api_key(
         &self,
         tenant: TenantId,
         id: ApiKeyId,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
@@ -796,7 +828,8 @@ pub trait ApiKeyStore: Send + Sync {
 
 /// The tenant's audit log (A §10.2; kept 365 days).
 pub trait AuditLog: Send + Sync {
-    /// Appends one entry.
+    /// Appends one entry about something that changed no row, such as a refused login or a
+    /// lockout. A mutation writes its own entry (see [`UserStore`]).
     fn append_audit(
         &self,
         tenant: TenantId,

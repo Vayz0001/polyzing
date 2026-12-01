@@ -10,6 +10,9 @@
 //! Creating a session checks the user's credential revision in the same transaction, and also
 //! deletes the user's sessions that have expired by then, so the table stays bounded without a
 //! pruner.
+//!
+//! Every audited mutation inserts its `audit_log` row in its own writer job, after its change:
+//! a failed insert fails the job, whose savepoint rolls the change back with it.
 
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -21,11 +24,11 @@ use polyzing_core::crypto::{ApiKeyMac, PasswordHash, SessionTokenHash};
 use polyzing_core::entitlements::{self, Action, Growth, Limits};
 use polyzing_core::ids::{ApiKeyId, SourceId, TenantId, UserId};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiKeySummary, ApiScopes, AuditActor, AuditEntry, AuditLog, AuditTarget,
-    CredentialRevision, CsrfToken, IdentityProvider, KeyGrant, KeyUse, NewApiKey, NewSession,
-    NewSource, OwnerCredentials, Role, SessionStore, SourceName, SourcePatch, SourceStatus,
-    SourceStore, StoredApiKey, StoredAuditEntry, StoredSession, StoredSource, StoredUser,
-    UnknownName, UserStore, idle_expiry,
+    ApiKeyStore, ApiKeySummary, ApiScopes, AuditAction, AuditActor, AuditEntry, AuditLog,
+    AuditTarget, CredentialRevision, CsrfToken, IdentityProvider, KeyGrant, KeyUse, NewApiKey,
+    NewSession, NewSource, OwnerCredentials, Role, SessionStore, SourceName, SourcePatch,
+    SourceStatus, SourceStore, StoredApiKey, StoredAuditEntry, StoredSession, StoredSource,
+    StoredUser, UnknownName, UserStore, idle_expiry,
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use rusqlite::types::Type;
@@ -139,6 +142,16 @@ fn insert_owner(
     Ok(user)
 }
 
+/// Whether `user` is one of the tenant's users.
+fn is_member(tx: &Transaction<'_>, tenant: TenantId, user: UserId) -> StoreResult<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)",
+        (tenant_key(tenant), user_key(user)),
+        |row| row.get(0),
+    )
+    .map_err(store_error)
+}
+
 fn replace_password(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -175,12 +188,16 @@ impl UserStore for SqliteStore {
         &self,
         tenant: TenantId,
         password: &PasswordHash,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<UserId> {
         let password = password.as_phc().to_owned();
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
-                insert_owner(tx, tenant, &password, now)
+                let user = insert_owner(tx, tenant, &password, now)?;
+                let entry = audited(actor, AuditAction::Setup, AuditTarget::User(user), now);
+                insert_audit(tx, tenant, &entry)?;
+                Ok(user)
             })
             .await
     }
@@ -215,12 +232,21 @@ impl UserStore for SqliteStore {
         tenant: TenantId,
         user: UserId,
         password: &PasswordHash,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<u64> {
         let password = password.as_phc().to_owned();
+        let entry = audited(
+            actor,
+            AuditAction::PasswordChanged,
+            AuditTarget::User(user),
+            now,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
-                replace_password(tx, tenant, user, &password, now)
+                let deleted = replace_password(tx, tenant, user, &password, now)?;
+                insert_audit(tx, tenant, &entry)?;
+                Ok(deleted)
             })
             .await
     }
@@ -344,11 +370,23 @@ fn touch(
 }
 
 impl SessionStore for SqliteStore {
-    async fn create_session(&self, tenant: TenantId, session: &NewSession) -> StoreResult<()> {
+    async fn create_session(
+        &self,
+        tenant: TenantId,
+        session: &NewSession,
+        actor: AuditActor,
+    ) -> StoreResult<()> {
         let session = session.clone();
+        let entry = audited(
+            actor,
+            AuditAction::Login,
+            AuditTarget::User(session.user),
+            session.created_at,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
-                insert_session(tx, tenant, &session)
+                insert_session(tx, tenant, &session)?;
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }
@@ -396,22 +434,45 @@ impl SessionStore for SqliteStore {
             .await
     }
 
-    async fn delete_session(&self, tenant: TenantId, token: &SessionTokenHash) -> StoreResult<()> {
+    async fn delete_session(
+        &self,
+        tenant: TenantId,
+        token: &SessionTokenHash,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<()> {
         let token = *token.as_bytes();
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
-                let deleted = tx
-                    .execute(
-                        "DELETE FROM sessions WHERE token_hash = ?1 AND tenant_id = ?2",
+                let user = tx
+                    .query_row(
+                        "DELETE FROM sessions WHERE token_hash = ?1 AND tenant_id = ?2
+                         RETURNING user_id",
                         (token, tenant_key(tenant)),
+                        |row| uuid_at(row, 0).map(UserId::from_uuid),
                     )
-                    .map_err(store_error)?;
-                changed(deleted)
+                    .optional()
+                    .map_err(store_error)?
+                    .ok_or(StoreError::NotFound)?;
+                let entry = audited(actor, AuditAction::Logout, AuditTarget::User(user), now);
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }
 
-    async fn delete_user_sessions(&self, tenant: TenantId, user: UserId) -> StoreResult<u64> {
+    async fn delete_user_sessions(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<u64> {
+        let entry = audited(
+            actor,
+            AuditAction::SessionsRevoked,
+            AuditTarget::User(user),
+            now,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
                 let deleted = tx
@@ -420,6 +481,10 @@ impl SessionStore for SqliteStore {
                         (tenant_key(tenant), user_key(user)),
                     )
                     .map_err(store_error)?;
+                // Another tenant's user has no sessions here and gets no entry in this log.
+                if is_member(tx, tenant, user)? {
+                    insert_audit(tx, tenant, &entry)?;
+                }
                 Ok(count(deleted))
             })
             .await
@@ -483,12 +548,21 @@ impl SourceStore for SqliteStore {
         tenant: TenantId,
         source: &NewSource,
         limits: &Limits,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<SourceId> {
         let (name, limits) = (source.name.as_str().to_owned(), limits.clone());
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
-                insert_source(tx, tenant, &name, &limits, now)
+                let id = insert_source(tx, tenant, &name, &limits, now)?;
+                let entry = audited(
+                    actor,
+                    AuditAction::SourceCreated,
+                    AuditTarget::Source(id),
+                    now,
+                );
+                insert_audit(tx, tenant, &entry)?;
+                Ok(id)
             })
             .await
     }
@@ -498,10 +572,17 @@ impl SourceStore for SqliteStore {
         tenant: TenantId,
         id: SourceId,
         patch: &SourcePatch,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<()> {
         let name = patch.name.as_ref().map(|name| name.as_str().to_owned());
         let status = patch.status.map(SourceStatus::as_str);
+        let entry = audited(
+            actor,
+            AuditAction::SourceUpdated,
+            AuditTarget::Source(id),
+            now,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
                 let updated = tx
@@ -518,12 +599,25 @@ impl SourceStore for SqliteStore {
                         ),
                     )
                     .map_err(write_error)?;
-                changed(updated)
+                changed(updated)?;
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }
 
-    async fn delete_source(&self, tenant: TenantId, id: SourceId) -> StoreResult<()> {
+    async fn delete_source(
+        &self,
+        tenant: TenantId,
+        id: SourceId,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<()> {
+        let entry = audited(
+            actor,
+            AuditAction::SourceDeleted,
+            AuditTarget::Source(id),
+            now,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
                 // The source's keys go with it (ON DELETE CASCADE).
@@ -533,7 +627,8 @@ impl SourceStore for SqliteStore {
                         (tenant_key(tenant), source_key(id)),
                     )
                     .map_err(store_error)?;
-                changed(deleted)
+                changed(deleted)?;
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }
@@ -586,9 +681,16 @@ impl ApiKeyStore for SqliteStore {
         &self,
         tenant: TenantId,
         key: &NewApiKey,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<()> {
         let key = key.clone();
+        let entry = audited(
+            actor,
+            AuditAction::ApiKeyCreated,
+            AuditTarget::ApiKey(key.id),
+            now,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
                 tx.execute(
@@ -606,7 +708,7 @@ impl ApiKeyStore for SqliteStore {
                     ),
                 )
                 .map_err(write_error)?;
-                Ok(())
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }
@@ -665,8 +767,15 @@ impl ApiKeyStore for SqliteStore {
         &self,
         tenant: TenantId,
         id: ApiKeyId,
+        actor: AuditActor,
         now: UtcMillis,
     ) -> StoreResult<()> {
+        let entry = audited(
+            actor,
+            AuditAction::ApiKeyRevoked,
+            AuditTarget::ApiKey(id),
+            now,
+        );
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
                 let updated = tx
@@ -676,7 +785,8 @@ impl ApiKeyStore for SqliteStore {
                         (tenant_key(tenant), id.as_bytes(), now.as_millis()),
                     )
                     .map_err(store_error)?;
-                changed(updated)
+                changed(updated)?;
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }
@@ -785,29 +895,51 @@ fn target_at(row: &Row<'_>, kind: usize, id: usize) -> rusqlite::Result<Option<A
     }
 }
 
+/// The entry of `actor` doing `action` to `target` at `at`.
+const fn audited(
+    actor: AuditActor,
+    action: AuditAction,
+    target: AuditTarget,
+    at: UtcMillis,
+) -> AuditEntry {
+    AuditEntry {
+        actor,
+        action,
+        target: Some(target),
+        at,
+    }
+}
+
+/// Appends `entry` to the tenant's audit log in `tx`.
+fn insert_audit(tx: &Transaction<'_>, tenant: TenantId, entry: &AuditEntry) -> StoreResult<()> {
+    let (actor_kind, actor_id) = actor_columns(entry.actor);
+    let (target_kind, target_id) = entry.target.map(target_columns).unzip();
+    tx.prepare_cached(
+        "INSERT INTO audit_log (tenant_id, at, actor_kind, actor_id, action, target_kind,
+             target_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .and_then(|mut insert| {
+        insert.execute((
+            tenant_key(tenant),
+            entry.at.as_millis(),
+            actor_kind,
+            actor_id,
+            entry.action.as_str(),
+            target_kind,
+            target_id,
+        ))
+    })
+    .map_err(write_error)?;
+    Ok(())
+}
+
 impl AuditLog for SqliteStore {
     async fn append_audit(&self, tenant: TenantId, entry: &AuditEntry) -> StoreResult<()> {
-        let (actor_kind, actor_id) = actor_columns(entry.actor);
-        let (target_kind, target_id) = entry.target.map(target_columns).unzip();
-        let (action, at) = (entry.action.as_str(), entry.at.as_millis());
+        let entry = entry.clone();
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
-                tx.execute(
-                    "INSERT INTO audit_log (tenant_id, at, actor_kind, actor_id, action,
-                         target_kind, target_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    (
-                        tenant_key(tenant),
-                        at,
-                        actor_kind,
-                        actor_id,
-                        action,
-                        target_kind,
-                        target_id,
-                    ),
-                )
-                .map_err(write_error)?;
-                Ok(())
+                insert_audit(tx, tenant, &entry)
             })
             .await
     }

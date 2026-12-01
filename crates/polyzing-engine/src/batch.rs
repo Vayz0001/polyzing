@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::destination::DestinationClass;
 use polyzing_core::entitlements::Entitlements;
 use polyzing_core::event::alert::{
     AlertTransition, TransitionKind, alert_id, delivery_id, transition_id,
@@ -30,7 +31,7 @@ use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRe
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, GroupKey, SignalEdge};
-use polyzing_core::ids::{EventId, RuleId, RuleVersion, StateGeneration, TenantId};
+use polyzing_core::ids::{DestinationId, EventId, RuleId, RuleVersion, StateGeneration, TenantId};
 use polyzing_core::render::format::{RenderSpec, notify};
 use polyzing_core::rules::catalog::{TriggerKind, example_envelope, facts};
 use polyzing_core::rules::compile::{CompiledFrequency, FireMode};
@@ -42,7 +43,7 @@ use polyzing_core::rules::firing::{
 use polyzing_core::rules::index::{Scratch, SetRule};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::rules::mute::AlertSubjects;
-use polyzing_core::rules::policy::{RouteCtx, RouteOutcome, RouteTarget, route_decision};
+use polyzing_core::rules::policy::{Notify, RouteCtx, RouteOutcome, RouteTarget, route_decision};
 use polyzing_core::schedule::{QuietWindow, quiet_window};
 use polyzing_core::seams::{
     EngineUnavailable, FactsItem, IngestBatch, Lane, RuleTest, SubmitOutcome,
@@ -50,7 +51,8 @@ use polyzing_core::seams::{
 use polyzing_core::severity::Scope;
 use polyzing_core::usage::UsageMetric;
 use polyzing_store::alerts::{
-    AlertMatch, AlertOrigin, AlertState, Firing, FiringDelivery, NewAlert,
+    AlertMatch, AlertOrigin, AlertState, Firing, FiringDelivery, FloodAssignment, FloodTrip,
+    NewAlert,
 };
 use polyzing_store::batch::{Batch, BatchItem, BatchLane, CommitError};
 use polyzing_store::error::{StoreError, StoreResult};
@@ -159,7 +161,8 @@ pub(crate) struct Core<S> {
 }
 
 impl<S: EngineStore> Core<S> {
-    /// Activates every tenant, rebuilds flood holds and clears open detector alerts (A §6.4).
+    /// Activates every tenant, rebuilds flood holds, restores the flood guards' last minute of
+    /// immediate deliveries and clears open detector alerts (A §6.4, §6.5).
     pub(crate) async fn start(
         store: S,
         clock: Arc<dyn Clock>,
@@ -191,7 +194,15 @@ impl<S: EngineStore> Core<S> {
                 .await
                 .map_err(EngineError::Failed)?;
         }
-        core.rebuild_floods().await.map_err(EngineError::Failed)?;
+        let trips = core
+            .store
+            .flood_trips_since(UtcMillis::UNIX_EPOCH)
+            .await
+            .map_err(EngineError::Failed)?;
+        core.rebuild_floods_from(&trips);
+        core.restore_flood_windows(&trips)
+            .await
+            .map_err(EngineError::Failed)?;
         core.clear_open_signals().await?;
         Ok(core)
     }
@@ -209,8 +220,14 @@ impl<S: EngineStore> Core<S> {
     /// handed over [`FLOOD_LATCH`] times, which latches it whatever is left of its history.
     pub(crate) async fn rebuild_floods(&mut self) -> StoreResult<()> {
         let trips = self.store.flood_trips_since(UtcMillis::UNIX_EPOCH).await?;
+        self.rebuild_floods_from(&trips);
+        Ok(())
+    }
+
+    /// [`Self::rebuild_floods`] from `trips`, every trip the store keeps.
+    fn rebuild_floods_from(&mut self, trips: &[FloodTrip]) {
         let mut records = Vec::with_capacity(trips.len());
-        for trip in &trips {
+        for trip in trips {
             let record = FloodTripRecord {
                 destination: trip.destination,
                 at: trip.at,
@@ -221,6 +238,31 @@ impl<S: EngineStore> Core<S> {
             records.extend(std::iter::repeat_n(record, copies));
         }
         self.firing.rebuild_floods(&records, self.clock.now());
+    }
+
+    /// Restores each Human destination's rolling window of immediate deliveries, once at start,
+    /// from the assignments the store recorded within the last minute (A §6.5), so a restart
+    /// inside the minute keeps each destination's count and every entry still expires a minute
+    /// after its own batch. An assignment at or before its destination's latest trip in
+    /// `trips` stays out: that trip emptied the window. An acknowledgement rebuilds only trips
+    /// and holds, so it never adds these entries again.
+    async fn restore_flood_windows(&mut self, trips: &[FloodTrip]) -> StoreResult<()> {
+        let assignments = self
+            .store
+            .recent_flood_assignments(self.clock.now())
+            .await?;
+        let mut overlay = Overlay::new();
+        for assignment in after_latest_trips(assignments, trips) {
+            let tripped = overlay.record_delivery(
+                &self.firing,
+                assignment.destination,
+                DestinationClass::Human,
+                &RouteOutcome::Pending(Notify::Push),
+                assignment.at,
+            );
+            debug_assert!(tripped.is_none(), "an immediate delivery only counts");
+        }
+        self.firing.apply(overlay);
         Ok(())
     }
 
@@ -1365,6 +1407,31 @@ impl Groups {
     }
 }
 
+/// The `assignments` after their destination's latest trip in `trips`, in order: a trip
+/// empties its destination's window, so nothing assigned at or before it counts again.
+///
+/// While a trip's hold lasts (at least `FLOOD_HOLD`, longer than `FLOOD_WINDOW`) the guard
+/// digests whatever the window holds, so leaving these out changes no route decision today; it
+/// keeps the restored window equal to the one the engine had.
+fn after_latest_trips(
+    assignments: Vec<FloodAssignment>,
+    trips: &[FloodTrip],
+) -> Vec<FloodAssignment> {
+    let mut latest_trip: HashMap<DestinationId, UtcMillis> = HashMap::new();
+    for trip in trips {
+        let latest = latest_trip.entry(trip.destination).or_insert(trip.at);
+        *latest = (*latest).max(trip.at);
+    }
+    assignments
+        .into_iter()
+        .filter(|assignment| {
+            latest_trip
+                .get(&assignment.destination)
+                .is_none_or(|trip| assignment.at > *trip)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,5 +1507,45 @@ mod tests {
         assert!(groups.evictions(pair, &HashMap::new(), 1).is_empty());
         groups.retain(|_| false);
         assert!(groups.evictions(pair, &HashMap::new(), 0).is_empty());
+    }
+    #[test]
+    fn a_restored_window_keeps_only_assignments_after_their_destinations_latest_trip() {
+        let tenant = TenantId::new(at(1));
+        let (tripped, untripped) = (DestinationId::new(at(1)), DestinationId::new(at(2)));
+        let assigned = |destination, seconds| FloodAssignment {
+            tenant,
+            destination,
+            at: at(seconds),
+        };
+        let trip = |seconds, acknowledged: bool| FloodTrip {
+            tenant,
+            destination: tripped,
+            alert: alert_id(
+                tenant,
+                RuleId::new(at(seconds)),
+                &FactKey::event(EventId::new(at(seconds))),
+            ),
+            at: at(seconds),
+            until_acknowledged: true,
+            acknowledged_at: acknowledged.then(|| at(seconds + 1)),
+        };
+        let assignments = vec![
+            assigned(tripped, 10),
+            assigned(untripped, 10),
+            assigned(tripped, 20),
+            assigned(tripped, 21),
+            assigned(untripped, 21),
+        ];
+        // An acknowledged trip emptied the window as much as any other; the latest one counts.
+        let trips = [trip(5, true), trip(20, true), trip(15, false)];
+        assert_eq!(
+            after_latest_trips(assignments.clone(), &trips),
+            [
+                assigned(untripped, 10),
+                assigned(tripped, 21),
+                assigned(untripped, 21)
+            ]
+        );
+        assert_eq!(after_latest_trips(assignments.clone(), &[]), assignments);
     }
 }

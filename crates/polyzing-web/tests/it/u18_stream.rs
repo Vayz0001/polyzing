@@ -18,8 +18,8 @@ use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{AlertId, EventId, RuleId, Seq, TenantId};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{
-    AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodTrip,
-    TransitionRow,
+    AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodAssignment,
+    FloodTrip, TransitionRow,
 };
 use polyzing_store::auth::ApiScope;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
@@ -813,6 +813,13 @@ impl AlertStore for Interleaving {
         since: UtcMillis,
     ) -> impl Future<Output = StoreResult<Vec<FloodTrip>>> + Send {
         self.sqlite.flood_trips_since(since)
+    }
+
+    fn recent_flood_assignments(
+        &self,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<FloodAssignment>>> + Send {
+        self.sqlite.recent_flood_assignments(now)
     }
 
     fn open_signal_alerts(&self) -> impl Future<Output = StoreResult<Vec<AlertMatch>>> + Send {
