@@ -3090,7 +3090,7 @@ async fn a_destination_that_no_longer_suits_a_route_raises_destination_unusable(
         class: Some(DestinationClass::Machine),
         ..DestinationPatch::default()
     };
-    let revision = world
+    let (revision, _) = world
         .store
         .update_destination(world.tenant, digest, &to_machine, world.now())
         .await
