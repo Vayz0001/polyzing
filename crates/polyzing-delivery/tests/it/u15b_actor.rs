@@ -14,9 +14,8 @@ use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::{
     AlertTransition, TransitionKind, alert_id, delivery_id, transition_id,
 };
-use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
+use polyzing_core::event::envelope::{Envelope, Finality};
 use polyzing_core::event::fact::{ContentHash, FactKey};
-use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
 use polyzing_core::ids::{
     AlertId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion,
     TenantId,
@@ -32,7 +31,7 @@ use polyzing_core::seams::{
     Activation, EngineControl, EngineStopped, EngineUnavailable, FactSink, FactsItem, RuleTest,
     StopTrigger, stop_signal,
 };
-use polyzing_core::severity::{Scope, Severity};
+use polyzing_core::severity::Severity;
 use polyzing_delivery::actor::{ActorDeps, DeliveryFatal, LEASE, Wakes, run_actors};
 use polyzing_delivery::kinds::KindRegistry;
 use polyzing_delivery::registry::{FailureScope, SendOutcome, SendRequest, Sender};
@@ -41,8 +40,8 @@ use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::error::StoreResult;
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue,
-    DeliveryRecord, DeliveryStatus, DigestClose, DigestMember, DueDigest, ExternalId,
-    FailDisposition, LeaseOutcome, NewDelivery, SkipReason,
+    DeliveryRecord, DeliveryStatus, DigestClose, DigestMember, DisableCause, DueDigest, ExternalId,
+    FailDisposition, LeaseOutcome, NewDelivery, NoticeKind, SkipReason, SystemNotice,
 };
 use polyzing_store::rules::{
     ActiveDestination, AllowedMentions, DestinationPatch, DestinationStatusChange,
@@ -206,29 +205,39 @@ impl FakeFacts {
     fn raised(&self) -> Vec<Envelope> {
         self.raised.borrow().clone()
     }
-
-    async fn wait_for(&self, count: usize) -> Vec<Envelope> {
-        let mut raised = self.raised.subscribe();
-        let waited =
-            tokio::time::timeout(PATIENCE, raised.wait_for(|raised| raised.len() >= count)).await;
-        let raised = waited
-            .expect("timed out waiting for system events")
-            .unwrap();
-        raised.clone()
-    }
 }
 
-/// The system event in `envelope`, checked to be the tenant's own, from PolyZing itself.
+/// The expiry reports among `notices`: when each is due and the rows it counts.
 #[cfg(test)]
-fn system(envelope: &Envelope, tenant: TenantId) -> SystemEvent {
-    assert_eq!(envelope.scope, Scope::Tenant(tenant));
-    assert_eq!(envelope.source, SourceRef::System);
-    assert_eq!(envelope.fact_key, FactKey::event(envelope.id));
-    let event = match &envelope.kind {
-        EventKind::System(event) => Some(event.clone()),
-        _ => None,
-    };
-    event.expect("a system event")
+fn reports(notices: &[SystemNotice]) -> Vec<(UtcMillis, u64)> {
+    notices
+        .iter()
+        .filter_map(|notice| match notice.kind {
+            NoticeKind::DeliveriesExpired { expired } => Some((notice.at, expired.get())),
+            NoticeKind::DestinationDisabled(_) => None,
+        })
+        .collect()
+}
+
+/// The disables among `notices`: the destination and why.
+#[cfg(test)]
+fn disabled(notices: &[SystemNotice]) -> Vec<(DestinationId, DisableCause)> {
+    notices
+        .iter()
+        .filter_map(|notice| match notice.kind {
+            NoticeKind::DestinationDisabled(cause) => Some((notice.destination, cause)),
+            NoticeKind::DeliveriesExpired { .. } => None,
+        })
+        .collect()
+}
+
+/// A disable after `failures` failed attempts in a row, the last answered `status`.
+#[cfg(test)]
+fn after_failures(status: u16, failures: u32) -> DisableCause {
+    DisableCause {
+        error: DeliveryError::Http(status),
+        failures: NonZeroU32::new(failures),
+    }
 }
 
 /// The engine's control lane: records activations.
@@ -590,6 +599,15 @@ impl DeliveryQueue for Gated {
     ) -> StoreResult<u64> {
         self.inner.requeue_skipped(tenant, destination, now).await
     }
+
+    async fn due_system_notices(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<SystemNotice>> {
+        self.inner.due_system_notices(tenant, now, limit).await
+    }
 }
 
 #[cfg(test)]
@@ -752,11 +770,56 @@ impl Harness {
         self.running = Some((trigger, tokio::spawn(run_actors(deps, signal))));
     }
 
-    /// Stops delivery and returns how it ended.
+    /// Stops delivery and returns how it ended. Delivery never raises a system event itself: the
+    /// store commits its notices, which the engine raises (U08d).
     async fn stop(&mut self) -> Result<(), DeliveryFatal> {
         let (trigger, task) = self.running.take().unwrap();
         trigger.stop();
-        tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap()
+        let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
+        assert_eq!(
+            self.facts.raised(),
+            Vec::new(),
+            "delivery raised an event itself"
+        );
+        ended
+    }
+
+    /// The tenant's system notices not raised yet, in due order: what delivery committed for the
+    /// engine to raise (U08d).
+    async fn notices(&self) -> Vec<SystemNotice> {
+        let end = UtcMillis::from_millis(i64::MAX);
+        let all = NonZeroU32::new(1_000).unwrap();
+        let notices = self.store.due_system_notices(self.tenant, end, all);
+        notices.await.unwrap()
+    }
+
+    /// Waits until the tenant's notices satisfy `done`, and returns them.
+    async fn notices_until(&self, done: impl Fn(&[SystemNotice]) -> bool) -> Vec<SystemNotice> {
+        let waited = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let notices = self.notices().await;
+                if done(&notices) {
+                    return notices;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        waited.expect("timed out waiting for system notices")
+    }
+
+    /// Waits until the expiry reports count `rows` in all, and returns them.
+    async fn expired(&self, rows: u64) -> Vec<(UtcMillis, u64)> {
+        let counted = |notices: &[SystemNotice]| {
+            reports(notices).iter().map(|(_, rows)| rows).sum::<u64>() >= rows
+        };
+        reports(&self.notices_until(counted).await)
+    }
+
+    /// Waits until `count` disables were enqueued, and returns them.
+    async fn disables(&self, count: usize) -> Vec<(DestinationId, DisableCause)> {
+        let enqueued = |notices: &[SystemNotice]| disabled(notices).len() >= count;
+        disabled(&self.notices_until(enqueued).await)
     }
 
     fn advance_to(&self, to: UtcMillis) {
@@ -1050,7 +1113,7 @@ async fn a_failing_webhook_row_retries_on_its_schedule_then_fails() {
     );
     assert_eq!(h.sender.log().len(), 7);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
     h.stop().await.unwrap();
 }
 
@@ -1134,8 +1197,8 @@ async fn a_429_releases_the_lease_and_resends_once_at_retry_after() {
 }
 
 /// A destination failure (Discord's 404) fails the row, disables the destination, re-activates
-/// the tenant's rules and raises one `system.destination_disabled`; the next row is skipped
-/// without a request.
+/// the tenant's rules, and the store enqueued one `system.destination_disabled` for the engine;
+/// the next row is skipped without a request.
 #[tokio::test]
 async fn a_permanent_destination_failure_disables_it_and_raises_a_system_event() {
     let mut h = Harness::open().await;
@@ -1172,15 +1235,11 @@ async fn a_permanent_destination_failure_disables_it_and_raises_a_system_event()
     let stored = h.stored(discord.id).await;
     assert_eq!(stored.status, DestinationStatus::Disabled);
     assert!(stored.status_reason.is_some());
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(raised.len(), 1);
-    let event = system(&raised[0], h.tenant);
-    assert_eq!(
-        (event.kind, event.severity),
-        (SystemKind::DestinationDisabled, Severity::Warn)
-    );
-    assert_eq!(event.details["destination_id"], discord.id.to_string());
-    assert_eq!(event.details["status"], 404);
+    let refused = DisableCause {
+        error: DeliveryError::Http(404),
+        failures: None,
+    };
+    assert_eq!(h.disables(1).await, vec![(discord.id, refused)]);
     let activations = lock(&h.engine.activations).clone();
     assert_eq!(activations.len(), 1);
     assert_eq!(activations[0].0, h.tenant);
@@ -1214,14 +1273,14 @@ async fn a_row_failure_fails_only_that_row() {
         (DeliveryStatus::Failed(DeliveryError::Render), 1)
     );
     assert_eq!(h.stored(discord.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
     assert!(lock(&h.engine.activations).is_empty());
     h.stop().await.unwrap();
 }
 
-/// Rows that outlived `max_delivery_delay` while the process was down expire unsent with one
-/// `system.deliveries_expired`; rows expiring later within the hour are counted into the next
-/// one, raised an hour after the first.
+/// Rows that outlived `max_delivery_delay` while the process was down expire unsent into one
+/// `system.deliveries_expired` report, due a minute after they expired; rows expiring later
+/// within the hour are counted into the next one, due an hour after the first.
 #[tokio::test]
 async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
     let mut h = Harness::open().await;
@@ -1235,7 +1294,6 @@ async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
     h.advance_to(at(11 * 60));
     h.start();
 
-    let raised = h.facts.wait_for(1).await;
     for row in &outage {
         let record = h
             .settled(row, |record| record.status == DeliveryStatus::Expired)
@@ -1243,14 +1301,12 @@ async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
         assert_eq!(record.attempts, 0);
     }
     assert!(h.sender.log().is_empty());
-    let event = system(&raised[0], h.tenant);
+    assert_eq!(h.expired(3).await, vec![(at(12 * 60), 3)]);
+    let notices = h.notices().await;
     assert_eq!(
-        (event.kind, event.severity),
-        (SystemKind::DeliveriesExpired, Severity::Warn)
+        (notices[0].destination, notices[0].destination_kind),
+        (discord.id, DestinationKind::DiscordWebhook)
     );
-    assert_eq!(event.details["destination_id"], discord.id.to_string());
-    assert_eq!(event.details["expired"], 3);
-    assert_eq!(raised[0].occurred_at, at(11 * 60));
 
     // Two more are rate limited past their ten minutes.
     let mut limited = Vec::new();
@@ -1271,15 +1327,10 @@ async fn rows_expired_by_an_outage_raise_one_system_event_per_hour() {
         h.settled(row, |record| record.status == DeliveryStatus::Expired)
             .await;
     }
-    assert_eq!(h.facts.raised().len(), 1);
-
-    h.advance_to(at(11 * 60 + 3_600));
-    let raised = h.facts.wait_for(2).await;
-    assert_eq!(raised.len(), 2);
-    let event = system(&raised[1], h.tenant);
-    assert_eq!(event.kind, SystemKind::DeliveriesExpired);
-    assert_eq!(event.details["expired"], 2);
-    assert_eq!(raised[1].occurred_at, at(11 * 60 + 3_600));
+    assert_eq!(
+        h.expired(5).await,
+        vec![(at(12 * 60), 3), (at(12 * 60 + 3_600), 2)]
+    );
     h.stop().await.unwrap();
 }
 
@@ -1487,10 +1538,7 @@ async fn a_retry_past_expiry_expires_the_row_at_its_expiry() {
         (record.status, record.attempts),
         (DeliveryStatus::Expired, 1)
     );
-    let raised = h.facts.wait_for(1).await;
-    let event = system(&raised[0], h.tenant);
-    assert_eq!(event.kind, SystemKind::DeliveriesExpired);
-    assert_eq!(event.details["expired"], 1);
+    assert_eq!(h.expired(1).await, vec![(at(660), 1)]);
     h.stop().await.unwrap();
 }
 
@@ -1595,7 +1643,7 @@ async fn a_final_write_that_lost_its_lease_is_not_acted_on() {
         .await;
     assert_eq!(record.status, DeliveryStatus::Sent);
     assert_eq!(h.stored(discord.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
     assert!(lock(&h.engine.activations).is_empty());
     assert_eq!(h.record(&row).await.status, DeliveryStatus::Leased);
     h.stop().await.unwrap();
@@ -1669,8 +1717,9 @@ async fn rows_of_a_destination_disabled_while_down_are_not_stranded() {
     h.stop().await.unwrap();
 }
 
-/// Stopping within the hour of an expiry report does not report the expiries since then early,
-/// so a restart cannot report twice in one hour.
+/// Stopping within the hour of an expiry report does not report the expiries since then early:
+/// they wait, durably, in the next report, due an hour after the first, so a restart cannot report
+/// twice in one hour or lose them.
 #[tokio::test]
 async fn stopping_within_the_hour_reports_no_expiries_early() {
     let mut h = Harness::open().await;
@@ -1679,7 +1728,6 @@ async fn stopping_within_the_hour_reports_no_expiries_early() {
     h.commit(item).await;
     h.advance_to(at(11 * 60));
     h.start();
-    h.facts.wait_for(1).await;
     h.settled(&old, |record| record.status == DeliveryStatus::Expired)
         .await;
 
@@ -1694,7 +1742,10 @@ async fn stopping_within_the_hour_reports_no_expiries_early() {
     h.settled(&limited, |record| record.status == DeliveryStatus::Expired)
         .await;
     h.stop().await.unwrap();
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(
+        h.expired(2).await,
+        vec![(at(12 * 60), 1), (at(12 * 60 + 3_600), 1)]
+    );
 }
 
 /// A stop requested while a started request is still checking its destination keeps the request
@@ -1962,8 +2013,7 @@ async fn a_failure_counts_at_the_time_it_happened() {
     h.settled(&rows[19], is_retrying).await;
     h.advance_to(at(24 * 3_600 + 1));
     busy.release();
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["expired"], 21);
+    assert_eq!(h.expired(21).await, vec![(at(24 * 3_600 + 61), 21)]);
     h.settled(&late, |record| record.status == DeliveryStatus::Expired)
         .await;
 
@@ -1974,7 +2024,7 @@ async fn a_failure_counts_at_the_time_it_happened() {
         .await;
     assert_eq!(record.status, DeliveryStatus::Sent);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(disabled(&h.notices().await), Vec::new());
     h.stop().await.unwrap();
 }
 
@@ -2002,8 +2052,7 @@ async fn a_row_that_expires_before_its_request_starts_is_not_sent() {
         (DeliveryStatus::Expired, 0)
     );
     assert!(h.sender.log().is_empty());
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["expired"], 1);
+    assert_eq!(h.expired(1).await, vec![(at(660), 1)]);
     h.stop().await.unwrap();
 }
 
@@ -2185,7 +2234,7 @@ async fn a_rule_format_edit_does_not_change_the_bytes_of_a_queued_retry() {
 }
 
 /// A webhook failing for 24 h with at least 20 consecutive failures is disabled with one
-/// `system.destination_disabled`; expiries in between are not failures and end no streak.
+/// `system.destination_disabled` notice; expiries in between are not failures and end no streak.
 #[tokio::test]
 async fn a_webhook_failing_for_a_day_is_disabled() {
     let mut h = Harness::open().await;
@@ -2203,11 +2252,10 @@ async fn a_webhook_failing_for_a_day_is_disabled() {
         h.settled(row, is_retrying).await;
     }
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
 
     h.advance_to(at(24 * 3_600 + 1));
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["expired"], 20);
+    assert_eq!(h.expired(20).await, vec![(at(24 * 3_600 + 61), 20)]);
     for row in &failing {
         h.settled(row, |record| record.status == DeliveryStatus::Expired)
             .await;
@@ -2217,10 +2265,10 @@ async fn a_webhook_failing_for_a_day_is_disabled() {
     let (last, item) = h.alert(hook);
     h.sender.script(last.delivery, [failed_with(503)]);
     h.commit(item).await;
-    let raised = h.facts.wait_for(2).await;
-    let event = system(&raised[1], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["destination_id"], hook.id.to_string());
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(503, 21))]
+    );
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
     let record = h.settled(&last, is_retrying).await;
     h.advance_to(record.next_attempt_at.unwrap());
@@ -2309,13 +2357,12 @@ async fn a_replayed_row_older_than_its_delay_since_commit_is_sent_not_expired() 
     );
     let sent_at: Vec<UtcMillis> = h.sender.log().iter().map(|request| request.at).collect();
     assert_eq!(sent_at, [replayed, replayed]);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
 
     h.advance_to(at(21 * 60));
     h.settled(&limited, |record| record.status == DeliveryStatus::Expired)
         .await;
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["expired"], 1);
+    assert_eq!(h.expired(1).await, vec![(at(22 * 60), 1)]);
     assert_eq!(h.sender.log().len(), 2);
     h.stop().await.unwrap();
 }
@@ -2343,8 +2390,7 @@ async fn a_restart_mid_streak_still_disables_at_the_twentieth_failure_after_a_da
     // A day later new actors start: the rows from before expire unsent, which counts nothing.
     h.advance_to(at(24 * 3_600 + 1));
     h.start();
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["expired"], 18);
+    assert_eq!(h.expired(18).await, vec![(at(24 * 3_600 + 61), 18)]);
 
     let (nineteenth, item) = h.alert(hook);
     h.sender.script(nineteenth.delivery, [failed_with(503)]);
@@ -2353,14 +2399,14 @@ async fn a_restart_mid_streak_still_disables_at_the_twentieth_failure_after_a_da
     let (twentieth, item) = h.alert(hook);
     h.sender.script(twentieth.delivery, [failed_with(503)]);
     h.commit(item).await;
-    let raised = h.facts.wait_for(2).await;
-    let event = system(&raised[1], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["failures"], 20);
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(503, 20))]
+    );
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
     h.settled(&twentieth, is_retrying).await;
     assert_eq!(h.sender.log().len(), 20);
-    assert_eq!(h.facts.raised().len(), 2);
+    assert_eq!(h.notices().await.len(), 2);
     h.stop().await.unwrap();
 }
 
@@ -2383,19 +2429,17 @@ async fn a_429_counts_toward_the_webhook_failure_streak() {
         h.settled(row, is_retrying).await;
     }
     h.advance_to(at(24 * 3_600 + 1));
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["expired"], 19);
+    assert_eq!(h.expired(19).await, vec![(at(24 * 3_600 + 61), 19)]);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
 
     let (limited, item) = h.alert(hook);
     h.sender
         .script(limited.delivery, [rate_limited(Duration::from_secs(60))]);
     h.commit(item).await;
-    let raised = h.facts.wait_for(2).await;
-    let event = system(&raised[1], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["failures"], 20);
-    assert_eq!(event.details["status"], 429);
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(429, 20))]
+    );
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
     h.stop().await.unwrap();
 }
@@ -2461,7 +2505,7 @@ async fn a_success_settling_after_a_later_failure_still_resets_the_streak_first(
 
     assert_eq!(h.record(&accepted).await.status, DeliveryStatus::Sent);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
 }
 
 /// The disable rule measures the streak from its start to the latest-sent failure it counts: a
@@ -2512,16 +2556,16 @@ async fn the_twentieth_failure_disables_when_one_sent_after_the_day_is_counted_f
         (sent_late.delivery, just_after)
     );
     h.settled(&sent_late, is_retrying).await;
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
     gate.notify_one();
-    let raised = h.facts.wait_for(1).await;
-    let event = system(&raised[0], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["failures"], 20);
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(503, 20))]
+    );
     h.settled(&sent_early, is_retrying).await;
     h.stop().await.unwrap();
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(h.notices().await.len(), 1);
 }
 
 /// Turning a disabled webhook back on starts its failure streak over: one more failure leaves
@@ -2539,10 +2583,9 @@ async fn a_webhook_turned_back_on_counts_its_failures_afresh() {
     let (twentieth, item) = h.alert(hook);
     h.sender.script(twentieth.delivery, [failed_for_good()]);
     h.commit(item).await;
-    let raised = h.facts.wait_for(1).await;
     assert_eq!(
-        system(&raised[0], h.tenant).kind,
-        SystemKind::DestinationDisabled
+        h.disables(1).await,
+        vec![(hook.id, after_failures(400, 20))]
     );
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
 
@@ -2560,7 +2603,7 @@ async fn a_webhook_turned_back_on_counts_its_failures_afresh() {
     h.settled(&again, is_failed).await;
     h.stop().await.unwrap();
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(h.notices().await.len(), 1);
 }
 
 /// A claim made while a request is out does not take the store's streak again: the failure that
@@ -2594,7 +2637,7 @@ async fn a_claim_while_a_request_is_out_does_not_count_its_failure_twice() {
 
     assert!(is_retrying(&h.record(&failing).await));
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
 }
 
 /// A failed request with the given error, answered once `gate` opens.
@@ -2636,7 +2679,7 @@ async fn a_success_recorded_before_an_earlier_started_failure_resets_the_streak_
     h.stop().await.unwrap();
 
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
+    assert!(h.notices().await.is_empty());
 }
 
 /// A webhook disabled while a request is still out and turned back on counts afresh: a row
@@ -2661,10 +2704,10 @@ async fn a_webhook_turned_back_on_with_a_request_out_counts_afresh() {
     let (twentieth, item) = h.alert(hook);
     h.sender.script(twentieth.delivery, [failed_for_good()]);
     h.commit(item).await;
-    let raised = h.facts.wait_for(1).await;
-    let event = system(&raised[0], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["failures"], 20);
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(400, 20))]
+    );
 
     let on = DestinationStatusChange {
         status: DestinationStatus::Active,
@@ -2683,7 +2726,7 @@ async fn a_webhook_turned_back_on_with_a_request_out_counts_afresh() {
     h.stop().await.unwrap();
 
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(h.notices().await.len(), 1);
 }
 
 /// A request whose task panicked records and counts nothing, and wedges nothing: the next
@@ -2706,11 +2749,10 @@ async fn a_panicked_request_counts_nothing_and_the_twentieth_failure_still_disab
     let (twentieth, item) = h.alert(hook);
     h.sender.script(twentieth.delivery, [failed_with(503)]);
     h.commit(item).await;
-    let raised = h.facts.wait_for(1).await;
-    let event = system(&raised[0], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["failures"], 20);
-    assert_eq!(event.details["status"], 503);
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(503, 20))]
+    );
     let sent: Vec<DeliveryId> = h
         .sender
         .log()
@@ -2721,12 +2763,13 @@ async fn a_panicked_request_counts_nothing_and_the_twentieth_failure_still_disab
     h.settled(&twentieth, is_retrying).await;
     h.stop().await.unwrap();
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(h.notices().await.len(), 1);
 }
 
 /// The store disables a failing destination with the outcome that reaches the limit, once: with
-/// four failing requests out together, the actor activates the revision that disable saved and
-/// raises one `system.destination_disabled`, however many of the four the store records after it.
+/// four failing requests out together, the actor activates the revision that disable saved, and
+/// the store enqueued one `system.destination_disabled`, however many of the four it records after
+/// it.
 #[tokio::test]
 async fn a_store_disable_activates_its_revision_and_raises_one_event() {
     let mut h = Harness::open().await;
@@ -2753,15 +2796,13 @@ async fn a_store_disable_activates_its_revision_and_raises_one_event() {
     for row in &out {
         h.settled(row, is_retrying).await;
     }
-    h.facts.wait_for(1).await;
+    h.disables(1).await;
     h.stop().await.unwrap();
 
-    let raised = h.facts.raised();
-    assert_eq!(raised.len(), 1);
-    let event = system(&raised[0], h.tenant);
-    assert_eq!(event.kind, SystemKind::DestinationDisabled);
-    assert_eq!(event.details["failures"], 20);
-    assert_eq!(event.details["status"], 503);
+    assert_eq!(
+        disabled(&h.notices().await),
+        vec![(hook.id, after_failures(503, 20))]
+    );
     let saved = h.store.config_revision(h.tenant).await.unwrap();
     assert_eq!(*lock(&h.engine.activations), vec![(h.tenant, saved)]);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
@@ -2799,15 +2840,17 @@ async fn a_failure_recorded_before_an_earlier_sent_success_disables_as_the_store
     h.sender.wait_for(21).await;
 
     failure_gate.notify_one();
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["failures"], 20);
+    assert_eq!(
+        h.disables(1).await,
+        vec![(hook.id, after_failures(503, 20))]
+    );
     success_gate.notify_one();
     h.settled(&accepted, |record| record.status == DeliveryStatus::Sent)
         .await;
     h.stop().await.unwrap();
 
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(h.notices().await.len(), 1);
     assert_eq!(lock(&h.engine.activations).len(), 1);
 }
 
@@ -2839,8 +2882,11 @@ async fn a_refusal_authorized_before_a_re_enable_does_not_disable_again() {
     h.sender.wait_for(2).await;
 
     first_gate.notify_one();
-    let raised = h.facts.wait_for(1).await;
-    assert_eq!(system(&raised[0], h.tenant).details["status"], 403);
+    let refused = DisableCause {
+        error: DeliveryError::Http(403),
+        failures: None,
+    };
+    assert_eq!(h.disables(1).await, vec![(hook.id, refused)]);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Disabled);
     let on = DestinationStatusChange {
         status: DestinationStatus::Active,
@@ -2863,6 +2909,6 @@ async fn a_refusal_authorized_before_a_re_enable_does_not_disable_again() {
     );
     h.stop().await.unwrap();
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert_eq!(h.facts.raised().len(), 1);
+    assert_eq!(h.notices().await.len(), 1);
     assert_eq!(lock(&h.engine.activations).len(), 1);
 }

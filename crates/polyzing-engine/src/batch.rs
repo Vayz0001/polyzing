@@ -151,6 +151,10 @@ pub(crate) struct Core<S> {
     /// The newest block time of a chain fact committed so far: `max_age`'s reference for chain
     /// facts, so a lagging feed never ages its own facts out (A §3.9).
     newest_block: Option<UtcMillis>,
+    /// When the engine last looked for system notices that came due.
+    pub(crate) notices_looked: UtcMillis,
+    /// Whether that look left notices to raise later.
+    pub(crate) notices_pending: bool,
     /// Deliveries assigned per tenant on the current UTC day, for `Limits::deliveries_per_day`.
     /// Kept in memory only, so it starts again from zero after a restart; that matters only under
     /// a plan with a daily cap, and self-host is unlimited by default.
@@ -162,8 +166,9 @@ pub(crate) struct Core<S> {
 
 impl<S: EngineStore> Core<S> {
     /// Activates every tenant, rebuilds flood holds, restores the flood guards' last minute of
-    /// immediate deliveries, clears open detector alerts (A §6.4, §6.5) and raises the
-    /// `system.rule_route_dropped` warnings activation found still to raise.
+    /// immediate deliveries, clears open detector alerts (A §6.4, §6.5), and raises the
+    /// `system.rule_route_dropped` warnings activation found still to raise and the system
+    /// notices due (A §7.3).
     pub(crate) async fn start(
         store: S,
         clock: Arc<dyn Clock>,
@@ -181,6 +186,8 @@ impl<S: EngineStore> Core<S> {
             activations: Activations::default(),
             signals: HashMap::new(),
             newest_block: None,
+            notices_looked: UtcMillis::UNIX_EPOCH,
+            notices_pending: false,
             delivered: HashMap::new(),
             versions: VersionCache::default(),
             scratch: Scratch::new(),
@@ -208,10 +215,12 @@ impl<S: EngineStore> Core<S> {
             .await
             .map_err(EngineError::Failed)?;
         core.clear_open_signals().await?;
-        // After the flood windows are restored, so the warnings' deliveries count in them once.
+        // After the flood windows are restored, so the warnings' and notices' deliveries count in
+        // them once.
         for (tenant, lost) in dropped {
             core.raise_dropped_routes(tenant, &lost).await?;
         }
+        core.raise_notices().await?;
         Ok(core)
     }
 

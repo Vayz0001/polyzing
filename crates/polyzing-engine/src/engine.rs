@@ -2,13 +2,15 @@
 //!
 //! [`Engine::new`] makes the three lanes and the first [`EngineHandle`]; [`Engine::run`]
 //! activates every tenant, rebuilds flood holds, restores the flood guards' last minute of
-//! immediate deliveries and clears open detector alerts, then loops:
-//! between batches it installs compiled rule sets and answers activations; then it takes what is
-//! queued, control first, then edges, then facts, until the batch holds [`BATCH_EVENTS`] events
-//! (an ingest request counts each of its events), and runs that batch to its commit before taking
-//! more. It never waits to fill a batch: whatever arrives while one
-//! commits forms the next, so the single outstanding batch groups commits without a timer and an
-//! item waits at most one commit.
+//! immediate deliveries, clears open detector alerts and raises the system notices delivery left
+//! due, then loops:
+//! between batches it installs compiled rule sets, answers activations and raises the notices that
+//! came due, looking every [`SYSTEM_NOTICE_POLL`](crate::system::SYSTEM_NOTICE_POLL) while
+//! delivery may add some; then it takes what is queued, control first, then edges, then facts,
+//! until the batch holds [`BATCH_EVENTS`] events (an ingest request counts each of its events),
+//! and runs that batch to its commit before taking more. It never waits to fill a batch: whatever
+//! arrives while one commits forms the next, so the single outstanding batch groups commits
+//! without a timer and an item waits at most one commit.
 //!
 //! Frozen by U00b3: the names, `Engine::new` and `Engine::run`, `EngineDeps`, `EngineStore`,
 //! `EngineHandle::source_interest`, and `EngineHandle` implementing every engine seam of
@@ -31,6 +33,7 @@ use polyzing_store::alerts::AlertStore;
 use polyzing_store::batch::BatchCommitter;
 use polyzing_store::error::StoreError;
 use polyzing_store::events::EventStore;
+use polyzing_store::outbox::DeliveryQueue;
 use polyzing_store::rules::{RuleStateStore, RuleStore};
 use polyzing_store::seen::SeenFacts;
 use polyzing_store::tenancy::TenantStore;
@@ -49,8 +52,8 @@ const FACTS_CAPACITY: usize = 4_096;
 /// counts each of its events, so a batch holds at most this many plus one request's.
 pub(crate) const BATCH_EVENTS: usize = 256;
 
-/// The store traits the engine uses. Blanket-implemented: any store that implements them all is
-/// an `EngineStore`.
+/// The store traits the engine uses, `DeliveryQueue` for the system notices it raises.
+/// Blanket-implemented: any store that implements them all is an `EngineStore`.
 pub trait EngineStore:
     BatchCommitter
     + AlertStore
@@ -59,6 +62,7 @@ pub trait EngineStore:
     + RuleStore
     + RuleStateStore
     + TenantStore
+    + DeliveryQueue
     + 'static
 {
 }
@@ -71,6 +75,7 @@ impl<T> EngineStore for T where
         + RuleStore
         + RuleStateStore
         + TenantStore
+        + DeliveryQueue
         + 'static
 {
 }
@@ -185,8 +190,9 @@ impl Engine {
     ///
     /// At start it activates every tenant's rule set, rebuilds flood holds from
     /// `AlertStore::flood_trips_since`, restores each Human destination's rolling window of
-    /// immediate deliveries from `AlertStore::recent_flood_assignments` (A §6.5) and clears open
-    /// detector alerts with reason `restart` (A §6.4).
+    /// immediate deliveries from `AlertStore::recent_flood_assignments` (A §6.5), clears open
+    /// detector alerts with reason `restart` (A §6.4) and raises the system notices due
+    /// (`DeliveryQueue::due_system_notices`, A §7.3).
     ///
     /// # Errors
     ///
@@ -203,11 +209,13 @@ impl Engine {
         tokio::pin!(stopped);
         loop {
             let wake = core.next_deadline().map(|at| core.clock().sleep_until(at));
+            let notices = core.notices_due().map(|at| core.clock().sleep_until(at));
             let woke = tokio::select! {
                 biased;
                 () = &mut stopped => break,
                 Some(done) = core.next_compiled() => Woke::Compiled(done),
                 () = until(wake) => Woke::Deadline,
+                () = until(notices) => Woke::Notices,
                 Some(request) = control.recv() => Woke::Lane(Taken::Request(request)),
                 Some(edge) = edges.recv() => Woke::Lane(Taken::Edge(edge)),
                 Some(item) = facts.recv() => Woke::Lane(Taken::Fact(Box::new(item))),
@@ -215,6 +223,7 @@ impl Engine {
             match woke {
                 Woke::Compiled(done) => core.install(done).await?,
                 Woke::Deadline => core.wake_activations(),
+                Woke::Notices => core.raise_notices().await?,
                 Woke::Lane(first) => {
                     let mut items = Vec::new();
                     core.take(first, &mut items).await;
@@ -243,6 +252,7 @@ impl Engine {
 enum Woke {
     Compiled(crate::activate::CompileDone),
     Deadline,
+    Notices,
     Lane(Taken),
 }
 

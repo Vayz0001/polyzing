@@ -2,7 +2,7 @@
 //! store-decided disable (U08c). Fixture rows go to real destinations of their tenant, at the
 //! generation they are committed for, so `mark_sent` authorizes their requests.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
@@ -22,8 +22,8 @@ use serde_json::json;
 use crate::alerts::{AlertOrigin, AlertStore};
 use crate::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
 use crate::contract::alerts::{
-    GENERATION, PUSH, T0, at, commit, deliveries, digested, fact, new_alert, new_transition, nth,
-    stopped, tenant, transition,
+    GENERATION, PUSH, T0, at, commit, conflict, deliveries, digested, fact, new_alert,
+    new_transition, nth, stopped, tenant, transition,
 };
 use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
 use crate::error::{StoreError, StoreResult};
@@ -31,7 +31,7 @@ use crate::events::{EventOrigin, NewEvent};
 use crate::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue,
     DeliveryStatus, DigestClose, DisableCause, FailDisposition, FailureStreak, LeaseOutcome,
-    SkipReason,
+    NoticeKind, SkipReason, SystemNotice,
 };
 use crate::rules::{
     AllowedMentions, DestinationPatch, DestinationStatusChange, DestinationStore, NewDestination,
@@ -611,7 +611,9 @@ fn body(suite: &Suite, row: &ClaimedDelivery) -> Result<Vec<u8>, ContractFailure
 /// destination once, with its outcome and a new revision; a webhook is disabled at 20 failures
 /// sent 24 h apart, by send time and in the order outcomes are recorded; outcomes of requests
 /// authorized before a re-enable leave the new streak alone; and a replay pins the destination's
-/// current generation, and requeues only while it is on.
+/// current generation, and requeues only while it is on. Expiries count into hourly reports and a
+/// disable enqueues its notice, which storing its event retires in that transaction (the cases of
+/// `system_notices`).
 ///
 /// # Errors
 ///
@@ -2843,5 +2845,355 @@ where
     )?;
     suite.eq("requeued once back on", &1, &requeued)?;
 
+    system_notices(&mut suite, backend, store, &ta, &tb).await?;
     Ok(suite.passed())
+}
+
+/// What a notice says, without the event id the store minted for it.
+fn said(notices: &[SystemNotice]) -> Vec<(TenantId, DestinationKind, UtcMillis, NoticeKind)> {
+    notices
+        .iter()
+        .map(|notice| {
+            (
+                notice.tenant,
+                notice.destination_kind,
+                notice.at,
+                notice.kind,
+            )
+        })
+        .collect()
+}
+
+/// An expiry report of a webhook destination of `tenant` due at `at`, counting `expired` rows.
+fn report(
+    tenant: TenantId,
+    at: UtcMillis,
+    expired: u64,
+) -> (TenantId, DestinationKind, UtcMillis, NoticeKind) {
+    let expired = NonZeroU64::new(expired).unwrap_or(NonZeroU64::MIN);
+    (
+        tenant,
+        DestinationKind::Webhook,
+        at,
+        NoticeKind::DeliveriesExpired { expired },
+    )
+}
+
+/// The target's notices due by `now`.
+async fn notices_of<S: DeliveryQueue>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    now: UtcMillis,
+) -> Result<Vec<SystemNotice>, ContractFailure> {
+    let due = suite.ok(
+        "due_system_notices",
+        store
+            .due_system_notices(target.tenant, now, nth(1_000))
+            .await,
+    )?;
+    Ok(due
+        .into_iter()
+        .filter(|notice| notice.destination == target.destination)
+        .collect())
+}
+
+/// Commits a row to `target` due at `now`, claims it then and expires it.
+async fn expire_one<S: BatchCommitter + DeliveryQueue>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    now: UtcMillis,
+) -> Result<(), ContractFailure> {
+    let row = fire(suite, store, target, PUSH, now, now).await?.delivery;
+    let token = ClaimToken::new(now);
+    suite.eq(
+        "the row to expire",
+        &vec![row],
+        &claim_ids(suite, store, target, &token, now).await?,
+    )?;
+    lease_outcome(
+        suite,
+        "expire",
+        LeaseOutcome::Applied,
+        store.expire(target.tenant, row, &token, now).await,
+    )
+}
+
+/// The event of `notice` as the engine stores it: the tenant's system event under the notice's
+/// id.
+fn notice_event(notice: &SystemNotice) -> NewEvent {
+    let kind = match notice.kind {
+        NoticeKind::DeliveriesExpired { .. } => "system.deliveries_expired",
+        NoticeKind::DestinationDisabled(_) => "system.destination_disabled",
+    };
+    let payload = json!({"kind": kind, "destination_id": notice.destination.to_string()});
+    NewEvent {
+        id: notice.event,
+        origin: EventOrigin::System {
+            tenant: notice.tenant,
+            severity: Severity::Warn,
+        },
+        fact_key: FactKey::event(notice.event),
+        revision: 0,
+        kind: kind.to_owned(),
+        occurred_at: notice.at,
+        observed_at: notice.at,
+        content_hash: ContentHash::of_json(&payload),
+        payload,
+    }
+}
+
+/// The system notices delivery commits for the engine (U08d): expiries count into a report due a
+/// minute after the first and then at most hourly, sealed 10 s before it is due; a disable
+/// enqueues one notice in its transaction; storing a notice's event retires it in that
+/// transaction and a rolled-back batch leaves it due; a deleted destination's notices still
+/// report; each tenant reads only its own, oldest first, up to the limit; and notices keep their
+/// event ids across a reopen.
+async fn system_notices<B>(
+    suite: &mut Suite,
+    backend: &B,
+    store: B::Store,
+    ta: &Target,
+    tb: &Target,
+) -> Result<(), ContractFailure>
+where
+    B: Backend,
+    B::Store:
+        AlertStore + BatchCommitter + DeliveryQueue + DestinationStore + TenantStore + UsageStore,
+{
+    let a = ta.tenant;
+    let start = at(400_000);
+    let after = |seconds: u64| start.saturating_add(Duration::from_secs(seconds));
+
+    suite.case("an expiry counts into a report due a minute later, sealed 10 s before it is due");
+    let te = new_target(suite, &store, ta).await?;
+    expire_one(suite, &store, &te, start).await?;
+    suite.eq(
+        "reports due before the minute is up",
+        &0,
+        &notices_of(suite, &store, &te, after(59)).await?.len(),
+    )?;
+    expire_one(suite, &store, &te, after(49)).await?;
+    let stale = fire(suite, &store, &te, PUSH, after(49), after(49)).await?;
+    let token = ClaimToken::new(after(49));
+    suite.eq(
+        "the row",
+        &vec![stale.delivery],
+        &claim_ids(suite, &store, &te, &token, after(49)).await?,
+    )?;
+    lease_outcome(
+        suite,
+        "an expire without the lease",
+        LeaseOutcome::Lost,
+        store
+            .expire(a, stale.delivery, &ClaimToken::new(after(49)), after(49))
+            .await,
+    )?;
+    complete_all(suite, &store, a, &[stale.delivery], &token, after(49)).await?;
+    expire_one(suite, &store, &te, after(50)).await?;
+    let first = notices_of(suite, &store, &te, after(60)).await?;
+    suite.eq(
+        "the first report",
+        &vec![report(a, after(60), 2)],
+        &said(&first),
+    )?;
+    suite.eq(
+        "the same report, under the same event id, on every read",
+        &first,
+        &notices_of(suite, &store, &te, after(3_659)).await?,
+    )?;
+    suite.eq(
+        "the sealed expiry, in the next report an hour after the first",
+        &vec![report(a, after(60), 2), report(a, after(3_660), 1)],
+        &said(&notices_of(suite, &store, &te, after(3_660)).await?),
+    )?;
+
+    suite.case("storing a notice's event retires it in that transaction, and only then");
+    let [raised] = first.as_slice() else {
+        return Err(suite.failure("one report", format_args!("{first:?}")));
+    };
+    let unrelated = SystemNotice {
+        event: EventId::new(after(60)),
+        ..raised.clone()
+    };
+    commit(
+        suite,
+        &store,
+        vec![BatchItem::Event(notice_event(&unrelated))],
+    )
+    .await?;
+    conflict(
+        suite,
+        &store,
+        vec![
+            BatchItem::Event(notice_event(raised)),
+            BatchItem::Event(notice_event(&unrelated)),
+        ],
+        1,
+    )
+    .await?;
+    suite.eq(
+        "still due after the batch rolled back",
+        &first,
+        &notices_of(suite, &store, &te, after(60)).await?,
+    )?;
+    commit(suite, &store, vec![BatchItem::Event(notice_event(raised))]).await?;
+    suite.eq(
+        "only the next report is left",
+        &vec![report(a, after(3_660), 1)],
+        &said(&notices_of(suite, &store, &te, after(3_660)).await?),
+    )?;
+    conflict(
+        suite,
+        &store,
+        vec![BatchItem::Event(notice_event(raised))],
+        0,
+    )
+    .await?;
+
+    suite.case(
+        "the report after a raised one is due an hour after it, or a minute after a later expiry",
+    );
+    expire_one(suite, &store, &te, after(600)).await?;
+    let second = notices_of(suite, &store, &te, after(3_660)).await?;
+    suite.eq(
+        "the open report counts it",
+        &vec![report(a, after(3_660), 2)],
+        &said(&second),
+    )?;
+    let raised = second
+        .first()
+        .ok_or_else(|| suite.failure("a report", "none"))?;
+    commit(suite, &store, vec![BatchItem::Event(notice_event(raised))]).await?;
+    expire_one(suite, &store, &te, after(20_000)).await?;
+    suite.eq(
+        "a quiet hour later, the report comes a minute after the expiry",
+        &vec![report(a, after(20_060), 1)],
+        &said(&notices_of(suite, &store, &te, after(20_060)).await?),
+    )?;
+
+    suite.case("a disable enqueues one notice in its transaction");
+    let tr = new_target(suite, &store, ta).await?;
+    let disabled_at = at(500_000);
+    let one = fire(suite, &store, &tr, PUSH, disabled_at, disabled_at).await?;
+    let two = fire(suite, &store, &tr, PUSH, disabled_at, disabled_at).await?;
+    let token = send_all(
+        suite,
+        &store,
+        &tr,
+        &[one.delivery, two.delivery],
+        disabled_at,
+    )
+    .await?;
+    let not_found = DeliveryError::Http(404);
+    for row in [one.delivery, two.delivery] {
+        suite.ok(
+            "fail",
+            store
+                .fail(
+                    a,
+                    row,
+                    &token,
+                    &not_found,
+                    FailDisposition::Refused,
+                    disabled_at,
+                )
+                .await,
+        )?;
+    }
+    let refused = NoticeKind::DestinationDisabled(DisableCause {
+        error: not_found,
+        failures: None,
+    });
+    suite.eq(
+        "one notice for the disable",
+        &vec![(a, DestinationKind::Webhook, disabled_at, refused)],
+        &said(&notices_of(suite, &store, &tr, disabled_at).await?),
+    )?;
+    let tw = new_target(suite, &store, ta).await?;
+    let day = Duration::from_secs(24 * 3_600);
+    fail_repeatedly(suite, &store, &tw, 19, disabled_at).await?;
+    let twentieth = fire(suite, &store, &tw, PUSH, disabled_at, disabled_at).await?;
+    let a_day = disabled_at.saturating_add(day);
+    let token = send_all(suite, &store, &tw, &[twentieth.delivery], a_day).await?;
+    let busy = DeliveryError::Http(503);
+    suite.ok(
+        "retry_at",
+        store
+            .retry_at(a, twentieth.delivery, &token, a_day, &busy, a_day)
+            .await,
+    )?;
+    let failing = NoticeKind::DestinationDisabled(DisableCause {
+        error: busy,
+        failures: NonZeroU32::new(20),
+    });
+    suite.eq(
+        "the notice of a disable after 20 failures",
+        &vec![(a, DestinationKind::Webhook, a_day, failing)],
+        &said(&notices_of(suite, &store, &tw, a_day).await?),
+    )?;
+
+    suite.case("a deleted destination's notices still report");
+    suite.ok(
+        "delete_destination",
+        store.delete_destination(a, tr.destination, a_day).await,
+    )?;
+    suite.eq(
+        "the disable notice",
+        &vec![(a, DestinationKind::Webhook, disabled_at, refused)],
+        &said(&notices_of(suite, &store, &tr, a_day).await?),
+    )?;
+
+    suite.case("each tenant reads only its own notices, oldest first, up to the limit");
+    let tb2 = new_target(suite, &store, tb).await?;
+    expire_one(suite, &store, &tb2, start).await?;
+    let far = at(1_000_000);
+    let all = nth(1_000);
+    let of_a = suite.ok(
+        "due_system_notices",
+        store.due_system_notices(a, far, all).await,
+    )?;
+    let of_b = suite.ok(
+        "due_system_notices",
+        store.due_system_notices(tb.tenant, far, all).await,
+    )?;
+    suite.eq(
+        "a's notices are a's own",
+        &true,
+        &of_a.iter().all(|notice| notice.tenant == a),
+    )?;
+    suite.eq(
+        "b's notices are b's own",
+        &true,
+        &of_b.iter().all(|notice| notice.tenant == tb.tenant),
+    )?;
+    suite.eq(
+        "b's expiry report",
+        &vec![report(tb.tenant, after(60), 1)],
+        &said(&notices_of(suite, &store, &tb2, far).await?),
+    )?;
+    let mut ordered = of_a.clone();
+    ordered.sort_by_key(|notice| (notice.at, notice.event));
+    suite.eq("oldest first", &ordered, &of_a)?;
+    suite.eq(
+        "a's earliest only, at a limit of one",
+        &of_a.first().cloned().into_iter().collect::<Vec<_>>(),
+        &suite.ok(
+            "due_system_notices",
+            store.due_system_notices(a, far, nth(1)).await,
+        )?,
+    )?;
+
+    suite.case("notices keep their event ids across a reopen");
+    let store = suite.ok("reopen", backend.reopen(store).await)?;
+    suite.eq(
+        "the same notices",
+        &of_a,
+        &suite.ok(
+            "due_system_notices",
+            store.due_system_notices(a, far, all).await,
+        )?,
+    )?;
+    Ok(())
 }

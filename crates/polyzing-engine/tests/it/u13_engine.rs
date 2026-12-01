@@ -19,8 +19,8 @@ use polyzing_core::event::kinds::{
     Edge, EventKind, GroupKey, RetractReason, SignalEdge, SystemEvent, SystemKind,
 };
 use polyzing_core::ids::{
-    AlertId, ConfigRevision, DestinationId, EventId, RuleId, RuleVersion, SourceId, TenantId,
-    TokenId, TxHash,
+    AlertId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion,
+    SourceId, TenantId, TokenId, TxHash,
 };
 use polyzing_core::ids::{BlockNumber, MuteId, Seq, StateGeneration, Wallet};
 use polyzing_core::money::Usdc;
@@ -36,6 +36,7 @@ use polyzing_core::seams::{
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_engine::engine::{Engine, EngineDeps, EngineError, EngineHandle, EngineStore};
+use polyzing_engine::system::SYSTEM_NOTICE_POLL;
 use polyzing_store::alerts::{
     AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodAssignment,
     FloodTrip, NewAlert, TransitionRow,
@@ -45,7 +46,11 @@ use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{
     DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StreamTopic,
 };
-use polyzing_store::outbox::DeliveryStatus;
+use polyzing_store::outbox::{
+    AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DeliveryStatus,
+    DigestClose, DigestMember, DueDigest, EXPIRY_REPORT_EVERY, EXPIRY_REPORT_GATHER, ExternalId,
+    FailDisposition, LeaseOutcome, SkipReason, SystemNotice,
+};
 use polyzing_store::rules::{
     AllowedMentions, ConfigSnapshot, DestinationPatch, DestinationStore, MuteStore, NewDestination,
     RuleCounters, RuleStateRow, RuleStateStore, RuleStatusChange, RuleStore, SavedRule,
@@ -210,6 +215,15 @@ impl World {
     }
 
     async fn destination(&self, kind: DestinationKind, name: &str) -> DestinationId {
+        self.destination_in(self.tenant, kind, name).await
+    }
+
+    async fn destination_in(
+        &self,
+        tenant: TenantId,
+        kind: DestinationKind,
+        name: &str,
+    ) -> DestinationId {
         let destination = NewDestination {
             id: DestinationId::new(self.now()),
             kind,
@@ -228,7 +242,7 @@ impl World {
         };
         let (id, _) = self
             .store
-            .create_destination(self.tenant, &destination, &Limits::default(), self.now())
+            .create_destination(tenant, &destination, &Limits::default(), self.now())
             .await
             .unwrap();
         id
@@ -1338,6 +1352,362 @@ async fn a_destination_disabled_event_creates_a_system_alert_routed_to_the_ops_d
     running.stop().await;
 }
 
+/// How long the tests' stand-in delivery actor leases rows.
+const LEASE: Duration = Duration::from_secs(60);
+
+/// Makes a new webhook destination of `tenant` the one its system alerts go to and activates
+/// the tenant: the destination and the built-in system rule.
+#[cfg(test)]
+async fn new_ops_destination(
+    world: &World,
+    running: &Running,
+    tenant: TenantId,
+) -> (DestinationId, RuleId) {
+    let ops = world
+        .destination_in(tenant, DestinationKind::Webhook, "ops")
+        .await;
+    (ops, ops_destination_in(world, running, tenant, ops).await)
+}
+
+/// Routes the tenant's connector events to `to` with a new rule, then ingests `count` events, so
+/// `to` has that many rows queued.
+#[cfg(test)]
+async fn queue_rows(
+    world: &World,
+    running: &Running,
+    tenant: TenantId,
+    to: DestinationId,
+    count: usize,
+) {
+    let routes = json!([{"destination": to.to_string()}]);
+    let body = connector_rule(world.source, every_time(), routes);
+    let (_, revision) = world.rule_in(tenant, body, RuleStatus::Active).await;
+    running.activate(tenant, revision).await;
+    ingest(world, running, tenant, count).await;
+}
+
+/// Ingests `count` connector events of the tenant now.
+#[cfg(test)]
+async fn ingest(world: &World, running: &Running, tenant: TenantId, count: usize) {
+    let events = (0..count)
+        .map(|_| world.event(json!({"kind": "app.deploy", "title": "Deployed"})))
+        .collect();
+    let batch = IngestBatch::new(tenant, world.source, world.now(), events).unwrap();
+    running.submit(batch).await.unwrap();
+}
+
+/// The rows queued for the tenant's `destination`, claimed now as its delivery actor would.
+#[cfg(test)]
+async fn claim_queued(
+    world: &World,
+    tenant: TenantId,
+    destination: DestinationId,
+) -> (ClaimToken, Vec<DeliveryId>) {
+    let now = world.now();
+    let token = ClaimToken::new(now);
+    let max = NonZeroU32::new(100).unwrap();
+    let rows = world
+        .store
+        .claim(tenant, destination, &token, now, LEASE, max)
+        .await
+        .unwrap();
+    (token, rows.into_iter().map(|row| row.id).collect())
+}
+
+/// Expires every row queued for the tenant's `destination` now, as its actor does with rows past
+/// their `max_delivery_delay`, and counts them.
+#[cfg(test)]
+async fn expire_queued(world: &World, tenant: TenantId, destination: DestinationId) -> usize {
+    let (token, rows) = claim_queued(world, tenant, destination).await;
+    for row in &rows {
+        let expired = world.store.expire(tenant, *row, &token, world.now()).await;
+        assert_eq!(expired.unwrap(), LeaseOutcome::Applied);
+    }
+    rows.len()
+}
+
+/// Has the receiver of the tenant's `destination` refuse it, as Discord's 403 does, so the store
+/// disables it; the actor's follow-up never runs, as after a crash.
+#[cfg(test)]
+async fn refuse_queued(world: &World, tenant: TenantId, destination: DestinationId) {
+    let (token, rows) = claim_queued(world, tenant, destination).await;
+    let row = *rows.first().unwrap();
+    let now = world.now();
+    let sent = world.store.mark_sent(tenant, row, &token, now).await;
+    assert_eq!(sent.unwrap(), LeaseOutcome::Applied);
+    let refused = DeliveryError::Http(403);
+    let committed = world
+        .store
+        .fail(tenant, row, &token, &refused, FailDisposition::Refused, now)
+        .await
+        .unwrap();
+    assert!(
+        matches!(committed, AttemptCommit::Disabled { .. }),
+        "{committed:?}"
+    );
+}
+
+/// The tenant's stored events of `kind`.
+#[cfg(test)]
+async fn events_of(world: &World, tenant: TenantId, kind: &str) -> Vec<StoredEvent> {
+    let limit = NonZeroU32::new(1_000).unwrap();
+    let events = world
+        .store
+        .events_after(tenant, Seq::ZERO, &EventFilter::default(), limit)
+        .await
+        .unwrap();
+    events
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .collect()
+}
+
+/// Waits until the tenant has `count` stored events of `kind`, and returns them.
+#[cfg(test)]
+async fn wait_for_events(
+    world: &World,
+    tenant: TenantId,
+    kind: &str,
+    count: usize,
+) -> Vec<StoredEvent> {
+    let mut high_water = world.store.writer().high_water();
+    timeout(PATIENCE, async {
+        loop {
+            let found = events_of(world, tenant, kind).await;
+            if found.len() >= count {
+                return found;
+            }
+            high_water.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The ops deliveries of the system alert the built-in rule raised for `event`.
+#[cfg(test)]
+async fn ops_rows(
+    world: &World,
+    system_rule: RuleId,
+    event: &StoredEvent,
+) -> Vec<(DestinationId, DeliveryStatus)> {
+    let id = alert_id(event.tenant, system_rule, &event.fact_key);
+    let alert = world.store.alert(event.tenant, id).await.unwrap().unwrap();
+    alert
+        .deliveries
+        .iter()
+        .map(|row| (row.destination, row.status))
+        .collect()
+}
+
+/// An expiry report committed while the engine was down is raised at its start, once, to the ops
+/// destination; neither a crash after that commit nor a clean restart raises it again (U08d).
+#[tokio::test]
+async fn an_expiry_report_survives_a_restart_and_is_raised_once() {
+    let world = World::new().await;
+    let running = world.start();
+    let (ops, system_rule) = new_ops_destination(&world, &running, world.tenant).await;
+    let chat = world.destination(DestinationKind::Webhook, "chat").await;
+    queue_rows(&world, &running, world.tenant, chat, 3).await;
+    running.stop().await;
+
+    assert_eq!(expire_queued(&world, world.tenant, chat).await, 3);
+    let due = world.now().saturating_add(EXPIRY_REPORT_GATHER);
+    world.clock.advance(EXPIRY_REPORT_GATHER);
+    let running = world.start();
+    let raised = wait_for_events(&world, world.tenant, "system.deliveries_expired", 1).await;
+    let [event] = raised.as_slice() else {
+        unreachable!("one report: {raised:?}");
+    };
+    let details = &event.payload["payload"]["details"];
+    assert_eq!(details["destination_id"], chat.to_string());
+    assert_eq!(details["expired"], 3);
+    assert_eq!((event.occurred_at, event.severity), (due, Severity::Warn));
+    assert_eq!(
+        ops_rows(&world, system_rule, event).await,
+        vec![(ops, DeliveryStatus::Pending)]
+    );
+    running.crash().await;
+
+    for _ in 0..2 {
+        let running = world.start();
+        world.flush(&running.handle).await;
+        let again = events_of(&world, world.tenant, "system.deliveries_expired").await;
+        assert_eq!(again, raised);
+        assert_eq!(
+            ops_rows(&world, system_rule, event).await,
+            vec![(ops, DeliveryStatus::Pending)]
+        );
+        running.stop().await;
+    }
+}
+
+/// While the engine runs, an expiry report is raised once due: a minute after the first expiry,
+/// then an hour after the report before it, with what expired in between; never earlier (U08d).
+#[tokio::test]
+async fn running_expiry_reports_come_a_minute_after_the_first_expiry_then_hourly() {
+    let world = World::new().await;
+    let running = world.start();
+    new_ops_destination(&world, &running, world.tenant).await;
+    let chat = world.destination(DestinationKind::Webhook, "chat").await;
+    queue_rows(&world, &running, world.tenant, chat, 1).await;
+    assert_eq!(expire_queued(&world, world.tenant, chat).await, 1);
+    let first = world.now().saturating_add(EXPIRY_REPORT_GATHER);
+    let second = first.saturating_add(EXPIRY_REPORT_EVERY);
+    let one_second = Duration::from_secs(1);
+    let kind = "system.deliveries_expired";
+
+    world.clock.advance(EXPIRY_REPORT_GATHER - one_second);
+    world.flush(&running.handle).await;
+    assert!(events_of(&world, world.tenant, kind).await.is_empty());
+    world.clock.advance(SYSTEM_NOTICE_POLL);
+    let raised = wait_for_events(&world, world.tenant, kind, 1).await;
+    assert_eq!(raised[0].occurred_at, first);
+    assert_eq!(raised[0].payload["payload"]["details"]["expired"], 1);
+
+    world.clock.advance(Duration::from_secs(600));
+    ingest(&world, &running, world.tenant, 2).await;
+    assert_eq!(expire_queued(&world, world.tenant, chat).await, 2);
+    world
+        .clock
+        .advance(second.saturating_duration_since(world.now()) - one_second);
+    world.flush(&running.handle).await;
+    assert_eq!(events_of(&world, world.tenant, kind).await.len(), 1);
+    world.clock.advance(SYSTEM_NOTICE_POLL);
+    let raised = wait_for_events(&world, world.tenant, kind, 2).await;
+    assert_eq!(raised[1].occurred_at, second);
+    assert_eq!(raised[1].payload["payload"]["details"]["expired"], 2);
+    running.stop().await;
+}
+
+/// A disable the store committed survives a crash before its actor followed it up: the next start
+/// raises its `system.destination_disabled` once, which reaches the ops destination once (U08d).
+#[tokio::test]
+async fn a_disable_notice_survives_a_crash_before_the_actor_follows_up_and_is_raised_once() {
+    let world = World::new().await;
+    let running = world.start();
+    let (ops, system_rule) = new_ops_destination(&world, &running, world.tenant).await;
+    let chat = world
+        .destination(DestinationKind::DiscordWebhook, "chat")
+        .await;
+    queue_rows(&world, &running, world.tenant, chat, 1).await;
+    running.crash().await;
+    refuse_queued(&world, world.tenant, chat).await;
+
+    let kind = "system.destination_disabled";
+    let running = world.start();
+    let raised = wait_for_events(&world, world.tenant, kind, 1).await;
+    let [event] = raised.as_slice() else {
+        unreachable!("one notice: {raised:?}");
+    };
+    let payload = &event.payload["payload"];
+    assert_eq!(payload["title"], "Discord webhook disabled after HTTP 403");
+    assert_eq!(payload["details"]["destination_id"], chat.to_string());
+    assert_eq!(payload["details"]["status"], 403);
+    assert_eq!(payload["details"]["error"], "http_403");
+    assert_eq!(
+        ops_rows(&world, system_rule, event).await,
+        vec![(ops, DeliveryStatus::Pending)]
+    );
+    running.crash().await;
+    let running = world.start();
+    world.flush(&running.handle).await;
+    assert_eq!(events_of(&world, world.tenant, kind).await, raised);
+    assert_eq!(
+        ops_rows(&world, system_rule, event).await,
+        vec![(ops, DeliveryStatus::Pending)]
+    );
+    running.stop().await;
+}
+
+/// A notice of a destination deleted before the engine raised it is still raised: at the next
+/// start, and by a running engine too once its tenant has no destination left (U08d).
+#[tokio::test]
+async fn a_deleted_destinations_pending_notice_still_reports() {
+    let world = World::new().await;
+    let running = world.start();
+    new_ops_destination(&world, &running, world.tenant).await;
+    let chat = world.destination(DestinationKind::Webhook, "chat").await;
+    queue_rows(&world, &running, world.tenant, chat, 1).await;
+    running.stop().await;
+    refuse_queued(&world, world.tenant, chat).await;
+    world
+        .store
+        .delete_destination(world.tenant, chat, world.now())
+        .await
+        .unwrap();
+
+    let running = world.start();
+    let raised = wait_for_events(&world, world.tenant, "system.destination_disabled", 1).await;
+    assert_eq!(
+        raised[0].payload["payload"]["details"]["destination_id"],
+        chat.to_string()
+    );
+    running.stop().await;
+
+    // The only destination of a tenant is deleted while its expiry report is still to come.
+    let world = World::new().await;
+    let running = world.start();
+    let chat = world.destination(DestinationKind::Webhook, "chat").await;
+    queue_rows(&world, &running, world.tenant, chat, 1).await;
+    assert_eq!(expire_queued(&world, world.tenant, chat).await, 1);
+    world.clock.advance(SYSTEM_NOTICE_POLL);
+    world.flush(&running.handle).await;
+    let revision = world
+        .store
+        .delete_destination(world.tenant, chat, world.now())
+        .await
+        .unwrap();
+    running.activate(world.tenant, revision).await;
+    world.clock.advance(EXPIRY_REPORT_GATHER);
+    let raised = wait_for_events(&world, world.tenant, "system.deliveries_expired", 1).await;
+    assert_eq!(
+        raised[0].payload["payload"]["details"]["destination_id"],
+        chat.to_string()
+    );
+    running.stop().await;
+}
+
+/// A tenant's notice is raised as that tenant's event, through its own system rule to its own ops
+/// destination; another tenant sees nothing of it (U08d).
+#[tokio::test]
+async fn system_notices_are_raised_as_their_own_tenants_events_only() {
+    let world = World::new().await;
+    let running = world.start();
+    let other = world
+        .store
+        .create_tenant(&TenantSlug::new("other").unwrap(), world.now())
+        .await
+        .unwrap();
+    new_ops_destination(&world, &running, world.tenant).await;
+    let (their_ops, their_rule) = new_ops_destination(&world, &running, other).await;
+    let theirs = world
+        .destination_in(other, DestinationKind::Webhook, "theirs")
+        .await;
+    queue_rows(&world, &running, other, theirs, 1).await;
+    refuse_queued(&world, other, theirs).await;
+
+    world.clock.advance(SYSTEM_NOTICE_POLL);
+    let kind = "system.destination_disabled";
+    let raised = wait_for_events(&world, other, kind, 1).await;
+    assert_eq!(raised[0].tenant, other);
+    assert_eq!(
+        ops_rows(&world, their_rule, &raised[0]).await,
+        vec![(their_ops, DeliveryStatus::Pending)]
+    );
+    world.flush(&running.handle).await;
+    assert!(events_of(&world, world.tenant, kind).await.is_empty());
+    assert!(
+        world
+            .store
+            .event(world.tenant, raised[0].id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn a_rule_test_fires_a_test_alert_through_the_real_routes() {
     let world = World::new().await;
@@ -2020,6 +2390,156 @@ impl TenantStore for Faulty {
 
     async fn config_revision(&self, tenant: TenantId) -> StoreResult<ConfigRevision> {
         self.inner.config_revision(tenant).await
+    }
+}
+
+impl DeliveryQueue for Faulty {
+    async fn claim(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+        token: &ClaimToken,
+        now: UtcMillis,
+        lease: Duration,
+        max: NonZeroU32,
+    ) -> StoreResult<Vec<ClaimedDelivery>> {
+        self.inner
+            .claim(tenant, destination, token, now, lease, max)
+            .await
+    }
+
+    async fn mark_sent(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.mark_sent(tenant, delivery, token, now).await
+    }
+
+    async fn complete(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        external: Option<&ExternalId>,
+        now: UtcMillis,
+    ) -> StoreResult<AttemptCommit> {
+        self.inner
+            .complete(tenant, delivery, token, external, now)
+            .await
+    }
+
+    async fn retry_at(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        at: UtcMillis,
+        error: &DeliveryError,
+        now: UtcMillis,
+    ) -> StoreResult<AttemptCommit> {
+        self.inner
+            .retry_at(tenant, delivery, token, at, error, now)
+            .await
+    }
+
+    async fn fail(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        error: &DeliveryError,
+        disposition: FailDisposition,
+        now: UtcMillis,
+    ) -> StoreResult<AttemptCommit> {
+        self.inner
+            .fail(tenant, delivery, token, error, disposition, now)
+            .await
+    }
+
+    async fn expire(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.expire(tenant, delivery, token, now).await
+    }
+
+    async fn skip(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        reason: &SkipReason,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.skip(tenant, delivery, token, reason, now).await
+    }
+
+    async fn renew(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        until: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.renew(tenant, delivery, token, until).await
+    }
+
+    async fn next_due(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+    ) -> StoreResult<Option<UtcMillis>> {
+        self.inner.next_due(tenant, destination).await
+    }
+
+    async fn release_all_leases(&self, now: UtcMillis) -> StoreResult<u64> {
+        self.inner.release_all_leases(now).await
+    }
+
+    async fn due_digests(&self, now: UtcMillis) -> StoreResult<Vec<DueDigest>> {
+        self.inner.due_digests(now).await
+    }
+
+    async fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> StoreResult<Vec<DigestMember>> {
+        self.inner.digest_members(tenant, digest).await
+    }
+
+    async fn close_digest(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+        decision: &DigestClose,
+        now: UtcMillis,
+    ) -> StoreResult<Option<DeliveryId>> {
+        self.inner.close_digest(tenant, digest, decision, now).await
+    }
+
+    async fn requeue_skipped(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+        now: UtcMillis,
+    ) -> StoreResult<u64> {
+        self.inner.requeue_skipped(tenant, destination, now).await
+    }
+
+    async fn due_system_notices(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<SystemNotice>> {
+        self.inner.due_system_notices(tenant, now, limit).await
     }
 }
 
@@ -2988,19 +3508,31 @@ async fn dropped_routes(world: &World) -> Vec<StoredEvent> {
 /// Makes `ops` the tenant's ops destination, activates, and returns the built-in system rule.
 #[cfg(test)]
 async fn ops_destination(world: &World, running: &Running, ops: DestinationId) -> RuleId {
+    ops_destination_in(world, running, world.tenant, ops).await
+}
+
+/// Makes `ops` the ops destination of `tenant`, activates it, and returns its built-in system
+/// rule.
+#[cfg(test)]
+async fn ops_destination_in(
+    world: &World,
+    running: &Running,
+    tenant: TenantId,
+    ops: DestinationId,
+) -> RuleId {
     let patch = TenantSettingsPatch {
         ops_destination: Some(Some(ops)),
         ..TenantSettingsPatch::default()
     };
     let revision = world
         .store
-        .update_tenant_settings(world.tenant, &patch, world.now())
+        .update_tenant_settings(tenant, &patch, world.now())
         .await
         .unwrap();
-    running.activate(world.tenant, revision).await;
+    running.activate(tenant, revision).await;
     world
         .store
-        .ensure_system_rule(world.tenant, world.now())
+        .ensure_system_rule(tenant, world.now())
         .await
         .unwrap()
 }

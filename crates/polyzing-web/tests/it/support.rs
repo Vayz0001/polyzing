@@ -41,7 +41,7 @@ use polyzing_store::events::{
 };
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DigestClose,
-    DigestMember, DueDigest, ExternalId, FailDisposition, LeaseOutcome, SkipReason,
+    DigestMember, DueDigest, ExternalId, FailDisposition, LeaseOutcome, SkipReason, SystemNotice,
 };
 use polyzing_store::rules::{
     ActiveDestination, ConfigSnapshot, DestinationPatch, DestinationStatusChange, DestinationStore,
@@ -319,6 +319,7 @@ impl DeliveryQueue for NullStore {
         fn digest_members(&self, TenantId, DigestId) -> Vec<DigestMember>;
         fn close_digest(&self, TenantId, DigestId, &DigestClose, UtcMillis) -> Option<DeliveryId>;
         fn requeue_skipped(&self, TenantId, DestinationId, UtcMillis) -> u64;
+        fn due_system_notices(&self, TenantId, UtcMillis, NonZeroU32) -> Vec<SystemNotice>;
     }
 }
 
@@ -843,6 +844,12 @@ impl DeliveryQueue for TestStore {
             destination: DestinationId,
             now: UtcMillis
         ) -> u64;
+        fn due_system_notices(
+            &self,
+            tenant: TenantId,
+            now: UtcMillis,
+            limit: NonZeroU32
+        ) -> Vec<SystemNotice>;
     }
 }
 
