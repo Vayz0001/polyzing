@@ -1,4 +1,523 @@
 //! The Discord `Sender`: one alert per message through twilight-http, mentions only by the ids a
 //! route names and the destination allows, and the silent flag (A §7.3, §7.4).
 //!
-//! Stub: U17 (Discord webhooks, milestone 1); U17b adds bot channels (milestone 2).
+//! twilight-http builds each request, its execute-webhook route and JSON body, and polyzing-net
+//! sends it with a Discord client (`ClientKind::Discord`): to the fixed origin
+//! `https://discord.com` or the admin's `POLYZING_DISCORD_PROXY` origin, 10 s in all, no redirect,
+//! a bounded answer and no retry of its own. Every answer goes to the actor as a `SendOutcome`
+//! (`crate::errors`). Each request asks `wait=true`, so the message id is stored.
+//!
+//! **Rendering.** A row renders from its inputs fixed at commit, so a retry sends the same message:
+//! the transition and its rule version, which the sender reads for the trigger kind, the rule's
+//! name and the mention of the route the alert went by: the first route to this destination
+//! whose `min_severity` it meets, as the engine chose it (`policy::route_for`). Only the mention's ids that the
+//! destination still allows are sent, each once. A row whose format is Machine gets the compact
+//! Human format, since a Discord message is always read by people; the destinations API refuses
+//! Machine-class Discord destinations, so this only guards rows of an older config. A digest row is one message. A row
+//! that cannot be rendered, or a config that cannot be opened, is `failed(render)`; a rule
+//! version the store cannot read now is a retry, recorded as `network`.
+//!
+//! **Rate limits.** An answer that empties the webhook's bucket (`X-RateLimit-Remaining: 0`),
+//! or a 429, holds that webhook until its reset: a row sent to it before then gets
+//! `Retry(after)` at once, as a 429 would, without a request. One request at a time reaches a
+//! webhook (A §7.3), whichever destination names it, test messages included: a send takes the
+//! webhook's turn, then checks the hold again, since the request before it may have set one. A
+//! send that finds the turn taken does not queue, which could outlast the actor's send limit
+//! unsent: it gets `Retry(after)` at once, after [`BUSY_RETRY`] or the hold, whichever is longer.
+//!
+//! The token is in the request path only: it is never logged, and `Debug` of a request shows the
+//! origin alone.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::{BoxFuture, try_join_all};
+use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::crypto::SecretCipher;
+use polyzing_core::ids::{RuleId, RuleVersion, TenantId};
+use polyzing_core::render::discord::{self, DiscordMessage};
+use polyzing_core::render::format::{
+    HumanAlert, HumanFormat, RenderError, RenderSpec, default_fields,
+};
+use polyzing_core::rules::ast::Route as RuleRoute;
+use polyzing_core::rules::ast::{FormatStyle, Mention, MentionId};
+use polyzing_core::rules::catalog::TriggerKind;
+use polyzing_core::severity::Severity;
+use polyzing_delivery::registry::{FailureScope, SendOutcome, SendRequest, Sender};
+use polyzing_net::http::{
+    ClientKind, DiscordOrigin, DiscordOriginError, HttpClient, HttpError, Response,
+};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::outbox::{DeliveryContent, DeliveryError};
+use polyzing_store::rules::{AllowedMentions, RuleStore, StoredDestination, StoredRuleVersion};
+use serde::{Deserialize as _, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use twilight_http::routing::Route;
+use url::Url;
+
+use crate::errors::{bucket_wait, outcome};
+use crate::webhook::{DiscordWebhook, open};
+use polyzing_delivery::webhook::MIN_RETRY_AFTER;
+
+/// The most alerts a digest message lists when its destination does not say (A §7.7).
+pub const DEFAULT_DIGEST_ITEMS: NonZeroUsize = match NonZeroUsize::new(25) {
+    Some(items) => items,
+    None => NonZeroUsize::MIN,
+};
+
+/// How long a send waits when another request to the same webhook is in flight. A 429 uses
+/// none of a row's tries, so this backs off without counting.
+pub const BUSY_RETRY: Duration = MIN_RETRY_AFTER;
+
+/// Reads the rule version an alert was made with; every `RuleStore` is one.
+pub trait RuleVersions: Send + Sync {
+    /// `tenant`'s rule `rule` at `version`, or `None` when there is none.
+    fn rule_version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> BoxFuture<'_, StoreResult<Option<StoredRuleVersion>>>;
+}
+
+impl<S: RuleStore + Send + Sync> RuleVersions for S {
+    fn rule_version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> BoxFuture<'_, StoreResult<Option<StoredRuleVersion>>> {
+        Box::pin(RuleStore::rule_version(self, tenant, rule, version))
+    }
+}
+
+/// Discord webhook destinations' `Sender`, over a Discord client and the instance's
+/// `SecretCipher`. `Debug` shows no secret.
+pub struct DiscordSender {
+    cipher: SecretCipher,
+    client: HttpClient,
+    origin: DiscordOrigin,
+    clock: Arc<dyn Clock>,
+    rules: Arc<dyn RuleVersions>,
+    public_url: Option<Url>,
+    /// Webhooks whose bucket is empty, by id, until their reset.
+    held: Mutex<HashMap<NonZeroU64, UtcMillis>>,
+    /// Each webhook's turn to send, by id, while someone holds or waits for it.
+    turns: Mutex<HashMap<NonZeroU64, Arc<AsyncMutex<()>>>>,
+}
+
+/// What an execution came to: held back by the webhook's empty bucket, or answered.
+#[derive(Debug)]
+pub(crate) enum Attempt {
+    /// Nothing was sent: the webhook's bucket refills after this.
+    Held(Duration),
+    /// Sent once; Discord's answer or what failed.
+    Answered(Result<Response, HttpError>),
+}
+
+/// A webhook's turn to send; the map forgets the webhook when the turn ends.
+struct Turn<'a> {
+    turns: &'a Mutex<HashMap<NonZeroU64, Arc<AsyncMutex<()>>>>,
+    webhook: NonZeroU64,
+    guard: OwnedMutexGuard<()>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        // Turns are only taken under this same lock and never waited for, so nobody else holds
+        // a reference: the map's and this guard's are all there are.
+        if Arc::strong_count(OwnedMutexGuard::mutex(&self.guard)) == 2 {
+            turns.remove(&self.webhook);
+        }
+    }
+}
+
+impl fmt::Debug for DiscordSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscordSender")
+            .field("origin", &self.origin)
+            .field("public_url", &self.public_url.as_ref().map(Url::as_str))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a request could not be built: a bug.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    /// twilight-http refused the request.
+    #[error("twilight-http could not build the request")]
+    Twilight,
+    /// The path left the origin.
+    #[error(transparent)]
+    Origin(#[from] DiscordOriginError),
+}
+
+/// Why a row has no message.
+#[derive(Debug, thiserror::Error)]
+enum Unrendered {
+    /// The rule version could not be read now.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The rule version is missing.
+    #[error("the alert's rule version is missing")]
+    NoRuleVersion,
+    /// The stored format is not a `RenderSpec`.
+    #[error("the stored format is not a render spec")]
+    Spec,
+    /// The renderer refused the alert.
+    #[error(transparent)]
+    Render(#[from] RenderError),
+}
+
+impl DiscordSender {
+    /// A sender sealing with `cipher`, sending to `origin`, timed by `clock`, reading rule
+    /// versions from `rules`, and linking to `public_url` when it is set.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError`] when the Discord client cannot be built.
+    pub fn new(
+        cipher: SecretCipher,
+        origin: DiscordOrigin,
+        clock: Arc<dyn Clock>,
+        rules: Arc<dyn RuleVersions>,
+        public_url: Option<Url>,
+    ) -> Result<Self, HttpError> {
+        let client = HttpClient::new(ClientKind::Discord(origin.clone()), Arc::clone(&clock))?;
+        Ok(Self {
+            cipher,
+            client,
+            origin,
+            clock,
+            rules,
+            public_url,
+            held: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The cipher destination configs are sealed with.
+    pub(crate) const fn cipher(&self) -> &SecretCipher {
+        &self.cipher
+    }
+
+    /// Executes `webhook` with the message `body` once, in the webhook's turn, waiting for the
+    /// message, and notes a bucket the answer empties; held back without a request while the
+    /// bucket is empty.
+    pub(crate) async fn execute(
+        &self,
+        webhook: &DiscordWebhook,
+        body: &impl Serialize,
+    ) -> Result<Attempt, BuildError> {
+        let request = self.request(webhook, body)?;
+        // Waiting for a busy turn could outlast the actor's send limit and count as a timed-out
+        // try that never reached Discord, so a busy webhook backs off like a held one.
+        let Some(_turn) = self.try_turn(webhook.id()) else {
+            let wait = self.held_for(webhook.id(), self.clock.now());
+            return Ok(Attempt::Held(wait.unwrap_or(BUSY_RETRY).max(BUSY_RETRY)));
+        };
+        if let Some(wait) = self.held_for(webhook.id(), self.clock.now()) {
+            return Ok(Attempt::Held(wait));
+        }
+        let sent = self.client.send(request).await;
+        if let Ok(response) = &sent
+            && let Some(wait) = bucket_wait(response)
+        {
+            self.hold(webhook.id(), self.clock.now().saturating_add(wait));
+        }
+        Ok(Attempt::Answered(sent))
+    }
+
+    /// `webhook`'s turn to send, or `None` while another request to it is in flight.
+    fn try_turn(&self, webhook: NonZeroU64) -> Option<Turn<'_>> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = Arc::clone(turns.entry(webhook).or_default())
+            .try_lock_owned()
+            .ok()?;
+        Some(Turn {
+            turns: &self.turns,
+            webhook,
+            guard,
+        })
+    }
+
+    /// The execute-webhook request of `body`, built by twilight-http, on this sender's origin.
+    fn request(
+        &self,
+        webhook: &DiscordWebhook,
+        body: &impl Serialize,
+    ) -> Result<polyzing_net::http::Request, BuildError> {
+        let route = Route::ExecuteWebhook {
+            thread_id: None,
+            token: webhook.token(),
+            wait: Some(true),
+            with_components: None,
+            webhook_id: webhook.id().get(),
+        };
+        let built = twilight_http::request::Request::builder(&route)
+            .json(body)
+            .build()
+            .map_err(|_| BuildError::Twilight)?;
+        let body = built.body().ok_or(BuildError::Twilight)?.to_vec();
+        let path = format!("/api/v{}/{}", twilight_http::API_VERSION, built.path());
+        Ok(self.origin.post_json(&path, body)?)
+    }
+
+    /// How long `webhook` is held at `now`, forgetting holds that have ended.
+    fn held_for(&self, webhook: NonZeroU64, now: UtcMillis) -> Option<Duration> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|_, until| *until > now);
+        held.get(&webhook)
+            .map(|until| until.saturating_duration_since(now))
+    }
+
+    fn hold(&self, webhook: NonZeroU64, until: UtcMillis) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = held.entry(webhook).or_insert(until);
+        *entry = (*entry).max(until);
+    }
+
+    /// The message of `request`'s row.
+    async fn render(&self, request: &SendRequest<'_>) -> Result<DiscordMessage, Unrendered> {
+        let delivery = request.delivery;
+        let public_url = self.public_url.as_ref();
+        match &delivery.content {
+            DeliveryContent::Transition(transition) => {
+                let version = self
+                    .version(request.tenant, transition.rule_id, transition.rule_version)
+                    .await?;
+                let trigger = version.body.trigger.kind;
+                let format = human_format(&delivery.render_spec, trigger)?;
+                let mention = route_mention(&version, request.destination, transition.severity);
+                let alert = HumanAlert {
+                    transition,
+                    trigger,
+                    rule_name: version.body.name.as_str(),
+                };
+                Ok(discord::alert(
+                    &alert,
+                    &format,
+                    mention.as_ref(),
+                    delivery.notify,
+                    public_url,
+                )?)
+            }
+            DeliveryContent::Digest { members, .. } => {
+                let mut keys: Vec<(RuleId, RuleVersion)> = members
+                    .iter()
+                    .map(|member| (member.transition.rule_id, member.transition.rule_version))
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                let versions = try_join_all(
+                    keys.iter()
+                        .map(|(rule, version)| self.version(request.tenant, *rule, *version)),
+                )
+                .await?;
+                let mut alerts = Vec::with_capacity(members.len());
+                for member in members {
+                    let key = (member.transition.rule_id, member.transition.rule_version);
+                    let at = keys
+                        .binary_search(&key)
+                        .map_err(|_| Unrendered::NoRuleVersion)?;
+                    let version = versions.get(at).ok_or(Unrendered::NoRuleVersion)?;
+                    alerts.push(HumanAlert {
+                        transition: &member.transition,
+                        trigger: version.body.trigger.kind,
+                        rule_name: version.body.name.as_str(),
+                    });
+                }
+                let max_items = request
+                    .destination
+                    .digest_max_items
+                    .and_then(|items| NonZeroUsize::try_from(items).ok())
+                    .unwrap_or(DEFAULT_DIGEST_ITEMS);
+                Ok(discord::digest(
+                    &alerts,
+                    max_items,
+                    delivery.notify,
+                    public_url,
+                )?)
+            }
+        }
+    }
+
+    async fn version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> Result<StoredRuleVersion, Unrendered> {
+        self.rules
+            .rule_version(tenant, rule, version)
+            .await?
+            .ok_or(Unrendered::NoRuleVersion)
+    }
+}
+
+impl Sender for DiscordSender {
+    fn send<'a>(&'a self, request: SendRequest<'a>) -> BoxFuture<'a, SendOutcome> {
+        Box::pin(async move {
+            let destination = request.destination.id;
+            let delivery = request.delivery.id;
+            let Ok(webhook) = open(&self.cipher, request.tenant, request.destination) else {
+                tracing::error!(
+                    %destination,
+                    %delivery,
+                    "a Discord webhook destination's config cannot be opened: the delivery fails as failed(render)"
+                );
+                return RENDER_FAILURE;
+            };
+            if let Some(wait) = self.held_for(webhook.id(), self.clock.now()) {
+                return SendOutcome::Retry {
+                    after: Some(wait),
+                    error: DeliveryError::Http(429),
+                };
+            }
+            let message = match self.render(&request).await {
+                Ok(message) => message,
+                Err(Unrendered::Store(error)) => {
+                    tracing::warn!(%error, %destination, %delivery, "a Discord delivery's rule version cannot be read now");
+                    return SendOutcome::Retry {
+                        after: None,
+                        error: DeliveryError::Network,
+                    };
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        %destination,
+                        %delivery,
+                        "a Discord delivery cannot be rendered: it fails as failed(render)"
+                    );
+                    return RENDER_FAILURE;
+                }
+            };
+            match self.execute(&webhook, &message).await {
+                Ok(Attempt::Held(wait)) => SendOutcome::Retry {
+                    after: Some(wait),
+                    error: DeliveryError::Http(429),
+                },
+                Ok(Attempt::Answered(sent)) => outcome(&sent),
+                Err(error) => {
+                    tracing::error!(%error, %destination, %delivery, "a Discord request cannot be built");
+                    RENDER_FAILURE
+                }
+            }
+        })
+    }
+}
+
+const RENDER_FAILURE: SendOutcome = SendOutcome::Permanent {
+    error: DeliveryError::Render,
+    scope: FailureScope::Delivery,
+};
+
+/// The Human format of a stored `spec` for alerts of `trigger`; a Machine spec gets the compact
+/// default.
+fn human_format(spec: &serde_json::Value, trigger: TriggerKind) -> Result<HumanFormat, Unrendered> {
+    match RenderSpec::deserialize(spec).map_err(|_| Unrendered::Spec)? {
+        RenderSpec::Human(format) => Ok(format),
+        RenderSpec::Machine(_) => Ok(HumanFormat {
+            style: FormatStyle::Compact,
+            fields: default_fields(trigger, FormatStyle::Compact),
+        }),
+    }
+}
+
+/// The mention of the route an alert of `severity` went by to `destination` in `version`,
+/// keeping only the ids the destination allows now.
+fn route_mention(
+    version: &StoredRuleVersion,
+    destination: &StoredDestination,
+    severity: Severity,
+) -> Option<Mention> {
+    let routes = version.body.routes.as_deref().unwrap_or_default();
+    route_for(routes, destination, severity)?
+        .mention
+        .as_ref()
+        .map(|mention| allowed(mention, &destination.mentions))
+}
+
+/// The route of a saved rule body that `policy::route_for` picks from the compiled routes: the
+/// first route to `destination` whose `min_severity` (absent: info) `severity` meets, else the
+/// first route to it. The sender has the stored body, not the compiled rule.
+fn route_for<'a>(
+    routes: &'a [RuleRoute],
+    destination: &StoredDestination,
+    severity: Severity,
+) -> Option<&'a RuleRoute> {
+    let mut to = routes
+        .iter()
+        .filter(|route| route.destination == destination.id);
+    let first = to.clone().next();
+    to.find(|route| severity >= route.min_severity.unwrap_or(Severity::Info))
+        .or(first)
+}
+
+/// `mention` with only the ids `allowed` names, each once and sorted, so a repeated id cannot
+/// get past the destination's 25-id cap or Discord's 2,000-character content limit.
+fn allowed(mention: &Mention, allowed: &AllowedMentions) -> Mention {
+    let keep = |ids: &[MentionId], allowed: &[MentionId]| -> Vec<MentionId> {
+        let mut kept: Vec<MentionId> = ids
+            .iter()
+            .filter(|id| allowed.binary_search(id).is_ok())
+            .copied()
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        kept
+    };
+    Mention {
+        roles: keep(&mention.roles, allowed.roles()),
+        users: keep(&mention.users, allowed.users()),
+        min_severity: mention.min_severity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::crypto::MasterKey;
+    use polyzing_testkit::clock::ManualClock;
+
+    use super::*;
+
+    struct NoRules;
+
+    impl RuleVersions for NoRules {
+        fn rule_version(
+            &self,
+            _tenant: TenantId,
+            _rule: RuleId,
+            _version: RuleVersion,
+        ) -> BoxFuture<'_, StoreResult<Option<StoredRuleVersion>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_proxy_setting_requests_go_to_discord() {
+        let sender = DiscordSender::new(
+            MasterKey::generate().unwrap().secret_cipher().unwrap(),
+            DiscordOrigin::discord(),
+            Arc::new(ManualClock::new(UtcMillis::UNIX_EPOCH)),
+            Arc::new(NoRules),
+            None,
+        )
+        .unwrap();
+        let webhook =
+            DiscordWebhook::parse_url("https://discordapp.com/api/webhooks/42/t0k-En_").unwrap();
+        let request = sender
+            .request(&webhook, &serde_json::json!({"content": "hi"}))
+            .unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://discord.com/api/v10/webhooks/42/t0k-En_?wait=true"
+        );
+        assert!(!format!("{request:?}").contains("t0k-En_"));
+    }
+}

@@ -1,5 +1,5 @@
-//! HTTP clients per kind (Polymarket, RPC, egress) with per-kind timeouts, every constructor
-//! calling `tls::ensure_provider` first (A §3.10, §13).
+//! HTTP clients per kind (Polymarket, RPC, egress, Discord) with per-kind timeouts, every
+//! constructor calling `tls::ensure_provider` first (A §3.10, §7.4, §13).
 //!
 //! A send runs against one deadline on the caller's `Clock`, the kind's `total` from the start:
 //! waiting for the host, connecting, retries, the response and its body.
@@ -25,6 +25,12 @@
 //! Response bodies are capped per kind. An egress body over [`EGRESS_BODY_LIMIT`] is cut there
 //! and marked truncated, because a webhook's answer only matters for its status; a Polymarket or
 //! RPC body over [`API_BODY_LIMIT`] is an error, since a cut JSON document is useless.
+//!
+//! A Discord client sends only to its [`DiscordOrigin`]: `https://discord.com`, or the origin the
+//! admin setting `POLYZING_DISCORD_PROXY` names instead, the only place plain http reaches
+//! Discord. It never retries: Discord's answers, 429 and its waits included, and every failure go
+//! back to the delivery actor, which owns retries (A §7.3). Its body is cut at
+//! [`DISCORD_BODY_LIMIT`], since only the message id at its start matters.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -45,6 +51,9 @@ use crate::tls::{TlsError, ensure_provider};
 
 /// The most of an egress response body that is read (A §13).
 pub const EGRESS_BODY_LIMIT: usize = 64 * 1024;
+
+/// The most of a Discord response body that is read: a message with one full embed fits.
+pub const DISCORD_BODY_LIMIT: usize = 64 * 1024;
 
 /// The largest Polymarket or RPC response body: a full `/v2/trades` page or an `eth_getLogs`
 /// chunk fits with room to spare.
@@ -69,6 +78,8 @@ pub enum ClientKind {
     Rpc,
     /// Outbound webhooks to user-supplied URLs, through `policy` at every send.
     Egress(EgressPolicy),
+    /// Discord's HTTP API at this origin, without retries.
+    Discord(DiscordOrigin),
 }
 
 /// A kind's timeouts.
@@ -86,12 +97,13 @@ pub struct Timeouts {
 }
 
 impl ClientKind {
-    /// The kind's timeouts. Webhooks get 5 s to connect and 15 s in all (A §7.3); RPC 5 s in
-    /// all, since the free providers give up on a call after 2 s themselves (A §3.10).
+    /// The kind's timeouts. Webhooks get 5 s to connect and 15 s in all and Discord 10 s in all
+    /// (A §7.3); RPC 5 s in all, since the free providers give up on a call after 2 s
+    /// themselves (A §3.10).
     #[must_use]
     pub const fn timeouts(&self) -> Timeouts {
         match self {
-            Self::Polymarket => Timeouts {
+            Self::Polymarket | Self::Discord(_) => Timeouts {
                 connect: Duration::from_secs(5),
                 total: Duration::from_secs(10),
             },
@@ -112,11 +124,164 @@ impl ClientKind {
         match self {
             Self::Polymarket | Self::Rpc => API_BODY_LIMIT,
             Self::Egress(_) => EGRESS_BODY_LIMIT,
+            Self::Discord(_) => DISCORD_BODY_LIMIT,
         }
     }
 
     const fn truncates(&self) -> bool {
-        matches!(self, Self::Egress(_))
+        matches!(self, Self::Egress(_) | Self::Discord(_))
+    }
+
+    /// Whether a failed attempt may be made again within the send.
+    const fn retries(&self) -> bool {
+        !matches!(self, Self::Discord(_))
+    }
+}
+
+/// Where a Discord client sends: `https://discord.com`, or a replacement origin the admin set
+/// (`POLYZING_DISCORD_PROXY`), such as a fake Discord in tests. Only an origin: a scheme of
+/// http or https, a host and a port; never a user name, password, path, query or fragment.
+/// `Debug` and `Display` show the origin, which holds no secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DiscordOrigin(Origin);
+
+#[derive(Clone, PartialEq, Eq)]
+enum Origin {
+    Discord,
+    Replacement(Url),
+}
+
+/// Why a text is not a [`DiscordOrigin`], or a path not one to send to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum DiscordOriginError {
+    /// Not an absolute URL.
+    #[error("not an absolute URL")]
+    NotAUrl,
+    /// A scheme other than http or https.
+    #[error("the scheme must be http or https")]
+    Scheme,
+    /// No host.
+    #[error("a host is required")]
+    NoHost,
+    /// A user name or password.
+    #[error("a user name or password is not allowed")]
+    Credentials,
+    /// More than an origin: a path, a query or a fragment.
+    #[error("only an origin is allowed: no path, query or fragment")]
+    NotAnOrigin,
+    /// A request path that does not start with `/` or leaves the origin.
+    #[error("the request path must start with / and stay on the origin")]
+    Path,
+}
+
+impl DiscordOrigin {
+    /// Discord's own origin.
+    pub const DISCORD: &'static str = "https://discord.com";
+
+    /// `https://discord.com`.
+    #[must_use]
+    pub const fn discord() -> Self {
+        Self(Origin::Discord)
+    }
+
+    /// The replacement origin `text`, such as `http://127.0.0.1:18090`. A trailing `/` is the
+    /// empty path and allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`DiscordOriginError`] for anything but an http or https origin.
+    pub fn replacement(text: &str) -> Result<Self, DiscordOriginError> {
+        let url = Url::parse(text).map_err(|_| DiscordOriginError::NotAUrl)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(DiscordOriginError::Scheme);
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(DiscordOriginError::NoHost);
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(DiscordOriginError::Credentials);
+        }
+        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return Err(DiscordOriginError::NotAnOrigin);
+        }
+        Ok(Self(Origin::Replacement(url)))
+    }
+
+    /// Whether the admin replaced Discord's origin.
+    #[must_use]
+    pub const fn is_replaced(&self) -> bool {
+        matches!(self.0, Origin::Replacement(_))
+    }
+
+    /// Whether `url` is on this origin: the same scheme, host and effective port. A Discord
+    /// client refuses any other before resolving or connecting, so an http replacement origin
+    /// never opens plain http to another host.
+    #[must_use]
+    pub fn admits(&self, url: &Url) -> bool {
+        let (scheme, host, port) = match &self.0 {
+            Origin::Discord => ("https", Some("discord.com"), Some(443)),
+            Origin::Replacement(origin) => (
+                origin.scheme(),
+                origin.host_str(),
+                origin.port_or_known_default(),
+            ),
+        };
+        url.scheme() == scheme && url.host_str() == host && url.port_or_known_default() == port
+    }
+
+    /// Whether requests go over https: always for Discord's own origin.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        match &self.0 {
+            Origin::Discord => true,
+            Origin::Replacement(url) => url.scheme() == "https",
+        }
+    }
+
+    /// A POST of the JSON `body` to `path_and_query` on this origin, such as
+    /// `/api/v10/webhooks/1/token?wait=true`.
+    ///
+    /// # Errors
+    ///
+    /// [`DiscordOriginError::Path`] when `path_and_query` does not start with `/` or the URL
+    /// it makes is not on this origin.
+    pub fn post_json(
+        &self,
+        path_and_query: &str,
+        body: Vec<u8>,
+    ) -> Result<Request, DiscordOriginError> {
+        if !path_and_query.starts_with('/') {
+            return Err(DiscordOriginError::Path);
+        }
+        let origin = self.to_string();
+        let url = Url::parse(&format!("{origin}{path_and_query}"))
+            .map_err(|_| DiscordOriginError::Path)?;
+        if url.origin().ascii_serialization() != origin {
+            return Err(DiscordOriginError::Path);
+        }
+        Ok(Request::post(
+            url,
+            HeaderValue::from_static("application/json"),
+            body,
+        ))
+    }
+}
+
+impl fmt::Display for DiscordOrigin {
+    /// The origin, without a trailing `/`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Origin::Discord => f.write_str(Self::DISCORD),
+            Origin::Replacement(url) => f.write_str(&url.origin().ascii_serialization()),
+        }
+    }
+}
+
+impl fmt::Debug for DiscordOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DiscordOrigin")
+            .field(&format_args!("{self}"))
+            .finish()
     }
 }
 
@@ -234,7 +399,8 @@ pub enum HttpError {
     /// The process-wide TLS provider is not PolyZing's.
     #[error(transparent)]
     Tls(#[from] TlsError),
-    /// reqwest refused the client's configuration.
+    /// reqwest refused the client's configuration, or a Discord client was given a request off
+    /// its origin. Nothing was sent; the text never holds the URL.
     #[error("building the HTTP client failed: {0}")]
     Build(String),
     /// The egress policy refused the target at send.
@@ -305,6 +471,16 @@ impl HttpClient {
                 let system = staggered(Arc::new(SystemResolver));
                 (build(builder(&kind, system))?, None)
             }
+            ClientKind::Discord(origin) => {
+                let system = staggered(Arc::new(SystemResolver));
+                let https_only = origin.is_https();
+                // reqwest retries protocol NACKs such as HTTP/2 REFUSED_STREAM by default; a
+                // Discord send is tried once and the actor decides what follows.
+                let discord = builder(&kind, system)
+                    .https_only(https_only)
+                    .retry(reqwest::retry::never());
+                (build(discord)?, None)
+            }
             ClientKind::Egress(policy) => {
                 let https_names = EgressResolver::new(policy.clone(), Scheme::Https);
                 let https = builder(&kind, staggered(Arc::new(https_names))).https_only(true);
@@ -359,8 +535,15 @@ impl HttpClient {
     }
 
     fn client_for(&self, url: &Url) -> Result<&reqwest::Client, HttpError> {
-        let ClientKind::Egress(policy) = &self.kind else {
-            return Ok(&self.client);
+        let policy = match &self.kind {
+            ClientKind::Polymarket | ClientKind::Rpc => return Ok(&self.client),
+            ClientKind::Discord(origin) if origin.admits(url) => return Ok(&self.client),
+            ClientKind::Discord(_) => {
+                return Err(HttpError::Build(
+                    "the request is not on the Discord client's origin".to_owned(),
+                ));
+            }
+            ClientKind::Egress(policy) => policy,
         };
         match policy.check_before_send(url)? {
             Scheme::Https => Ok(&self.client),
@@ -405,8 +588,9 @@ impl HttpClient {
                 }
                 Err(Failure::Transport(failure)) => failure,
             };
-            let retry = failure.before_sending()
-                || (failure == TransportError::Reset && request.method.is_idempotent());
+            let retry = self.kind.retries()
+                && (failure.before_sending()
+                    || (failure == TransportError::Reset && request.method.is_idempotent()));
             if !retry {
                 return Err(HttpError::Transport(failure));
             }
@@ -816,5 +1000,153 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+    #[test]
+    fn a_discord_origin_is_discord_or_an_admin_origin() {
+        let discord = DiscordOrigin::discord();
+        assert_eq!(discord.to_string(), "https://discord.com");
+        assert!(discord.is_https() && !discord.is_replaced());
+        for (text, shown) in [
+            ("http://127.0.0.1:18090", "http://127.0.0.1:18090"),
+            ("http://127.0.0.1:18090/", "http://127.0.0.1:18090"),
+            (
+                "https://discord-proxy.internal",
+                "https://discord-proxy.internal",
+            ),
+            ("https://[::1]:8443/", "https://[::1]:8443"),
+        ] {
+            let origin = DiscordOrigin::replacement(text).unwrap();
+            assert!(origin.is_replaced());
+            assert_eq!(origin.to_string(), shown);
+            assert_eq!(format!("{origin:?}"), format!("DiscordOrigin({shown})"));
+        }
+        assert!(
+            !DiscordOrigin::replacement("http://127.0.0.1:1")
+                .unwrap()
+                .is_https()
+        );
+        for (text, error) in [
+            ("", DiscordOriginError::NotAUrl),
+            ("127.0.0.1:18090", DiscordOriginError::NotAUrl),
+            ("localhost:18090", DiscordOriginError::Scheme),
+            ("discord.com", DiscordOriginError::NotAUrl),
+            ("ftp://127.0.0.1", DiscordOriginError::Scheme),
+            ("file:///tmp/x", DiscordOriginError::Scheme),
+            ("http://user:pw@127.0.0.1", DiscordOriginError::Credentials),
+            ("http://user@127.0.0.1", DiscordOriginError::Credentials),
+            ("http://127.0.0.1/api", DiscordOriginError::NotAnOrigin),
+            ("http://127.0.0.1/?a=b", DiscordOriginError::NotAnOrigin),
+            ("http://127.0.0.1/#x", DiscordOriginError::NotAnOrigin),
+        ] {
+            assert_eq!(DiscordOrigin::replacement(text), Err(error), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_discord_request_stays_on_its_origin() {
+        let origin = DiscordOrigin::replacement("http://127.0.0.1:18090").unwrap();
+        let request = origin
+            .post_json("/api/v10/webhooks/1/t0ken?wait=true", b"{}".to_vec())
+            .unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "http://127.0.0.1:18090/api/v10/webhooks/1/t0ken?wait=true"
+        );
+        assert!(!format!("{request:?}").contains("t0ken"));
+        let discord = DiscordOrigin::discord()
+            .post_json("/api/v10/webhooks/1/t0ken", Vec::new())
+            .unwrap();
+        assert_eq!(discord.url().host_str(), Some("discord.com"));
+        assert_eq!(discord.url().scheme(), "https");
+        for path in ["api/v10", "@evil.example/x", "", ".evil.example/"] {
+            assert_eq!(
+                origin.post_json(path, Vec::new()).unwrap_err(),
+                DiscordOriginError::Path,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discord_client_refuses_requests_off_its_origin_before_any_io() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = DiscordOrigin::replacement(&format!("http://{addr}")).unwrap();
+        let replaced =
+            HttpClient::new(ClientKind::Discord(origin), Arc::new(clock.clone())).unwrap();
+        let discord = HttpClient::new(
+            ClientKind::Discord(DiscordOrigin::discord()),
+            Arc::new(clock),
+        )
+        .unwrap();
+        let other_port = addr.port().wrapping_add(1);
+        let cases = [
+            (
+                &replaced,
+                format!("http://127.0.0.2:{}/api/s3cr3t", addr.port()),
+            ),
+            (
+                &replaced,
+                format!("http://127.0.0.1:{other_port}/api/s3cr3t"),
+            ),
+            (&replaced, format!("https://{addr}/api/s3cr3t")),
+            (
+                &replaced,
+                format!("http://localhost:{}/api/s3cr3t", addr.port()),
+            ),
+            (&replaced, "http://evil.example/api/s3cr3t".to_owned()),
+            (&discord, "http://discord.com/api/s3cr3t".to_owned()),
+            (&discord, "https://discord.com:8443/api/s3cr3t".to_owned()),
+            (&discord, "https://cdn.discord.com/api/s3cr3t".to_owned()),
+            (&discord, "https://127.0.0.1/api/s3cr3t".to_owned()),
+        ];
+        for (client, url) in cases {
+            let request = Request::get(Url::parse(&url).unwrap());
+            let refused = tokio::time::timeout(Duration::from_secs(5), client.send(request))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(refused, HttpError::Build(_)), "{url}: {refused:?}");
+            assert!(refused.never_sent());
+            for shown in [refused.to_string(), format!("{refused:?}")] {
+                assert!(!shown.contains("s3cr3t"), "{shown}");
+            }
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "nothing connected");
+    }
+
+    #[tokio::test]
+    async fn a_discord_client_never_retries_a_failed_connect() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let origin = DiscordOrigin::replacement(&format!("http://{addr}")).unwrap();
+        let client = HttpClient::new(ClientKind::Discord(origin.clone()), Arc::new(clock)).unwrap();
+        let request = origin.post_json("/api/v10/x", Vec::new()).unwrap();
+        // The clock never moves, so a client waiting to retry would never answer.
+        let failed = tokio::time::timeout(Duration::from_secs(10), client.send(request))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(failed, HttpError::Transport(TransportError::Connect)),
+            "{failed:?}"
+        );
+        assert_eq!(client.host_failures("127.0.0.1"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_discord_body_is_cut_at_its_limit() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let addr = chunked_server(DISCORD_BODY_LIMIT + 1).await;
+        let origin = DiscordOrigin::replacement(&format!("http://{addr}")).unwrap();
+        let client = HttpClient::new(ClientKind::Discord(origin.clone()), Arc::new(clock)).unwrap();
+        let request = origin.post_json("/api/v10/x", Vec::new()).unwrap();
+        let response = client.send(request).await.unwrap();
+        assert_eq!(response.body.len(), DISCORD_BODY_LIMIT);
+        assert!(response.truncated);
     }
 }
