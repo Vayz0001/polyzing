@@ -5,11 +5,13 @@
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::crypto::ApiKeyMac;
 use polyzing_core::crypto::{ApiKey, MasterKey, PasswordHash, SessionTokenHash, Verdict};
-use polyzing_core::ids::TenantId;
+use polyzing_core::ids::{ApiKeyId, TenantId};
 use polyzing_store::auth::{
-    ApiKeyStore, ApiScope, ApiScopes, CsrfToken, KeyGrant, NewApiKey, NewSession, NewSource,
-    OwnerCredentials, SessionStore, SourceName, SourceStore, UserStore,
+    ApiKeyStore, ApiScope, ApiScopes, AuditActor, CsrfToken, KeyGrant, NewApiKey, NewSession,
+    NewSource, OwnerCredentials, SessionStore, SourceName, SourcePatch, SourceStatus, SourceStore,
+    UserStore,
 };
 use polyzing_store::contract::{self, Backend, SuiteReport};
 use polyzing_store::error::{StoreError, StoreResult};
@@ -34,7 +36,7 @@ async fn the_auth_suite_passes() {
     let report = contract::run_auth(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "auth",
-        cases: 19,
+        cases: 20,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -99,7 +101,9 @@ fn password() -> StoreResult<PasswordHash> {
 
 /// Creates the tenant's Owner and returns its credentials.
 async fn owner(store: &SqliteStore, tenant: TenantId) -> StoreResult<OwnerCredentials> {
-    store.create_owner(tenant, &password()?, NOW).await?;
+    store
+        .create_owner(tenant, &password()?, AuditActor::System, NOW)
+        .await?;
     store
         .owner_credentials(tenant)
         .await?
@@ -132,7 +136,10 @@ async fn a_stored_password_hash_verifies_the_password_it_was_made_from() {
         .await
         .unwrap()
         .unwrap();
-    let owner = store.create_owner(tenant, &hash, NOW).await.unwrap();
+    let owner = store
+        .create_owner(tenant, &hash, AuditActor::System, NOW)
+        .await
+        .unwrap();
     let credentials = store.owner_credentials(tenant).await.unwrap().unwrap();
     assert_eq!(credentials.user, owner);
     let verdicts = tokio::task::spawn_blocking(move || {
@@ -160,7 +167,10 @@ async fn a_key_is_found_by_its_id_and_its_secret_checked_in_core() {
         grant,
         expires_at: None,
     };
-    store.create_api_key(tenant, &new_key, NOW).await.unwrap();
+    store
+        .create_api_key(tenant, &new_key, AuditActor::System, NOW)
+        .await
+        .unwrap();
 
     let presented = ApiKey::parse(key.expose_secret()).unwrap();
     let stored = store.api_key(presented.id(), NOW).await.unwrap().unwrap();
@@ -192,6 +202,7 @@ async fn the_schema_refuses_a_key_whose_source_does_not_follow_its_scopes() {
                 name: SourceName::new("app").unwrap(),
             },
             &Default::default(),
+            AuditActor::System,
             NOW,
         )
         .await
@@ -244,7 +255,11 @@ async fn one_of_many_concurrent_setups_creates_the_owner() {
     let setups: Vec<_> = (0..8)
         .map(|_| {
             let (store, password) = (store.clone(), password.clone());
-            tokio::spawn(async move { store.create_owner(tenant, &password, NOW).await })
+            tokio::spawn(async move {
+                store
+                    .create_owner(tenant, &password, AuditActor::System, NOW)
+                    .await
+            })
         })
         .collect();
     let mut created = Vec::new();
@@ -278,7 +293,9 @@ async fn an_owner_needs_an_existing_tenant() {
     let password = password().unwrap();
     let unknown = TenantId::new(NOW);
     assert!(matches!(
-        store.create_owner(unknown, &password, NOW).await,
+        store
+            .create_owner(unknown, &password, AuditActor::System, NOW)
+            .await,
         Err(StoreError::NotFound)
     ));
     assert_eq!(
@@ -301,20 +318,20 @@ async fn a_new_session_clears_only_its_users_expired_ones() {
         owner(&store, b).await.unwrap(),
     );
     store
-        .create_session(a, &session(1, &owner_a, NOW, HOUR))
+        .create_session(a, &session(1, &owner_a, NOW, HOUR), AuditActor::System)
         .await
         .unwrap();
     store
-        .create_session(a, &session(2, &owner_a, NOW, HOUR * 3))
+        .create_session(a, &session(2, &owner_a, NOW, HOUR * 3), AuditActor::System)
         .await
         .unwrap();
     store
-        .create_session(b, &session(3, &owner_b, NOW, HOUR))
+        .create_session(b, &session(3, &owner_b, NOW, HOUR), AuditActor::System)
         .await
         .unwrap();
     let later = NOW.saturating_add(HOUR * 2);
     store
-        .create_session(a, &session(4, &owner_a, later, HOUR))
+        .create_session(a, &session(4, &owner_a, later, HOUR), AuditActor::System)
         .await
         .unwrap();
     let tokens = |n: u8| blob(&[n; 32]);
@@ -335,7 +352,10 @@ async fn a_touch_never_moves_the_idle_expiry_back() {
     let (_backend, store, tenant) = open().await.unwrap();
     let owner = owner(&store, tenant).await.unwrap();
     let new = session(1, &owner, NOW, HOUR);
-    store.create_session(tenant, &new).await.unwrap();
+    store
+        .create_session(tenant, &new, AuditActor::System)
+        .await
+        .unwrap();
     let half = NOW.saturating_add(HOUR / 2);
     store.touch_session(tenant, &new.token, half).await.unwrap();
     store.touch_session(tenant, &new.token, NOW).await.unwrap();
@@ -367,12 +387,17 @@ async fn a_reused_token_hash_conflicts_even_after_its_session_expired() {
     let (_backend, store, tenant) = open().await.unwrap();
     let owner = owner(&store, tenant).await.unwrap();
     let first = session(1, &owner, NOW, HOUR);
-    store.create_session(tenant, &first).await.unwrap();
+    store
+        .create_session(tenant, &first, AuditActor::System)
+        .await
+        .unwrap();
     let later = NOW.saturating_add(HOUR * 2);
     let reused = session(1, &owner, later, HOUR);
     assert!(store.session(&first.token, later).await.unwrap().is_none());
     assert!(matches!(
-        store.create_session(tenant, &reused).await,
+        store
+            .create_session(tenant, &reused, AuditActor::System)
+            .await,
         Err(StoreError::Conflict)
     ));
     assert!(store.session(&reused.token, later).await.unwrap().is_none());
@@ -383,7 +408,10 @@ async fn a_password_change_whose_session_delete_fails_changes_nothing() {
     let (backend, store, tenant) = open().await.unwrap();
     let old = owner(&store, tenant).await.unwrap();
     let live = session(1, &old, NOW, HOUR);
-    store.create_session(tenant, &live).await.unwrap();
+    store
+        .create_session(tenant, &live, AuditActor::System)
+        .await
+        .unwrap();
     execute(
         &store,
         "CREATE TRIGGER sessions_refuse_delete BEFORE DELETE ON sessions
@@ -398,7 +426,9 @@ async fn a_password_change_whose_session_delete_fails_changes_nothing() {
         .unwrap();
     let changed = NOW.saturating_add(HOUR / 4);
     assert!(matches!(
-        store.set_password(tenant, old.user, &new, changed).await,
+        store
+            .set_password(tenant, old.user, &new, AuditActor::System, changed)
+            .await,
         Err(StoreError::Backend(_))
     ));
 
@@ -410,4 +440,139 @@ async fn a_password_change_whose_session_delete_fails_changes_nothing() {
     assert_eq!(session.user, old.user);
     let user = store.user(tenant, old.user).await.unwrap().unwrap();
     assert_eq!(user.password_changed_at, Some(NOW));
+}
+
+/// Whether `result` failed because the audit insert was refused.
+fn audit_refused<T>(result: StoreResult<T>) -> bool {
+    matches!(result, Err(StoreError::Backend(_)))
+}
+
+#[tokio::test]
+async fn a_mutation_whose_audit_entry_cannot_be_written_changes_nothing() {
+    let (_backend, store, tenant) = open().await.unwrap();
+    let other = store
+        .create_tenant(&TenantSlug::new("b").unwrap(), NOW)
+        .await
+        .unwrap();
+    let owner = owner(&store, tenant).await.unwrap();
+    let live = session(1, &owner, NOW, HOUR);
+    store
+        .create_session(tenant, &live, AuditActor::System)
+        .await
+        .unwrap();
+    let app = NewSource {
+        name: SourceName::new("app").unwrap(),
+    };
+    let source = store
+        .create_source(tenant, &app, &Default::default(), AuditActor::System, NOW)
+        .await
+        .unwrap();
+    let grant =
+        KeyGrant::new(ApiScopes::empty().with(ApiScope::EventsWrite), Some(source)).unwrap();
+    let key = |n: u8| NewApiKey {
+        id: ApiKeyId::from_bytes([n; 10]),
+        mac: ApiKeyMac::from_bytes([n; 32]),
+        grant,
+        expires_at: None,
+    };
+    store
+        .create_api_key(tenant, &key(1), AuditActor::System, NOW)
+        .await
+        .unwrap();
+    let entries_before = count(&store, "SELECT count(*) FROM audit_log", vec![])
+        .await
+        .unwrap();
+    assert_eq!(entries_before, 4, "setup, login, source and key");
+    execute(
+        &store,
+        "CREATE TRIGGER audit_log_refuse_insert BEFORE INSERT ON audit_log
+         BEGIN SELECT RAISE(ABORT, 'test: the audit insert fails'); END",
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let user = AuditActor::User(owner.user);
+    let later = NOW.saturating_add(HOUR);
+    assert!(audit_refused(
+        store
+            .create_owner(other, &password().unwrap(), user, later)
+            .await
+    ));
+    assert!(store.owner_credentials(other).await.unwrap().is_none());
+    let new_password = PasswordHash::parse(concat!(
+        "$argon2id$v=19$m=19456,t=2,p=1$",
+        "+cUud3uneiCqjRf6daILRQ$",
+        "G8MqTCVc491diZ6KFwdVdc8RYtYZad1pfg3g0Mp1Jos"
+    ))
+    .unwrap();
+    assert!(audit_refused(
+        store
+            .set_password(tenant, owner.user, &new_password, user, later)
+            .await
+    ));
+    let credentials = store.owner_credentials(tenant).await.unwrap().unwrap();
+    assert!(
+        credentials.password == owner.password,
+        "the old hash remains"
+    );
+    assert_eq!(credentials.revision, owner.revision);
+    let second = session(2, &owner, later, HOUR);
+    assert!(audit_refused(
+        store.create_session(tenant, &second, user).await
+    ));
+    assert!(store.session(&second.token, later).await.unwrap().is_none());
+    assert!(audit_refused(
+        store.delete_session(tenant, &live.token, user, NOW).await
+    ));
+    assert!(audit_refused(
+        store
+            .delete_user_sessions(tenant, owner.user, user, NOW)
+            .await
+    ));
+    assert!(store.session(&live.token, NOW).await.unwrap().is_some());
+
+    let worker = NewSource {
+        name: SourceName::new("worker").unwrap(),
+    };
+    assert!(audit_refused(
+        store
+            .create_source(tenant, &worker, &Default::default(), user, later)
+            .await
+    ));
+    let pause = SourcePatch {
+        name: Some(SourceName::new("renamed").unwrap()),
+        status: Some(SourceStatus::Paused),
+    };
+    assert!(audit_refused(
+        store
+            .update_source(tenant, source, &pause, user, later)
+            .await
+    ));
+    assert!(audit_refused(
+        store.delete_source(tenant, source, user, later).await
+    ));
+    let sources = store.sources(tenant).await.unwrap();
+    assert_eq!(sources.len(), 1);
+    let kept = sources.first().unwrap();
+    assert_eq!(
+        (kept.id, kept.name.as_str(), kept.status, kept.updated_at),
+        (source, "app", SourceStatus::Active, NOW)
+    );
+
+    assert!(audit_refused(
+        store.create_api_key(tenant, &key(2), user, later).await
+    ));
+    assert!(store.api_key(key(2).id, later).await.unwrap().is_none());
+    assert!(audit_refused(
+        store.revoke_api_key(tenant, key(1).id, user, later).await
+    ));
+    assert!(store.api_key(key(1).id, later).await.unwrap().is_some());
+
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM audit_log", vec![])
+            .await
+            .unwrap(),
+        entries_before
+    );
 }

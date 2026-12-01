@@ -25,13 +25,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use polyzing_core::crypto::{PasswordHash, SetupToken, Verdict};
 use polyzing_core::ids::TenantId;
-use polyzing_store::auth::{AuditAction, AuditActor, AuditEntry, AuditTarget};
+use polyzing_store::auth::AuditActor;
 use polyzing_store::error::StoreError;
 use polyzing_store::tenancy::TenantStatus;
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
-use crate::auth::{audit, default_tenant, form_fields};
+use crate::auth::{default_tenant, form_fields};
 use crate::csrf;
 use crate::ctx::{AppCtx, WebStore};
 use crate::pages::login::page;
@@ -168,19 +168,17 @@ async fn submit<S: WebStore>(
         return Refusal::Unavailable.into_response();
     };
     let now = ctx.clock.now();
-    let user = match ctx.store.create_owner(tenant, &hash, now).await {
-        Ok(user) => user,
+    // The setup request holds the token, not an account: the entry names no actor.
+    match ctx
+        .store
+        .create_owner(tenant, &hash, AuditActor::Unauthenticated, now)
+        .await
+    {
+        Ok(_) => {}
         Err(StoreError::Conflict) => return Refusal::Done.into_response(),
         Err(error) => return unavailable(&error).into_response(),
     };
     delete_token(&ctx.settings.setup_token_path).await;
-    let entry = AuditEntry {
-        actor: AuditActor::User(user),
-        action: AuditAction::Setup,
-        target: Some(AuditTarget::User(user)),
-        at: now,
-    };
-    audit(&*ctx.store, tenant, &entry).await;
     (
         StatusCode::SEE_OTHER,
         [(LOCATION, "/login"), (CACHE_CONTROL, "no-store")],

@@ -58,6 +58,10 @@ fn password(suite: &Suite, phc: &str) -> Result<PasswordHash, ContractFailure> {
     PasswordHash::parse(phc).map_err(|error| suite.failure("a valid PHC string", error))
 }
 
+fn tenant_slug(suite: &Suite, slug: &str) -> Result<TenantSlug, ContractFailure> {
+    TenantSlug::new(slug).map_err(|error| suite.failure("a valid slug", error))
+}
+
 fn source_name(suite: &Suite, name: &str) -> Result<SourceName, ContractFailure> {
     SourceName::new(name).map_err(|error| suite.failure("a valid source name", error))
 }
@@ -233,7 +237,7 @@ fn stored_entry(entry: &AuditEntry) -> StoredAuditEntry {
 /// - two-tenant isolation of every read.
 ///
 /// Sources (names unique per tenant, the plan limit), key uses and the audit log are covered
-/// too. Tenant a's owner holds the expiry cases' sessions; tenant b's owner the logout and
+/// too, including the entry each mutation writes with its change. Tenant a's owner holds the expiry cases' sessions; tenant b's owner the logout and
 /// password cases', so every count is exact.
 ///
 /// # Errors
@@ -263,9 +267,24 @@ where
     suite.eq("credentials before setup", &true, &credentials.is_none())?;
 
     suite.case("one owner per tenant");
-    let owner_a = suite.ok("create_owner", store.create_owner(a, &password_a, T0).await)?;
-    conflict(&suite, store.create_owner(a, &password_b, T0).await)?;
-    let owner_b = suite.ok("create_owner", store.create_owner(b, &password_b, T0).await)?;
+    let owner_a = suite.ok(
+        "create_owner",
+        store
+            .create_owner(a, &password_a, AuditActor::System, T0)
+            .await,
+    )?;
+    conflict(
+        &suite,
+        store
+            .create_owner(a, &password_b, AuditActor::System, T0)
+            .await,
+    )?;
+    let owner_b = suite.ok(
+        "create_owner",
+        store
+            .create_owner(b, &password_b, AuditActor::System, T0)
+            .await,
+    )?;
     if owner_a == owner_b {
         return Err(suite.failure("a new user id", owner_b));
     }
@@ -292,7 +311,10 @@ where
 
     suite.case("a session is live until its idle expiry");
     let s1 = new_session(1, owner_a, rev_a, T0);
-    suite.ok("create_session", store.create_session(a, &s1).await)?;
+    suite.ok(
+        "create_session",
+        store.create_session(a, &s1, AuditActor::System).await,
+    )?;
     let session = live(&suite, &store, &s1.token, T0).await?;
     suite.eq("tenant", &a, &session.tenant)?;
     suite.eq("user", &owner_a, &session.user)?;
@@ -311,7 +333,10 @@ where
 
     suite.case("a touch moves the idle expiry forward");
     let s2 = new_session(2, owner_a, rev_a, T0);
-    suite.ok("create_session", store.create_session(a, &s2).await)?;
+    suite.ok(
+        "create_session",
+        store.create_session(a, &s2, AuditActor::System).await,
+    )?;
     let touched = just_before(at(IDLE));
     suite.ok(
         "touch_session",
@@ -338,7 +363,10 @@ where
         absolute_expires_at: absolute,
         ..new_session(3, owner_a, rev_a, T0)
     };
-    suite.ok("create_session", store.create_session(a, &s3).await)?;
+    suite.ok(
+        "create_session",
+        store.create_session(a, &s3, AuditActor::System).await,
+    )?;
     let touched = at(IDLE / 2);
     suite.ok(
         "touch_session",
@@ -359,7 +387,10 @@ where
         absolute_expires_at: at(IDLE),
         ..new_session(4, owner_a, rev_a, T0)
     };
-    suite.ok("create_session", store.create_session(a, &s4).await)?;
+    suite.ok(
+        "create_session",
+        store.create_session(a, &s4, AuditActor::System).await,
+    )?;
     let session = live(&suite, &store, &s4.token, T0).await?;
     suite.eq(
         "idle expiry capped at creation",
@@ -370,29 +401,52 @@ where
         idle_timeout: Duration::ZERO,
         ..new_session(5, owner_a, rev_a, T0)
     };
-    suite.ok("create_session", store.create_session(a, &s5).await)?;
+    suite.ok(
+        "create_session",
+        store.create_session(a, &s5, AuditActor::System).await,
+    )?;
     gone(&suite, &store, &s5.token, T0).await?;
 
     suite.case("logout deletes one session, log out everywhere the rest");
     let s6 = new_session(6, owner_b, rev_b, T0);
     let s7 = new_session(7, owner_b, rev_b, T0);
     for session in [&s6, &s7] {
-        suite.ok("create_session", store.create_session(b, session).await)?;
+        suite.ok(
+            "create_session",
+            store.create_session(b, session, AuditActor::System).await,
+        )?;
     }
-    conflict(&suite, store.create_session(b, &s6).await)?;
-    suite.ok("delete_session", store.delete_session(b, &s6.token).await)?;
+    conflict(
+        &suite,
+        store.create_session(b, &s6, AuditActor::System).await,
+    )?;
+    suite.ok(
+        "delete_session",
+        store
+            .delete_session(b, &s6.token, AuditActor::System, T0)
+            .await,
+    )?;
     gone(&suite, &store, &s6.token, T0).await?;
     live(&suite, &store, &s7.token, T0).await?;
-    not_found(&suite, store.delete_session(b, &s6.token).await)?;
+    not_found(
+        &suite,
+        store
+            .delete_session(b, &s6.token, AuditActor::System, T0)
+            .await,
+    )?;
     let deleted = suite.ok(
         "delete_user_sessions",
-        store.delete_user_sessions(b, owner_b).await,
+        store
+            .delete_user_sessions(b, owner_b, AuditActor::System, T0)
+            .await,
     )?;
     suite.eq("sessions deleted", &1, &deleted)?;
     gone(&suite, &store, &s7.token, T0).await?;
     let deleted = suite.ok(
         "delete_user_sessions",
-        store.delete_user_sessions(b, owner_b).await,
+        store
+            .delete_user_sessions(b, owner_b, AuditActor::System, T0)
+            .await,
     )?;
     suite.eq("sessions deleted", &0, &deleted)?;
 
@@ -401,11 +455,16 @@ where
     let s8 = new_session(8, owner_b, rev_b, T0);
     let s9 = new_session(9, owner_b, rev_b, T0);
     for session in [&s8, &s9] {
-        suite.ok("create_session", store.create_session(b, session).await)?;
+        suite.ok(
+            "create_session",
+            store.create_session(b, session, AuditActor::System).await,
+        )?;
     }
     let deleted = suite.ok(
         "set_password",
-        store.set_password(b, owner_b, &password_c, changed).await,
+        store
+            .set_password(b, owner_b, &password_c, AuditActor::System, changed)
+            .await,
     )?;
     suite.eq("sessions deleted", &2, &deleted)?;
     let store = suite.ok("reopen", backend.reopen(store).await)?;
@@ -424,17 +483,25 @@ where
     let before = revision(&suite, &store, b).await?;
     suite.ok(
         "set_password",
-        store.set_password(b, owner_b, &password_b, changed).await,
+        store
+            .set_password(b, owner_b, &password_b, AuditActor::System, changed)
+            .await,
     )?;
     let stale = new_session(12, owner_b, before, changed);
-    conflict(&suite, store.create_session(b, &stale).await)?;
+    conflict(
+        &suite,
+        store.create_session(b, &stale, AuditActor::System).await,
+    )?;
     gone(&suite, &store, &stale.token, changed).await?;
     let after = revision(&suite, &store, b).await?;
     if after == before {
         return Err(suite.failure("a new credential revision", format_args!("{after:?}")));
     }
     let s10 = new_session(10, owner_b, after, changed);
-    suite.ok("create_session", store.create_session(b, &s10).await)?;
+    suite.ok(
+        "create_session",
+        store.create_session(b, &s10, AuditActor::System).await,
+    )?;
     live(&suite, &store, &s10.token, changed).await?;
 
     suite.case("sources are named uniquely per tenant");
@@ -444,21 +511,33 @@ where
     let new_source = |name: &SourceName| NewSource { name: name.clone() };
     let src_app = suite.ok(
         "create_source",
-        store.create_source(a, &new_source(&app), &limits, T0).await,
+        store
+            .create_source(a, &new_source(&app), &limits, AuditActor::System, T0)
+            .await,
     )?;
     let src_worker = suite.ok(
         "create_source",
         store
-            .create_source(a, &new_source(&worker), &limits, at(MILLI))
+            .create_source(
+                a,
+                &new_source(&worker),
+                &limits,
+                AuditActor::System,
+                at(MILLI),
+            )
             .await,
     )?;
     conflict(
         &suite,
-        store.create_source(a, &new_source(&app), &limits, T0).await,
+        store
+            .create_source(a, &new_source(&app), &limits, AuditActor::System, T0)
+            .await,
     )?;
     let src_b = suite.ok(
         "create_source",
-        store.create_source(b, &new_source(&app), &limits, T0).await,
+        store
+            .create_source(b, &new_source(&app), &limits, AuditActor::System, T0)
+            .await,
     )?;
     let expected_app = StoredSource {
         id: src_app,
@@ -484,7 +563,9 @@ where
     };
     suite.ok(
         "update_source",
-        store.update_source(a, src_app, &patch, at(MINUTE)).await,
+        store
+            .update_source(a, src_app, &patch, AuditActor::System, at(MINUTE))
+            .await,
     )?;
     let expected_app = StoredSource {
         name: renamed,
@@ -500,7 +581,9 @@ where
     };
     suite.ok(
         "update_source",
-        store.update_source(a, src_app, &resume, at(DAY)).await,
+        store
+            .update_source(a, src_app, &resume, AuditActor::System, at(DAY))
+            .await,
     )?;
     let row = suite.ok("source", store.source(a, src_app).await)?;
     let status = row.map(|source| (source.name, source.status));
@@ -515,14 +598,23 @@ where
     };
     conflict(
         &suite,
-        store.update_source(a, src_app, &taken, at(DAY)).await,
+        store
+            .update_source(a, src_app, &taken, AuditActor::System, at(DAY))
+            .await,
     )?;
     let unknown = SourceId::new(T0);
     not_found(
         &suite,
-        store.update_source(a, unknown, &resume, at(DAY)).await,
+        store
+            .update_source(a, unknown, &resume, AuditActor::System, at(DAY))
+            .await,
     )?;
-    not_found(&suite, store.delete_source(a, unknown).await)?;
+    not_found(
+        &suite,
+        store
+            .delete_source(a, unknown, AuditActor::System, T0)
+            .await,
+    )?;
 
     suite.case("the source limit is checked when creating");
     let capped = Limits {
@@ -534,7 +626,7 @@ where
         &suite,
         "StoreError::Limit(Sources, 2)",
         store
-            .create_source(a, &new_source(&third), &capped, T0)
+            .create_source(a, &new_source(&third), &capped, AuditActor::System, T0)
             .await,
         |error| {
             matches!(
@@ -551,7 +643,13 @@ where
     let third_b = suite.ok(
         "create_source",
         store
-            .create_source(b, &new_source(&third), &capped, at(MILLI))
+            .create_source(
+                b,
+                &new_source(&third),
+                &capped,
+                AuditActor::System,
+                at(MILLI),
+            )
             .await,
     )?;
 
@@ -562,13 +660,22 @@ where
     let write_key = new_key(2, write_grant, Some(at(DAY)));
     suite.ok(
         "create_api_key",
-        store.create_api_key(a, &read_key, T0).await,
+        store
+            .create_api_key(a, &read_key, AuditActor::System, T0)
+            .await,
     )?;
     suite.ok(
         "create_api_key",
-        store.create_api_key(a, &write_key, at(MILLI)).await,
+        store
+            .create_api_key(a, &write_key, AuditActor::System, at(MILLI))
+            .await,
     )?;
-    conflict(&suite, store.create_api_key(a, &read_key, T0).await)?;
+    conflict(
+        &suite,
+        store
+            .create_api_key(a, &read_key, AuditActor::System, T0)
+            .await,
+    )?;
     let found = usable(&suite, &store, &read_key, T0).await?;
     suite.eq("tenant and grant", &(a, read_grant), &found)?;
     let found = usable(&suite, &store, &write_key, T0).await?;
@@ -584,7 +691,12 @@ where
         grant(&suite, &[ApiScope::EventsWrite], Some(src_b))?,
         None,
     );
-    suite.ok("create_api_key", store.create_api_key(b, &key_b, T0).await)?;
+    suite.ok(
+        "create_api_key",
+        store
+            .create_api_key(b, &key_b, AuditActor::System, T0)
+            .await,
+    )?;
     let found = usable(&suite, &store, &key_b, T0).await?;
     suite.eq("key's tenant", &b, &found.0)?;
     let session = live(&suite, &store, &s10.token, changed).await?;
@@ -599,13 +711,17 @@ where
     suite.case("a revoked key is not returned");
     suite.ok(
         "revoke_api_key",
-        store.revoke_api_key(a, read_key.id, at(MINUTE)).await,
+        store
+            .revoke_api_key(a, read_key.id, AuditActor::System, at(MINUTE))
+            .await,
     )?;
     unusable(&suite, &store, read_key.id, at(MINUTE)).await?;
     unusable(&suite, &store, read_key.id, T0).await?;
     suite.ok(
         "revoke_api_key",
-        store.revoke_api_key(a, read_key.id, at(DAY)).await,
+        store
+            .revoke_api_key(a, read_key.id, AuditActor::System, at(DAY))
+            .await,
     )?;
     let keys = suite.ok("api_keys", store.api_keys(a).await)?;
     let revoked = keys.first().and_then(|key| key.revoked_at);
@@ -613,7 +729,7 @@ where
     not_found(
         &suite,
         store
-            .revoke_api_key(a, ApiKeyId::from_bytes([9; 10]), T0)
+            .revoke_api_key(a, ApiKeyId::from_bytes([9; 10]), AuditActor::System, T0)
             .await,
     )?;
 
@@ -625,14 +741,26 @@ where
     );
     suite.ok(
         "create_api_key",
-        store.create_api_key(a, &worker_key, T0).await,
+        store
+            .create_api_key(a, &worker_key, AuditActor::System, T0)
+            .await,
     )?;
     usable(&suite, &store, &worker_key, T0).await?;
-    suite.ok("delete_source", store.delete_source(a, src_worker).await)?;
+    suite.ok(
+        "delete_source",
+        store
+            .delete_source(a, src_worker, AuditActor::System, T0)
+            .await,
+    )?;
     unusable(&suite, &store, worker_key.id, T0).await?;
     let row = suite.ok("source", store.source(a, src_worker).await)?;
     suite.eq("deleted source", &None, &row)?;
-    not_found(&suite, store.delete_source(a, src_worker).await)?;
+    not_found(
+        &suite,
+        store
+            .delete_source(a, src_worker, AuditActor::System, T0)
+            .await,
+    )?;
     usable(&suite, &store, &write_key, T0).await?;
     usable(&suite, &store, &key_b, T0).await?;
 
@@ -674,6 +802,21 @@ where
     )?;
 
     suite.case("the audit log lists the newest entries first");
+    // Two tenants without users: every mutation above wrote entries of its own to a and b.
+    let (c, d) = (
+        suite.ok(
+            "create_tenant",
+            store
+                .create_tenant(&tenant_slug(&suite, "third")?, T0)
+                .await,
+        )?,
+        suite.ok(
+            "create_tenant",
+            store
+                .create_tenant(&tenant_slug(&suite, "fourth")?, T0)
+                .await,
+        )?,
+    );
     let entries = [
         AuditEntry {
             actor: AuditActor::System,
@@ -713,7 +856,7 @@ where
         },
     ];
     for entry in &entries {
-        suite.ok("append_audit", store.append_audit(a, entry).await)?;
+        suite.ok("append_audit", store.append_audit(c, entry).await)?;
     }
     let entry_b = AuditEntry {
         actor: AuditActor::User(owner_b),
@@ -721,18 +864,167 @@ where
         target: Some(AuditTarget::User(owner_b)),
         at: changed,
     };
-    suite.ok("append_audit", store.append_audit(b, &entry_b).await)?;
+    suite.ok("append_audit", store.append_audit(d, &entry_b).await)?;
     let newest_first: Vec<StoredAuditEntry> = entries.iter().rev().map(stored_entry).collect();
     let all = NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN);
-    let found = suite.ok("audit_entries", store.audit_entries(a, all).await)?;
-    suite.eq("a's entries", &newest_first, &found)?;
+    let found = suite.ok("audit_entries", store.audit_entries(c, all).await)?;
+    suite.eq("c's entries", &newest_first, &found)?;
     let found = suite.ok(
         "audit_entries",
-        store.audit_entries(a, NonZeroU32::MIN).await,
+        store.audit_entries(c, NonZeroU32::MIN).await,
     )?;
-    suite.eq("a's newest entry", &newest_first[..1], &found[..])?;
-    let found = suite.ok("audit_entries", store.audit_entries(b, all).await)?;
-    suite.eq("b's entries", &vec![stored_entry(&entry_b)], &found)?;
+    suite.eq("c's newest entry", &newest_first[..1], &found[..])?;
+    let found = suite.ok("audit_entries", store.audit_entries(d, all).await)?;
+    suite.eq("d's entries", &vec![stored_entry(&entry_b)], &found)?;
+
+    suite.case("each mutation writes its own audit entry, and a refused one none");
+    let e = suite.ok(
+        "create_tenant",
+        store
+            .create_tenant(&tenant_slug(&suite, "audited")?, T0)
+            .await,
+    )?;
+    let owner_e = suite.ok(
+        "create_owner",
+        store
+            .create_owner(e, &password_a, AuditActor::Unauthenticated, T0)
+            .await,
+    )?;
+    let user_e = AuditActor::User(owner_e);
+    let session_e = new_session(20, owner_e, revision(&suite, &store, e).await?, at(MILLI));
+    suite.ok(
+        "create_session",
+        store.create_session(e, &session_e, user_e).await,
+    )?;
+    let src_e = suite.ok(
+        "create_source",
+        store
+            .create_source(e, &new_source(&app), &limits, user_e, at(MINUTE))
+            .await,
+    )?;
+    suite.ok(
+        "update_source",
+        store
+            .update_source(e, src_e, &resume, user_e, at(MINUTE * 2))
+            .await,
+    )?;
+    let key_e = new_key(
+        20,
+        grant(&suite, &[ApiScope::EventsWrite], Some(src_e))?,
+        None,
+    );
+    suite.ok(
+        "create_api_key",
+        store
+            .create_api_key(e, &key_e, user_e, at(MINUTE * 3))
+            .await,
+    )?;
+    for minutes in [4, 5] {
+        suite.ok(
+            "revoke_api_key",
+            store
+                .revoke_api_key(e, key_e.id, user_e, at(MINUTE * minutes))
+                .await,
+        )?;
+    }
+    suite.ok(
+        "delete_source",
+        store.delete_source(e, src_e, user_e, at(MINUTE * 6)).await,
+    )?;
+    suite.ok(
+        "delete_session",
+        store
+            .delete_session(e, &session_e.token, user_e, at(MINUTE * 7))
+            .await,
+    )?;
+    suite.ok(
+        "delete_user_sessions",
+        store
+            .delete_user_sessions(e, owner_e, AuditActor::System, at(MINUTE * 8))
+            .await,
+    )?;
+    suite.ok(
+        "set_password",
+        store
+            .set_password(e, owner_e, &password_b, AuditActor::System, at(MINUTE * 9))
+            .await,
+    )?;
+    let refused_at = at(DAY);
+    conflict(
+        &suite,
+        store.create_owner(e, &password_c, user_e, refused_at).await,
+    )?;
+    conflict(&suite, store.create_session(e, &session_e, user_e).await)?;
+    not_found(
+        &suite,
+        store
+            .delete_session(e, &session_e.token, user_e, refused_at)
+            .await,
+    )?;
+    not_found(
+        &suite,
+        store
+            .set_password(e, owner_a, &password_c, user_e, refused_at)
+            .await,
+    )?;
+    not_found(
+        &suite,
+        store
+            .update_source(e, src_e, &resume, user_e, refused_at)
+            .await,
+    )?;
+    not_found(
+        &suite,
+        store.delete_source(e, src_e, user_e, refused_at).await,
+    )?;
+    not_found(
+        &suite,
+        store
+            .create_api_key(e, &new_key(21, write_grant, None), user_e, refused_at)
+            .await,
+    )?;
+    not_found(
+        &suite,
+        store.revoke_api_key(e, key_b.id, user_e, refused_at).await,
+    )?;
+    let entry = |actor, action, target, at| StoredAuditEntry {
+        actor,
+        action,
+        target: Some(target),
+        at,
+    };
+    let (user, source, key) = (
+        AuditTarget::User(owner_e),
+        AuditTarget::Source(src_e),
+        AuditTarget::ApiKey(key_e.id),
+    );
+    let oldest_first = vec![
+        entry(AuditActor::Unauthenticated, AuditAction::Setup, user, T0),
+        entry(user_e, AuditAction::Login, user, at(MILLI)),
+        entry(user_e, AuditAction::SourceCreated, source, at(MINUTE)),
+        entry(user_e, AuditAction::SourceUpdated, source, at(MINUTE * 2)),
+        entry(user_e, AuditAction::ApiKeyCreated, key, at(MINUTE * 3)),
+        entry(user_e, AuditAction::ApiKeyRevoked, key, at(MINUTE * 4)),
+        entry(user_e, AuditAction::ApiKeyRevoked, key, at(MINUTE * 5)),
+        entry(user_e, AuditAction::SourceDeleted, source, at(MINUTE * 6)),
+        entry(user_e, AuditAction::Logout, user, at(MINUTE * 7)),
+        entry(
+            AuditActor::System,
+            AuditAction::SessionsRevoked,
+            user,
+            at(MINUTE * 8),
+        ),
+        entry(
+            AuditActor::System,
+            AuditAction::PasswordChanged,
+            user,
+            at(MINUTE * 9),
+        ),
+    ];
+    let newest_first: Vec<StoredAuditEntry> = oldest_first.into_iter().rev().collect();
+    let limit = NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN);
+    let found = suite.ok("audit_entries", store.audit_entries(e, limit).await)?;
+    suite.eq("e's entries", &newest_first, &found)?;
 
     suite.case("each tenant reads and writes only its own rows");
     suite.eq(
@@ -747,24 +1039,37 @@ where
     )?;
     not_found(
         &suite,
-        store.set_password(b, owner_a, &password_b, changed).await,
+        store
+            .set_password(b, owner_a, &password_b, AuditActor::System, changed)
+            .await,
     )?;
     let credentials = suite
         .ok("owner_credentials", store.owner_credentials(a).await)?
         .map(|credentials| credentials.password);
     suite.eq("a's password", &Some(password_a), &credentials)?;
     not_found(&suite, store.touch_session(b, &s2.token, changed).await)?;
-    not_found(&suite, store.delete_session(b, &s2.token).await)?;
+    not_found(
+        &suite,
+        store
+            .delete_session(b, &s2.token, AuditActor::System, T0)
+            .await,
+    )?;
     let deleted = suite.ok(
         "delete_user_sessions",
-        store.delete_user_sessions(b, owner_a).await,
+        store
+            .delete_user_sessions(b, owner_a, AuditActor::System, T0)
+            .await,
     )?;
     suite.eq("a's sessions deleted from b", &0, &deleted)?;
     live(&suite, &store, &s2.token, changed).await?;
     not_found(
         &suite,
         store
-            .create_session(b, &new_session(11, owner_a, rev_a, changed))
+            .create_session(
+                b,
+                &new_session(11, owner_a, rev_a, changed),
+                AuditActor::System,
+            )
             .await,
     )?;
     gone(
@@ -787,9 +1092,16 @@ where
     suite.eq("b's sources, oldest first", &vec![src_b, third_b], &ids)?;
     not_found(
         &suite,
-        store.update_source(b, src_app, &resume, changed).await,
+        store
+            .update_source(b, src_app, &resume, AuditActor::System, changed)
+            .await,
     )?;
-    not_found(&suite, store.delete_source(b, src_app).await)?;
+    not_found(
+        &suite,
+        store
+            .delete_source(b, src_app, AuditActor::System, T0)
+            .await,
+    )?;
     let a_source_key = new_key(
         5,
         grant(&suite, &[ApiScope::EventsWrite], Some(src_app))?,
@@ -797,10 +1109,17 @@ where
     );
     not_found(
         &suite,
-        store.create_api_key(b, &a_source_key, changed).await,
+        store
+            .create_api_key(b, &a_source_key, AuditActor::System, changed)
+            .await,
     )?;
     unusable(&suite, &store, a_source_key.id, changed).await?;
-    not_found(&suite, store.revoke_api_key(b, write_key.id, changed).await)?;
+    not_found(
+        &suite,
+        store
+            .revoke_api_key(b, write_key.id, AuditActor::System, changed)
+            .await,
+    )?;
     usable(&suite, &store, &write_key, changed).await?;
     let keys: Vec<ApiKeyId> = suite
         .ok("api_keys", store.api_keys(b).await)?

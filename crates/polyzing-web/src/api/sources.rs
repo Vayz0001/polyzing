@@ -3,7 +3,7 @@
 //! A source is where connector events come from: an `events:write` key names one, and ingest
 //! takes the source from the key. Creating one checks `Limits::sources`; a taken name is 409.
 //! Pausing keeps a source's keys and rules while ingest refuses its events; deleting it stops its
-//! keys. Every change is written to the audit log.
+//! keys. Every change is written to the audit log in the transaction that makes it.
 //!
 //! The test event goes through the ingest path, enrichment and engine included: kind
 //! `<source id>.test`, such as `src_0190f0e4b9a87c3d8e2f1a2b3c4d5e6f.test` (an id is always a valid
@@ -20,8 +20,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::connector::{ConnectorEvent, ConnectorEventIn};
 use polyzing_core::ids::{EventId, SourceId};
 use polyzing_store::auth::{
-    AuditAction, AuditEntry, AuditTarget, NewSource, SourceName, SourcePatch, SourceStatus,
-    SourceStore, StoredSource,
+    NewSource, SourceName, SourcePatch, SourceStatus, SourceStore, StoredSource,
 };
 use polyzing_store::error::StoreError;
 use serde::Deserialize;
@@ -87,17 +86,9 @@ async fn create<S: WebStore>(
     let new = NewSource { name };
     let id = ctx
         .store
-        .create_source(tenant, &new, &limits, now)
+        .create_source(tenant, &new, &limits, principal.audit_actor(), now)
         .await
         .map_err(name_taken)?;
-    audit(
-        &ctx,
-        &principal,
-        AuditAction::SourceCreated,
-        AuditTarget::Source(id),
-        now,
-    )
-    .await;
     let source = StoredSource {
         id,
         name: new.name,
@@ -140,17 +131,9 @@ async fn update<S: WebStore>(
     )?;
     let now = ctx.clock.now();
     ctx.store
-        .update_source(tenant, id, &patch, now)
+        .update_source(tenant, id, &patch, principal.audit_actor(), now)
         .await
         .map_err(name_taken)?;
-    audit(
-        &ctx,
-        &principal,
-        AuditAction::SourceUpdated,
-        AuditTarget::Source(id),
-        now,
-    )
-    .await;
     let source = ctx
         .store
         .source(tenant, id)
@@ -170,17 +153,9 @@ async fn remove<S: WebStore>(
     let id = source_id(&id)?;
     let now = ctx.clock.now();
     ctx.store
-        .delete_source(principal.tenant(), id)
+        .delete_source(principal.tenant(), id, principal.audit_actor(), now)
         .await
         .map_err(store_problem)?;
-    audit(
-        &ctx,
-        &principal,
-        AuditAction::SourceDeleted,
-        AuditTarget::Source(id),
-        now,
-    )
-    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -235,24 +210,6 @@ pub(crate) fn owner_only(principal: &Principal) -> Result<(), Refusal> {
             ))
             .into()
     })
-}
-
-/// Appends the audit entry of `principal` doing `action` to `target` at `at`; a failure is
-/// logged and does not undo the action.
-pub(crate) async fn audit<S: WebStore>(
-    ctx: &AppCtx<S>,
-    principal: &Principal,
-    action: AuditAction,
-    target: AuditTarget,
-    at: UtcMillis,
-) {
-    let entry = AuditEntry {
-        actor: principal.audit_actor(),
-        action,
-        target: Some(target),
-        at,
-    };
-    crate::auth::audit(&*ctx.store, principal.tenant(), &entry).await;
 }
 
 /// The tenant's source named by the path segment `id`, or 404.

@@ -6,7 +6,8 @@
 //! app; it counts attempts before the password is checked, so concurrent guesses cannot slip past
 //! it, and the per-account limit also caps how many argon2 checks run a minute. Failed logins and
 //! lockouts are audited at most once a minute per account and once per lockout, never once per
-//! refused request. Login and logout answer the browser with pages and redirects; a cross-site
+//! refused request; a login's or logout's entry is written with its session change. Login and
+//! logout answer the browser with pages and redirects; a cross-site
 //! post is refused by `crate::csrf::check_origin`. A request with an `Authorization` header is
 //! an API-key request: these endpoints answer it without reading or changing the session cookie.
 //! A session that cannot be deleted is never reported as ended.
@@ -29,7 +30,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::{PasswordHash, SessionTokenHash, Verdict};
 use polyzing_core::ids::TenantId;
 use polyzing_store::auth::{
-    AuditAction, AuditActor, AuditEntry, AuditLog, AuditTarget, OwnerCredentials, SessionStore,
+    AuditAction, AuditActor, AuditEntry, AuditLog, OwnerCredentials, SessionStore,
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStatus, TenantStore};
@@ -347,6 +348,7 @@ async fn start_session<S: WebStore>(
     headers: &HeaderMap,
     now: UtcMillis,
 ) -> Response {
+    let actor = AuditActor::User(credentials.user);
     let (token, session) = match session::new_session(credentials.user, credentials.revision, now) {
         Ok(new) => new,
         Err(error) => {
@@ -355,12 +357,12 @@ async fn start_session<S: WebStore>(
         }
     };
     if let Some(old) = session::token_from(headers)
-        && let Err(error) = end_session(&*ctx.store, tenant, &old.hash()).await
+        && let Err(error) = end_session(&*ctx.store, tenant, &old.hash(), actor, now).await
     {
         // The new session is not created beside an old one that may still work.
         return unavailable(&error);
     }
-    match ctx.store.create_session(tenant, &session).await {
+    match ctx.store.create_session(tenant, &session, actor).await {
         Ok(()) => {}
         Err(StoreError::Conflict) => {
             return login_page(
@@ -371,13 +373,6 @@ async fn start_session<S: WebStore>(
         }
         Err(error) => return unavailable(&error),
     }
-    let entry = AuditEntry {
-        actor: AuditActor::User(credentials.user),
-        action: AuditAction::Login,
-        target: Some(AuditTarget::User(credentials.user)),
-        at: now,
-    };
-    audit(&*ctx.store, tenant, &entry).await;
     let Some(cookie) = session::set_cookie(&token) else {
         tracing::error!("login: the session cookie is not a header value");
         return unavailable_page();
@@ -408,18 +403,20 @@ async fn logout<S: WebStore>(State(ctx): State<AppCtx<S>>, request: Request) -> 
     let Actor::User(user) = principal.actor() else {
         return Problem::ForbiddenScope.response(Some("Only a session can log out."));
     };
-    if let Err(error) = end_session(&*ctx.store, principal.tenant(), user.session()).await {
+    let now = ctx.clock.now();
+    let ended = end_session(
+        &*ctx.store,
+        principal.tenant(),
+        user.session(),
+        principal.audit_actor(),
+        now,
+    )
+    .await;
+    if let Err(error) = ended {
         tracing::warn!(%error, "logout: the session could not be deleted");
         return Problem::Unavailable { retry_after: None }
             .response(Some("The session could not be ended. Try again."));
     }
-    let entry = AuditEntry {
-        actor: principal.audit_actor(),
-        action: AuditAction::Logout,
-        target: Some(AuditTarget::User(user.user())),
-        at: ctx.clock.now(),
-    };
-    audit(&*ctx.store, principal.tenant(), &entry).await;
     logged_out(&parts.headers)
 }
 
@@ -428,8 +425,10 @@ async fn end_session<S: SessionStore>(
     store: &S,
     tenant: TenantId,
     token: &SessionTokenHash,
+    actor: AuditActor,
+    now: UtcMillis,
 ) -> StoreResult<()> {
-    match store.delete_session(tenant, token).await {
+    match store.delete_session(tenant, token, actor, now).await {
         Ok(()) | Err(StoreError::NotFound) => Ok(()),
         Err(error) => Err(error),
     }
@@ -500,8 +499,9 @@ pub(crate) async fn default_tenant<S: TenantStore>(store: &S) -> StoreResult<Opt
         .find(|tenant| tenant.slug.as_str() == TenantSlug::DEFAULT))
 }
 
-/// Appends an audit entry. A failure is logged and does not undo what it records.
-pub(crate) async fn audit<S: AuditLog>(store: &S, tenant: TenantId, entry: &AuditEntry) {
+/// Appends the audit entry of an event that changes no row (a refused login, a lockout). A
+/// failure is logged: the refusal stands either way. Changes write their own entries with them.
+async fn audit<S: AuditLog>(store: &S, tenant: TenantId, entry: &AuditEntry) {
     if let Err(error) = store.append_audit(tenant, entry).await {
         tracing::warn!(%error, action = entry.action.as_str(), "auth: an audit entry could not be written");
     }

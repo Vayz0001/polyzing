@@ -17,7 +17,7 @@ use polyzing_core::destination::DestinationKind;
 use polyzing_core::entitlements::{Cap, ConfigEntitlements, Limits};
 use polyzing_core::ids::{AlertId, ConfigRevision, DestinationId, RuleId, SourceId, TenantId};
 use polyzing_core::seams::{Activation, EngineControl, EngineUnavailable, RuleTest};
-use polyzing_store::auth::{ApiKeyStore, SourceName};
+use polyzing_store::auth::{ApiKeyStore, AuditActor, SourceName};
 use polyzing_store::auth::{ApiScope, ApiScopes, KeyGrant, NewApiKey, NewSource, SourceStore};
 use polyzing_store::rules::{
     AllowedMentions, DestinationStore, NewDestination, RuleStore, SealedConfig,
@@ -237,7 +237,9 @@ impl Harness {
             grant: KeyGrant::new(scopes, None)?,
             expires_at: None,
         };
-        self.store.create_api_key(tenant, &new, NOW).await?;
+        self.store
+            .create_api_key(tenant, &new, AuditActor::System, NOW)
+            .await?;
         Ok(key.expose_secret().to_owned())
     }
 
@@ -350,7 +352,7 @@ impl Harness {
         };
         Ok(self
             .store
-            .create_source(tenant, &source, &Limits::default(), NOW)
+            .create_source(tenant, &source, &Limits::default(), AuditActor::System, NOW)
             .await?)
     }
 }
