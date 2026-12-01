@@ -7,8 +7,8 @@
 //! writer keeps committing, after the free-space check (the host's `df`). `serve` also writes
 //! one before it applies pending migrations ([`before_migrating`]). After each daily backup the
 //! oldest backups past `POLYZING_BACKUP_KEEP` are deleted, whichever command wrote them, except
-//! any dated after the clock; staging files of processes that have ended are deleted at a later
-//! backup; nothing else in the directory is touched. A failed backup is logged and the next day's runs as usual:
+//! any dated after the clock; nothing else in the directory is touched but its lock file and
+//! the staging files a crash left, which the next backup deletes under that lock. A failed backup is logged and the next day's runs as usual:
 //! it never stops the app.
 //!
 //! A backup holds no master key. Destination secrets and API keys in it open only with
@@ -31,9 +31,7 @@ use polyzing_core::ids::Seq;
 use polyzing_core::seams::StopSignal;
 use polyzing_core::time::{TimeError, format_rfc3339};
 use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store_sqlite::maintenance::{
-    Backup, BackupError, DfFreeSpace, Maintenance, staging_owner,
-};
+use polyzing_store_sqlite::maintenance::{Backup, BackupError, DfFreeSpace, Maintenance};
 use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
 use polyzing_store_sqlite::pragmas::PragmaError;
 use polyzing_store_sqlite::read_pool::EngineReader;
@@ -98,9 +96,10 @@ fn is_backup_name(name: &str) -> bool {
 /// Writes a backup of the database `maintenance` serves to `dir`, named for `at`, or for the
 /// next free millisecond when another backup took that name.
 ///
-/// `dir` is created if needed and kept at mode 0700; the maintenance thread writes the backup
-/// mode 0600 through a staging file of its own. Staging files of processes that have ended are
-/// deleted first: they were left by a crash, and no process can still be writing them.
+/// `dir` is created if needed and kept at mode 0700. The maintenance thread holds `dir`'s
+/// backup lock throughout, so backups to `dir` from `serve` and the CLI run one at a time, and
+/// writes the backup mode 0600 through a staging file of its own, deleting staging files a crash
+/// left.
 ///
 /// # Errors
 ///
@@ -116,8 +115,7 @@ pub async fn take(
             .recursive(true)
             .mode(0o700)
             .create(&prepared)?;
-        std::fs::set_permissions(&prepared, Permissions::from_mode(0o700))?;
-        remove_abandoned_staging(&prepared)
+        std::fs::set_permissions(&prepared, Permissions::from_mode(0o700))
     })
     .await?;
     let mut named = at;
@@ -140,37 +138,6 @@ pub async fn take(
 
 /// How many names, a millisecond apart, a backup tries before it gives up.
 const NAME_TRIES: usize = 16;
-
-/// Deletes the staging files in `dir` whose process has ended. Blocking.
-///
-/// A process is taken to run while `/proc/<pid>` exists; this process's own staging files and
-/// every one when `/proc` cannot be read are left alone. A reused pid only keeps a file longer.
-fn remove_abandoned_staging(dir: &Path) -> io::Result<()> {
-    let proc_readable = Path::new("/proc/self").exists();
-    let own = std::process::id();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Some((backup, pid)) = staging_owner(&name) else {
-            continue;
-        };
-        let ended =
-            proc_readable && pid != own && !Path::new("/proc").join(pid.to_string()).exists();
-        if is_backup_name(backup) && ended && entry.file_type()?.is_file() {
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => {
-                    tracing::info!(path = %entry.path().display(), "backups: deleted a staging file a crash left")
-                }
-                // Another backup's cleanup got to it first.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Deletes the oldest backups in `dir` past the newest `keep` and returns their paths.
 /// Backups dated after `now` (written before the host clock stepped back) are neither counted
@@ -601,16 +568,8 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// The pid of a process that has ended.
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
-    }
-
     #[tokio::test]
-    async fn backups_are_private_abandoned_partials_go_and_future_dated_ones_are_ignored() {
+    async fn backups_are_private_leftover_stages_go_and_future_dated_ones_are_ignored() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let data = TempDir::new().unwrap();
@@ -622,29 +581,25 @@ mod tests {
         let dir = backups_dir(data.path());
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A copy whose writer has ended, however recent, is abandoned; one whose writer still
-        // runs (pid 1 always does), however old, may still be written.
-        let abandoned = format!("polyzing-20261201T032959.000Z.db.{}-0.partial", dead_pid());
-        let live = "polyzing-20261101T033000.000Z.db.1-0.partial";
+        // Left by crashes: every backup holds the lock, so none of these is being written.
+        let leftovers = [
+            "polyzing-20261201T032959.000Z.db.4242-0.partial",
+            "polyzing-20261101T033000.000Z.db.1-3.partial",
+        ];
         // Written before the host clock stepped back a year.
         let future = "polyzing-20271201T033000.000Z.db";
         let oldest = "polyzing-20261129T033000.000Z.db";
         let older = "polyzing-20261130T033000.000Z.db";
-        for name in [abandoned.as_str(), live, future, oldest, older] {
+        for name in leftovers.iter().chain(&[future, oldest, older]) {
             std::fs::write(dir.join(name), b"old").unwrap();
         }
         let backup = take(store.maintenance(), &dir, now).await.unwrap();
         assert_eq!(backup.path, dir.join("polyzing-20261201T033000.000Z.db"));
         assert_eq!(mode(&backup.path), 0o600, "a backup is private");
         assert_eq!(mode(&dir), 0o700, "the backups directory is private");
-        assert!(
-            !dir.join(&abandoned).exists(),
-            "an abandoned partial copy is cleaned up"
-        );
-        assert!(
-            dir.join(live).exists(),
-            "a live writer's partial copy is left alone"
-        );
+        for leftover in leftovers {
+            assert!(!dir.join(leftover).exists(), "{leftover} was left");
+        }
         let keep = NonZeroU32::new(2).unwrap();
         let removed = prune(&dir, keep, now).await.unwrap();
         assert_eq!(removed, [dir.join(oldest)]);

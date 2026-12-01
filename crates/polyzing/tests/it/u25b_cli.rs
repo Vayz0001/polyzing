@@ -26,6 +26,7 @@ use polyzing_core::ids::Seq;
 use polyzing_e2e::app::{Auth, Client, Method, Session};
 use polyzing_e2e::process::{Binary, Serve};
 use polyzing_store::error::StoreError;
+use polyzing_store_sqlite::maintenance::BACKUP_LOCK_FILE;
 use polyzing_store_sqlite::migrate::MIGRATIONS;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_store_sqlite::writer::{WriteLane, Writer};
@@ -135,7 +136,8 @@ fn setup_token(data: &Path) -> TestResult<String> {
         .to_owned())
 }
 
-/// The files in `data`'s backups directory, sorted; none when it does not exist.
+/// The files in `data`'s backups directory but its lock file, sorted; none when it does not
+/// exist.
 fn backups(data: &Path) -> TestResult<Vec<PathBuf>> {
     let Ok(entries) = std::fs::read_dir(backups_dir(data)) else {
         return Ok(Vec::new());
@@ -143,6 +145,7 @@ fn backups(data: &Path) -> TestResult<Vec<PathBuf>> {
     let mut found = entries
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;
+    found.retain(|path| path.file_name().is_none_or(|name| name != BACKUP_LOCK_FILE));
     found.sort();
     Ok(found)
 }
