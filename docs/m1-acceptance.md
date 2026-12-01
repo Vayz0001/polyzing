@@ -33,7 +33,7 @@ The U26 tests move the clock forward by those steps while they wait.
 
 ## Carry notes and M1
 
-Notes that affect M1, checked against the code at U26. Notes for later milestones (chain,
+Notes that affect M1, checked against the code at U26 and refreshed after F4, F5, F6 and F8 on `orch/m1`. Notes for later milestones (chain,
 detectors, positions, retention, presets, the Discord bot, benchmarks) are left out.
 
 Fixed in the code:
@@ -56,19 +56,23 @@ Fixed in the code:
 - `admin setup-url` prints `/setup?token=`.
 - A `PUT` with `"enabled": false` keeps the rule's status; only `/status` changes it, as the
   `api/rules.rs` module docs say.
+- F4: `./check` parses `docs/openapi.yaml` and `docs/openapi` as YAML with PyYAML (step "docs YAML
+  parses"); the check itself is the proof.
+- F5: destination changes and secret rotations are audited, including `rotate-secret` and a PATCH
+  that rotates. Web `f5_destination_audit::every_destination_change_is_audited_as_the_principals`;
+  store `f5_destination_audit::each_destination_mutation_writes_one_entry_with_its_actor_and_target`
+  and `a_destination_change_whose_audit_entry_cannot_be_written_changes_nothing`.
+- F6: a deleted rule's versions and test endpoint give 404. Web
+  `u21a_rules_api::a_deleted_rule_has_no_versions_and_no_test_alert`.
+- F8: dropped-route warnings use one batched `events_present` read (`unraised()` in `activate.rs`).
+  Store `u08_events::events_present_answers_for_the_tenant_once_across_chunks`.
 
-Still open:
-- ./check does not parse `docs/openapi.yaml` as YAML; a line-based reader checks it.
-- Destination changes and secret rotations are not audited: `AuditAction` has no destination
-  entry.
 - A local store failure in the Discord sender (reading the rule version) is `Retry{Network}`,
   which counts toward the destination's failure streak.
 - A busy Discord webhook turn is recorded as `Http(429)` and backs off 1 s per row.
 - `create_list` and its members are two writes; the rules page reads `rule_counters` once per rule.
-- `GET /v1/rules/{id}/versions` still lists a deleted rule's versions: `rule_versions` ignores
-  `rules.deleted_at`.
 - Per-row 429 counts are in memory only (not rechecked).
-- `unraised()` reads once per dropped route.
+- The store-decided auto-disable of a destination is not audited (new follow-up from F5).
 - U23's open follow-ups: a closer-held member moves to the next hourly window; only the latest
   member decides an alert's fate; every commit re-reads every held window.
 - Owner question: a market link in public-data embeds needs a market slug in the facts (A `7.4).
