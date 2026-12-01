@@ -55,8 +55,9 @@ fi
 step "dependencies (cargo-deny)"; cargo deny --locked check
 
 step "templates never bypass escaping"
-if grep -rnF '|safe' --include='*.html' crates 2>/dev/null; then
-  echo "askama's |safe filter is banned: it turns off HTML escaping"
+# |safe, and |escape("none") or its alias |e("none") in either quote style, turn off escaping.
+if grep -rnE '\|[[:space:]]*safe|\|[[:space:]]*(escape|e)[[:space:]]*\([[:space:]]*["'"'"']none' --include='*.html' crates 2>/dev/null; then
+  echo "askama's |safe and |escape(\"none\") are banned: they turn off HTML escaping"
   exit 1
 fi
 
