@@ -149,7 +149,9 @@ uuid_id! {
 }
 
 uuid_id! {
-    /// A connector or system event, assigned at acceptance. UUIDv7, public form `evt_...`.
+    /// A connector or system event, assigned at acceptance. UUIDv7, except that a system event
+    /// derived from a stable key (such as `system.rule_route_dropped`) may use a hash-derived id,
+    /// so a repeat is a duplicate; nothing orders events by id. Public form `evt_...`.
     EventId = "evt", v7
 }
 
