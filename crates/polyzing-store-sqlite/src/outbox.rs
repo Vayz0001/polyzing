@@ -1004,8 +1004,10 @@ fn count_expiry(
         })
         .optional()?;
     if let Some((event, _, false)) = latest {
-        tx.prepare_cached("UPDATE system_notices SET expired = expired + 1 WHERE event_id = ?1")?
-            .execute([event])?;
+        tx.prepare_cached(
+            "UPDATE system_notices SET expired = expired + 1 WHERE tenant_id = ?1 AND event_id = ?2",
+        )?
+        .execute(params![tenant, event])?;
         return Ok(());
     }
     let gathered = now.saturating_add(EXPIRY_REPORT_GATHER);
@@ -1368,7 +1370,7 @@ fn seal_due_notices(
 ) -> rusqlite::Result<Vec<SystemNotice>> {
     let mut rows = tx.prepare_cached(&format!(
         "UPDATE system_notices SET sealed = 1
-         WHERE event_id IN (SELECT event_id FROM system_notices
+         WHERE tenant_id = ?1 AND event_id IN (SELECT event_id FROM system_notices
                             WHERE tenant_id = ?1 AND raised = 0 AND due_at <= ?2
                             ORDER BY due_at, event_id LIMIT ?3)
          RETURNING {NOTICE_COLUMNS}"
