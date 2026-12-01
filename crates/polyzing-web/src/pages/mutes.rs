@@ -1,7 +1,7 @@
 //! The mutes and quiet-hours page (A §9): mutes with their subject, target (`human` or one
 //! destination), `spare_at` and an expiry from 15 minutes to forever; quiet-hours schedules; and the
 //! tenant's default schedule, which destinations without their own follow. The mute form's
-//! `spare_at` starts at the API's own default (as `api::mutes::default_spare_at` reads it): the
+//! `spare_at` starts at the API's own default (`api::mutes::spare_at_of`): the
 //! default schedule's `bypass_at`, critical without one, and the page says which it is.
 //!
 //! As on the destination pages, every change is the API's own handler (`/v1/mutes`,
@@ -24,7 +24,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::envelope::SourceKind;
 use polyzing_core::ids::{MuteId, ScheduleId, TenantId};
 use polyzing_core::rules::ast::{MuteSubject, MuteTarget};
-use polyzing_core::schedule::{ClockTime, Day, QuietBehaviour, default_bypass};
+use polyzing_core::schedule::{ClockTime, Day, QuietBehaviour};
 use polyzing_core::severity::Severity;
 use polyzing_core::time::format_rfc3339;
 use polyzing_store::auth::StoredSource;
@@ -36,6 +36,7 @@ use super::api_call::call_api;
 use super::destinations::{Choice, api_path, time_text};
 use super::login::page;
 use super::rules::{NoFields, Notice, PageReply, page_csrf, store_failure, unreadable_form};
+use crate::api::mutes::spare_at_of;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::FieldError;
@@ -551,12 +552,7 @@ async fn render<S: WebStore>(
         ctx.store.tenant_settings(tenant)
     )
     .map_err(store_failure)?;
-    // What `api::mutes::default_spare_at` reads, from the settings and schedules just loaded:
-    // the default schedule's `bypass_at`, critical without one or when it is gone.
-    let default_spare = settings
-        .default_quiet_schedule
-        .and_then(|id| schedules.iter().find(|schedule| schedule.id == id))
-        .map_or_else(default_bypass, |schedule| schedule.schedule.bypass_at());
+    let default_spare = spare_at_of(&settings, &schedules);
     let rows = mutes
         .iter()
         .map(|mute: &StoredMute| MuteRow {
