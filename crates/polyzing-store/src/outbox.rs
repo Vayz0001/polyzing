@@ -18,10 +18,19 @@
 //! authorized under the claim being finalized, at the destination's current generation and
 //! activation, counts: a request authorized before an edit or a re-enable never touches the new
 //! streak.
+//!
+//! What delivery must report is committed as a durable [`SystemNotice`] with its cause (A §7.3):
+//! the disable enqueues one `system.destination_disabled` in its transaction, and `expire` counts
+//! the row into its destination's `system.deliveries_expired` report, the first due
+//! [`EXPIRY_REPORT_GATHER`] after its first expiry and the next no sooner than
+//! [`EXPIRY_REPORT_EVERY`] later. The engine reads due notices with
+//! `DeliveryQueue::due_system_notices`, which seals them, and stores each one's event in the
+//! `commit_batch` transaction that retires it, so a notice is raised exactly once, with every
+//! expiry it counts, across crashes and restarts.
 
 use std::fmt;
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -31,7 +40,8 @@ use polyzing_core::entitlements::LimitKind;
 use polyzing_core::event::alert::AlertTransition;
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
-    ConfigRevision, DeliveryId, DestinationId, DigestId, MuteId, Seq, TenantId, TransitionId,
+    ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, MuteId, Seq, TenantId,
+    TransitionId,
 };
 use polyzing_core::rules::policy::{
     DigestCause, DigestWindow, Notify, RouteDecision, RouteOutcome,
@@ -195,6 +205,53 @@ pub const WEBHOOK_FAILURE_LIMIT: FailureLimit = FailureLimit {
     failures: 20,
     failing_for: Duration::from_secs(24 * 3_600),
 };
+
+/// At most one `system.deliveries_expired` per destination per this: each expiry report of a
+/// destination is due at least this long after the one before it (A §7.3).
+pub const EXPIRY_REPORT_EVERY: Duration = Duration::from_secs(3_600);
+
+/// How long after the first expiry since its destination's last report hour the next report is
+/// due, so rows that expire together, as after an outage, count into one report.
+pub const EXPIRY_REPORT_GATHER: Duration = Duration::from_secs(60);
+
+/// A system event delivery committed with its cause, kept until the engine raises it (A §7.3).
+///
+/// The engine stores the notice's event under [`SystemNotice::event`], as the tenant's event,
+/// and that insert retires the notice in the same `commit_batch` transaction: there is no
+/// separate acknowledgement, so no crash can leave the event stored and the notice due. Every
+/// read of a notice gives the same id, time and content, so a retry raises the same event (fact
+/// key `evt:<event>`) and a repeated insert of it is a store duplicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemNotice {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The id its event is stored under, minted once when the notice was committed.
+    pub event: EventId,
+    /// The destination it is about, which may since have been turned off or deleted.
+    pub destination: DestinationId,
+    /// The destination's kind.
+    pub destination_kind: DestinationKind,
+    /// When it is due, and its event's time: when the destination was disabled, or the expiry
+    /// report's time.
+    pub at: UtcMillis,
+    /// What it reports.
+    pub kind: NoticeKind,
+}
+
+/// What a [`SystemNotice`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoticeKind {
+    /// `system.deliveries_expired`: rows of the destination that expired unsent, counted into
+    /// one report.
+    DeliveriesExpired {
+        /// How many rows.
+        expired: NonZeroU64,
+        /// The `max_delivery_delay` they outlived, as their delivery actor applied it.
+        max_delivery_delay: Duration,
+    },
+    /// `system.destination_disabled`: the store disabled the destination for this cause.
+    DestinationDisabled(DisableCause),
+}
 
 /// What a delivery row sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -516,7 +573,8 @@ pub enum AttemptCommit {
     /// The outcome was recorded and, in the same transaction, disabled the destination, which was
     /// active at the row's generation and activation, and bumped the tenant's config revision.
     /// Only the write that turns the destination off answers this, so it comes once per disable:
-    /// the actor activates `revision` and raises one `system.destination_disabled`.
+    /// the actor activates `revision`. The same transaction enqueued one
+    /// `system.destination_disabled` [`SystemNotice`], which the engine raises.
     Disabled {
         /// The tenant's config revision the disable saved.
         revision: ConfigRevision,
@@ -603,11 +661,19 @@ pub trait DeliveryQueue: Send + Sync {
     ) -> impl Future<Output = StoreResult<AttemptCommit>> + Send;
 
     /// The row outlived the destination's `max_delivery_delay`: `expired` (A §7.3).
+    ///
+    /// When it applies, the row counts into its destination's `system.deliveries_expired` report
+    /// in the same transaction: into the latest report until `due_system_notices` has read it,
+    /// else into a new one due at `now + EXPIRY_REPORT_GATHER`, or [`EXPIRY_REPORT_EVERY`] after
+    /// the latest report when that is later. So a report counts every expiry committed before it
+    /// was read and none after, whatever clock the expiry was stamped with. A new report keeps `max_delivery_delay`, the delay the actor applied to the row,
+    /// which is its destination kind's and so the same for every row of the report.
     fn expire(
         &self,
         tenant: TenantId,
         delivery: DeliveryId,
         token: &ClaimToken,
+        max_delivery_delay: Duration,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<LeaseOutcome>> + Send;
 
@@ -698,6 +764,21 @@ pub trait DeliveryQueue: Send + Sync {
         destination: DestinationId,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<u64>> + Send;
+
+    /// The tenant's [`SystemNotice`]s due by `now` whose event is not stored yet, at most
+    /// `limit`, by due time then event id: each `system.destination_disabled` the store
+    /// committed and each expiry report whose time has come, whether its destination is on, off
+    /// or deleted (A §7.3). A deleted destination's reports are due from its deletion on.
+    ///
+    /// The read seals what it returns, in the writer: an expiry committed after it counts into
+    /// the next report, so the content read is final. Storing a notice's event, under its id and
+    /// for its tenant, retires it in that transaction.
+    fn due_system_notices(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+        limit: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<Vec<SystemNotice>>> + Send;
 }
 
 #[cfg(test)]

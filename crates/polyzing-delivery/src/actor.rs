@@ -11,14 +11,20 @@
 //! `config_generation`, and expires from its `max_delivery_delay` on. Every attempt ends with a
 //! fenced write that releases the lease (sent, retrying at its next time, or failed), so an idle
 //! actor holds no lease. It waits for a commit, a queue change, its next due time (a retry or
-//! another holder's expired lease), its hourly expiry report or a periodic look.
+//! another holder's expired lease) or a periodic look.
 //!
 //! Whether a failing destination is disabled is the store's decision (A §7.3): the write that
 //! records an answer also extends or resets the destination's failure streak and, when the
 //! receiver refused the destination or the streak reached its limit, disables it and bumps the
 //! tenant's config revision, all in one transaction. Only that write answers
-//! `AttemptCommit::Disabled`, so the actor activates the revision and raises one
-//! `system.destination_disabled` per disable, whatever order answers come back in.
+//! `AttemptCommit::Disabled`, so the actor activates the revision once per disable, whatever order
+//! answers come back in.
+//!
+//! The actor raises no system event itself. The disable's `system.destination_disabled` and the
+//! `system.deliveries_expired` reports that `expire` counts rows into are durable notices the
+//! store commits with their cause, and the engine raises them
+//! (`DeliveryQueue::due_system_notices`), so a crash between a commit and the actor's next step
+//! loses none.
 //!
 //! A request never outlives its lease: right before it the actor renews a lease with less than a
 //! whole request left, and once the writer has recorded the attempt it bounds the request by what
@@ -38,22 +44,15 @@ use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::destination::{DestinationKind, DestinationStatus};
-use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
-use polyzing_core::event::fact::FactKey;
-use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
-use polyzing_core::ids::{ConfigRevision, DeliveryId, DestinationId, EventId, Seq, TenantId};
-use polyzing_core::seams::{
-    EngineControl, FactSink, FactsItem, StopSignal, StopTrigger, stop_signal,
-};
-use polyzing_core::severity::{Scope, Severity};
+use polyzing_core::ids::{ConfigRevision, DeliveryId, DestinationId, Seq, TenantId};
+use polyzing_core::seams::{EngineControl, FactSink, StopSignal, StopTrigger, stop_signal};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
-    AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DisableCause,
-    FailDisposition, LeaseOutcome, SkipReason,
+    AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, FailDisposition,
+    LeaseOutcome, SkipReason,
 };
 use polyzing_store::rules::{ActiveDestination, DestinationStore, StoredDestination};
 use polyzing_store::tenancy::{TenantStatus, TenantStore};
-use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
 
@@ -62,9 +61,6 @@ use crate::retry::KindPolicy;
 
 /// How long a claim leases its rows (A §7.2).
 pub const LEASE: Duration = Duration::from_secs(60);
-
-/// At most one `system.deliveries_expired` per destination per this (A §7.3).
-pub const EXPIRY_REPORT_EVERY: Duration = Duration::from_secs(3_600);
 
 /// The longest an actor waits for a sender's answer before it counts the attempt as a timeout.
 /// Senders bound their own requests well below it (10 s for Discord, 15 s for webhooks).
@@ -100,7 +96,8 @@ pub struct ActorDeps<S> {
     /// The sender of each destination kind built in this process; a destination of another kind
     /// gets no actor, and its rows wait.
     pub senders: SenderRegistry,
-    /// Where `system.destination_disabled` and `system.deliveries_expired` go (the facts lane).
+    /// The facts lane. Unused since delivery's system events became durable notices the engine
+    /// raises (U08d); kept so the app's wiring builds unchanged until it drops it.
     pub facts: Arc<dyn FactSink>,
     /// The engine, asked to activate the tenant's rules after the store disables a destination.
     pub engine: Arc<dyn EngineControl>,
@@ -136,7 +133,6 @@ where
         store: deps.store,
         shared: Shared {
             clock: deps.clock,
-            facts: deps.facts,
             engine: deps.engine,
         },
         senders: deps.senders,
@@ -167,7 +163,6 @@ where
 #[derive(Clone)]
 struct Shared {
     clock: Arc<dyn Clock>,
-    facts: Arc<dyn FactSink>,
     engine: Arc<dyn EngineControl>,
 }
 
@@ -349,7 +344,6 @@ where
         let actor = Actor {
             tenant: destination.tenant,
             destination: destination.id,
-            kind: destination.kind,
             policy: KindPolicy::of(destination.kind),
             store: self.store.clone(),
             sender: Arc::clone(sender),
@@ -359,7 +353,6 @@ where
             stops: self.stops.clone(),
             in_flight: JoinSet::new(),
             limited: HashMap::new(),
-            expired: ExpiryReport::default(),
             backoff: StoreBackoff::default(),
         };
         let task = self.tasks.spawn(actor.run());
@@ -406,12 +399,9 @@ struct Attempt {
 enum Outcome {
     /// The answer was recorded and disabled nothing.
     Recorded,
-    /// The answer was recorded and, in the same transaction, the store disabled the destination
-    /// for `cause`, saving config revision `revision`.
-    Disabled {
-        revision: ConfigRevision,
-        cause: DisableCause,
-    },
+    /// The answer was recorded and, in the same transaction, the store disabled the destination,
+    /// saving config revision `revision`.
+    Disabled { revision: ConfigRevision },
     /// The row reached its expiry before its request could start, and expired unsent.
     Expired,
     /// Nothing to act on: no request went out, or another holder took the row before its outcome
@@ -480,21 +470,19 @@ enum Queue {
 struct Actor<S> {
     tenant: TenantId,
     destination: DestinationId,
-    kind: DestinationKind,
     policy: KindPolicy,
     store: S,
     sender: Arc<dyn Sender>,
     shared: Shared,
     wakes: Wakes,
-    /// Whether the destination is active; the actor ends once it is not, nothing is queued or in
-    /// flight, and no expiry waits to be reported.
+    /// Whether the destination is active; the actor ends once it is not and nothing is queued or
+    /// in flight.
     listed: watch::Receiver<bool>,
     stops: Stops,
     in_flight: JoinSet<Attempt>,
     /// The 429s of rows waiting for another request, which use none of their tries (A §7.3).
     /// Kept in memory: after a restart a row's earlier 429s count as tries (store follow-up).
     limited: HashMap<DeliveryId, u32>,
-    expired: ExpiryReport,
     backoff: StoreBackoff,
 }
 
@@ -522,22 +510,12 @@ where
                     },
                 }
             }
-            self.report_expired().await;
             if self.in_flight.is_empty() {
                 if stopping {
-                    if let Some(unreported) = self.expired.unreported() {
-                        // Reporting now could report twice within the hour after a restart.
-                        tracing::info!(
-                            destination = %self.destination,
-                            unreported,
-                            "delivery stopped within the hour of the last expiry report; these \
-                             expiries stay in the delivery log only"
-                        );
-                    }
                     return Ok(());
                 }
                 let unlisted = matches!(queue, Some(Queue::Empty)) && !*self.listed.borrow();
-                if unlisted && self.expired.due_at().is_none() {
+                if unlisted {
                     return Ok(());
                 }
             }
@@ -564,10 +542,8 @@ where
             Some(Queue::DueAt(at)) => Some(at),
             Some(Queue::Empty | Queue::Full | Queue::Stopped) | None => retry_at,
         };
-        [due, self.expired.due_at()].into_iter().flatten().fold(
-            self.shared.clock.now().saturating_add(RECHECK),
-            UtcMillis::min,
-        )
+        let recheck = self.shared.clock.now().saturating_add(RECHECK);
+        due.map_or(recheck, |due| due.min(recheck))
     }
 
     /// The in-flight slots free now.
@@ -622,10 +598,13 @@ where
                     }
                     Verdict::Expire => {
                         self.limited.remove(&row.id);
-                        if self.store.expire(self.tenant, row.id, &token, now).await?
+                        let delay = self.policy.max_delivery_delay;
+                        if self
+                            .store
+                            .expire(self.tenant, row.id, &token, delay, now)
+                            .await?
                             == LeaseOutcome::Applied
                         {
-                            self.expired.add();
                             metrics::counter!("deliveries_expired_total").increment(1);
                         }
                     }
@@ -672,11 +651,8 @@ where
         }
         match attempt.outcome {
             Outcome::Recorded | Outcome::Uncounted => {}
-            Outcome::Disabled { revision, cause } => self.disabled(revision, cause).await,
-            Outcome::Expired => {
-                self.expired.add();
-                metrics::counter!("deliveries_expired_total").increment(1);
-            }
+            Outcome::Disabled { revision } => self.disabled(revision).await,
+            Outcome::Expired => metrics::counter!("deliveries_expired_total").increment(1),
             Outcome::Store(StoreError::Fatal(error)) => {
                 return Err(DeliveryFatal(StoreError::Fatal(error)));
             }
@@ -691,72 +667,17 @@ where
         Ok(())
     }
 
-    /// Follows up the store's disable of the destination for `cause`, which saved config
-    /// `revision`: activates it, so the tenant's rules stop routing there, and raises
-    /// `system.destination_disabled` (A §7.3). The store answers a disable once, so this runs once
-    /// per disable.
-    async fn disabled(&self, revision: ConfigRevision, cause: DisableCause) {
+    /// Follows up the store's disable of the destination, which saved config `revision` and
+    /// enqueued the disable's `system.destination_disabled` notice: activates the revision, so the
+    /// tenant's rules stop routing there (A §7.3). The store answers a disable once, so this runs
+    /// once per disable.
+    async fn disabled(&self, revision: ConfigRevision) {
         metrics::counter!("destinations_disabled_total").increment(1);
         if let Err(error) = self.shared.engine.activate(self.tenant, revision).await {
             tracing::warn!(
                 %error,
                 destination = %self.destination,
                 "activating the rules after disabling a destination failed"
-            );
-        }
-        let mut details = self.details();
-        details.insert("error".to_owned(), cause.error.to_string().into());
-        if let DeliveryError::Http(status) = cause.error {
-            details.insert("status".to_owned(), status.into());
-        }
-        if let Some(failures) = cause.failures {
-            details.insert("failures".to_owned(), failures.get().into());
-        }
-        let title = format!("{} disabled after {cause}", label(self.kind));
-        self.raise(SystemKind::DestinationDisabled, title, details)
-            .await;
-    }
-
-    /// Raises the expiries not reported yet once an hour has passed since the last report.
-    async fn report_expired(&mut self) {
-        let now = self.shared.clock.now();
-        if !self.expired.due_at().is_some_and(|due| due <= now) {
-            return;
-        }
-        let expired = self.expired.take(now);
-        let mut details = self.details();
-        details.insert("expired".to_owned(), expired.into());
-        let delay = self.policy.max_delivery_delay.as_secs();
-        details.insert("max_delivery_delay_s".to_owned(), delay.into());
-        let title = format!("{}: {expired} deliveries expired unsent", label(self.kind));
-        self.raise(SystemKind::DeliveriesExpired, title, details)
-            .await;
-    }
-
-    fn details(&self) -> Map<String, Value> {
-        let mut details = Map::new();
-        details.insert(
-            "destination_id".to_owned(),
-            self.destination.to_string().into(),
-        );
-        details
-    }
-
-    /// Sends a `warn` system event of the tenant onto the facts lane (A §7.3).
-    async fn raise(&self, kind: SystemKind, title: String, details: Map<String, Value>) {
-        let now = self.shared.clock.now();
-        let event = SystemEvent {
-            kind,
-            severity: Severity::Warn,
-            title,
-            details,
-        };
-        let item = FactsItem::Fact(system_envelope(self.tenant, event, now));
-        if self.shared.facts.send(item).await.is_err() {
-            tracing::warn!(
-                kind = kind.as_str(),
-                destination = %self.destination,
-                "the engine has stopped; a system event was not raised"
             );
         }
     }
@@ -839,7 +760,8 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         };
         let now = self.clock.now();
         if self.policy.is_expired(self.row.queued_at, now) {
-            return match self.store.expire(tenant, id, token, now).await {
+            let delay = self.policy.max_delivery_delay;
+            return match self.store.expire(tenant, id, token, delay, now).await {
                 Ok(LeaseOutcome::Applied) => Requested::finished(Outcome::Expired, None),
                 Ok(LeaseOutcome::Lost) => Requested::finished(Outcome::Uncounted, None),
                 Err(error) => Requested::finished(Outcome::Store(error), again),
@@ -992,46 +914,12 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         };
         match written {
             Ok(AttemptCommit::Applied) => (Outcome::Recorded, rate_limited),
-            Ok(AttemptCommit::Disabled { revision, cause }) => {
-                (Outcome::Disabled { revision, cause }, rate_limited)
+            Ok(AttemptCommit::Disabled { revision, .. }) => {
+                (Outcome::Disabled { revision }, rate_limited)
             }
             Ok(AttemptCommit::Lost) => (Outcome::Uncounted, None),
             Err(error) => (Outcome::Store(error), Some(self.rate_limited)),
         }
-    }
-}
-
-/// Expired rows not reported yet, and when they last were.
-#[derive(Clone, Copy, Debug, Default)]
-struct ExpiryReport {
-    unreported: u64,
-    last: Option<UtcMillis>,
-}
-
-impl ExpiryReport {
-    fn add(&mut self) {
-        self.unreported = self.unreported.saturating_add(1);
-    }
-
-    /// When the unreported rows are due to be reported: at once when none has been yet, else an
-    /// hour after the last report. `None` with nothing to report.
-    fn due_at(&self) -> Option<UtcMillis> {
-        (self.unreported > 0).then(|| {
-            self.last.map_or(UtcMillis::from_millis(i64::MIN), |last| {
-                last.saturating_add(EXPIRY_REPORT_EVERY)
-            })
-        })
-    }
-
-    /// The expiries not reported yet, if any.
-    fn unreported(&self) -> Option<u64> {
-        (self.unreported > 0).then_some(self.unreported)
-    }
-
-    /// The unreported count, now reported at `now`.
-    fn take(&mut self, now: UtcMillis) -> u64 {
-        self.last = Some(now);
-        std::mem::take(&mut self.unreported)
     }
 }
 
@@ -1057,39 +945,9 @@ impl StoreBackoff {
     }
 }
 
-/// The envelope of a system event the tenant's actor raises at `now`: fact key `evt:<id>`, from
-/// PolyZing itself.
-fn system_envelope(tenant: TenantId, event: SystemEvent, now: UtcMillis) -> Envelope {
-    let id = EventId::new(now);
-    Envelope {
-        schema: SchemaVersion::V1,
-        id,
-        fact_key: FactKey::event(id),
-        revision: 0,
-        scope: Scope::Tenant(tenant),
-        source: SourceRef::System,
-        occurred_at: now,
-        observed_at: now,
-        finality: Finality::NotApplicable,
-        delayed: false,
-        kind: EventKind::System(event),
-    }
-}
-
-/// A destination kind as a system event's title names it.
-const fn label(kind: DestinationKind) -> &'static str {
-    match kind {
-        DestinationKind::Webhook => "Webhook",
-        DestinationKind::DiscordWebhook => "Discord webhook",
-        DestinationKind::DiscordBotChannel => "Discord channel",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const T0: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
 
     #[test]
     fn store_failures_back_off_to_a_cap() {
@@ -1103,66 +961,5 @@ mod tests {
         };
         assert_eq!(long.failed(), STORE_RETRY_CAP);
         assert_eq!(long.failed(), STORE_RETRY_CAP);
-    }
-
-    #[test]
-    fn expiries_are_reported_at_once_then_at_most_hourly() {
-        let mut report = ExpiryReport::default();
-        assert_eq!(report.due_at(), None);
-        report.add();
-        report.add();
-        assert!(report.due_at().is_some_and(|due| due <= T0));
-        assert_eq!(report.take(T0), 2);
-        assert_eq!(report.due_at(), None);
-        report.add();
-        assert_eq!(
-            report.due_at(),
-            Some(T0.saturating_add(EXPIRY_REPORT_EVERY))
-        );
-        let later = T0.saturating_add(EXPIRY_REPORT_EVERY);
-        assert_eq!(report.take(later), 1);
-        assert_eq!(report.take(later), 0);
-    }
-
-    #[test]
-    fn system_events_are_the_tenants_own_from_polyzing() {
-        let tenant = TenantId::new(T0);
-        let event = SystemEvent {
-            kind: SystemKind::DeliveriesExpired,
-            severity: Severity::Warn,
-            title: "t".to_owned(),
-            details: Map::new(),
-        };
-        let envelope = system_envelope(tenant, event.clone(), T0);
-        assert_eq!(envelope.fact_key, FactKey::event(envelope.id));
-        assert_eq!(envelope.scope, Scope::Tenant(tenant));
-        assert_eq!(envelope.source, SourceRef::System);
-        assert_eq!((envelope.occurred_at, envelope.observed_at), (T0, T0));
-        assert_eq!(envelope.kind, EventKind::System(event));
-        assert_ne!(
-            system_envelope(tenant, envelope_event(), T0).id,
-            envelope.id
-        );
-    }
-
-    fn envelope_event() -> SystemEvent {
-        SystemEvent {
-            kind: SystemKind::DestinationDisabled,
-            severity: Severity::Warn,
-            title: "t".to_owned(),
-            details: Map::new(),
-        }
-    }
-
-    #[test]
-    fn titles_name_the_kind_and_the_error() {
-        let refused = |error| DisableCause {
-            error,
-            failures: None,
-        };
-        assert_eq!(refused(DeliveryError::Http(404)).to_string(), "HTTP 404");
-        assert_eq!(refused(DeliveryError::Timeout).to_string(), "a timeout");
-        assert_eq!(label(DestinationKind::Webhook), "Webhook");
-        assert_eq!(label(DestinationKind::DiscordBotChannel), "Discord channel");
     }
 }

@@ -8,22 +8,24 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationKind, DestinationStatus};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::TransitionKind;
-use polyzing_core::event::fact::FactKey;
+use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::ids::{AlertId, DeliveryId, DestinationId, RuleId, TenantId};
 use polyzing_core::rules::policy::{DigestCause, DigestWindow, Notify, RouteDecision};
 use polyzing_core::severity::Severity;
 use polyzing_core::usage::UsageMetric;
 use polyzing_store::alerts::{AlertOrigin, AlertStore};
-use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
 use polyzing_store::contract::alerts::{
     GENERATION, PUSH, T0, at, deliveries, digested, fact, new_alert, new_transition, nth,
     transition,
 };
 use polyzing_store::contract::{self, Backend, SuiteReport};
 use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::events::{EventOrigin, EventStore, NewEvent};
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose,
-    DisableCause, FailDisposition, FailureStreak, LeaseOutcome, SkipReason,
+    DisableCause, EXPIRY_REPORT_GATHER, FailDisposition, FailureStreak, LeaseOutcome, NoticeKind,
+    SkipReason, SystemNotice,
 };
 use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig};
 use polyzing_store::tenancy::TenantStore;
@@ -32,17 +34,21 @@ use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::prng::XorShift64;
 use rusqlite::OptionalExtension;
+use serde_json::json;
 
 use crate::u06b_tenancy::SqliteBackend;
 
 const LEASE: Duration = Duration::from_secs(60);
+
+/// The `max_delivery_delay` rows expire under: a webhook's.
+const DELAY: Duration = Duration::from_secs(24 * 3_600);
 
 #[tokio::test]
 async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 29,
+        cases: 37,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -923,6 +929,253 @@ async fn failed_deliveries(store: &SqliteStore, tenant: TenantId) -> u64 {
         .filter(|row| row.metric == UsageMetric::DeliveriesFailed)
         .map(|row| row.value)
         .sum()
+}
+
+/// The tenant's system notices due by `now`.
+#[cfg(test)]
+async fn notices(store: &SqliteStore, tenant: TenantId, now: UtcMillis) -> Vec<SystemNotice> {
+    store
+        .due_system_notices(tenant, now, nth(100))
+        .await
+        .unwrap()
+}
+
+/// Refuses every new system notice, as a full disk would refuse the write.
+const REFUSE_NOTICES: &str = "CREATE TRIGGER refuse BEFORE INSERT ON system_notices
+     BEGIN SELECT RAISE(ABORT, 'refused by the test'); END";
+
+/// A disable's notice commits with the disable: when the notice cannot be written, the outcome,
+/// the disable and the revision bump roll back with it, and the same write retried once nothing
+/// refuses it lands all four, with one notice.
+#[tokio::test]
+async fn a_disable_notice_lands_with_its_disable_or_not_at_all() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let to = (hook, DestinationKind::Webhook, 1);
+    let (alert, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    applied(store.mark_sent(tenant, row, &token, at(1)).await);
+    let revision = store.config_revision(tenant).await.unwrap();
+    let refused = DeliveryError::Http(403);
+    let refusal = FailDisposition::Refused;
+
+    raw(&store, REFUSE_NOTICES).await;
+    let failed = store
+        .fail(tenant, row, &token, &refused, refusal, at(2))
+        .await;
+    raw(&store, "DROP TRIGGER refuse").await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        status_of(&store, tenant, alert, row).await,
+        DeliveryStatus::Leased
+    );
+    let current = store.destination(tenant, hook).await.unwrap().unwrap();
+    assert_eq!(current.status, DestinationStatus::Active);
+    assert_eq!(store.config_revision(tenant).await.unwrap(), revision);
+    assert_eq!(notices(&store, tenant, at(1_000)).await, Vec::new());
+
+    let disabled = store
+        .fail(tenant, row, &token, &refused, refusal, at(2))
+        .await
+        .unwrap();
+    let cause = DisableCause {
+        error: refused,
+        failures: None,
+    };
+    assert!(
+        matches!(disabled, AttemptCommit::Disabled { cause: found, .. } if found == cause),
+        "{disabled:?}"
+    );
+    let due = notices(&store, tenant, at(2)).await;
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(
+        (due[0].destination, due[0].at, due[0].kind),
+        (hook, at(2), NoticeKind::DestinationDisabled(cause))
+    );
+    assert_eq!(notices(&store, tenant, at(1)).await, Vec::new());
+}
+
+/// An expired row counts into its report in the transaction that expires it: when the report
+/// cannot be written the row stays leased and uncounted, and the retried expire lands both.
+#[tokio::test]
+async fn an_expiry_counts_into_its_report_or_not_at_all() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let to = (hook, DestinationKind::Webhook, 1);
+    let (alert, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+
+    raw(&store, REFUSE_NOTICES).await;
+    let expired = store.expire(tenant, row, &token, DELAY, at(5)).await;
+    raw(&store, "DROP TRIGGER refuse").await;
+    assert!(expired.is_err(), "{expired:?}");
+    assert_eq!(
+        status_of(&store, tenant, alert, row).await,
+        DeliveryStatus::Leased
+    );
+    assert_eq!(failed_deliveries(&store, tenant).await, 0);
+    assert_eq!(notices(&store, tenant, at(100_000)).await, Vec::new());
+
+    applied(store.expire(tenant, row, &token, DELAY, at(5)).await);
+    assert_eq!(
+        status_of(&store, tenant, alert, row).await,
+        DeliveryStatus::Expired
+    );
+    let due_at = at(5).saturating_add(EXPIRY_REPORT_GATHER);
+    let due = notices(&store, tenant, due_at).await;
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(
+        (due[0].destination, due[0].at, due[0].kind),
+        (
+            hook,
+            due_at,
+            NoticeKind::DeliveriesExpired {
+                expired: NonZeroU64::MIN,
+                max_delivery_delay: DELAY,
+            }
+        )
+    );
+}
+
+/// The notice's event as the engine stores it.
+#[cfg(test)]
+fn notice_event(notice: &SystemNotice) -> NewEvent {
+    let payload = json!({"kind": "system.deliveries_expired"});
+    NewEvent {
+        id: notice.event,
+        origin: EventOrigin::System {
+            tenant: notice.tenant,
+            severity: Severity::Warn,
+        },
+        fact_key: FactKey::event(notice.event),
+        revision: 0,
+        kind: "system.deliveries_expired".to_owned(),
+        occurred_at: notice.at,
+        observed_at: notice.at,
+        content_hash: ContentHash::of_json(&payload),
+        payload,
+    }
+}
+
+/// Storing a notice's event and retiring the notice are one write: when the retirement fails the
+/// event is not stored either and the notice stays due, so no crash can leave the event stored
+/// and the notice due to be raised again; once the batch commits, the notice is retired and a
+/// repeat of its event is a conflict.
+#[tokio::test]
+async fn a_notice_retires_with_its_event_or_not_at_all() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let hook = webhook(&store, tenant).await;
+    let to = (hook, DestinationKind::Webhook, 1);
+    let (_, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    applied(store.expire(tenant, row, &token, DELAY, at(5)).await);
+    let due_at = at(5).saturating_add(EXPIRY_REPORT_GATHER);
+    let due = notices(&store, tenant, due_at).await;
+    let [notice] = due.as_slice() else {
+        unreachable!("one notice: {due:?}");
+    };
+    let batch = || Batch {
+        items: vec![BatchItem::Event(notice_event(notice))],
+        lane: BatchLane::Facts,
+    };
+
+    raw(
+        &store,
+        "CREATE TRIGGER refuse BEFORE UPDATE ON system_notices
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .await;
+    let committed = store.commit_batch(batch()).await;
+    raw(&store, "DROP TRIGGER refuse").await;
+    assert!(committed.is_err(), "{committed:?}");
+    assert_eq!(store.event(tenant, notice.event).await.unwrap(), None);
+    assert_eq!(notices(&store, tenant, due_at).await, due);
+
+    store.commit_batch(batch()).await.unwrap();
+    assert!(store.event(tenant, notice.event).await.unwrap().is_some());
+    assert_eq!(notices(&store, tenant, due_at).await, Vec::new());
+    assert!(matches!(
+        store.commit_batch(batch()).await,
+        Err(CommitError::Conflict(0))
+    ));
+}
+
+/// The tenant's `system_notices` rows about `destination`, raised or not.
+#[cfg(test)]
+async fn notice_rows(store: &SqliteStore, tenant: TenantId, destination: DestinationId) -> i64 {
+    store
+        .writer()
+        .run(WriteLane::Control, move |tx, _| {
+            tx.query_row(
+                "SELECT count(*) FROM system_notices WHERE tenant_id = ?1 AND destination_id = ?2",
+                (
+                    tenant.as_uuid().as_bytes(),
+                    destination.as_uuid().as_bytes(),
+                ),
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap()
+}
+
+/// A raised notice leaves no row behind unless it times the next report: a disable's notice and
+/// the reports of a deleted destination go once raised, and a live destination keeps only its
+/// latest raised report.
+#[tokio::test]
+async fn raised_notices_leave_no_row_but_the_one_that_times_the_next_report() {
+    let (_backend, store, tenant) = crate::u12_rules::open().await;
+    let live = webhook(&store, tenant).await;
+    let gone = webhook(&store, tenant).await;
+    let (_, expiring) = commit_row(
+        &store,
+        tenant,
+        (live, DestinationKind::Webhook, 1),
+        PUSH,
+        at(0),
+    )
+    .await;
+    let (token, _) = claim_streaks(&store, tenant, live, at(0)).await;
+    applied(store.expire(tenant, expiring, &token, DELAY, at(5)).await);
+    let to = (gone, DestinationKind::Webhook, 1);
+    let (_, expiring) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (_, refused) = commit_row(&store, tenant, to, PUSH, at(0)).await;
+    let (token, _) = claim_streaks(&store, tenant, gone, at(0)).await;
+    applied(store.expire(tenant, expiring, &token, DELAY, at(5)).await);
+    applied(store.mark_sent(tenant, refused, &token, at(5)).await);
+    let disabled = store
+        .fail(
+            tenant,
+            refused,
+            &token,
+            &DeliveryError::Http(404),
+            FailDisposition::Refused,
+            at(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(disabled, AttemptCommit::Disabled { .. }),
+        "{disabled:?}"
+    );
+    store
+        .delete_destination(tenant, gone, at(10))
+        .await
+        .unwrap();
+
+    let due = notices(&store, tenant, at(65)).await;
+    assert_eq!(due.len(), 3, "{due:?}");
+    for notice in &due {
+        let batch = Batch {
+            items: vec![BatchItem::Event(notice_event(notice))],
+            lane: BatchLane::Facts,
+        };
+        store.commit_batch(batch).await.unwrap();
+    }
+    assert_eq!(notices(&store, tenant, at(100_000)).await, Vec::new());
+    assert_eq!(notice_rows(&store, tenant, gone).await, 0);
+    assert_eq!(notice_rows(&store, tenant, live).await, 1);
 }
 
 /// A disable commits in the transaction that records the outcome which caused it, with the
