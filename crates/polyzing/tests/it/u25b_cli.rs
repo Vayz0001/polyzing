@@ -790,8 +790,7 @@ async fn serve_backs_up_before_it_applies_pending_migrations() {
     std::fs::create_dir(&restored).unwrap();
     let copy = restored.join("polyzing.db");
     std::fs::copy(&written[0], &copy).unwrap();
-    // A backup is in rollback mode: --check cannot read it without writing, so it says so and
-    // leaves it untouched.
+    // A backup is in rollback mode: --check reads it as it is and writes nothing.
     let before = std::fs::read(&copy).unwrap();
     let check = cli(
         &[(DATA_DIR, text(&restored).unwrap())],
@@ -800,17 +799,23 @@ async fn serve_backs_up_before_it_applies_pending_migrations() {
     )
     .await
     .unwrap();
-    assert_eq!(check.code, Some(1), "{}", check.output());
-    assert!(
-        check.stderr.contains("polyzing migrate"),
+    assert_eq!(check.code, Some(0), "{}", check.output());
+    assert_eq!(
+        check.stdout,
+        format!("pending migrations:\n  {UNDONE}\n"),
         "{}",
         check.output()
     );
     assert_eq!(std::fs::read(&copy).unwrap(), before, "--check wrote");
-    assert!(!restored.join("polyzing.db-wal").exists());
-    assert!(
-        !restored.join("polyzing.lock").exists(),
-        "--check took the lock"
+    let mut left: Vec<String> = std::fs::read_dir(&restored)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["polyzing.db"],
+        "no -wal, -shm, -journal or lock file"
     );
     let migrated = cli(&[(DATA_DIR, text(&restored).unwrap())], &["migrate"], None)
         .await

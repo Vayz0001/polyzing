@@ -37,7 +37,7 @@ use polyzing_store_sqlite::maintenance::{
 use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
 use polyzing_store_sqlite::pragmas::PragmaError;
 use polyzing_store_sqlite::read_pool::EngineReader;
-use polyzing_store_sqlite::writer::{WriteLane, Writer};
+use polyzing_store_sqlite::writer::Writer;
 
 use super::{Component, ComponentName, StartCtx, StartError, Task};
 use crate::config::backup::{BackupConfig, TimeOfDay};
@@ -247,112 +247,82 @@ pub async fn before_migrating(
     write(data_dir, database, at).await.map(Some)
 }
 
-/// Why the pending migrations were not listed.
-#[derive(Debug, thiserror::Error)]
-pub enum PendingError {
-    /// The database is in rollback mode, as `VACUUM INTO` writes a backup; reading it would
-    /// switch it to WAL, a write left to the holder of the instance lock.
-    #[error(
-        "the database is in rollback mode, as a restored backup is; polyzing migrate (with serve stopped) or polyzing serve switches it to WAL and lists or applies its migrations"
-    )]
-    RollbackMode,
-    /// It could not be read, or its history does not match this build.
-    #[error(transparent)]
-    Store(#[from] StoreError),
-}
-
-/// Whether the database has a migration history table.
-const HAS_HISTORY: &str = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')";
-
-/// The pending migrations as the transaction `$tx` sees them, never creating the history table:
-/// a database without one (a first start stopped before migrating) has every written migration
-/// pending. A `rusqlite::Result` of the migrator's answer.
-macro_rules! pending_in {
-    ($tx:expr) => {{
-        let tx = $tx;
-        match tx.query_row(HAS_HISTORY, [], |row| row.get::<_, bool>(0)) {
-            Ok(true) => Ok(migrate::pending(tx, MIGRATIONS)),
-            Ok(false) => Ok(Ok(written())),
-            Err(error) => Err(error),
-        }
-    }};
-}
-
-/// Every written migration: the zero-byte stubs left out.
-fn written() -> Vec<&'static Migration> {
-    MIGRATIONS
-        .iter()
-        .filter(|migration| !migration.is_stub())
-        .collect()
-}
-
 /// The written migrations the database at `database` has not applied, in order; every written
 /// one when there is no database yet or it has no history table. Zero-byte stubs are never
-/// pending. Never writes, and needs no lock: `polyzing migrate --check`.
-///
-/// # Errors
-///
-/// [`PendingError::RollbackMode`] for a database not in WAL, which only [`pending_locked`]
-/// reads, and [`PendingError::Store`] when the database cannot be read or its history does not
-/// match this build.
-pub async fn pending(database: &Path) -> Result<Vec<&'static Migration>, PendingError> {
-    if !exists(database)
-        .await
-        .map_err(|error| StoreError::Backend(error.into()))?
-    {
-        return Ok(written());
-    }
-    let opened = database.to_owned();
-    let reader = match tokio::task::spawn_blocking(move || EngineReader::open(&opened))
-        .await
-        .map_err(|error| StoreError::Backend(error.into()))?
-    {
-        Ok(reader) => reader,
-        Err(StoreError::Backend(error))
-            if matches!(error.downcast_ref(), Some(PragmaError::NotWal(_))) =>
-        {
-            return Err(PendingError::RollbackMode);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Ok(reader
-        .with(|tx| pending_in!(tx))
-        .await?
-        .map_err(|error| StoreError::Backend(error.into()))?)
-}
-
-/// [`pending`] for the holder of the instance lock (`serve`, `polyzing migrate`,
-/// `polyzing admin set-password`): a database not in WAL, such as a restored backup, is switched
-/// to WAL first through a write connection that changes no row and creates no table.
+/// pending. Reads only, in any journal mode, and needs no lock: `polyzing migrate --check`.
 ///
 /// # Errors
 ///
 /// [`StoreError::Backend`] when the database cannot be read or its history does not match this
 /// build.
+pub async fn pending(database: &Path) -> StoreResult<Vec<&'static Migration>> {
+    let opened = database.to_owned();
+    blocking_store(move || {
+        if !opened.try_exists()? {
+            return Ok(MIGRATIONS
+                .iter()
+                .filter(|migration| !migration.is_stub())
+                .collect());
+        }
+        Ok(migrate::pending_read_only(&opened, MIGRATIONS)?)
+    })
+    .await
+}
+
+/// [`pending`] for the holder of the instance lock (`serve`, `polyzing migrate`,
+/// `polyzing admin set-password`), who may back the database up next: a database not in WAL,
+/// such as a restored backup, is switched to WAL first, as the maintenance connection that takes
+/// backups needs, through a write connection that changes no row and creates no table.
+///
+/// # Errors
+///
+/// [`StoreError::Backend`] when the database cannot be read or switched, or its history does
+/// not match this build.
 pub async fn pending_locked(
     database: &Path,
     _lock: &InstanceLock,
 ) -> StoreResult<Vec<&'static Migration>> {
-    match pending(database).await {
-        Ok(pending) => Ok(pending),
-        Err(PendingError::Store(error)) => Err(error),
-        Err(PendingError::RollbackMode) => {
+    if exists(database)
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))?
+    {
+        switch_to_wal(database).await?;
+    }
+    pending(database).await
+}
+
+/// Switches the database at `database` to WAL unless it is already, through a writer that runs
+/// no job.
+async fn switch_to_wal(database: &Path) -> StoreResult<()> {
+    let opened = database.to_owned();
+    let in_wal = tokio::task::spawn_blocking(move || EngineReader::open(&opened))
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))?;
+    match in_wal {
+        Ok(_) => Ok(()),
+        Err(StoreError::Backend(error))
+            if matches!(error.downcast_ref(), Some(PragmaError::NotWal(_))) =>
+        {
             let opened = database.to_owned();
             let writer = tokio::task::spawn_blocking(move || Writer::spawn(&opened, Seq::ZERO))
                 .await
                 .map_err(|error| StoreError::Backend(error.into()))??;
-            let read = writer
-                .handle()
-                .run(WriteLane::Control, |tx, _| {
-                    pending_in!(tx).map_err(|error| StoreError::Backend(error.into()))
-                })
-                .await;
-            let stopped = writer.shutdown().await;
-            let pending = read?.map_err(|error| StoreError::Backend(error.into()))?;
-            stopped?;
-            Ok(pending)
+            writer.shutdown().await
         }
+        Err(error) => Err(error),
     }
+}
+
+/// Runs blocking store work on a blocking thread.
+async fn blocking_store<T, F>(job: F) -> StoreResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
+{
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))?
+        .map_err(StoreError::Backend)
 }
 
 /// Whether anything is at `path`, found out on a blocking thread.
@@ -761,7 +731,11 @@ mod tests {
         store.close().await.unwrap();
         // A backup is written in rollback mode, as a restored one is found.
         let before = std::fs::read(&backup.path).unwrap();
-        assert!(pending(&backup.path).await.is_err());
+        assert_eq!(
+            pending(&backup.path).await.unwrap().len(),
+            0,
+            "a backup of a migrated database"
+        );
         assert_eq!(
             std::fs::read(&backup.path).unwrap(),
             before,

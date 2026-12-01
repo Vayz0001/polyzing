@@ -8,7 +8,9 @@
 //! older binary never runs on a newer schema.
 
 use polyzing_core::clock::UtcMillis;
-use rusqlite::{Connection, TransactionBehavior};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 /// One migration file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +141,44 @@ pub fn migrate(
         done.push(migration.version);
     }
     Ok(done)
+}
+
+/// [`pending`] for a caller holding no lock (`polyzing migrate --check`): the database at `path`
+/// is opened read-only, in whatever journal mode it is (a restored backup is in rollback mode),
+/// and nothing is written or created, not even the history table. A database without one has
+/// every written migration pending. Blocking.
+///
+/// # Errors
+///
+/// As [`pending`], and any error opening the database.
+pub fn pending_read_only<'m>(
+    path: &Path,
+    migrations: &'m [Migration],
+) -> Result<Vec<&'m Migration>, MigrateError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let has_history: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    let applied = if has_history {
+        applied(&conn)?
+    } else {
+        Vec::new()
+    };
+    verify(&applied, migrations)?;
+    Ok(migrations
+        .iter()
+        .filter(|migration| !migration.is_stub())
+        .filter(|migration| {
+            !applied
+                .iter()
+                .any(|(version, _)| *version == i64::from(migration.version))
+        })
+        .collect())
 }
 
 fn create_table(conn: &Connection) -> rusqlite::Result<()> {
