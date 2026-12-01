@@ -101,7 +101,7 @@
     <option value="{{ target.value }}"{% if target.value == mute_form.target %} selected{% endif %}>{{ target.label }}</option>
     {%- endfor %}
   </select>
-  <label for="mute-spare">Still deliver at</label>
+  <label for="mute-spare">Still deliver at (default: {{ default_spare }}, what the default quiet hours let through)</label>
   <select id="mute-spare" name="spare_at">
     {%- for severity in severities %}
     <option value="{{ severity }}"{% if severity.as_str() == mute_form.spare_at %} selected{% endif %}>{{ severity }} and above</option>

@@ -1,6 +1,8 @@
 //! The mutes and quiet-hours page (A §9): mutes with their subject, target (`human` or one
 //! destination), `spare_at` and an expiry from 15 minutes to forever; quiet-hours schedules; and the
-//! tenant's default schedule, which destinations without their own follow.
+//! tenant's default schedule, which destinations without their own follow. The mute form's
+//! `spare_at` starts at the API's own default (`api::mutes::default_spare_at`): the default
+//! schedule's `bypass_at`, critical without one, and the page says which it is.
 //!
 //! As on the destination pages, every change is the API's own handler (`/v1/mutes`,
 //! `/v1/schedules`, `PATCH /v1/tenant`) called in process with the page request's credentials
@@ -34,6 +36,7 @@ use super::api_call::call_api;
 use super::destinations::{Choice, api_path, time_text};
 use super::login::page;
 use super::rules::{NoFields, Notice, PageReply, page_csrf, store_failure, unreadable_form};
+use crate::api::mutes::default_spare_at;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::FieldError;
@@ -157,13 +160,14 @@ struct MuteForm {
     errors: Vec<FieldError>,
 }
 
-impl Default for MuteForm {
-    fn default() -> Self {
+impl MuteForm {
+    /// An empty form whose `spare_at` is the tenant's default, `spare_at`.
+    fn new(spare_at: Severity) -> Self {
         Self {
             subject: String::new(),
             value: String::new(),
             target: "human".to_owned(),
-            spare_at: Severity::Critical.as_str().to_owned(),
+            spare_at: spare_at.as_str().to_owned(),
             duration: MuteFor::Hour.value().to_owned(),
             errors: Vec::new(),
         }
@@ -514,6 +518,8 @@ struct MutesPage {
     targets: Vec<Pick>,
     durations: Vec<Pick>,
     severities: [Severity; 4],
+    /// What a mute spares unless it says: the default quiet hours' `bypass_at`, else critical.
+    default_spare: Severity,
     mute_form: MuteForm,
     schedules: Vec<ScheduleForm>,
     new_schedule: ScheduleForm,
@@ -537,15 +543,17 @@ async fn render<S: WebStore>(
     typed: Typed,
 ) -> PageReply {
     let now = ctx.clock.now();
-    let (mutes, rules, sources, destinations, schedules, settings) = tokio::try_join!(
-        ctx.store.mutes(tenant, now),
-        ctx.store.rules(tenant),
-        ctx.store.sources(tenant),
-        ctx.store.destinations(tenant),
-        ctx.store.schedules(tenant),
-        ctx.store.tenant_settings(tenant)
-    )
-    .map_err(store_failure)?;
+    let (mutes, rules, sources, destinations, schedules, settings, default_spare) =
+        tokio::try_join!(
+            ctx.store.mutes(tenant, now),
+            ctx.store.rules(tenant),
+            ctx.store.sources(tenant),
+            ctx.store.destinations(tenant),
+            ctx.store.schedules(tenant),
+            ctx.store.tenant_settings(tenant),
+            default_spare_at(ctx, tenant)
+        )
+        .map_err(store_failure)?;
     let rows = mutes
         .iter()
         .map(|mute: &StoredMute| MuteRow {
@@ -613,7 +621,8 @@ async fn render<S: WebStore>(
         targets,
         durations,
         severities: Severity::ALL,
-        mute_form: typed.mute.unwrap_or_default(),
+        mute_form: typed.mute.unwrap_or_else(|| MuteForm::new(default_spare)),
+        default_spare,
         schedules: forms,
         new_schedule,
         behaviours: ["skip", "digest", "silent"],

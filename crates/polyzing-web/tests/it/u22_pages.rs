@@ -1437,3 +1437,38 @@ async fn another_tenants_rows_are_neither_shown_nor_touched() -> TestResult {
     assert!(events.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn the_mute_form_spares_what_the_default_quiet_hours_spare() -> TestResult {
+    let h = harness().await?;
+    let spare_select =
+        |html: &str| between(html, "id=\"mute-spare\"", "</select>").map(str::to_owned);
+    let before = h.get("/mutes").await?.ok()?;
+    let select = spare_select(&before.html).ok_or("no spare_at select")?;
+    assert!(select.contains("value=\"critical\" selected"), "{select}");
+    h.post(
+        "/mutes/schedules",
+        &[
+            ("name", "Nights"),
+            ("tz", "UTC"),
+            ("behaviour", "digest"),
+            ("bypass_at", "error"),
+            ("mon", "22:00-07:00"),
+        ],
+    )
+    .await?
+    .ok()?;
+    let schedule = h.store.schedules(h.tenant).await?[0].id.to_string();
+    h.post(
+        "/mutes/default-schedule",
+        &[("default_schedule", &schedule)],
+    )
+    .await?
+    .ok()?;
+    let after = h.get("/mutes").await?.ok()?;
+    let select = spare_select(&after.html).ok_or("no spare_at select")?;
+    assert!(select.contains("value=\"error\" selected"), "{select}");
+    assert!(!select.contains("value=\"critical\" selected"), "{select}");
+    assert!(after.html.contains("default: error"), "{}", after.html);
+    Ok(())
+}
