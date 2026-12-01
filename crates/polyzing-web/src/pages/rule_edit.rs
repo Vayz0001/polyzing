@@ -1,22 +1,1865 @@
-//! The rule editor in sections: trigger and where as a preset form or raw JSON, severity tiers,
-//! frequency and routes as forms (A §9); U48 adds dry run, explain and shadow (milestone 2).
+//! The rule editor in sections (A §9): trigger and where as a form or raw JSON, severity with a
+//! `{field, op, value, level}` tier table, frequency, and routes as one form row each. U48 adds
+//! dry run, explain and shadow (milestone 2).
 //!
-//! Stub: U21d. Frozen by U00b3: the signature of `routes` and the paths it registers.
+//! The page carries the rule being edited in its form fields ([`Draft`]). Every button posts the
+//! whole form and gets the editor back with its change made (add or remove a row, switch trigger
+//! and where between form and JSON, "+ new" destination); nothing is stored until Save. Each
+//! section reads and writes only its own members of the rule, so trigger and where as JSON leave
+//! the other sections as forms. Trigger and where open as a form for a connector trigger of at
+//! most one source whose condition is one leaf or an `all` of leaves; anything else opens as
+//! JSON, which round-trips exactly. A new rule pre-fills its routes with the `auto_route`
+//! destinations, or else the only Human destination.
+//!
+//! Save, the live check and "+ new" are the API's own handlers (`POST /v1/rules`,
+//! `PUT /v1/rules/{id}`, `POST /v1/rules/validate`, `POST /v1/destinations`), called in process
+//! with the page request's own session cookie, CSRF token and origin headers. So the API's
+//! authentication, compile, limits and activation apply unchanged, and its `/validation`
+//! pointers are shown in the sections they point into. Like every page form, a post needs the
+//! CSRF header, which htmx sends from `hx-headers`, and answers 200 with the page, a refusal
+//! included, because htmx does not swap 4xx; a form that does not read is 400. Quiet-hours
+//! schedules (U23) are not edited here: a route only picks its `quiet` behaviour.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use askama::Template;
 use axum::Router;
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::get;
+use polyzing_core::destination::DestinationClass;
+use polyzing_core::ids::{RuleId, SourceId, TenantId};
+use polyzing_core::rules::catalog::TriggerKind;
+use polyzing_core::rules::compile::{MAX_LEAVES, MAX_ROUTES, MAX_TIERS};
+use polyzing_core::severity::Severity;
+use polyzing_store::rules::StoredRule;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tower::ServiceExt as _;
 
+use super::login::page;
+use super::presets::{Preset, PresetError, SourceChoice};
+use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
+use crate::csrf::CSRF_HEADER;
 use crate::ctx::{AppCtx, WebStore};
-use crate::not_implemented::not_implemented;
+use crate::principal::Principal;
+use crate::problem::{FieldError, about_blank};
 
-/// The unit that builds this module's endpoints.
-const UNIT: &str = "U21d";
+/// The largest API answer the editor reads; rule and destination answers are a few KiB.
+const API_ANSWER_LIMIT: usize = 1024 * 1024;
+
+/// The fetch metadata header, forwarded so the API's origin check sees the browser's.
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+/// Tells htmx the address of the page it now shows: a new rule's editor after its first save.
+const HX_PUSH_URL: HeaderName = HeaderName::from_static("hx-push-url");
 
 /// This module's routes:
 /// - `GET /rules/new`
+/// - `POST /rules/new`
 /// - `GET /rules/{id}/edit`
+/// - `POST /rules/{id}/edit`
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
     Router::new()
-        .route("/rules/new", get(not_implemented(UNIT)))
-        .route("/rules/{id}/edit", get(not_implemented(UNIT)))
+        .route("/rules/new", get(new_rule::<S>).post(post_new::<S>))
+        .route("/rules/{id}/edit", get(edit_rule::<S>).post(post_edit::<S>))
+}
+
+// --- The rule as form fields -------------------------------------------------------------------
+
+/// The members of a rule document a section edits; the others are kept in `extra`.
+const EDITED: [&str; 8] = [
+    "schema",
+    "name",
+    "enabled",
+    "trigger",
+    "where",
+    "severity",
+    "frequency",
+    "routes",
+];
+
+/// The rule being edited, as the editor's form fields hold it: text as typed, parsed into a rule
+/// document only by [`Draft::rule`].
+#[derive(Default)]
+struct Draft {
+    name: String,
+    enabled: bool,
+    watch: Watch,
+    severity_mode: SeverityMode,
+    /// The fixed level, or the level when no tier matches.
+    severity_level: String,
+    tiers: Vec<TierRow>,
+    frequency: FrequencyFields,
+    routes: Vec<RouteRow>,
+    /// The rule's other members (labels, `on_unknown`, `expires_at`) as a JSON object.
+    extra: String,
+    /// The name of a Discord webhook "+ new" adds.
+    new_destination: String,
+}
+
+/// The trigger and where section.
+enum Watch {
+    Form(WatchForm),
+    Json(WatchJson),
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self::Form(WatchForm::default())
+    }
+}
+
+/// A connector trigger and a condition that holds when every row does.
+#[derive(Default)]
+struct WatchForm {
+    /// A source id, `any`, or empty when none is chosen.
+    source: String,
+    /// Comma-separated kinds or trailing globs; empty matches every kind.
+    event_kinds: String,
+    conditions: Vec<LeafRow>,
+}
+
+struct WatchJson {
+    trigger: String,
+    /// Empty when the rule has no condition.
+    condition: String,
+}
+
+/// A `{field, op, value}` leaf. The value is the text itself, or JSON when it starts with `[`,
+/// `{` or `"`: a list, or text that itself starts with one of those.
+#[derive(Default)]
+struct LeafRow {
+    field: String,
+    op: String,
+    value: String,
+}
+
+/// A severity tier: a leaf, or any other condition as JSON in `when`.
+#[derive(Default)]
+struct TierRow {
+    leaf: LeafRow,
+    when: String,
+    level: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SeverityMode {
+    /// Left out: `from_event` for connector and system triggers, `info` for the others.
+    #[default]
+    Default,
+    FromEvent,
+    Fixed,
+    Tiered,
+}
+
+impl SeverityMode {
+    const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Default, "default", "The trigger's default"),
+        (Self::FromEvent, "from_event", "From the event"),
+        (Self::Fixed, "fixed", "This level"),
+        (
+            Self::Tiered,
+            "tiered",
+            "By the tiers below, else this level",
+        ),
+    ];
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|(_, name, _)| *name == text)
+            .map(|(mode, _, _)| mode)
+    }
+}
+
+#[derive(Default)]
+struct FrequencyFields {
+    mode: String,
+    window: String,
+    group_by: Vec<String>,
+    max_fires: String,
+    max_age: String,
+    clear_after: String,
+    clear_ratio: String,
+}
+
+#[derive(Default)]
+struct RouteRow {
+    destination: String,
+    delivery: String,
+    min_severity: String,
+    quiet: String,
+    silent_below: String,
+    notify_clear: String,
+    mention_roles: Vec<String>,
+    /// User mentions are kept as they are; the editor offers roles (A §9).
+    mention_users: String,
+    mention_min: String,
+    style: String,
+    fields: String,
+    include_event: String,
+}
+
+/// What a button asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Show the form again, as a changed destination's mention roles need. Enter in a field does
+    /// this too, so it never saves by accident.
+    Refresh,
+    Validate,
+    Save,
+    AddCondition,
+    RemoveCondition(usize),
+    AddTier,
+    RemoveTier(usize),
+    AddRoute,
+    RemoveRoute(usize),
+    ToJson,
+    ToForm,
+    NewDestination,
+}
+
+impl Action {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "" | "refresh" => Self::Refresh,
+            "validate" => Self::Validate,
+            "save" => Self::Save,
+            "add_condition" => Self::AddCondition,
+            "add_tier" => Self::AddTier,
+            "add_route" => Self::AddRoute,
+            "to_json" => Self::ToJson,
+            "to_form" => Self::ToForm,
+            "new_destination" => Self::NewDestination,
+            _ => {
+                let (verb, index) = text.split_once('.')?;
+                let index = index.parse().ok()?;
+                match verb {
+                    "remove_condition" => Self::RemoveCondition(index),
+                    "remove_tier" => Self::RemoveTier(index),
+                    "remove_route" => Self::RemoveRoute(index),
+                    _ => return None,
+                }
+            }
+        })
+    }
+}
+
+// --- From a rule document to the form ----------------------------------------------------------
+
+/// A member as form text: a string as it is, anything else as JSON, absent as empty.
+fn text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// A list of strings, or `None` when it is not one.
+fn strings(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A list of strings as comma-separated text.
+fn list_text(value: Option<&Value>) -> String {
+    value.and_then(strings).unwrap_or_default().join(", ")
+}
+
+/// Comma-separated text as its non-empty items.
+fn split_list(text: &str) -> Vec<&str> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// A leaf operand as row text, the inverse of [`operand`]; `None` for a value the row cannot
+/// show exactly, such as a number.
+fn operand_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() && !text.starts_with(['[', '{', '"']) => {
+            Some(text.clone())
+        }
+        Value::String(_) | Value::Array(_) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// Row text as a leaf operand: none when empty, JSON when it starts with `[`, `{` or `"`,
+/// else the text.
+fn operand(text: &str) -> Result<Option<Value>, String> {
+    if text.is_empty() {
+        Ok(None)
+    } else if text.starts_with(['[', '{', '"']) {
+        serde_json::from_str(text)
+            .map(Some)
+            .map_err(|error| format!("not JSON: {error}"))
+    } else {
+        Ok(Some(Value::String(text.to_owned())))
+    }
+}
+
+impl Draft {
+    /// The draft of a rule document: a stored version or a preset.
+    fn of(rule: &Value) -> Self {
+        let member = |name: &str| rule.get(name);
+        let extra: Map<String, Value> = rule
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !EDITED.contains(&name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let (severity_mode, severity_level, tiers) = severity_of(member("severity"));
+        Self {
+            name: text(member("name")),
+            enabled: member("enabled").and_then(Value::as_bool).unwrap_or(true),
+            watch: Watch::of(member("trigger").unwrap_or(&Value::Null), member("where")),
+            severity_mode,
+            severity_level,
+            tiers,
+            frequency: FrequencyFields::of(member("frequency")),
+            routes: member("routes")
+                .and_then(Value::as_array)
+                .map(|routes| routes.iter().map(RouteRow::of).collect())
+                .unwrap_or_default(),
+            extra: if extra.is_empty() {
+                String::new()
+            } else {
+                Value::Object(extra).to_string()
+            },
+            new_destination: String::new(),
+        }
+    }
+}
+
+impl Watch {
+    fn of(trigger: &Value, condition: Option<&Value>) -> Self {
+        WatchForm::of(trigger, condition).map_or_else(
+            || {
+                Self::Json(WatchJson {
+                    trigger: pretty(trigger),
+                    condition: condition.map(pretty).unwrap_or_default(),
+                })
+            },
+            Self::Form,
+        )
+    }
+}
+
+impl WatchForm {
+    /// The form of a trigger and condition, when the form shows them exactly.
+    fn of(trigger: &Value, condition: Option<&Value>) -> Option<Self> {
+        let trigger = trigger.as_object()?;
+        let known = |name: &String| matches!(name.as_str(), "kind" | "sources" | "event_kinds");
+        if trigger.get("kind")? != "connector" || !trigger.keys().all(known) {
+            return None;
+        }
+        let source = match trigger.get("sources") {
+            None => String::new(),
+            Some(Value::String(any)) if any == "any" => any.clone(),
+            Some(Value::Object(selector)) if selector.len() == 1 => {
+                match selector.get("ids")?.as_array()?.as_slice() {
+                    [Value::String(id)] => id.clone(),
+                    _ => return None,
+                }
+            }
+            Some(_) => return None,
+        };
+        let event_kinds = match trigger.get("event_kinds") {
+            None => String::new(),
+            Some(kinds) => {
+                let kinds = strings(kinds)?;
+                let exact = |kind: &String| !kind.is_empty() && split_list(kind) == [kind];
+                if kinds.is_empty() || !kinds.iter().all(exact) {
+                    return None;
+                }
+                kinds.join(", ")
+            }
+        };
+        let conditions = match condition {
+            None => Vec::new(),
+            Some(Value::Object(group)) if group.len() == 1 && group.contains_key("all") => {
+                let leaves = group.get("all")?.as_array()?;
+                if leaves.len() < 2 {
+                    return None;
+                }
+                leaves.iter().map(LeafRow::of).collect::<Option<_>>()?
+            }
+            Some(leaf) => vec![LeafRow::of(leaf)?],
+        };
+        Some(Self {
+            source,
+            event_kinds,
+            conditions,
+        })
+    }
+}
+
+impl LeafRow {
+    fn of(leaf: &Value) -> Option<Self> {
+        let leaf = leaf.as_object()?;
+        if !leaf
+            .keys()
+            .all(|name| matches!(name.as_str(), "field" | "op" | "value"))
+        {
+            return None;
+        }
+        Some(Self {
+            field: leaf.get("field")?.as_str()?.to_owned(),
+            op: leaf.get("op")?.as_str()?.to_owned(),
+            value: match leaf.get("value") {
+                None => String::new(),
+                Some(value) => operand_text(value)?,
+            },
+        })
+    }
+
+    fn is_blank(&self) -> bool {
+        self.field.is_empty() && self.op.is_empty() && self.value.is_empty()
+    }
+}
+
+fn severity_of(spec: Option<&Value>) -> (SeverityMode, String, Vec<TierRow>) {
+    let info = Severity::Info.as_str().to_owned();
+    match spec {
+        None => (SeverityMode::Default, info, Vec::new()),
+        Some(Value::String(from)) if from == "from_event" => {
+            (SeverityMode::FromEvent, info, Vec::new())
+        }
+        Some(Value::String(level)) => (SeverityMode::Fixed, level.clone(), Vec::new()),
+        Some(tiered) => {
+            let tiers = tiered
+                .get("tiers")
+                .and_then(Value::as_array)
+                .map(|tiers| tiers.iter().map(TierRow::of).collect())
+                .unwrap_or_default();
+            (SeverityMode::Tiered, text(tiered.get("default")), tiers)
+        }
+    }
+}
+
+impl TierRow {
+    fn of(tier: &Value) -> Self {
+        let when = tier.get("when");
+        let level = text(tier.get("level"));
+        match when.and_then(LeafRow::of) {
+            Some(leaf) => Self {
+                leaf,
+                when: String::new(),
+                level,
+            },
+            None => Self {
+                leaf: LeafRow::default(),
+                when: when.map(Value::to_string).unwrap_or_default(),
+                level,
+            },
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.leaf.is_blank() && self.when.trim().is_empty()
+    }
+}
+
+impl FrequencyFields {
+    fn of(frequency: Option<&Value>) -> Self {
+        let Some(frequency) = frequency else {
+            return Self::default();
+        };
+        let member = |name: &str| text(frequency.get(name));
+        Self {
+            mode: member("mode"),
+            window: member("window"),
+            group_by: frequency
+                .get("group_by")
+                .and_then(strings)
+                .unwrap_or_default(),
+            max_fires: member("max_fires"),
+            max_age: member("max_age"),
+            clear_after: member("clear_after"),
+            clear_ratio: member("clear_ratio"),
+        }
+    }
+}
+
+impl RouteRow {
+    fn to(destination: String) -> Self {
+        Self {
+            destination,
+            ..Self::default()
+        }
+    }
+
+    fn of(route: &Value) -> Self {
+        let mention = |name: &str| route.get("mention").and_then(|mention| mention.get(name));
+        let format = |name: &str| route.get("format").and_then(|format| format.get(name));
+        Self {
+            destination: text(route.get("destination")),
+            delivery: text(
+                route
+                    .get("delivery")
+                    .and_then(|delivery| delivery.get("mode")),
+            ),
+            min_severity: text(route.get("min_severity")),
+            quiet: text(route.get("quiet")),
+            silent_below: text(route.get("silent_below")),
+            notify_clear: text(route.get("notify_clear")),
+            mention_roles: mention("roles").and_then(strings).unwrap_or_default(),
+            mention_users: list_text(mention("users")),
+            mention_min: text(mention("min_severity")),
+            style: text(format("style")),
+            fields: list_text(format("fields")),
+            include_event: text(format("include_event")),
+        }
+    }
+}
+
+// --- From the form to a rule document ----------------------------------------------------------
+
+/// Every problem found turning the form into a rule document, so one pass reports them all.
+#[derive(Default)]
+struct Problems(Vec<FieldError>);
+
+impl Problems {
+    fn add(&mut self, pointer: impl Into<String>, detail: impl Into<String>) {
+        self.0.push(FieldError {
+            pointer: pointer.into(),
+            detail: detail.into(),
+        });
+    }
+
+    /// The JSON in `text`, or a problem at `pointer`.
+    fn json(&mut self, text: &str, pointer: &str) -> Option<Value> {
+        match serde_json::from_str(text) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.add(pointer, format!("not JSON: {error}"));
+                None
+            }
+        }
+    }
+
+    /// `yes`, `no` or unset from a select, or a problem at `pointer`.
+    fn flag(&mut self, text: &str, pointer: String) -> Option<Value> {
+        match text {
+            "" => None,
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            _ => {
+                self.add(pointer, "expected yes or no");
+                None
+            }
+        }
+    }
+}
+
+/// Sets `name` to `text` unless the text is empty.
+fn put(object: &mut Map<String, Value>, name: &str, text: &str) {
+    if !text.is_empty() {
+        object.insert(name.to_owned(), Value::String(text.to_owned()));
+    }
+}
+
+impl Draft {
+    /// The rule document the form describes, or every problem with pointers into it.
+    fn rule(&self) -> Result<Value, Vec<FieldError>> {
+        let mut problems = Problems::default();
+        let mut rule = Map::new();
+        rule.insert("schema".to_owned(), json!("polyzing.rule/v1"));
+        rule.insert("name".to_owned(), json!(self.name));
+        rule.insert("enabled".to_owned(), json!(self.enabled));
+        let (trigger, condition) = self.watch.json(&mut problems);
+        if let Some(trigger) = trigger {
+            rule.insert("trigger".to_owned(), trigger);
+        }
+        if let Some(condition) = condition {
+            rule.insert("where".to_owned(), condition);
+        }
+        if let Some(severity) = self.severity(&mut problems) {
+            rule.insert("severity".to_owned(), severity);
+        }
+        if let Some(frequency) = self.frequency.json(&mut problems) {
+            rule.insert("frequency".to_owned(), frequency);
+        }
+        let routes = self.routes.iter().enumerate();
+        let routes = routes.map(|(index, route)| route.json(index, &mut problems));
+        rule.insert("routes".to_owned(), Value::Array(routes.collect()));
+        self.add_extra(&mut rule, &mut problems);
+        if problems.0.is_empty() {
+            Ok(Value::Object(rule))
+        } else {
+            Err(problems.0)
+        }
+    }
+
+    fn severity(&self, problems: &mut Problems) -> Option<Value> {
+        let tiers: Vec<&TierRow> = self.tiers.iter().filter(|tier| !tier.is_blank()).collect();
+        if self.severity_mode != SeverityMode::Tiered && !tiers.is_empty() {
+            problems.add(
+                "/severity",
+                "Tiers apply only when severity is set by tiers: choose that, or remove them.",
+            );
+        }
+        match self.severity_mode {
+            SeverityMode::Default => None,
+            SeverityMode::FromEvent => Some(json!("from_event")),
+            SeverityMode::Fixed => Some(json!(self.severity_level)),
+            SeverityMode::Tiered => {
+                let tiers = tiers.iter().enumerate();
+                let tiers: Vec<_> = tiers
+                    .map(|(index, tier)| tier.json(index, problems))
+                    .collect();
+                Some(json!({"default": self.severity_level, "tiers": tiers}))
+            }
+        }
+    }
+
+    /// The other members, which must not set what a section sets.
+    fn add_extra(&self, rule: &mut Map<String, Value>, problems: &mut Problems) {
+        if self.extra.trim().is_empty() {
+            return;
+        }
+        match serde_json::from_str(&self.extra) {
+            Ok(Value::Object(members)) => {
+                for (name, value) in members {
+                    if EDITED.contains(&name.as_str()) {
+                        problems.add(
+                            format!("/{name}"),
+                            "is set in its own section, not in the other settings",
+                        );
+                    } else {
+                        rule.insert(name, value);
+                    }
+                }
+            }
+            Ok(_) => problems.add("", "the other settings must be a JSON object"),
+            Err(error) => problems.add("", format!("the other settings are not JSON: {error}")),
+        }
+    }
+}
+
+impl Watch {
+    /// The trigger and the condition, if any.
+    fn json(&self, problems: &mut Problems) -> (Option<Value>, Option<Value>) {
+        match self {
+            Self::Form(form) => (Some(form.trigger()), form.condition(problems)),
+            Self::Json(json) => json.json(problems),
+        }
+    }
+}
+
+impl WatchJson {
+    fn json(&self, problems: &mut Problems) -> (Option<Value>, Option<Value>) {
+        let trigger = if self.trigger.trim().is_empty() {
+            problems.add("/trigger", "required");
+            None
+        } else {
+            problems.json(&self.trigger, "/trigger")
+        };
+        let condition = if self.condition.trim().is_empty() {
+            None
+        } else {
+            problems.json(&self.condition, "/where")
+        };
+        (trigger, condition)
+    }
+}
+
+impl WatchForm {
+    fn trigger(&self) -> Value {
+        let mut trigger = Map::new();
+        trigger.insert("kind".to_owned(), json!("connector"));
+        match self.source.as_str() {
+            "" => {}
+            "any" => {
+                trigger.insert("sources".to_owned(), json!("any"));
+            }
+            id => {
+                trigger.insert("sources".to_owned(), json!({"ids": [id]}));
+            }
+        }
+        let kinds = split_list(&self.event_kinds);
+        if !kinds.is_empty() {
+            trigger.insert("event_kinds".to_owned(), json!(kinds));
+        }
+        Value::Object(trigger)
+    }
+
+    /// One row is the condition; more must all hold. Blank rows are left out.
+    fn condition(&self, problems: &mut Problems) -> Option<Value> {
+        let rows: Vec<&LeafRow> = self
+            .conditions
+            .iter()
+            .filter(|row| !row.is_blank())
+            .collect();
+        match rows.as_slice() {
+            [] => None,
+            [row] => Some(row.json("/where", problems)),
+            rows => {
+                let leaves = rows.iter().enumerate();
+                let leaves: Vec<_> = leaves
+                    .map(|(index, row)| row.json(&format!("/where/all/{index}"), problems))
+                    .collect();
+                Some(json!({ "all": leaves }))
+            }
+        }
+    }
+}
+
+impl LeafRow {
+    fn json(&self, pointer: &str, problems: &mut Problems) -> Value {
+        let mut leaf = Map::new();
+        leaf.insert("field".to_owned(), json!(self.field));
+        leaf.insert("op".to_owned(), json!(self.op));
+        match operand(&self.value) {
+            Ok(Some(value)) => {
+                leaf.insert("value".to_owned(), value);
+            }
+            Ok(None) => {}
+            Err(detail) => problems.add(format!("{pointer}/value"), detail),
+        }
+        Value::Object(leaf)
+    }
+}
+
+impl TierRow {
+    fn json(&self, index: usize, problems: &mut Problems) -> Value {
+        let pointer = format!("/severity/tiers/{index}/when");
+        let when = if self.when.trim().is_empty() {
+            self.leaf.json(&pointer, problems)
+        } else {
+            problems.json(&self.when, &pointer).unwrap_or(Value::Null)
+        };
+        json!({"when": when, "level": self.level})
+    }
+}
+
+impl FrequencyFields {
+    fn json(&self, problems: &mut Problems) -> Option<Value> {
+        let mut frequency = Map::new();
+        put(&mut frequency, "mode", &self.mode);
+        put(&mut frequency, "window", &self.window);
+        if !self.group_by.is_empty() {
+            frequency.insert("group_by".to_owned(), json!(self.group_by));
+        }
+        if !self.max_fires.is_empty() {
+            match self.max_fires.trim().parse::<u32>() {
+                Ok(fires) => {
+                    frequency.insert("max_fires".to_owned(), json!(fires));
+                }
+                Err(_) => problems.add("/frequency/max_fires", "expected a whole number of fires"),
+            }
+        }
+        put(&mut frequency, "max_age", &self.max_age);
+        put(&mut frequency, "clear_after", &self.clear_after);
+        put(&mut frequency, "clear_ratio", &self.clear_ratio);
+        (!frequency.is_empty()).then_some(Value::Object(frequency))
+    }
+}
+
+impl RouteRow {
+    fn json(&self, index: usize, problems: &mut Problems) -> Value {
+        let mut route = Map::new();
+        put(&mut route, "destination", &self.destination);
+        put(&mut route, "min_severity", &self.min_severity);
+        if !self.delivery.is_empty() {
+            route.insert("delivery".to_owned(), json!({"mode": self.delivery}));
+        }
+        put(&mut route, "quiet", &self.quiet);
+        put(&mut route, "silent_below", &self.silent_below);
+        let pointer = |member: &str| format!("/routes/{index}/{member}");
+        if let Some(flag) = problems.flag(&self.notify_clear, pointer("notify_clear")) {
+            route.insert("notify_clear".to_owned(), flag);
+        }
+        let mut mention = Map::new();
+        let roles: Vec<&str> = self
+            .mention_roles
+            .iter()
+            .map(|role| role.trim())
+            .filter(|role| !role.is_empty())
+            .collect();
+        if !roles.is_empty() {
+            mention.insert("roles".to_owned(), json!(roles));
+        }
+        let users = split_list(&self.mention_users);
+        if !users.is_empty() {
+            mention.insert("users".to_owned(), json!(users));
+        }
+        put(&mut mention, "min_severity", &self.mention_min);
+        if !mention.is_empty() {
+            route.insert("mention".to_owned(), Value::Object(mention));
+        }
+        let mut format = Map::new();
+        put(&mut format, "style", &self.style);
+        let fields = split_list(&self.fields);
+        if !fields.is_empty() {
+            format.insert("fields".to_owned(), json!(fields));
+        }
+        if let Some(flag) = problems.flag(&self.include_event, pointer("format/include_event")) {
+            format.insert("include_event".to_owned(), flag);
+        }
+        if !format.is_empty() {
+            route.insert("format".to_owned(), Value::Object(format));
+        }
+        Value::Object(route)
+    }
+}
+
+// --- Reading the posted form -------------------------------------------------------------------
+
+/// The posted fields by name, every value of each. Each field is taken once; any left over is
+/// unknown and the form does not read, as on every page form.
+struct Fields(BTreeMap<String, Vec<String>>);
+
+impl Fields {
+    fn read(body: &[u8]) -> Self {
+        let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, value) in url::form_urlencoded::parse(body) {
+            fields
+                .entry(name.into_owned())
+                .or_default()
+                .push(value.into_owned());
+        }
+        Self(fields)
+    }
+
+    /// The value of `name`, empty when it was not sent; sent twice, the form does not read.
+    fn one(&mut self, name: &str) -> Result<String, Stop> {
+        match self.0.remove(name).map(<[String; 1]>::try_from) {
+            None => Ok(String::new()),
+            Some(Ok([value])) => Ok(value),
+            Some(Err(_)) => Err(unreadable_form()),
+        }
+    }
+
+    /// A checkbox: ticked when sent.
+    fn ticked(&mut self, name: &str) -> Result<bool, Stop> {
+        Ok(!self.one(name)?.is_empty())
+    }
+
+    fn many(&mut self, name: &str) -> Vec<String> {
+        self.0.remove(name).unwrap_or_default()
+    }
+
+    /// The rows named `<name>.<index>.<member>`, in index order, each read by `row` from its
+    /// prefix. An index of `max` or more is a form that does not read.
+    fn rows<T>(
+        &mut self,
+        name: &str,
+        max: usize,
+        mut row: impl FnMut(&mut Self, &str) -> Result<T, Stop>,
+    ) -> Result<Vec<T>, Stop> {
+        let prefix = format!("{name}.");
+        let mut indices = BTreeSet::new();
+        for key in self.0.keys() {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let (index, _) = rest.split_once('.').ok_or_else(unreadable_form)?;
+            let index: usize = index.parse().map_err(|_| unreadable_form())?;
+            if index >= max {
+                return Err(unreadable_form());
+            }
+            indices.insert(index);
+        }
+        indices
+            .into_iter()
+            .map(|index| row(self, &format!("{prefix}{index}.")))
+            .collect()
+    }
+
+    fn finish(self) -> Result<(), Stop> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(unreadable_form())
+        }
+    }
+}
+
+impl LeafRow {
+    fn read(fields: &mut Fields, at: &str) -> Result<Self, Stop> {
+        Ok(Self {
+            field: fields.one(&format!("{at}field"))?,
+            op: fields.one(&format!("{at}op"))?,
+            value: fields.one(&format!("{at}value"))?,
+        })
+    }
+}
+
+impl TierRow {
+    fn read(fields: &mut Fields, at: &str) -> Result<Self, Stop> {
+        Ok(Self {
+            leaf: LeafRow::read(fields, at)?,
+            when: fields.one(&format!("{at}when"))?,
+            level: fields.one(&format!("{at}level"))?,
+        })
+    }
+}
+
+impl RouteRow {
+    fn read(fields: &mut Fields, at: &str) -> Result<Self, Stop> {
+        let mut one = |member: &str| fields.one(&format!("{at}{member}"));
+        Ok(Self {
+            destination: one("destination")?,
+            delivery: one("delivery")?,
+            min_severity: one("min_severity")?,
+            quiet: one("quiet")?,
+            silent_below: one("silent_below")?,
+            notify_clear: one("notify_clear")?,
+            mention_users: one("mention_users")?,
+            mention_min: one("mention_min")?,
+            style: one("style")?,
+            fields: one("fields")?,
+            include_event: one("include_event")?,
+            mention_roles: fields.many(&format!("{at}mention_roles")),
+        })
+    }
+}
+
+/// A posted editor form.
+struct Posted {
+    draft: Draft,
+    action: Action,
+    /// The new Discord webhook's URL. It holds the webhook's token, so it is read for "+ new"
+    /// and never shown again.
+    new_destination_url: String,
+}
+
+impl Posted {
+    fn read(body: &[u8]) -> Result<Self, Stop> {
+        let mut fields = Fields::read(body);
+        let action = Action::parse(&fields.one("action")?).ok_or_else(unreadable_form)?;
+        let watch = match fields.one("tw_mode")?.as_str() {
+            "form" => Watch::Form(WatchForm {
+                source: fields.one("source")?,
+                event_kinds: fields.one("event_kinds")?,
+                conditions: fields.rows("cond", MAX_LEAVES, LeafRow::read)?,
+            }),
+            "json" => Watch::Json(WatchJson {
+                trigger: fields.one("trigger_json")?,
+                condition: fields.one("where_json")?,
+            }),
+            _ => return Err(unreadable_form()),
+        };
+        let severity_mode =
+            SeverityMode::parse(&fields.one("severity_mode")?).ok_or_else(unreadable_form)?;
+        let draft = Draft {
+            name: fields.one("name")?,
+            enabled: fields.ticked("enabled")?,
+            watch,
+            severity_mode,
+            severity_level: fields.one("severity_level")?,
+            tiers: fields.rows("tier", MAX_TIERS, TierRow::read)?,
+            frequency: FrequencyFields {
+                mode: fields.one("freq_mode")?,
+                window: fields.one("freq_window")?,
+                group_by: fields.many("freq_group_by"),
+                max_fires: fields.one("freq_max_fires")?,
+                max_age: fields.one("freq_max_age")?,
+                clear_after: fields.one("freq_clear_after")?,
+                clear_ratio: fields.one("freq_clear_ratio")?,
+            },
+            routes: fields.rows("route", MAX_ROUTES, RouteRow::read)?,
+            extra: fields.one("extra")?,
+            new_destination: fields.one("new_dest_name")?,
+        };
+        let new_destination_url = fields.one("new_dest_url")?;
+        fields.finish()?;
+        Ok(Self {
+            draft,
+            action,
+            new_destination_url,
+        })
+    }
+}
+
+// --- The page ----------------------------------------------------------------------------------
+
+/// The draft with what the last action found.
+struct View {
+    draft: Draft,
+    notice: Option<Notice>,
+    errors: Vec<FieldError>,
+    /// The rule's summary when the API's check passed.
+    valid: Option<String>,
+}
+
+impl View {
+    const fn of(draft: Draft) -> Self {
+        Self {
+            draft,
+            notice: None,
+            errors: Vec::new(),
+            valid: None,
+        }
+    }
+
+    fn problems(&mut self, errors: Vec<FieldError>) {
+        let count = errors.len();
+        self.notice = Some(Notice::error(format!(
+            "The rule has {count} problem{}: see the marked sections.",
+            if count == 1 { "" } else { "s" }
+        )));
+        self.errors = errors;
+    }
+
+    /// Applies a button that changes the form only. A row that is not there, or a button the
+    /// section does not show, is a form that does not read.
+    fn edit(&mut self, action: Action) -> Result<(), Stop> {
+        let draft = &mut self.draft;
+        let full = |what: &str, max: usize| {
+            Some(Notice::error(format!("A rule has at most {max} {what}.")))
+        };
+        match (action, &mut draft.watch) {
+            (Action::AddCondition, Watch::Form(form)) if form.conditions.len() < MAX_LEAVES => {
+                form.conditions.push(LeafRow::default());
+            }
+            (Action::AddCondition, Watch::Form(_)) => self.notice = full("conditions", MAX_LEAVES),
+            (Action::RemoveCondition(index), Watch::Form(form))
+                if index < form.conditions.len() =>
+            {
+                form.conditions.remove(index);
+            }
+            (Action::AddTier, _) if draft.tiers.len() < MAX_TIERS => draft.tiers.push(TierRow {
+                level: Severity::Info.as_str().to_owned(),
+                ..TierRow::default()
+            }),
+            (Action::AddTier, _) => self.notice = full("severity tiers", MAX_TIERS),
+            (Action::RemoveTier(index), _) if index < draft.tiers.len() => {
+                draft.tiers.remove(index);
+            }
+            (Action::AddRoute, _) if draft.routes.len() < MAX_ROUTES => {
+                draft.routes.push(RouteRow::default());
+            }
+            (Action::AddRoute, _) => self.notice = full("routes", MAX_ROUTES),
+            (Action::RemoveRoute(index), _) if index < draft.routes.len() => {
+                draft.routes.remove(index);
+            }
+            (Action::ToJson, Watch::Form(form)) => {
+                let mut problems = Problems::default();
+                let condition = form.condition(&mut problems);
+                if problems.0.is_empty() {
+                    draft.watch = Watch::Json(WatchJson {
+                        trigger: pretty(&form.trigger()),
+                        condition: condition.as_ref().map(pretty).unwrap_or_default(),
+                    });
+                } else {
+                    self.problems(problems.0);
+                }
+            }
+            (Action::ToForm, Watch::Json(json)) => {
+                let mut problems = Problems::default();
+                let (trigger, condition) = json.json(&mut problems);
+                let form = trigger.and_then(|trigger| WatchForm::of(&trigger, condition.as_ref()));
+                match form {
+                    _ if !problems.0.is_empty() => self.problems(problems.0),
+                    Some(form) => draft.watch = Watch::Form(form),
+                    None => {
+                        self.notice = Some(Notice::error(
+                            "This trigger and condition do not fit the form, which shows a \
+                             connector trigger of one source or every source, and conditions \
+                             that must all hold. Keep editing them as JSON.",
+                        ));
+                    }
+                }
+            }
+            _ => return Err(unreadable_form()),
+        }
+        Ok(())
+    }
+}
+
+/// A destination a route can pick.
+struct DestinationChoice {
+    id: String,
+    name: String,
+    class: DestinationClass,
+    auto_route: bool,
+    /// The role ids routes to it may mention.
+    roles: Vec<String>,
+}
+
+/// The tenant's destinations and connector sources, for the selects.
+struct Refs {
+    destinations: Vec<DestinationChoice>,
+    sources: Vec<SourceChoice>,
+}
+
+impl Refs {
+    async fn load<S: WebStore>(ctx: &AppCtx<S>, tenant: TenantId) -> Result<Self, Stop> {
+        let (destinations, sources) =
+            tokio::try_join!(ctx.store.destinations(tenant), ctx.store.sources(tenant))
+                .map_err(store_failure)?;
+        Ok(Self {
+            destinations: destinations
+                .into_iter()
+                .map(|destination| DestinationChoice {
+                    id: destination.id.to_string(),
+                    name: destination.name.to_string(),
+                    class: destination.class,
+                    auto_route: destination.auto_route,
+                    roles: destination
+                        .mentions
+                        .roles()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                })
+                .collect(),
+            sources: sources
+                .into_iter()
+                .map(|source| SourceChoice {
+                    id: source.id.to_string(),
+                    name: source.name.to_string(),
+                })
+                .collect(),
+        })
+    }
+
+    /// A new rule's routes: the `auto_route` destinations, or else the only Human one.
+    fn prefill(&self) -> Vec<RouteRow> {
+        let auto: Vec<RouteRow> = self
+            .destinations
+            .iter()
+            .filter(|destination| destination.auto_route)
+            .take(MAX_ROUTES)
+            .map(|destination| RouteRow::to(destination.id.clone()))
+            .collect();
+        if !auto.is_empty() {
+            return auto;
+        }
+        let mut human = self
+            .destinations
+            .iter()
+            .filter(|destination| destination.class == DestinationClass::Human);
+        match (human.next(), human.next()) {
+            (Some(only), None) => vec![RouteRow::to(only.id.clone())],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// An option of a select, or a checkbox.
+struct Choice {
+    value: String,
+    label: String,
+    selected: bool,
+}
+
+/// `options` as choices with `current` selected. A current value that is not an option is
+/// added, so the form keeps it and the check can say what is wrong with it.
+fn choices<'a>(
+    options: impl IntoIterator<Item = (&'a str, &'a str)>,
+    current: &str,
+) -> Vec<Choice> {
+    let mut choices: Vec<Choice> = options
+        .into_iter()
+        .map(|(value, label)| Choice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            selected: value == current,
+        })
+        .collect();
+    if !current.is_empty() && !choices.iter().any(|choice| choice.selected) {
+        choices.push(Choice {
+            value: current.to_owned(),
+            label: current.to_owned(),
+            selected: true,
+        });
+    }
+    choices
+}
+
+/// One route row as the template shows it.
+struct RouteView<'a> {
+    index: usize,
+    route: &'a RouteRow,
+    destinations: Vec<Choice>,
+    /// The roles the chosen destination allows, and any the route names besides.
+    roles: Vec<Choice>,
+    errors: Vec<&'a FieldError>,
+}
+
+#[derive(Template)]
+#[template(path = "rule_edit.html")]
+struct EditorPage {
+    csrf: String,
+    heading: &'static str,
+    /// Where the form posts: this page.
+    post_to: String,
+    draft: Draft,
+    refs: Refs,
+    notice: Option<Notice>,
+    errors: Vec<FieldError>,
+    valid: Option<String>,
+    trigger_kind: Option<TriggerKind>,
+}
+
+impl EditorPage {
+    fn can_add_condition(&self) -> bool {
+        matches!(&self.draft.watch, Watch::Form(form) if form.conditions.len() < MAX_LEAVES)
+    }
+
+    fn can_add_tier(&self) -> bool {
+        self.draft.tiers.len() < MAX_TIERS
+    }
+
+    fn can_add_route(&self) -> bool {
+        self.draft.routes.len() < MAX_ROUTES
+    }
+
+    /// The errors at `pointer` itself.
+    fn errors_at(&self, pointer: &str) -> Vec<&FieldError> {
+        self.errors
+            .iter()
+            .filter(|error| error.pointer == pointer)
+            .collect()
+    }
+
+    /// The errors at `pointer` or inside it.
+    fn errors_in(&self, pointer: &str) -> Vec<&FieldError> {
+        let inside = format!("{pointer}/");
+        self.errors
+            .iter()
+            .filter(|error| error.pointer == pointer || error.pointer.starts_with(&inside))
+            .collect()
+    }
+
+    fn routes(&self) -> Vec<RouteView<'_>> {
+        self.draft
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| {
+                let chosen = self
+                    .refs
+                    .destinations
+                    .iter()
+                    .find(|destination| destination.id == route.destination);
+                let labels: Vec<(String, String)> = self
+                    .refs
+                    .destinations
+                    .iter()
+                    .map(|destination| {
+                        let class = match destination.class {
+                            DestinationClass::Human => "people",
+                            DestinationClass::Machine => "programs",
+                        };
+                        (
+                            destination.id.clone(),
+                            format!("{} (for {class})", destination.name),
+                        )
+                    })
+                    .collect();
+                let options = std::iter::once(("", "Choose a destination")).chain(
+                    labels
+                        .iter()
+                        .map(|(id, label)| (id.as_str(), label.as_str())),
+                );
+                // The route's roles first, in its order, so the form submits them as they are.
+                let allowed = chosen
+                    .map(|destination| destination.roles.as_slice())
+                    .unwrap_or_default();
+                let mut roles: Vec<Choice> = route
+                    .mention_roles
+                    .iter()
+                    .map(|role| Choice {
+                        value: role.clone(),
+                        label: if allowed.contains(role) {
+                            role.clone()
+                        } else {
+                            format!("{role} (not allowed by this destination)")
+                        },
+                        selected: true,
+                    })
+                    .collect();
+                roles.extend(
+                    allowed
+                        .iter()
+                        .filter(|role| !route.mention_roles.contains(role))
+                        .map(|role| Choice {
+                            value: role.clone(),
+                            label: role.clone(),
+                            selected: false,
+                        }),
+                );
+                RouteView {
+                    index,
+                    route,
+                    destinations: choices(options, &route.destination),
+                    roles,
+                    errors: self.errors_in(&format!("/routes/{index}")),
+                }
+            })
+            .collect()
+    }
+
+    fn sources(&self) -> Vec<Choice> {
+        let Watch::Form(form) = &self.draft.watch else {
+            return Vec::new();
+        };
+        let fixed = [("", "Choose a source"), ("any", "Every source")];
+        let sources = self
+            .refs
+            .sources
+            .iter()
+            .map(|source| (source.id.as_str(), source.name.as_str()));
+        choices(fixed.into_iter().chain(sources), &form.source)
+    }
+
+    fn severity_modes(&self) -> Vec<Choice> {
+        SeverityMode::ALL
+            .into_iter()
+            .map(|(mode, value, label)| Choice {
+                value: value.to_owned(),
+                label: label.to_owned(),
+                selected: mode == self.draft.severity_mode,
+            })
+            .collect()
+    }
+
+    /// The levels, after an unset option labelled `unset` unless that is empty.
+    fn levels(&self, current: &str, unset: &str) -> Vec<Choice> {
+        let unset = (!unset.is_empty()).then_some(("", unset));
+        let levels = Severity::ALL.map(|level| (level.as_str(), level.as_str()));
+        choices(unset.into_iter().chain(levels), current)
+    }
+
+    fn deliveries(&self, current: &str) -> Vec<Choice> {
+        let options = [
+            ("", "Immediate (default)"),
+            ("immediate", "Immediate"),
+            ("digest", "In the destination's digest"),
+        ];
+        choices(options, current)
+    }
+
+    fn quiet_options(&self, current: &str) -> Vec<Choice> {
+        let options = [
+            (
+                "",
+                "Default: the destination's quiet hours, none for programs",
+            ),
+            ("inherit", "The destination's quiet hours"),
+            ("ignore", "Ignore quiet hours"),
+            ("skip", "Skip during quiet hours"),
+            ("digest", "Digest during quiet hours"),
+            ("silent", "Send silently during quiet hours"),
+        ];
+        choices(options, current)
+    }
+
+    fn yes_no(&self, current: &str, unset: &str) -> Vec<Choice> {
+        choices([("", unset), ("true", "Yes"), ("false", "No")], current)
+    }
+
+    fn styles(&self, current: &str) -> Vec<Choice> {
+        let options = [
+            ("", "The destination's default"),
+            ("compact", "Compact"),
+            ("detailed", "Detailed"),
+        ];
+        choices(options, current)
+    }
+
+    fn frequency_modes(&self) -> Vec<Choice> {
+        let options = [
+            ("", "Every time (default)"),
+            ("every_time", "Every time"),
+            ("once", "Once, then pause the rule"),
+            ("cooldown", "At most once per window"),
+        ];
+        choices(options, &self.draft.frequency.mode)
+    }
+
+    /// The keys the form groups by, in its order so it submits them as they are, then the
+    /// other keys the trigger's cooldowns can group by.
+    fn group_keys(&self) -> Vec<Choice> {
+        let selected = &self.draft.frequency.group_by;
+        let ticked = selected.iter().map(|name| Choice {
+            value: name.clone(),
+            label: name.clone(),
+            selected: true,
+        });
+        let others = self
+            .trigger_kind
+            .map(TriggerKind::group_keys)
+            .unwrap_or_default()
+            .iter()
+            .map(|key| key.as_str())
+            .filter(|name| !selected.iter().any(|ticked| ticked == name))
+            .map(|name| Choice {
+                value: name.to_owned(),
+                label: name.to_owned(),
+                selected: false,
+            });
+        ticked.chain(others).collect()
+    }
+
+    /// Whether the detector settings are shown: for a detector trigger, or when set.
+    fn detector(&self) -> bool {
+        let frequency = &self.draft.frequency;
+        self.trigger_kind.is_some_and(TriggerKind::is_detector)
+            || !frequency.clear_after.is_empty()
+            || !frequency.clear_ratio.is_empty()
+    }
+}
+
+/// The trigger kind the draft names, if it reads.
+fn trigger_kind(watch: &Watch) -> Option<TriggerKind> {
+    match watch {
+        Watch::Form(_) => Some(TriggerKind::Connector),
+        Watch::Json(json) => {
+            let trigger: Value = serde_json::from_str(&json.trigger).ok()?;
+            serde_json::from_value(trigger.get("kind")?.clone()).ok()
+        }
+    }
+}
+
+/// Which rule the editor saves.
+#[derive(Clone, Copy)]
+enum Target {
+    New,
+    Existing(RuleId),
+}
+
+impl Target {
+    fn page(self) -> String {
+        match self {
+            Self::New => "/rules/new".to_owned(),
+            Self::Existing(id) => format!("/rules/{id}/edit"),
+        }
+    }
+}
+
+async fn render<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    csrf: String,
+    target: Target,
+    view: View,
+) -> PageReply {
+    let refs = Refs::load(ctx, tenant).await?;
+    let template = EditorPage {
+        csrf,
+        heading: match target {
+            Target::New => "New rule",
+            Target::Existing(_) => "Edit rule",
+        },
+        post_to: target.page(),
+        trigger_kind: trigger_kind(&view.draft.watch),
+        draft: view.draft,
+        refs,
+        notice: view.notice,
+        errors: view.errors,
+        valid: view.valid,
+    };
+    Ok(page(StatusCode::OK, &template))
+}
+
+// --- Handlers ----------------------------------------------------------------------------------
+
+fn not_found() -> Stop {
+    Stop::from(about_blank(StatusCode::NOT_FOUND, None))
+}
+
+/// The rule id in a path; one that does not parse names nothing, so it is 404.
+fn rule_id(text: &str) -> Result<RuleId, Stop> {
+    text.parse().map_err(|_| not_found())
+}
+
+/// The tenant's rule `id`, or 404.
+async fn stored_rule<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    id: RuleId,
+) -> Result<StoredRule, Stop> {
+    ctx.store
+        .rule(tenant, id)
+        .await
+        .map_err(store_failure)?
+        .ok_or_else(not_found)
+}
+
+/// The draft of a stored rule's current version.
+fn draft_of(rule: &StoredRule) -> Result<Draft, Stop> {
+    serde_json::to_value(&rule.current.body)
+        .map(|body| Draft::of(&body))
+        .map_err(|error| failed(&error))
+}
+
+/// The query of `GET /rules/new`: a preset, and the connector source it watches.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewQuery {
+    preset: Option<String>,
+    source: Option<String>,
+}
+
+/// `GET /rules/new`: a blank rule or a preset, its routes pre-filled.
+async fn new_rule<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    query: Result<Query<NewQuery>, QueryRejection>,
+) -> PageReply {
+    let csrf = page_csrf(&principal)?;
+    let Query(query) = query.map_err(|_| Stop::from(about_blank(StatusCode::BAD_REQUEST, None)))?;
+    let blank = json!({"schema": "polyzing.rule/v1", "name": "", "trigger": {"kind": "connector"}});
+    let (rule, notice) = match query.preset.as_deref().map(Preset::from_id) {
+        None => (blank, None),
+        Some(None) => return Err(not_found()),
+        Some(Some(preset)) => match query.source.as_deref().map(str::parse::<SourceId>) {
+            Some(Err(_)) => (
+                blank,
+                Some(Notice::error(
+                    "That source id is not valid: pick a source on the rules page.",
+                )),
+            ),
+            source => match preset.rule_json(source.and_then(Result::ok)) {
+                Ok(rule) => (rule, None),
+                Err(PresetError::SourceRequired) => (
+                    blank,
+                    Some(Notice::error(
+                        "This preset watches a connector source: pick one on the rules page.",
+                    )),
+                ),
+            },
+        },
+    };
+    let tenant = principal.tenant();
+    let mut view = View::of(Draft::of(&rule));
+    if rule.get("routes").is_none() {
+        view.draft.routes = Refs::load(&ctx, tenant).await?.prefill();
+    }
+    view.notice = notice;
+    render(&ctx, tenant, csrf, Target::New, view).await
+}
+
+/// `GET /rules/{id}/edit`.
+async fn edit_rule<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> PageReply {
+    let csrf = page_csrf(&principal)?;
+    let tenant = principal.tenant();
+    let rule = stored_rule(&ctx, tenant, rule_id(&id)?).await?;
+    let view = View::of(draft_of(&rule)?);
+    render(&ctx, tenant, csrf, Target::Existing(rule.id), view).await
+}
+
+/// `POST /rules/new`.
+async fn post_new<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> PageReply {
+    submit(&ctx, &principal, &headers, Target::New, body).await
+}
+
+/// `POST /rules/{id}/edit`.
+async fn post_edit<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> PageReply {
+    let rule = stored_rule(&ctx, principal.tenant(), rule_id(&id)?).await?;
+    submit(&ctx, &principal, &headers, Target::Existing(rule.id), body).await
+}
+
+/// Applies the button pressed on a posted editor and answers with the editor again.
+async fn submit<S: WebStore>(
+    ctx: &AppCtx<S>,
+    principal: &Principal,
+    headers: &HeaderMap,
+    target: Target,
+    body: Result<Bytes, BytesRejection>,
+) -> PageReply {
+    let csrf = page_csrf(principal)?;
+    let tenant = principal.tenant();
+    let body = body.map_err(|rejection| Stop::from(rejection.into_response()))?;
+    let Posted {
+        draft,
+        action,
+        new_destination_url,
+    } = Posted::read(&body)?;
+    let mut view = View::of(draft);
+    match action {
+        Action::Refresh => {}
+        Action::Validate => validate(ctx, headers, &mut view).await?,
+        Action::Save => {
+            if let Some(saved) = save(ctx, headers, target, &mut view).await? {
+                return show_saved(ctx, tenant, csrf, saved).await;
+            }
+        }
+        Action::NewDestination => {
+            add_destination(ctx, headers, &mut view, &new_destination_url).await?;
+        }
+        edit => view.edit(edit)?,
+    }
+    render(ctx, tenant, csrf, target, view).await
+}
+
+/// The live check: the API's validator on the rule the form describes.
+async fn validate<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    view: &mut View,
+) -> Result<(), Stop> {
+    let rule = match view.draft.rule() {
+        Ok(rule) => rule,
+        Err(errors) => {
+            view.problems(errors);
+            return Ok(());
+        }
+    };
+    let answer = call_api(ctx, headers, Method::POST, "/v1/rules/validate", &rule).await?;
+    if answer.status.is_success() {
+        view.valid = Some(text(answer.body.get("summary")));
+        Ok(())
+    } else {
+        answer.refused(view, "The rule was not checked")
+    }
+}
+
+/// Saves the rule through the API; the saved rule and its activation, or `None` when the API
+/// refused it, which `view` then shows.
+async fn save<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    target: Target,
+    view: &mut View,
+) -> Result<Option<(RuleId, Applied)>, Stop> {
+    let rule = match view.draft.rule() {
+        Ok(rule) => rule,
+        Err(errors) => {
+            view.problems(errors);
+            return Ok(None);
+        }
+    };
+    let (method, uri) = match target {
+        Target::New => (Method::POST, "/v1/rules".to_owned()),
+        Target::Existing(id) => (Method::PUT, format!("/v1/rules/{id}")),
+    };
+    let answer = call_api(ctx, headers, method, &uri, &rule).await?;
+    if !answer.status.is_success() {
+        answer.refused(view, "The rule was not saved")?;
+        return Ok(None);
+    }
+    let id = answer
+        .body
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| failed(&"a saved rule's answer has no id"))?;
+    Ok(Some((id, applied(&answer.body))))
+}
+
+/// The editor of a rule just saved, read back from the store, at its own address.
+async fn show_saved<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    csrf: String,
+    (id, applied): (RuleId, Applied),
+) -> PageReply {
+    let rule = stored_rule(ctx, tenant, id).await?;
+    let mut view = View::of(draft_of(&rule)?);
+    view.notice = Some(applied.notice(format!("Saved {}.", rule.current.body.name)));
+    let target = Target::Existing(id);
+    let mut response = render(ctx, tenant, csrf, target, view).await?;
+    if let Ok(address) = HeaderValue::from_str(&target.page()) {
+        response.headers_mut().insert(HX_PUSH_URL, address);
+    }
+    Ok(response)
+}
+
+/// How far a save got, from the activation fields the API answered with.
+fn applied(answer: &Value) -> Applied {
+    let revision = |name: &str| match answer.get(name) {
+        Some(Value::Null) | None => "none".to_owned(),
+        Some(value) => value.to_string(),
+    };
+    match answer.get("activation").and_then(Value::as_str) {
+        Some("active") => Applied::Active,
+        Some("pending") => Applied::Pending {
+            saved: revision("saved_revision"),
+            active: revision("active_revision"),
+        },
+        _ => Applied::Unavailable,
+    }
+}
+
+/// "+ new": a Discord webhook made through the destinations API, and a route to it.
+async fn add_destination<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    view: &mut View,
+    url: &str,
+) -> Result<(), Stop> {
+    let name = view.draft.new_destination.trim().to_owned();
+    if name.is_empty() || url.trim().is_empty() {
+        view.notice = Some(Notice::error(
+            "To add a Discord webhook, give it a name and paste its URL.",
+        ));
+        return Ok(());
+    }
+    if view.draft.routes.len() >= MAX_ROUTES {
+        view.notice = Some(Notice::error(format!(
+            "A rule has at most {MAX_ROUTES} routes: remove one first."
+        )));
+        return Ok(());
+    }
+    let destination =
+        json!({"kind": "discord_webhook", "name": name, "config": {"url": url.trim()}});
+    let answer = call_api(ctx, headers, Method::POST, "/v1/destinations", &destination).await?;
+    if !answer.status.is_success() {
+        let mut details: Vec<String> = answer
+            .errors()
+            .into_iter()
+            .map(|error| format!("{} {}", error.pointer, error.detail))
+            .collect();
+        if details.is_empty() {
+            details.push(answer.detail());
+        }
+        view.notice = Some(Notice::error(format!(
+            "The Discord webhook was not added: {}",
+            details.join("; ")
+        )));
+        return answer.internal();
+    }
+    let id = text(answer.body.get("id"));
+    view.draft.routes.push(RouteRow::to(id));
+    view.draft.new_destination.clear();
+    view.notice = Some(Notice::ok(format!(
+        "Added the Discord webhook {name} and a route to it. Save the rule to keep the route."
+    )));
+    Ok(())
+}
+
+// --- The API, in process -----------------------------------------------------------------------
+
+/// What an API handler answered.
+struct ApiAnswer {
+    status: StatusCode,
+    /// The JSON body; `Null` when empty.
+    body: Value,
+}
+
+impl ApiAnswer {
+    /// The `/validation` errors, with their pointers.
+    fn errors(&self) -> Vec<FieldError> {
+        self.body
+            .get("errors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|error| FieldError {
+                pointer: text(error.get("pointer")),
+                detail: text(error.get("detail")),
+            })
+            .collect()
+    }
+
+    /// The problem's detail, else its title.
+    fn detail(&self) -> String {
+        let detail = text(self.body.get("detail"));
+        if detail.is_empty() {
+            text(self.body.get("title"))
+        } else {
+            detail
+        }
+    }
+
+    /// A failure inside the API is the page's failure too; everything else the person can read
+    /// and act on, so the page shows it.
+    fn internal(&self) -> Result<(), Stop> {
+        if self.status == StatusCode::INTERNAL_SERVER_ERROR {
+            Err(Stop::from(about_blank(self.status, None)))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Shows a refusal on `view`: the pointers in their sections, else the problem's detail.
+    fn refused(&self, view: &mut View, what: &str) -> Result<(), Stop> {
+        self.internal()?;
+        let errors = self.errors();
+        if errors.is_empty() {
+            view.notice = Some(Notice::error(format!("{what}: {}", self.detail())));
+        } else {
+            view.problems(errors);
+        }
+        Ok(())
+    }
+}
+
+/// 500 for a failure the person cannot fix; the cause is logged, never shown.
+fn failed(error: &dyn std::fmt::Display) -> Stop {
+    tracing::error!(%error, "rule editor: a request failed");
+    Stop::from(about_blank(StatusCode::INTERNAL_SERVER_ERROR, None))
+}
+
+/// Calls the rules and destinations API in process as the page request's own principal: its
+/// session cookie, CSRF token and origin headers go along, so the API checks them as its own.
+async fn call_api<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    method: Method,
+    uri: &str,
+    body: &Value,
+) -> Result<ApiAnswer, Stop> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(CONTENT_TYPE, "application/json");
+    for name in [
+        COOKIE,
+        HOST,
+        ORIGIN,
+        SEC_FETCH_SITE,
+        HeaderName::from_static(CSRF_HEADER),
+    ] {
+        for value in headers.get_all(&name) {
+            request = request.header(&name, value);
+        }
+    }
+    let request = request
+        .body(Body::from(body.to_string()))
+        .map_err(|error| failed(&error))?;
+    let api = crate::api::rules::routes::<S>()
+        .merge(crate::api::destinations::routes::<S>())
+        .with_state(ctx.clone());
+    let response = match api.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), API_ANSWER_LIMIT)
+        .await
+        .map_err(|error| failed(&error))?;
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(|error| failed(&error))?
+    };
+    Ok(ApiAnswer { status, body })
 }

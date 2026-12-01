@@ -1,0 +1,32 @@
+{#- The frequency section of the rule editor (U21d), included by rule_edit.html. The detector
+    settings show only for detector triggers, or when set. -#}
+<fieldset>
+  <legend>Frequency</legend>
+  <label for="rule-freq-mode">Fires</label>
+  <select id="rule-freq-mode" name="freq_mode">
+    {%- for choice in self.frequency_modes() %}
+      <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+  </select>
+  <label for="rule-freq-window">Cooldown window, such as 10m (1s to 7d)</label>
+  <input id="rule-freq-window" name="freq_window" value="{{ draft.frequency.window }}">
+  <fieldset>
+    <legend>One cooldown for each</legend>
+    {%- for key in self.group_keys() %}
+    <label><input type="checkbox" name="freq_group_by" value="{{ key.value }}"{% if key.selected %} checked{% endif %}> {{ key.label }}</label>
+    {%- endfor %}
+  </fieldset>
+  <label for="rule-freq-max-fires">Pause the rule after this many fires; empty is no limit</label>
+  <input id="rule-freq-max-fires" name="freq_max_fires" inputmode="numeric" value="{{ draft.frequency.max_fires }}">
+  <label for="rule-freq-max-age">Leave out events older than this, such as 2m; empty is the trigger's default</label>
+  <input id="rule-freq-max-age" name="freq_max_age" value="{{ draft.frequency.max_age }}">
+  {%- if self.detector() %}
+  <label for="rule-freq-clear-after">Detectors: re-arm after cleared for, such as 30s</label>
+  <input id="rule-freq-clear-after" name="freq_clear_after" value="{{ draft.frequency.clear_after }}">
+  <label for="rule-freq-clear-ratio">Detectors: cleared below this share of the threshold, such as 0.8</label>
+  <input id="rule-freq-clear-ratio" name="freq_clear_ratio" value="{{ draft.frequency.clear_ratio }}">
+  {%- endif %}
+  {%- for error in self.errors_in("/frequency") %}
+  <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
+  {%- endfor %}
+</fieldset>
