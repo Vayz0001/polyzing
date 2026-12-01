@@ -1652,7 +1652,6 @@ async fn a_malformed_rotate_secret_is_invalid_and_only_the_overlap_conflicts() -
 }
 
 #[tokio::test]
-#[ignore = "needs U08c requeue pin"]
 async fn a_replay_pins_the_generation_current_at_the_replay() -> TestResult {
     let h = harness().await?;
     let id = id_of(&h.create("Hooks").await?)?;
