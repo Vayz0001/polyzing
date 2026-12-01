@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::destination::DestinationClass;
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, delivery_id};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{
@@ -21,6 +22,8 @@ use polyzing_store::alerts::{
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{DeliveryRecord, NewDelivery};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
+use serde::Deserialize as _;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::batch::TxError;
@@ -162,10 +165,11 @@ fn insert_bound_deliveries(
     record_flood_assignments(tx, tenant, transition.at, deliveries)
 }
 
-/// Records each row route policy assigned as an immediate delivery to a Human destination of
-/// the tenant (`AlertStore::recent_flood_assignments`), whatever the outbox made of it, and
-/// deletes the records that have left the flood window by `at`, the batch time. A destination
-/// deleted since routing has no class and records nothing: its rows are skipped.
+/// Records each row route policy assigned as an immediate delivery to a destination it routed
+/// as Human (`AlertStore::recent_flood_assignments`), whatever the outbox made of it, and
+/// deletes the records that have left the flood window by `at`, the batch time. The class is
+/// the one the engine routed with, read from the row's render spec, never the destination's
+/// current class, which a saved but not yet activated change may already have moved.
 fn record_flood_assignments(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -175,15 +179,14 @@ fn record_flood_assignments(
     let mut immediate = deliveries
         .iter()
         .filter(|row| matches!(row.decision.outcome, RouteOutcome::Pending(_)))
+        .filter(|row| routed_class(&row.render_spec) == Some(DestinationClass::Human))
         .peekable();
     if immediate.peek().is_none() {
         return Ok(());
     }
     let mut insert = tx.prepare_cached(
         "INSERT INTO flood_assignments (delivery_id, tenant_id, destination_id, at)
-         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
-             SELECT 1 FROM destinations
-             WHERE tenant_id = ?2 AND id = ?3 AND class = 'human')",
+         VALUES (?1, ?2, ?3, ?4)",
     )?;
     for row in immediate {
         insert.execute(params![
@@ -196,6 +199,14 @@ fn record_flood_assignments(
     tx.prepare_cached("DELETE FROM flood_assignments WHERE at <= ?1")?
         .execute([at.saturating_sub(FLOOD_WINDOW).as_millis()])?;
     Ok(())
+}
+
+/// The class a delivery row was routed for: the `class` tag of the `RenderSpec` the engine
+/// resolved with the class it routed with. The store keeps the rest of the spec opaque; a spec
+/// without the tag names no class, so its row is never counted.
+fn routed_class(spec: &Value) -> Option<DestinationClass> {
+    spec.get("class")
+        .and_then(|class| DestinationClass::deserialize(class).ok())
 }
 
 fn insert_transition_row(
@@ -734,6 +745,8 @@ mod tests {
     use polyzing_core::destination::DestinationKind;
     use polyzing_core::entitlements::Limits;
     use polyzing_core::event::alert::alert_id;
+    use polyzing_core::render::format::RenderSpec;
+    use polyzing_core::rules::catalog::TriggerKind;
     use polyzing_core::rules::policy::{DigestCause, RouteDecision};
     use polyzing_store::alerts::{AlertOrigin, AlertStore, FloodAssignment};
     use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
@@ -816,7 +829,8 @@ mod tests {
                 at,
                 Severity::Info,
             );
-            let rows = deliveries(&fired, to, at);
+            let humans: Vec<DestinationId> = to.iter().map(|(id, _)| *id).collect();
+            let rows = routed(deliveries(&fired, to, at), &humans);
             BatchItem::Alert(new_alert(self.tenant, &key, fired, AlertOrigin::Rule, rows))
         }
 
@@ -827,6 +841,25 @@ mod tests {
                 at,
             }
         }
+    }
+
+    /// `rows` with the render spec the engine resolves for the class it routed each with:
+    /// Human for a destination in `humans`, Machine for any other.
+    fn routed(rows: Vec<NewDelivery>, humans: &[DestinationId]) -> Vec<NewDelivery> {
+        rows.into_iter()
+            .map(|row| {
+                let class = if humans.contains(&row.destination) {
+                    DestinationClass::Human
+                } else {
+                    DestinationClass::Machine
+                };
+                let spec = RenderSpec::resolve(TriggerKind::Connector, class, None, None);
+                NewDelivery {
+                    render_spec: serde_json::to_value(spec).unwrap(),
+                    ..row
+                }
+            })
+            .collect()
     }
 
     fn after(offset: Duration) -> UtcMillis {
@@ -855,7 +888,7 @@ mod tests {
             (human, digested(window, DigestCause::Route)),
             (machine, PUSH),
         ];
-        let rows = deliveries(&fired, &to, T0);
+        let rows = routed(deliveries(&fired, &to, T0), &[human]);
         f.commit(vec![BatchItem::Alert(new_alert(
             f.tenant,
             &key,
@@ -877,7 +910,10 @@ mod tests {
             later,
             Severity::Info,
         );
-        let rows = deliveries(&update, &[(human, PUSH), (machine, PUSH)], later);
+        let rows = routed(
+            deliveries(&update, &[(human, PUSH), (machine, PUSH)], later),
+            &[human],
+        );
         let human_row = rows.first().unwrap().id;
         f.commit(vec![BatchItem::Transition(new_transition(
             f.tenant, update, rows,
@@ -919,14 +955,9 @@ mod tests {
         let other = f
             .destination(DestinationKind::DiscordWebhook, "other")
             .await;
-        let gone = f.destination(DestinationKind::DiscordWebhook, "gone").await;
-        f.store
-            .delete_destination(f.tenant, gone, T0)
-            .await
-            .unwrap();
         let second = after(Duration::from_secs(1));
         let mut items: Vec<BatchItem> = (0..FLOOD_LIMIT + 5)
-            .map(|_| f.alert(T0, &[(human, PUSH), (gone, PUSH)]))
+            .map(|_| f.alert(T0, &[(human, PUSH)]))
             .collect();
         items.extend((0..3).map(|_| f.alert(second, &[(other, PUSH)])));
         f.commit(items).await;

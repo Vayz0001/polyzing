@@ -9,7 +9,7 @@ use std::task::{Context, Waker};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_core::destination::DestinationKind;
+use polyzing_core::destination::{DestinationClass, DestinationKind};
 use polyzing_core::entitlements::{ConfigEntitlements, Limits};
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, alert_id, transition_id};
 use polyzing_core::event::connector::{ConnectorEventIn, ItemOutcome};
@@ -2803,15 +2803,38 @@ async fn with_every_web_read_connection_busy_a_restart_still_clears_open_detecto
 /// A Human destination and an every-time connector rule that routes only to it, activated.
 #[cfg(test)]
 async fn human_only(world: &World, running: &Running) -> (RuleId, DestinationId) {
-    let human = world
-        .destination(DestinationKind::DiscordWebhook, "discord")
-        .await;
-    let routes = json!([{"destination": human.to_string()}]);
+    only_to(world, running, DestinationKind::DiscordWebhook).await
+}
+
+/// A destination of `kind` in its default class and an every-time connector rule that routes
+/// only to it, activated.
+#[cfg(test)]
+async fn only_to(
+    world: &World,
+    running: &Running,
+    kind: DestinationKind,
+) -> (RuleId, DestinationId) {
+    let destination = world.destination(kind, "only").await;
+    let routes = json!([{"destination": destination.to_string()}]);
     let (rule, revision) = world
         .rule(connector_rule(world.source, every_time(), routes))
         .await;
     running.activate(world.tenant, revision).await;
-    (rule, human)
+    (rule, destination)
+}
+
+/// Saves `class` for `destination` without asking the engine to activate it.
+#[cfg(test)]
+async fn save_class(world: &World, destination: DestinationId, class: DestinationClass) {
+    let patch = DestinationPatch {
+        class: Some(class),
+        ..DestinationPatch::default()
+    };
+    world
+        .store
+        .update_destination(world.tenant, destination, &patch, world.now())
+        .await
+        .unwrap();
 }
 
 /// Whether the Human row of the alert `rule` fired on connector event `id` went to a flood
@@ -2903,5 +2926,37 @@ async fn a_flood_acknowledgement_after_a_restart_restores_nothing_again() {
     .unwrap();
     assert!(!last_flood_digested(&world, &running, rule, half).await);
     assert!(last_flood_digested(&world, &running, rule, 1).await);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_flood_window_restores_sends_routed_as_human_though_saved_as_machine_at_commit() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, human) = human_only(&world, &running).await;
+    // Saved, not activated: the engine still routes as Human and counts every send.
+    save_class(&world, human, DestinationClass::Machine).await;
+    assert!(!last_flood_digested(&world, &running, rule, FLOOD_LIMIT).await);
+    save_class(&world, human, DestinationClass::Human).await;
+    running.stop().await;
+
+    let running = world.start();
+    assert!(last_flood_digested(&world, &running, rule, 1).await);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_flood_window_leaves_out_sends_routed_as_machine_though_saved_as_human_at_commit() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, machine) = only_to(&world, &running, DestinationKind::Webhook).await;
+    // Saved, not activated: the engine still routes as Machine, which the guard never counts.
+    save_class(&world, machine, DestinationClass::Human).await;
+    assert!(!last_flood_digested(&world, &running, rule, FLOOD_LIMIT).await);
+    running.stop().await;
+
+    // The restart activates the Human class; the Machine sends before it never counted.
+    let running = world.start();
+    assert!(!last_flood_digested(&world, &running, rule, 1).await);
     running.stop().await;
 }
