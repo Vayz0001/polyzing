@@ -596,6 +596,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_lock_is_kept_while_the_writer_may_run_and_released_once_it_stopped() {
+        use crate::lock::LockError;
+
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let kept = InstanceLock::acquire(dir.path()).unwrap();
+        release(kept, false);
+        assert!(matches!(
+            InstanceLock::acquire(dir.path()),
+            Err(LockError::Held { .. })
+        ));
+        let other = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let released = InstanceLock::acquire(other.path()).unwrap();
+        release(released, true);
+        drop(InstanceLock::acquire(other.path()).unwrap());
+    }
+
+    #[test]
     fn a_fatal_storage_error_while_starting_asks_for_a_restart_too() {
         let fatal = RunError::Start(StartError::Store(StoreError::Fatal("disk full".into())));
         assert_eq!(fatal.exit_code(), RunError::RESTART_EXIT_CODE);

@@ -504,6 +504,50 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_that_cannot_close_in_time_is_reported_still_running() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let (manual, clock) = clock();
+        let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&clock))
+            .await
+            .unwrap();
+        // A job that holds the writer until the test lets it go, so closing cannot finish.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = oneshot::channel();
+        let writer = store.writer().clone();
+        let job = tokio::spawn(async move {
+            writer
+                .run(
+                    polyzing_store_sqlite::writer::WriteLane::Control,
+                    move |_, _| -> Result<(), StoreError> {
+                        let _told = started_tx.send(());
+                        let _released = held.recv();
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        timeout(HANG, started).await.unwrap().unwrap();
+        let supervisor = Supervisor::new();
+        let closing = store.clone();
+        let mut stopping =
+            tokio::spawn(async move { supervisor.stop(None, Some(&closing), &clock).await });
+        // Past the deadline the close gets CLOSE_GRACE more; advance well beyond both.
+        let stopped = loop {
+            manual.advance(Duration::from_millis(500));
+            if let Ok(stopped) = timeout(Duration::from_millis(20), &mut stopping).await {
+                break stopped.unwrap();
+            }
+        };
+        assert!(!stopped.writer_stopped, "{stopped:?}");
+        assert!(
+            matches!(stopped.outcome, Err(RunError::ShutdownTimedOut)),
+            "{stopped:?}"
+        );
+        release.send(()).unwrap();
+        timeout(HANG, job).await.unwrap().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_task_ending_while_running_is_the_failure_and_a_fatal_error_wins() {
         let (_, clock) = clock();

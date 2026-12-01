@@ -160,19 +160,23 @@ fn load(path: &Path) -> Result<MasterKey, KeyError> {
 /// Makes a new key and writes it to `data_dir/keys/master.key`, mode 0600, on a fresh data
 /// directory only: next to an existing database a new key could open none of its secrets.
 fn create(data_dir: &Path) -> Result<MasterKey, KeyError> {
-    let database = data_dir.join(DATABASE_FILE);
-    match std::fs::symlink_metadata(&database) {
-        Ok(_) => {
-            return Err(KeyError::Missing {
-                path: master_key_path(data_dir),
-            });
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(KeyError::Io {
-                path: database,
-                source,
-            });
+    // A database file, or the WAL or shared-memory file one leaves, means data a new key
+    // could not open.
+    for suffix in ["", "-wal", "-shm"] {
+        let database = data_dir.join(format!("{DATABASE_FILE}{suffix}"));
+        match std::fs::symlink_metadata(&database) {
+            Ok(_) => {
+                return Err(KeyError::Missing {
+                    path: master_key_path(data_dir),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(KeyError::Io {
+                    path: database,
+                    source,
+                });
+            }
         }
     }
     let dir = data_dir.join(KEYS_DIR);
@@ -338,6 +342,23 @@ mod tests {
             Err(KeyError::Missing { .. })
         ));
         assert!(!master_key_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_leftover_wal_or_shm_file_also_counts_as_a_database() {
+        for leftover in ["polyzing.db-wal", "polyzing.db-shm"] {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join(leftover), b"").unwrap();
+            let error = load_or_create(dir.path()).unwrap_err();
+            assert!(
+                matches!(error, KeyError::Missing { .. }),
+                "{leftover}: {error:?}"
+            );
+            assert!(!master_key_path(dir.path()).exists());
+        }
+        let fresh = TempDir::new().unwrap();
+        std::fs::write(fresh.path().join("polyzing.db-journal-ish"), b"").unwrap();
+        assert_eq!(load_or_create(fresh.path()).unwrap().1, KeyOrigin::Created);
     }
 
     #[test]

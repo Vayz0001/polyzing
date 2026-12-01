@@ -280,12 +280,20 @@ impl<T> StallGuard<T> {
         })
     }
 
-    /// Passes a ready write through and resets the stall; times a pending one.
-    fn guard<R>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<R>>) -> Poll<io::Result<R>> {
-        if poll.is_ready() {
-            self.stalled = None;
-            self.activity = self.clock.now();
-            return poll;
+    /// Passes a finished write through, resetting the stall when it moved bytes; times a
+    /// pending one. Only bytes count as activity: hyper flushes on every dispatcher pass, and a
+    /// flush or an empty write that moved nothing must not keep a connection alive.
+    fn wrote(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(done) = poll {
+            if matches!(done, Ok(written) if written > 0) {
+                self.stalled = None;
+                self.activity = self.clock.now();
+            }
+            return Poll::Ready(done);
         }
         let Self { clock, stalled, .. } = self;
         let timer = stalled
@@ -302,11 +310,19 @@ impl<T> StallGuard<T> {
         }
     }
 
-    /// Passes a ready read through; times a pending one from the last activity either way.
-    fn idle(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<()>>) -> Poll<io::Result<()>> {
+    /// Passes a finished read through, counting it as activity when it `moved` bytes; times a
+    /// pending one from the last bytes moved either way.
+    fn idle(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<()>>,
+        moved: bool,
+    ) -> Poll<io::Result<()>> {
         if poll.is_ready() {
-            self.idle = None;
-            self.activity = self.clock.now();
+            if moved {
+                self.idle = None;
+                self.activity = self.clock.now();
+            }
             return poll;
         }
         let deadline = self.activity.saturating_add(IDLE_LIMIT);
@@ -339,8 +355,10 @@ impl<T: AsyncRead + Unpin> AsyncRead for StallGuard<T> {
         if let Some(error) = this.closed(cx) {
             return Poll::Ready(Err(error));
         }
+        let before = buf.filled().len();
         let poll = Pin::new(&mut this.io).poll_read(cx, buf);
-        this.idle(cx, poll)
+        let moved = buf.filled().len() > before;
+        this.idle(cx, poll, moved)
     }
 }
 
@@ -355,7 +373,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallGuard<T> {
             return Poll::Ready(Err(error));
         }
         let poll = Pin::new(&mut this.io).poll_write(cx, buf);
-        this.guard(cx, poll)
+        this.wrote(cx, poll)
     }
 
     fn poll_write_vectored(
@@ -368,7 +386,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallGuard<T> {
             return Poll::Ready(Err(error));
         }
         let poll = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-        this.guard(cx, poll)
+        this.wrote(cx, poll)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -380,15 +398,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallGuard<T> {
         if let Some(error) = this.closed(cx) {
             return Poll::Ready(Err(error));
         }
-        let poll = Pin::new(&mut this.io).poll_flush(cx);
-        this.guard(cx, poll)
+        // A flush moves no bytes of its own: no activity, and no stall timer of its own.
+        Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Closing still shuts the socket down; it only must not wait.
         let this = self.get_mut();
-        let poll = Pin::new(&mut this.io).poll_shutdown(cx);
-        this.guard(cx, poll)
+        Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
 
@@ -398,6 +415,7 @@ mod tests {
     use polyzing_core::clock::UtcMillis;
     use polyzing_testkit::clock::ManualClock;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
 
     use super::*;
 
@@ -514,6 +532,170 @@ mod tests {
         assert_eq!(
             guard.read(&mut buf).await.unwrap_err().kind(),
             io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flush_or_an_empty_read_moves_no_deadline() {
+        let (mut guard, _peer, clock, _close) = closable();
+        guard.write_all(&[0; BUFFER]).await.unwrap();
+        assert!(guard.write(&[1]).now_or_never().is_none());
+        clock.advance(WRITE_STALL - Duration::from_millis(1));
+        // hyper flushes on every pass; a flush that wrote nothing is no progress.
+        guard.flush().await.unwrap();
+        assert!(guard.write(&[1]).now_or_never().is_none());
+        clock.advance(Duration::from_millis(1));
+        let write = tokio::time::timeout(Duration::from_secs(5), guard.write(&[1])).await;
+        assert_eq!(
+            write
+                .expect("the write never timed out")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        let (mut guard, _peer, clock, _close) = closable();
+        let mut buf = [0; 8];
+        assert!(guard.read(&mut buf).now_or_never().is_none());
+        clock.advance(IDLE_LIMIT - Duration::from_millis(1));
+        guard.flush().await.unwrap();
+        assert!(guard.read(&mut buf).now_or_never().is_none());
+        clock.advance(Duration::from_millis(1));
+        let read = tokio::time::timeout(Duration::from_secs(5), guard.read(&mut buf)).await;
+        assert_eq!(
+            read.expect("the read never timed out").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    /// A real axum and hyper server on loopback over guarded sockets, on `clock`: `/` answers
+    /// at once, `/stream` sends a keepalive every 15 s for ever.
+    async fn hyper_server(clock: &Arc<dyn Clock>, closing: &StopSignal) -> SocketAddr {
+        let stream_clock = Arc::clone(clock);
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/stream",
+                axum::routing::get(move || {
+                    let clock = Arc::clone(&stream_clock);
+                    async move {
+                        let keepalives = futures_util::stream::unfold(clock, |clock| async move {
+                            let next = clock.now().saturating_add(Duration::from_secs(15));
+                            clock.sleep_until(next).await;
+                            Some((
+                                Ok::<_, io::Error>(axum::body::Bytes::from_static(b":\n")),
+                                clock,
+                            ))
+                        });
+                        axum::body::Body::from_stream(keepalives)
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener = StallGuarded {
+            inner: listener,
+            clock: Arc::clone(clock),
+            closing: closing.clone(),
+        }
+        .tap_io(|_| {});
+        drop(tokio::spawn(
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .into_future(),
+        ));
+        addr
+    }
+
+    /// A `ManualClock` whose sleeps wake every second to look again, as `SystemClock`'s
+    /// re-check every 10 s: each wake runs hyper's dispatcher, which flushes on every pass.
+    #[derive(Clone, Debug)]
+    struct Chunked(ManualClock);
+
+    impl Clock for Chunked {
+        fn now(&self) -> UtcMillis {
+            self.0.now()
+        }
+
+        fn sleep_until(&self, deadline: UtcMillis) -> Sleep {
+            let clock = self.0.clone();
+            Box::pin(async move {
+                loop {
+                    let now = clock.now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let next = now.saturating_add(Duration::from_secs(1));
+                    clock.sleep_until(next.min(deadline)).await;
+                }
+            })
+        }
+
+        fn interval(&self, period: Duration) -> polyzing_core::clock::Interval {
+            polyzing_core::clock::Interval::new(Arc::new(self.clone()), period)
+        }
+    }
+
+    /// What a client socket shows within a short real wait: bytes, its end, or nothing yet.
+    async fn peek(socket: &mut TcpStream) -> Option<usize> {
+        let mut buf = [0; 4_096];
+        match tokio::time::timeout(Duration::from_millis(30), socket.read(&mut buf)).await {
+            Ok(Ok(n)) => Some(n),
+            Ok(Err(_)) => Some(0),
+            Err(_) => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn through_hyper_stuck_and_idle_connections_close_but_a_live_stream_stays() {
+        let clock = ManualClock::new(UtcMillis::UNIX_EPOCH);
+        let chunked: Arc<dyn Clock> = Arc::new(Chunked(clock.clone()));
+        let (_close, closing) = stop_signal();
+        let addr = hyper_server(&chunked, &closing).await;
+        let mut partial = TcpStream::connect(addr).await.unwrap();
+        partial
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+            .await
+            .unwrap();
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(peek(&mut idle).await.is_some_and(|n| n > 0), "no answer");
+        let mut live = TcpStream::connect(addr).await.unwrap();
+        live.write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            peek(&mut live).await.is_some_and(|n| n > 0),
+            "no stream head"
+        );
+        // One virtual second at a time, with a moment of real time for the server to run.
+        let mut partial_closed = None;
+        let mut idle_closed = None;
+        for second in 1..=45_u64 {
+            clock.advance(Duration::from_secs(1));
+            if partial_closed.is_none() && peek(&mut partial).await == Some(0) {
+                partial_closed = Some(second);
+            }
+            if idle_closed.is_none() && peek(&mut idle).await == Some(0) {
+                idle_closed = Some(second);
+            }
+            assert_ne!(
+                peek(&mut live).await,
+                Some(0),
+                "the live stream closed at {second} s"
+            );
+        }
+        assert!(
+            partial_closed.is_some_and(|at| (30..=31).contains(&at)),
+            "the partial head closed at {partial_closed:?} s"
+        );
+        assert!(
+            idle_closed.is_some_and(|at| (30..=31).contains(&at)),
+            "the idle keep-alive closed at {idle_closed:?} s"
         );
     }
 }
