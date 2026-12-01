@@ -307,9 +307,9 @@ pub enum SkipReason {
     /// The destination's `config_generation` changed since the row was committed (a new URL or
     /// channel); `/replay` can resend it.
     DestinationChanged {
-        /// The destination's generation when the row was skipped. A replay pins the newest
-        /// generation the store has seen for the destination, so an edit after the replay skips
-        /// the row again.
+        /// The destination's generation when the row was skipped. A replay pins the
+        /// destination's generation as it stands then, so an edit after the replay skips the row
+        /// again.
         current: u64,
     },
 }
@@ -687,10 +687,11 @@ pub trait DeliveryQueue: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send;
 
     /// Re-queues the destination's `skipped(destination_changed)` rows as due at `now` and
-    /// counts them (`POST /v1/destinations/{id}/replay`, U21c). Each is pinned to the newest
-    /// destination generation the store has seen (committed rows, skips, closes), so an edit
-    /// after the replay skips it again, and is queued at `now` (`ClaimedDelivery::queued_at`),
-    /// so `max_delivery_delay` counts from the replay. A deleted destination's rows stay skipped.
+    /// counts them (`POST /v1/destinations/{id}/replay`, U21c), only while the destination is
+    /// active. Each is pinned to the destination's current `config_generation`, read in the same
+    /// transaction, so an edit after the replay skips it again, and is queued at `now`
+    /// (`ClaimedDelivery::queued_at`), so `max_delivery_delay` counts from the replay. The rows
+    /// of a deleted, disabled or suspended destination stay skipped and count nothing.
     fn requeue_skipped(
         &self,
         tenant: TenantId,

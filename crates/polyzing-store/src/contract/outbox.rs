@@ -94,6 +94,30 @@ async fn destination<S: DestinationStore>(
     Ok(id)
 }
 
+/// Points the target's destination at new URL number `n`, which bumps its `config_generation`.
+async fn move_target<S: DestinationStore>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    n: u64,
+    now: UtcMillis,
+) -> Result<(), ContractFailure> {
+    let patch = DestinationPatch {
+        config: Some(SealedConfig {
+            sealed: format!("sealed:moved-{n}").into_bytes(),
+            target: format!("https://hooks.test/moved-{n}"),
+        }),
+        ..DestinationPatch::default()
+    };
+    suite.ok(
+        "update_destination",
+        store
+            .update_destination(target.tenant, target.destination, &patch, now)
+            .await,
+    )?;
+    Ok(())
+}
+
 /// Sets the status of the target's destination: off, or back on.
 async fn set_status<S: DestinationStore>(
     suite: &Suite,
@@ -585,8 +609,9 @@ fn body(suite: &Suite, row: &ClaimedDelivery) -> Result<Vec<u8>, ContractFailure
 /// `max_delivery_delay` counts from the replay; two-tenant isolation of every read. `mark_sent`
 /// authorizes no request to a destination edited or off since the commit; a refusal disables the
 /// destination once, with its outcome and a new revision; a webhook is disabled at 20 failures
-/// sent 24 h apart, by send time and in the order outcomes are recorded; and outcomes of requests
-/// authorized before a re-enable leave the new streak alone.
+/// sent 24 h apart, by send time and in the order outcomes are recorded; outcomes of requests
+/// authorized before a re-enable leave the new streak alone; and a replay pins the destination's
+/// current generation, and requeues only while it is on.
 ///
 /// # Errors
 ///
@@ -996,13 +1021,16 @@ where
         &usage_of(&suite, &store, b, UsageMetric::DeliveriesFailed).await?,
     )?;
 
-    suite.case("a replay pins the newest destination generation, so a later edit skips again");
+    suite.case("a replay pins the destination's generation, so a later edit skips again");
+    let tp = new_target(&suite, &store, &ta).await?;
+    let dp = tp.destination;
     let token = ClaimToken::new(at(700));
-    let x6 = fire(&suite, &store, &ta, PUSH, at(700), at(700)).await?;
+    let x6 = fire(&suite, &store, &tp, PUSH, at(700), at(700)).await?;
     suite.ok(
         "claim",
-        store.claim(a, d, &token, at(700), LEASE, max).await,
+        store.claim(a, dp, &token, at(700), LEASE, max).await,
     )?;
+    move_target(&suite, &store, &tp, 8, at(701)).await?;
     lease_outcome(
         &suite,
         "skip",
@@ -1019,20 +1047,21 @@ where
     )?;
     let requeued = suite.ok(
         "requeue_skipped",
-        store.requeue_skipped(b, d, at(702)).await,
+        store.requeue_skipped(b, dp, at(702)).await,
     )?;
     suite.eq("another tenant's rows", &0, &requeued)?;
     let requeued = suite.ok(
         "requeue_skipped",
-        store.requeue_skipped(a, d, at(702)).await,
+        store.requeue_skipped(a, dp, at(702)).await,
     )?;
     suite.eq("requeued", &1, &requeued)?;
     let claimed = suite.ok(
         "claim",
-        store.claim(a, d, &token, at(702), LEASE, max).await,
+        store.claim(a, dp, &token, at(702), LEASE, max).await,
     )?;
     let generation = claimed.first().map(|row| row.destination_generation);
     suite.eq("generation after a replay", &Some(8), &generation)?;
+    move_target(&suite, &store, &tp, 9, at(703)).await?;
     lease_outcome(
         &suite,
         "skip after another edit",
@@ -1057,11 +1086,11 @@ where
     )?;
     suite.ok(
         "requeue_skipped",
-        store.requeue_skipped(a, d, at(704)).await,
+        store.requeue_skipped(a, dp, at(704)).await,
     )?;
     let claimed = suite.ok(
         "claim",
-        store.claim(a, d, &token, at(704), LEASE, max).await,
+        store.claim(a, dp, &token, at(704), LEASE, max).await,
     )?;
     let generation = claimed.first().map(|row| row.destination_generation);
     suite.eq("generation after the second replay", &Some(9), &generation)?;
@@ -1755,6 +1784,7 @@ where
 
     suite.case("a member committed for an older destination generation is skipped at close");
     let t5 = new_target(&suite, &store, &ta).await?;
+    move_target(&suite, &store, &t5, 8, at(99_000)).await?;
     let window = DigestWindow::closing(t5.destination, at(100_000));
     let old = fire_with(
         &suite,
@@ -2727,6 +2757,91 @@ where
         }),
         &streak_of(&suite, &store, &tv, failed_before.delivery, later).await?,
     )?;
+
+    suite.case("a replay pins the destination's current generation, and only while it is on");
+    let tq = new_target(&suite, &store, &ta).await?;
+    let start = at(300_000);
+    let moved_twice = fire(&suite, &store, &tq, PUSH, start, start).await?;
+    let token = ClaimToken::new(start);
+    suite.eq(
+        "the row",
+        &vec![moved_twice.delivery],
+        &claim_ids(&suite, &store, &tq, &token, start).await?,
+    )?;
+    move_target(&suite, &store, &tq, 1, start).await?;
+    lease_outcome(
+        &suite,
+        "mark_sent after an edit",
+        LeaseOutcome::Lost,
+        store
+            .mark_sent(a, moved_twice.delivery, &token, start)
+            .await,
+    )?;
+    move_target(&suite, &store, &tq, 2, start).await?;
+    let requeued = suite.ok(
+        "requeue_skipped",
+        store.requeue_skipped(a, tq.destination, start).await,
+    )?;
+    suite.eq("requeued after a second edit", &1, &requeued)?;
+    let token = ClaimToken::new(start);
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(a, tq.destination, &token, start, LEASE, max)
+            .await,
+    )?;
+    let pinned: Vec<_> = claimed
+        .iter()
+        .map(|row| (row.id, row.destination_generation))
+        .collect();
+    suite.eq(
+        "pinned to the current generation",
+        &vec![(moved_twice.delivery, GENERATION + 2)],
+        &pinned,
+    )?;
+    lease_outcome(
+        &suite,
+        "mark_sent of the replayed row",
+        LeaseOutcome::Applied,
+        store
+            .mark_sent(a, moved_twice.delivery, &token, start)
+            .await,
+    )?;
+    complete_all(&suite, &store, a, &[moved_twice.delivery], &token, start).await?;
+    let held = fire(&suite, &store, &tq, PUSH, start, start).await?;
+    let token = ClaimToken::new(start);
+    suite.eq(
+        "the next row",
+        &vec![held.delivery],
+        &claim_ids(&suite, &store, &tq, &token, start).await?,
+    )?;
+    move_target(&suite, &store, &tq, 3, start).await?;
+    lease_outcome(
+        &suite,
+        "mark_sent after a third edit",
+        LeaseOutcome::Lost,
+        store.mark_sent(a, held.delivery, &token, start).await,
+    )?;
+    set_status(&suite, &store, &tq, DestinationStatus::Disabled, start).await?;
+    let requeued = suite.ok(
+        "requeue_skipped",
+        store.requeue_skipped(a, tq.destination, start).await,
+    )?;
+    suite.eq("requeued while off", &0, &requeued)?;
+    let still = SkipReason::DestinationChanged {
+        current: GENERATION + 3,
+    };
+    suite.eq(
+        "the row stays skipped",
+        &Some((DeliveryStatus::Skipped(still), 0)),
+        &status(&suite, &store, a, &held, held.delivery).await?,
+    )?;
+    set_status(&suite, &store, &tq, DestinationStatus::Active, start).await?;
+    let requeued = suite.ok(
+        "requeue_skipped",
+        store.requeue_skipped(a, tq.destination, start).await,
+    )?;
+    suite.eq("requeued once back on", &1, &requeued)?;
 
     Ok(suite.passed())
 }

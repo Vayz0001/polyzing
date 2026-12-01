@@ -1200,12 +1200,10 @@ fn exclude(
 }
 
 /// Re-queues the destination's `skipped(destination_changed)` rows as due at `now`, pinned to
-/// the newest generation the store has seen for the destination: the largest one a row was
-/// committed with or an actor reported when it skipped one. U12's destinations table is not read
-/// here, so a destination edited again after its last commit and skip is sent at the older
-/// generation and skipped again at send, never sent to a config the replay did not cover.
-/// `max_delivery_delay` counts from `now` for them (`replayed_at`). A deleted destination's rows
-/// stay skipped.
+/// the destination's `config_generation` as it stands in this transaction, and only while the
+/// destination is active: a replay sends to the config it was asked for, and an edit after it
+/// skips the rows again at send. `max_delivery_delay` counts from `now` for them
+/// (`replayed_at`). The rows of a deleted, disabled or suspended destination stay skipped.
 fn requeue_skipped(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1217,10 +1215,11 @@ fn requeue_skipped(
             "UPDATE deliveries SET status = 'pending', next_attempt_at = ?1, replayed_at = ?1,
                  reason = NULL, skipped_generation = NULL, notify = coalesce(notify, 'push'),
                  destination_generation = (
-                     SELECT max(max(destination_generation), coalesce(max(skipped_generation), 0))
-                     FROM deliveries WHERE tenant_id = ?2 AND destination_id = ?3)
+                     SELECT config_generation FROM destinations WHERE tenant_id = ?2 AND id = ?3)
              WHERE tenant_id = ?2 AND destination_id = ?3 AND status = 'skipped'
                AND reason = 'destination_changed'
+               AND EXISTS (SELECT 1 FROM destinations
+                           WHERE tenant_id = ?2 AND id = ?3 AND status = 'active')
                AND NOT EXISTS (SELECT 1 FROM deleted_destinations
                                WHERE tenant_id = ?2 AND destination_id = ?3)",
         )?

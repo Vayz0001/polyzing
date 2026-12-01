@@ -42,7 +42,7 @@ async fn the_outbox_suite_passes() {
     let report = contract::run_outbox(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "outbox",
-        cases: 28,
+        cases: 29,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -215,7 +215,7 @@ async fn an_idle_waiter_wakes_when_rows_become_due_without_a_new_seq() {
     let backend = SqliteBackend::default();
     let store = backend.open().await.unwrap();
     let tenant = store.ensure_default_tenant(T0).await.unwrap();
-    let destination = DestinationId::new(T0);
+    let destination = webhook_at(&store, tenant, GENERATION).await;
     let rule = RuleId::new(T0);
     let window = DigestWindow::closing(destination, at(100));
     let (pushed, digested_fact) = (fact(T0), fact(T0));
