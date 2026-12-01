@@ -148,8 +148,8 @@ impl RunningApp {
             tracing::info!("shutting down");
         }
         let stopped = supervisor.stop(failure, Some(&store), &clock).await;
-        drop(lock);
-        stopped
+        release(lock, stopped.writer_stopped);
+        stopped.outcome
     }
 }
 
@@ -175,12 +175,24 @@ pub async fn run_with(cfg: Config, deps: Deps) -> Result<RunningApp, StartError>
             lock,
         }),
         Err(error) => {
-            if let Err(stopping) = supervisor.stop(None, Some(&store), &clock).await {
+            let stopped = supervisor.stop(None, Some(&store), &clock).await;
+            if let Err(stopping) = &stopped.outcome {
                 tracing::error!(error = %stopping, "stopping after a failed start");
             }
-            drop(lock);
+            release(lock, stopped.writer_stopped);
             Err(error)
         }
+    }
+}
+
+/// Releases the instance lock once the writer has stopped. While it may still run, the lock is
+/// kept for the rest of the process's life, so no other process opens the database under it.
+fn release(lock: InstanceLock, writer_stopped: bool) {
+    if writer_stopped {
+        drop(lock);
+    } else {
+        tracing::error!(path = %lock.path().display(), "the writer may still run; the instance lock stays held until the process exits");
+        std::mem::forget(lock);
     }
 }
 
@@ -413,19 +425,31 @@ fn password_from_file(file: &Path) -> Result<PasswordHash, StartError> {
             reason,
         })
     };
-    let mut bytes = Zeroizing::new(Vec::new());
-    std::fs::File::open(file)
-        .and_then(|opened| {
-            opened
-                .take(MAX_PASSWORD_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
+    let unreadable = |source| {
+        StartError::Config(ConfigError::Unreadable {
+            variable: ADMIN_PASSWORD_FILE,
+            source,
         })
-        .map_err(|source| {
-            StartError::Config(ConfigError::Unreadable {
-                variable: ADMIN_PASSWORD_FILE,
-                source,
-            })
-        })?;
+    };
+    // Checked before the open, which would block on a FIFO. Symlinks are followed, as
+    // orchestrators mount secrets through them, and the mode is not checked, as Docker secrets
+    // are often world-readable inside the container.
+    let checked = std::fs::metadata(file).map_err(unreadable)?;
+    if !checked.is_file() {
+        return Err(invalid("not a regular file".to_owned()));
+    }
+    let opened = std::fs::File::open(file).map_err(unreadable)?;
+    let metadata = opened.metadata().map_err(unreadable)?;
+    if (metadata.dev(), metadata.ino()) != (checked.dev(), checked.ino()) {
+        return Err(invalid(
+            "the file was replaced while it was read".to_owned(),
+        ));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    opened
+        .take(MAX_PASSWORD_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PASSWORD_FILE_BYTES {
         return Err(invalid(format!(
             "the file is longer than {MAX_PASSWORD_FILE_BYTES} bytes"
@@ -552,15 +576,39 @@ impl RunError {
     /// The exit code that asks the supervisor (Docker or systemd) for a restart (A §14).
     pub const RESTART_EXIT_CODE: u8 = 75;
 
-    /// The process exit code: 75 after a fatal storage error, so the supervisor restarts it and
-    /// memory is rebuilt from the database; 1 otherwise.
+    /// The process exit code: 75 after a fatal storage error, while running or while starting,
+    /// so the supervisor restarts it and memory is rebuilt from the database; 1 otherwise.
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
-            Self::Fatal(_) => Self::RESTART_EXIT_CODE,
+            Self::Fatal(_) | Self::Start(StartError::Store(StoreError::Fatal(_))) => {
+                Self::RESTART_EXIT_CODE
+            }
             Self::Start(_) | Self::Task { .. } | Self::Panicked { .. } | Self::ShutdownTimedOut => {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fatal_storage_error_while_starting_asks_for_a_restart_too() {
+        let fatal = RunError::Start(StartError::Store(StoreError::Fatal("disk full".into())));
+        assert_eq!(fatal.exit_code(), RunError::RESTART_EXIT_CODE);
+        let backend = RunError::Start(StartError::Store(StoreError::Backend("busy".into())));
+        assert_eq!(backend.exit_code(), 1);
+        let held = RunError::Start(StartError::Io {
+            what: "the instance lock",
+            source: io::Error::from(io::ErrorKind::WouldBlock),
+        });
+        assert_eq!(held.exit_code(), 1);
+        assert_eq!(
+            RunError::Fatal(StoreError::Fatal("disk full".into())).exit_code(),
+            RunError::RESTART_EXIT_CODE
+        );
     }
 }

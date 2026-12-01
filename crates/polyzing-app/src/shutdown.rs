@@ -12,8 +12,10 @@
 //! 5. the web's last connections end: live streams close once the writer has.
 //!
 //! The whole sequence has [`SHUTDOWN_LIMIT`] on the app's clock. Past it every task still running
-//! is aborted and the result is `RunError::ShutdownTimedOut`. A fatal storage error seen at any
-//! point wins, so the process still exits with code 75.
+//! is aborted and the result is `RunError::ShutdownTimedOut`. The store is closed even then,
+//! within [`CLOSE_GRACE`] more: while its writer may run, the instance lock must stay held, and
+//! [`Stopped::writer_stopped`] tells the caller whether it may release it. A fatal storage error
+//! seen at any point wins, so the process still exits with code 75.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -32,6 +34,21 @@ use crate::start::{Component, ComponentName, TaskError};
 
 /// The longest a shutdown may take (A §2).
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long the store gets to close once [`SHUTDOWN_LIMIT`] has passed before it closed.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// How a shutdown ended.
+#[derive(Debug)]
+#[must_use]
+pub struct Stopped {
+    /// The failure that ended the run, the first error seen while stopping (a fatal one
+    /// first), or `RunError::ShutdownTimedOut`.
+    pub outcome: Result<(), RunError>,
+    /// Whether the writer thread has stopped. Until it has, another process must not open the
+    /// database, so the caller keeps the instance lock for the rest of the process's life.
+    pub writer_stopped: bool,
+}
 
 /// One task's end, as its watcher saw it.
 struct TaskEnd {
@@ -213,19 +230,15 @@ impl Supervisor {
     }
 
     /// Stops every component in the shutdown order, closing `store` after the components that
-    /// write and before the web's last connections, within [`SHUTDOWN_LIMIT`] on `clock`.
-    /// `failure` is what ended the run, if anything did.
-    ///
-    /// # Errors
-    ///
-    /// The failure, the first error seen while stopping (a fatal one first), or
-    /// [`RunError::ShutdownTimedOut`].
+    /// write and before the web's last connections, within [`SHUTDOWN_LIMIT`] on `clock`, and
+    /// the store within [`CLOSE_GRACE`] more when the limit passed first. `failure` is what
+    /// ended the run, if anything did.
     pub async fn stop(
         mut self,
         failure: Option<RunError>,
         store: Option<&SqliteStore>,
         clock: &Arc<dyn Clock>,
-    ) -> Result<(), RunError> {
+    ) -> Stopped {
         if let Some(failure) = failure {
             self.record(failure);
         }
@@ -235,23 +248,62 @@ impl Supervisor {
             .filter(|name| !matches!(name, ComponentName::Web | ComponentName::Engine))
             .collect();
         self.trigger(&[ComponentName::Web]);
-        let in_time = self.finish(&[ComponentName::Engine], &mut deadline).await
-            && self.finish(&others, &mut deadline).await
-            && self.close(store, &mut deadline).await
-            && self.finish(&[ComponentName::Web], &mut deadline).await;
-        if !in_time {
-            for started in self.started.values() {
-                for abort in &started.aborts {
-                    abort.abort();
+        let mut in_time = self.finish(&[ComponentName::Engine], &mut deadline).await
+            && self.finish(&others, &mut deadline).await;
+        // One close, never dropped half-way: a second call would find the writer taken and
+        // answer `Closed` while it may still run.
+        let closing = close(store);
+        tokio::pin!(closing);
+        let mut closed = None;
+        if in_time {
+            tokio::select! {
+                result = &mut closing => closed = Some(result),
+                () = deadline.as_mut() => in_time = false,
+            }
+        }
+        if closed.is_none() {
+            self.abort_all();
+            let mut grace = clock.sleep_until(clock.now().saturating_add(CLOSE_GRACE));
+            tokio::select! {
+                result = &mut closing => closed = Some(result),
+                () = grace.as_mut() => {
+                    tracing::error!("the writer did not close in time; the instance lock stays held until the process exits");
                 }
             }
+        }
+        let writer_stopped = match closed {
+            None => false,
+            Some(Ok(()) | Err(StoreError::Closed)) => true,
+            // Closing fails only after a fatal error stopped the writer.
+            Some(Err(error)) => {
+                self.record(RunError::Fatal(error));
+                true
+            }
+        };
+        if in_time {
+            in_time = self.finish(&[ComponentName::Web], &mut deadline).await;
+        }
+        if !in_time {
+            self.abort_all();
             tracing::error!(
                 limit_s = SHUTDOWN_LIMIT.as_secs(),
                 "shutdown took too long; tasks still running were aborted"
             );
             self.record(RunError::ShutdownTimedOut);
         }
-        self.error.map_or(Ok(()), Err)
+        Stopped {
+            outcome: self.error.map_or(Ok(()), Err),
+            writer_stopped,
+        }
+    }
+
+    /// Aborts every task still running.
+    fn abort_all(&self) {
+        for started in self.started.values() {
+            for abort in &started.aborts {
+                abort.abort();
+            }
+        }
     }
 
     /// Triggers the stop of `names`.
@@ -290,24 +342,13 @@ impl Supervisor {
             }
         }
     }
+}
 
-    /// Closes `store`: the writer commits its queued jobs and stops; false when `deadline`
-    /// came first.
-    async fn close(&mut self, store: Option<&SqliteStore>, deadline: &mut Sleep) -> bool {
-        let Some(store) = store else {
-            return true;
-        };
-        tokio::select! {
-            closed = store.close() => {
-                match closed {
-                    Ok(()) | Err(StoreError::Closed) => {}
-                    // Closing fails only after a fatal error stopped the writer.
-                    Err(error) => self.record(RunError::Fatal(error)),
-                }
-                true
-            }
-            () = deadline.as_mut() => false,
-        }
+/// Closes `store`, if any: the writer commits its queued jobs and stops.
+async fn close(store: Option<&SqliteStore>) -> Result<(), StoreError> {
+    match store {
+        Some(store) => store.close().await,
+        None => Ok(()),
     }
 }
 
@@ -390,7 +431,8 @@ mod tests {
         let stopped = timeout(HANG, supervisor.stop(None, None, &clock))
             .await
             .unwrap();
-        stopped.unwrap();
+        stopped.outcome.unwrap();
+        assert!(stopped.writer_stopped);
         let log = log.lock().unwrap().clone();
         assert_eq!(log, ["web", "engine", "delivery"]);
     }
@@ -419,8 +461,46 @@ mod tests {
         }
         let stopped = timeout(HANG, stopping).await.unwrap().unwrap();
         assert!(
-            matches!(stopped, Err(RunError::ShutdownTimedOut)),
+            matches!(stopped.outcome, Err(RunError::ShutdownTimedOut)),
             "{stopped:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_store_is_closed_even_when_the_deadline_comes_first() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let (manual, clock) = clock();
+        let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&clock))
+            .await
+            .unwrap();
+        let mut supervisor = Supervisor::new();
+        let (mut stuck, stop) = Component::new(ComponentName::Engine);
+        let (asked_tx, asked) = oneshot::channel();
+        stuck.tasks.push(Task {
+            name: "stuck",
+            handle: tokio::spawn(async move {
+                stop.stopped().await;
+                let _told = asked_tx.send(());
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        });
+        drop(supervisor.watch(stuck));
+        let closing = store.clone();
+        let stopping =
+            tokio::spawn(async move { supervisor.stop(None, Some(&closing), &clock).await });
+        timeout(HANG, asked).await.unwrap().unwrap();
+        // The deadline was set before the engine was asked; this passes it.
+        manual.advance(SHUTDOWN_LIMIT);
+        let stopped = timeout(HANG, stopping).await.unwrap().unwrap();
+        assert!(
+            matches!(stopped.outcome, Err(RunError::ShutdownTimedOut)),
+            "{stopped:?}"
+        );
+        assert!(stopped.writer_stopped);
+        assert!(
+            matches!(store.close().await, Err(StoreError::Closed)),
+            "the writer was left running"
         );
     }
 
@@ -466,7 +546,7 @@ mod tests {
         let stopped = timeout(HANG, supervisor.stop(failure, None, &clock))
             .await
             .unwrap();
-        let error = stopped.unwrap_err();
+        let error = stopped.outcome.unwrap_err();
         assert!(matches!(error, RunError::Fatal(_)), "{error:?}");
         assert_eq!(error.exit_code(), RunError::RESTART_EXIT_CODE);
     }
@@ -507,6 +587,7 @@ mod tests {
         timeout(HANG, supervisor.stop(None, None, &clock))
             .await
             .unwrap()
+            .outcome
             .unwrap();
     }
 }

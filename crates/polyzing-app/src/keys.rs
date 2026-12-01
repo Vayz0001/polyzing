@@ -5,8 +5,10 @@
 //! in `keys/` (mode 0700), synced and renamed into place, so a crash leaves either no key or a
 //! whole one. A key file that other users may read, that is not a regular file or that does not
 //! hold exactly 32 bytes is refused, never replaced: replacing it would make every sealed
-//! destination secret and API key unusable. Callers hold the instance lock, so no other process
-//! creates a key meanwhile. Neither the key nor a subkey is ever logged.
+//! destination secret and API key unusable. For the same reason a key is created only on a fresh
+//! data directory; a missing key next to an existing database is refused. Callers hold the
+//! instance lock, so no other process creates a key meanwhile. Neither the key nor a subkey is
+//! ever logged.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 use polyzing_core::crypto::{CryptoError, MasterKey};
 use zeroize::Zeroizing;
 
+use crate::config::core::DATABASE_FILE;
 use crate::start::SubKeys;
 
 /// The keys directory in the data directory.
@@ -53,6 +56,13 @@ pub enum KeyError {
         /// The error.
         #[source]
         source: io::Error,
+    },
+    /// The key file is missing but the data directory already holds a database, whose sealed
+    /// secrets and API keys only that key opens.
+    #[error("{} is missing but the data directory holds a database; restore the key from its backup (a new key would make every stored secret and API key unusable)", path.display())]
+    Missing {
+        /// The missing file.
+        path: PathBuf,
     },
     /// Not a regular file, such as a symlink or a directory.
     #[error("{} is not a regular file", path.display())]
@@ -107,7 +117,9 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> KeyError {
     move |source| KeyError::Io { path, source }
 }
 
-/// Reads the key at `path` after checking the file without following a symlink.
+/// Reads the key at `path`. The file is checked without following a symlink, opened, and checked
+/// again through the open handle, which must be the very file checked: a symlink or another file
+/// swapped in between is refused, so mode and length are judged on the bytes actually read.
 fn load(path: &Path) -> Result<MasterKey, KeyError> {
     let checked = std::fs::symlink_metadata(path).map_err(io_error(path))?;
     if !checked.file_type().is_file() {
@@ -115,19 +127,25 @@ fn load(path: &Path) -> Result<MasterKey, KeyError> {
             path: path.to_owned(),
         });
     }
-    if checked.mode() & 0o077 != 0 {
+    let file = File::open(path).map_err(io_error(path))?;
+    let opened = file.metadata().map_err(io_error(path))?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) || !opened.is_file() {
+        return Err(KeyError::NotRegular {
+            path: path.to_owned(),
+        });
+    }
+    if opened.mode() & 0o077 != 0 {
         return Err(KeyError::Exposed {
             path: path.to_owned(),
         });
     }
     let len = u64::try_from(MasterKey::LEN).unwrap_or(u64::MAX);
-    if checked.len() != len {
+    if opened.len() != len {
         return Err(KeyError::Malformed {
             path: path.to_owned(),
-            len: checked.len(),
+            len: opened.len(),
         });
     }
-    let file = File::open(path).map_err(io_error(path))?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(MasterKey::LEN + 1));
     // One byte more than a key, so a file that grew since the check is caught.
     file.take(len + 1)
@@ -139,8 +157,24 @@ fn load(path: &Path) -> Result<MasterKey, KeyError> {
     })
 }
 
-/// Makes a new key and writes it to `data_dir/keys/master.key`, mode 0600.
+/// Makes a new key and writes it to `data_dir/keys/master.key`, mode 0600, on a fresh data
+/// directory only: next to an existing database a new key could open none of its secrets.
 fn create(data_dir: &Path) -> Result<MasterKey, KeyError> {
+    let database = data_dir.join(DATABASE_FILE);
+    match std::fs::symlink_metadata(&database) {
+        Ok(_) => {
+            return Err(KeyError::Missing {
+                path: master_key_path(data_dir),
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(KeyError::Io {
+                path: database,
+                source,
+            });
+        }
+    }
     let dir = data_dir.join(KEYS_DIR);
     DirBuilder::new()
         .recursive(true)
@@ -287,6 +321,23 @@ mod tests {
                 .len(),
             32
         );
+    }
+
+    #[test]
+    fn a_missing_key_next_to_an_existing_database_is_refused_never_created() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(crate::config::core::DATABASE_FILE), b"").unwrap();
+        let error = load_or_create(dir.path()).unwrap_err();
+        assert!(matches!(error, KeyError::Missing { .. }), "{error:?}");
+        assert!(error.to_string().contains("restore"), "{error}");
+        assert!(!master_key_path(dir.path()).exists());
+        // An empty keys directory left by an interrupted restore changes nothing.
+        std::fs::create_dir(dir.path().join(KEYS_DIR)).unwrap();
+        assert!(matches!(
+            load_or_create(dir.path()),
+            Err(KeyError::Missing { .. })
+        ));
+        assert!(!master_key_path(dir.path()).exists());
     }
 
     #[test]

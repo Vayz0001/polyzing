@@ -21,6 +21,7 @@ use polyzing_testkit::fake_discord::FakeDiscord;
 use polyzing_testkit::fake_webhook::{FakeWebhook, Received, Verdict};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use tokio::time::timeout;
 
 /// The Owner's password in every test.
@@ -83,8 +84,13 @@ fn string(value: &Value, field: &str) -> TestResult<String> {
 }
 
 /// The Owner's setup through the API: a source, an ingest key, a webhook destination, a Discord
-/// webhook destination and a connector rule routed to both. Returns the key.
-async fn configure(client: &Client, session: &Session, fake: &FakeWebhook) -> TestResult<String> {
+/// webhook destination and a connector rule routed to both. Returns the key and the webhook
+/// destination's id.
+async fn configure(
+    client: &Client,
+    session: &Session,
+    fake: &FakeWebhook,
+) -> TestResult<(String, String)> {
     let auth = Auth::Session(session);
     let source = call(
         client,
@@ -134,7 +140,7 @@ async fn configure(client: &Client, session: &Session, fake: &FakeWebhook) -> Te
         "routes": [{"destination": hook["id"]}, {"destination": chat["id"]}],
     });
     call(client, Method::POST, "/v1/rules", auth, rule, 201).await?;
-    Ok(key)
+    Ok((key, string(&hook, "id")?))
 }
 
 /// Posts one event with `dedup_key` and checks the status: 201 new, 200 duplicate.
@@ -242,7 +248,7 @@ async fn the_walking_skeleton_delivers_survives_kill_9_and_refuses_a_second_serv
     client.setup(&token, PASSWORD).await.unwrap();
     assert!(!token_file.exists(), "setup deletes the token file");
     let session = client.login(PASSWORD).await.unwrap();
-    let key = configure(&client, &session, &fake).await.unwrap();
+    let (key, hook_id) = configure(&client, &session, &fake).await.unwrap();
 
     // One event: one signed alert.fired.
     let created = post_event(&client, &key, "deploy-1", 201).await.unwrap();
@@ -367,12 +373,19 @@ async fn the_walking_skeleton_delivers_survives_kill_9_and_refuses_a_second_serv
     let second_id = alert_id(&held[1]).unwrap();
     let session = client.login(PASSWORD).await.unwrap();
     let rows = sent(&client, &session, &second_id).await.unwrap();
+    let webhook_row = rows
+        .iter()
+        .find(|row| row["destination_id"] == hook_id.as_str())
+        .unwrap();
     assert_eq!(
-        rows[0]["attempts"], 2,
-        "sent once before the kill and once after"
+        webhook_row["attempts"], 2,
+        "sent once before the kill and once after: {rows:?}"
     );
     let rows = sent(&client, &session, &first_id).await.unwrap();
-    assert_eq!(rows[0]["attempts"], 1, "the duplicate sent nothing");
+    assert!(
+        rows.iter().all(|row| row["attempts"] == 1),
+        "the duplicate sent nothing: {rows:?}"
+    );
 
     let mut sends: BTreeMap<String, usize> = BTreeMap::new();
     for request in fake.received() {
@@ -392,6 +405,36 @@ async fn the_walking_skeleton_delivers_survives_kill_9_and_refuses_a_second_serv
     assert_eq!(status.code(), Some(0), "{}", second.output().unwrap());
     drop(live);
     assert_no_token(&token, &[&first, &second, &third]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_ends_a_connection_stuck_in_its_request_head() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let mut serve = binary(&dir, &data).unwrap().serve("stuck").unwrap();
+    let addr = serve.listening(START).await.unwrap();
+    // A request head that never ends, and an idle connection that never sends one.
+    let mut stuck = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stuck
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
+        .await
+        .unwrap();
+    let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // Both are accepted before the stop.
+    let client = Client::new(addr).unwrap();
+    let health = client
+        .send(Method::GET, "/healthz", Auth::Anonymous, None)
+        .await
+        .unwrap();
+    assert_eq!(health.status, 200);
+    let asked = SystemClock.now();
+    serve.terminate().unwrap();
+    let status = serve.exited(Duration::from_secs(15)).await.unwrap();
+    let took = SystemClock.now().saturating_duration_since(asked);
+    assert_eq!(status.code(), Some(0), "{}", serve.output().unwrap());
+    assert!(took < Duration::from_secs(5), "shutdown took {took:?}");
+    assert!(!serve.output().unwrap().contains("took longer"));
+    drop(stuck);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -546,6 +589,40 @@ async fn the_admin_password_file_creates_the_owner_without_a_setup_token() {
         "{refused}"
     );
     assert!(!refused.to_string().contains("too short"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_file_that_is_not_a_regular_file_is_refused_unread() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let fifo = dir.path().join("admin-password");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut env = in_process_env(&data).unwrap();
+    env.push((
+        "POLYZING_ADMIN_PASSWORD_FILE",
+        text(&fifo).unwrap().to_owned(),
+    ));
+    let started = timeout(
+        Duration::from_secs(10),
+        InProcess::start(env, Arc::new(SystemClock)),
+    )
+    .await;
+    if started.is_err() {
+        // Reading the FIFO blocked: a writer lets the blocked read end so the test can.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+    }
+    let refused = started
+        .expect("reading the FIFO blocked startup")
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("POLYZING_ADMIN_PASSWORD_FILE"),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("regular file"), "{refused}");
 }
 
 #[test]
