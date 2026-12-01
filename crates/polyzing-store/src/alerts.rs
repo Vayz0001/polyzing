@@ -367,6 +367,14 @@ pub trait AlertStore: Send + Sync {
         fact: &FactKey,
     ) -> impl Future<Output = StoreResult<Option<AlertDetail>>> + Send;
 
+    /// The tenant's newest alert on `fact`, whatever its rule: the alert a connector test event
+    /// raised (A §9, U22), found however many alerts committed since.
+    fn newest_alert_on_fact(
+        &self,
+        tenant: TenantId,
+        fact: &FactKey,
+    ) -> impl Future<Output = StoreResult<Option<AlertId>>> + Send;
+
     /// Marks the alert acknowledged at `now` (system alerts and flood trips, A §7.3, §6.5).
     /// Acknowledging twice keeps the first time. For a `system.flood` alert the caller then
     /// signals the engine through a U00b3 `EngineHandle` seam, and the engine rebuilds its flood

@@ -718,6 +718,26 @@ impl AlertStore for SqliteStore {
             .await
     }
 
+    async fn newest_alert_on_fact(
+        &self,
+        tenant: TenantId,
+        fact: &FactKey,
+    ) -> StoreResult<Option<AlertId>> {
+        let fact = fact.as_str().to_owned();
+        self.reads()
+            .with(move |tx| {
+                let id: Option<[u8; 16]> = tx
+                    .prepare_cached(
+                        "SELECT id FROM alerts WHERE tenant_id = ?1 AND fact_key = ?2
+                         ORDER BY last_seq DESC, id DESC LIMIT 1",
+                    )?
+                    .query_row(params![tenant_key(tenant), fact], |row| row.get(0))
+                    .optional()?;
+                Ok(id.map(|id| AlertId::from_uuid(Uuid::from_bytes(id))))
+            })
+            .await
+    }
+
     async fn acknowledge(&self, tenant: TenantId, id: AlertId, now: UtcMillis) -> StoreResult<()> {
         self.writer()
             .run(WriteLane::Control, move |tx, _| {
@@ -890,6 +910,62 @@ mod tests {
 
     fn after(offset: Duration) -> UtcMillis {
         T0.saturating_add(offset)
+    }
+
+    #[tokio::test]
+    async fn the_newest_alert_on_a_fact_is_found_in_its_tenant_only() {
+        let f = Fixture::new().await;
+        let key = fact(T0);
+        let other = f
+            .store
+            .create_tenant(&TenantSlug::new("other").unwrap(), T0)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.newest_alert_on_fact(f.tenant, &key).await.unwrap(),
+            None
+        );
+        let fire = |tenant: TenantId, rule: RuleId, at: UtcMillis| {
+            let fired = transition(
+                tenant,
+                rule,
+                &key,
+                nth(1),
+                TransitionKind::Fired,
+                at,
+                Severity::Info,
+            );
+            BatchItem::Alert(new_alert(
+                tenant,
+                &key,
+                fired,
+                AlertOrigin::Rule,
+                Vec::new(),
+            ))
+        };
+        let first = f.rule;
+        let second = RuleId::new(after(Duration::from_secs(1)));
+        f.commit(vec![fire(f.tenant, first, T0)]).await;
+        f.commit(vec![fire(f.tenant, second, after(Duration::from_secs(1)))])
+            .await;
+        f.commit(vec![fire(other, first, after(Duration::from_secs(2)))])
+            .await;
+        assert_eq!(
+            f.store.newest_alert_on_fact(f.tenant, &key).await.unwrap(),
+            Some(alert_id(f.tenant, second, &key))
+        );
+        assert_eq!(
+            f.store.newest_alert_on_fact(other, &key).await.unwrap(),
+            Some(alert_id(other, first, &key))
+        );
+        let elsewhere = fact(after(Duration::from_secs(9)));
+        assert_eq!(
+            f.store
+                .newest_alert_on_fact(f.tenant, &elsewhere)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

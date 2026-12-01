@@ -258,6 +258,7 @@ impl AlertStore for NullStore {
         ) -> Vec<AlertSummary>;
         fn alert(&self, TenantId, AlertId) -> Option<AlertDetail>;
         fn alert_for_fact(&self, TenantId, RuleId, &FactKey) -> Option<AlertDetail>;
+        fn newest_alert_on_fact(&self, TenantId, &FactKey) -> Option<AlertId>;
         fn acknowledge(&self, TenantId, AlertId, UtcMillis) -> ();
     }
 }
@@ -735,6 +736,7 @@ impl AlertStore for TestStore {
             rule: RuleId,
             fact: &FactKey
         ) -> Option<AlertDetail>;
+        fn newest_alert_on_fact(&self, tenant: TenantId, fact: &FactKey) -> Option<AlertId>;
         fn acknowledge(&self, tenant: TenantId, id: AlertId, now: UtcMillis) -> ();
     }
 }

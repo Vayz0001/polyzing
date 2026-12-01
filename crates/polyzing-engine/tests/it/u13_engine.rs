@@ -2247,6 +2247,14 @@ impl AlertStore for Faulty {
         self.inner.alert_for_fact(tenant, rule, fact).await
     }
 
+    async fn newest_alert_on_fact(
+        &self,
+        tenant: TenantId,
+        fact: &FactKey,
+    ) -> StoreResult<Option<AlertId>> {
+        self.inner.newest_alert_on_fact(tenant, fact).await
+    }
+
     async fn acknowledge(&self, tenant: TenantId, id: AlertId, now: UtcMillis) -> StoreResult<()> {
         self.inner.acknowledge(tenant, id, now).await
     }
