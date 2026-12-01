@@ -4,7 +4,7 @@
 //! (`POST /api/v10/webhooks/{id}/{token}`) as Discord does: 404 `Unknown Webhook` for a webhook
 //! it does not know, 401 `Invalid Webhook Token` for a wrong token, 400 for a body that is not
 //! JSON, and otherwise 204, or 200 with the new message when the query asks `wait=true`. Message
-//! ids count up from [`FIRST_MESSAGE_ID`]. A test can script the next answers instead: a status
+//! ids count up from [`FIRST_MESSAGE_ID`]. `Debug` never shows a webhook token. A test can script the next answers instead: a status
 //! with headers and a body, or no answer at all. Every request is recorded: method, path and
 //! query, content type and body.
 //!
@@ -12,6 +12,7 @@
 //! the fake instead of calling [`FakeDiscord::shutdown`], which waits for requests in flight.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -76,8 +77,8 @@ impl Reply {
     }
 }
 
-/// One request the fake received.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One request the fake received. `Debug` shows the path with the webhook token masked.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Received {
     /// The method.
     pub method: String,
@@ -87,6 +88,32 @@ pub struct Received {
     pub content_type: Option<String>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for Received {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Received")
+            .field("method", &self.method)
+            .field("path", &masked(&self.path))
+            .field("content_type", &self.content_type)
+            .field("body", &String::from_utf8_lossy(&self.body))
+            .finish()
+    }
+}
+
+/// `path` with the segment after `webhooks/{id}`, the token, masked.
+fn masked(path: &str) -> String {
+    let (path, query) = path
+        .split_once('?')
+        .map_or((path, None), |(path, query)| (path, Some(query)));
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut shown: Vec<&str> = Vec::with_capacity(segments.len());
+    for (at, segment) in segments.iter().enumerate() {
+        let token = at >= 2 && segments.get(at - 2) == Some(&"webhooks");
+        shown.push(if token { "***" } else { segment });
+    }
+    let shown = shown.join("/");
+    query.map_or_else(|| shown.clone(), |query| format!("{shown}?{query}"))
 }
 
 impl Received {
@@ -104,13 +131,55 @@ pub struct FakeDiscord {
     shared: Arc<Shared>,
 }
 
-#[derive(Debug)]
 struct Shared {
     /// Known webhooks: id and token.
     webhooks: Mutex<Vec<(u64, String)>>,
     script: Mutex<VecDeque<Reply>>,
     next_message: Mutex<u64>,
     received: watch::Sender<Vec<Received>>,
+    load: watch::Sender<Load>,
+    /// Whether answers wait for [`FakeDiscord::release`].
+    held: watch::Sender<bool>,
+}
+
+impl fmt::Debug for Shared {
+    /// The known webhooks' ids only: their tokens are secrets in the tests that use them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let webhooks: Vec<u64> = lock(&self.webhooks).iter().map(|(id, _)| *id).collect();
+        f.debug_struct("Shared")
+            .field("webhooks", &webhooks)
+            .field("received", &self.received.borrow().len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Requests in flight, now and at most so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    /// In flight now.
+    pub now: usize,
+    /// The most in flight at once so far.
+    pub max: usize,
+}
+
+/// Counts a request in flight until dropped, which a cancelled request does too.
+struct InFlight<'a>(&'a watch::Sender<Load>);
+
+impl<'a> InFlight<'a> {
+    fn enter(load: &'a watch::Sender<Load>) -> Self {
+        load.send_modify(|load| {
+            load.now += 1;
+            load.max = load.max.max(load.now);
+        });
+        Self(load)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|load| load.now = load.now.saturating_sub(1));
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,6 +199,8 @@ impl FakeDiscord {
             script: Mutex::new(VecDeque::new()),
             next_message: Mutex::new(FIRST_MESSAGE_ID),
             received: watch::Sender::new(Vec::new()),
+            load: watch::Sender::new(Load::default()),
+            held: watch::Sender::new(false),
         });
         let router = Router::new()
             .fallback(receive)
@@ -176,6 +247,22 @@ impl FakeDiscord {
         }
     }
 
+    /// Requests in flight now and at most so far.
+    #[must_use]
+    pub fn load(&self) -> Load {
+        *self.shared.load.borrow()
+    }
+
+    /// Keeps every answer back, the request recorded and in flight, until [`release`](Self::release).
+    pub fn hold(&self) {
+        self.shared.held.send_replace(true);
+    }
+
+    /// Lets the answers kept back by [`hold`](Self::hold) go, and every later one at once.
+    pub fn release(&self) {
+        self.shared.held.send_replace(false);
+    }
+
     /// Stops the server and waits for it, finishing requests in flight first.
     ///
     /// # Errors
@@ -188,6 +275,7 @@ impl FakeDiscord {
 
 /// Records the request, then answers it with the next scripted reply or as Discord would.
 async fn receive(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    let _in_flight = InFlight::enter(&shared.load);
     let (parts, body) = request.into_parts();
     let Ok(body) = to_bytes(body, BODY_LIMIT).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -209,6 +297,10 @@ async fn receive(State(shared): State<Arc<Shared>>, request: Request) -> Respons
         .received
         .send_modify(|received_so_far| received_so_far.push(received.clone()));
     let scripted = lock(&shared.script).pop_front();
+    let mut held = shared.held.subscribe();
+    // The sender lives as long as `shared`, which this request holds, so the wait ends only by
+    // a release.
+    drop(held.wait_for(|held| !*held).await);
     match scripted {
         Some(Reply::Status {
             status,

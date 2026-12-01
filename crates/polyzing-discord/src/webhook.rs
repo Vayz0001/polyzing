@@ -17,6 +17,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use polyzing_core::crypto::{SealContext, SealedSecret, SecretCipher};
@@ -33,7 +34,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::errors::rate_limit_wait;
-use crate::sender::DiscordSender;
+use crate::sender::{Attempt, DiscordSender};
 
 /// The hosts a pasted webhook URL may name: Discord's, and its older and test-client domains.
 pub const WEBHOOK_HOSTS: [&str; 4] = [
@@ -101,7 +102,7 @@ impl DiscordWebhook {
         {
             return Err(WebhookUrlError::Host);
         }
-        if url.query().is_some() || url.fragment().is_some() {
+        if url.query().is_some() || url.fragment().is_some() || has_dot_segment(text) {
             return Err(WebhookUrlError::Path);
         }
         let segments: Vec<&str> = url.path().split('/').skip(1).collect();
@@ -164,6 +165,23 @@ impl fmt::Debug for DiscordWebhook {
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether the path of the raw `text` holds a `.` or `..` segment, plainly or percent-encoded,
+/// or a backslash, which URL parsing would resolve away: a URL is checked as it was pasted, not
+/// as it normalises.
+fn has_dot_segment(text: &str) -> bool {
+    if text.contains('\\') {
+        return true;
+    }
+    let after_scheme = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let before_query = after_scheme.split(['?', '#']).next().unwrap_or_default();
+    before_query.split('/').skip(1).any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+        )
+    })
 }
 
 /// `v` and a decimal API version, such as `v10`.
@@ -292,8 +310,14 @@ impl DiscordWebhookKind {
             "allowed_mentions": {"parse": []},
         });
         let response = match self.sender.execute(&webhook, &message).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
+            Ok(Attempt::Answered(Ok(response))) => response,
+            Ok(Attempt::Held(wait)) => {
+                return failed(format!(
+                    "Discord is rate limiting this webhook; try again in {} s.",
+                    whole_seconds(wait)
+                ));
+            }
+            Ok(Attempt::Answered(Err(error))) => {
                 return failed(format!("The test message was not delivered: {error}."));
             }
             Err(_) => return failed("The test message could not be built.".to_owned()),
@@ -311,7 +335,7 @@ impl DiscordWebhookKind {
             429 => failed(match rate_limit_wait(&response) {
                 Some(wait) => format!(
                     "Discord is rate limiting this webhook (HTTP 429); try again in {} s.",
-                    wait.as_secs().max(1)
+                    whole_seconds(wait)
                 ),
                 None => {
                     "Discord is rate limiting this webhook (HTTP 429); try again later.".to_owned()
@@ -358,12 +382,17 @@ fn requested_url(config: &Value) -> Result<Option<&str>, PrepareError> {
     };
     let mut url = None;
     let mut problems = Vec::new();
+    let mut unknown = false;
     for (name, value) in members {
         match (name.as_str(), value) {
             ("url", Value::String(text)) => url = Some(text.as_str()),
             ("url", _) => problems.push(problem("/url", "must be a string")),
-            (other, _) => problems.push(problem(&pointer(other), "unknown field")),
+            _ => unknown = true,
         }
+    }
+    // A member's name could be a pasted webhook URL, token included, so it is never echoed.
+    if unknown {
+        problems.push(problem("", "unknown field: the config holds only url"));
     }
     if problems.is_empty() {
         Ok(url)
@@ -387,7 +416,8 @@ fn invalid(pointer: &str, detail: impl Into<String>) -> PrepareError {
     PrepareError::Invalid(vec![problem(pointer, detail)])
 }
 
-/// The JSON pointer of the member `name` (RFC 6901).
-fn pointer(name: &str) -> String {
-    format!("/{}", name.replace('~', "~0").replace('/', "~1"))
+/// `wait` in whole seconds, rounded up, at least 1.
+fn whole_seconds(wait: Duration) -> u64 {
+    let rounded = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    rounded.max(1)
 }

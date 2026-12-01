@@ -12,6 +12,7 @@
 //!
 //! An answer with `X-RateLimit-Remaining: 0` empties the webhook's bucket until its
 //! `X-RateLimit-Reset-After`: [`bucket_wait`] reads it so the sender can hold the next message.
+//! Every wait is capped at [`MAX_HOLD`].
 
 use std::str::FromStr as _;
 use std::time::Duration;
@@ -68,18 +69,26 @@ pub fn outcome(sent: &Result<Response, HttpError>) -> SendOutcome {
     }
 }
 
-/// The wait a 429 asks for: the longer of `Retry-After` and `X-RateLimit-Reset-After`, at least
-/// [`MIN_RETRY_AFTER`]; `None` when neither is readable.
+/// The longest wait Discord can impose on a webhook here. A larger one is a broken or hostile
+/// answer: the actor tries again after this, and a row expires long before (A §7.3).
+pub const MAX_HOLD: Duration = Duration::from_secs(3_600);
+
+/// The wait a 429 asks for: the longer of `Retry-After` and `X-RateLimit-Reset-After`, or the
+/// JSON body's `retry_after` when neither header is readable; from [`MIN_RETRY_AFTER`] to
+/// [`MAX_HOLD`]. `None` when none is readable.
 #[must_use]
 pub fn rate_limit_wait(response: &Response) -> Option<Duration> {
     let waits = [RETRY_AFTER, RESET_AFTER]
         .into_iter()
         .filter_map(|name| header_seconds(response, name));
-    waits.max().map(|wait| wait.max(MIN_RETRY_AFTER))
+    waits
+        .max()
+        .or_else(|| body_retry_after(response))
+        .map(bounded)
 }
 
 /// How long the webhook's bucket stays empty after `response`: its `X-RateLimit-Reset-After`
-/// when `X-RateLimit-Remaining` is 0, at least [`MIN_RETRY_AFTER`]; for a 429, as
+/// when `X-RateLimit-Remaining` is 0, from [`MIN_RETRY_AFTER`] to [`MAX_HOLD`]; for a 429, as
 /// [`rate_limit_wait`].
 #[must_use]
 pub fn bucket_wait(response: &Response) -> Option<Duration> {
@@ -94,7 +103,26 @@ pub fn bucket_wait(response: &Response) -> Option<Duration> {
     if !empty {
         return None;
     }
-    header_seconds(response, RESET_AFTER).map(|wait| wait.max(MIN_RETRY_AFTER))
+    header_seconds(response, RESET_AFTER).map(bounded)
+}
+
+fn bounded(wait: Duration) -> Duration {
+    wait.clamp(MIN_RETRY_AFTER, MAX_HOLD)
+}
+
+/// A 429 body's `retry_after`, decimal seconds such as `1.75`; `None` for a cut body or
+/// anything but a plain decimal number. The body is at most `DISCORD_BODY_LIMIT`.
+fn body_retry_after(response: &Response) -> Option<Duration> {
+    /// Only the wait is read; Discord's error body has more members.
+    #[derive(Deserialize)]
+    struct Limited {
+        retry_after: serde_json::Number,
+    }
+    if response.truncated {
+        return None;
+    }
+    let limited: Limited = serde_json::from_slice(&response.body).ok()?;
+    seconds(&limited.retry_after.to_string())
 }
 
 /// The id of the message a `wait=true` execution made, from the answer's `id`; `None` when the

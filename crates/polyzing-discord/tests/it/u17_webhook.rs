@@ -184,11 +184,16 @@ impl Harness {
         if !mention.is_null() {
             route["mention"] = mention;
         }
+        self.rule_routed(rule, name, json!([route]));
+    }
+
+    /// Stores version 1 of `rule`, a system rule named `name` with `routes`.
+    fn rule_routed(&self, rule: RuleId, name: &str, routes: Value) {
         let body: RuleBody = serde_json::from_value(json!({
             "schema": "polyzing.rule/v1",
             "name": name,
             "trigger": {"kind": "system"},
-            "routes": [route],
+            "routes": routes,
         }))
         .unwrap();
         let version = StoredRuleVersion {
@@ -764,6 +769,30 @@ async fn a_webhook_url_with_another_host_extra_path_or_bad_id_is_refused() {
             format!("https://discord.com/api/webhooks/{id}/"),
             WebhookUrlError::Token,
         ),
+        (
+            format!("https://discord.com/api/webhooks/9/../{id}/{token}"),
+            WebhookUrlError::Path,
+        ),
+        (
+            format!("https://discord.com/api/webhooks/{id}/{token}/x/.."),
+            WebhookUrlError::Path,
+        ),
+        (
+            format!("https://discord.com/api/./webhooks/{id}/{token}"),
+            WebhookUrlError::Path,
+        ),
+        (
+            format!("https://discord.com/api/webhooks/9/%2E%2e/{id}/{token}"),
+            WebhookUrlError::Path,
+        ),
+        (
+            format!("https://discord.com/api/webhooks/9/.%2e/{id}/{token}"),
+            WebhookUrlError::Path,
+        ),
+        (
+            format!("https://discord.com/api\\webhooks\\{id}\\{token}"),
+            WebhookUrlError::Path,
+        ),
     ];
     let h = harness().await;
     for (url, error) in cases {
@@ -800,8 +829,23 @@ async fn configs_must_be_objects_with_a_url_and_nothing_else() {
             h.prepare(&json!({"url": url, "token": "x", "a/b": 1}), None)
                 .await
         ),
-        ["/a~1b", "/token"]
+        [""]
     );
+}
+
+#[tokio::test]
+async fn a_url_pasted_as_a_member_name_is_not_echoed() {
+    let h = harness().await;
+    let mut config = serde_json::Map::new();
+    config.insert(webhook_url(WEBHOOK, TOKEN), json!(true));
+    let refused = h.prepare(&Value::Object(config), None).await;
+    let Err(PrepareError::Invalid(problems)) = refused else {
+        unreachable!("not refused: {refused:?}")
+    };
+    for problem in problems {
+        assert!(!problem.pointer.contains(TOKEN), "{}", problem.pointer);
+        assert!(!problem.detail.contains(TOKEN), "{}", problem.detail);
+    }
 }
 
 #[tokio::test]
@@ -883,4 +927,195 @@ async fn verify_sends_a_test_message_and_reports_discords_answer() {
         unreachable!("a rate-limited test message verified");
     };
     assert!(detail.contains("3 s"), "{detail}");
+}
+
+// --- Review round 1 ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_route_is_the_first_whose_minimum_severity_the_alert_meets() {
+    let h = harness().await;
+    let destination = h.create().await;
+    let transition = firing(h.tenant, RuleId::new(T0), Severity::Warn);
+    h.rule_routed(
+        transition.rule_id,
+        "Ops",
+        json!([
+            {"destination": destination.id, "min_severity": "critical",
+             "mention": {"roles": ["111"]}},
+            {"destination": destination.id, "min_severity": "warn",
+             "mention": {"users": ["222"]}},
+        ]),
+    );
+    let row = row_of(
+        h.tenant,
+        &destination,
+        Notify::Push,
+        DeliveryContent::Transition(transition),
+    );
+
+    assert_eq!(
+        h.send(&destination, &row).await,
+        message_id(FIRST_MESSAGE_ID)
+    );
+    let body = only(&h.fake.received()).json();
+    assert_eq!(
+        body["content"], "<@222>",
+        "the pager route is not used: {body}"
+    );
+    let roles = body["allowed_mentions"].get("roles");
+    assert!(roles.is_none_or(|roles| roles == &json!([])), "{body}");
+}
+
+#[tokio::test]
+async fn each_mention_id_is_sent_once() {
+    let h = harness().await;
+    let mention = json!({"roles": ["111", "111", "111"], "users": ["222", "222"]});
+    let (destination, row) = h.routed(mention, Notify::Push).await;
+
+    assert_eq!(
+        h.send(&destination, &row).await,
+        message_id(FIRST_MESSAGE_ID)
+    );
+    let body = only(&h.fake.received()).json();
+    assert_eq!(body["content"], "<@&111> <@222>", "{body}");
+    assert_eq!(body["allowed_mentions"]["roles"], json!(["111"]), "{body}");
+    assert_eq!(body["allowed_mentions"]["users"], json!(["222"]), "{body}");
+}
+
+#[tokio::test]
+async fn one_request_at_a_time_reaches_a_webhook_whatever_destination_or_verify_sends_it() {
+    let h = harness().await;
+    let (first, row) = h.routed(Value::Null, Notify::Push).await;
+    let mut second = h.create().await;
+    second.id = DestinationId::new(T0.saturating_add(Duration::from_secs(3)));
+    let second_config = h
+        .prepare(&json!({"url": webhook_url(WEBHOOK, TOKEN)}), Some(&second))
+        .await
+        .unwrap();
+    second.config_enc = second_config.sealed;
+    let DeliveryContent::Transition(transition) = &row.content else {
+        unreachable!("a transition row")
+    };
+    h.rule(transition.rule_id, "Ops", &second, Value::Null);
+    let mut second_row = row.clone();
+    second_row.destination = second.id;
+
+    h.fake.hold();
+    let request = |destination, delivery| SendRequest {
+        tenant: h.tenant,
+        destination,
+        delivery,
+        now: h.clock.now(),
+    };
+    let both = async {
+        tokio::join!(
+            h.sender.send(request(&first, &row)),
+            h.sender.send(request(&second, &second_row)),
+            h.kind.verify(h.tenant, &first),
+        )
+    };
+    let release = async {
+        h.fake.wait_for(1).await;
+        let more = tokio::time::timeout(Duration::from_millis(300), h.fake.wait_for(2)).await;
+        assert!(
+            more.is_err(),
+            "a second request reached the webhook while one was in flight"
+        );
+        h.fake.release();
+    };
+    let ((sent, also_sent, verified), ()) =
+        tokio::time::timeout(PATIENCE, async { tokio::join!(both, release) })
+            .await
+            .unwrap();
+    assert!(matches!(sent, SendOutcome::Sent(Some(_))), "{sent:?}");
+    assert!(
+        matches!(also_sent, SendOutcome::Sent(Some(_))),
+        "{also_sent:?}"
+    );
+    assert_eq!(verified, VerifyOutcome::Verified);
+    assert_eq!(h.fake.received().len(), 3);
+    assert_eq!(h.fake.load().max, 1);
+}
+
+#[tokio::test]
+async fn verify_waits_out_a_held_webhook_instead_of_sending() {
+    let h = harness().await;
+    let (destination, row) = h.routed(Value::Null, Notify::Push).await;
+    h.fake
+        .reply([Reply::with_headers(429, &[("retry-after", "4")])]);
+    assert_eq!(
+        h.send(&destination, &row).await,
+        retry(Some(Duration::from_secs(4)), DeliveryError::Http(429))
+    );
+    let VerifyOutcome::Failed { detail } = h.verify(&destination).await else {
+        unreachable!("a held webhook verified")
+    };
+    assert!(detail.contains("4 s"), "{detail}");
+    assert_eq!(h.fake.received().len(), 1, "verify sent nothing");
+}
+
+#[tokio::test]
+async fn a_429_without_wait_headers_uses_the_json_retry_after() {
+    let h = harness().await;
+    let (destination, row) = h.routed(Value::Null, Notify::Push).await;
+    h.fake.reply([
+        reply(
+            429,
+            &[],
+            r#"{"message": "You are being rate limited.", "retry_after": 1.75, "global": false}"#,
+        ),
+        reply(429, &[("retry-after", "soon")], r#"{"retry_after": 2}"#),
+        reply(429, &[], r#"{"retry_after": "3"}"#),
+    ]);
+    let limited = |after| retry(after, DeliveryError::Http(429));
+
+    assert_eq!(
+        h.send(&destination, &row).await,
+        limited(Some(Duration::from_millis(1_750)))
+    );
+    h.clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        h.send(&destination, &row).await,
+        limited(Some(Duration::from_secs(2)))
+    );
+    h.clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        h.send(&destination, &row).await,
+        limited(None),
+        "not a number"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_is_at_most_an_hour() {
+    let h = harness().await;
+    let (destination, row) = h.routed(Value::Null, Notify::Push).await;
+    h.fake.reply([Reply::with_headers(
+        429,
+        &[("retry-after", "99999999999999999999999")],
+    )]);
+    let hour = Duration::from_secs(3_600);
+    assert_eq!(
+        h.send(&destination, &row).await,
+        retry(Some(hour), DeliveryError::Http(429))
+    );
+    h.clock.advance(hour);
+    assert_eq!(
+        h.send(&destination, &row).await,
+        message_id(FIRST_MESSAGE_ID)
+    );
+}
+
+#[tokio::test]
+async fn the_fake_never_shows_a_token_in_debug_output() {
+    let h = harness().await;
+    let (destination, row) = h.routed(Value::Null, Notify::Push).await;
+    assert_eq!(
+        h.send(&destination, &row).await,
+        message_id(FIRST_MESSAGE_ID)
+    );
+    for shown in [format!("{:?}", h.fake), format!("{:?}", h.fake.received())] {
+        assert!(!shown.contains(TOKEN), "{shown}");
+    }
+    assert!(format!("{:?}", h.fake.received()).contains(&WEBHOOK.to_string()));
 }
