@@ -1,20 +1,64 @@
 //! Running the app: [`run_with`] for in-process tests and the e2e harness, [`run`] for the
 //! binary (A §11, §16).
 //!
-//! Stub: U25a fills `run_with`, `Deps::system` and `RunningApp`: the instance lock, the master
-//! key, migrations, the first-boot tenant, system rule and setup-token file,
-//! `release_all_leases`, the three start phases of `crate::start`, and graceful shutdown with
-//! exit 75 propagation. Frozen by U00b3: every signature here and [`RunError`].
+//! [`run_with`] starts in this order:
+//! 1. the instance lock on `data_dir/polyzing.lock` (A §10.1), then the master key, loaded or
+//!    created (`crate::keys`);
+//! 2. the store: migrations, then the writer, the read pool, the engine's reader and the
+//!    maintenance thread;
+//! 3. first boot: the default tenant and its system rule, and, while the tenant has no Owner,
+//!    either the Owner from `POLYZING_ADMIN_PASSWORD_FILE` or the one-time setup token in
+//!    `data_dir/setup-token` (0600; its path is logged, the token never is, A §9);
+//! 4. `release_all_leases`: the lock proves no other process sends, so every row the last run
+//!    had leased is due now and resent within seconds, not after its lease (A §7.2);
+//! 5. the three start phases of `crate::start`: the engine and every other built component,
+//!    then delivery actors with every contributed sender, then the web with every contributed
+//!    destination kind and web part.
+//!
+//! A failed start stops whatever had started and closes the store before it returns. Shutdown
+//! and its order are `crate::shutdown`'s. Frozen by U00b3: every signature here and [`RunError`].
 
+use std::future::pending;
+use std::io::{self, Read as _, Write as _};
 use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use polyzing_core::clock::Clock;
-use polyzing_core::seams::StopSignal;
+use metrics_exporter_prometheus::PrometheusHandle;
+use polyzing_core::clock::{Clock, SystemClock};
+use polyzing_core::crypto::{PasswordHash, SetupToken};
+use polyzing_core::destination::DestinationKind;
+use polyzing_core::entitlements::{ConfigEntitlements, Limits};
+use polyzing_core::ids::TenantId;
+use polyzing_core::seams::{StopSignal, stop_signal};
+use polyzing_delivery::kinds::{DestinationKindOps, KindOpsRegistry};
+use polyzing_delivery::registry::{Sender, SenderRegistry};
+use polyzing_engine::engine::Engine;
+use polyzing_store::auth::{AuditActor, UserStore as _};
 use polyzing_store::error::{BackendError, StoreError};
+use polyzing_store::outbox::DeliveryQueue as _;
+use polyzing_store::rules::RuleStore as _;
+use polyzing_store::tenancy::TenantStore as _;
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_web::setup::MIN_PASSWORD_CHARS;
+use secrecy::SecretString;
+use zeroize::Zeroizing;
 
-use crate::config::Config;
-use crate::start::{ComponentName, StartError};
+use crate::config::core::{ADMIN_PASSWORD_FILE, CoreConfig};
+use crate::config::{Config, ConfigError};
+use crate::keys::{self, KeyOrigin};
+use crate::lock::InstanceLock;
+use crate::shutdown::Supervisor;
+use crate::start::{
+    self, ComponentName, StartCtx, StartError, SubKeys, WebParts, backups, delivery, digests,
+    discord, discord_bot, gateway, lifecycle, retention, sources, web, webhooks,
+};
+use crate::telemetry;
+
+/// The counter of delivery leases released at start. A resend after a kill counts here before
+/// its row is claimed again, which shows it did not wait for the lease to expire.
+pub const LEASES_RELEASED_METRIC: &str = "delivery_leases_released_at_start_total";
 
 /// What `run_with` takes from outside the config: time and the shutdown request. Tests pass a
 /// `ManualClock` and a signal they trigger.
@@ -30,22 +74,58 @@ impl Deps {
     /// The host's clock, and a shutdown signal fired by SIGINT or SIGTERM. Needs a tokio runtime,
     /// where it spawns the task that waits for the signals.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U25a")]
     pub fn system() -> Self {
-        todo!()
+        let (trigger, shutdown) = stop_signal();
+        // The task holds the trigger: dropping it would read as a stop.
+        drop(tokio::spawn(async move {
+            termination().await;
+            tracing::info!("shutdown requested");
+            trigger.stop();
+        }));
+        Self {
+            clock: Arc::new(SystemClock),
+            shutdown,
+        }
     }
 }
 
-/// A started app. Fields: U25a.
+/// Completes on SIGTERM or SIGINT; never when they cannot be watched, which is logged.
+async fn termination() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut terminate), Ok(mut interrupt)) => {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            tracing::error!(%error, "SIGTERM and SIGINT cannot be watched; only SIGKILL stops this process");
+            pending::<()>().await;
+        }
+    }
+}
+
+/// A started app.
 #[derive(Debug)]
-pub struct RunningApp {}
+pub struct RunningApp {
+    local_addr: SocketAddr,
+    supervisor: Supervisor,
+    store: SqliteStore,
+    clock: Arc<dyn Clock>,
+    shutdown: StopSignal,
+    /// Released once the store has closed.
+    lock: InstanceLock,
+}
 
 impl RunningApp {
     /// The address the web server listens on.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U25a")]
     pub fn local_addr(&self) -> SocketAddr {
-        todo!()
+        self.local_addr
     }
 
     /// Runs until `Deps::shutdown` fires or a component fails, then shuts down in order: stop
@@ -54,9 +134,22 @@ impl RunningApp {
     /// # Errors
     ///
     /// [`RunError`] when a component failed or shutdown overran.
-    #[expect(clippy::todo, reason = "stub: U25a")]
     pub async fn wait(self) -> Result<(), RunError> {
-        todo!()
+        let Self {
+            mut supervisor,
+            store,
+            clock,
+            shutdown,
+            lock,
+            ..
+        } = self;
+        let failure = supervisor.until_stop(&shutdown).await;
+        if failure.is_none() {
+            tracing::info!("shutting down");
+        }
+        let stopped = supervisor.stop(failure, Some(&store), &clock).await;
+        drop(lock);
+        stopped
     }
 }
 
@@ -65,9 +158,30 @@ impl RunningApp {
 /// # Errors
 ///
 /// [`StartError`] when anything fails to start; whatever had started is stopped first.
-#[expect(clippy::todo, reason = "stub: U25a")]
-pub async fn run_with(_cfg: Config, _deps: Deps) -> Result<RunningApp, StartError> {
-    todo!()
+pub async fn run_with(cfg: Config, deps: Deps) -> Result<RunningApp, StartError> {
+    let Deps { clock, shutdown } = deps;
+    let data_dir = cfg.core.data_dir.clone();
+    let (lock, keys) = blocking("the data directory", move || lock_and_keys(&data_dir)).await?;
+    let metrics = telemetry::metrics();
+    let store = SqliteStore::open(&cfg.core.database_path(), Arc::clone(&clock)).await?;
+    let mut supervisor = Supervisor::new();
+    match start_all(&cfg, &store, &clock, keys, metrics, &mut supervisor).await {
+        Ok(local_addr) => Ok(RunningApp {
+            local_addr,
+            supervisor,
+            store,
+            clock,
+            shutdown,
+            lock,
+        }),
+        Err(error) => {
+            if let Err(stopping) = supervisor.stop(None, Some(&store), &clock).await {
+                tracing::error!(error = %stopping, "stopping after a failed start");
+            }
+            drop(lock);
+            Err(error)
+        }
+    }
 }
 
 /// `run_with(cfg, Deps::system())` until shutdown (A §11).
@@ -81,6 +195,324 @@ pub async fn run(cfg: Config) -> Result<(), RunError> {
         .map_err(RunError::Start)?
         .wait()
         .await
+}
+
+/// Takes the instance lock, then loads or creates the master key. Blocking file I/O.
+fn lock_and_keys(data_dir: &Path) -> Result<(InstanceLock, SubKeys), StartError> {
+    let lock = InstanceLock::acquire(data_dir).map_err(|error| StartError::Io {
+        what: "the instance lock",
+        source: error.into_io(),
+    })?;
+    let (keys, origin) = keys::load_or_create(data_dir).map_err(|error| StartError::Io {
+        what: "the master key",
+        source: io::Error::other(error),
+    })?;
+    if origin == KeyOrigin::Created {
+        tracing::info!(
+            path = %keys::master_key_path(data_dir).display(),
+            "first boot: created the master key; back it up apart from the database"
+        );
+    }
+    Ok((lock, keys))
+}
+
+/// Runs `job` on a blocking thread.
+async fn blocking<T, F>(what: &'static str, job: F) -> Result<T, StartError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StartError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|error| StartError::Io {
+            what,
+            source: io::Error::other(error),
+        })?
+}
+
+/// What started components contribute, gathered for the later phases.
+#[derive(Default)]
+pub struct Contributions {
+    /// Senders by destination kind.
+    pub senders: Vec<(DestinationKind, Arc<dyn Sender>)>,
+    /// Destination-kind operations by kind.
+    pub kind_ops: Vec<(DestinationKind, Arc<dyn DestinationKindOps>)>,
+    /// Web parts.
+    pub web: WebParts,
+}
+
+impl Contributions {
+    fn add(&mut self, more: Self) -> Result<(), StartError> {
+        self.senders.extend(more.senders);
+        self.kind_ops.extend(more.kind_ops);
+        self.web = std::mem::take(&mut self.web).merge(more.web)?;
+        Ok(())
+    }
+}
+
+/// A built component's config section, which `Config::from_env` parses whenever the section is
+/// built; its absence is a wiring bug.
+fn section<T>(name: ComponentName, section: Option<&T>) -> Result<&T, StartError> {
+    section.ok_or_else(|| StartError::Component {
+        name,
+        source: "its configuration section is not built".into(),
+    })
+}
+
+/// First boot, lease release and the three start phases; returns the web's address.
+async fn start_all(
+    cfg: &Config,
+    store: &SqliteStore,
+    clock: &Arc<dyn Clock>,
+    keys: SubKeys,
+    metrics: PrometheusHandle,
+    supervisor: &mut Supervisor,
+) -> Result<SocketAddr, StartError> {
+    let now = clock.now();
+    let tenant = store.ensure_default_tenant(now).await?;
+    store.ensure_system_rule(tenant, now).await?;
+    first_owner(store, tenant, &cfg.core, clock).await?;
+    let released = store.release_all_leases(now).await?;
+    metrics::counter!(LEASES_RELEASED_METRIC).increment(released);
+    if released > 0 {
+        tracing::info!(
+            released,
+            "delivery: the last run's leases were released; their rows are due now"
+        );
+    }
+    let (engine, handle) = Engine::new();
+    let ctx = StartCtx {
+        store: store.clone(),
+        clock: Arc::clone(clock),
+        // POLYZING_LIMIT_* is not built yet, so every tenant is unlimited (A §11).
+        entitlements: Arc::new(ConfigEntitlements::new(Limits::default())),
+        engine: handle,
+        keys: Arc::new(keys),
+        public_url: cfg.core.public_url.clone(),
+    };
+    let mut gathered = Contributions::default();
+    gathered.add(supervisor.watch(start::engine::start(&ctx, engine).await?))?;
+    if webhooks::BUILT {
+        let section = section(ComponentName::Webhooks, cfg.webhooks.as_ref())?;
+        gathered.add(supervisor.watch(webhooks::start(&ctx, section).await?))?;
+    }
+    if discord::BUILT {
+        let section = section(ComponentName::Discord, cfg.discord.as_ref())?;
+        gathered.add(supervisor.watch(discord::start(&ctx, section).await?))?;
+    }
+    if discord_bot::BUILT {
+        let discord = section(ComponentName::DiscordBot, cfg.discord.as_ref())?;
+        let bot = section(ComponentName::DiscordBot, cfg.discord_bot.as_ref())?;
+        gathered.add(supervisor.watch(discord_bot::start(&ctx, discord, bot).await?))?;
+    }
+    if digests::BUILT {
+        gathered.add(supervisor.watch(digests::start(&ctx).await?))?;
+    }
+    if retention::BUILT {
+        let section = section(ComponentName::Retention, cfg.retention.as_ref())?;
+        gathered.add(supervisor.watch(retention::start(&ctx, section).await?))?;
+    }
+    if backups::BUILT {
+        let section = section(ComponentName::Backups, cfg.backup.as_ref())?;
+        gathered.add(supervisor.watch(backups::start(&ctx, section).await?))?;
+    }
+    let links = if sources::BUILT {
+        let section = section(ComponentName::Sources, cfg.sources.as_ref())?;
+        let (component, links) = sources::start(&ctx, section).await?;
+        gathered.add(supervisor.watch(component))?;
+        Some(links)
+    } else {
+        None
+    };
+    if lifecycle::BUILT {
+        let section = section(ComponentName::Lifecycle, cfg.sources.as_ref())?;
+        let links = section_links(links.as_ref())?;
+        gathered.add(supervisor.watch(lifecycle::start(&ctx, section, links).await?))?;
+    }
+    if gateway::BUILT {
+        let discord = section(ComponentName::Gateway, cfg.discord.as_ref())?;
+        let bot = section(ComponentName::Gateway, cfg.discord_bot.as_ref())?;
+        gathered.add(supervisor.watch(gateway::start(&ctx, discord, bot).await?))?;
+    }
+    let Contributions {
+        senders,
+        kind_ops,
+        web: parts,
+    } = gathered;
+    let senders = SenderRegistry::from_contributions(senders)?;
+    let kinds = KindOpsRegistry::from_contributions(kind_ops)?;
+    supervisor.watch(delivery::start(&ctx, senders).await?);
+    let started = web::start(&ctx, &cfg.core, parts.complete(), kinds, metrics).await?;
+    supervisor.watch(started.component);
+    Ok(started.local_addr)
+}
+
+/// The links lifecycle shares with sources, which start first.
+fn section_links(
+    links: Option<&sources::SourceLinks>,
+) -> Result<&sources::SourceLinks, StartError> {
+    links.ok_or_else(|| StartError::Component {
+        name: ComponentName::Lifecycle,
+        source: "it needs the sources component, which is not built".into(),
+    })
+}
+
+/// While the tenant has no Owner: creates it from `POLYZING_ADMIN_PASSWORD_FILE` when that is
+/// set, or else makes sure the setup token file exists. Once it has one, a setup token file left
+/// behind is deleted.
+async fn first_owner(
+    store: &SqliteStore,
+    tenant: TenantId,
+    core: &CoreConfig,
+    clock: &Arc<dyn Clock>,
+) -> Result<(), StartError> {
+    let path = core.setup_token_path();
+    if store.owner_credentials(tenant).await?.is_some() {
+        return blocking("the setup token file", move || {
+            remove_stale_token(&path);
+            Ok(())
+        })
+        .await;
+    }
+    if let Some(file) = core.admin_password_file.clone() {
+        let hash = blocking("the admin password", move || password_from_file(&file)).await?;
+        match store
+            .create_owner(tenant, &hash, AuditActor::System, clock.now())
+            .await
+        {
+            Ok(_) => tracing::info!("first boot: the Owner was created from {ADMIN_PASSWORD_FILE}"),
+            Err(StoreError::Conflict) => {}
+            Err(error) => return Err(error.into()),
+        }
+        return Ok(());
+    }
+    let shown = path.clone();
+    blocking("the setup token file", move || {
+        ensure_setup_token(&path).map_err(|source| StartError::Io {
+            what: "the setup token file",
+            source,
+        })
+    })
+    .await?;
+    tracing::info!(
+        path = %shown.display(),
+        "first boot: finish setup at the link polyzing admin setup-url prints; its token is in this file"
+    );
+    Ok(())
+}
+
+/// The longest admin password file read; a password is far shorter.
+const MAX_PASSWORD_FILE_BYTES: u64 = 1_024;
+
+/// The hash of the password in `file`, one trailing newline dropped. Blocking: reads the file
+/// and runs argon2.
+fn password_from_file(file: &Path) -> Result<PasswordHash, StartError> {
+    let invalid = |reason: String| {
+        StartError::Config(ConfigError::Invalid {
+            variable: ADMIN_PASSWORD_FILE,
+            reason,
+        })
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::fs::File::open(file)
+        .and_then(|opened| {
+            opened
+                .take(MAX_PASSWORD_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|source| {
+            StartError::Config(ConfigError::Unreadable {
+                variable: ADMIN_PASSWORD_FILE,
+                source,
+            })
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PASSWORD_FILE_BYTES {
+        return Err(invalid(format!(
+            "the file is longer than {MAX_PASSWORD_FILE_BYTES} bytes"
+        )));
+    }
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| invalid("the password is not UTF-8".to_owned()))?;
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if text.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(invalid(format!(
+            "the password needs at least {MIN_PASSWORD_CHARS} characters"
+        )));
+    }
+    let password = SecretString::from(text.to_owned());
+    PasswordHash::hash(&password).map_err(|error| StartError::Io {
+        what: "hashing the admin password",
+        source: io::Error::other(error),
+    })
+}
+
+/// A token file is never longer than this: 43 characters and a newline, with room to spare.
+const MAX_TOKEN_FILE_BYTES: u64 = 64;
+
+/// Keeps a usable token file at `path` (regular, mode 0600 or stricter, holding a token), so a
+/// link printed before a restart still works; otherwise writes a new token there, mode 0600,
+/// through a temporary file renamed into place. Blocking.
+fn ensure_setup_token(path: &Path) -> io::Result<()> {
+    if usable_token(path) {
+        return Ok(());
+    }
+    let token = SetupToken::generate().map_err(io::Error::other)?;
+    let new = temporary(path);
+    match std::fs::remove_file(&new) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)?;
+    let mut text = Zeroizing::new(String::with_capacity(MAX_TOKEN_FILE_BYTES as usize));
+    text.push_str(token.expose_secret());
+    text.push('\n');
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&new, path)
+}
+
+/// `path` with `.new` appended to its file name.
+fn temporary(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(ToOwned::to_owned).unwrap_or_default();
+    name.push(".new");
+    path.with_file_name(name)
+}
+
+/// Whether `path` is a token file `/setup` accepts. Never logs or returns the token.
+fn usable_token(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 {
+        return false;
+    }
+    let mut text = Zeroizing::new(String::new());
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_TOKEN_FILE_BYTES).read_to_string(&mut text));
+    read.is_ok() && SetupToken::parse(text.strip_suffix('\n').unwrap_or(&text)).is_ok()
+}
+
+/// Deletes a setup token file that outlived setup; a failure is logged, as setup refuses once
+/// the Owner exists whatever the file holds.
+fn remove_stale_token(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "deleted a setup token file left after setup")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "a setup token file left after setup could not be deleted");
+        }
+    }
 }
 
 /// Why the app stopped other than by a requested shutdown.
