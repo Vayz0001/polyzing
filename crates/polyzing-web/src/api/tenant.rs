@@ -5,9 +5,7 @@
 //! until U23 builds schedules, except `null`. A change answers with the settings and how
 //! activation went.
 
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::{Request, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -16,7 +14,7 @@ use polyzing_store::error::StoreError;
 use polyzing_store::rules::{TenantSettings, TenantSettingsPatch};
 use serde_json::{Value, json};
 
-use super::destinations::{Members, quiet_schedule_refused, typed};
+use super::destinations::{members, quiet_schedule_refused, refused, typed};
 use super::rules::{ApiError, Reply, activation, invalid, store_error, with};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
@@ -43,18 +41,18 @@ async fn show<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -
 async fn update<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Reply {
     owner_only(&principal)?;
     let tenant = principal.tenant();
-    let mut body = Members::parse(body)?;
+    let mut body = members(request).await?;
     let ops_destination = body.clearable("ops_destination", typed::<DestinationId>);
     let quiet = body.clearable("default_quiet_schedule", quiet_schedule_refused);
     let patch = TenantSettingsPatch {
         ops_destination,
         default_quiet_schedule: quiet.map(|_| None),
     };
-    let patch = body.finish(Some(patch))?;
+    let patch = body.finish(Some(patch)).map_err(refused)?;
     if patch == TenantSettingsPatch::default() {
         return Err(invalid("", "nothing to change"));
     }

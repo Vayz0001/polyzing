@@ -262,15 +262,22 @@ impl DestinationKindOps for FakeKind {
     }
 }
 
-/// An engine that activates every saved revision at once and records it.
+/// An engine that activates every saved revision at once and records it. When given a store
+/// with [`Engine::wipe_next`], its next activation first deletes every destination of the
+/// tenant, as a concurrent delete between a change's write and its reply would.
 #[derive(Default)]
 struct Engine {
     activations: Mutex<Vec<(TenantId, ConfigRevision)>>,
+    wipe: Mutex<Option<Arc<SqliteStore>>>,
 }
 
 impl Engine {
     fn activations(&self) -> Vec<(TenantId, ConfigRevision)> {
         lock(&self.activations).clone()
+    }
+
+    fn wipe_next(&self, store: &Arc<SqliteStore>) {
+        *lock(&self.wipe) = Some(Arc::clone(store));
     }
 }
 
@@ -281,7 +288,22 @@ impl EngineControl for Engine {
         saved: ConfigRevision,
     ) -> BoxFuture<'_, Result<Activation, EngineUnavailable>> {
         lock(&self.activations).push((tenant, saved));
-        Box::pin(ready(Ok(Activation::Active(saved))))
+        let wipe = lock(&self.wipe).take();
+        Box::pin(async move {
+            if let Some(store) = wipe {
+                let all = store
+                    .destinations(tenant)
+                    .await
+                    .map_err(|_| EngineUnavailable::Failed)?;
+                for destination in all {
+                    store
+                        .delete_destination(tenant, destination.id, NOW)
+                        .await
+                        .map_err(|_| EngineUnavailable::Failed)?;
+                }
+            }
+            Ok(Activation::Active(saved))
+        })
     }
 
     fn test_rule(
@@ -957,7 +979,7 @@ async fn invalid_patches_change_nothing() -> TestResult {
     let saved = h.store.config_revision(h.tenant).await?;
     let cases = [
         (json!({}), vec![""]),
-        (json!({"name": null}), vec!["/name"]),
+        (json!({"name": null}), vec![""]),
         (json!({"kind": "webhook"}), vec!["/kind"]),
         (json!({"class": "human"}), vec!["/class"]),
         (json!({"status": "suspended"}), vec!["/status"]),
@@ -1516,5 +1538,145 @@ async fn the_router_builds_and_serves_every_path_of_this_unit() -> TestResult {
             reply.status
         );
     }
+    Ok(())
+}
+
+// --- Review round 1 --------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_new_secret_is_shown_even_when_the_destination_is_gone_by_the_reply() -> TestResult {
+    let h = harness().await?;
+    h.engine.wipe_next(&h.store);
+    let body = json!({ "kind": "webhook", "name": "Hooks", "config": { "url": URL_A } });
+    let reply = h.api(Method::POST, "/v1/destinations", Some(body)).await?;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    assert_eq!(reply.json["secret"], secret(1));
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(reply.json["name"], "Hooks");
+    assert_eq!(reply.json["config_generation"], 1);
+    assert_eq!(reply.json["config"]["url"], URL_A);
+    assert!(
+        h.store.destinations(h.tenant).await?.is_empty(),
+        "deleted before the reply"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rotated_secret_is_shown_even_when_the_destination_is_gone_by_the_reply() -> TestResult {
+    let h = harness().await?;
+    let id = id_of(&h.create("Hooks").await?)?;
+    h.engine.wipe_next(&h.store);
+    let change = json!({"name": "Rotated", "config": {"rotate_secret": true}});
+    let reply = h.api(Method::PATCH, &path(id), Some(change)).await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json["secret"], secret(2));
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(reply.json["name"], "Rotated");
+    assert_eq!(reply.json["config"]["url"], URL_A);
+    // Whether the target moved is the store's to say, and the row could not be read back.
+    assert_eq!(reply.json["config_generation"], Value::Null);
+    assert_eq!(reply.json["activation"], "active");
+
+    // A change without a new config knows its generation without reading the row back.
+    let id = id_of(&h.create("Again").await?)?;
+    h.engine.wipe_next(&h.store);
+    let reply = h
+        .api(Method::PATCH, &path(id), Some(json!({"name": "Renamed"})))
+        .await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json["name"], "Renamed");
+    assert_eq!(reply.json["config_generation"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_rotate_secret_is_invalid_and_only_the_overlap_conflicts() -> TestResult {
+    let h = harness().await?;
+    let id = id_of(&h.create("Hooks").await?)?;
+    let stored = h.stored(id).await?;
+    for value in [json!("yes"), json!(1), json!({})] {
+        let change = json!({"config": {"rotate_secret": value}});
+        let reply = h.api(Method::PATCH, &path(id), Some(change)).await?;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{value}: {}",
+            reply.text
+        );
+        assert_eq!(pointers(&reply), ["/config/rotate_secret"], "{value}");
+    }
+    assert_eq!(
+        h.kind.calls().len(),
+        1,
+        "a malformed member never reaches the kind"
+    );
+
+    // During an overlap, a rotate_secret the kind refuses for its value is still invalid.
+    *lock(&h.kind.rotating) = Some("2025-11-25T16:00:00.000Z");
+    let change = json!({"config": {"rotate_secret": false}});
+    let reply = h.api(Method::PATCH, &path(id), Some(change)).await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text
+    );
+    assert_eq!(pointers(&reply), ["/config/rotate_secret"]);
+    let change = json!({"config": {"rotate_secret": true}});
+    let reply = h.api(Method::PATCH, &path(id), Some(change)).await?;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(h.stored(id).await?, stored);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs U08c requeue pin"]
+async fn a_replay_pins_the_generation_current_at_the_replay() -> TestResult {
+    let h = harness().await?;
+    let id = id_of(&h.create("Hooks").await?)?;
+    let (alert, row) = h.commit_row(id, 1).await?;
+    let moved = h
+        .api(
+            Method::PATCH,
+            &path(id),
+            Some(json!({"config": {"url": URL_B}})),
+        )
+        .await?;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.text);
+    assert_eq!(h.skip_changed(id, 2).await?, 1);
+    // Edited again between the skip and the replay.
+    let url_c = "https://hooks.example.com/c";
+    let again = h
+        .api(
+            Method::PATCH,
+            &path(id),
+            Some(json!({"config": {"url": url_c}})),
+        )
+        .await?;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+    let current = h.stored(id).await?.config_generation;
+    assert_eq!(current, 3);
+
+    let reply = h
+        .api(Method::POST, &format!("{}/replay", path(id)), None)
+        .await?;
+    assert_eq!(reply.json, json!({"requeued": 1}), "{}", reply.text);
+    assert_eq!(
+        h.delivery_status(alert, row).await?,
+        DeliveryStatus::Pending
+    );
+    let now = h.clock.now();
+    let token = ClaimToken::new(now);
+    let max = NonZeroU32::new(10).ok_or("zero")?;
+    let claimed = h
+        .store
+        .claim(h.tenant, id, &token, now, Duration::from_secs(60), max)
+        .await?;
+    let pinned: Vec<(DeliveryId, u64)> = claimed
+        .iter()
+        .map(|claimed| (claimed.id, claimed.destination_generation))
+        .collect();
+    assert_eq!(pinned, [(row, current)]);
     Ok(())
 }

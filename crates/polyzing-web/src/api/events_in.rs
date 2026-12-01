@@ -373,6 +373,20 @@ impl ObjectBody {
         }
     }
 
+    /// The member `name` of a change read by `read`: `None` when it is absent, `Some(None)` when
+    /// it is `null` (clear it), and `None` once its problem is recorded, which `finish` reports.
+    pub(crate) fn clearable<T>(
+        &mut self,
+        name: &str,
+        read: impl FnOnce(Value) -> Result<T, FieldError>,
+    ) -> Option<Option<T>> {
+        if self.members.iter().any(|(key, _)| key == name) {
+            self.optional(name, read)
+        } else {
+            None
+        }
+    }
+
     /// The member `name` read by `read`, which must be present and not `null`.
     pub(crate) fn required<T>(
         &mut self,

@@ -143,7 +143,7 @@ fn prepare_error(error: PrepareError) -> ApiError {
 /// # Errors
 ///
 /// [`JoinError`] when the task panicked.
-async fn write_under<S>(
+pub(crate) async fn write_under<S>(
     store: Arc<S>,
     held: DestinationLock,
     tenant: TenantId,

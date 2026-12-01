@@ -22,15 +22,12 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::CACHE_CONTROL;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
 use polyzing_core::ids::{ConfigRevision, DestinationId, TenantId};
 use polyzing_core::rules::ast::{MentionId, RouteFormat, RuleDuration};
@@ -41,18 +38,19 @@ use polyzing_delivery::kinds::{
 use polyzing_delivery::webhook::ROTATE_SECRET;
 use polyzing_store::auth::ApiScope;
 use polyzing_store::rules::{
-    AllowedMentions, DestinationName, DestinationPatch, DestinationStatusChange, DestinationStore,
-    NewDestination, SealedConfig, StoredDestination,
+    AllowedMentions, DestinationName, DestinationPatch, DestinationStatusChange, NewDestination,
+    SealedConfig, StoredDestination,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use super::destinations_webhook::{DestinationLock, lock_destination};
+use super::destinations_webhook::{DestinationLock, lock_destination, write_under};
+use super::events_in::{ObjectBody, Refusal, read_body};
 use super::rules::{
     ApiError, Reply, activation, allow, conflict, internal, invalid, not_found, parse_id,
-    read_json, store_error, time, with,
+    store_error, time, with,
 };
 use crate::ctx::{AppCtx, WebStore};
 use crate::not_implemented;
@@ -95,7 +93,12 @@ async fn list<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -
     let destinations = ctx.store.destinations(tenant).await.map_err(store_error)?;
     let destinations = destinations
         .iter()
-        .map(|destination| destination_json(&ctx.destination_kinds, tenant, destination))
+        .map(|destination| {
+            destination_json(
+                destination,
+                shown(&ctx.destination_kinds, tenant, destination),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({ "destinations": destinations })).into_response())
 }
@@ -109,38 +112,41 @@ async fn show<S: WebStore>(
     allow(&principal, ApiScope::DestinationsManage)?;
     let tenant = principal.tenant();
     let destination = stored(&ctx, tenant, parse_id(&id)?).await?;
-    Ok(Json(destination_json(
-        &ctx.destination_kinds,
-        tenant,
-        &destination,
-    )?)
-    .into_response())
+    let shown = shown(&ctx.destination_kinds, tenant, &destination);
+    Ok(Json(destination_json(&destination, shown)?).into_response())
 }
 
-/// `POST /v1/destinations`: 201 with the destination, active, and the secret the kind made.
+/// `POST /v1/destinations`: 201 with the destination, active, and the secret the kind made. A
+/// member other than `kind`, `name` and `config` that is left out or `null` takes its default.
+/// The answer is built from what was written, never read back, so a secret the kind made is
+/// shown whatever happens to the destination after the write.
 async fn create<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Reply {
     allow(&principal, ApiScope::DestinationsManage)?;
     let tenant = principal.tenant();
-    let mut body = Members::parse(body)?;
+    let mut body = members(request).await?;
     let kind = body.required("kind", typed::<DestinationKind>);
     let name = body.required("name", typed::<DestinationName>);
     let config = body.required("config", Ok);
-    let class = body.optional("class", typed::<DestinationClass>);
-    let auto_route = body.optional("auto_route", typed::<bool>);
-    let mentions = body.optional("mentions", allowed_mentions);
-    let digest_every = body.optional("digest_every", digest_every);
-    let digest_max_items = body.optional("digest_max_items", digest_max_items);
-    let default_format = body.optional("default_format", typed::<RouteFormat>);
+    let class = body.optional("class", typed::<DestinationClass>).flatten();
+    let auto_route = body.optional("auto_route", typed::<bool>).flatten();
+    let mentions = body.optional("mentions", allowed_mentions).flatten();
+    let digest_every = body.optional("digest_every", digest_every).flatten();
+    let digest_max_items = body
+        .optional("digest_max_items", digest_max_items)
+        .flatten();
+    let default_format = body
+        .optional("default_format", typed::<RouteFormat>)
+        .flatten();
     body.optional("quiet_schedule", quiet_schedule_refused);
     let required = kind
         .zip(name)
         .zip(config)
         .map(|((kind, name), config)| (kind, name, config));
-    let (kind, name, config) = body.finish(required)?;
+    let (kind, name, config) = body.finish(required).map_err(refused)?;
     let Some(ops) = ctx.destination_kinds.get(kind) else {
         return Err(not_implemented::response(kind_unit(kind)).into());
     };
@@ -152,7 +158,7 @@ async fn create<S: WebStore>(
     let prepared = ops
         .prepare(tenant, id, &config, None)
         .await
-        .map_err(|error| config_refused(error, Exists::No))?;
+        .map_err(|error| config_refused(error, Rotation::NotAsked))?;
     let new = NewDestination {
         id,
         kind,
@@ -170,17 +176,17 @@ async fn create<S: WebStore>(
         quiet_schedule: None,
     };
     let limits = ctx.entitlements.limits(tenant);
-    let (id, revision) = ctx
+    let (_, revision) = ctx
         .store
         .create_destination(tenant, &new, &limits, now)
         .await
         .map_err(store_error)?;
     let activation = activation(&ctx, tenant, revision).await;
-    let destination = stored(&ctx, tenant, id).await?;
-    let body = with(
-        destination_json(&ctx.destination_kinds, tenant, &destination)?,
-        activation,
-    );
+    let shown = Shown {
+        config: prepared.public,
+        error: Value::Null,
+    };
+    let body = with(destination_json(&created(new, now), shown)?, activation);
     Ok(revealing(
         StatusCode::CREATED,
         body,
@@ -216,30 +222,33 @@ impl Change {
 }
 
 /// `PATCH /v1/destinations/{id}`: a member left out keeps its value; `null` resets the digest
-/// cadence and size to their defaults and clears the default format and quiet schedule.
+/// cadence and size to their defaults and clears the default format and quiet schedule, and on
+/// any other member is the same as leaving it out. The answer is built from what was written,
+/// never read back, so a secret the kind made is shown whatever happens after the write; only
+/// the `config_generation` of a new config is read back, being the store's to decide.
 async fn update<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
     Path(id): Path<String>,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Reply {
     allow(&principal, ApiScope::DestinationsManage)?;
     let tenant = principal.tenant();
     let id: DestinationId = parse_id(&id)?;
-    let mut body = Members::parse(body)?;
+    let mut body = members(request).await?;
     let change = Change {
-        name: body.optional("name", typed::<DestinationName>),
-        class: body.optional("class", typed::<DestinationClass>),
-        auto_route: body.optional("auto_route", typed::<bool>),
-        config: body.optional("config", Ok),
-        mentions: body.optional("mentions", allowed_mentions),
+        name: body.optional("name", typed::<DestinationName>).flatten(),
+        class: body.optional("class", typed::<DestinationClass>).flatten(),
+        auto_route: body.optional("auto_route", typed::<bool>).flatten(),
+        config: body.optional("config", config_change).flatten(),
+        mentions: body.optional("mentions", allowed_mentions).flatten(),
         digest_every: body.clearable("digest_every", digest_every),
         digest_max_items: body.clearable("digest_max_items", digest_max_items),
         default_format: body.clearable("default_format", typed::<RouteFormat>),
         quiet_schedule: body.clearable("quiet_schedule", quiet_schedule_refused),
     };
-    let status = body.optional("status", status_in);
-    let change = body.finish(Some(change))?;
+    let status = body.optional("status", status_in).flatten();
+    let change = body.finish(Some(change)).map_err(refused)?;
     let status = match (status, change.is_empty()) {
         (Some(_), false) => {
             return Err(invalid(
@@ -252,22 +261,86 @@ async fn update<S: WebStore>(
     };
     let held = lock_destination(tenant, id).await;
     let current = stored(&ctx, tenant, id).await?;
-    let (revision, reveal) = match status {
+    let changed = match status {
         Some(status) => {
             // A status write leaves the config alone, so the lock need not outlive it.
             let revision = set_status(&ctx, tenant, &current, status).await?;
             drop(held);
-            (revision, None)
+            Changed {
+                revision,
+                snapshot: StoredDestination {
+                    status,
+                    status_reason: None,
+                    ..current
+                },
+                public: None,
+                reveal: None,
+            }
         }
         None => changed(&ctx, held, tenant, &current, change).await?,
     };
-    let activation = activation(&ctx, tenant, revision).await;
-    let destination = stored(&ctx, tenant, id).await?;
-    let body = with(
-        destination_json(&ctx.destination_kinds, tenant, &destination)?,
-        activation,
-    );
+    let activation = activation(&ctx, tenant, changed.revision).await;
+    let Changed {
+        snapshot,
+        public,
+        reveal,
+        ..
+    } = changed;
+    let mut body = match public {
+        None => {
+            let shown = shown(&ctx.destination_kinds, tenant, &snapshot);
+            destination_json(&snapshot, shown)?
+        }
+        Some(config) => {
+            let generation = written_generation(&ctx, tenant, &snapshot).await;
+            let shown = Shown {
+                config,
+                error: Value::Null,
+            };
+            let mut body = destination_json(&snapshot, shown)?;
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("config_generation".to_owned(), json!(generation));
+            }
+            body
+        }
+    };
+    body = with(body, activation);
     Ok(revealing(StatusCode::OK, body, reveal.as_ref()))
+}
+
+/// What a change wrote, for its answer.
+struct Changed {
+    revision: ConfigRevision,
+    /// The destination as the change left it, with the `config_generation` it had before.
+    snapshot: StoredDestination,
+    /// The public view of the config the change wrote, when it wrote one.
+    public: Option<Value>,
+    /// A secret the kind made, shown this once.
+    reveal: Option<SecretString>,
+}
+
+/// The `config_generation` the store gave the config in `snapshot` that this request wrote,
+/// read back. Only the store knows whether the target moved, so this is the one read an answer
+/// makes; `None` when it fails or another change has replaced the config since.
+async fn written_generation<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    snapshot: &StoredDestination,
+) -> Option<u64> {
+    match ctx.store.destination(tenant, snapshot.id).await {
+        Ok(Some(stored)) if stored.config_enc == snapshot.config_enc => {
+            Some(stored.config_generation)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                destination = %snapshot.id,
+                "api: a changed destination could not be read back"
+            );
+            None
+        }
+    }
 }
 
 /// Turns `current` on or off, unless the plan suspended it.
@@ -294,15 +367,14 @@ async fn set_status<S: WebStore>(
 }
 
 /// Applies `change` to `current` while `held`: the kind seals a new config from the stored one,
-/// and the write releases the lock once the store has answered. Returns the saved revision and
-/// the secret the kind made, if it made one.
+/// and the write releases the lock once the store has answered.
 async fn changed<S: WebStore>(
     ctx: &AppCtx<S>,
     held: DestinationLock,
     tenant: TenantId,
     current: &StoredDestination,
     change: Change,
-) -> Result<(ConfigRevision, Option<SecretString>), ApiError> {
+) -> Result<Changed, ApiError> {
     if let Some(class) = change.class {
         check_class(current.kind, class, "/class")?;
     }
@@ -321,15 +393,16 @@ async fn changed<S: WebStore>(
         Some(config) => Some(prepare_change(ctx, tenant, current, config).await?),
         None => None,
     };
-    let (config, reveal) = match prepared {
+    let (config, public, reveal) = match prepared {
         Some(prepared) => (
             Some(SealedConfig {
                 sealed: prepared.sealed,
                 target: prepared.target,
             }),
+            Some(prepared.public),
             prepared.reveal,
         ),
-        None => (None, None),
+        None => (None, None, None),
     };
     let patch = DestinationPatch {
         name: change.name,
@@ -342,10 +415,65 @@ async fn changed<S: WebStore>(
         default_format: change.default_format,
         quiet_schedule: change.quiet_schedule.map(|_| None),
     };
+    let snapshot = patched(current, &patch);
     let now = ctx.clock.now();
-    let revision =
-        write_under(Arc::clone(&ctx.store), held, tenant, current.id, patch, now).await?;
-    Ok((revision, reveal))
+    let revision = write_under(Arc::clone(&ctx.store), held, tenant, current.id, patch, now)
+        .await
+        .map_err(|error| internal(format!("a destination write failed to finish: {error}")))?
+        .map_err(store_error)?;
+    Ok(Changed {
+        revision,
+        snapshot,
+        public,
+        reveal,
+    })
+}
+
+/// `current` as `patch` leaves it, as the store applies a patch, with the
+/// `config_generation` it had before.
+fn patched(current: &StoredDestination, patch: &DestinationPatch) -> StoredDestination {
+    StoredDestination {
+        name: patch.name.clone().unwrap_or_else(|| current.name.clone()),
+        class: patch.class.unwrap_or(current.class),
+        auto_route: patch.auto_route.unwrap_or(current.auto_route),
+        config_enc: patch.config.as_ref().map_or_else(
+            || current.config_enc.clone(),
+            |config| config.sealed.clone(),
+        ),
+        mentions: patch
+            .mentions
+            .clone()
+            .unwrap_or_else(|| current.mentions.clone()),
+        digest_every: patch.digest_every.unwrap_or(current.digest_every),
+        digest_max_items: patch.digest_max_items.unwrap_or(current.digest_max_items),
+        default_format: patch
+            .default_format
+            .clone()
+            .unwrap_or_else(|| current.default_format.clone()),
+        quiet_schedule: patch.quiet_schedule.unwrap_or(current.quiet_schedule),
+        ..current.clone()
+    }
+}
+
+/// `new` as the store creates it at `now`: active, at `config_generation` 1.
+fn created(new: NewDestination, now: polyzing_core::clock::UtcMillis) -> StoredDestination {
+    StoredDestination {
+        id: new.id,
+        kind: new.kind,
+        class: new.class,
+        name: new.name,
+        auto_route: new.auto_route,
+        config_enc: new.config.sealed,
+        config_generation: 1,
+        status: DestinationStatus::Active,
+        status_reason: None,
+        mentions: new.mentions,
+        digest_every: new.digest_every,
+        digest_max_items: new.digest_max_items,
+        default_format: new.default_format,
+        quiet_schedule: new.quiet_schedule,
+        created_at: now,
+    }
 }
 
 /// The kind's new sealed config for `current` from the `config` a PATCH sent.
@@ -360,33 +488,7 @@ async fn prepare_change<S: WebStore>(
     };
     ops.prepare(tenant, current.id, config, Some(current))
         .await
-        .map_err(|error| config_refused(error, Exists::Yes))
-}
-
-/// Writes `patch` to `tenant`'s `destination` in a task of its own that releases `held` once
-/// the store has answered. The writer commits a queued job whether or not anyone still awaits it,
-/// so the lock must outlive a request dropped mid-write: otherwise the next change would read the
-/// config this write is about to replace. The rotation (`destinations_webhook`) writes the same
-/// way.
-async fn write_under<S: DestinationStore + 'static>(
-    store: Arc<S>,
-    held: DestinationLock,
-    tenant: TenantId,
-    destination: DestinationId,
-    patch: DestinationPatch,
-    now: UtcMillis,
-) -> Result<ConfigRevision, ApiError> {
-    let write = tokio::spawn(async move {
-        let written = store
-            .update_destination(tenant, destination, &patch, now)
-            .await;
-        drop(held);
-        written
-    });
-    write
-        .await
-        .map_err(|error| internal(format!("a destination write failed to finish: {error}")))?
-        .map_err(store_error)
+        .map_err(|error| config_refused(error, Rotation::of(config)))
 }
 
 /// `DELETE /v1/destinations/{id}`: 204. Its delivery log stays; its queued rows are skipped.
@@ -522,27 +624,38 @@ fn check_format(
     Ok(())
 }
 
-/// Whether the destination a config is prepared for exists yet.
+/// Whether a config change asks for a new secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Exists {
-    No,
-    Yes,
+enum Rotation {
+    NotAsked,
+    Asked,
 }
 
-/// A config the kind refused. For an existing destination, a refused `rotate_secret` conflicts
-/// with the stored config (a rotation still in its overlap) and is 409; every other problem is
-/// `/validation` under `/config`.
-fn config_refused(error: PrepareError, exists: Exists) -> ApiError {
+impl Rotation {
+    /// Whether `config` sends `"rotate_secret": true`.
+    fn of(config: &Value) -> Self {
+        if config.get(ROTATE_SECRET) == Some(&Value::Bool(true)) {
+            Self::Asked
+        } else {
+            Self::NotAsked
+        }
+    }
+}
+
+/// A config the kind refused. When a change asked for a rotation, the kind's refusal of
+/// `rotate_secret` conflicts with the stored config (a rotation still in its overlap) and is 409;
+/// every other problem is `/validation` under `/config`.
+fn config_refused(error: PrepareError, rotation: Rotation) -> ApiError {
     match error {
         PrepareError::Unavailable(detail) => Problem::Unavailable { retry_after: None }
             .response(Some(&format!("The config could not be checked: {detail}.")))
             .into(),
         PrepareError::Store(error) => store_error(error),
         PrepareError::Invalid(problems) => {
-            let rotation = format!("/{ROTATE_SECRET}");
-            let rotating = problems.iter().find(|problem| problem.pointer == rotation);
+            let pointer = format!("/{ROTATE_SECRET}");
+            let rotating = problems.iter().find(|problem| problem.pointer == pointer);
             match rotating {
-                Some(problem) if exists == Exists::Yes => conflict(&problem.detail),
+                Some(problem) if rotation == Rotation::Asked => conflict(&problem.detail),
                 _ => Problem::Validation(
                     problems
                         .into_iter()
@@ -558,14 +671,16 @@ fn config_refused(error: PrepareError, exists: Exists) -> ApiError {
     }
 }
 
-/// `destination` as the API shows it: its config as the kind shows it, secrets masked, or
+/// A destination's config as the API shows it: the kind's public view, secrets masked, or
 /// `null` with `config_error` saying why (`kind_unavailable`, `unreadable`).
-fn destination_json(
-    kinds: &KindOpsRegistry,
-    tenant: TenantId,
-    destination: &StoredDestination,
-) -> Result<Value, ApiError> {
-    let (config, config_error) = match kinds.get(destination.kind) {
+struct Shown {
+    config: Value,
+    error: Value,
+}
+
+/// `tenant`'s `destination`'s config as its kind shows it.
+fn shown(kinds: &KindOpsRegistry, tenant: TenantId, destination: &StoredDestination) -> Shown {
+    let (config, error) = match kinds.get(destination.kind) {
         None => (Value::Null, Value::from("kind_unavailable")),
         Some(ops) => match ops.public_config(tenant, destination) {
             Ok(config) => (config, Value::Null),
@@ -578,6 +693,11 @@ fn destination_json(
             }
         },
     };
+    Shown { config, error }
+}
+
+/// `destination` as the API shows it, with its config `shown`.
+fn destination_json(destination: &StoredDestination, shown: Shown) -> Result<Value, ApiError> {
     Ok(json!({
         "id": destination.id,
         "kind": destination.kind,
@@ -586,8 +706,8 @@ fn destination_json(
         "auto_route": destination.auto_route,
         "status": destination.status,
         "status_reason": destination.status_reason.as_ref().map(|reason| reason.as_str()),
-        "config": config,
-        "config_error": config_error,
+        "config": shown.config,
+        "config_error": shown.error,
         "config_generation": destination.config_generation,
         "mentions": destination.mentions,
         "digest_every": destination.digest_every.map(duration_text),
@@ -611,116 +731,26 @@ fn duration_text(every: Duration) -> String {
 
 // --- Request members -------------------------------------------------------------------------------
 
-/// A JSON object body read member by member, keeping an absent member apart from `null` (which a
-/// PATCH uses to clear a value), and collecting a [`FieldError`] for every member at fault so
-/// one `/validation` names them all. Members left unread are unknown fields.
-pub(super) struct Members {
-    fields: Map<String, Value>,
-    errors: Vec<FieldError>,
+/// The members of a request's JSON object body.
+pub(super) async fn members(request: Request) -> Result<ObjectBody, ApiError> {
+    let body = read_body(request).await.map_err(refused)?;
+    ObjectBody::parse(&body).map_err(refused)
 }
 
-impl Members {
-    /// The members of a request body, which must be one JSON object.
-    pub(super) fn parse(body: Result<Bytes, BytesRejection>) -> Result<Self, ApiError> {
-        match read_json(body)? {
-            Value::Object(fields) => Ok(Self {
-                fields,
-                errors: Vec::new(),
-            }),
-            _ => Err(invalid("", "expected a JSON object")),
-        }
-    }
+/// A refusal of the shared body reader as this module's error.
+pub(super) fn refused(refusal: Refusal) -> ApiError {
+    ApiError::from(refusal.into_response())
+}
 
-    /// The member `name`: `None` when absent, `Some(None)` when `null`, and `None` once a
-    /// problem is recorded too, which [`Members::finish`] reports.
-    fn take<T>(
-        &mut self,
-        name: &str,
-        read: impl FnOnce(Value) -> Result<T, FieldError>,
-    ) -> Option<Option<T>> {
-        let value = self.fields.remove(name)?;
-        if value.is_null() {
-            return Some(None);
-        }
-        match read(value) {
-            Ok(value) => Some(Some(value)),
-            Err(error) => {
-                self.errors.push(FieldError {
-                    pointer: format!("/{name}{}", error.pointer),
-                    detail: error.detail,
-                });
-                None
-            }
-        }
-    }
-
-    /// The member `name`, which must be present and not `null`.
-    pub(super) fn required<T>(
-        &mut self,
-        name: &str,
-        read: impl FnOnce(Value) -> Result<T, FieldError>,
-    ) -> Option<T> {
-        let present = self.fields.contains_key(name);
-        match self.take(name, read) {
-            Some(Some(value)) => Some(value),
-            Some(None) => {
-                self.error(name, "required; null is not a value here");
-                None
-            }
-            None if !present => {
-                self.error(name, "required");
-                None
-            }
-            None => None,
-        }
-    }
-
-    /// The member `name`, which may be left out but is never `null`.
-    pub(super) fn optional<T>(
-        &mut self,
-        name: &str,
-        read: impl FnOnce(Value) -> Result<T, FieldError>,
-    ) -> Option<T> {
-        match self.take(name, read)? {
-            Some(value) => Some(value),
-            None => {
-                self.error(name, "null is not a value here: omit the member instead");
-                None
-            }
-        }
-    }
-
-    /// The member `name` of a change: `None` when left out, `Some(None)` when `null` (clear it).
-    pub(super) fn clearable<T>(
-        &mut self,
-        name: &str,
-        read: impl FnOnce(Value) -> Result<T, FieldError>,
-    ) -> Option<Option<T>> {
-        self.take(name, read)
-    }
-
-    fn error(&mut self, name: &str, detail: &str) {
-        self.errors.push(FieldError {
-            pointer: format!("/{name}"),
-            detail: detail.to_owned(),
-        });
-    }
-
-    /// Ends the read with `value`, built from the members read.
-    ///
-    /// # Errors
-    ///
-    /// `/validation` naming every problem recorded and every member left unread.
-    pub(super) fn finish<T>(mut self, value: Option<T>) -> Result<T, ApiError> {
-        let unknown: Vec<String> = self.fields.keys().cloned().collect();
-        for name in unknown {
-            self.error(&name, "unknown field");
-        }
-        match value {
-            Some(value) if self.errors.is_empty() => Ok(value),
-            _ if self.errors.is_empty() => Err(internal("a request member was lost unreported")),
-            _ => Err(Problem::Validation(self.errors).into()),
-        }
+/// The member `config` of a change, which the kind checks. A `rotate_secret` that is not a
+/// boolean is malformed here, so only the kind's refusal of an asked rotation is a conflict.
+fn config_change(value: Value) -> Result<Value, FieldError> {
+    match value.get(ROTATE_SECRET) {
+        Some(flag) if !flag.is_boolean() => Err(FieldError {
+            pointer: format!("/{ROTATE_SECRET}"),
+            detail: "must be true or false".to_owned(),
+        }),
+        _ => Ok(value),
     }
 }
 

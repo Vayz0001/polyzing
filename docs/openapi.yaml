@@ -2576,7 +2576,8 @@ components:
         A new destination (U21c). `config` is the kind's: a webhook takes `{"url": ...}` and
         makes its signing secret. A kind this process does not build answers 501 naming the unit
         that builds it. Webhooks are Machine-class until their Human body presets (U49).
-        Quiet-hours schedules are refused until U23 builds them. Unknown fields are rejected.
+        Quiet-hours schedules are refused until U23 builds them. A member other than `kind`,
+        `name` and `config` that is `null` takes its default. Unknown fields are rejected.
       additionalProperties: false
       required: [kind, name, config]
       properties:
@@ -2660,9 +2661,12 @@ components:
           type: [string, 'null']
           enum: [kind_unavailable, unreadable, null]
         config_generation:
-          type: integer
+          type: [integer, 'null']
           minimum: 1
-          description: Bumped when the target (URL or channel) changes; queued rows are then skipped.
+          description: |-
+            Bumped when the target (URL or channel) changes; queued rows are then skipped. The
+            answer to a config change reads it back, and it is null only when that read failed or
+            another change replaced the config first: GET the destination for it.
         mentions:
           type: object
           required: [roles, users]
@@ -2705,7 +2709,9 @@ components:
       type: object
       description: |-
         A change (U21c): a member left out keeps its value. `null` resets `digest_every` and
-        `digest_max_items` to their defaults and clears `default_format` and `quiet_schedule`.
+        `digest_max_items` to their defaults and clears `default_format` and `quiet_schedule`;
+        on any other member it is the same as leaving the member out. A `rotate_secret` that is
+        not a boolean is a 422.
         `status` changes alone, in a PATCH of its own; `suspended` is set by the plan. A
         `config` goes to the kind with the stored one, so a webhook keeps a URL or secret left
         out, and `{"rotate_secret": true}` rotates its secret (409 while the last rotation's
