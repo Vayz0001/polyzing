@@ -1,5 +1,6 @@
 # Deny by default, then allow what the build reads. Keeps .git, target/, data/ and any
 # .env out of the build context.
+# Secret files and master-key backups are never in the allowlist below, whatever they are called.
 *
 !Cargo.toml
 !Cargo.lock

@@ -1,7 +1,7 @@
 name: Docker
 
-# Builds the image and smoke-tests it with the commands in docs/self-hosting.md. Pull requests
-# only, and only when something the image is built from changes.
+# Builds the image and smoke-tests it with the command blocks in docs/self-hosting.md. Pull
+# requests only, and only when something the image is built from changes.
 on:
   pull_request:
     paths:
@@ -9,7 +9,10 @@ on:
       - .dockerignore
       - docker-compose.example.yml
       - docs/self-hosting.md
+      - docs/openapi.yaml
+      - docs/openapi/**
       - .github/workflows/docker.yml
+      - .cargo/config.toml
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -19,42 +22,54 @@ on:
 permissions:
   contents: read
 
+# The container logs hold the setup token path and may hold more; no step prints them. A failing
+# step says what failed and nothing else.
 jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      CURL: curl -fsS --retry 5 --retry-all-errors --connect-timeout 20 --max-time 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: The quickstart block is what this job runs
+      - name: Extract the command blocks from the docs
         run: |
           set -euo pipefail
-          for line in \
-            'cp docker-compose.example.yml docker-compose.yml' \
-            'docker compose up -d' \
-            'docker compose exec polyzing polyzing admin setup-url'; do
-            grep -qxF "$line" docs/self-hosting.md || { echo "docs/self-hosting.md lacks: $line"; exit 1; }
-          done
+          block() {
+            awk -v name="$1" '
+              $0 == "<!-- " name ":start -->" { want = 1; next }
+              $0 == "<!-- " name ":end -->" { want = 0 }
+              want && $0 != "```sh" && $0 != "```" { print }
+            ' docs/self-hosting.md
+          }
+          block quickstart > "$RUNNER_TEMP/quickstart.sh"
+          block first-alert > "$RUNNER_TEMP/first-alert.sh"
+          [ -s "$RUNNER_TEMP/quickstart.sh" ] && [ -s "$RUNNER_TEMP/first-alert.sh" ]
+          grep -qx 'docker compose up -d' "$RUNNER_TEMP/quickstart.sh"
+          grep -q 'admin setup-url' "$RUNNER_TEMP/quickstart.sh"
 
       - name: Quickstart
+        timeout-minutes: 30
         run: |
           set -euo pipefail
-          cp docker-compose.example.yml docker-compose.yml
-          docker compose up -d
+          # The last line of the output is the setup link: keep stdout out of the job log.
+          bash -euo pipefail "$RUNNER_TEMP/quickstart.sh" < /dev/null > "$RUNNER_TEMP/quickstart.out"
+          [ -s "$RUNNER_TEMP/quickstart.out" ]
 
       - name: Wait until healthy
         run: |
           set -euo pipefail
           id=$(docker compose ps -q polyzing)
+          status=unknown
           for _ in $(seq 1 60); do
             status=$(docker inspect --format '{{.State.Health.Status}}' "$id")
             [ "$status" = healthy ] && exit 0
             sleep 2
           done
-          echo "not healthy: $status"
-          docker compose logs polyzing
+          echo "the container is not healthy (status: $status)"
           exit 1
 
       - name: Image facts
@@ -65,30 +80,35 @@ jobs:
           echo "image size: $size bytes, user: $user" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$user" = 65532:65532 ]
           id=$(docker compose ps -q polyzing)
-          docker export "$id" | tar -t | grep -q '^etc/ssl/certs/ca-certificates.crt$'
+          docker cp "$id:/etc/ssl/certs/ca-certificates.crt" "$RUNNER_TEMP/ca-certificates.crt"
+          [ -s "$RUNNER_TEMP/ca-certificates.crt" ]
           docker compose exec -T polyzing df -P -k /data
 
-      - name: Setup and a test event
+      - name: Setup, then the first alert
         run: |
           set -euo pipefail
-          url=$(docker compose exec -T polyzing polyzing admin setup-url | tail -n 1 | tr -d '\r')
+          url=$(tail -n 1 "$RUNNER_TEMP/quickstart.out" | tr -d '\r')
           token=${url##*token=}
           base=${url%%/setup*}
           printf '%s' "$token" > "$RUNNER_TEMP/token"
-          password='smoke-test-password-1'
-          jar="$RUNNER_TEMP/jar"
-          curl -fsS "$url" -o /dev/null
-          curl -fsS -H "Origin: $base" \
-            --data-urlencode "token=$token" --data-urlencode "password=$password" \
-            --data-urlencode "password_confirm=$password" "$base/setup" -o /dev/null
-          curl -fsS -c "$jar" -H "Origin: $base" --data-urlencode "password=$password" "$base/login" -o /dev/null
-          csrf=$(curl -fsS -b "$jar" "$base/" | grep -o 'X-CSRF-Token": "[^"]*"' | head -n 1 | cut -d'"' -f3)
-          [ -n "$csrf" ]
-          source_id=$(curl -fsS -b "$jar" -H "Origin: $base" -H "X-CSRF-Token: $csrf" \
-            -H 'Content-Type: application/json' -d '{"name":"smoke"}' "$base/v1/sources" |
-            python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-          curl -fsS -b "$jar" -X POST -H "Origin: $base" -H "X-CSRF-Token: $csrf" \
-            "$base/v1/sources/$source_id/test-event"
+          export PASSWORD='smoke-test-password-1'
+          export BASE="$base"
+          $CURL "$url" -o /dev/null
+          $CURL -H "Origin: $base" \
+            --data-urlencode "token=$token" --data-urlencode "password=$PASSWORD" \
+            --data-urlencode "password_confirm=$PASSWORD" "$base/setup" -o /dev/null
+          # The docs block, then a wait for the alert to commit; it must list one.
+          {
+            cat "$RUNNER_TEMP/first-alert.sh"
+            echo 'for _ in $(seq 1 30); do'
+            echo '  alerts=$(api "$BASE/v1/alerts")'
+            echo '  case "$alerts" in *\"id\"*) echo "an alert appeared"; exit 0 ;; esac'
+            echo '  sleep 1'
+            echo 'done'
+            echo 'echo "no alert appeared"; exit 1'
+          } > "$RUNNER_TEMP/run-first-alert.sh"
+          bash -euo pipefail "$RUNNER_TEMP/run-first-alert.sh" > "$RUNNER_TEMP/first-alert.out"
+          tail -n 1 "$RUNNER_TEMP/first-alert.out"
 
       - name: The setup token is not in the container logs
         run: |
@@ -99,10 +119,6 @@ jobs:
             echo "the setup token is in the container logs"
             exit 1
           fi
-
-      - name: Logs on failure
-        if: failure()
-        run: docker compose logs --no-color polyzing
 
       - name: Stop
         if: always()
