@@ -346,7 +346,13 @@ impl Harness {
             quiet_schedule: None,
         };
         self.store
-            .create_destination(self.tenant, &new, &Limits::default(), NOW)
+            .create_destination(
+                self.tenant,
+                &new,
+                &Limits::default(),
+                AuditActor::System,
+                NOW,
+            )
             .await?;
         Ok(id)
     }
@@ -1497,6 +1503,7 @@ async fn another_tenants_rules_destinations_and_sources_are_not_reachable() -> T
                 quiet_schedule: None,
             },
             &Limits::default(),
+            AuditActor::System,
             NOW,
         )
         .await?;

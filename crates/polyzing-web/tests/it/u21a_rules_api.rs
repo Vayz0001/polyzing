@@ -341,7 +341,13 @@ impl Harness {
         };
         let (id, _) = self
             .store
-            .create_destination(tenant, &destination, &Limits::default(), NOW)
+            .create_destination(
+                tenant,
+                &destination,
+                &Limits::default(),
+                AuditActor::System,
+                NOW,
+            )
             .await?;
         Ok(id)
     }
@@ -1216,7 +1222,7 @@ async fn a_machine_route_inheriting_a_digest_schedule_is_refused_at_its_quiet_po
         ..DestinationPatch::default()
     };
     h.store
-        .update_destination(h.tenant, hook, &own, NOW)
+        .update_destination(h.tenant, hook, &own, AuditActor::System, NOW)
         .await?;
     let accepted = h
         .call(Method::PUT, &format!("/v1/rules/{id}"), Some(&inherit))
@@ -1229,7 +1235,7 @@ async fn a_machine_route_inheriting_a_digest_schedule_is_refused_at_its_quiet_po
         ..DestinationPatch::default()
     };
     h.store
-        .update_destination(h.tenant, hook, &none, NOW)
+        .update_destination(h.tenant, hook, &none, AuditActor::System, NOW)
         .await?;
     h.default_schedule(None).await?;
     let created = h.post("/v1/rules", &inherit).await?;
@@ -1257,7 +1263,7 @@ async fn a_mute_without_spare_at_spares_the_default_schedules_bypass_at() -> Tes
         ..DestinationPatch::default()
     };
     h.store
-        .update_destination(h.tenant, hook, &patch, NOW)
+        .update_destination(h.tenant, hook, &patch, AuditActor::System, NOW)
         .await?;
     assert_eq!(
         spare_at(&h.post("/v1/mutes", &mute(None)).await?),

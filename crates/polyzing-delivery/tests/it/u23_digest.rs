@@ -32,6 +32,7 @@ use polyzing_delivery::actor::{DeliveryFatal, LEASE, Wakes};
 use polyzing_delivery::digest as closer;
 use polyzing_delivery::digest::{CloserDeps, Closing, Decision, close_window, decide, run_closer};
 use polyzing_store::alerts::{AlertOrigin, AlertStore, NewAlert, NewTransition};
+use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
@@ -136,7 +137,13 @@ impl Harness {
         let limits = Limits::default();
         let (id, _) = self
             .store
-            .create_destination(self.tenant, &new, &limits, self.clock.now())
+            .create_destination(
+                self.tenant,
+                &new,
+                &limits,
+                AuditActor::System,
+                self.clock.now(),
+            )
             .await
             .unwrap();
         id
@@ -144,7 +151,13 @@ impl Harness {
 
     async fn patch(&self, destination: DestinationId, patch: DestinationPatch) {
         self.store
-            .update_destination(self.tenant, destination, &patch, self.clock.now())
+            .update_destination(
+                self.tenant,
+                destination,
+                &patch,
+                AuditActor::System,
+                self.clock.now(),
+            )
             .await
             .unwrap();
     }
@@ -790,7 +803,7 @@ async fn a_window_of_a_destination_turned_machine_sends_nothing_and_a_deleted_on
     let window = DigestWindow::closing(other, at(7_200));
     let member = h.fire(other, window).await;
     h.store
-        .delete_destination(h.tenant, other, at(3_700))
+        .delete_destination(h.tenant, other, AuditActor::System, at(3_700))
         .await
         .unwrap();
     h.advance_to(at(7_200));

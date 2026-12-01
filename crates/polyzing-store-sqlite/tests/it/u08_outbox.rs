@@ -14,6 +14,7 @@ use polyzing_core::rules::policy::{DigestCause, DigestWindow, Notify, RouteDecis
 use polyzing_core::severity::Severity;
 use polyzing_core::usage::UsageMetric;
 use polyzing_store::alerts::{AlertOrigin, AlertStore};
+use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
 use polyzing_store::contract::alerts::{
     GENERATION, PUSH, T0, at, deliveries, digested, fact, new_alert, new_transition, nth,
@@ -448,7 +449,10 @@ async fn deleting_a_destination_skips_its_unfinished_rows() {
         AttemptCommit::Applied
     );
 
-    store.delete_destination(tenant, gone, at(3)).await.unwrap();
+    store
+        .delete_destination(tenant, gone, AuditActor::System, at(3))
+        .await
+        .unwrap();
 
     let off = DeliveryStatus::Skipped(SkipReason::DestinationOff);
     for (what, (alert, row), expected) in [
@@ -501,7 +505,7 @@ async fn webhook(store: &SqliteStore, tenant: TenantId) -> DestinationId {
     let config =
         crate::u12_destinations::destination(DestinationKind::Webhook, "https://hooks.test/a");
     let (id, _) = store
-        .create_destination(tenant, &config, &Limits::default(), T0)
+        .create_destination(tenant, &config, &Limits::default(), AuditActor::System, T0)
         .await
         .unwrap();
     id
@@ -521,7 +525,7 @@ async fn webhook_at(store: &SqliteStore, tenant: TenantId, generation: u64) -> D
             ..DestinationPatch::default()
         };
         store
-            .update_destination(tenant, hook, &edit, T0)
+            .update_destination(tenant, hook, &edit, AuditActor::System, T0)
             .await
             .unwrap();
     }
@@ -769,7 +773,7 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
 
     let config = crate::u12_destinations::destination(DestinationKind::DiscordWebhook, "discord/1");
     let (discord, _) = store
-        .create_destination(tenant, &config, &Limits::default(), T0)
+        .create_destination(tenant, &config, &Limits::default(), AuditActor::System, T0)
         .await
         .unwrap();
     let q = fire_to(
@@ -826,7 +830,7 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
         ..DestinationPatch::default()
     };
     store
-        .update_destination(tenant, hook, &edit, at(3))
+        .update_destination(tenant, hook, &edit, AuditActor::System, at(3))
         .await
         .unwrap();
     let current = store.destination(tenant, hook).await.unwrap().unwrap();
@@ -869,7 +873,7 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
     );
 
     store
-        .delete_destination(tenant, hook, at(130))
+        .delete_destination(tenant, hook, AuditActor::System, at(130))
         .await
         .unwrap();
     assert_eq!(
@@ -1201,7 +1205,7 @@ async fn raised_notices_leave_no_row_but_the_one_that_times_the_next_report() {
         "{disabled:?}"
     );
     store
-        .delete_destination(tenant, gone, at(10))
+        .delete_destination(tenant, gone, AuditActor::System, at(10))
         .await
         .unwrap();
 
@@ -1325,7 +1329,10 @@ async fn a_stale_batch_after_a_destination_deletion_queues_nothing() {
         .collect();
     assert_eq!(read, vec![early.1]);
 
-    store.delete_destination(tenant, hook, at(2)).await.unwrap();
+    store
+        .delete_destination(tenant, hook, AuditActor::System, at(2))
+        .await
+        .unwrap();
 
     // The engine commits a batch it routed before it saw the deletion.
     let late_member = commit_row(&store, tenant, to, digest, at(3)).await;
@@ -1423,7 +1430,7 @@ async fn a_digest_close_spanning_a_destination_deletion_sends_nothing() {
     assert_eq!(read, vec![open_member.1]);
 
     store
-        .delete_destination(tenant, hook, at(301))
+        .delete_destination(tenant, hook, AuditActor::System, at(301))
         .await
         .unwrap();
 
@@ -1480,7 +1487,10 @@ async fn deleting_a_destination_leaves_another_tenants_rows_alone() {
     )
     .await;
 
-    store.delete_destination(tenant, hook, at(1)).await.unwrap();
+    store
+        .delete_destination(tenant, hook, AuditActor::System, at(1))
+        .await
+        .unwrap();
 
     assert_eq!(store.next_due(other, hook).await.unwrap(), Some(at(0)));
     let (_, seen) = claim_rows(&store, other, hook, at(0)).await;

@@ -41,6 +41,7 @@ use polyzing_store::alerts::{
     AlertDetail, AlertFilter, AlertMatch, AlertOrigin, AlertStore, AlertSummary, FloodAssignment,
     FloodTrip, NewAlert, TransitionRow,
 };
+use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, CommitError, Committed};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{
@@ -242,7 +243,13 @@ impl World {
         };
         let (id, _) = self
             .store
-            .create_destination(tenant, &destination, &Limits::default(), self.now())
+            .create_destination(
+                tenant,
+                &destination,
+                &Limits::default(),
+                AuditActor::System,
+                self.now(),
+            )
             .await
             .unwrap();
         id
@@ -1639,7 +1646,7 @@ async fn a_deleted_destinations_pending_notice_still_reports() {
     refuse_queued(&world, world.tenant, chat).await;
     world
         .store
-        .delete_destination(world.tenant, chat, world.now())
+        .delete_destination(world.tenant, chat, AuditActor::System, world.now())
         .await
         .unwrap();
 
@@ -1668,7 +1675,7 @@ async fn a_deleted_destinations_pending_notice_still_reports() {
         };
         let revision = world
             .store
-            .delete_destination(world.tenant, chat, world.now())
+            .delete_destination(world.tenant, chat, AuditActor::System, world.now())
             .await
             .unwrap();
         running.activate(world.tenant, revision).await;
@@ -1695,7 +1702,7 @@ async fn a_report_to_come_when_the_last_destination_is_deleted_is_still_raised()
     assert_eq!(expire_queued(&world, world.tenant, chat).await, 1);
     let revision = world
         .store
-        .delete_destination(world.tenant, chat, world.now())
+        .delete_destination(world.tenant, chat, AuditActor::System, world.now())
         .await
         .unwrap();
     running.activate(world.tenant, revision).await;
@@ -1722,7 +1729,7 @@ async fn a_notice_due_at_start_is_raised_for_a_tenant_without_destinations() {
     refuse_queued(&world, world.tenant, chat).await;
     world
         .store
-        .delete_destination(world.tenant, chat, world.now())
+        .delete_destination(world.tenant, chat, AuditActor::System, world.now())
         .await
         .unwrap();
 
@@ -1987,12 +1994,18 @@ async fn a_rule_whose_routes_stopped_compiling_still_fires_without_them() {
     };
     world
         .store
-        .update_destination(world.tenant, digest, &to_machine, world.now())
+        .update_destination(
+            world.tenant,
+            digest,
+            &to_machine,
+            AuditActor::System,
+            world.now(),
+        )
         .await
         .unwrap();
     let revision = world
         .store
-        .delete_destination(world.tenant, deleted, world.now())
+        .delete_destination(world.tenant, deleted, AuditActor::System, world.now())
         .await
         .unwrap();
     running.activate(world.tenant, revision).await;
@@ -2795,7 +2808,7 @@ async fn a_machine_route_whose_inherited_schedule_became_a_digest_still_delivers
     };
     let (revision, _) = world
         .store
-        .update_destination(world.tenant, hook, &quiet, world.now())
+        .update_destination(world.tenant, hook, &quiet, AuditActor::System, world.now())
         .await
         .unwrap();
     running.activate(world.tenant, revision).await;
@@ -3495,7 +3508,13 @@ async fn save_class(world: &World, destination: DestinationId, class: Destinatio
     };
     world
         .store
-        .update_destination(world.tenant, destination, &patch, world.now())
+        .update_destination(
+            world.tenant,
+            destination,
+            &patch,
+            AuditActor::System,
+            world.now(),
+        )
         .await
         .unwrap();
 }
@@ -3685,7 +3704,7 @@ fn routed_to(world: &World, destinations: &[DestinationId]) -> Value {
 async fn delete_and_activate(world: &World, running: &Running, destination: DestinationId) {
     let revision = world
         .store
-        .delete_destination(world.tenant, destination, world.now())
+        .delete_destination(world.tenant, destination, AuditActor::System, world.now())
         .await
         .unwrap();
     running.activate(world.tenant, revision).await;
@@ -3758,7 +3777,13 @@ async fn a_destination_that_no_longer_suits_a_route_raises_destination_unusable(
     };
     let (revision, _) = world
         .store
-        .update_destination(world.tenant, digest, &to_machine, world.now())
+        .update_destination(
+            world.tenant,
+            digest,
+            &to_machine,
+            AuditActor::System,
+            world.now(),
+        )
         .await
         .unwrap();
     running.activate(world.tenant, revision).await;
@@ -3814,7 +3839,7 @@ async fn a_dropped_route_is_raised_once_across_a_failed_activation_and_its_retry
     running.activate(world.tenant, ConfigRevision::new(0)).await;
     world
         .store
-        .delete_destination(world.tenant, doomed, world.now())
+        .delete_destination(world.tenant, doomed, AuditActor::System, world.now())
         .await
         .unwrap();
     // A new rule's first activation cannot be recorded, so the set without the route waits.
@@ -3884,7 +3909,7 @@ async fn a_historical_version_that_lost_a_route_raises_no_rule_route_dropped() {
         .unwrap();
     world
         .store
-        .delete_destination(world.tenant, doomed, world.now())
+        .delete_destination(world.tenant, doomed, AuditActor::System, world.now())
         .await
         .unwrap();
 
@@ -3937,7 +3962,7 @@ async fn a_destination_deleted_while_the_engine_is_stopped_raises_one_warning_at
 
     world
         .store
-        .delete_destination(world.tenant, doomed, world.now())
+        .delete_destination(world.tenant, doomed, AuditActor::System, world.now())
         .await
         .unwrap();
     // No activation is asked for: only startup sees the route gone.

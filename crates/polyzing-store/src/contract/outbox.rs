@@ -20,6 +20,7 @@ use polyzing_core::usage::UsageMetric;
 use serde_json::json;
 
 use crate::alerts::{AlertOrigin, AlertStore};
+use crate::auth::AuditActor;
 use crate::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
 use crate::contract::alerts::{
     GENERATION, PUSH, T0, at, commit, conflict, deliveries, digested, fact, new_alert,
@@ -81,7 +82,7 @@ async fn destination<S: DestinationStore>(
     let (id, _) = suite.ok(
         "create_destination",
         store
-            .create_destination(tenant, &new, &Limits::default(), T0)
+            .create_destination(tenant, &new, &Limits::default(), AuditActor::System, T0)
             .await,
     )?;
     for n in 2..=GENERATION {
@@ -91,7 +92,9 @@ async fn destination<S: DestinationStore>(
         };
         suite.ok(
             "update_destination",
-            store.update_destination(tenant, id, &patch, T0).await,
+            store
+                .update_destination(tenant, id, &patch, AuditActor::System, T0)
+                .await,
         )?;
     }
     Ok(id)
@@ -115,7 +118,13 @@ async fn move_target<S: DestinationStore>(
     suite.ok(
         "update_destination",
         store
-            .update_destination(target.tenant, target.destination, &patch, now)
+            .update_destination(
+                target.tenant,
+                target.destination,
+                &patch,
+                AuditActor::System,
+                now,
+            )
             .await,
     )?;
     Ok(())
@@ -136,7 +145,13 @@ async fn set_status<S: DestinationStore>(
     suite.ok(
         "set_destination_status",
         store
-            .set_destination_status(target.tenant, target.destination, &change, now)
+            .set_destination_status(
+                target.tenant,
+                target.destination,
+                &change,
+                AuditActor::System,
+                now,
+            )
             .await,
     )?;
     Ok(())
@@ -2339,7 +2354,7 @@ where
     suite.ok(
         "update_destination",
         store
-            .update_destination(a, te.destination, &moved, start)
+            .update_destination(a, te.destination, &moved, AuditActor::System, start)
             .await,
     )?;
     lease_outcome(
@@ -3134,7 +3149,9 @@ where
     suite.case("a deleted destination's notices still report, its report to come at once");
     suite.ok(
         "delete_destination",
-        store.delete_destination(a, tr.destination, a_day).await,
+        store
+            .delete_destination(a, tr.destination, AuditActor::System, a_day)
+            .await,
     )?;
     suite.eq(
         "the disable notice",
@@ -3148,7 +3165,7 @@ where
     suite.ok(
         "delete_destination",
         store
-            .delete_destination(a, tx.destination, deleted_at)
+            .delete_destination(a, tx.destination, AuditActor::System, deleted_at)
             .await,
     )?;
     suite.eq(

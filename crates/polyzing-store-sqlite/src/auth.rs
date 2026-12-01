@@ -22,7 +22,7 @@ use std::time::Duration;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::crypto::{ApiKeyMac, PasswordHash, SessionTokenHash};
 use polyzing_core::entitlements::{self, Action, Growth, Limits};
-use polyzing_core::ids::{ApiKeyId, SourceId, TenantId, UserId};
+use polyzing_core::ids::{ApiKeyId, DestinationId, SourceId, TenantId, UserId};
 use polyzing_store::auth::{
     ApiKeyStore, ApiKeySummary, ApiScopes, AuditAction, AuditActor, AuditEntry, AuditLog,
     AuditTarget, CredentialRevision, CsrfToken, IdentityProvider, KeyGrant, KeyUse, NewApiKey,
@@ -829,6 +829,7 @@ const API_KEY: &str = "api_key";
 const SYSTEM: &str = "system";
 const UNAUTHENTICATED: &str = "unauthenticated";
 const SOURCE: &str = "source";
+const DESTINATION: &str = "destination";
 
 fn actor_columns(actor: AuditActor) -> (&'static str, Option<Vec<u8>>) {
     match actor {
@@ -844,6 +845,9 @@ fn target_columns(target: AuditTarget) -> (&'static str, Vec<u8>) {
         AuditTarget::User(user) => (USER, user_key(user).to_vec()),
         AuditTarget::Source(source) => (SOURCE, source_key(source).to_vec()),
         AuditTarget::ApiKey(key) => (API_KEY, key.as_bytes().to_vec()),
+        AuditTarget::Destination(destination) => {
+            (DESTINATION, destination.as_uuid().as_bytes().to_vec())
+        }
     }
 }
 
@@ -887,6 +891,9 @@ fn target_at(row: &Row<'_>, kind: usize, id: usize) -> rusqlite::Result<Option<A
         (Some(API_KEY), Some(bytes)) => Ok(Some(AuditTarget::ApiKey(ApiKeyId::from_bytes(
             id_bytes(id, &bytes)?,
         )))),
+        (Some(DESTINATION), Some(bytes)) => Ok(Some(AuditTarget::Destination(
+            DestinationId::from_uuid(uuid(&bytes)?),
+        ))),
         _ => Err(invalid(
             kind,
             Type::Text,
@@ -896,7 +903,7 @@ fn target_at(row: &Row<'_>, kind: usize, id: usize) -> rusqlite::Result<Option<A
 }
 
 /// The entry of `actor` doing `action` to `target` at `at`.
-const fn audited(
+pub(crate) const fn audited(
     actor: AuditActor,
     action: AuditAction,
     target: AuditTarget,
@@ -911,7 +918,11 @@ const fn audited(
 }
 
 /// Appends `entry` to the tenant's audit log in `tx`.
-fn insert_audit(tx: &Transaction<'_>, tenant: TenantId, entry: &AuditEntry) -> StoreResult<()> {
+pub(crate) fn insert_audit(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    entry: &AuditEntry,
+) -> StoreResult<()> {
     let (actor_kind, actor_id) = actor_columns(entry.actor);
     let (target_kind, target_id) = entry.target.map(target_columns).unzip();
     tx.prepare_cached(

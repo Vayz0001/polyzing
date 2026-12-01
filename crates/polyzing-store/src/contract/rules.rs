@@ -20,6 +20,7 @@ use polyzing_core::schedule::{QuietBehaviour, QuietSchedule};
 use polyzing_core::severity::Severity;
 use serde_json::{Value, json};
 
+use crate::auth::AuditActor;
 use crate::batch::{Batch, BatchCommitter, BatchItem, CommitError};
 use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
 use crate::error::{StoreError, StoreResult};
@@ -111,7 +112,9 @@ where
     let discord = new_destination(&suite, DestinationKind::DiscordWebhook, true, "discord/1")?;
     let (discord_id, revision) = suite.ok(
         "create_destination",
-        store.create_destination(a, &discord, &limits, at(1)).await,
+        store
+            .create_destination(a, &discord, &limits, AuditActor::System, at(1))
+            .await,
     )?;
     suite.eq("revision", &ConfigRevision::new(1), &revision)?;
     let hook = new_destination(
@@ -122,7 +125,9 @@ where
     )?;
     let (hook_id, _) = suite.ok(
         "create_destination",
-        store.create_destination(a, &hook, &limits, at(1)).await,
+        store
+            .create_destination(a, &hook, &limits, AuditActor::System, at(1))
+            .await,
     )?;
     let stored = suite.ok("destination", store.destination(a, discord_id).await)?;
     let stored = stored.ok_or_else(|| suite.failure("the destination", "None"))?;
@@ -148,13 +153,17 @@ where
     };
     refused(
         &suite,
-        store.create_destination(a, &reused, &limits, at(1)).await,
+        store
+            .create_destination(a, &reused, &limits, AuditActor::System, at(1))
+            .await,
         "Conflict",
         |e| matches!(e, StoreError::Conflict),
     )?;
     refused(
         &suite,
-        store.create_destination(b, &reused, &limits, at(1)).await,
+        store
+            .create_destination(b, &reused, &limits, AuditActor::System, at(1))
+            .await,
         "Conflict",
         |e| matches!(e, StoreError::Conflict),
     )?;
@@ -451,7 +460,7 @@ where
     suite.ok(
         "update_destination",
         store
-            .update_destination(a, discord_id, &rename, at(12))
+            .update_destination(a, discord_id, &rename, AuditActor::System, at(12))
             .await,
     )?;
     let rotated = SealedConfig {
@@ -465,7 +474,7 @@ where
     suite.ok(
         "update_destination",
         store
-            .update_destination(a, discord_id, &rotate, at(13))
+            .update_destination(a, discord_id, &rotate, AuditActor::System, at(13))
             .await,
     )?;
     let kept = suite.ok("destination", store.destination(a, discord_id).await)?;
@@ -485,7 +494,7 @@ where
     let (_, written) = suite.ok(
         "update_destination",
         store
-            .update_destination(a, discord_id, &retarget, at(14))
+            .update_destination(a, discord_id, &retarget, AuditActor::System, at(14))
             .await,
     )?;
     let moved = suite.ok("destination", store.destination(a, discord_id).await)?;
@@ -506,7 +515,7 @@ where
     suite.ok(
         "set_destination_status",
         store
-            .set_destination_status(a, hook_id, &pause, at(15))
+            .set_destination_status(a, hook_id, &pause, AuditActor::System, at(15))
             .await,
     )?;
     let active = suite.ok("active_destinations", store.active_destinations().await)?;
@@ -629,7 +638,7 @@ where
     suite.ok(
         "update_destination",
         store
-            .update_destination(a, discord_id, &follow, at(26))
+            .update_destination(a, discord_id, &follow, AuditActor::System, at(26))
             .await,
     )?;
     refused(
@@ -1019,14 +1028,16 @@ where
     refused(
         &suite,
         store
-            .update_destination(b, discord_id, &rename, at(40))
+            .update_destination(b, discord_id, &rename, AuditActor::System, at(40))
             .await,
         "NotFound",
         not_found,
     )?;
     refused(
         &suite,
-        store.delete_destination(b, discord_id, at(40)).await,
+        store
+            .delete_destination(b, discord_id, AuditActor::System, at(40))
+            .await,
         "NotFound",
         not_found,
     )?;

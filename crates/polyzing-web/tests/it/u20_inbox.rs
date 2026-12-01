@@ -700,6 +700,7 @@ async fn a_mute_from_the_alert_page_needs_the_csrf_token_and_spares_critical() {
             h.tenant,
             &destination("Chat").unwrap(),
             &Limits::default(),
+            AuditActor::System,
             NOW,
         )
         .await

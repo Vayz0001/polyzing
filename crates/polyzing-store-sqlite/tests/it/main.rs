@@ -3,6 +3,7 @@
 //! A `u<unit>_<topic>` module belongs to the unit its name starts with (BUILD-PLAN 0.1).
 //! U00b2 declared the tree, so units fill their files and never add modules here.
 
+mod f5_destination_audit;
 mod u06a_read_pool;
 mod u06a_writer;
 mod u06b_maintenance;

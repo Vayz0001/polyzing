@@ -220,7 +220,7 @@ impl Harness {
         };
         let limits = Limits::default();
         self.store
-            .create_destination(self.tenant, &destination, &limits, NOW)
+            .create_destination(self.tenant, &destination, &limits, AuditActor::System, NOW)
             .await?;
         Ok(id)
     }

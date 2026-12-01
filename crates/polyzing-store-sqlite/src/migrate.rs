@@ -64,6 +64,7 @@ pub const MIGRATIONS: &[Migration] = &migrations![
     10 "0010_flood_assignments",
     11 "0011_delivery_disable",
     12 "0012_system_notices",
+    13 "0013_audit_destination_target",
 ];
 
 /// Why the database cannot be migrated. Every variant stops startup.

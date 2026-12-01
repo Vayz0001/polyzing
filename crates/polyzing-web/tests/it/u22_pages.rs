@@ -1357,7 +1357,13 @@ async fn another_tenants_rows_are_neither_shown_nor_touched() -> TestResult {
         quiet_schedule: None,
     };
     h.store
-        .create_destination(other, &new_destination, &Limits::default(), now)
+        .create_destination(
+            other,
+            &new_destination,
+            &Limits::default(),
+            AuditActor::System,
+            now,
+        )
         .await?;
     let schedule: NewSchedule = NewSchedule {
         name: serde_json::from_value(json!("Their nights"))?,

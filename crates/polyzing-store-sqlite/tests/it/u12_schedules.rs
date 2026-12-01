@@ -5,6 +5,7 @@ use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{DestinationId, ScheduleId, TenantId};
 use polyzing_core::schedule::{QuietBehaviour, QuietSchedule};
 use polyzing_core::severity::Severity;
+use polyzing_store::auth::AuditActor;
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{
     DestinationStore, NewSchedule, ScheduleStore, TenantSettings, TenantSettingsPatch,
@@ -93,7 +94,7 @@ async fn settings_change_only_what_the_patch_names_and_refuse_foreign_rows() {
     let limits = Limits::default();
     let hook = destination(DestinationKind::Webhook, "https://a.test");
     let (ours, _) = store
-        .create_destination(tenant, &hook, &limits, NOW)
+        .create_destination(tenant, &hook, &limits, AuditActor::System, NOW)
         .await
         .unwrap();
     let (theirs, _) = store
@@ -101,6 +102,7 @@ async fn settings_change_only_what_the_patch_names_and_refuse_foreign_rows() {
             other,
             &destination(DestinationKind::Webhook, "https://a.test"),
             &limits,
+            AuditActor::System,
             NOW,
         )
         .await
@@ -182,7 +184,7 @@ async fn a_destination_takes_only_its_tenants_schedule() {
     hook.quiet_schedule = Some(theirs);
     assert!(matches!(
         store
-            .create_destination(tenant, &hook, &Limits::default(), NOW)
+            .create_destination(tenant, &hook, &Limits::default(), AuditActor::System, NOW)
             .await,
         Err(StoreError::NotFound)
     ));
@@ -192,7 +194,7 @@ async fn a_destination_takes_only_its_tenants_schedule() {
         .unwrap();
     hook.quiet_schedule = Some(ours);
     let (id, _) = store
-        .create_destination(tenant, &hook, &Limits::default(), NOW)
+        .create_destination(tenant, &hook, &Limits::default(), AuditActor::System, NOW)
         .await
         .unwrap();
     assert_eq!(

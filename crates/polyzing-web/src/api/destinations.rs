@@ -16,6 +16,10 @@
 //! and a quiet-hours schedule must be one of the tenant's. Changes answer with the
 //! destination and how activation went. Replay re-queues the destination's
 //! `skipped(destination_changed)` rows for its current config, while it is active.
+//!
+//! The store audits every write as the principal's. A change whose config the kind sealed with a
+//! new secret (`rotate_secret`) is written as a secret rotation, and a PATCH that also changes
+//! other members is audited as both, in the write's one transaction.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -45,7 +49,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use super::destinations_webhook::{DestinationLock, lock_destination, write_under};
+use super::destinations_webhook::{ConfigWrite, DestinationLock, lock_destination, write_under};
 use super::events_in::{ObjectBody, Refusal, read_body};
 use super::rules::{
     ApiError, Reply, activation, allow, conflict, internal, invalid, not_found, parse_id,
@@ -183,7 +187,7 @@ async fn create<S: WebStore>(
     let limits = ctx.entitlements.limits(tenant);
     let (_, revision) = ctx
         .store
-        .create_destination(tenant, &new, &limits, now)
+        .create_destination(tenant, &new, &limits, principal.audit_actor(), now)
         .await
         .map_err(store_error)?;
     let activation = activation(&ctx, tenant, revision).await;
@@ -274,7 +278,7 @@ async fn update<S: WebStore>(
     let changed = match status {
         Some(status) => {
             // A status write leaves the config alone, so the lock need not outlive it.
-            let revision = set_status(&ctx, tenant, &current, status).await?;
+            let revision = set_status(&ctx, &principal, &current, status).await?;
             drop(held);
             Changed {
                 revision,
@@ -289,7 +293,7 @@ async fn update<S: WebStore>(
                 reveal: None,
             }
         }
-        None => changed(&ctx, held, tenant, &current, change).await?,
+        None => changed(&ctx, held, &principal, &current, change).await?,
     };
     let activation = activation(&ctx, tenant, changed.revision).await;
     let shown = match changed.public {
@@ -317,10 +321,10 @@ struct Changed {
     reveal: Option<SecretString>,
 }
 
-/// Turns `current` on or off, unless the plan suspended it.
+/// Turns `current` on or off for `principal`, unless the plan suspended it.
 async fn set_status<S: WebStore>(
     ctx: &AppCtx<S>,
-    tenant: TenantId,
+    principal: &Principal,
     current: &StoredDestination,
     status: DestinationStatus,
 ) -> Result<ConfigRevision, ApiError> {
@@ -335,20 +339,27 @@ async fn set_status<S: WebStore>(
     };
     let now = ctx.clock.now();
     ctx.store
-        .set_destination_status(tenant, current.id, &change, now)
+        .set_destination_status(
+            principal.tenant(),
+            current.id,
+            &change,
+            principal.audit_actor(),
+            now,
+        )
         .await
         .map_err(store_error)
 }
 
-/// Applies `change` to `current` while `held`: the kind seals a new config from the stored one,
-/// and the write releases the lock once the store has answered.
+/// Applies `principal`'s `change` to `current` while `held`: the kind seals a new config from the
+/// stored one, and the write releases the lock once the store has answered.
 async fn changed<S: WebStore>(
     ctx: &AppCtx<S>,
     held: DestinationLock,
-    tenant: TenantId,
+    principal: &Principal,
     current: &StoredDestination,
     change: Change,
 ) -> Result<Changed, ApiError> {
+    let tenant = principal.tenant();
     if let Some(class) = change.class {
         check_class(current.kind, class, "/class")?;
     }
@@ -392,9 +403,17 @@ async fn changed<S: WebStore>(
         default_format: change.default_format,
         quiet_schedule: change.quiet_schedule,
     };
+    // A kind reveals a secret only when it made a new one, which for a stored destination is a
+    // rotation: audited as one, whatever else the PATCH changes.
+    let write = if reveal.is_some() {
+        ConfigWrite::SecretRotation
+    } else {
+        ConfigWrite::Change
+    };
+    let actor = principal.audit_actor();
     let now = ctx.clock.now();
     let (revision, destination) =
-        write_under(Arc::clone(&ctx.store), held, tenant, current.id, patch, now)
+        write_under(Arc::clone(&ctx.store), held, patch, write, actor, now)
             .await
             .map_err(|error| internal(format!("a destination write failed to finish: {error}")))?
             .map_err(store_error)?;
@@ -453,7 +472,7 @@ async fn remove<S: WebStore>(
     let id: DestinationId = parse_id(&id)?;
     let revision = ctx
         .store
-        .delete_destination(tenant, id, ctx.clock.now())
+        .delete_destination(tenant, id, principal.audit_actor(), ctx.clock.now())
         .await
         .map_err(store_error)?;
     // A 204 carries no body; activation still runs so routes to it stop before the reply.

@@ -6,6 +6,7 @@ use polyzing_core::ids::{DestinationId, RuleId, SourceId};
 use polyzing_core::money::Usdc;
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::severity::Severity;
+use polyzing_store::auth::AuditActor;
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{DestinationStore, MuteStore};
 
@@ -32,6 +33,7 @@ async fn every_mute_subject_and_target_round_trips() {
                 "https://a.test",
             ),
             &Limits::default(),
+            AuditActor::System,
             NOW,
         )
         .await
@@ -99,6 +101,7 @@ async fn a_mute_on_a_missing_or_foreign_destination_is_not_found() {
                 "https://b.test",
             ),
             &Limits::default(),
+            AuditActor::System,
             NOW,
         )
         .await
