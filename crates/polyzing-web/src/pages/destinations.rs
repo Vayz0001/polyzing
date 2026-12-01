@@ -872,6 +872,10 @@ async fn save<S: WebStore>(
             Some(notice),
         )
     };
+    // Read here, outside the API's destination lock: two tabs saving at once each keep the
+    // members their own read held, so the later save drops a members change the other just
+    // made. Accepted for two Owner tabs racing (U22 review round 2); the form never drops a
+    // member on its own.
     let stored_format = format_members(&destination)?;
     let body = match request_body(kind, &input, Write::Change, &stored_format) {
         Ok(body) => Value::Object(body),

@@ -4,13 +4,11 @@
 //! that a pasted URL or a made secret never comes back in a later page.
 
 use std::error::Error;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::ConnectInfo;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Request, StatusCode};
 use futures_util::future::BoxFuture;
@@ -164,7 +162,6 @@ impl DestinationKindOps for FakeWebhook {
 
 struct Harness {
     app: Router,
-    peer: SocketAddr,
     store: SqliteStore,
     tenant: TenantId,
     session: String,
@@ -205,9 +202,6 @@ struct Setup {
     public_url: Option<&'static str>,
     limits: Limits,
 }
-
-/// The peer address of a browser on this machine.
-const LOOPBACK_PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 
 async fn harness() -> TestResult<Harness> {
     harness_with(Setup::default()).await
@@ -262,7 +256,6 @@ async fn harness_with(setup: Setup) -> TestResult<Harness> {
     };
     let mut harness = Harness {
         app: server::app(ctx),
-        peer: LOOPBACK_PEER,
         store,
         tenant,
         session: String::new(),
@@ -351,21 +344,18 @@ impl Harness {
         if let Some(csrf) = csrf {
             request = request.header("x-csrf-token", csrf);
         }
-        let mut request = request.body(Body::from(body))?;
-        request.extensions_mut().insert(ConnectInfo(self.peer));
-        self.send(request).await
+        self.send(request.body(Body::from(body))?).await
     }
 
     /// A post with the session and CSRF header, and any body.
     async fn post_raw(&self, path: &str, content_type: &str, body: String) -> TestResult<Page> {
-        let mut request = Request::post(path)
+        let request = Request::post(path)
             .header(HOST, "localhost:18080")
             .header(ORIGIN, SITE)
             .header(COOKIE, format!("__Host-pz_session={}", self.session))
             .header("x-csrf-token", self.csrf.as_str())
             .header(CONTENT_TYPE, content_type)
             .body(Body::from(body))?;
-        request.extensions_mut().insert(ConnectInfo(self.peer));
         self.send(request).await
     }
 
@@ -927,7 +917,11 @@ async fn schedules_are_created_edited_set_as_default_and_deleted() -> TestResult
 
 #[tokio::test]
 async fn a_new_source_gets_its_key_once_with_snippets_and_its_rule() -> TestResult {
-    let h = harness().await?;
+    let h = harness_with(Setup {
+        public_url: Some(SITE),
+        ..Setup::default()
+    })
+    .await?;
     let page = h
         .post(
             "/connector/sources",
@@ -938,8 +932,8 @@ async fn a_new_source_gets_its_key_once_with_snippets_and_its_rule() -> TestResu
     assert!(page.alert().is_none(), "{}", page.html);
     assert_eq!(page.cache_control.as_deref(), Some("no-store"));
     let key = key_in(&page.html).ok_or("no key shown")?.to_owned();
-    // The key itself, then once in each of the three snippets.
-    assert_eq!(page.html.matches(&key).count(), 4, "{}", page.html);
+    // The key itself, once: the snippets read it from POLYZING_KEY.
+    assert_eq!(page.html.matches(&key).count(), 1, "{}", page.html);
     assert_eq!(
         page.html
             .matches("http://localhost:18080/v1/events")
@@ -1046,7 +1040,11 @@ async fn a_test_event_links_to_the_alert_it_raised() -> TestResult {
 
 #[tokio::test]
 async fn keys_are_made_with_their_scopes_and_revoked() -> TestResult {
-    let h = harness().await?;
+    let h = harness_with(Setup {
+        public_url: Some(SITE),
+        ..Setup::default()
+    })
+    .await?;
     let made = h
         .post("/connector/keys", &[("alerts_read", "on"), ("source", "")])
         .await?
@@ -1094,48 +1092,58 @@ async fn keys_are_made_with_their_scopes_and_revoked() -> TestResult {
 // --- Review round 1 -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn snippets_name_this_instance_only_when_it_is_known() -> TestResult {
-    // A browser on this machine reaching the server directly: its own origin.
-    let h = harness().await?;
-    let direct = h
-        .post("/connector/keys", &[("alerts_read", "on")])
-        .await?
-        .ok()?;
-    assert!(
-        direct.html.contains("http://localhost:18080/v1/alerts"),
-        "{}",
-        direct.html
-    );
-
-    // Through a proxy on this machine that rewrote the Host: the request looks local, but the
-    // peer is not, so no snippet names an address, and the key is still shown.
-    let mut proxied = harness().await?;
-    proxied.peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 40_000);
-    let page = proxied
-        .post("/connector/keys", &[("alerts_read", "on")])
-        .await?
-        .ok()?;
-    assert!(key_in(&page.html).is_some(), "{}", page.html);
-    assert!(!page.html.contains("/v1/alerts"), "{}", page.html);
-    assert!(!page.html.contains("<h3>curl</h3>"), "{}", page.html);
-    assert!(page.html.contains("POLYZING_PUBLIC_URL"), "{}", page.html);
-
-    // The configured public URL wins.
-    let public = harness_with(Setup {
-        public_url: Some("https://alerts.example/pz/"),
-        ..Setup::default()
-    })
-    .await?;
-    let page = public
-        .post("/connector/keys", &[("alerts_read", "on")])
-        .await?
-        .ok()?;
-    assert!(
-        page.html.contains("https://alerts.example/pz/v1/alerts"),
-        "{}",
-        page.html
-    );
-    assert!(!page.html.contains("localhost:18080/v1"), "{}", page.html);
+async fn snippets_only_for_a_verified_public_url_and_never_with_the_key() -> TestResult {
+    let cases = [
+        (None, None),
+        (Some("http://alerts.lan:18080"), None),
+        (
+            Some("http://127.0.0.1:18080/"),
+            Some("http://127.0.0.1:18080"),
+        ),
+        (
+            Some("https://alerts.example/pz/"),
+            Some("https://alerts.example/pz"),
+        ),
+    ];
+    for (public_url, base) in cases {
+        let h = harness_with(Setup {
+            public_url,
+            ..Setup::default()
+        })
+        .await?;
+        let page = h
+            .post("/connector/keys", &[("alerts_read", "on")])
+            .await?
+            .ok()?;
+        let key = key_in(&page.html).ok_or("no key shown")?;
+        assert_eq!(
+            page.html.matches(key).count(),
+            1,
+            "{public_url:?}: the key once"
+        );
+        assert!(page.alert().is_none(), "{public_url:?}: {}", page.html);
+        match base {
+            Some(base) => {
+                let alerts = format!("{base}/v1/alerts?limit=10");
+                assert_eq!(page.html.matches(&alerts).count(), 3, "{public_url:?}");
+                assert!(page.html.contains("read -rs POLYZING_KEY"), "{}", page.html);
+            }
+            None => {
+                assert!(
+                    !page.html.contains("/v1/alerts"),
+                    "{public_url:?}: {}",
+                    page.html
+                );
+                assert!(!page.html.contains("<h3>curl</h3>"), "{public_url:?}");
+                assert!(
+                    page.html
+                        .contains("Set POLYZING_PUBLIC_URL (https) to get ready-to-run examples"),
+                    "{public_url:?}: {}",
+                    page.html
+                );
+            }
+        }
+    }
 
     // A configured URL that cannot go into a snippet is an error, not a fallback.
     let broken = harness_with(Setup {
@@ -1268,6 +1276,7 @@ async fn settings_pages_keep_no_htmx_history() -> TestResult {
         detail.as_str(),
         "/mutes",
         "/connector",
+        "/rules/new",
     ] {
         let page = h.get(path).await?.ok()?;
         assert!(page.html.contains("hx-history=\"false\""), "{path}");

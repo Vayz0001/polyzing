@@ -33,6 +33,7 @@
 <p><strong>Copy it now: it is shown only this once.</strong> Scopes: {{ created.scopes }}.</p>
 <pre><code>{{ created.key }}</code></pre>
   {%- if let Some(snippets) = created.snippets %}
+<p>The examples never hold the key: curl asks for it without showing it, and Python and TypeScript read it from the POLYZING_KEY environment variable. Keep it out of your code.</p>
 <h3>curl</h3>
 <pre><code>{{ snippets.curl }}</code></pre>
 <h3>Python</h3>
