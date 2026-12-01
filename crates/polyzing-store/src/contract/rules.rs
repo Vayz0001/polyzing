@@ -16,7 +16,7 @@ use polyzing_core::rules::ast::{
     RuleStatus,
 };
 use polyzing_core::rules::firing::{GroupState, StateKey, Suppression};
-use polyzing_core::schedule::QuietSchedule;
+use polyzing_core::schedule::{QuietBehaviour, QuietSchedule};
 use polyzing_core::severity::Severity;
 use serde_json::{Value, json};
 
@@ -616,7 +616,7 @@ where
     suite.case("a schedule in use cannot be deleted; settings name only the tenant's own rows");
     let night = NewSchedule {
         name: text(&suite, "Night")?,
-        schedule: quiet_schedule(),
+        schedule: quiet_schedule(&suite)?,
     };
     let (night_id, _) = suite.ok(
         "create_schedule",
@@ -1167,8 +1167,9 @@ fn new_destination(
     })
 }
 
-fn quiet_schedule() -> QuietSchedule {
-    QuietSchedule {}
+fn quiet_schedule(suite: &Suite) -> Result<QuietSchedule, ContractFailure> {
+    QuietSchedule::new("UTC", Vec::new(), QuietBehaviour::Skip, Severity::Critical)
+        .map_err(|error| suite.failure("a schedule", error))
 }
 
 fn member(suite: &Suite, wallet: &str, label: Option<&str>) -> Result<ListMember, ContractFailure> {
