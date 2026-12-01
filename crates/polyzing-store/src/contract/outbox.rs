@@ -1,10 +1,13 @@
-//! The outbox contract suite: the delivery queue and digest windows (U08).
+//! The outbox contract suite: the delivery queue, digest windows (U08), the send fence and the
+//! store-decided disable (U08c). Fixture rows go to real destinations of their tenant, at the
+//! generation they are committed for, so `mark_sent` authorizes their requests.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::destination::DestinationKind;
+use polyzing_core::destination::{DestinationKind, DestinationStatus};
+use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::{AlertTransition, TransitionKind};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::{alert_v1, canonical};
@@ -26,8 +29,13 @@ use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
 use crate::error::{StoreError, StoreResult};
 use crate::events::{EventOrigin, NewEvent};
 use crate::outbox::{
-    ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue, DeliveryStatus,
-    DigestClose, LeaseOutcome, SkipReason,
+    AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue,
+    DeliveryStatus, DigestClose, DisableCause, FailDisposition, FailureStreak, LeaseOutcome,
+    SkipReason,
+};
+use crate::rules::{
+    AllowedMentions, DestinationPatch, DestinationStatusChange, DestinationStore, NewDestination,
+    SealedConfig,
 };
 use crate::tenancy::TenantStore;
 use crate::usage::UsageStore;
@@ -38,6 +46,195 @@ const LEASE: Duration = Duration::from_secs(60);
 /// The ids of claimed rows.
 fn ids(claimed: &[ClaimedDelivery]) -> Vec<DeliveryId> {
     claimed.iter().map(|row| row.id).collect()
+}
+
+/// A webhook destination of `tenant`, pointed at a new URL until its `config_generation` is
+/// [`GENERATION`], the one fixture rows are committed with, so `mark_sent` authorizes their
+/// requests.
+async fn destination<S: DestinationStore>(
+    suite: &Suite,
+    store: &S,
+    tenant: TenantId,
+) -> Result<DestinationId, ContractFailure> {
+    let config = |n: u64| SealedConfig {
+        sealed: format!("sealed:{n}").into_bytes(),
+        target: format!("https://hooks.test/{n}"),
+    };
+    let new = NewDestination {
+        id: DestinationId::new(T0),
+        kind: DestinationKind::Webhook,
+        class: DestinationKind::Webhook.default_class(),
+        name: "Hook"
+            .parse()
+            .map_err(|error| suite.failure("a destination name", error))?,
+        auto_route: false,
+        config: config(1),
+        mentions: AllowedMentions::default(),
+        digest_every: None,
+        digest_max_items: None,
+        default_format: None,
+        quiet_schedule: None,
+    };
+    let (id, _) = suite.ok(
+        "create_destination",
+        store
+            .create_destination(tenant, &new, &Limits::default(), T0)
+            .await,
+    )?;
+    for n in 2..=GENERATION {
+        let patch = DestinationPatch {
+            config: Some(config(n)),
+            ..DestinationPatch::default()
+        };
+        suite.ok(
+            "update_destination",
+            store.update_destination(tenant, id, &patch, T0).await,
+        )?;
+    }
+    Ok(id)
+}
+
+/// Sets the status of the target's destination: off, or back on.
+async fn set_status<S: DestinationStore>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    status: DestinationStatus,
+    now: UtcMillis,
+) -> Result<(), ContractFailure> {
+    let change = DestinationStatusChange {
+        status,
+        reason: None,
+    };
+    suite.ok(
+        "set_destination_status",
+        store
+            .set_destination_status(target.tenant, target.destination, &change, now)
+            .await,
+    )?;
+    Ok(())
+}
+
+/// The tenant's destination as it stands: status and `config_generation`.
+async fn standing<S: DestinationStore>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+) -> Result<Option<(DestinationStatus, u64)>, ContractFailure> {
+    let found = suite.ok(
+        "destination",
+        store.destination(target.tenant, target.destination).await,
+    )?;
+    Ok(found.map(|found| (found.status, found.config_generation)))
+}
+
+/// A fresh webhook destination of the target's tenant, as a target.
+async fn new_target<S: DestinationStore>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+) -> Result<Target, ContractFailure> {
+    Ok(Target {
+        destination: destination(suite, store, target.tenant).await?,
+        ..*target
+    })
+}
+
+/// Claims the target's due rows at `sent` and has each request authorized then: the token.
+async fn send_all<S: DeliveryQueue>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    rows: &[DeliveryId],
+    sent: UtcMillis,
+) -> Result<ClaimToken, ContractFailure> {
+    let token = ClaimToken::new(sent);
+    let mut claimed = claim_ids(suite, store, target, &token, sent).await?;
+    claimed.sort_unstable_by_key(|row| row.as_uuid());
+    let mut expected = rows.to_vec();
+    expected.sort_unstable_by_key(|row| row.as_uuid());
+    suite.eq("the rows to send", &expected, &claimed)?;
+    for row in rows {
+        lease_outcome(
+            suite,
+            "mark_sent",
+            LeaseOutcome::Applied,
+            store.mark_sent(target.tenant, *row, &token, sent).await,
+        )?;
+    }
+    Ok(token)
+}
+
+/// Commits one row to `target` and has its request fail `count` times, sent a second apart from
+/// `from`: retried after each failure but the last, which fails it for good.
+async fn fail_repeatedly<S: BatchCommitter + DeliveryQueue>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    count: u32,
+    from: UtcMillis,
+) -> Result<(), ContractFailure> {
+    let row = fire(suite, store, target, PUSH, from, from).await?.delivery;
+    let busy = DeliveryError::Http(503);
+    for n in 1..=count {
+        let sent = from.saturating_add(Duration::from_secs(u64::from(n - 1)));
+        let token = send_all(suite, store, target, &[row], sent).await?;
+        let recorded = if n == count {
+            store
+                .fail(
+                    target.tenant,
+                    row,
+                    &token,
+                    &busy,
+                    FailDisposition::Final,
+                    sent,
+                )
+                .await
+        } else {
+            store
+                .retry_at(target.tenant, row, &token, sent, &busy, sent)
+                .await
+        };
+        lease_outcome(suite, "a counted failure", AttemptCommit::Applied, recorded)?;
+    }
+    Ok(())
+}
+
+/// The failure streak a claim of `target` at `now` hands out with `row`, which it must claim.
+async fn streak_of<S: DeliveryQueue>(
+    suite: &Suite,
+    store: &S,
+    target: &Target,
+    row: DeliveryId,
+    now: UtcMillis,
+) -> Result<Option<FailureStreak>, ContractFailure> {
+    let token = ClaimToken::new(now);
+    let claimed = suite.ok(
+        "claim",
+        store
+            .claim(
+                target.tenant,
+                target.destination,
+                &token,
+                now,
+                LEASE,
+                nth(10),
+            )
+            .await,
+    )?;
+    let found = claimed.iter().find(|claimed| claimed.id == row);
+    let found =
+        found.ok_or_else(|| suite.failure("the row claimed", format_args!("{claimed:?}")))?;
+    let streak = found.failure_streak;
+    for claimed in &claimed {
+        lease_outcome(
+            suite,
+            "renew",
+            LeaseOutcome::Applied,
+            store.renew(target.tenant, claimed.id, &token, now).await,
+        )?;
+    }
+    Ok(streak)
 }
 
 /// One alert on a fresh fact, fired with one delivery row.
@@ -145,7 +342,19 @@ async fn usage_of<S: UsageStore>(
     tenant: TenantId,
     metric: UsageMetric,
 ) -> Result<u64, ContractFailure> {
-    let rows = suite.ok("usage", store.usage(tenant, T0, at(86_400)).await)?;
+    usage_from(suite, store, tenant, metric, T0).await
+}
+
+/// The tenant's usage of `metric` over the day from `from`.
+async fn usage_from<S: UsageStore>(
+    suite: &Suite,
+    store: &S,
+    tenant: TenantId,
+    metric: UsageMetric,
+    from: UtcMillis,
+) -> Result<u64, ContractFailure> {
+    let to = from.saturating_add(Duration::from_secs(86_400));
+    let rows = suite.ok("usage", store.usage(tenant, from, to).await)?;
     Ok(rows
         .iter()
         .filter(|row| row.metric == metric)
@@ -177,11 +386,13 @@ fn close(
     }
 }
 
-fn lease_outcome(
+/// Checks what a fenced write answered: a [`LeaseOutcome`], or an [`AttemptCommit`] for an
+/// attempt's outcome.
+fn lease_outcome<T: std::fmt::Debug + PartialEq>(
     suite: &Suite,
     what: &str,
-    expected: LeaseOutcome,
-    found: StoreResult<LeaseOutcome>,
+    expected: T,
+    found: StoreResult<T>,
 ) -> Result<(), ContractFailure> {
     let found = suite.ok(what, found)?;
     suite.eq(what, &expected, &found)
@@ -224,7 +435,7 @@ async fn complete_all<S: DeliveryQueue>(
         lease_outcome(
             suite,
             "complete",
-            LeaseOutcome::Applied,
+            AttemptCommit::Applied,
             store.complete(tenant, *row, token, None, now).await,
         )?;
     }
@@ -371,7 +582,11 @@ fn body(suite: &Suite, row: &ClaimedDelivery) -> Result<Vec<u8>, ContractFailure
 /// holder's writes are `Lost` and change nothing; a correction is not claimable while its firing is
 /// unfinished; `attempts` counts only `mark_sent`; `release_all_leases` makes leased rows due now;
 /// a digest closes once and an empty window yields no row; skipped rows re-queue, and
-/// `max_delivery_delay` counts from the replay; two-tenant isolation of every read.
+/// `max_delivery_delay` counts from the replay; two-tenant isolation of every read. `mark_sent`
+/// authorizes no request to a destination edited or off since the commit; a refusal disables the
+/// destination once, with its outcome and a new revision; a webhook is disabled at 20 failures
+/// sent 24 h apart, by send time and in the order outcomes are recorded; and outcomes of requests
+/// authorized before a re-enable leave the new streak alone.
 ///
 /// # Errors
 ///
@@ -379,14 +594,16 @@ fn body(suite: &Suite, row: &ClaimedDelivery) -> Result<Vec<u8>, ContractFailure
 pub async fn run_outbox<B>(backend: &B) -> Result<SuiteReport, ContractFailure>
 where
     B: Backend,
-    B::Store: AlertStore + BatchCommitter + DeliveryQueue + TenantStore + UsageStore,
+    B::Store:
+        AlertStore + BatchCommitter + DeliveryQueue + DestinationStore + TenantStore + UsageStore,
 {
     let mut suite = Suite::new("outbox");
     let store = suite.ok("open", backend.open().await)?;
     let a = tenant(&suite, &store, "alpha").await?;
     let b = tenant(&suite, &store, "beta").await?;
     let rule = RuleId::new(T0);
-    let d = DestinationId::new(T0);
+    let d = destination(&suite, &store, a).await?;
+    let db = destination(&suite, &store, b).await?;
     let max = nth(10);
     let ta = Target {
         tenant: a,
@@ -396,7 +613,7 @@ where
     let tb = Target {
         tenant: b,
         rule,
-        destination: d,
+        destination: db,
     };
 
     suite.case("claims take due rows only");
@@ -449,7 +666,7 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store.complete(a, x1.delivery, &token, None, at(12)).await,
     )?;
     suite.eq(
@@ -460,7 +677,7 @@ where
     lease_outcome(
         &suite,
         "complete again",
-        LeaseOutcome::Lost,
+        AttemptCommit::Lost,
         store.complete(a, x1.delivery, &token, None, at(12)).await,
     )?;
     suite.eq(
@@ -508,9 +725,16 @@ where
     lease_outcome(
         &suite,
         "retry_at",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
-            .retry_at(a, x2.delivery, &token, at(300), &DeliveryError::Http(503))
+            .retry_at(
+                a,
+                x2.delivery,
+                &token,
+                at(300),
+                &DeliveryError::Http(503),
+                at(30),
+            )
             .await,
     )?;
     let claimed = suite.ok("claim", store.claim(a, d, &token, at(60), LEASE, max).await)?;
@@ -530,7 +754,7 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store.complete(a, x2.delivery, &token, None, at(301)).await,
     )?;
     let claimed = suite.ok(
@@ -547,7 +771,7 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store.complete(a, fix_id, &token, None, at(302)).await,
     )?;
 
@@ -588,22 +812,31 @@ where
     lease_outcome(
         &suite,
         "stale complete",
-        LeaseOutcome::Lost,
+        AttemptCommit::Lost,
         store.complete(a, x3.delivery, &stale, None, at(461)).await,
     )?;
     lease_outcome(
         &suite,
         "stale retry_at",
-        LeaseOutcome::Lost,
+        AttemptCommit::Lost,
         store
-            .retry_at(a, x3.delivery, &stale, at(461), &error)
+            .retry_at(a, x3.delivery, &stale, at(461), &error, at(461))
             .await,
     )?;
     lease_outcome(
         &suite,
         "stale fail",
-        LeaseOutcome::Lost,
-        store.fail(a, x3.delivery, &stale, &error, at(461)).await,
+        AttemptCommit::Lost,
+        store
+            .fail(
+                a,
+                x3.delivery,
+                &stale,
+                &error,
+                FailDisposition::Final,
+                at(461),
+            )
+            .await,
     )?;
     lease_outcome(
         &suite,
@@ -642,7 +875,7 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
             .complete(a, x3.delivery, &fresh, Some(&external), at(463))
             .await,
@@ -666,7 +899,7 @@ where
     )?;
     suite.ok(
         "claim",
-        store.claim(b, d, &token, at(500), LEASE, max).await,
+        store.claim(b, db, &token, at(500), LEASE, max).await,
     )?;
     let released = suite.ok(
         "release_all_leases",
@@ -688,7 +921,7 @@ where
     lease_outcome(
         &suite,
         "old token",
-        LeaseOutcome::Lost,
+        AttemptCommit::Lost,
         store.complete(a, x4.delivery, &token, None, at(502)).await,
     )?;
     let released = suite.ok(
@@ -704,12 +937,12 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store.complete(a, x4.delivery, &token, None, at(503)).await,
     )?;
     let claimed = suite.ok(
         "claim",
-        store.claim(b, d, &token, at(502), LEASE, max).await,
+        store.claim(b, db, &token, at(502), LEASE, max).await,
     )?;
     suite.eq("b's row", &vec![x5.delivery], &ids(&claimed))?;
 
@@ -718,19 +951,20 @@ where
     let failing = fire(&suite, &store, &tb, PUSH, at(600), at(600)).await?;
     let claimed = suite.ok(
         "claim",
-        store.claim(b, d, &token, at(600), LEASE, max).await,
+        store.claim(b, db, &token, at(600), LEASE, max).await,
     )?;
     suite.eq("rows", &vec![x5.delivery, failing.delivery], &ids(&claimed))?;
     lease_outcome(
         &suite,
         "fail",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
             .fail(
                 b,
                 failing.delivery,
                 &token,
                 &DeliveryError::Http(404),
+                FailDisposition::Final,
                 at(601),
             )
             .await,
@@ -753,7 +987,7 @@ where
     )?;
     let claimed = suite.ok(
         "claim",
-        store.claim(b, d, &token, at(10_000), LEASE, max).await,
+        store.claim(b, db, &token, at(10_000), LEASE, max).await,
     )?;
     suite.eq("nothing left", &0, &claimed.len())?;
     suite.eq(
@@ -834,7 +1068,7 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store.complete(a, x6.delivery, &token, None, at(705)).await,
     )?;
 
@@ -956,7 +1190,7 @@ where
     lease_outcome(
         &suite,
         "complete",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
             .complete(a, row.id, &token, None, window.closes_at)
             .await,
@@ -1051,7 +1285,7 @@ where
         lease_outcome(
             &suite,
             "complete",
-            LeaseOutcome::Applied,
+            AttemptCommit::Applied,
             store.complete(a, row.id, &token, None, at(6_000)).await,
         )?;
     }
@@ -1165,10 +1399,7 @@ where
     suite.eq("the later window", &0, &members.len())?;
 
     suite.case("a digest waits for an earlier digest of its alert, even at a higher priority");
-    let t1 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t1 = new_target(&suite, &store, &ta).await?;
     let token = ClaimToken::new(at(20_000));
     let w1 = DigestWindow::closing(t1.destination, at(20_000));
     let w2 = successor(t1.destination, w1);
@@ -1203,9 +1434,16 @@ where
     lease_outcome(
         &suite,
         "retry_at",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
-            .retry_at(a, first, &token, at(40_000), &DeliveryError::Http(503))
+            .retry_at(
+                a,
+                first,
+                &token,
+                at(40_000),
+                &DeliveryError::Http(503),
+                w1.closes_at,
+            )
             .await,
     )?;
     let fix = correct(
@@ -1257,10 +1495,7 @@ where
     complete_all(&suite, &store, a, &[second], &token, at(40_002)).await?;
 
     suite.case("a digest waits for an immediate earlier transition of its alert");
-    let t2 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t2 = new_target(&suite, &store, &ta).await?;
     let firing = fire(&suite, &store, &t2, PUSH, at(41_000), at(41_000)).await?;
     suite.eq(
         "the firing",
@@ -1270,7 +1505,7 @@ where
     lease_outcome(
         &suite,
         "retry_at",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
             .retry_at(
                 a,
@@ -1278,6 +1513,7 @@ where
                 &token,
                 at(50_000),
                 &DeliveryError::Http(503),
+                at(41_000),
             )
             .await,
     )?;
@@ -1327,10 +1563,7 @@ where
     complete_all(&suite, &store, a, &[digest_row], &token, at(50_002)).await?;
 
     suite.case("an immediate correction waits for its firing's digest");
-    let t3 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t3 = new_target(&suite, &store, &ta).await?;
     let window = DigestWindow::closing(t3.destination, at(60_000));
     let firing = fire(
         &suite,
@@ -1367,9 +1600,16 @@ where
     lease_outcome(
         &suite,
         "retry_at",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
-            .retry_at(a, digest_row, &token, at(70_000), &DeliveryError::Http(503))
+            .retry_at(
+                a,
+                digest_row,
+                &token,
+                at(70_000),
+                &DeliveryError::Http(503),
+                at(60_000),
+            )
             .await,
     )?;
     let critical = RouteDecision {
@@ -1407,10 +1647,7 @@ where
     complete_all(&suite, &store, a, &[fix], &token, at(70_002)).await?;
 
     suite.case("a close whose read member was superseded is refused, unrelated ones carry on");
-    let t4 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t4 = new_target(&suite, &store, &ta).await?;
     let window = DigestWindow::closing(t4.destination, at(80_000));
     let next = successor(t4.destination, window);
     let firing = fire(
@@ -1517,10 +1754,7 @@ where
     )?;
 
     suite.case("a member committed for an older destination generation is skipped at close");
-    let t5 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t5 = new_target(&suite, &store, &ta).await?;
     let window = DigestWindow::closing(t5.destination, at(100_000));
     let old = fire_with(
         &suite,
@@ -1607,10 +1841,7 @@ where
     complete_all(&suite, &store, a, &[old.delivery], &token, at(100_003)).await?;
 
     suite.case("a sendable later transition joins the open window holding an earlier one");
-    let t8 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t8 = new_target(&suite, &store, &ta).await?;
     let token = ClaimToken::new(at(130_000));
     let x1 = fire(&suite, &store, &t8, PUSH, at(130_000), at(130_000)).await?;
     let sent = claim_ids(&suite, &store, &t8, &token, at(130_000)).await?;
@@ -1659,9 +1890,16 @@ where
         lease_outcome(
             &suite,
             "retry_at",
-            LeaseOutcome::Applied,
+            AttemptCommit::Applied,
             store
-                .retry_at(a, row, &token, at(130_500), &DeliveryError::Http(503))
+                .retry_at(
+                    a,
+                    row,
+                    &token,
+                    at(130_500),
+                    &DeliveryError::Http(503),
+                    at(130_200),
+                )
                 .await,
         )?;
     }
@@ -1712,10 +1950,7 @@ where
     )?;
 
     suite.case("a close naming another destination's window, or one not after it, is refused");
-    let t9 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t9 = new_target(&suite, &store, &ta).await?;
     let w = DigestWindow::closing(t9.destination, at(140_000));
     let member = fire(
         &suite,
@@ -1800,7 +2035,7 @@ where
     lease_outcome(
         &suite,
         "b's complete",
-        LeaseOutcome::Lost,
+        AttemptCommit::Lost,
         store
             .complete(b, x7.delivery, &token, None, at(9_001))
             .await,
@@ -1824,10 +2059,7 @@ where
     }
 
     suite.case("deliveries and events bind to their own transition and tenant");
-    let t7 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t7 = new_target(&suite, &store, &ta).await?;
     let mine = fire(&suite, &store, &t7, PUSH, at(110_000), at(110_000)).await?;
     let theirs_fact = fact(at(110_000));
     let theirs = transition(
@@ -1952,10 +2184,7 @@ where
     suite.case(
         "include_event sends the committed event revision, also after a later one and a reopen",
     );
-    let t6 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t6 = new_target(&suite, &store, &ta).await?;
     let leg = fact(at(120_000));
     let first_seen = public_event(&leg, 0, at(120_000));
     let fired = transition(
@@ -2002,9 +2231,16 @@ where
     lease_outcome(
         &suite,
         "retry_at",
-        LeaseOutcome::Applied,
+        AttemptCommit::Applied,
         store
-            .retry_at(a, id, &token, at(120_010), &DeliveryError::Timeout)
+            .retry_at(
+                a,
+                id,
+                &token,
+                at(120_010),
+                &DeliveryError::Timeout,
+                at(120_000),
+            )
             .await,
     )?;
     commit(
@@ -2026,10 +2262,7 @@ where
     suite.eq("the same bytes", &before, &body(&suite, row)?)?;
 
     suite.case("a replay counts max_delivery_delay from the replay");
-    let t8 = Target {
-        destination: DestinationId::new(T0),
-        ..ta
-    };
+    let t8 = new_target(&suite, &store, &ta).await?;
     let committed_at = at(130_000);
     let token = ClaimToken::new(committed_at);
     let old = fire(&suite, &store, &t8, PUSH, committed_at, committed_at).await?;
@@ -2085,6 +2318,415 @@ where
         &queued,
     )?;
     complete_all(&suite, &store, a, &[old.delivery], &token, replayed_at).await?;
+
+    suite.case("mark_sent authorizes no request to a destination edited or off since the commit");
+    let te = new_target(&suite, &store, &ta).await?;
+    let start = at(150_000);
+    let edited = fire(&suite, &store, &te, PUSH, start, start).await?;
+    let webhook_attempts = UsageMetric::WebhookAttempts;
+    let attempts_before = usage_from(&suite, &store, a, webhook_attempts, start).await?;
+    let token = ClaimToken::new(start);
+    suite.eq(
+        "the row",
+        &vec![edited.delivery],
+        &claim_ids(&suite, &store, &te, &token, start).await?,
+    )?;
+    let moved = DestinationPatch {
+        config: Some(SealedConfig {
+            sealed: b"sealed:moved".to_vec(),
+            target: "https://hooks.test/moved".to_owned(),
+        }),
+        ..DestinationPatch::default()
+    };
+    suite.ok(
+        "update_destination",
+        store
+            .update_destination(a, te.destination, &moved, start)
+            .await,
+    )?;
+    lease_outcome(
+        &suite,
+        "mark_sent after an edit",
+        LeaseOutcome::Lost,
+        store.mark_sent(a, edited.delivery, &token, start).await,
+    )?;
+    let changed = SkipReason::DestinationChanged {
+        current: GENERATION + 1,
+    };
+    suite.eq(
+        "the edited row",
+        &Some((DeliveryStatus::Skipped(changed), 0)),
+        &status(&suite, &store, a, &edited, edited.delivery).await?,
+    )?;
+    lease_outcome(
+        &suite,
+        "complete of an unauthorized request",
+        AttemptCommit::Lost,
+        store
+            .complete(a, edited.delivery, &token, None, start)
+            .await,
+    )?;
+    let requeued = suite.ok(
+        "requeue_skipped",
+        store.requeue_skipped(a, te.destination, start).await,
+    )?;
+    suite.eq("requeued", &1, &requeued)?;
+    send_all(&suite, &store, &te, &[edited.delivery], start).await?;
+    let off = fire(&suite, &store, &te, PUSH, start, start).await?;
+    let token = ClaimToken::new(start);
+    suite.eq(
+        "the next row, after the replayed one",
+        &vec![off.delivery],
+        &claim_ids(&suite, &store, &te, &token, start).await?,
+    )?;
+    set_status(&suite, &store, &te, DestinationStatus::Disabled, start).await?;
+    lease_outcome(
+        &suite,
+        "mark_sent after a disable",
+        LeaseOutcome::Lost,
+        store.mark_sent(a, off.delivery, &token, start).await,
+    )?;
+    suite.eq(
+        "the row of the disabled destination",
+        &Some((DeliveryStatus::Skipped(SkipReason::DestinationOff), 0)),
+        &status(&suite, &store, a, &off, off.delivery).await?,
+    )?;
+    suite.eq(
+        "webhook attempts: only the replayed row's",
+        &(attempts_before + 1),
+        &usage_from(&suite, &store, a, webhook_attempts, start).await?,
+    )?;
+
+    suite.case("a refusal disables the destination with its outcome and a new revision, once");
+    let tr = new_target(&suite, &store, &ta).await?;
+    let start = at(160_000);
+    let first = fire(&suite, &store, &tr, PUSH, start, start).await?;
+    let second = fire(&suite, &store, &tr, PUSH, start, start).await?;
+    let token = send_all(
+        &suite,
+        &store,
+        &tr,
+        &[first.delivery, second.delivery],
+        start,
+    )
+    .await?;
+    let before = suite.ok("config_revision", store.config_revision(a).await)?;
+    let not_found = DeliveryError::Http(404);
+    let refused = suite.ok(
+        "fail",
+        store
+            .fail(
+                a,
+                first.delivery,
+                &token,
+                &not_found,
+                FailDisposition::Refused,
+                start,
+            )
+            .await,
+    )?;
+    let after = suite.ok("config_revision", store.config_revision(a).await)?;
+    suite.eq(
+        "the commit",
+        &AttemptCommit::Disabled {
+            revision: after,
+            cause: DisableCause {
+                error: not_found,
+                failures: None,
+            },
+        },
+        &refused,
+    )?;
+    suite.eq("a newer revision", &true, &(after > before))?;
+    suite.eq(
+        "the refused row",
+        &Some((DeliveryStatus::Failed(not_found), 1)),
+        &status(&suite, &store, a, &first, first.delivery).await?,
+    )?;
+    suite.eq(
+        "the destination",
+        &Some((DestinationStatus::Disabled, GENERATION)),
+        &standing(&suite, &store, &tr).await?,
+    )?;
+    let reason = suite
+        .ok("destination", store.destination(a, tr.destination).await)?
+        .and_then(|found| found.status_reason)
+        .map(|reason| reason.as_str().to_owned());
+    suite.eq(
+        "the reason",
+        &Some("Disabled after HTTP 404".to_owned()),
+        &reason,
+    )?;
+    lease_outcome(
+        &suite,
+        "a second refusal",
+        AttemptCommit::Applied,
+        store
+            .fail(
+                a,
+                second.delivery,
+                &token,
+                &not_found,
+                FailDisposition::Refused,
+                start,
+            )
+            .await,
+    )?;
+    suite.eq(
+        "no further revision",
+        &after,
+        &suite.ok("config_revision", store.config_revision(a).await)?,
+    )?;
+
+    suite.case("a failing webhook is disabled at 20 failures sent 24 h apart, by send time");
+    let day = Duration::from_secs(24 * 3_600);
+    let busy = DeliveryError::Http(503);
+    let start = at(200_000);
+    let tf = new_target(&suite, &store, &ta).await?;
+    fail_repeatedly(&suite, &store, &tf, 19, start).await?;
+    let twentieth = fire(&suite, &store, &tf, PUSH, start, start).await?;
+    let just_short = start
+        .saturating_add(day)
+        .saturating_sub(Duration::from_millis(1));
+    let token = send_all(&suite, &store, &tf, &[twentieth.delivery], just_short).await?;
+    // Recorded long after the day was up, but sent just before it.
+    let late = start
+        .saturating_add(day)
+        .saturating_add(Duration::from_secs(600));
+    lease_outcome(
+        &suite,
+        "the twentieth failure, sent a millisecond short of a day",
+        AttemptCommit::Applied,
+        store
+            .fail(
+                a,
+                twentieth.delivery,
+                &token,
+                &busy,
+                FailDisposition::Final,
+                late,
+            )
+            .await,
+    )?;
+    let a_day = start.saturating_add(day);
+    let twenty_first = fire(&suite, &store, &tf, PUSH, start, start).await?;
+    let token = send_all(&suite, &store, &tf, &[twenty_first.delivery], a_day).await?;
+    let disabled = suite.ok(
+        "retry_at",
+        store
+            .retry_at(a, twenty_first.delivery, &token, late, &busy, a_day)
+            .await,
+    )?;
+    let revision = suite.ok("config_revision", store.config_revision(a).await)?;
+    suite.eq(
+        "the twenty-first failure, sent a day after the first",
+        &AttemptCommit::Disabled {
+            revision,
+            cause: DisableCause {
+                error: busy,
+                failures: NonZeroU32::new(21),
+            },
+        },
+        &disabled,
+    )?;
+    let tn = new_target(&suite, &store, &ta).await?;
+    fail_repeatedly(&suite, &store, &tn, 18, start).await?;
+    let nineteenth = fire(&suite, &store, &tn, PUSH, start, start).await?;
+    let past = start
+        .saturating_add(day)
+        .saturating_add(Duration::from_secs(3_600));
+    let token = send_all(&suite, &store, &tn, &[nineteenth.delivery], past).await?;
+    lease_outcome(
+        &suite,
+        "the nineteenth failure, a day after the first",
+        AttemptCommit::Applied,
+        store
+            .retry_at(a, nineteenth.delivery, &token, past, &busy, past)
+            .await,
+    )?;
+    let token = send_all(&suite, &store, &tn, &[nineteenth.delivery], past).await?;
+    let disabled = suite.ok(
+        "retry_at",
+        store
+            .retry_at(a, nineteenth.delivery, &token, past, &busy, past)
+            .await,
+    )?;
+    suite.eq(
+        "the twentieth failure, a day after the first",
+        &true,
+        &matches!(disabled, AttemptCommit::Disabled { cause, .. } if cause.failures == NonZeroU32::new(20)),
+    )?;
+
+    suite.case("outcomes count in the order recorded, over the span of their send times");
+    let to = new_target(&suite, &store, &ta).await?;
+    fail_repeatedly(&suite, &store, &to, 18, start).await?;
+    let (before_day, after_day) = (
+        start
+            .saturating_add(day)
+            .saturating_sub(Duration::from_secs(10)),
+        start
+            .saturating_add(day)
+            .saturating_add(Duration::from_secs(10)),
+    );
+    let sent_early = fire(&suite, &store, &to, PUSH, start, start).await?;
+    let early_token = send_all(&suite, &store, &to, &[sent_early.delivery], before_day).await?;
+    // Still out when the next one is sent: its lease outlasts the 20 s in between.
+    let sent_late = fire(&suite, &store, &to, PUSH, start, start).await?;
+    let late_token = send_all(&suite, &store, &to, &[sent_late.delivery], after_day).await?;
+    lease_outcome(
+        &suite,
+        "the later-sent failure, recorded first",
+        AttemptCommit::Applied,
+        store
+            .retry_at(
+                a,
+                sent_late.delivery,
+                &late_token,
+                after_day,
+                &busy,
+                after_day,
+            )
+            .await,
+    )?;
+    let disabled = suite.ok(
+        "retry_at",
+        store
+            .retry_at(
+                a,
+                sent_early.delivery,
+                &early_token,
+                after_day,
+                &busy,
+                after_day,
+            )
+            .await,
+    )?;
+    suite.eq(
+        "the earlier-sent failure, recorded second, ends a day of failures",
+        &true,
+        &matches!(disabled, AttemptCommit::Disabled { cause, .. } if cause.failures == NonZeroU32::new(20)),
+    )?;
+    for (name, success_first) in [
+        ("a success recorded first", true),
+        ("a failure recorded first", false),
+    ] {
+        let ts = new_target(&suite, &store, &ta).await?;
+        fail_repeatedly(&suite, &store, &ts, 19, start).await?;
+        let accepted = fire(&suite, &store, &ts, PUSH, start, start).await?;
+        let failed = fire(&suite, &store, &ts, PUSH, start, start).await?;
+        let later = start
+            .saturating_add(day)
+            .saturating_add(Duration::from_secs(1));
+        let token = send_all(
+            &suite,
+            &store,
+            &ts,
+            &[accepted.delivery, failed.delivery],
+            later,
+        )
+        .await?;
+        let success = || store.complete(a, accepted.delivery, &token, None, later);
+        let failure = || store.retry_at(a, failed.delivery, &token, later, &busy, later);
+        let (on_success, on_failure) = if success_first {
+            (success().await, failure().await)
+        } else {
+            let on_failure = failure().await;
+            (success().await, on_failure)
+        };
+        let on_success = suite.ok("complete", on_success)?;
+        let on_failure = suite.ok("retry_at", on_failure)?;
+        suite.eq(name, &AttemptCommit::Applied, &on_success)?;
+        suite.eq(
+            name,
+            &!success_first,
+            &matches!(on_failure, AttemptCommit::Disabled { .. }),
+        )?;
+        let expected = if success_first {
+            DestinationStatus::Active
+        } else {
+            DestinationStatus::Disabled
+        };
+        suite.eq(
+            name,
+            &Some((expected, GENERATION)),
+            &standing(&suite, &store, &ts).await?,
+        )?;
+    }
+
+    suite.case("outcomes of requests authorized before a re-enable leave the new streak alone");
+    let tv = new_target(&suite, &store, &ta).await?;
+    fail_repeatedly(&suite, &store, &tv, 19, start).await?;
+    let failed_before = fire(&suite, &store, &tv, PUSH, start, start).await?;
+    let refused_before = fire(&suite, &store, &tv, PUSH, start, start).await?;
+    let later = start
+        .saturating_add(day)
+        .saturating_add(Duration::from_secs(1));
+    let token = send_all(
+        &suite,
+        &store,
+        &tv,
+        &[failed_before.delivery, refused_before.delivery],
+        later,
+    )
+    .await?;
+    set_status(&suite, &store, &tv, DestinationStatus::Disabled, later).await?;
+    set_status(&suite, &store, &tv, DestinationStatus::Active, later).await?;
+    let revision = suite.ok("config_revision", store.config_revision(a).await)?;
+    lease_outcome(
+        &suite,
+        "a failure authorized before the re-enable",
+        AttemptCommit::Applied,
+        store
+            .retry_at(a, failed_before.delivery, &token, later, &busy, later)
+            .await,
+    )?;
+    lease_outcome(
+        &suite,
+        "a refusal authorized before the re-enable",
+        AttemptCommit::Applied,
+        store
+            .fail(
+                a,
+                refused_before.delivery,
+                &token,
+                &DeliveryError::Http(403),
+                FailDisposition::Refused,
+                later,
+            )
+            .await,
+    )?;
+    suite.eq(
+        "still on",
+        &Some((DestinationStatus::Active, GENERATION)),
+        &standing(&suite, &store, &tv).await?,
+    )?;
+    suite.eq(
+        "no new revision",
+        &revision,
+        &suite.ok("config_revision", store.config_revision(a).await)?,
+    )?;
+    suite.eq(
+        "the new streak",
+        &None,
+        &streak_of(&suite, &store, &tv, failed_before.delivery, later).await?,
+    )?;
+    let token = send_all(&suite, &store, &tv, &[failed_before.delivery], later).await?;
+    lease_outcome(
+        &suite,
+        "a failure authorized after the re-enable",
+        AttemptCommit::Applied,
+        store
+            .retry_at(a, failed_before.delivery, &token, later, &busy, later)
+            .await,
+    )?;
+    suite.eq(
+        "counts toward the new streak",
+        &Some(FailureStreak {
+            since: later,
+            failures: nth(1),
+        }),
+        &streak_of(&suite, &store, &tv, failed_before.delivery, later).await?,
+    )?;
 
     Ok(suite.passed())
 }

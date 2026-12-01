@@ -40,8 +40,8 @@ use polyzing_store::events::{
     DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StreamTopic,
 };
 use polyzing_store::outbox::{
-    ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DigestClose, DigestMember,
-    DueDigest, ExternalId, LeaseOutcome, SkipReason,
+    AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DigestClose,
+    DigestMember, DueDigest, ExternalId, FailDisposition, LeaseOutcome, SkipReason,
 };
 use polyzing_store::rules::{
     ActiveDestination, ConfigSnapshot, DestinationPatch, DestinationStatusChange, DestinationStore,
@@ -291,23 +291,25 @@ impl DeliveryQueue for NullStore {
             &ClaimToken,
             Option<&ExternalId>,
             UtcMillis
-        ) -> LeaseOutcome;
+        ) -> AttemptCommit;
         fn retry_at(
             &self,
             TenantId,
             DeliveryId,
             &ClaimToken,
             UtcMillis,
-            &DeliveryError
-        ) -> LeaseOutcome;
+            &DeliveryError,
+            UtcMillis
+        ) -> AttemptCommit;
         fn fail(
             &self,
             TenantId,
             DeliveryId,
             &ClaimToken,
             &DeliveryError,
+            FailDisposition,
             UtcMillis
-        ) -> LeaseOutcome;
+        ) -> AttemptCommit;
         fn expire(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
         fn skip(&self, TenantId, DeliveryId, &ClaimToken, &SkipReason, UtcMillis) -> LeaseOutcome;
         fn renew(&self, TenantId, DeliveryId, &ClaimToken, UtcMillis) -> LeaseOutcome;
@@ -783,23 +785,25 @@ impl DeliveryQueue for TestStore {
             token: &ClaimToken,
             external: Option<&ExternalId>,
             now: UtcMillis
-        ) -> LeaseOutcome;
+        ) -> AttemptCommit;
         fn retry_at(
             &self,
             tenant: TenantId,
             delivery: DeliveryId,
             token: &ClaimToken,
             at: UtcMillis,
-            error: &DeliveryError
-        ) -> LeaseOutcome;
+            error: &DeliveryError,
+            now: UtcMillis
+        ) -> AttemptCommit;
         fn fail(
             &self,
             tenant: TenantId,
             delivery: DeliveryId,
             token: &ClaimToken,
             error: &DeliveryError,
+            disposition: FailDisposition,
             now: UtcMillis
-        ) -> LeaseOutcome;
+        ) -> AttemptCommit;
         fn expire(
             &self,
             tenant: TenantId,
