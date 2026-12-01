@@ -183,12 +183,18 @@ async fn destination_limits_refuse_past_the_plan() {
         .create_destination(tenant, &hook, &one, NOW)
         .await
         .unwrap();
+    let another = destination(DestinationKind::Webhook, "https://b.test");
     assert!(matches!(
-        store.create_destination(tenant, &hook, &one, NOW).await,
+        store.create_destination(tenant, &another, &one, NOW).await,
         Err(StoreError::Limit(LimitExceeded {
             kind: LimitKind::Destinations,
             max: 1
         }))
+    ));
+    // A reused id is refused as such, whatever the plan allows.
+    assert!(matches!(
+        store.create_destination(tenant, &hook, &one, NOW).await,
+        Err(StoreError::Conflict)
     ));
     let discord_only = Limits {
         destination_kinds: DestinationKinds::none().with(DestinationKind::DiscordWebhook),
@@ -196,7 +202,7 @@ async fn destination_limits_refuse_past_the_plan() {
     };
     assert!(matches!(
         store
-            .create_destination(tenant, &hook, &discord_only, NOW)
+            .create_destination(tenant, &another, &discord_only, NOW)
             .await,
         Err(StoreError::Limit(LimitExceeded {
             kind: LimitKind::DestinationKind(DestinationKind::Webhook),

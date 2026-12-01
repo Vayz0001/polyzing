@@ -203,6 +203,16 @@ impl DestinationStore for SqliteStore {
         let limits = limits.clone();
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
+            // A reused id is the caller's mistake whatever the plan allows, so it is refused
+            // before the limits are checked.
+            let taken = count(
+                tx,
+                "SELECT count(*) FROM destinations WHERE id = ?1",
+                [uuid_key(new.id.as_uuid())],
+            )?;
+            if taken > 0 {
+                return Err(Fail::Store(StoreError::Conflict));
+            }
             let existing = count(
                 tx,
                 "SELECT count(*) FROM destinations WHERE tenant_id = ?1",
