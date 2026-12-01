@@ -51,7 +51,8 @@ use polyzing_core::seams::{
 use polyzing_core::severity::Scope;
 use polyzing_core::usage::UsageMetric;
 use polyzing_store::alerts::{
-    AlertMatch, AlertOrigin, AlertState, Firing, FiringDelivery, FloodTrip, NewAlert,
+    AlertMatch, AlertOrigin, AlertState, Firing, FiringDelivery, FloodAssignment, FloodTrip,
+    NewAlert,
 };
 use polyzing_store::batch::{Batch, BatchItem, BatchLane, CommitError};
 use polyzing_store::error::{StoreError, StoreResult};
@@ -250,19 +251,8 @@ impl<S: EngineStore> Core<S> {
             .store
             .recent_flood_assignments(self.clock.now())
             .await?;
-        let mut latest_trip: HashMap<DestinationId, UtcMillis> = HashMap::new();
-        for trip in trips {
-            let latest = latest_trip.entry(trip.destination).or_insert(trip.at);
-            *latest = (*latest).max(trip.at);
-        }
         let mut overlay = Overlay::new();
-        for assignment in assignments {
-            let emptied = latest_trip
-                .get(&assignment.destination)
-                .is_some_and(|trip| assignment.at <= *trip);
-            if emptied {
-                continue;
-            }
+        for assignment in after_latest_trips(assignments, trips) {
             let tripped = overlay.record_delivery(
                 &self.firing,
                 assignment.destination,
@@ -1417,6 +1407,31 @@ impl Groups {
     }
 }
 
+/// The `assignments` after their destination's latest trip in `trips`, in order: a trip
+/// empties its destination's window, so nothing assigned at or before it counts again.
+///
+/// While a trip's hold lasts (at least `FLOOD_HOLD`, longer than `FLOOD_WINDOW`) the guard
+/// digests whatever the window holds, so leaving these out changes no route decision today; it
+/// keeps the restored window equal to the one the engine had.
+fn after_latest_trips(
+    assignments: Vec<FloodAssignment>,
+    trips: &[FloodTrip],
+) -> Vec<FloodAssignment> {
+    let mut latest_trip: HashMap<DestinationId, UtcMillis> = HashMap::new();
+    for trip in trips {
+        let latest = latest_trip.entry(trip.destination).or_insert(trip.at);
+        *latest = (*latest).max(trip.at);
+    }
+    assignments
+        .into_iter()
+        .filter(|assignment| {
+            latest_trip
+                .get(&assignment.destination)
+                .is_none_or(|trip| assignment.at > *trip)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1492,5 +1507,45 @@ mod tests {
         assert!(groups.evictions(pair, &HashMap::new(), 1).is_empty());
         groups.retain(|_| false);
         assert!(groups.evictions(pair, &HashMap::new(), 0).is_empty());
+    }
+    #[test]
+    fn a_restored_window_keeps_only_assignments_after_their_destinations_latest_trip() {
+        let tenant = TenantId::new(at(1));
+        let (tripped, untripped) = (DestinationId::new(at(1)), DestinationId::new(at(2)));
+        let assigned = |destination, seconds| FloodAssignment {
+            tenant,
+            destination,
+            at: at(seconds),
+        };
+        let trip = |seconds, acknowledged: bool| FloodTrip {
+            tenant,
+            destination: tripped,
+            alert: alert_id(
+                tenant,
+                RuleId::new(at(seconds)),
+                &FactKey::event(EventId::new(at(seconds))),
+            ),
+            at: at(seconds),
+            until_acknowledged: true,
+            acknowledged_at: acknowledged.then(|| at(seconds + 1)),
+        };
+        let assignments = vec![
+            assigned(tripped, 10),
+            assigned(untripped, 10),
+            assigned(tripped, 20),
+            assigned(tripped, 21),
+            assigned(untripped, 21),
+        ];
+        // An acknowledged trip emptied the window as much as any other; the latest one counts.
+        let trips = [trip(5, true), trip(20, true), trip(15, false)];
+        assert_eq!(
+            after_latest_trips(assignments.clone(), &trips),
+            [
+                assigned(untripped, 10),
+                assigned(tripped, 21),
+                assigned(untripped, 21)
+            ]
+        );
+        assert_eq!(after_latest_trips(assignments.clone(), &[]), assignments);
     }
 }
