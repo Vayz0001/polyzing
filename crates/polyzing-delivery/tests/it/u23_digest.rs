@@ -2,8 +2,9 @@
 
 #![cfg(test)]
 
-use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::future::Future;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
@@ -15,33 +16,39 @@ use polyzing_core::event::alert::{
 use polyzing_core::event::envelope::Finality;
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::ids::{
-    AlertId, DeliveryId, DestinationId, EventId, RuleId, RuleVersion, TenantId,
+    AlertId, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion, ScheduleId,
+    TenantId,
 };
+use polyzing_core::render::format::{HumanAlert, digest_layout};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
+use polyzing_core::rules::catalog::TriggerKind;
 use polyzing_core::rules::policy::{
     DigestCause, DigestWindow, Notify, RouteDecision, RouteOutcome,
 };
 use polyzing_core::schedule::QuietSchedule;
-use polyzing_core::seams::stop_signal;
+use polyzing_core::seams::{StopTrigger, stop_signal};
 use polyzing_core::severity::Severity;
-use polyzing_delivery::actor::{LEASE, Wakes};
+use polyzing_delivery::actor::{DeliveryFatal, LEASE, Wakes};
+use polyzing_delivery::digest as closer;
 use polyzing_delivery::digest::{CloserDeps, Closing, Decision, close_window, decide, run_closer};
 use polyzing_store::alerts::{AlertOrigin, AlertStore, NewAlert, NewTransition};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
-use polyzing_store::error::StoreError;
+use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
-    ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryQueue, DeliveryStatus, DueDigest,
-    NewDelivery,
+    ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryQueue, DeliveryStatus, DigestClose,
+    DigestMember, DueDigest, NewDelivery,
 };
 use polyzing_store::rules::{
     AllowedMentions, DestinationPatch, DestinationStore, MuteStore, NewDestination, NewSchedule,
-    ScheduleStore, SealedConfig,
+    ScheduleStore, SealedConfig, StoredDestination, StoredMute, StoredRuleVersion, StoredSchedule,
+    TenantSettings,
 };
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Map, Value, json};
+use tokio::task::JoinHandle;
 
 /// Monday 2025-11-24 16:00:00 UTC.
 const T0: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
@@ -260,13 +267,28 @@ impl Harness {
         to: DestinationId,
         decision: RouteDecision,
     ) -> Row {
-        let next = self.transition(row, n, kind, Severity::Warn, Map::new());
+        let (corrected, item) = self.correction(row, n, kind, to, decision).await;
+        self.commit(item).await;
+        corrected
+    }
+
+    /// [`Harness::correct`], not yet committed.
+    async fn correction(
+        &self,
+        row: &Row,
+        n: u32,
+        kind: TransitionKind,
+        to: DestinationId,
+        decision: RouteDecision,
+    ) -> (Row, BatchItem) {
+        let title = format!("{kind:?} {n}");
+        let next = self.transition(row, n, kind, Severity::Warn, titled(&title));
         let delivery = self.delivery(&next, to, decision).await;
         let corrected = Row {
             delivery: delivery.id,
             ..row.clone()
         };
-        self.commit(BatchItem::Transition(NewTransition {
+        let item = BatchItem::Transition(NewTransition {
             tenant: self.tenant,
             fact_revision: u16::try_from(n - 1).unwrap(),
             content_hash: ContentHash::of_json(&json!({"n": n})),
@@ -274,9 +296,8 @@ impl Harness {
             transition: next,
             event: None,
             deliveries: vec![delivery],
-        }))
-        .await;
-        corrected
+        });
+        (corrected, item)
     }
 
     fn due(&self, to: DestinationId, window: DigestWindow) -> DueDigest {
@@ -724,43 +745,386 @@ async fn a_window_of_a_destination_turned_machine_sends_nothing_and_a_deleted_on
     ));
 }
 
-#[tokio::test]
-async fn the_closer_closes_windows_as_the_clock_reaches_them() {
-    let h = Harness::open().await;
-    let chat = h.discord("chat").await;
-    let window = DigestWindow::closing(chat, at(3_600));
-    let empty_soon = DigestWindow::closing(chat, at(1_800));
-    let member = h.fire(chat, window).await;
-    let (trigger, stop) = stop_signal();
-    let deps = CloserDeps {
-        store: h.store.clone(),
-        clock: Arc::new(h.clock.clone()),
-        wakes: Wakes {
-            commits: h.store.writer().high_water(),
-            queue: h.store.queue_changes().subscribe(),
-        },
-    };
-    let task = tokio::spawn(run_closer(deps, stop));
-    h.clock.wait_for_sleepers(1).await;
-    assert!(h.claim(chat).await.is_empty());
-    let _ = empty_soon;
-    h.advance_to(at(3_600));
+/// Facts with a connector event's `title`, which a digest line shows.
+fn titled(title: &str) -> Map<String, Value> {
+    let mut facts = Map::new();
+    facts.insert("title".to_owned(), title.into());
+    facts
+}
+
+/// The closer running on `h`'s store and clock.
+struct Running {
+    trigger: StopTrigger,
+    task: JoinHandle<Result<(), DeliveryFatal>>,
+}
+
+impl Running {
+    fn start(h: &Harness) -> Self {
+        let (trigger, stop) = stop_signal();
+        let deps = CloserDeps {
+            store: h.store.clone(),
+            clock: Arc::new(h.clock.clone()),
+            wakes: Wakes {
+                commits: h.store.writer().high_water(),
+                queue: h.store.queue_changes().subscribe(),
+            },
+        };
+        let task = tokio::spawn(run_closer(deps, stop));
+        Self { trigger, task }
+    }
+
+    async fn stop(self) {
+        self.trigger.stop();
+        let ended = tokio::time::timeout(PATIENCE, self.task).await;
+        ended.unwrap().unwrap().unwrap();
+    }
+}
+
+/// Waits for `to` to have rows to send, and returns them.
+async fn claimed_soon(h: &Harness, to: DestinationId) -> Vec<ClaimedDelivery> {
     let claimed = tokio::time::timeout(PATIENCE, async {
         loop {
-            let claimed = h.claim(chat).await;
+            let claimed = h.claim(to).await;
             if !claimed.is_empty() {
                 return claimed;
             }
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    claimed.unwrap()
+}
+
+/// Waits until `window` is no longer open.
+async fn closed_soon(h: &Harness, window: DigestWindow) {
+    let closed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let open = h.store.due_digests(at(1_000_000)).await.unwrap();
+            if open.iter().all(|due| due.digest != window.id) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    closed.unwrap();
+}
+
+#[tokio::test]
+async fn the_closer_closes_windows_as_the_clock_reaches_them() {
+    let h = Harness::open().await;
+    let chat = h.discord("chat").await;
+    let window = DigestWindow::closing(chat, at(3_600));
+    let member = h.fire(chat, window).await;
+    // A window whose only member is muted closes empty and sends nothing.
+    let empty = DigestWindow::closing(chat, at(1_800));
+    let muted = h.fire(chat, empty).await;
+    let mute = MuteBody {
+        subject: MuteSubject::Rule(muted.rule),
+        target: MuteTarget::Human,
+        spare_at: Severity::Critical,
+        expires_at: None,
+    };
+    let (mute, _) = h.store.create_mute(h.tenant, &mute, at(10)).await.unwrap();
+    let closer = Running::start(&h);
+    h.clock.wait_for_sleepers(1).await;
+    assert!(h.claim(chat).await.is_empty());
+    h.advance_to(at(1_800));
+    closed_soon(&h, empty).await;
+    assert_eq!(h.status(&muted).await, DeliveryStatus::Muted(mute));
+    assert!(
+        h.claim(chat).await.is_empty(),
+        "an emptied window sends nothing"
+    );
+    h.advance_to(at(3_600));
+    let claimed = claimed_soon(&h, chat).await;
     assert_eq!(digest_members(&claimed), [member.delivery]);
-    trigger.stop();
-    tokio::time::timeout(PATIENCE, task)
+    closer.stop().await;
+}
+
+#[tokio::test]
+async fn a_correction_in_the_open_window_replaces_its_alerts_member() {
+    let h = Harness::open().await;
+    let chat = h.discord("chat").await;
+    let window = DigestWindow::closing(chat, at(3_600));
+    let rule = RuleId::new(at(1));
+    let decision = digested(window, DigestCause::Route);
+    let firing = h
+        .fire_with(chat, rule, Severity::Warn, titled("deploy"), decision)
+        .await;
+    let updated = h
+        .correct(&firing, 2, TransitionKind::Updated, chat, PENDING)
+        .await;
+    let retracted = h
+        .correct(&firing, 3, TransitionKind::Retracted, chat, PENDING)
+        .await;
+    let other = h
+        .fire_with(chat, rule, Severity::Warn, titled("other"), decision)
+        .await;
+    assert_eq!(
+        h.members(window).await,
+        [
+            firing.delivery,
+            updated.delivery,
+            retracted.delivery,
+            other.delivery
+        ]
+    );
+    h.advance_to(at(3_600));
+    let closed = close_window(&h.store, &h.due(chat, window), h.clock.now()).await;
+    assert!(matches!(closed, Ok(Closing::Sent(_))), "{closed:?}");
+    let claimed = h.claim(chat).await;
+    assert_eq!(
+        digest_members(&claimed),
+        [retracted.delivery, other.delivery]
+    );
+    assert_eq!(h.status(&firing).await, DeliveryStatus::Filtered);
+    assert_eq!(h.status(&updated).await, DeliveryStatus::Filtered);
+    let members: Vec<DigestMember> = claimed
+        .iter()
+        .flat_map(|row| match &row.content {
+            DeliveryContent::Digest { members, .. } => members.clone(),
+            DeliveryContent::Transition(_) => Vec::new(),
+        })
+        .collect();
+    let alerts: Vec<HumanAlert<'_>> = members
+        .iter()
+        .map(|member| HumanAlert {
+            transition: &member.transition,
+            trigger: TriggerKind::Connector,
+            rule_name: "Deploys",
+        })
+        .collect();
+    let max = NonZeroUsize::new(25).unwrap();
+    let layout = digest_layout(&alerts, max, None).unwrap();
+    assert_eq!(layout.title, "Digest: 2 alerts");
+    let lines: Vec<&String> = layout
+        .sections
+        .iter()
+        .flat_map(|section| &section.lines)
+        .collect();
+    assert_eq!(lines, ["Retracted: Retracted 3", "other"]);
+
+    // A firing and its retraction alone: one alert, the retraction.
+    let next = DigestWindow::closing(chat, at(7_200));
+    let decision = digested(next, DigestCause::Route);
+    let lone = h
+        .fire_with(chat, rule, Severity::Warn, titled("lone"), decision)
+        .await;
+    let gone = h
+        .correct(&lone, 2, TransitionKind::Retracted, chat, PENDING)
+        .await;
+    h.sent(chat, claimed[0].id).await;
+    h.advance_to(at(7_200));
+    close_window(&h.store, &h.due(chat, next), h.clock.now())
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+    let claimed = h.claim(chat).await;
+    assert_eq!(digest_members(&claimed), [gone.delivery]);
+}
+
+#[tokio::test]
+async fn quiet_hours_hold_only_the_alerts_below_bypass() {
+    let h = Harness::open().await;
+    let chat = h.discord("chat").await;
+    // Quiet 16:30 to 23:00 UTC with behaviour digest and bypass_at error.
+    let nights = h
+        .schedule(every_day(
+            json!({"start": "16:30", "end": "23:00"}),
+            "digest",
+        ))
+        .await;
+    let patch = DestinationPatch {
+        quiet_schedule: Some(Some(nights)),
+        ..DestinationPatch::default()
+    };
+    h.patch(chat, patch).await;
+    let window = DigestWindow::closing(chat, at(3_600));
+    let decision = digested(window, DigestCause::Route);
+    let urgent = h
+        .fire_with(
+            chat,
+            RuleId::new(at(1)),
+            Severity::Error,
+            titled("urgent"),
+            decision,
+        )
+        .await;
+    let calm = h
+        .fire_with(
+            chat,
+            RuleId::new(at(2)),
+            Severity::Info,
+            titled("calm"),
+            decision,
+        )
+        .await;
+    // 17:00: the error goes out on time; the info waits for the end of quiet hours.
+    h.advance_to(at(3_600));
+    let closed = close_window(&h.store, &h.due(chat, window), h.clock.now()).await;
+    assert!(matches!(closed, Ok(Closing::Sent(_))), "{closed:?}");
+    let claimed = h.claim(chat).await;
+    assert_eq!(digest_members(&claimed), [urgent.delivery]);
+    h.sent(chat, claimed[0].id).await;
+    let next = DigestWindow::aligned(chat, Duration::from_secs(3_600), at(3_600));
+    assert_eq!(h.members(next).await, [calm.delivery]);
+    h.advance_to(next.closes_at);
+    let held = close_window(&h.store, &h.due(chat, next), h.clock.now()).await;
+    assert_eq!(held.unwrap(), Closing::Deferred(at(7 * 3_600)));
+    assert!(h.claim(chat).await.is_empty());
+    // 23:00: quiet hours end and the info goes out.
+    h.advance_to(at(7 * 3_600));
+    let closed = close_window(&h.store, &h.due(chat, next), h.clock.now()).await;
+    assert!(matches!(closed, Ok(Closing::Sent(_))), "{closed:?}");
+    assert_eq!(digest_members(&h.claim(chat).await), [calm.delivery]);
+}
+
+#[tokio::test]
+async fn a_held_window_goes_out_when_its_quiet_hours_are_shortened() {
+    let h = Harness::open().await;
+    let chat = h.discord("chat").await;
+    let nights = h
+        .schedule(every_day(
+            json!({"start": "16:30", "end": "23:00"}),
+            "digest",
+        ))
+        .await;
+    let patch = DestinationPatch {
+        quiet_schedule: Some(Some(nights)),
+        ..DestinationPatch::default()
+    };
+    h.patch(chat, patch).await;
+    let window = DigestWindow::closing(chat, at(3_600));
+    let member = h.fire(chat, window).await;
+    let closer = Running::start(&h);
+    h.clock.wait_for_sleepers(1).await;
+    h.advance_to(at(3_600));
+    h.clock.wait_for_sleepers(1).await;
+    assert!(h.claim(chat).await.is_empty(), "held by quiet hours");
+    // Quiet hours now end at 18:00 instead of 23:00.
+    let shorter = NewSchedule {
+        name: "Nights".parse().unwrap(),
+        schedule: serde_json::from_value(every_day(
+            json!({"start": "16:30", "end": "18:00"}),
+            "digest",
+        ))
+        .unwrap(),
+    };
+    h.store
+        .update_schedule(h.tenant, nights, &shorter, at(3_700))
+        .await
+        .unwrap();
+    h.advance_to(at(7_200));
+    let claimed = claimed_soon(&h, chat).await;
+    assert_eq!(digest_members(&claimed), [member.delivery]);
+    assert_eq!(h.clock.now(), at(7_200), "sent at the new end, not 23:00");
+    closer.stop().await;
+}
+
+/// The harness's store, committing one prepared item right before the first close: what a
+/// commit landing between the closer's read and its close looks like.
+struct Interleaved<'a> {
+    inner: &'a SqliteStore,
+    before_close: Mutex<Option<BatchItem>>,
+}
+
+impl closer::DigestStore for Interleaved<'_> {
+    fn due_digests(
+        &self,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<DueDigest>>> + Send {
+        closer::DigestStore::due_digests(self.inner, now)
+    }
+
+    fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> impl Future<Output = StoreResult<Vec<DigestMember>>> + Send {
+        closer::DigestStore::digest_members(self.inner, tenant, digest)
+    }
+
+    fn close_digest(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+        decision: &DigestClose,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send {
+        let item = self.before_close.lock().unwrap().take();
+        async move {
+            if let Some(item) = item {
+                let batch = Batch {
+                    items: vec![item],
+                    lane: BatchLane::Facts,
+                };
+                self.inner.commit_batch(batch).await.unwrap();
+            }
+            closer::DigestStore::close_digest(self.inner, tenant, digest, decision, now).await
+        }
+    }
+
+    fn destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+    ) -> impl Future<Output = StoreResult<Option<StoredDestination>>> + Send {
+        closer::DigestStore::destination(self.inner, tenant, id)
+    }
+
+    fn mutes(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<StoredMute>>> + Send {
+        closer::DigestStore::mutes(self.inner, tenant, now)
+    }
+
+    fn tenant_settings(
+        &self,
+        tenant: TenantId,
+    ) -> impl Future<Output = StoreResult<TenantSettings>> + Send {
+        closer::DigestStore::tenant_settings(self.inner, tenant)
+    }
+
+    fn schedule(
+        &self,
+        tenant: TenantId,
+        id: ScheduleId,
+    ) -> impl Future<Output = StoreResult<Option<StoredSchedule>>> + Send {
+        closer::DigestStore::schedule(self.inner, tenant, id)
+    }
+
+    fn rule_version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> impl Future<Output = StoreResult<Option<StoredRuleVersion>>> + Send {
+        closer::DigestStore::rule_version(self.inner, tenant, rule, version)
+    }
+}
+
+#[tokio::test]
+async fn a_close_refused_by_a_late_correction_reads_again_and_sends_the_correction() {
+    let h = Harness::open().await;
+    let chat = h.discord("chat").await;
+    let window = DigestWindow::closing(chat, at(3_600));
+    let firing = h.fire(chat, window).await;
+    h.advance_to(at(3_600));
+    let (retracted, item) = h
+        .correction(&firing, 2, TransitionKind::Retracted, chat, PENDING)
+        .await;
+    let store = Interleaved {
+        inner: &h.store,
+        before_close: Mutex::new(Some(item)),
+    };
+    let closed = close_window(&store, &h.due(chat, window), h.clock.now()).await;
+    assert!(matches!(closed, Ok(Closing::Sent(_))), "{closed:?}");
+    assert!(
+        store.before_close.lock().unwrap().is_none(),
+        "the retraction landed mid-close"
+    );
+    assert_eq!(digest_members(&h.claim(chat).await), [retracted.delivery]);
+    assert_eq!(h.status(&firing).await, DeliveryStatus::Filtered);
 }

@@ -9,18 +9,23 @@
 //! row once on the next start and a second close inserts nothing. The ordinary delivery actor
 //! sends it; an empty window sends nothing.
 //!
-//! **Re-check.** A member a mute now covers is excluded as `Muted`, one under quiet hours with
-//! behaviour `skip` as `QuietSkipped`. When quiet hours with behaviour `digest` still cover a
-//! member, the whole window waits until they end, so a window may close after its close time;
-//! a member at or above the schedule's `bypass_at`, or on a route with `quiet: ignore`, waits with
-//! it, since a window closes whole. Quiet `silent` makes the digest silent when it covers every
-//! member sent. A member's route is the one its rule version routes it by to this destination
+//! **Re-check, per alert.** A window may hold several transitions of one alert: its latest is
+//! the alert's state, which replaces the earlier ones, so the digest carries only the latest and
+//! the earlier ones are excluded as `Filtered` (the store has no outcome of their own for them).
+//! The latest is then re-checked: a mute now covering it excludes it as `Muted`, quiet hours with
+//! behaviour `skip` as `QuietSkipped`. Quiet hours with behaviour `digest` hold the alert: its
+//! members are left out of the close, which carries them to the next window, so the rest of the
+//! window goes out on time; an alert at or above the schedule's `bypass_at`, or on a route with
+//! `quiet: ignore`, is never held. When every alert left is held, the window is not closed but
+//! decided again on every wake until quiet hours end, so a schedule shortened or removed while it
+//! waits releases it at once. Quiet `silent` makes the digest silent when it covers every alert
+//! sent. A member's route is the one its rule version routes it by to this destination
 //! (the first whose `min_severity` it meets, else the first), with the class default when the
 //! version or route is gone. Mutes match the subjects the member's facts carry; a fact key from
 //! a trade or position counts as a chain source.
 //!
 //! **Corrections and membership.** A correction of a digested firing joins the firing's window
-//! while it is open, replacing that member's state (its latest transition is its state), and
+//! while it is open, replacing that member (see above), and
 //! joins the next window once it has closed, so it never overtakes the digest (the store's
 //! `insert_deliveries`). A later transition of the same alert can join between the read and the
 //! close: the close is then refused with `Conflict` and the closer reads again, so no member is
@@ -38,6 +43,7 @@
 //! transition of their alert.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,7 +51,9 @@ use futures_util::future::try_join_all;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::destination::DestinationClass;
 use polyzing_core::event::envelope::SourceKind;
-use polyzing_core::ids::{DeliveryId, DestinationId, DigestId, RuleId, RuleVersion, TenantId};
+use polyzing_core::ids::{
+    AlertId, DeliveryId, DestinationId, DigestId, RuleId, RuleVersion, ScheduleId, TenantId,
+};
 use polyzing_core::money::parse_strict;
 use polyzing_core::render::format::{HumanFormat, RenderSpec};
 use polyzing_core::rules::ast::{FormatStyle, Label, RouteQuiet};
@@ -57,8 +65,8 @@ use polyzing_core::severity::Severity;
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{DeliveryQueue, DigestClose, DigestMember, DueDigest};
 use polyzing_store::rules::{
-    DestinationStore, MuteStore, RuleStore, ScheduleStore, StoredDestination, StoredRuleVersion,
-    TenantSettingsStore,
+    DestinationStore, MuteStore, RuleStore, ScheduleStore, StoredDestination, StoredMute,
+    StoredRuleVersion, StoredSchedule, TenantSettings, TenantSettingsStore,
 };
 use serde_json::{Map, Value};
 
@@ -84,6 +92,136 @@ pub struct CloserDeps<S> {
     pub wakes: Wakes,
 }
 
+/// What the closer reads and writes: the delivery queue's digest windows, and the destination,
+/// mutes, schedules, tenant settings and rule versions its re-check reads. Every store with those
+/// traits is one.
+pub trait DigestStore: Send + Sync {
+    /// `DeliveryQueue::due_digests`.
+    fn due_digests(
+        &self,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<DueDigest>>> + Send;
+    /// `DeliveryQueue::digest_members`.
+    fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> impl Future<Output = StoreResult<Vec<DigestMember>>> + Send;
+    /// `DeliveryQueue::close_digest`.
+    fn close_digest(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+        decision: &DigestClose,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send;
+    /// `DestinationStore::destination`.
+    fn destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+    ) -> impl Future<Output = StoreResult<Option<StoredDestination>>> + Send;
+    /// `MuteStore::mutes`.
+    fn mutes(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<StoredMute>>> + Send;
+    /// `TenantSettingsStore::tenant_settings`.
+    fn tenant_settings(
+        &self,
+        tenant: TenantId,
+    ) -> impl Future<Output = StoreResult<TenantSettings>> + Send;
+    /// `ScheduleStore::schedule`.
+    fn schedule(
+        &self,
+        tenant: TenantId,
+        id: ScheduleId,
+    ) -> impl Future<Output = StoreResult<Option<StoredSchedule>>> + Send;
+    /// `RuleStore::rule_version`.
+    fn rule_version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> impl Future<Output = StoreResult<Option<StoredRuleVersion>>> + Send;
+}
+
+impl<S> DigestStore for S
+where
+    S: DeliveryQueue
+        + DestinationStore
+        + MuteStore
+        + ScheduleStore
+        + TenantSettingsStore
+        + RuleStore,
+{
+    fn due_digests(
+        &self,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<DueDigest>>> + Send {
+        DeliveryQueue::due_digests(self, now)
+    }
+
+    fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> impl Future<Output = StoreResult<Vec<DigestMember>>> + Send {
+        DeliveryQueue::digest_members(self, tenant, digest)
+    }
+
+    fn close_digest(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+        decision: &DigestClose,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Option<DeliveryId>>> + Send {
+        DeliveryQueue::close_digest(self, tenant, digest, decision, now)
+    }
+
+    fn destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+    ) -> impl Future<Output = StoreResult<Option<StoredDestination>>> + Send {
+        DestinationStore::destination(self, tenant, id)
+    }
+
+    fn mutes(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<Vec<StoredMute>>> + Send {
+        MuteStore::mutes(self, tenant, now)
+    }
+
+    fn tenant_settings(
+        &self,
+        tenant: TenantId,
+    ) -> impl Future<Output = StoreResult<TenantSettings>> + Send {
+        TenantSettingsStore::tenant_settings(self, tenant)
+    }
+
+    fn schedule(
+        &self,
+        tenant: TenantId,
+        id: ScheduleId,
+    ) -> impl Future<Output = StoreResult<Option<StoredSchedule>>> + Send {
+        ScheduleStore::schedule(self, tenant, id)
+    }
+
+    fn rule_version(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        version: RuleVersion,
+    ) -> impl Future<Output = StoreResult<Option<StoredRuleVersion>>> + Send {
+        RuleStore::rule_version(self, tenant, rule, version)
+    }
+}
+
 /// What closing one due window did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
@@ -91,24 +229,11 @@ pub enum Closing {
     Sent(DeliveryId),
     /// The window closed with nothing to send: no member, or the re-check excluded them all.
     Empty,
-    /// Quiet hours with behaviour `digest` still cover it: it stays open until then.
+    /// Quiet hours with behaviour `digest` hold every alert left in it: it stays open, and is
+    /// decided again on every wake until then.
     Deferred(UtcMillis),
     /// The window is gone, as when its destination was deleted, or was closed already.
     Gone,
-}
-
-/// The closer's decision for the members it read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Recheck {
-    /// Quiet hours with behaviour `digest` still cover a member: try again at this time.
-    Defer(UtcMillis),
-    /// Close now, excluding these members with these final outcomes.
-    Close {
-        /// The excluded members.
-        excluded: Vec<(DeliveryId, RouteOutcome)>,
-        /// Whether the digest raises a push notification.
-        notify: Notify,
-    },
 }
 
 /// What the re-check reads about a destination at flush time.
@@ -136,59 +261,106 @@ pub struct MemberRoute<'a> {
     pub labels: &'a [Label],
 }
 
-/// Re-checks the members read from a due window against mutes and quiet hours now (A §7.1).
+/// The re-check of the members read from a due window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recheck {
+    /// The members the close reads, in read order: the ones sent and the excluded ones. A
+    /// member of an alert quiet hours hold is not among them, so the close carries it on.
+    pub read: Vec<DeliveryId>,
+    /// The read members left out, each with its final outcome.
+    pub excluded: Vec<(DeliveryId, RouteOutcome)>,
+    /// How many alerts the digest sends.
+    pub sent: usize,
+    /// When the quiet hours holding some alert end, if any does.
+    pub held_until: Option<UtcMillis>,
+    /// Whether the digest raises a push notification.
+    pub notify: Notify,
+}
+
+/// What the re-check decided for one alert's latest member.
+enum AlertFate {
+    Excluded(RouteOutcome),
+    Held(UtcMillis),
+    Sent { silent: bool },
+}
+
+/// Re-checks the members read from a due window, alert by alert, against mutes and quiet hours
+/// now (A §7.1, §7.7; see the module docs). \`members\` are in commit order.
 #[must_use]
 pub fn recheck(ctx: &FlushCtx<'_>, members: &[(&DigestMember, MemberRoute<'_>)]) -> Recheck {
-    if ctx.class == DestinationClass::Machine {
-        let excluded = members
-            .iter()
-            .map(|(member, _)| (member.delivery, RouteOutcome::Skipped))
-            .collect();
-        return Recheck::Close {
-            excluded,
-            notify: Notify::Push,
-        };
+    let mut latest: HashMap<AlertId, usize> = HashMap::new();
+    for (at, (member, _)) in members.iter().enumerate() {
+        latest.insert(member.transition.alert_id, at);
     }
-    let mut excluded = Vec::new();
-    let mut defer: Option<UtcMillis> = None;
-    let (mut kept, mut silent) = (0_usize, 0_usize);
-    for (member, route) in members {
-        let transition = &member.transition;
-        let subjects = FactSubjects::of(&transition.facts);
-        let subjects = subjects.of_member(member, route.labels);
-        if let Some(mute) = ctx.mutes.covering(
-            &subjects,
-            ctx.destination,
-            ctx.class,
-            transition.severity,
-            ctx.now,
-        ) {
-            excluded.push((member.delivery, RouteOutcome::Muted(mute)));
-            continue;
-        }
-        match quiet_behaviour(ctx.quiet, route.quiet, transition.severity) {
-            Some((QuietBehaviour::Skip, _)) => {
-                excluded.push((member.delivery, RouteOutcome::QuietSkipped));
-            }
-            Some((QuietBehaviour::Digest, ends_at)) => {
-                defer = Some(defer.map_or(ends_at, |until| until.max(ends_at)));
-            }
-            Some((QuietBehaviour::Silent, _)) => {
-                kept += 1;
-                silent += 1;
-            }
-            None => kept += 1,
-        }
-    }
-    if let Some(until) = defer {
-        return Recheck::Defer(until);
-    }
-    let notify = if kept > 0 && silent == kept {
-        Notify::Silent
-    } else {
-        Notify::Push
+    let fates: HashMap<AlertId, AlertFate> = latest
+        .iter()
+        .filter_map(|(alert, at)| {
+            let (member, route) = members.get(*at)?;
+            Some((*alert, fate(ctx, member, route)))
+        })
+        .collect();
+    let mut recheck = Recheck {
+        read: Vec::with_capacity(members.len()),
+        excluded: Vec::new(),
+        sent: 0,
+        held_until: None,
+        notify: Notify::Push,
     };
-    Recheck::Close { excluded, notify }
+    let mut silent = 0_usize;
+    for (at, (member, _)) in members.iter().enumerate() {
+        let alert = member.transition.alert_id;
+        let superseded = latest.get(&alert) != Some(&at);
+        match fates.get(&alert) {
+            Some(AlertFate::Held(until)) => {
+                if !superseded {
+                    let until = recheck.held_until.map_or(*until, |held| held.max(*until));
+                    recheck.held_until = Some(until);
+                }
+                continue;
+            }
+            _ if superseded => recheck
+                .excluded
+                .push((member.delivery, RouteOutcome::Filtered)),
+            Some(AlertFate::Excluded(outcome)) => {
+                recheck.excluded.push((member.delivery, *outcome));
+            }
+            Some(AlertFate::Sent { silent: hushed }) => {
+                recheck.sent += 1;
+                silent += usize::from(*hushed);
+            }
+            None => {}
+        }
+        recheck.read.push(member.delivery);
+    }
+    if recheck.sent > 0 && silent == recheck.sent {
+        recheck.notify = Notify::Silent;
+    }
+    recheck
+}
+
+/// What happens to an alert whose latest member in the window is \`member\`.
+fn fate(ctx: &FlushCtx<'_>, member: &DigestMember, route: &MemberRoute<'_>) -> AlertFate {
+    if ctx.class == DestinationClass::Machine {
+        return AlertFate::Excluded(RouteOutcome::Skipped);
+    }
+    let transition = &member.transition;
+    let subjects = FactSubjects::of(&transition.facts);
+    let subjects = subjects.of_member(member, route.labels);
+    if let Some(mute) = ctx.mutes.covering(
+        &subjects,
+        ctx.destination,
+        ctx.class,
+        transition.severity,
+        ctx.now,
+    ) {
+        return AlertFate::Excluded(RouteOutcome::Muted(mute));
+    }
+    match quiet_behaviour(ctx.quiet, route.quiet, transition.severity) {
+        Some((QuietBehaviour::Skip, _)) => AlertFate::Excluded(RouteOutcome::QuietSkipped),
+        Some((QuietBehaviour::Digest, ends_at)) => AlertFate::Held(ends_at),
+        Some((QuietBehaviour::Silent, _)) => AlertFate::Sent { silent: true },
+        None => AlertFate::Sent { silent: false },
+    }
 }
 
 /// The quiet behaviour that applies to a member of `severity` on a route set to `setting`,
@@ -305,7 +477,7 @@ fn route_quiet(
 pub enum Decision {
     /// Close it as decided.
     Close(DigestClose),
-    /// Quiet hours with behaviour `digest` still cover it: wait until then.
+    /// Quiet hours with behaviour `digest` hold every alert left in it: decide again by then.
     Defer(UtcMillis),
     /// Its destination is gone, and with it the window.
     Gone,
@@ -320,13 +492,7 @@ pub enum Decision {
 /// The store's error.
 pub async fn decide<S>(store: &S, due: &DueDigest, now: UtcMillis) -> StoreResult<Decision>
 where
-    S: DeliveryQueue
-        + DestinationStore
-        + MuteStore
-        + ScheduleStore
-        + TenantSettingsStore
-        + RuleStore
-        + Sync,
+    S: DigestStore,
 {
     let tenant = due.tenant;
     let Some(destination) = store.destination(tenant, due.destination).await? else {
@@ -358,19 +524,19 @@ where
         mutes: &mutes,
         now,
     };
-    let (excluded, notify) = match recheck(&ctx, &routed) {
-        Recheck::Defer(until) => return Ok(Decision::Defer(until)),
-        Recheck::Close { excluded, notify } => (excluded, notify),
-    };
+    let recheck = recheck(&ctx, &routed);
+    if let (0, Some(until)) = (recheck.sent, recheck.held_until) {
+        return Ok(Decision::Defer(until));
+    }
     let every = destination.digest_every.unwrap_or(DEFAULT_DIGEST_EVERY);
     Ok(Decision::Close(DigestClose {
-        members: members.iter().map(|member| member.delivery).collect(),
+        members: recheck.read,
         next: DigestWindow::aligned(destination.id, every, now.max(due.closes_at)),
-        excluded,
+        excluded: recheck.excluded,
         destination_kind: destination.kind,
         destination_generation: destination.config_generation,
         render_spec: digest_spec(&destination)?,
-        notify,
+        notify: recheck.notify,
     }))
 }
 
@@ -384,13 +550,7 @@ where
 /// through every re-read.
 pub async fn close_window<S>(store: &S, due: &DueDigest, now: UtcMillis) -> StoreResult<Closing>
 where
-    S: DeliveryQueue
-        + DestinationStore
-        + MuteStore
-        + ScheduleStore
-        + TenantSettingsStore
-        + RuleStore
-        + Sync,
+    S: DigestStore,
 {
     for _ in 0..READS {
         let decision = match decide(store, due, now).await? {
@@ -414,15 +574,12 @@ where
 }
 
 /// The destination's quiet hours at `now`: its schedule, else the tenant's default.
-async fn quiet_now<S>(
+async fn quiet_now<S: DigestStore>(
     store: &S,
     tenant: TenantId,
     destination: &StoredDestination,
     now: UtcMillis,
-) -> StoreResult<QuietWindow>
-where
-    S: ScheduleStore + TenantSettingsStore + Sync,
-{
+) -> StoreResult<QuietWindow> {
     let id = match destination.quiet_schedule {
         Some(id) => Some(id),
         None => store.tenant_settings(tenant).await?.default_quiet_schedule,
@@ -439,7 +596,7 @@ where
 }
 
 /// The rule version of each member, read once per version; `None` for a version that is gone.
-async fn rule_versions<S: RuleStore + Sync>(
+async fn rule_versions<S: DigestStore>(
     store: &S,
     tenant: TenantId,
     members: &[DigestMember],
@@ -482,21 +639,13 @@ fn digest_spec(destination: &StoredDestination) -> StoreResult<Value> {
 /// [`DeliveryFatal`] after a fatal storage failure; other failures are logged and retried.
 pub async fn run_closer<S>(deps: CloserDeps<S>, stop: StopSignal) -> Result<(), DeliveryFatal>
 where
-    S: DeliveryQueue
-        + DestinationStore
-        + MuteStore
-        + ScheduleStore
-        + TenantSettingsStore
-        + RuleStore
-        + Send
-        + Sync,
+    S: DigestStore,
 {
     let CloserDeps {
         store,
         clock,
         mut wakes,
     } = deps;
-    let mut held: HashMap<DigestId, UtcMillis> = HashMap::new();
     let (mut commits_open, mut queue_open) = (true, true);
     let stopped = stop.stopped();
     tokio::pin!(stopped);
@@ -505,7 +654,7 @@ where
             return Ok(());
         }
         let now = clock.now();
-        let next = match close_due(&store, &mut held, now).await {
+        let next = match close_due(&store, now).await {
             Ok(next) => next,
             Err(StoreError::Fatal(error)) => return Err(DeliveryFatal(StoreError::Fatal(error))),
             Err(error) => {
@@ -524,52 +673,29 @@ where
     }
 }
 
-/// Closes every open window that is due at `now` and not held by quiet hours, and returns when
-/// the next one is due.
-async fn close_due<S>(
-    store: &S,
-    held: &mut HashMap<DigestId, UtcMillis>,
-    now: UtcMillis,
-) -> StoreResult<Option<UtcMillis>>
-where
-    S: DeliveryQueue
-        + DestinationStore
-        + MuteStore
-        + ScheduleStore
-        + TenantSettingsStore
-        + RuleStore
-        + Sync,
-{
+/// Decides every open window whose close time has passed at `now`, closing it or leaving it
+/// open while quiet hours hold it, and returns when the closer should look next: the earliest
+/// future close time or end of quiet hours, or a retry after a failure. A held window is decided
+/// again on every call, so a change to its schedule, mutes or members applies at once.
+async fn close_due<S: DigestStore>(store: &S, now: UtcMillis) -> StoreResult<Option<UtcMillis>> {
     let open = store.due_digests(UtcMillis::from_millis(i64::MAX)).await?;
-    held.retain(|digest, _| open.iter().any(|due| due.digest == *digest));
     let mut next: Option<UtcMillis> = None;
     let mut later = |at: UtcMillis| next = Some(next.map_or(at, |next: UtcMillis| next.min(at)));
     for due in &open {
-        let ready_at = held
-            .get(&due.digest)
-            .map_or(due.closes_at, |until| (*until).max(due.closes_at));
-        if ready_at > now {
-            later(ready_at);
+        if due.closes_at > now {
+            later(due.closes_at);
             continue;
         }
         match close_window(store, due, now).await {
-            Ok(Closing::Deferred(until)) => {
-                held.insert(due.digest, until);
-                later(until);
-            }
+            Ok(Closing::Deferred(until)) => later(until),
             Ok(Closing::Sent(row)) => {
                 tracing::debug!(digest = %due.digest, delivery = %row, "digest closed");
-                held.remove(&due.digest);
             }
-            Ok(Closing::Empty | Closing::Gone) => {
-                held.remove(&due.digest);
-            }
+            Ok(Closing::Empty | Closing::Gone) => {}
             Err(StoreError::Fatal(error)) => return Err(StoreError::Fatal(error)),
             Err(error) => {
                 tracing::warn!(%error, digest = %due.digest, "digest closer: a window did not close; retrying");
-                let retry = now.saturating_add(RETRY);
-                held.insert(due.digest, retry);
-                later(retry);
+                later(now.saturating_add(RETRY));
             }
         }
     }
