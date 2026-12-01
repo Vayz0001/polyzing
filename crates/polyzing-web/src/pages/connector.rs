@@ -2,7 +2,7 @@
 //! a new source's rule "every event from this source, severity from the event" (on by default),
 //! and "Send test event", which links to the alert the event raised.
 //!
-//! Creating a source makes, through the API in process (`destinations::call_api`): the source
+//! Creating a source makes, through the API in process (`api_call::call_api`): the source
 //! (`POST /v1/sources`), its first `events:write` key (`POST /v1/keys`) and, unless unticked, the
 //! rule (`POST /v1/rules` with the "every event from a source" preset, which like any new rule
 //! routes to the `auto_route` destinations). A key is shown once, in the answer that made it
@@ -30,7 +30,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::destinations::{ApiAnswer, Choice, api_path, call_api, time_text};
+use super::api_call::{ApiAnswer, call_api};
+use super::destinations::{Choice, api_path, time_text};
 use super::login::page;
 use super::presets::Preset;
 use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};

@@ -4,6 +4,7 @@
 //! answering 501 until its unit fills it.
 
 pub mod alert;
+mod api_call;
 pub mod connector;
 pub mod destinations;
 pub mod discord_bot;

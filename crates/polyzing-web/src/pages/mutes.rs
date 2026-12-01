@@ -4,7 +4,7 @@
 //!
 //! As on the destination pages, every change is the API's own handler (`/v1/mutes`,
 //! `/v1/schedules`, `PATCH /v1/tenant`) called in process with the page request's credentials
-//! (`destinations::call_api`), so its checks and activation apply unchanged, and its refusals are
+//! (`api_call::call_api`), so its checks and activation apply unchanged, and its refusals are
 //! shown on the page with status 200 beside the form that caused them. A schedule's days are typed
 //! as ranges such as `22:00-07:00, 12:00-13:00`, one field per day; a range belongs to the day it
 //! starts on and may run past midnight. Writes need the CSRF header that htmx sends from
@@ -30,7 +30,8 @@ use polyzing_store::rules::{StoredDestination, StoredMute, StoredRule, StoredSch
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::destinations::{Choice, api_path, call_api, time_text};
+use super::api_call::call_api;
+use super::destinations::{Choice, api_path, time_text};
 use super::login::page;
 use super::rules::{Notice, PageReply, page_csrf, store_failure, unreadable_form};
 use crate::ctx::{AppCtx, WebStore};

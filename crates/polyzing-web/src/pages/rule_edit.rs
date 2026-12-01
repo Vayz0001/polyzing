@@ -24,11 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use askama::Template;
 use axum::Router;
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use polyzing_core::destination::DestinationClass;
@@ -40,24 +39,14 @@ use polyzing_core::severity::Severity;
 use polyzing_store::rules::StoredRule;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tower::ServiceExt as _;
 
+use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api, failed};
 use super::login::page;
 use super::presets::{Preset, PresetError, SourceChoice};
 use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
-use crate::csrf::CSRF_HEADER;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{FieldError, about_blank};
-
-/// The largest API answer the editor reads; rule and destination answers are a few KiB.
-const API_ANSWER_LIMIT: usize = 1024 * 1024;
-
-/// The fetch metadata header, forwarded so the API's origin check sees the browser's.
-const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
-
-/// Tells htmx the address of the page it now shows: a new rule's editor after its first save.
-const HX_PUSH_URL: HeaderName = HeaderName::from_static("hx-push-url");
 
 /// This module's routes:
 /// - `GET /rules/new`
@@ -1665,12 +1654,19 @@ async fn validate<S: WebStore>(
             return Ok(());
         }
     };
-    let answer = call_api(ctx, headers, Method::POST, "/v1/rules/validate", &rule).await?;
+    let answer = call_api(
+        ctx,
+        headers,
+        Method::POST,
+        "/v1/rules/validate",
+        Some(&rule),
+    )
+    .await?;
     if answer.status.is_success() {
         view.valid = Some(text(answer.body.get("summary")));
         Ok(())
     } else {
-        answer.refused(view, "The rule was not checked")
+        show_refusal(&answer, view, "The rule was not checked")
     }
 }
 
@@ -1693,9 +1689,9 @@ async fn save<S: WebStore>(
         Target::New => (Method::POST, "/v1/rules".to_owned()),
         Target::Existing(id, _) => (Method::PUT, format!("/v1/rules/{id}")),
     };
-    let answer = call_api(ctx, headers, method, &uri, &rule).await?;
+    let answer = call_api(ctx, headers, method, &uri, Some(&rule)).await?;
     if !answer.status.is_success() {
-        answer.refused(view, "The rule was not saved")?;
+        show_refusal(&answer, view, "The rule was not saved")?;
         return Ok(None);
     }
     let id = answer
@@ -1704,7 +1700,7 @@ async fn save<S: WebStore>(
         .and_then(Value::as_str)
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| failed(&"a saved rule's answer has no id"))?;
-    Ok(Some((id, applied(&answer.body))))
+    Ok(Some((id, answer.applied())))
 }
 
 /// The editor of a rule just saved, read back from the store, at its own address.
@@ -1723,22 +1719,6 @@ async fn show_saved<S: WebStore>(
         response.headers_mut().insert(HX_PUSH_URL, address);
     }
     Ok(response)
-}
-
-/// How far a save got, from the activation fields the API answered with.
-fn applied(answer: &Value) -> Applied {
-    let revision = |name: &str| match answer.get(name) {
-        Some(Value::Null) | None => "none".to_owned(),
-        Some(value) => value.to_string(),
-    };
-    match answer.get("activation").and_then(Value::as_str) {
-        Some("active") => Applied::Active,
-        Some("pending") => Applied::Pending {
-            saved: revision("saved_revision"),
-            active: revision("active_revision"),
-        },
-        _ => Applied::Unavailable,
-    }
 }
 
 /// "+ new": a Discord webhook made through the destinations API, and a route to it.
@@ -1763,7 +1743,14 @@ async fn add_destination<S: WebStore>(
     }
     let destination =
         json!({"kind": "discord_webhook", "name": name, "config": {"url": url.trim()}});
-    let answer = call_api(ctx, headers, Method::POST, "/v1/destinations", &destination).await?;
+    let answer = call_api(
+        ctx,
+        headers,
+        Method::POST,
+        "/v1/destinations",
+        Some(&destination),
+    )
+    .await?;
     if !answer.status.is_success() {
         let mut details: Vec<String> = answer
             .errors()
@@ -1788,111 +1775,14 @@ async fn add_destination<S: WebStore>(
     Ok(())
 }
 
-// --- The API, in process -----------------------------------------------------------------------
-
-/// What an API handler answered.
-struct ApiAnswer {
-    status: StatusCode,
-    /// The JSON body; `Null` when empty.
-    body: Value,
-}
-
-impl ApiAnswer {
-    /// The `/validation` errors, with their pointers.
-    fn errors(&self) -> Vec<FieldError> {
-        self.body
-            .get("errors")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|error| FieldError {
-                pointer: text(error.get("pointer")),
-                detail: text(error.get("detail")),
-            })
-            .collect()
-    }
-
-    /// The problem's detail, else its title.
-    fn detail(&self) -> String {
-        let detail = text(self.body.get("detail"));
-        if detail.is_empty() {
-            text(self.body.get("title"))
-        } else {
-            detail
-        }
-    }
-
-    /// A failure inside the API is the page's failure too; everything else the person can read
-    /// and act on, so the page shows it.
-    fn internal(&self) -> Result<(), Stop> {
-        if self.status == StatusCode::INTERNAL_SERVER_ERROR {
-            Err(Stop::from(about_blank(self.status, None)))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Shows a refusal on `view`: the pointers in their sections, else the problem's detail.
-    fn refused(&self, view: &mut View, what: &str) -> Result<(), Stop> {
-        self.internal()?;
-        let errors = self.errors();
-        if errors.is_empty() {
-            view.notice = Some(Notice::error(format!("{what}: {}", self.detail())));
-        } else {
-            view.problems(errors);
-        }
-        Ok(())
-    }
-}
-
-/// 500 for a failure the person cannot fix; the cause is logged, never shown.
-fn failed(error: &dyn std::fmt::Display) -> Stop {
-    tracing::error!(%error, "rule editor: a request failed");
-    Stop::from(about_blank(StatusCode::INTERNAL_SERVER_ERROR, None))
-}
-
-/// Calls the rules and destinations API in process as the page request's own principal: its
-/// session cookie, CSRF token and origin headers go along, so the API checks them as its own.
-async fn call_api<S: WebStore>(
-    ctx: &AppCtx<S>,
-    headers: &HeaderMap,
-    method: Method,
-    uri: &str,
-    body: &Value,
-) -> Result<ApiAnswer, Stop> {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(CONTENT_TYPE, "application/json");
-    for name in [
-        COOKIE,
-        HOST,
-        ORIGIN,
-        SEC_FETCH_SITE,
-        HeaderName::from_static(CSRF_HEADER),
-    ] {
-        for value in headers.get_all(&name) {
-            request = request.header(&name, value);
-        }
-    }
-    let request = request
-        .body(Body::from(body.to_string()))
-        .map_err(|error| failed(&error))?;
-    let api = crate::api::rules::routes::<S>()
-        .merge(crate::api::destinations::routes::<S>())
-        .with_state(ctx.clone());
-    let response = match api.oneshot(request).await {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), API_ANSWER_LIMIT)
-        .await
-        .map_err(|error| failed(&error))?;
-    let body = if bytes.is_empty() {
-        Value::Null
+/// Shows a refusal on `view`: the pointers in their sections, else the problem's detail.
+fn show_refusal(answer: &ApiAnswer, view: &mut View, what: &str) -> Result<(), Stop> {
+    answer.internal()?;
+    let errors = answer.errors();
+    if errors.is_empty() {
+        view.notice = Some(Notice::error(format!("{what}: {}", answer.detail())));
     } else {
-        serde_json::from_slice(&bytes).map_err(|error| failed(&error))?
-    };
-    Ok(ApiAnswer { status, body })
+        view.problems(errors);
+    }
+    Ok(())
 }
