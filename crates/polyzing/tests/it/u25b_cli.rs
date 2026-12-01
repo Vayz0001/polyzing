@@ -651,6 +651,61 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
     stopped(stop(running).await.unwrap());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_gives_every_tenant_the_configured_limits() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let mut running = binary(&dir, &data)
+        .unwrap()
+        .env(RULES, "1")
+        .serve("limited")
+        .unwrap();
+    let addr = running.listening(START).await.unwrap();
+    let client = Client::new(addr).unwrap();
+    client
+        .setup(&setup_token(&data).unwrap(), PASSWORD)
+        .await
+        .unwrap();
+    let session = client.login(PASSWORD).await.unwrap();
+    let auth = Auth::Session(&session);
+    let source = json!({"name": "limited"});
+    let source = client
+        .send(Method::POST, "/v1/sources", auth, Some(&source))
+        .await
+        .unwrap();
+    assert_eq!(source.status, 201, "{}", source.text());
+    let rule = |name: &str| {
+        json!({
+            "schema": "polyzing.rule/v1",
+            "name": name,
+            "trigger": {"kind": "connector", "sources": {"ids": [source.json()["id"]]}},
+            "severity": "from_event",
+            "routes": [],
+        })
+    };
+    let first = client
+        .send(Method::POST, "/v1/rules", auth, Some(&rule("first")))
+        .await
+        .unwrap();
+    assert_eq!(first.status, 201, "{}", first.text());
+    let second = client
+        .send(Method::POST, "/v1/rules", auth, Some(&rule("second")))
+        .await
+        .unwrap();
+    let problem = second.json();
+    assert!(
+        problem["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("/limit-exceeded")),
+        "{} {}",
+        second.status,
+        second.text()
+    );
+    assert_eq!(problem["kind"], "rules", "{problem}");
+    assert_eq!(problem["max"], 1, "{problem}");
+    stopped(stop(running).await.unwrap());
+}
+
 /// The migration [`forget_system_notices`] undoes, and the SQL that undoes it.
 const UNDONE: &str = "0012_system_notices";
 
