@@ -13,11 +13,10 @@
 //! the secret rotation) across the read, the kind's `prepare` and the write, so two changes never
 //! seal from one read. `status` (`active` or `disabled`) changes in a PATCH of its own;
 //! `suspended` is the plan's. Webhooks stay Machine-class until their Human body presets (U49),
-//! and quiet-hours schedules are refused until U23 builds them. Changes answer with the
+//! and a quiet-hours schedule must be one of the tenant's. Changes answer with the
 //! destination and how activation went. Replay re-queues the destination's
 //! `skipped(destination_changed)` rows for its current config, while it is active.
 
-use std::convert::Infallible;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
-use polyzing_core::ids::{ConfigRevision, DestinationId, TenantId};
+use polyzing_core::ids::{ConfigRevision, DestinationId, ScheduleId, TenantId};
 use polyzing_core::rules::ast::{MentionId, RouteFormat, RuleDuration};
 use polyzing_core::rules::compile::parse_json;
 use polyzing_delivery::kinds::{
@@ -141,7 +140,9 @@ async fn create<S: WebStore>(
     let default_format = body
         .optional("default_format", typed::<RouteFormat>)
         .flatten();
-    body.optional("quiet_schedule", quiet_schedule_refused);
+    let quiet_schedule = body
+        .optional("quiet_schedule", typed::<ScheduleId>)
+        .flatten();
     let required = kind
         .zip(name)
         .zip(config)
@@ -150,6 +151,9 @@ async fn create<S: WebStore>(
     let class = class.unwrap_or_else(|| kind.default_class());
     check_class(kind, class, "/class")?;
     check_format(class, default_format.as_ref(), "/default_format")?;
+    if let Some(schedule) = quiet_schedule {
+        check_schedule(&ctx, tenant, schedule, "/quiet_schedule").await?;
+    }
     let Some(ops) = ctx.destination_kinds.get(kind) else {
         return Err(not_implemented::response(kind_unit(kind)).into());
     };
@@ -174,7 +178,7 @@ async fn create<S: WebStore>(
         digest_every,
         digest_max_items,
         default_format,
-        quiet_schedule: None,
+        quiet_schedule,
     };
     let limits = ctx.entitlements.limits(tenant);
     let (_, revision) = ctx
@@ -208,7 +212,7 @@ struct Change {
     digest_every: Option<Option<Duration>>,
     digest_max_items: Option<Option<NonZeroU32>>,
     default_format: Option<Option<RouteFormat>>,
-    quiet_schedule: Option<Option<Infallible>>,
+    quiet_schedule: Option<Option<ScheduleId>>,
 }
 
 impl Change {
@@ -249,7 +253,7 @@ async fn update<S: WebStore>(
         digest_every: body.clearable("digest_every", digest_every),
         digest_max_items: body.clearable("digest_max_items", digest_max_items),
         default_format: body.clearable("default_format", typed::<RouteFormat>),
-        quiet_schedule: body.clearable("quiet_schedule", quiet_schedule_refused),
+        quiet_schedule: body.clearable("quiet_schedule", typed::<ScheduleId>),
     };
     let status = body.optional("status", status_in).flatten();
     let change = body.finish(Some(change)).map_err(refused)?;
@@ -359,6 +363,9 @@ async fn changed<S: WebStore>(
         "/class"
     };
     check_format(class, format.as_ref(), pointer)?;
+    if let Some(Some(schedule)) = change.quiet_schedule {
+        check_schedule(ctx, tenant, schedule, "/quiet_schedule").await?;
+    }
     let prepared = match &change.config {
         Some(config) => Some(prepare_change(ctx, tenant, current, config).await?),
         None => None,
@@ -383,7 +390,7 @@ async fn changed<S: WebStore>(
         digest_every: change.digest_every,
         digest_max_items: change.digest_max_items,
         default_format: change.default_format,
-        quiet_schedule: change.quiet_schedule.map(|_| None),
+        quiet_schedule: change.quiet_schedule,
     };
     let now = ctx.clock.now();
     let (revision, destination) =
@@ -720,12 +727,23 @@ fn member_error(detail: impl Into<String>) -> FieldError {
     }
 }
 
-/// Refuses a quiet-hours schedule: schedules are built by U23, and quiet hours cannot be
-/// evaluated until they are. `null` (none) is accepted where a member may be cleared.
-pub(super) fn quiet_schedule_refused(_: Value) -> Result<Infallible, FieldError> {
-    Err(member_error(
-        "quiet-hours schedules are not built yet (U23); leave this out",
-    ))
+/// Checks that the quiet-hours schedule a member at `pointer` names is one of the tenant's:
+/// `/validation` there otherwise.
+pub(super) async fn check_schedule<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    schedule: ScheduleId,
+    pointer: &str,
+) -> Result<(), ApiError> {
+    match ctx
+        .store
+        .schedule(tenant, schedule)
+        .await
+        .map_err(store_error)?
+    {
+        Some(_) => Ok(()),
+        None => Err(invalid(pointer, "no such schedule")),
+    }
 }
 
 /// The mention lists as the API takes them; a list left out is empty.

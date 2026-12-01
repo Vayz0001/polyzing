@@ -1,20 +1,20 @@
 //! `/v1/tenant`: the ops destination and the default quiet schedule (A §8.1; session Owner only).
 //!
 //! The ops destination is where system alerts go besides the inbox banner (A §7.3); it must be
-//! one of the tenant's destinations, and `null` clears it. The default quiet schedule is refused
-//! until U23 builds schedules, except `null`. A change answers with the settings and how
-//! activation went.
+//! one of the tenant's destinations, and `null` clears it. The default quiet schedule, which
+//! destinations without their own follow (A §7.7), must be one of the tenant's schedules, and
+//! `null` clears it. A change answers with the settings and how activation went.
 
 use axum::extract::{Request, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use polyzing_core::ids::DestinationId;
+use polyzing_core::ids::{DestinationId, ScheduleId};
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::{TenantSettings, TenantSettingsPatch};
 use serde_json::{Value, json};
 
-use super::destinations::{members, quiet_schedule_refused, refused, typed};
+use super::destinations::{check_schedule, members, refused, typed};
 use super::rules::{ApiError, Reply, activation, invalid, store_error, with};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
@@ -47,21 +47,24 @@ async fn update<S: WebStore>(
     let tenant = principal.tenant();
     let mut body = members(request).await?;
     let ops_destination = body.clearable("ops_destination", typed::<DestinationId>);
-    let quiet = body.clearable("default_quiet_schedule", quiet_schedule_refused);
+    let default_quiet_schedule = body.clearable("default_quiet_schedule", typed::<ScheduleId>);
     let patch = TenantSettingsPatch {
         ops_destination,
-        default_quiet_schedule: quiet.map(|_| None),
+        default_quiet_schedule,
     };
     let patch = body.finish(Some(patch)).map_err(refused)?;
     if patch == TenantSettingsPatch::default() {
         return Err(invalid("", "nothing to change"));
+    }
+    if let Some(Some(schedule)) = patch.default_quiet_schedule {
+        check_schedule(&ctx, tenant, schedule, "/default_quiet_schedule").await?;
     }
     let revision = ctx
         .store
         .update_tenant_settings(tenant, &patch, ctx.clock.now())
         .await
         .map_err(|error| match error {
-            // Only a named destination can be missing: a schedule is never named yet.
+            // The schedule was checked above, so a missing row is the destination.
             StoreError::NotFound => invalid("/ops_destination", "no such destination"),
             error => store_error(error),
         })?;
