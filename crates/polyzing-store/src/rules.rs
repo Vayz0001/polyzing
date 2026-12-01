@@ -694,14 +694,16 @@ pub trait DestinationStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<(DestinationId, ConfigRevision)>> + Send;
 
     /// Changes a destination. `config_generation` is bumped when the target changes (a new URL or
-    /// channel), not on a rename or a secret rotation (A §7.1).
+    /// channel), not on a rename or a secret rotation (A §7.1). Returns the new revision and the
+    /// destination as the write left it, read in the same transaction: its status and reason
+    /// as they stand, whoever set them, and the `config_generation` the write decided.
     fn update_destination(
         &self,
         tenant: TenantId,
         id: DestinationId,
         patch: &DestinationPatch,
         now: UtcMillis,
-    ) -> impl Future<Output = StoreResult<ConfigRevision>> + Send;
+    ) -> impl Future<Output = StoreResult<(ConfigRevision, StoredDestination)>> + Send;
 
     /// Changes a destination's status: its owner pausing it, or an actor disabling it after
     /// permanent failures (A §7.3).

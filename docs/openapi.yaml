@@ -2589,29 +2589,36 @@ components:
           minLength: 1
           maxLength: 100
         class:
-          type: string
-          enum: [human, machine]
+          type: [string, 'null']
+          enum: [human, machine, null]
           description: Defaults to the kind's class (Machine for webhooks, Human for Discord).
         auto_route:
-          type: boolean
+          type: [boolean, 'null']
           default: false
           description: Rules saved without `routes` route here.
         config:
           type: object
           description: The kind's config; problems come back under `/config`.
         mentions:
-          $ref: '#/components/schemas/DestinationMentions'
+          oneOf:
+            - $ref: '#/components/schemas/DestinationMentions'
+            - type: 'null'
         digest_every:
-          type: string
+          type: [string, 'null']
           pattern: '^[0-9]{1,6}[smhd]$'
-          description: The digest cadence, 5m to 24h; left out, 1 h.
+          description: The digest cadence, 5m to 24h; left out or null, 1 h.
         digest_max_items:
-          type: integer
+          type: [integer, 'null']
           minimum: 1
           maximum: 100
-          description: The most alerts one digest lists; left out, 25.
+          description: The most alerts one digest lists; left out or null, 25.
         default_format:
-          $ref: '#/components/schemas/DestinationFormat'
+          oneOf:
+            - $ref: '#/components/schemas/DestinationFormat'
+            - type: 'null'
+        quiet_schedule:
+          type: 'null'
+          description: Only null until U23 builds schedules.
     Destination:
       type: object
       description: |-
@@ -2619,7 +2626,8 @@ components:
         this process does not build the kind (`config_error: kind_unavailable`) or the stored
         config cannot be opened (`unreadable`). A create or change answers it with the
         SaveActivation fields added, and with `secret` (sent with `Cache-Control: no-store`)
-        when the kind made one: the only time a secret is shown.
+        when the kind made one: the only time a secret is shown. A change answers it as its write
+        left it, status and `config_generation` included.
       required:
         - id
         - kind
@@ -2661,12 +2669,9 @@ components:
           type: [string, 'null']
           enum: [kind_unavailable, unreadable, null]
         config_generation:
-          type: [integer, 'null']
+          type: integer
           minimum: 1
-          description: |-
-            Bumped when the target (URL or channel) changes; queued rows are then skipped. The
-            answer to a config change reads it back, and it is null only when that read failed or
-            another change replaced the config first: GET the destination for it.
+          description: Bumped when the target (URL or channel) changes; queued rows are then skipped.
         mentions:
           type: object
           required: [roles, users]
@@ -2720,18 +2725,20 @@ components:
       minProperties: 1
       properties:
         name:
-          type: string
+          type: [string, 'null']
           minLength: 1
           maxLength: 100
         class:
-          type: string
-          enum: [human, machine]
+          type: [string, 'null']
+          enum: [human, machine, null]
         auto_route:
-          type: boolean
+          type: [boolean, 'null']
         config:
-          type: object
+          type: [object, 'null']
         mentions:
-          $ref: '#/components/schemas/DestinationMentions'
+          oneOf:
+            - $ref: '#/components/schemas/DestinationMentions'
+            - type: 'null'
         digest_every:
           type: [string, 'null']
           pattern: '^[0-9]{1,6}[smhd]$'
@@ -2747,8 +2754,8 @@ components:
           type: 'null'
           description: Only null until U23 builds schedules.
         status:
-          type: string
-          enum: [active, disabled]
+          type: [string, 'null']
+          enum: [active, disabled, null]
     VerifyResult:
       type: object
       description: What the receiver did with the test message (U21c).

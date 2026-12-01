@@ -262,7 +262,7 @@ impl DestinationStore for SqliteStore {
         id: DestinationId,
         patch: &DestinationPatch,
         now: UtcMillis,
-    ) -> StoreResult<ConfigRevision> {
+    ) -> StoreResult<(ConfigRevision, StoredDestination)> {
         let patch = patch.clone();
         control(self, move |tx| {
             let revision = bump(tx, tenant)?;
@@ -325,7 +325,10 @@ impl DestinationStore for SqliteStore {
                 ],
             );
             found(on_foreign_key(updated, StoreError::NotFound)?)?;
-            Ok(revision)
+            let written = read_destinations(tx, tenant, Some(id))?
+                .pop()
+                .ok_or(Fail::Store(StoreError::NotFound))?;
+            Ok((revision, written))
         })
         .await
     }

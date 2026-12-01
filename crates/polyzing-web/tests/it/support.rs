@@ -192,7 +192,7 @@ impl DestinationStore for NullStore {
             DestinationId,
             &DestinationPatch,
             UtcMillis
-        ) -> ConfigRevision;
+        ) -> (ConfigRevision, StoredDestination);
         fn set_destination_status(
             &self,
             TenantId,
@@ -641,7 +641,7 @@ impl DestinationStore for TestStore {
             id: DestinationId,
             patch: &DestinationPatch,
             now: UtcMillis
-        ) -> ConfigRevision;
+        ) -> (ConfigRevision, StoredDestination);
         fn set_destination_status(
             &self,
             tenant: TenantId,

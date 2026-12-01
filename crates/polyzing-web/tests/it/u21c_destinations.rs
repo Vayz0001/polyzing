@@ -367,8 +367,13 @@ async fn harness() -> TestResult<Harness> {
 }
 
 async fn harness_with(limits: Limits) -> TestResult<Harness> {
+    harness_at(limits, NOW).await
+}
+
+/// The harness with its clock at `now`; the tenants, keys and sessions are made at `NOW`.
+async fn harness_at(limits: Limits, now: UtcMillis) -> TestResult<Harness> {
     let dir = TempDir::new()?;
-    let clock = ManualClock::new(NOW);
+    let clock = ManualClock::new(now);
     let store = Arc::new(
         SqliteStore::open(&dir.path().join("polyzing.db"), Arc::new(clock.clone())).await?,
     );
@@ -1574,9 +1579,18 @@ async fn a_rotated_secret_is_shown_even_when_the_destination_is_gone_by_the_repl
     assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
     assert_eq!(reply.json["name"], "Rotated");
     assert_eq!(reply.json["config"]["url"], URL_A);
-    // Whether the target moved is the store's to say, and the row could not be read back.
-    assert_eq!(reply.json["config_generation"], Value::Null);
+    // The answer comes from the write itself, so the generation is known.
+    assert_eq!(reply.json["config_generation"], 1);
     assert_eq!(reply.json["activation"], "active");
+
+    // A new URL is a new target: the write says so too.
+    let id = id_of(&h.create("Moving").await?)?;
+    h.engine.wipe_next(&h.store);
+    let change = json!({"config": {"url": URL_B}});
+    let reply = h.api(Method::PATCH, &path(id), Some(change)).await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json["config_generation"], 2);
+    assert_eq!(reply.json["config"]["url"], URL_B);
 
     // A change without a new config knows its generation without reading the row back.
     let id = id_of(&h.create("Again").await?)?;
@@ -1678,5 +1692,108 @@ async fn a_replay_pins_the_generation_current_at_the_replay() -> TestResult {
         .map(|claimed| (claimed.id, claimed.destination_generation))
         .collect();
     assert_eq!(pinned, [(row, current)]);
+    Ok(())
+}
+
+// --- Review round 2 --------------------------------------------------------------------------------
+
+/// 10000-01-01T00:00:00Z: a time RFC 3339 cannot write.
+const YEAR_10000: UtcMillis = UtcMillis::from_millis(253_402_300_800_000);
+
+#[tokio::test]
+async fn a_disable_during_a_change_is_answered_as_stored() -> TestResult {
+    let h = harness().await?;
+    let id = id_of(&h.create("Hooks").await?)?;
+    let gate = h.kind.hold_next();
+    let change = Some(json!({"name": "Renamed", "config": {"url": URL_B}}));
+    let key = h.key.clone();
+    let patch = tokio::spawn({
+        let app = h.app.clone();
+        async move { send_to(app, Method::PATCH, path(id), change, Auth::Key(&key)).await }
+    });
+    tokio::time::timeout(PATIENCE, h.kind.wait_for_calls(2)).await?;
+    // An actor disables the destination while the kind prepares the change.
+    let disable = DestinationStatusChange {
+        status: DestinationStatus::Disabled,
+        reason: Some("HTTP 410".parse()?),
+    };
+    h.store
+        .set_destination_status(h.tenant, id, &disable, NOW)
+        .await?;
+    gate.notify_one();
+    let reply = tokio::time::timeout(PATIENCE, patch).await???;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json["status"], "disabled");
+    assert_eq!(reply.json["status_reason"], "HTTP 410");
+    assert_eq!(reply.json["name"], "Renamed");
+    assert_eq!(reply.json["config_generation"], 2);
+    let stored = h.stored(id).await?;
+    assert_eq!(
+        (stored.status, stored.config_generation),
+        (DestinationStatus::Disabled, 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_create_whose_time_cannot_be_written_stores_nothing() -> TestResult {
+    let h = harness_at(Limits::default(), YEAR_10000).await?;
+    let body = json!({ "kind": "webhook", "name": "Hooks", "config": { "url": URL_A } });
+    let reply = h.api(Method::POST, "/v1/destinations", Some(body)).await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reply.text
+    );
+    assert!(!reply.text.contains("whsec_fake"));
+    // Nothing was committed whose secret the answer could not show.
+    assert!(h.store.destinations(h.tenant).await?.is_empty());
+    assert!(h.engine.activations().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_whose_answer_cannot_be_written_changes_nothing() -> TestResult {
+    let h = harness().await?;
+    let id = DestinationId::new(NOW);
+    let sealed = Sealed {
+        tenant: h.tenant,
+        id,
+        url: URL_A.to_owned(),
+        secret: "whsec_stored".to_owned(),
+    };
+    let new = NewDestination {
+        id,
+        kind: DestinationKind::Webhook,
+        class: DestinationKind::Webhook.default_class(),
+        name: "Far".parse()?,
+        auto_route: false,
+        config: SealedConfig {
+            sealed: serde_json::to_vec(&sealed)?,
+            target: URL_A.to_owned(),
+        },
+        mentions: AllowedMentions::default(),
+        digest_every: None,
+        digest_max_items: None,
+        default_format: None,
+        quiet_schedule: None,
+    };
+    h.store
+        .create_destination(h.tenant, &new, &Limits::default(), YEAR_10000)
+        .await?;
+    let before = h.stored(id).await?;
+    let saved = h.store.config_revision(h.tenant).await?;
+    let change = json!({"config": {"rotate_secret": true}});
+    let reply = h.api(Method::PATCH, &path(id), Some(change)).await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reply.text
+    );
+    assert!(!reply.text.contains("whsec_fake"));
+    assert_eq!(h.stored(id).await?, before, "no secret was stored unshown");
+    assert_eq!(h.store.config_revision(h.tenant).await?, saved);
     Ok(())
 }

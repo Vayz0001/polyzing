@@ -94,12 +94,11 @@ async fn list<S: WebStore>(State(ctx): State<AppCtx<S>>, principal: Principal) -
     let destinations = destinations
         .iter()
         .map(|destination| {
-            destination_json(
-                destination,
-                shown(&ctx.destination_kinds, tenant, destination),
-            )
+            let created_at = time(destination.created_at)?;
+            let shown = shown(&ctx.destination_kinds, tenant, destination);
+            Ok(destination_json(destination, shown, created_at))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(Json(json!({ "destinations": destinations })).into_response())
 }
 
@@ -112,14 +111,15 @@ async fn show<S: WebStore>(
     allow(&principal, ApiScope::DestinationsManage)?;
     let tenant = principal.tenant();
     let destination = stored(&ctx, tenant, parse_id(&id)?).await?;
+    let created_at = time(destination.created_at)?;
     let shown = shown(&ctx.destination_kinds, tenant, &destination);
-    Ok(Json(destination_json(&destination, shown)?).into_response())
+    Ok(Json(destination_json(&destination, shown, created_at)).into_response())
 }
 
 /// `POST /v1/destinations`: 201 with the destination, active, and the secret the kind made. A
 /// member other than `kind`, `name` and `config` that is left out or `null` takes its default.
-/// The answer is built from what was written, never read back, so a secret the kind made is
-/// shown whatever happens to the destination after the write.
+/// The answer is built from what was written, never read back, and everything that can fail is
+/// done before the write, so a secret the kind made is always shown once it is stored.
 async fn create<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -154,6 +154,7 @@ async fn create<S: WebStore>(
     check_class(kind, class, "/class")?;
     check_format(class, default_format.as_ref(), "/default_format")?;
     let now = ctx.clock.now();
+    let created_at = time(now)?;
     let id = DestinationId::new(now);
     let prepared = ops
         .prepare(tenant, id, &config, None)
@@ -186,7 +187,10 @@ async fn create<S: WebStore>(
         config: prepared.public,
         error: Value::Null,
     };
-    let body = with(destination_json(&created(new, now), shown)?, activation);
+    let body = with(
+        destination_json(&created(new, now), shown, created_at),
+        activation,
+    );
     Ok(revealing(
         StatusCode::CREATED,
         body,
@@ -223,9 +227,9 @@ impl Change {
 
 /// `PATCH /v1/destinations/{id}`: a member left out keeps its value; `null` resets the digest
 /// cadence and size to their defaults and clears the default format and quiet schedule, and on
-/// any other member is the same as leaving it out. The answer is built from what was written,
-/// never read back, so a secret the kind made is shown whatever happens after the write; only
-/// the `config_generation` of a new config is read back, being the store's to decide.
+/// any other member is the same as leaving it out. The answer is the destination as the write
+/// left it, read in the write's own transaction, and everything that can fail is done before the
+/// write, so a secret the kind made is always shown once it is stored.
 async fn update<S: WebStore>(
     State(ctx): State<AppCtx<S>>,
     principal: Principal,
@@ -261,6 +265,8 @@ async fn update<S: WebStore>(
     };
     let held = lock_destination(tenant, id).await;
     let current = stored(&ctx, tenant, id).await?;
+    // Its creation time never changes; written now, nothing after the write can fail.
+    let created_at = time(current.created_at)?;
     let changed = match status {
         Some(status) => {
             // A status write leaves the config alone, so the lock need not outlive it.
@@ -268,7 +274,9 @@ async fn update<S: WebStore>(
             drop(held);
             Changed {
                 revision,
-                snapshot: StoredDestination {
+                // The status write holds the lock, so no config change came between; the status
+                // and reason are the ones it wrote.
+                destination: StoredDestination {
                     status,
                     status_reason: None,
                     ..current
@@ -280,67 +288,29 @@ async fn update<S: WebStore>(
         None => changed(&ctx, held, tenant, &current, change).await?,
     };
     let activation = activation(&ctx, tenant, changed.revision).await;
-    let Changed {
-        snapshot,
-        public,
-        reveal,
-        ..
-    } = changed;
-    let mut body = match public {
-        None => {
-            let shown = shown(&ctx.destination_kinds, tenant, &snapshot);
-            destination_json(&snapshot, shown)?
-        }
-        Some(config) => {
-            let generation = written_generation(&ctx, tenant, &snapshot).await;
-            let shown = Shown {
-                config,
-                error: Value::Null,
-            };
-            let mut body = destination_json(&snapshot, shown)?;
-            if let Some(fields) = body.as_object_mut() {
-                fields.insert("config_generation".to_owned(), json!(generation));
-            }
-            body
-        }
+    let shown = match changed.public {
+        Some(config) => Shown {
+            config,
+            error: Value::Null,
+        },
+        None => shown(&ctx.destination_kinds, tenant, &changed.destination),
     };
-    body = with(body, activation);
-    Ok(revealing(StatusCode::OK, body, reveal.as_ref()))
+    let body = with(
+        destination_json(&changed.destination, shown, created_at),
+        activation,
+    );
+    Ok(revealing(StatusCode::OK, body, changed.reveal.as_ref()))
 }
 
 /// What a change wrote, for its answer.
 struct Changed {
     revision: ConfigRevision,
-    /// The destination as the change left it, with the `config_generation` it had before.
-    snapshot: StoredDestination,
+    /// The destination as the change left it.
+    destination: StoredDestination,
     /// The public view of the config the change wrote, when it wrote one.
     public: Option<Value>,
     /// A secret the kind made, shown this once.
     reveal: Option<SecretString>,
-}
-
-/// The `config_generation` the store gave the config in `snapshot` that this request wrote,
-/// read back. Only the store knows whether the target moved, so this is the one read an answer
-/// makes; `None` when it fails or another change has replaced the config since.
-async fn written_generation<S: WebStore>(
-    ctx: &AppCtx<S>,
-    tenant: TenantId,
-    snapshot: &StoredDestination,
-) -> Option<u64> {
-    match ctx.store.destination(tenant, snapshot.id).await {
-        Ok(Some(stored)) if stored.config_enc == snapshot.config_enc => {
-            Some(stored.config_generation)
-        }
-        Ok(_) => None,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                destination = %snapshot.id,
-                "api: a changed destination could not be read back"
-            );
-            None
-        }
-    }
 }
 
 /// Turns `current` on or off, unless the plan suspended it.
@@ -415,44 +385,18 @@ async fn changed<S: WebStore>(
         default_format: change.default_format,
         quiet_schedule: change.quiet_schedule.map(|_| None),
     };
-    let snapshot = patched(current, &patch);
     let now = ctx.clock.now();
-    let revision = write_under(Arc::clone(&ctx.store), held, tenant, current.id, patch, now)
-        .await
-        .map_err(|error| internal(format!("a destination write failed to finish: {error}")))?
-        .map_err(store_error)?;
+    let (revision, destination) =
+        write_under(Arc::clone(&ctx.store), held, tenant, current.id, patch, now)
+            .await
+            .map_err(|error| internal(format!("a destination write failed to finish: {error}")))?
+            .map_err(store_error)?;
     Ok(Changed {
         revision,
-        snapshot,
+        destination,
         public,
         reveal,
     })
-}
-
-/// `current` as `patch` leaves it, as the store applies a patch, with the
-/// `config_generation` it had before.
-fn patched(current: &StoredDestination, patch: &DestinationPatch) -> StoredDestination {
-    StoredDestination {
-        name: patch.name.clone().unwrap_or_else(|| current.name.clone()),
-        class: patch.class.unwrap_or(current.class),
-        auto_route: patch.auto_route.unwrap_or(current.auto_route),
-        config_enc: patch.config.as_ref().map_or_else(
-            || current.config_enc.clone(),
-            |config| config.sealed.clone(),
-        ),
-        mentions: patch
-            .mentions
-            .clone()
-            .unwrap_or_else(|| current.mentions.clone()),
-        digest_every: patch.digest_every.unwrap_or(current.digest_every),
-        digest_max_items: patch.digest_max_items.unwrap_or(current.digest_max_items),
-        default_format: patch
-            .default_format
-            .clone()
-            .unwrap_or_else(|| current.default_format.clone()),
-        quiet_schedule: patch.quiet_schedule.unwrap_or(current.quiet_schedule),
-        ..current.clone()
-    }
 }
 
 /// `new` as the store creates it at `now`: active, at `config_generation` 1.
@@ -696,9 +640,10 @@ fn shown(kinds: &KindOpsRegistry, tenant: TenantId, destination: &StoredDestinat
     Shown { config, error }
 }
 
-/// `destination` as the API shows it, with its config `shown`.
-fn destination_json(destination: &StoredDestination, shown: Shown) -> Result<Value, ApiError> {
-    Ok(json!({
+/// `destination` as the API shows it, with its config `shown` and its `created_at` written
+/// beforehand, so showing it cannot fail.
+fn destination_json(destination: &StoredDestination, shown: Shown, created_at: Value) -> Value {
+    json!({
         "id": destination.id,
         "kind": destination.kind,
         "class": destination.class,
@@ -714,8 +659,8 @@ fn destination_json(destination: &StoredDestination, shown: Shown) -> Result<Val
         "digest_max_items": destination.digest_max_items.map(NonZeroU32::get),
         "default_format": destination.default_format,
         "quiet_schedule": destination.quiet_schedule,
-        "created_at": time(destination.created_at)?,
-    }))
+        "created_at": created_at,
+    })
 }
 
 /// A digest cadence as the API writes it: whole seconds in the largest unit that divides them,
