@@ -3256,3 +3256,75 @@ async fn a_dropped_route_raised_again_past_the_stored_check_is_a_duplicate_the_s
     assert_eq!(world.alert_count().await, alerts);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn a_destination_deleted_while_the_engine_is_stopped_raises_one_warning_at_startup() {
+    let world = World::new().await;
+    let running = world.start();
+    let ops = world.destination(DestinationKind::Webhook, "ops").await;
+    let system_rule = ops_destination(&world, &running, ops).await;
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    let kept = world.destination(DestinationKind::Webhook, "kept").await;
+    let (rule, revision) = world.rule(routed_to(&world, &[doomed, kept])).await;
+    running.activate(world.tenant, revision).await;
+    running.stop().await;
+
+    world
+        .store
+        .delete_destination(world.tenant, doomed, world.now())
+        .await
+        .unwrap();
+    // No activation is asked for: only startup sees the route gone.
+    let running = world.start();
+    world.flush(&running.handle).await;
+
+    let raised = dropped_routes(&world).await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    let event = raised.first().unwrap();
+    assert_eq!(
+        event.payload["payload"]["details"],
+        json!({
+            "destination_id": doomed.to_string(),
+            "reason": "destination_deleted",
+            "rule_id": rule.to_string(),
+            "rule_version": 1,
+        })
+    );
+    let alert = world
+        .detail(alert_id(world.tenant, system_rule, &event.fact_key))
+        .await
+        .unwrap();
+    let deliveries: Vec<_> = alert.deliveries.iter().map(|row| row.destination).collect();
+    assert_eq!(deliveries, vec![ops]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_shadow_version_that_loses_a_route_raises_one_warning() {
+    let world = World::new().await;
+    let running = world.start();
+    let doomed = world.destination(DestinationKind::Webhook, "doomed").await;
+    let (rule, revision) = world
+        .rule_in(
+            world.tenant,
+            routed_to(&world, &[doomed]),
+            RuleStatus::Shadow,
+        )
+        .await;
+    running.activate(world.tenant, revision).await;
+
+    delete_and_activate(&world, &running, doomed).await;
+
+    let raised = dropped_routes(&world).await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(
+        raised.first().unwrap().payload["payload"]["details"],
+        json!({
+            "destination_id": doomed.to_string(),
+            "reason": "destination_deleted",
+            "rule_id": rule.to_string(),
+            "rule_version": 1,
+        })
+    );
+    running.stop().await;
+}
