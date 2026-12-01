@@ -27,12 +27,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::ids::Seq;
 use polyzing_core::seams::StopSignal;
 use polyzing_core::time::{TimeError, format_rfc3339};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store_sqlite::maintenance::{Backup, BackupError, DfFreeSpace, Maintenance};
 use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
+use polyzing_store_sqlite::pragmas::PragmaError;
 use polyzing_store_sqlite::read_pool::EngineReader;
+use polyzing_store_sqlite::writer::{WriteLane, Writer};
 
 use super::{Component, ComponentName, StartCtx, StartError, Task};
 use crate::config::backup::{BackupConfig, TimeOfDay};
@@ -227,12 +230,17 @@ pub async fn before_migrating(
 }
 
 /// The written migrations the database at `database` has not applied, in order; every written
-/// one when there is no database yet. Zero-byte stubs are never pending. Reads only.
+/// one when there is no database yet. Zero-byte stubs are never pending.
+///
+/// Reads only, on a read connection, except for a database not in WAL: a restored backup, which
+/// `VACUUM INTO` writes in rollback mode. That one is switched to WAL first, as `serve` would
+/// on start, through a write connection that changes no row; no `serve` can be running on it,
+/// since `serve` switches every database it opens.
 ///
 /// # Errors
 ///
-/// [`StoreError::Backend`] when the database cannot be read, its history does not match this
-/// build, or it is not in WAL.
+/// [`StoreError::Backend`] when the database cannot be read or its history does not match this
+/// build.
 pub async fn pending(database: &Path) -> StoreResult<Vec<&'static Migration>> {
     if !exists(database)
         .await
@@ -244,13 +252,40 @@ pub async fn pending(database: &Path) -> StoreResult<Vec<&'static Migration>> {
             .collect());
     }
     let opened = database.to_owned();
-    let reader = tokio::task::spawn_blocking(move || EngineReader::open(&opened))
+    let reader = match tokio::task::spawn_blocking(move || EngineReader::open(&opened))
         .await
-        .map_err(|error| StoreError::Backend(error.into()))??;
+        .map_err(|error| StoreError::Backend(error.into()))?
+    {
+        Ok(reader) => reader,
+        Err(StoreError::Backend(error))
+            if matches!(error.downcast_ref(), Some(PragmaError::NotWal(_))) =>
+        {
+            return pending_after_switching_to_wal(database).await;
+        }
+        Err(error) => return Err(error),
+    };
     reader
         .with(|tx| Ok(migrate::pending(tx, MIGRATIONS)))
         .await?
         .map_err(|error| StoreError::Backend(error.into()))
+}
+
+/// [`pending`] through a writer, whose connection switches the database to WAL.
+async fn pending_after_switching_to_wal(database: &Path) -> StoreResult<Vec<&'static Migration>> {
+    let opened = database.to_owned();
+    let writer = tokio::task::spawn_blocking(move || Writer::spawn(&opened, Seq::ZERO))
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))??;
+    let read = writer
+        .handle()
+        .run(WriteLane::Control, |tx, _| {
+            Ok::<_, StoreError>(migrate::pending(tx, MIGRATIONS))
+        })
+        .await;
+    let stopped = writer.shutdown().await;
+    let pending = read?.map_err(|error| StoreError::Backend(error.into()))?;
+    stopped?;
+    Ok(pending)
 }
 
 /// Whether anything is at `path`, found out on a blocking thread.

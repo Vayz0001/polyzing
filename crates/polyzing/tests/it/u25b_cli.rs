@@ -24,7 +24,10 @@ use polyzing_app::start::backups::backups_dir;
 use polyzing_core::clock::{Clock as _, SystemClock};
 use polyzing_e2e::app::{Auth, Client, Method, Session};
 use polyzing_e2e::process::{Binary, Serve};
+use polyzing_store::error::StoreError;
 use polyzing_store_sqlite::migrate::MIGRATIONS;
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::fake_webhook::{FakeWebhook, Received, Verdict};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
@@ -646,6 +649,90 @@ async fn a_restored_backup_with_its_master_key_decrypts_a_destination_secret_and
     let resent = delivered(&fake, "before-backup").await.unwrap();
     assert_eq!(resent.verdict, Verdict::Verified);
     stopped(stop(running).await.unwrap());
+}
+
+/// The migration [`forget_system_notices`] undoes, and the SQL that undoes it.
+const UNDONE: &str = "0012_system_notices";
+
+/// Makes migration [`UNDONE`] pending again on the database at `database`, as an older build
+/// left it: its objects dropped and its record deleted, through the store's writer.
+async fn forget_system_notices(database: &Path) -> TestResult<()> {
+    let store = SqliteStore::open(database, Arc::new(SystemClock)).await?;
+    let undone = store
+        .writer()
+        .run(WriteLane::Control, |tx, _| {
+            tx.execute_batch(
+                "DROP TRIGGER system_notices_raised;
+                 DROP TABLE system_notices;
+                 DELETE FROM schema_migrations WHERE name = '0012_system_notices';",
+            )
+            .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await;
+    store.close().await?;
+    Ok(undone?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_backs_up_before_it_applies_pending_migrations() {
+    assert!(
+        MIGRATIONS
+            .iter()
+            .any(|migration| migration.name == UNDONE && !migration.is_stub()),
+        "{UNDONE} is a written migration of this build"
+    );
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let env = [(DATA_DIR, text(&data).unwrap())];
+    let (running, _) = serve(&dir, &data, "first").await.unwrap();
+    stopped(stop(running).await.unwrap());
+    assert!(
+        backups(&data).unwrap().is_empty(),
+        "nothing to migrate, no backup"
+    );
+    forget_system_notices(&data.join("polyzing.db"))
+        .await
+        .unwrap();
+    let check = cli(&env, &["migrate", "--check"], None).await.unwrap();
+    assert_eq!(
+        check.stdout,
+        format!("pending migrations:\n  {UNDONE}\n"),
+        "{}",
+        check.output()
+    );
+
+    let (running, _) = serve(&dir, &data, "upgraded").await.unwrap();
+    let written = backups(&data).unwrap();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(
+        running
+            .stdout()
+            .unwrap()
+            .contains(text(&written[0]).unwrap()),
+        "the log names the backup: {}",
+        running.output().unwrap()
+    );
+    stopped(stop(running).await.unwrap());
+    let check = cli(&env, &["migrate", "--check"], None).await.unwrap();
+    assert!(
+        check.stdout.contains("no pending migrations"),
+        "{}",
+        check.output()
+    );
+
+    // The backup is the database from before the migration: migrating a copy applies exactly it.
+    let restored = dir.path().join("restored");
+    std::fs::create_dir(&restored).unwrap();
+    std::fs::copy(&written[0], restored.join("polyzing.db")).unwrap();
+    let migrated = cli(&[(DATA_DIR, text(&restored).unwrap())], &["migrate"], None)
+        .await
+        .unwrap();
+    assert_eq!(migrated.code, Some(0), "{}", migrated.output());
+    assert!(
+        migrated.stdout.contains(&format!("Applied: {UNDONE}")),
+        "{}",
+        migrated.output()
+    );
 }
 
 /// The unit file as shipped.

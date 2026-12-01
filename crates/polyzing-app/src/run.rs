@@ -4,8 +4,8 @@
 //! [`run_with`] starts in this order:
 //! 1. the instance lock on `data_dir/polyzing.lock` (A §10.1), then the master key, loaded or
 //!    created (`crate::keys`);
-//! 2. the store: migrations, then the writer, the read pool, the engine's reader and the
-//!    maintenance thread;
+//! 2. the store: a backup to `data_dir/backups` when migrations are pending (A §10.3), the
+//!    migrations, then the writer, the read pool, the engine's reader and the maintenance thread;
 //! 3. first boot: the default tenant and its system rule, and, while the tenant has no Owner,
 //!    either the Owner from `POLYZING_ADMIN_PASSWORD_FILE` or the one-time setup token in
 //!    `data_dir/setup-token` (0600; its path is logged, the token never is, A §9);
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use metrics_exporter_prometheus::PrometheusHandle;
-use polyzing_core::clock::{Clock, SystemClock};
+use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::crypto::{PasswordHash, SetupToken};
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::entitlements::{ConfigEntitlements, Limits};
@@ -165,6 +165,7 @@ pub async fn run_with(cfg: Config, deps: Deps) -> Result<RunningApp, StartError>
     let data_dir = cfg.core.data_dir.clone();
     let (lock, keys) = blocking("the data directory", move || lock_and_keys(&data_dir)).await?;
     let metrics = telemetry::metrics();
+    backup_before_migrating(&cfg.core, clock.now()).await?;
     let store = SqliteStore::open(&cfg.core.database_path(), Arc::clone(&clock)).await?;
     let mut supervisor = Supervisor::new();
     match start_all(&cfg, &store, &clock, keys, metrics, &mut supervisor).await {
@@ -228,6 +229,25 @@ fn lock_and_keys(data_dir: &Path) -> Result<(InstanceLock, SubKeys), StartError>
         );
     }
     Ok((lock, keys))
+}
+
+/// Writes a backup when the database has pending migrations, before they are applied
+/// (A §10.3); a failed backup stops the start, so nothing is migrated without one.
+async fn backup_before_migrating(core: &CoreConfig, now: UtcMillis) -> Result<(), StartError> {
+    let written = backups::before_migrating(&core.data_dir, &core.database_path(), now)
+        .await
+        .map_err(|error| StartError::Io {
+            what: "the backup before migrating",
+            source: io::Error::other(error),
+        })?;
+    if let Some(backup) = written {
+        tracing::info!(
+            path = %backup.path.display(),
+            bytes = backup.bytes,
+            "backups: written before migrating; the master key is not in it, back it up separately"
+        );
+    }
+    Ok(())
 }
 
 /// Runs `job` on a blocking thread.
