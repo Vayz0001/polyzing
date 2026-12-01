@@ -26,6 +26,7 @@ const TARGET: &str = "https://hooks.test/path?key=s3cr3t-token-value";
 #[cfg(test)]
 pub(crate) fn destination(kind: DestinationKind, target: &str) -> NewDestination {
     NewDestination {
+        id: DestinationId::new(NOW),
         kind,
         class: kind.default_class(),
         name: "Main".parse().unwrap(),
@@ -216,11 +217,21 @@ async fn active_destinations_leave_out_suspended_tenants_and_inactive_destinatio
         .await
         .unwrap();
     let (paused, _) = store
-        .create_destination(tenant, &hook, &limits, NOW)
+        .create_destination(
+            tenant,
+            &destination(DestinationKind::Webhook, "https://a.test"),
+            &limits,
+            NOW,
+        )
         .await
         .unwrap();
     store
-        .create_destination(other, &hook, &limits, NOW)
+        .create_destination(
+            other,
+            &destination(DestinationKind::Webhook, "https://a.test"),
+            &limits,
+            NOW,
+        )
         .await
         .unwrap();
     let pause = DestinationStatusChange {

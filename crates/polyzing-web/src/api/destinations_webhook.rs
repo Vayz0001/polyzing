@@ -80,7 +80,7 @@ async fn rotate<S: WebStore>(
     let mut request = Map::new();
     request.insert(ROTATE_SECRET.to_owned(), Value::Bool(true));
     let rotated = webhooks
-        .prepare(tenant, &Value::Object(request), Some(&destination))
+        .prepare(tenant, id, &Value::Object(request), Some(&destination))
         .await
         .map_err(prepare_error)?;
     let Some(secret) = rotated.reveal else {

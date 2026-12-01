@@ -211,6 +211,7 @@ impl World {
 
     async fn destination(&self, kind: DestinationKind, name: &str) -> DestinationId {
         let destination = NewDestination {
+            id: DestinationId::new(self.now()),
             kind,
             class: kind.default_class(),
             name: name.parse().unwrap(),

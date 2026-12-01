@@ -321,6 +321,7 @@ impl Harness {
             DestinationKind::DiscordWebhook
         };
         let destination = NewDestination {
+            id: DestinationId::new(NOW),
             kind,
             class: kind.default_class(),
             name: "Main".parse()?,

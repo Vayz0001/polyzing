@@ -20,10 +20,9 @@
 //! masked secret, and when the replaced secret stops signing.
 //!
 //! **Sealing.** A sealed config is bound to its tenant and destination (`SealContext`), so a blob
-//! copied to another row does not open. [`WebhookSender::prepare_for`] and
-//! [`WebhookSender::public_config_for`] take both ids. The trait's `prepare` has no id for a new
-//! destination and its `public_config` has no tenant, so through the trait a webhook can be
-//! changed, rotated, sent to and verified, but not created or shown.
+//! copied to another row does not open: `prepare` seals for the destination id its caller minted
+//! (or the stored destination's own, for a change), and `public_config` opens with the tenant it
+//! is given.
 //!
 //! **Send.** The body is the canonical `polyzing.alert/v1` of the row's transition, with the
 //! event as committed when the row's format includes it: the same bytes on every retry (A §7.2).
@@ -97,9 +96,6 @@ const WEBHOOK_TIMESTAMP: &str = "webhook-timestamp";
 const WEBHOOK_SIGNATURE: &str = "webhook-signature";
 const APPLICATION_JSON: &str = "application/json";
 
-/// Why `DestinationKindOps::prepare` refuses a new destination.
-const NO_ID_YET: &str = "a new webhook destination cannot be sealed before it has an id";
-
 /// Webhook destinations: their `Sender` and their `DestinationKindOps`, over the egress client
 /// and the instance's `SecretCipher`. `Debug` shows no secret.
 #[derive(Debug)]
@@ -131,26 +127,25 @@ impl WebhookSender {
         })
     }
 
-    /// Parses, checks and seals `config` for the destination `destination` of `tenant`.
+    /// `DestinationKindOps::prepare`: parses, checks and seals `config` for `tenant`'s
+    /// destination `id`.
     ///
     /// Without `current` it is a new destination, with a new signing secret to reveal. With
     /// `current`, the stored destination, a member `config` leaves out keeps its value, and the
     /// secret stays unless `rotate_secret` asks for a new one. A URL the request names is checked
     /// by the egress policy, its host resolved.
     ///
-    /// # Errors
-    ///
-    /// [`PrepareError::Invalid`] for a config or URL the policy refuses,
-    /// [`PrepareError::Unavailable`] when the host cannot be resolved now or `current`'s config
-    /// cannot be opened.
-    pub async fn prepare_for(
+    /// [`PrepareError::Invalid`] for a `current` that is not `id`, or a config or URL the policy
+    /// refuses; [`PrepareError::Unavailable`] when the host cannot be resolved now or `current`'s
+    /// config cannot be opened.
+    async fn prepare_for(
         &self,
         tenant: TenantId,
-        destination: DestinationId,
+        id: DestinationId,
         config: &Value,
         current: Option<&StoredDestination>,
     ) -> Result<PreparedConfig, PrepareError> {
-        if current.is_some_and(|current| current.id != destination) {
+        if current.is_some_and(|current| current.id != id) {
             return Err(invalid(
                 "",
                 "the stored destination is not the destination being prepared",
@@ -197,7 +192,7 @@ impl WebhookSender {
         };
         let context = SealContext {
             tenant,
-            destination,
+            destination: id,
         };
         let plaintext = config.plaintext().map_err(|_| {
             PrepareError::Unavailable("the webhook config could not be written".to_owned())
@@ -214,22 +209,6 @@ impl WebhookSender {
             public,
             reveal,
         })
-    }
-
-    /// The config of `tenant`'s `destination` as the API and pages show it: the URL, the secret
-    /// masked, and when the replaced secret stops signing (`null` outside a rotation).
-    ///
-    /// # Errors
-    ///
-    /// [`ConfigUnreadable`] when the config does not open for this tenant and destination.
-    pub fn public_config_for(
-        &self,
-        tenant: TenantId,
-        destination: &StoredDestination,
-    ) -> Result<Value, ConfigUnreadable> {
-        self.open(tenant, destination)?
-            .public(self.clock.now())
-            .map_err(|_| ConfigUnreadable)
     }
 
     /// Checks `text` as a webhook URL: its form, then the egress policy.
@@ -322,29 +301,26 @@ impl Sender for WebhookSender {
 }
 
 impl DestinationKindOps for WebhookSender {
-    /// Changes an existing webhook through [`WebhookSender::prepare_for`]. Without `current`
-    /// there is no destination id to seal for: [`PrepareError::Unavailable`].
     fn prepare<'a>(
         &'a self,
         tenant: TenantId,
+        id: DestinationId,
         config: &'a Value,
         current: Option<&'a StoredDestination>,
     ) -> BoxFuture<'a, Result<PreparedConfig, PrepareError>> {
-        Box::pin(async move {
-            match current {
-                Some(current) => {
-                    self.prepare_for(tenant, current.id, config, Some(current))
-                        .await
-                }
-                None => Err(PrepareError::Unavailable(NO_ID_YET.to_owned())),
-            }
-        })
+        Box::pin(self.prepare_for(tenant, id, config, current))
     }
 
-    /// The config is sealed for its tenant, which this call does not name: always
-    /// [`ConfigUnreadable`]. [`WebhookSender::public_config_for`] takes the tenant.
-    fn public_config(&self, _destination: &StoredDestination) -> Result<Value, ConfigUnreadable> {
-        Err(ConfigUnreadable)
+    /// The URL's origin only, the secret masked, and when the replaced secret stops signing
+    /// (`null` outside a rotation).
+    fn public_config(
+        &self,
+        tenant: TenantId,
+        destination: &StoredDestination,
+    ) -> Result<Value, ConfigUnreadable> {
+        self.open(tenant, destination)?
+            .public(self.clock.now())
+            .map_err(|_| ConfigUnreadable)
     }
 
     fn verify<'a>(

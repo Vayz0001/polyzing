@@ -320,10 +320,13 @@ impl TryFrom<MentionLists> for AllowedMentions {
     }
 }
 
-/// A destination to create: kind, class, name, `auto_route`, config sealed by the caller with
+/// A destination to create: id, kind, class, name, `auto_route`, config sealed by the caller with
 /// `SecretCipher`, digest cadence, default format, quiet schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewDestination {
+    /// Its id, minted by the caller (`DestinationId::new(now)`), never taken from a request: the
+    /// config is sealed for it before the row exists.
+    pub id: DestinationId,
     /// What it sends with.
     pub kind: DestinationKind,
     /// Who reads it.
@@ -678,8 +681,10 @@ pub trait ListStore: Send + Sync {
 
 /// Destinations (A §7, §10.2).
 pub trait DestinationStore: Send + Sync {
-    /// Creates a destination with `config_generation` 1, checking `Limits::destinations` and
-    /// `Limits::destination_kinds` in the same transaction.
+    /// Creates the destination `destination.id` with `config_generation` 1, checking
+    /// `Limits::destinations` and `Limits::destination_kinds` in the same transaction, and returns
+    /// that id with the new revision. `StoreError::Conflict` when a destination of any tenant
+    /// already has the id; nothing is written then.
     fn create_destination(
         &self,
         tenant: TenantId,

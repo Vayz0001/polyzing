@@ -95,7 +95,12 @@ async fn settings_change_only_what_the_patch_names_and_refuse_foreign_rows() {
         .await
         .unwrap();
     let (theirs, _) = store
-        .create_destination(other, &hook, &limits, NOW)
+        .create_destination(
+            other,
+            &destination(DestinationKind::Webhook, "https://a.test"),
+            &limits,
+            NOW,
+        )
         .await
         .unwrap();
     let (night, _) = store

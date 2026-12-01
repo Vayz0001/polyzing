@@ -121,9 +121,17 @@ impl DestinationKindOps for FakeKind {
     fn prepare<'a>(
         &'a self,
         tenant: TenantId,
+        id: DestinationId,
         config: &'a Value,
         current: Option<&'a StoredDestination>,
     ) -> BoxFuture<'a, Result<PreparedConfig, PrepareError>> {
+        // As every kind does, a stored destination of another id is refused before anything else.
+        if current.is_some_and(|current| current.id != id) {
+            return Box::pin(ready(Err(PrepareError::Invalid(vec![ConfigProblem {
+                pointer: String::new(),
+                detail: "the stored destination is not the destination being prepared".to_owned(),
+            }]))));
+        }
         let current_seen = current.map(|current| (current.id, current.config_enc.clone()));
         let mut n = 0;
         self.calls.send_modify(|calls| {
@@ -160,7 +168,7 @@ impl DestinationKindOps for FakeKind {
         })
     }
 
-    fn public_config(&self, _: &StoredDestination) -> Result<Value, ConfigUnreadable> {
+    fn public_config(&self, _: TenantId, _: &StoredDestination) -> Result<Value, ConfigUnreadable> {
         Err(ConfigUnreadable)
     }
 
@@ -309,6 +317,7 @@ impl Harness {
         kind: DestinationKind,
     ) -> TestResult<StoredDestination> {
         let new = NewDestination {
+            id: DestinationId::new(NOW),
             kind,
             class: kind.default_class(),
             name: "Hooks".parse()?,

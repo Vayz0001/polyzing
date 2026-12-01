@@ -134,7 +134,7 @@ impl Harness {
         let id = DestinationId::new(self.clock.now());
         let prepared = self
             .webhooks
-            .prepare_for(self.tenant, id, &json!({ "url": url }), None)
+            .prepare(self.tenant, id, &json!({ "url": url }), None)
             .await
             .unwrap();
         let secret = prepared.reveal.as_ref().unwrap().expose_secret().to_owned();
@@ -150,9 +150,15 @@ impl Harness {
 
     /// Changes `destination`'s config through the kind's `prepare`.
     async fn change(&self, destination: &StoredDestination, config: Value) -> PreparedConfig {
-        DestinationKindOps::prepare(&self.webhooks, self.tenant, &config, Some(destination))
-            .await
-            .unwrap()
+        DestinationKindOps::prepare(
+            &self.webhooks,
+            self.tenant,
+            destination.id,
+            &config,
+            Some(destination),
+        )
+        .await
+        .unwrap()
     }
 
     /// Sends `row` to `destination` now, as an actor would.
@@ -699,7 +705,7 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
         let id = DestinationId::new(T0);
         let prepared = h
             .webhooks
-            .prepare_for(h.tenant, id, &json!({"url": url}), None)
+            .prepare(h.tenant, id, &json!({"url": url}), None)
             .await;
         assert_eq!(pointers(prepared), ["/url"], "{url}");
     }
@@ -707,7 +713,7 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
     for url in ["https://public.test/hook", "https://93.184.215.14/hook"] {
         let prepared = h
             .webhooks
-            .prepare_for(h.tenant, id, &json!({"url": url}), None)
+            .prepare(h.tenant, id, &json!({"url": url}), None)
             .await;
         let target = prepared.unwrap().target;
         assert!(
@@ -718,7 +724,7 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
     // A name that does not resolve now may later: not the config's fault.
     let unresolved = h
         .webhooks
-        .prepare_for(
+        .prepare(
             h.tenant,
             id,
             &json!({"url": "https://unknown.test/hook"}),
@@ -735,11 +741,11 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
     let allowing = sender(&h.master, &h.clock, &h.dns, &[LOOPBACK]);
     let fake_url = h.fake.url("/hook");
     let admitted = allowing
-        .prepare_for(h.tenant, id, &json!({"url": fake_url}), None)
+        .prepare(h.tenant, id, &json!({"url": fake_url}), None)
         .await;
     assert!(admitted.is_ok(), "{admitted:?}");
     let private = allowing
-        .prepare_for(h.tenant, id, &json!({"url": "https://10.0.0.1/hook"}), None)
+        .prepare(h.tenant, id, &json!({"url": "https://10.0.0.1/hook"}), None)
         .await;
     assert_eq!(pointers(private), ["/url"]);
 }
@@ -900,10 +906,7 @@ async fn a_rotation_signs_with_both_secrets_for_24_hours() {
     );
     h.fake.trust(&new).unwrap();
     assert_eq!(h.send(&destination, &row).await, SendOutcome::Sent(None));
-    let public = h
-        .webhooks
-        .public_config_for(h.tenant, &destination)
-        .unwrap();
+    let public = h.webhooks.public_config(h.tenant, &destination).unwrap();
     assert_eq!(public["previous_secret_expires_at"], Value::Null);
 }
 
@@ -924,6 +927,7 @@ async fn a_rotation_during_the_overlap_is_refused_and_one_after_it_replaces_its_
         let refused = DestinationKindOps::prepare(
             &h.webhooks,
             h.tenant,
+            destination.id,
             &json!({"rotate_secret": true}),
             Some(&destination),
         )
@@ -980,7 +984,7 @@ async fn a_stored_destination_of_another_id_is_refused_before_it_is_opened() {
     let config = json!({"rotate_secret": true});
     let mismatched = h
         .webhooks
-        .prepare_for(h.tenant, other, &config, Some(&destination))
+        .prepare(h.tenant, other, &config, Some(&destination))
         .await;
     assert_eq!(pointers(mismatched), [""]);
     // Refused before opening: a config that would not open gives the same answer.
@@ -990,12 +994,12 @@ async fn a_stored_destination_of_another_id_is_refused_before_it_is_opened() {
     };
     let refused = h
         .webhooks
-        .prepare_for(h.tenant, other, &config, Some(&unreadable))
+        .prepare(h.tenant, other, &config, Some(&unreadable))
         .await;
     assert_eq!(pointers(refused), [""]);
     let matched = h
         .webhooks
-        .prepare_for(h.tenant, destination.id, &config, Some(&destination))
+        .prepare(h.tenant, destination.id, &config, Some(&destination))
         .await;
     assert!(matched.is_ok(), "{matched:?}");
 }
@@ -1049,6 +1053,7 @@ async fn a_change_keeps_the_secrets_and_admits_a_new_url_again() {
     let private = DestinationKindOps::prepare(
         &h.webhooks,
         h.tenant,
+        destination.id,
         &json!({"url": "https://10.0.0.1/hook"}),
         Some(&destination),
     )
@@ -1087,13 +1092,13 @@ async fn configs_with_unknown_or_malformed_members_are_refused() {
     ];
     for (config, expected) in cases {
         let id = DestinationId::new(T0);
-        let prepared = h.webhooks.prepare_for(h.tenant, id, &config, None).await;
+        let prepared = h.webhooks.prepare(h.tenant, id, &config, None).await;
         assert_eq!(pointers(prepared), expected, "{config}");
     }
     // The refusal never echoes a secret it was given.
     let id = DestinationId::new(T0);
     let config = json!({"url": "https://user:hunter2@public.test/hook"});
-    let refused = h.webhooks.prepare_for(h.tenant, id, &config, None).await;
+    let refused = h.webhooks.prepare(h.tenant, id, &config, None).await;
     assert!(!format!("{refused:?}").contains("hunter2"), "{refused:?}");
 }
 
@@ -1102,19 +1107,19 @@ async fn a_config_sealed_for_another_row_does_not_open() {
     let h = harness(&[LOOPBACK]).await;
     let (first, _) = h.create_trusted().await;
     let (second, _) = h.create_trusted().await;
-    assert!(h.webhooks.public_config_for(h.tenant, &first).is_ok());
+    assert!(h.webhooks.public_config(h.tenant, &first).is_ok());
 
     let copied = StoredDestination {
         config_enc: first.config_enc.clone(),
         ..second.clone()
     };
     assert_eq!(
-        h.webhooks.public_config_for(h.tenant, &copied),
+        h.webhooks.public_config(h.tenant, &copied),
         Err(ConfigUnreadable)
     );
     let other_tenant = TenantId::new(T0);
     assert_eq!(
-        h.webhooks.public_config_for(other_tenant, &first),
+        h.webhooks.public_config(other_tenant, &first),
         Err(ConfigUnreadable)
     );
     let row = row_for(h.tenant, &copied);
@@ -1126,6 +1131,7 @@ async fn a_config_sealed_for_another_row_does_not_open() {
     let rotated = DestinationKindOps::prepare(
         &h.webhooks,
         h.tenant,
+        copied.id,
         &json!({"rotate_secret": true}),
         Some(&copied),
     )
@@ -1138,26 +1144,44 @@ async fn a_config_sealed_for_another_row_does_not_open() {
 }
 
 #[tokio::test]
-async fn the_kind_ops_need_a_destination_id_to_create_and_a_tenant_to_show() {
-    // DestinationKindOps::prepare gets no id for a new destination and public_config no tenant,
-    // and a sealed config is bound to both, so neither seals or opens anything here.
+async fn the_kind_ops_create_and_show_a_webhook_under_the_id_its_caller_minted() {
     let h = harness(&[LOOPBACK]).await;
-    let (destination, _) = h.create_trusted().await;
-    let created = DestinationKindOps::prepare(
-        &h.webhooks,
-        h.tenant,
-        &json!({"url": h.fake.url("/hook")}),
-        None,
-    )
-    .await;
-    assert!(
-        matches!(created, Err(PrepareError::Unavailable(_))),
-        "{created:?}"
-    );
+    let id = DestinationId::new(h.clock.now());
+    let url = h.fake.url("/hook");
+    let created =
+        DestinationKindOps::prepare(&h.webhooks, h.tenant, id, &json!({ "url": url }), None)
+            .await
+            .unwrap();
+    let secret = created.reveal.as_ref().unwrap().expose_secret().to_owned();
+    let destination = stored(id, &created);
+    let origin = url.trim_end_matches("/hook");
+    let public = DestinationKindOps::public_config(&h.webhooks, h.tenant, &destination).unwrap();
     assert_eq!(
-        DestinationKindOps::public_config(&h.webhooks, &destination),
+        public,
+        json!({
+            "url": format!("{origin}/\u{2026}"),
+            "secret": "whsec_********",
+            "previous_secret_expires_at": null,
+        })
+    );
+    assert_eq!(public, created.public);
+
+    // Sealed for that tenant and id: the new destination sends, signed with the revealed secret.
+    h.fake.trust(&secret).unwrap();
+    let row = row_for(h.tenant, &destination);
+    assert_eq!(h.send(&destination, &row).await, SendOutcome::Sent(None));
+    assert_eq!(h.fake.received()[0].verdict, Verdict::Verified);
+    // Another tenant's view of it does not open.
+    assert_eq!(
+        DestinationKindOps::public_config(&h.webhooks, TenantId::new(T0), &destination),
         Err(ConfigUnreadable)
     );
+    // A change names its destination's own id.
+    let other = DestinationId::new(h.clock.now());
+    let mismatched =
+        DestinationKindOps::prepare(&h.webhooks, h.tenant, other, &json!({}), Some(&destination))
+            .await;
+    assert_eq!(pointers(mismatched), [""]);
 }
 
 #[tokio::test]
@@ -1167,15 +1191,12 @@ async fn secrets_never_show_in_debug_output_or_the_public_config() {
     let url = h.fake.url("/hook");
     let prepared = h
         .webhooks
-        .prepare_for(h.tenant, id, &json!({"url": url}), None)
+        .prepare(h.tenant, id, &json!({"url": url}), None)
         .await
         .unwrap();
     let secret = prepared.reveal.as_ref().unwrap().expose_secret().to_owned();
     let destination = stored(id, &prepared);
-    let public = h
-        .webhooks
-        .public_config_for(h.tenant, &destination)
-        .unwrap();
+    let public = h.webhooks.public_config(h.tenant, &destination).unwrap();
     let origin = url.trim_end_matches("/hook");
     assert_eq!(
         public,
@@ -1217,7 +1238,7 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
     let prepare = move |url: String| async move {
         let config = json!({ "url": url });
         webhooks
-            .prepare_for(tenant, DestinationId::new(T0), &config, None)
+            .prepare(tenant, DestinationId::new(T0), &config, None)
             .await
             .unwrap()
     };
@@ -1228,14 +1249,12 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
     );
     let id = DestinationId::new(T0);
     let sealed_for = webhooks
-        .prepare_for(tenant, id, &json!({ "url": url(token) }), None)
+        .prepare(tenant, id, &json!({ "url": url(token) }), None)
         .await
         .unwrap();
     let destination = stored(id, &sealed_for);
     assert_eq!(
-        h.webhooks
-            .public_config_for(h.tenant, &destination)
-            .unwrap(),
+        h.webhooks.public_config(h.tenant, &destination).unwrap(),
         prepared.public
     );
     for shown in [
