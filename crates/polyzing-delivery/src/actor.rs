@@ -45,7 +45,7 @@ use std::time::Duration;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::destination::{DestinationKind, DestinationStatus};
 use polyzing_core::ids::{ConfigRevision, DeliveryId, DestinationId, Seq, TenantId};
-use polyzing_core::seams::{EngineControl, FactSink, StopSignal, StopTrigger, stop_signal};
+use polyzing_core::seams::{EngineControl, StopSignal, StopTrigger, stop_signal};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, FailDisposition,
@@ -96,9 +96,6 @@ pub struct ActorDeps<S> {
     /// The sender of each destination kind built in this process; a destination of another kind
     /// gets no actor, and its rows wait.
     pub senders: SenderRegistry,
-    /// The facts lane. Unused since delivery's system events became durable notices the engine
-    /// raises (U08d); kept so the app's wiring builds unchanged until it drops it.
-    pub facts: Arc<dyn FactSink>,
     /// The engine, asked to activate the tenant's rules after the store disables a destination.
     pub engine: Arc<dyn EngineControl>,
     /// What wakes idle actors.

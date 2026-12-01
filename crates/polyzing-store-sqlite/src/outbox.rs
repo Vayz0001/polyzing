@@ -411,25 +411,17 @@ fn join_window(
 }
 
 /// The columns `load_claimed` selects: the row, then [`TRANSITION_COLUMNS`] (null for a digest
-/// row), then the committed event's payload, when the row was last queued, and the failure streak
-/// of a webhook row's destination generation while that is the destination's current one.
+/// row), then the committed event's payload and when the row was last queued.
 fn claimed_columns() -> String {
     format!(
         "SELECT d.tenant_id, d.id, d.destination_id, d.destination_generation, d.render_spec,
              d.notify, d.attempts, d.created_at, d.lease_until, d.digest_id, d.transition_id,
              {TRANSITION_COLUMNS}, coalesce(e.payload_json, pe.payload_json),
-             coalesce(d.replayed_at, d.created_at), s.since, s.failures
+             coalesce(d.replayed_at, d.created_at)
          FROM deliveries d LEFT JOIN alert_transitions t ON t.id = d.transition_id
              LEFT JOIN alerts a ON a.id = t.alert_id
              LEFT JOIN events e ON e.id = t.event_id
-             LEFT JOIN public_events pe ON pe.id = t.event_id
-             LEFT JOIN destinations cfg ON cfg.tenant_id = d.tenant_id
-                 AND cfg.id = d.destination_id
-             LEFT JOIN delivery_failure_streaks s ON s.tenant_id = d.tenant_id
-                 AND s.destination_id = d.destination_id
-                 AND s.generation = d.destination_generation
-                 AND cfg.config_generation = d.destination_generation
-                 AND d.destination_kind = 'webhook'"
+             LEFT JOIN public_events pe ON pe.id = t.event_id"
     )
 }
 
@@ -444,7 +436,6 @@ struct Head {
     attempts: u32,
     created_at: UtcMillis,
     queued_at: UtcMillis,
-    failure_streak: Option<FailureStreak>,
     lease_until: UtcMillis,
     event: Option<serde_json::Value>,
     transition: Option<AlertTransition>,
@@ -463,7 +454,6 @@ impl Head {
             attempts: self.attempts,
             created_at: self.created_at,
             queued_at: self.queued_at,
-            failure_streak: self.failure_streak,
             lease_until: self.lease_until,
             event: self.event,
             content,
@@ -504,13 +494,6 @@ fn load_claimed(tx: &Transaction<'_>, ids: &[[u8; 16]]) -> rusqlite::Result<Vec<
                 })
                 .transpose()?,
             queued_at: col::millis(row, 22)?,
-            failure_streak: match (
-                col::opt_millis(row, 23)?,
-                col::opt_int::<u32>(row, 24)?.and_then(NonZeroU32::new),
-            ) {
-                (Some(since), Some(failures)) => Some(FailureStreak { since, failures }),
-                _ => None,
-            },
             transition,
             digest,
         })
