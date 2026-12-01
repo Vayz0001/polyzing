@@ -24,8 +24,8 @@ use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{EventOrigin, EventStore, NewEvent};
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, DeliveryError, DeliveryQueue, DeliveryStatus, DigestClose,
-    DisableCause, EXPIRY_REPORT_GATHER, FailDisposition, FailureStreak, LeaseOutcome, NoticeKind,
-    SkipReason, SystemNotice,
+    DisableCause, EXPIRY_REPORT_GATHER, FailDisposition, LeaseOutcome, NoticeKind, SkipReason,
+    SystemNotice,
 };
 use polyzing_store::rules::{DestinationPatch, DestinationStore, SealedConfig};
 use polyzing_store::tenancy::TenantStore;
@@ -581,25 +581,20 @@ async fn fire_to(
     commit_row(store, tenant, to, PUSH, at).await.1
 }
 
-/// Claims the destination's due rows at `now` under a fresh token: the token, and each row with
-/// the failure streak it carries.
+/// Claims the destination's due rows at `now` under a fresh token: the token and the row ids.
 #[cfg(test)]
-async fn claim_streaks(
+async fn claim_rows(
     store: &SqliteStore,
     tenant: TenantId,
     destination: DestinationId,
     now: UtcMillis,
-) -> (ClaimToken, Vec<(DeliveryId, Option<FailureStreak>)>) {
+) -> (ClaimToken, Vec<DeliveryId>) {
     let token = ClaimToken::new(now);
     let claimed = store
         .claim(tenant, destination, &token, now, LEASE, nth(8))
         .await
         .unwrap();
-    let seen = claimed
-        .into_iter()
-        .map(|row| (row.id, row.failure_streak))
-        .collect();
-    (token, seen)
+    (token, claimed.into_iter().map(|row| row.id).collect())
 }
 
 /// Asserts that a fenced write applied.
@@ -617,12 +612,14 @@ fn recorded(outcome: StoreResult<AttemptCommit>) {
 /// A row's final failure that only fails the row.
 const FINAL: FailDisposition = FailDisposition::Final;
 
-/// A streak that started at `since` with `failures` failed attempts.
-const fn streak(since: UtcMillis, failures: u32) -> Option<FailureStreak> {
-    Some(FailureStreak {
-        since,
-        failures: nth(failures),
-    })
+/// The stored streak of generation `generation` with `failures` failed attempts since `since`.
+fn stored(generation: i64, failures: i64, since: UtcMillis) -> Option<(i64, i64, Option<i64>)> {
+    Some((generation, failures, Some(since.as_millis())))
+}
+
+/// The stored streak of a destination whose last recorded outcome was a success.
+const fn reset(generation: i64) -> Option<(i64, i64, Option<i64>)> {
+    Some((generation, 0, None))
 }
 
 /// The stored streak row of the tenant's destination: generation, failures and start.
@@ -662,8 +659,9 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
     let to = (hook, DestinationKind::Webhook, 1);
 
     let r1 = fire_to(&store, tenant, to, at(0)).await;
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(0)).await;
-    assert_eq!(seen, vec![(r1, None)]);
+    let (token, seen) = claim_rows(&store, tenant, hook, at(0)).await;
+    assert_eq!(seen, vec![r1]);
+    assert_eq!(stored_streak(&store, tenant, hook).await, None);
     applied(store.mark_sent(tenant, r1, &token, at(1)).await);
     let busy = DeliveryError::Http(503);
     recorded(
@@ -671,8 +669,12 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
             .retry_at(tenant, r1, &token, at(10), &busy, at(2))
             .await,
     );
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(10)).await;
-    assert_eq!(seen, vec![(r1, streak(at(1), 1))]);
+    let (token, seen) = claim_rows(&store, tenant, hook, at(10)).await;
+    assert_eq!(seen, vec![r1]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 1, at(1))
+    );
 
     applied(store.mark_sent(tenant, r1, &token, at(11)).await);
     let limited = DeliveryError::Http(429);
@@ -681,10 +683,11 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
             .retry_at(tenant, r1, &token, at(20), &limited, at(12))
             .await,
     );
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(20)).await;
+    let (token, seen) = claim_rows(&store, tenant, hook, at(20)).await;
+    assert_eq!(seen, vec![r1]);
     assert_eq!(
-        seen,
-        vec![(r1, streak(at(1), 2))],
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 2, at(1)),
         "a 429 after mark_sent adds one failure"
     );
 
@@ -694,18 +697,24 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
             .retry_at(tenant, r1, &token, at(30), &busy, at(20))
             .await,
     );
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(30)).await;
+    let (token, seen) = claim_rows(&store, tenant, hook, at(30)).await;
+    assert_eq!(seen, vec![r1]);
     assert_eq!(
-        seen,
-        vec![(r1, streak(at(1), 2))],
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 2, at(1)),
         "an unsent retry after a reclaim"
     );
     let broken = DeliveryError::Http(500);
     recorded(store.fail(tenant, r1, &token, &broken, FINAL, at(31)).await);
 
     let r2 = fire_to(&store, tenant, to, at(40)).await;
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(40)).await;
-    assert_eq!(seen, vec![(r2, streak(at(1), 2))], "an unsent failure");
+    let (token, seen) = claim_rows(&store, tenant, hook, at(40)).await;
+    assert_eq!(seen, vec![r2]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 2, at(1)),
+        "an unsent failure"
+    );
     applied(store.mark_sent(tenant, r2, &token, at(41)).await);
     recorded(
         store
@@ -714,16 +723,22 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
     );
 
     let r3 = fire_to(&store, tenant, to, at(50)).await;
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(50)).await;
-    assert_eq!(seen, vec![(r3, streak(at(1), 2))], "a render failure");
+    let (token, seen) = claim_rows(&store, tenant, hook, at(50)).await;
+    assert_eq!(seen, vec![r3]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 2, at(1)),
+        "a render failure"
+    );
     applied(store.mark_sent(tenant, r3, &token, at(51)).await);
     recorded(store.fail(tenant, r3, &token, &broken, FINAL, at(52)).await);
 
     let after_fail = fire_to(&store, tenant, to, at(55)).await;
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(55)).await;
+    let (token, seen) = claim_rows(&store, tenant, hook, at(55)).await;
+    assert_eq!(seen, vec![after_fail]);
     assert_eq!(
-        seen,
-        vec![(after_fail, streak(at(1), 3))],
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 3, at(1)),
         "a sent failure adds one and keeps the start"
     );
     recorded(
@@ -733,14 +748,24 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
     );
 
     let r4 = fire_to(&store, tenant, to, at(60)).await;
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(60)).await;
-    assert_eq!(seen, vec![(r4, streak(at(1), 3))], "an unsent completion");
+    let (token, seen) = claim_rows(&store, tenant, hook, at(60)).await;
+    assert_eq!(seen, vec![r4]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        stored(1, 3, at(1)),
+        "an unsent completion"
+    );
     applied(store.mark_sent(tenant, r4, &token, at(61)).await);
     recorded(store.complete(tenant, r4, &token, None, at(62)).await);
 
     let r5 = fire_to(&store, tenant, to, at(70)).await;
-    let (_, seen) = claim_streaks(&store, tenant, hook, at(70)).await;
-    assert_eq!(seen, vec![(r5, None)], "a sent success resets the streak");
+    let (_, seen) = claim_rows(&store, tenant, hook, at(70)).await;
+    assert_eq!(seen, vec![r5]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        reset(1),
+        "a sent success resets the streak"
+    );
 
     let config = crate::u12_destinations::destination(DestinationKind::DiscordWebhook, "discord/1");
     let (discord, _) = store
@@ -754,7 +779,7 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
         at(80),
     )
     .await;
-    let (token, _) = claim_streaks(&store, tenant, discord, at(80)).await;
+    let (token, _) = claim_rows(&store, tenant, discord, at(80)).await;
     applied(store.mark_sent(tenant, q, &token, at(81)).await);
     let lost = DeliveryError::Network;
     recorded(
@@ -762,8 +787,13 @@ async fn a_failure_streak_counts_only_requests_sent_under_the_finalized_claim() 
             .retry_at(tenant, q, &token, at(90), &lost, at(82))
             .await,
     );
-    let (_, seen) = claim_streaks(&store, tenant, discord, at(90)).await;
-    assert_eq!(seen, vec![(q, None)], "a Discord row");
+    let (_, seen) = claim_rows(&store, tenant, discord, at(90)).await;
+    assert_eq!(seen, vec![q]);
+    assert_eq!(
+        stored_streak(&store, tenant, discord).await,
+        None,
+        "a Discord row"
+    );
 }
 
 /// The streak follows the destination's current `config_generation`: after an edit, a late outcome
@@ -776,7 +806,7 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
     let old = (hook, DestinationKind::Webhook, 1);
     let r1 = fire_to(&store, tenant, old, at(0)).await;
     let r2 = fire_to(&store, tenant, old, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
     applied(store.mark_sent(tenant, r1, &token, at(1)).await);
     let busy = DeliveryError::Http(503);
     recorded(
@@ -785,7 +815,7 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
             .await,
     );
     applied(store.mark_sent(tenant, r2, &token, at(2)).await);
-    let first = Some((1, 1, Some(at(1).as_millis())));
+    let first = stored(1, 1, at(1));
     assert_eq!(stored_streak(&store, tenant, hook).await, first);
 
     let edit = DestinationPatch {
@@ -809,14 +839,20 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
         first,
         "a late failure of generation 1"
     );
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(100)).await;
-    assert_eq!(seen, vec![(r1, None)], "a row of generation 1");
+    let (token, seen) = claim_rows(&store, tenant, hook, at(100)).await;
+    assert_eq!(seen, vec![r1]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        first,
+        "a row of generation 1"
+    );
     let changed = SkipReason::DestinationChanged { current: 2 };
     applied(store.skip(tenant, r1, &token, &changed, at(100)).await);
 
     let r3 = fire_to(&store, tenant, (hook, DestinationKind::Webhook, 2), at(110)).await;
-    let (token, seen) = claim_streaks(&store, tenant, hook, at(110)).await;
-    assert_eq!(seen, vec![(r3, None)]);
+    let (token, seen) = claim_rows(&store, tenant, hook, at(110)).await;
+    assert_eq!(seen, vec![r3]);
+    assert_eq!(stored_streak(&store, tenant, hook).await, first);
     applied(store.mark_sent(tenant, r3, &token, at(111)).await);
     let late = DeliveryError::Timeout;
     recorded(
@@ -824,8 +860,13 @@ async fn a_late_outcome_of_an_edited_destination_leaves_the_streak_alone() {
             .retry_at(tenant, r3, &token, at(120), &late, at(112))
             .await,
     );
-    let (_, seen) = claim_streaks(&store, tenant, hook, at(120)).await;
-    assert_eq!(seen, vec![(r3, streak(at(111), 1))], "generation 2");
+    let (_, seen) = claim_rows(&store, tenant, hook, at(120)).await;
+    assert_eq!(seen, vec![r3]);
+    assert_eq!(
+        stored_streak(&store, tenant, hook).await,
+        stored(2, 1, at(111)),
+        "generation 2"
+    );
 
     store
         .delete_destination(tenant, hook, at(130))
@@ -876,7 +917,7 @@ async fn a_streak_spans_its_failed_sends_in_any_recorded_order() {
     let early = fire_to(&store, tenant, to, at(0)).await;
     let late = fire_to(&store, tenant, to, at(0)).await;
     let accepted = fire_to(&store, tenant, to, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
     applied(store.mark_sent(tenant, early, &token, at(1)).await);
     applied(store.mark_sent(tenant, late, &token, at(5)).await);
     applied(store.mark_sent(tenant, accepted, &token, at(6)).await);
@@ -953,7 +994,7 @@ async fn a_disable_notice_lands_with_its_disable_or_not_at_all() {
     let hook = webhook(&store, tenant).await;
     let to = (hook, DestinationKind::Webhook, 1);
     let (alert, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
     applied(store.mark_sent(tenant, row, &token, at(1)).await);
     let revision = store.config_revision(tenant).await.unwrap();
     let refused = DeliveryError::Http(403);
@@ -1003,7 +1044,7 @@ async fn an_expiry_counts_into_its_report_or_not_at_all() {
     let hook = webhook(&store, tenant).await;
     let to = (hook, DestinationKind::Webhook, 1);
     let (alert, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
 
     raw(&store, REFUSE_NOTICES).await;
     let expired = store.expire(tenant, row, &token, DELAY, at(5)).await;
@@ -1067,7 +1108,7 @@ async fn a_notice_retires_with_its_event_or_not_at_all() {
     let hook = webhook(&store, tenant).await;
     let to = (hook, DestinationKind::Webhook, 1);
     let (_, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
     applied(store.expire(tenant, row, &token, DELAY, at(5)).await);
     let due_at = at(5).saturating_add(EXPIRY_REPORT_GATHER);
     let due = notices(&store, tenant, due_at).await;
@@ -1136,12 +1177,12 @@ async fn raised_notices_leave_no_row_but_the_one_that_times_the_next_report() {
         at(0),
     )
     .await;
-    let (token, _) = claim_streaks(&store, tenant, live, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, live, at(0)).await;
     applied(store.expire(tenant, expiring, &token, DELAY, at(5)).await);
     let to = (gone, DestinationKind::Webhook, 1);
     let (_, expiring) = commit_row(&store, tenant, to, PUSH, at(0)).await;
     let (_, refused) = commit_row(&store, tenant, to, PUSH, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, gone, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, gone, at(0)).await;
     applied(store.expire(tenant, expiring, &token, DELAY, at(5)).await);
     applied(store.mark_sent(tenant, refused, &token, at(5)).await);
     let disabled = store
@@ -1188,7 +1229,7 @@ async fn a_disable_lands_with_its_outcome_and_revision_or_not_at_all() {
     let hook = webhook(&store, tenant).await;
     let to = (hook, DestinationKind::Webhook, 1);
     let (alert, row) = commit_row(&store, tenant, to, PUSH, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
     applied(store.mark_sent(tenant, row, &token, at(1)).await);
     let revision = store.config_revision(tenant).await.unwrap();
     let refused = DeliveryError::Http(404);
@@ -1270,7 +1311,7 @@ async fn a_stale_batch_after_a_destination_deletion_queues_nothing() {
     let digest = digested(window, DigestCause::Route);
     let early = commit_row(&store, tenant, to, digest, at(0)).await;
     let changed = commit_row(&store, tenant, to, PUSH, at(0)).await;
-    let (token, _) = claim_streaks(&store, tenant, hook, at(0)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(0)).await;
     let edited = SkipReason::DestinationChanged {
         current: GENERATION + 1,
     };
@@ -1355,7 +1396,7 @@ async fn a_digest_close_spanning_a_destination_deletion_sends_nothing() {
         .await
         .unwrap()
         .unwrap();
-    let (token, _) = claim_streaks(&store, tenant, hook, at(100)).await;
+    let (token, _) = claim_rows(&store, tenant, hook, at(100)).await;
     applied(store.mark_sent(tenant, sent_row, &token, at(101)).await);
     recorded(
         store
@@ -1442,8 +1483,8 @@ async fn deleting_a_destination_leaves_another_tenants_rows_alone() {
     store.delete_destination(tenant, hook, at(1)).await.unwrap();
 
     assert_eq!(store.next_due(other, hook).await.unwrap(), Some(at(0)));
-    let (_, seen) = claim_streaks(&store, other, hook, at(0)).await;
-    assert_eq!(seen, vec![(theirs, None)]);
+    let (_, seen) = claim_rows(&store, other, hook, at(0)).await;
+    assert_eq!(seen, vec![theirs]);
     let kept = DeliveryStatus::Digested {
         digest: window.id,
         cause: DigestCause::Route,

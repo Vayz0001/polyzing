@@ -117,8 +117,8 @@ impl ClaimToken {
 
 /// A leased row with everything needed to render and send it the same way on every retry: the
 /// transition's `facts_json`, the rule version, `render_spec`, `destination_generation`,
-/// attempts, transition kind and, for a digest row, its members; and what the actor's expiry and
-/// disable rules read: when the row was last queued and its destination's failure streak.
+/// attempts, transition kind and, for a digest row, its members; and what the actor's expiry
+/// rule reads: when the row was last queued.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedDelivery {
     /// The tenant.
@@ -143,12 +143,6 @@ pub struct ClaimedDelivery {
     /// (`requeue_skipped`). `max_delivery_delay` counts from here, so a replayed row is sent,
     /// not expired at once (A §7.3).
     pub queued_at: UtcMillis,
-    /// The destination's failure streak when the row was claimed, for a webhook row whose
-    /// `destination_generation` is still the destination's current `config_generation`: `None`
-    /// when the latest attempt outcome recorded at that generation was a success, or none was
-    /// recorded, and always for a row of an older generation or another kind. What the store's
-    /// disable rule counts, as of the claim; the store applies the rule itself (A §7.3).
-    pub failure_streak: Option<FailureStreak>,
     /// When this lease ends.
     pub lease_until: UtcMillis,
     /// The `polyzing.event/v1` payload of the event the transition reflects, exactly as

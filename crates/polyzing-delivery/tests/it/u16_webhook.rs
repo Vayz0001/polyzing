@@ -280,7 +280,6 @@ fn row_of(
         attempts: 0,
         created_at: T0,
         queued_at: T0,
-        failure_streak: None,
         lease_until: T0.saturating_add(Duration::from_secs(60)),
         event,
         content: DeliveryContent::Transition(transition),

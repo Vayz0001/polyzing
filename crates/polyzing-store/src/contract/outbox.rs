@@ -30,8 +30,8 @@ use crate::error::{StoreError, StoreResult};
 use crate::events::{EventOrigin, NewEvent};
 use crate::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue,
-    DeliveryStatus, DigestClose, DisableCause, FailDisposition, FailureStreak, LeaseOutcome,
-    NoticeKind, SkipReason, SystemNotice,
+    DeliveryStatus, DigestClose, DisableCause, FailDisposition, LeaseOutcome, NoticeKind,
+    SkipReason, SystemNotice,
 };
 use crate::rules::{
     AllowedMentions, DestinationPatch, DestinationStatusChange, DestinationStore, NewDestination,
@@ -225,43 +225,6 @@ async fn fail_repeatedly<S: BatchCommitter + DeliveryQueue>(
         lease_outcome(suite, "a counted failure", AttemptCommit::Applied, recorded)?;
     }
     Ok(())
-}
-
-/// The failure streak a claim of `target` at `now` hands out with `row`, which it must claim.
-async fn streak_of<S: DeliveryQueue>(
-    suite: &Suite,
-    store: &S,
-    target: &Target,
-    row: DeliveryId,
-    now: UtcMillis,
-) -> Result<Option<FailureStreak>, ContractFailure> {
-    let token = ClaimToken::new(now);
-    let claimed = suite.ok(
-        "claim",
-        store
-            .claim(
-                target.tenant,
-                target.destination,
-                &token,
-                now,
-                LEASE,
-                nth(10),
-            )
-            .await,
-    )?;
-    let found = claimed.iter().find(|claimed| claimed.id == row);
-    let found =
-        found.ok_or_else(|| suite.failure("the row claimed", format_args!("{claimed:?}")))?;
-    let streak = found.failure_streak;
-    for claimed in &claimed {
-        lease_outcome(
-            suite,
-            "renew",
-            LeaseOutcome::Applied,
-            store.renew(target.tenant, claimed.id, &token, now).await,
-        )?;
-    }
-    Ok(streak)
 }
 
 /// One alert on a fresh fact, fired with one delivery row.
@@ -2740,27 +2703,44 @@ where
         &revision,
         &suite.ok("config_revision", store.config_revision(a).await)?,
     )?;
-    suite.eq(
-        "the new streak",
-        &None,
-        &streak_of(&suite, &store, &tv, failed_before.delivery, later).await?,
-    )?;
     let token = send_all(&suite, &store, &tv, &[failed_before.delivery], later).await?;
     lease_outcome(
         &suite,
         "a failure authorized after the re-enable",
         AttemptCommit::Applied,
         store
-            .retry_at(a, failed_before.delivery, &token, later, &busy, later)
+            .fail(
+                a,
+                failed_before.delivery,
+                &token,
+                &busy,
+                FailDisposition::Final,
+                later,
+            )
+            .await,
+    )?;
+    // The streak is observed through the disable rule: it holds exactly one failure now, so 18
+    // more leave the destination on and the 20th disables it a day after the streak began.
+    let after = later.saturating_add(day);
+    fail_repeatedly(&suite, &store, &tv, 18, after).await?;
+    suite.eq(
+        "still on at the 19th failure of the new streak",
+        &Some((DestinationStatus::Active, GENERATION)),
+        &standing(&suite, &store, &tv).await?,
+    )?;
+    let last = after.saturating_add(Duration::from_secs(60));
+    let twentieth = fire(&suite, &store, &tv, PUSH, last, last).await?.delivery;
+    let token = send_all(&suite, &store, &tv, &[twentieth], last).await?;
+    let disabled = suite.ok(
+        "fail",
+        store
+            .fail(a, twentieth, &token, &busy, FailDisposition::Final, last)
             .await,
     )?;
     suite.eq(
-        "counts toward the new streak",
-        &Some(FailureStreak {
-            since: later,
-            failures: nth(1),
-        }),
-        &streak_of(&suite, &store, &tv, failed_before.delivery, later).await?,
+        "the twentieth failure of the new streak disables",
+        &true,
+        &matches!(disabled, AttemptCommit::Disabled { cause, .. } if cause.failures == NonZeroU32::new(20)),
     )?;
 
     suite.case("a replay pins the destination's current generation, and only while it is on");

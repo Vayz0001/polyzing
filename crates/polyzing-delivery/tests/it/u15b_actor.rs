@@ -14,7 +14,7 @@ use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::{
     AlertTransition, TransitionKind, alert_id, delivery_id, transition_id,
 };
-use polyzing_core::event::envelope::{Envelope, Finality};
+use polyzing_core::event::envelope::Finality;
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::ids::{
     AlertId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion,
@@ -28,8 +28,7 @@ use polyzing_core::rules::policy::{
     DigestCause, DigestWindow, Notify, RouteDecision, RouteOutcome,
 };
 use polyzing_core::seams::{
-    Activation, EngineControl, EngineStopped, EngineUnavailable, FactSink, FactsItem, RuleTest,
-    StopTrigger, stop_signal,
+    Activation, EngineControl, EngineUnavailable, RuleTest, StopTrigger, stop_signal,
 };
 use polyzing_core::severity::Severity;
 use polyzing_delivery::actor::{ActorDeps, DeliveryFatal, LEASE, Wakes, run_actors};
@@ -184,26 +183,6 @@ impl Sender for FakeSender {
                 Some(Answer::Panic) => std::iter::empty().next().expect("a sender bug"),
             }
         })
-    }
-}
-
-/// The facts lane: records the system events delivery raises.
-struct FakeFacts {
-    raised: watch::Sender<Vec<Envelope>>,
-}
-
-impl FactSink for FakeFacts {
-    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        let FactsItem::Fact(envelope) = item;
-        self.raised.send_modify(|raised| raised.push(envelope));
-        Box::pin(ready(Ok(())))
-    }
-}
-
-#[cfg(test)]
-impl FakeFacts {
-    fn raised(&self) -> Vec<Envelope> {
-        self.raised.borrow().clone()
     }
 }
 
@@ -705,7 +684,6 @@ struct Harness {
     clock: ManualClock,
     tenant: TenantId,
     sender: Arc<FakeSender>,
-    facts: Arc<FakeFacts>,
     engine: Arc<FakeEngine>,
     running: Option<(StopTrigger, JoinHandle<Result<(), DeliveryFatal>>)>,
     _dir: TempDir,
@@ -726,9 +704,6 @@ impl Harness {
             clock,
             tenant,
             sender: FakeSender::new(),
-            facts: Arc::new(FakeFacts {
-                raised: watch::Sender::new(Vec::new()),
-            }),
             engine: Arc::new(FakeEngine::default()),
             running: None,
             _dir: dir,
@@ -762,7 +737,6 @@ impl Harness {
             store,
             clock: Arc::new(self.clock.clone()),
             senders,
-            facts: self.facts.clone(),
             engine: self.engine.clone(),
             wakes: Wakes {
                 commits: self.store.writer().high_water(),
@@ -778,13 +752,7 @@ impl Harness {
     async fn stop(&mut self) -> Result<(), DeliveryFatal> {
         let (trigger, task) = self.running.take().unwrap();
         trigger.stop();
-        let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
-        assert_eq!(
-            self.facts.raised(),
-            Vec::new(),
-            "delivery raised an event itself"
-        );
-        ended
+        tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap()
     }
 
     /// The tenant's system notices not raised yet, in due order: what delivery committed for the
@@ -1705,7 +1673,6 @@ async fn a_refusal_of_an_old_url_does_not_disable_the_new_one() {
         .await;
     assert_eq!(record.status, DeliveryStatus::Sent);
     assert_eq!(h.stored(discord.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
     h.stop().await.unwrap();
 }
 
@@ -1987,7 +1954,6 @@ async fn failures_of_an_old_url_do_not_count_against_a_new_one() {
         .await;
     assert_eq!(record.status, DeliveryStatus::Sent);
     assert_eq!(h.stored(hook.id).await.status, DestinationStatus::Active);
-    assert!(h.facts.raised().is_empty());
     for _ in 0..3 {
         gate.notify_one();
     }

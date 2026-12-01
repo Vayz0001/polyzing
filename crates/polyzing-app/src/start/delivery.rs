@@ -26,7 +26,6 @@ pub async fn start(ctx: &StartCtx, senders: SenderRegistry) -> Result<Component,
         store: ctx.store.clone(),
         clock: Arc::clone(&ctx.clock),
         senders,
-        facts: Arc::new(ctx.engine.clone()),
         engine: Arc::new(ctx.engine.clone()),
         wakes: Wakes {
             commits: ctx.store.writer().high_water(),
