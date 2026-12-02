@@ -238,7 +238,9 @@ impl Engine {
         loop {
             let mut items = Vec::new();
             drain(&mut core, &mut control, &mut edges, &mut facts, &mut items).await;
-            if items.is_empty() {
+            // A cursor or finality step taken alone still commits, so a graceful stop keeps
+            // the last progress a source reported.
+            if items.is_empty() && core.lane_writes() == 0 {
                 break;
             }
             core.run_batch(items).await?;
@@ -272,7 +274,8 @@ async fn until(wake: Option<Sleep>) {
 }
 
 /// Takes queued items without waiting, control first, then edges, then facts, until the batch
-/// holds [`BATCH_EVENTS`] events or every lane is empty.
+/// holds [`BATCH_EVENTS`] events or every lane is empty. A finality step or a cursor advance held
+/// for the batch counts as one event.
 async fn drain<S: EngineStore>(
     core: &mut Core<S>,
     control: &mut mpsc::Receiver<Request>,
@@ -280,7 +283,7 @@ async fn drain<S: EngineStore>(
     facts: &mut mpsc::Receiver<FactsItem>,
     items: &mut Vec<Item>,
 ) {
-    let mut events: usize = items.iter().map(Item::events).sum();
+    let mut events = items.iter().map(Item::events).sum::<usize>() + core.lane_writes();
     while events < BATCH_EVENTS {
         let next = match control.try_recv() {
             Ok(request) => Taken::Request(request),
@@ -292,9 +295,10 @@ async fn drain<S: EngineStore>(
                 },
             },
         };
-        let taken = items.len();
+        let (taken, held) = (items.len(), core.lane_writes());
         core.take(next, items).await;
-        events += items.iter().skip(taken).map(Item::events).sum::<usize>();
+        events += items.iter().skip(taken).map(Item::events).sum::<usize>()
+            + core.lane_writes().saturating_sub(held);
     }
 }
 

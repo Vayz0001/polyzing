@@ -333,11 +333,16 @@ impl<S: EngineStore> Core<S> {
                 FactsItem::Fact(envelope) => items.push(Item::Fact(envelope)),
                 FactsItem::Finality(commit) => self.lane_writes.push(BatchItem::FinalityCommit {
                     through_block: commit.through_block,
-                    positions: commit.positions,
+                    positions: commit.positions.into(),
                 }),
                 FactsItem::Cursor(cursor) => self.lane_writes.push(BatchItem::SourceCursor(cursor)),
             },
         }
+    }
+
+    /// The finality steps and cursor advances held for the next batch.
+    pub(crate) fn lane_writes(&self) -> usize {
+        self.lane_writes.len()
     }
 
     /// Plans and commits `items` as one batch, with the lane writes taken since the last one at
@@ -1479,8 +1484,14 @@ fn after_latest_trips(
 mod tests {
     use polyzing_core::entitlements::ConfigEntitlements;
     use polyzing_core::event::kinds::MarketStageKind;
-    use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId};
-    use polyzing_core::seams::{ChainBlock, FinalityCommit, GammaOrder, SourceCursor, TradeFeed};
+    use polyzing_core::ids::{
+        BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, Wallet,
+    };
+    use polyzing_core::money::{Shares, Usdc};
+    use polyzing_core::seams::{
+        ChainBlock, FinalityCommit, FinalizedPosition, GammaOrder, PositionState, SourceCursor,
+        TradeFeed,
+    };
     use polyzing_store_sqlite::store::SqliteStore;
     use polyzing_testkit::clock::ManualClock;
     use polyzing_testkit::tempdir::TempDir;
@@ -1504,21 +1515,34 @@ mod tests {
         (core, watched)
     }
 
+    /// A finality step through `block` that finalizes one position of 12 shares.
     fn finality(block: u64) -> FinalityCommit {
+        let wallet: Wallet = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
         FinalityCommit {
             through_block: ChainBlock {
                 number: BlockNumber::new(block),
                 hash: BlockHash::from_bytes([7; 32]),
                 time: at(1_764_503_990),
             },
-            positions: Vec::new(),
+            positions: vec![FinalizedPosition {
+                wallet,
+                token: TokenId::from_be_bytes([9; 32]),
+                protocol: ProtocolVersion::CtfV1,
+                size: Shares::from_micros(12_000_000).unwrap(),
+                cost_basis: Usdc::from_micros(6_000_000).unwrap(),
+                baseline_block: BlockNumber::new(block - 5),
+                applied_through: BlockNumber::new(block),
+                state: PositionState::Known,
+            }],
         }
     }
 
     fn committed(step: &FinalityCommit) -> BatchItem {
         BatchItem::FinalityCommit {
             through_block: step.through_block,
-            positions: step.positions.clone(),
+            positions: step.positions.clone().into(),
         }
     }
 

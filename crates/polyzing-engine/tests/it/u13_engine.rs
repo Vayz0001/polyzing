@@ -22,8 +22,10 @@ use polyzing_core::ids::{
     AlertId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion,
     SourceId, TenantId, TokenId, TxHash,
 };
-use polyzing_core::ids::{BlockNumber, MuteId, Seq, StateGeneration, Wallet};
-use polyzing_core::money::Usdc;
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, MuteId, ProtocolVersion, Seq, StateGeneration, Wallet,
+};
+use polyzing_core::money::{Shares, Usdc};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::catalog::{TriggerKind, example_envelope};
@@ -31,8 +33,9 @@ use polyzing_core::rules::firing::{FLOOD_LIMIT, Suppression};
 use polyzing_core::rules::interest::SourcePart;
 use polyzing_core::rules::policy::DigestCause;
 use polyzing_core::seams::{
-    Activation, EdgeSink, EngineControl, EngineUnavailable, FactSink, FactsItem, IngestBatch,
-    IngestEvent, IngestSink, Lane, RuleTest, StopTrigger, stop_signal,
+    Activation, ChainBlock, EdgeSink, EngineControl, EngineUnavailable, FactSink, FactsItem,
+    FinalityCommit, FinalizedPosition, IngestBatch, IngestEvent, IngestSink, Lane, PositionState,
+    RuleTest, SourceCursor, StopTrigger, TradeFeed, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_engine::engine::{Engine, EngineDeps, EngineError, EngineHandle, EngineStore};
@@ -2081,6 +2084,112 @@ async fn stopping_commits_what_the_lanes_hold_then_refuses_new_work() {
     assert!(handle.ready().await.is_err());
 }
 
+/// A finality step through `block` that finalizes one position of 12 shares.
+#[cfg(test)]
+fn finality_step(block: u64) -> FinalityCommit {
+    FinalityCommit {
+        through_block: ChainBlock {
+            number: BlockNumber::new(block),
+            hash: BlockHash::from_bytes([7; 32]),
+            time: START,
+        },
+        positions: vec![FinalizedPosition {
+            wallet: "0x1111111111111111111111111111111111111111"
+                .parse()
+                .unwrap(),
+            token: TokenId::from_be_bytes([9; 32]),
+            protocol: ProtocolVersion::CtfV1,
+            size: Shares::from_micros(12_000_000).unwrap(),
+            cost_basis: Usdc::from_micros(6_000_000).unwrap(),
+            baseline_block: BlockNumber::new(block - 5),
+            applied_through: BlockNumber::new(block),
+            state: PositionState::Known,
+        }],
+    }
+}
+
+/// `count` distinct taker-feed cursor advances, in sending order.
+#[cfg(test)]
+fn cursor_advances(count: i64) -> Vec<SourceCursor> {
+    (0..count)
+        .map(|n| SourceCursor::ReconciledThrough {
+            feed: TradeFeed::Taker,
+            through: START.saturating_add(Duration::from_millis(n.unsigned_abs())),
+        })
+        .collect()
+}
+
+/// Runs `engine` on `store` with its stop already asked for, so it takes nothing in its loop and
+/// only the shutdown drain commits what the lanes hold.
+#[cfg(test)]
+async fn run_stopped(world: &World, engine: Engine, store: Faulty) {
+    let (stop, signal) = stop_signal();
+    stop.stop();
+    let deps = EngineDeps {
+        store,
+        clock: Arc::new(world.clock.clone()),
+        entitlements: Arc::new(ConfigEntitlements::default()),
+        stop: signal,
+    };
+    timeout(PATIENCE, engine.run(deps)).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_lone_finality_step_commits_once_with_its_positions() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let running = world.start_on(faulty.clone());
+    let step = finality_step(10);
+    running
+        .handle
+        .send(FactsItem::Finality(step.clone()))
+        .await
+        .unwrap();
+    // No fact goes with it, and it still commits.
+    faulty.called("lane_writes", 1).await;
+    // The next batch, a fact alone, does not carry it again.
+    world.flush(&running.handle).await;
+    let expected = BatchItem::FinalityCommit {
+        through_block: step.through_block,
+        positions: step.positions.into(),
+    };
+    assert_eq!(faulty.lane_writes(), [vec![expected]]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_stop_commits_the_lane_writes_the_lanes_hold_without_a_fact() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let (engine, handle) = Engine::new();
+    let cursors = cursor_advances(3);
+    for cursor in &cursors {
+        handle.send(FactsItem::Cursor(*cursor)).await.unwrap();
+    }
+    run_stopped(&world, engine, faulty.clone()).await;
+    let committed: Vec<BatchItem> = cursors.into_iter().map(BatchItem::SourceCursor).collect();
+    assert_eq!(faulty.lane_writes(), [committed]);
+}
+
+#[tokio::test]
+async fn more_lane_writes_than_one_batch_takes_commit_in_order_across_batches() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let (engine, handle) = Engine::new();
+    // A batch takes at most 256 events (A §6.7), and a lane write counts as one.
+    let cursors = cursor_advances(300);
+    for cursor in &cursors {
+        handle.send(FactsItem::Cursor(*cursor)).await.unwrap();
+    }
+    run_stopped(&world, engine, faulty.clone()).await;
+    let commits = faulty.lane_writes();
+    assert!(commits.len() >= 2, "{} commits", commits.len());
+    assert!(commits.iter().all(|commit| commit.len() <= 256));
+    let committed: Vec<BatchItem> = commits.into_iter().flatten().collect();
+    let sent: Vec<BatchItem> = cursors.into_iter().map(BatchItem::SourceCursor).collect();
+    assert_eq!(committed, sent);
+}
+
 /// What the next commits answer instead of committing, in order.
 #[derive(Debug)]
 enum Fault {
@@ -2103,6 +2212,10 @@ struct Faults {
     called: tokio::sync::Notify,
     /// The events each commit carried, in commit order, for commits that carried any.
     events_per_commit: Mutex<Vec<usize>>,
+    /// The finality steps and source cursors each commit carried, in commit order, for commits
+    /// that carried any. They are recorded and not written: the chain cursor, position and
+    /// source cursor writes are later units' stubs.
+    lane_writes: Mutex<Vec<Vec<BatchItem>>>,
     /// When set, `open_signal_alerts` waits for it before it reads.
     open_signals: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
@@ -2170,6 +2283,11 @@ impl Faulty {
         self.faults.events_per_commit.lock().unwrap().clone()
     }
 
+    /// The lane writes each commit so far carried, leaving out commits without any.
+    fn lane_writes(&self) -> Vec<Vec<BatchItem>> {
+        self.faults.lane_writes.lock().unwrap().clone()
+    }
+
     /// Holds the next `open_signal_alerts` (the restart clear's read) until the returned gate is
     /// notified.
     fn hold_open_signals(&self) -> Arc<tokio::sync::Notify> {
@@ -2219,7 +2337,19 @@ impl BatchCommitter for Faulty {
         if events > 0 {
             self.faults.events_per_commit.lock().unwrap().push(events);
         }
-        self.inner.commit_batch(batch).await
+        let Batch { items, lane } = batch;
+        let (lane_writes, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
+            matches!(
+                item,
+                BatchItem::FinalityCommit { .. } | BatchItem::SourceCursor(_)
+            )
+        });
+        let committed = self.inner.commit_batch(Batch { items, lane }).await?;
+        if !lane_writes.is_empty() {
+            self.faults.lane_writes.lock().unwrap().push(lane_writes);
+            self.count("lane_writes");
+        }
+        Ok(committed)
     }
 }
 
