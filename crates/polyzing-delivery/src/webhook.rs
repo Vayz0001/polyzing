@@ -13,8 +13,8 @@
 //! signing secret, and any unexpired prior secret.
 //!
 //! A URL can hold the receiver's own credential in its path or query, so the URL appears only in
-//! the sealed config. The `target` hashes the URL and preset. Changing either skips queued rows
-//! (A §7.1); a rotation keeps them sendable. The public config shows only the URL's origin,
+//! the sealed config. The `target` hashes the URL alone; only changing it skips queued rows
+//! (A §7.1). The public config shows only the URL's origin,
 //! marking where a path or query was, the preset if noncanonical, a masked secret, and when
 //! the replaced secret stops signing.
 //!
@@ -30,8 +30,8 @@
 //! included), a timeout, a network error or an egress refusal is a retry, and the actor's
 //! schedule, expiry and disable rule decide what follows (A §7.3). Only a 429's `Retry-After` is
 //! passed on, as a 429 uses none of a row's tries; any other failure keeps to the schedule. A
-//! `Retry-After` date counts from when the answer came. A row that cannot be rendered, or a
-//! config that cannot be opened, is `failed(render)`.
+//! `Retry-After` date counts from when the answer came. A failed rule-version lookup retries.
+//! A missing version, render error, or unreadable config fails as `failed(render)`.
 //!
 //! **Verify.** `verify` sends a signed ping in the destination's format with a fresh `webhook-id`.
 
@@ -223,7 +223,7 @@ impl WebhookSender {
         })?;
         Ok(PreparedConfig {
             sealed: sealed.as_bytes().to_vec(),
-            target: target(&config.url, config.body),
+            target: target(&config.url),
             public,
             reveal,
         })
@@ -303,6 +303,13 @@ impl Sender for WebhookSender {
             };
             let body = match rendered {
                 Ok(body) => body,
+                Err(BodyError::Store(error)) => {
+                    tracing::warn!(%error, %destination, %delivery, "a webhook delivery's rule version cannot be read now");
+                    return SendOutcome::Retry {
+                        after: None,
+                        error: DeliveryError::Network,
+                    };
+                }
                 Err(error) => {
                     tracing::error!(
                         %error,
@@ -552,14 +559,9 @@ fn rotation_in_progress(until: UtcMillis) -> PrepareError {
     }
 }
 
-/// Fence a preset change just like a URL change: a queued delivery id must not send new bytes.
-/// Keep the legacy target for canonical webhooks so upgrading does not skip their queued rows.
-fn target(url: &Url, preset: WebhookBody) -> String {
-    let value = match preset {
-        WebhookBody::Canonical => Value::from(url.as_str()),
-        WebhookBody::Human(_) => serde_json::json!([url.as_str(), preset]),
-    };
-    ContentHash::of_json(&value).to_string()
+/// Hash only the URL so preset and secret edits leave queued work at the same generation.
+fn target(url: &Url) -> String {
+    ContentHash::of_json(&Value::from(url.as_str())).to_string()
 }
 
 fn problem(pointer: &str, detail: impl Into<String>) -> ConfigProblem {
@@ -713,5 +715,85 @@ impl WebhookConfig {
             request = request.header(name.clone(), value.clone());
         }
         Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use polyzing_core::crypto::standard_webhooks::SignedHeaders;
+    use polyzing_testkit::clock::ManualClock;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::webhook_bodies::HumanBody;
+
+    #[tokio::test]
+    async fn signed_ntfy_request_carries_notification_headers_and_verifies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ntfy", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let now = UtcMillis::from_millis(2_000);
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(now));
+        let policy = EgressPolicy::new(vec!["127.0.0.1/32".parse().unwrap()], Arc::clone(&clock));
+        let client = HttpClient::new(ClientKind::Egress(policy), clock).unwrap();
+        let config = WebhookConfig {
+            url,
+            body: WebhookBody::Human(HumanBody::Ntfy),
+            secret: WebhookSecret::generate().unwrap(),
+            previous: None,
+        };
+        let id = WebhookId::parse("ntfy-test").unwrap();
+        let notify = HumanBody::Ntfy
+            .message(
+                "Build failed".to_owned(),
+                "Build status",
+                Severity::Error,
+                Notify::Silent,
+            )
+            .unwrap();
+        let request = config.signed(&id, now, notify).unwrap();
+        let receive = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            let mut headers = HashMap::new();
+            while socket.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                line.clear();
+            }
+            let mut bytes = [0; b"Build failed".len()];
+            socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"Build failed");
+            assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+            assert_eq!(headers["title"], "Build status");
+            assert_eq!(headers["priority"], "1");
+            assert_eq!(headers["tags"], "x");
+            assert_eq!(headers[WEBHOOK_ID], "ntfy-test");
+            assert_eq!(headers[WEBHOOK_TIMESTAMP], "2");
+            let signed = SignedHeaders {
+                id: &headers[WEBHOOK_ID],
+                timestamp: &headers[WEBHOOK_TIMESTAMP],
+                signature: &headers[WEBHOOK_SIGNATURE],
+            };
+            standard_webhooks::verify(&config.secret, &signed, &bytes, now).unwrap();
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (sent, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client.send(request), receive)
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent.unwrap().status, StatusCode::NO_CONTENT);
     }
 }

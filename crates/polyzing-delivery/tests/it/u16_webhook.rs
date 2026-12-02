@@ -469,7 +469,7 @@ async fn rows_a_webhook_cannot_render_fail_as_render_errors_and_send_nothing() {
     assert_eq!(h.send(&destination, &unreadable).await, RENDER_FAILURE);
     assert!(h.fake.received().is_empty());
 
-    // A Human format (before the body presets of milestone 3) sends the canonical body.
+    // A stored Human render spec does not change the canonical destination's wire format.
     let human = json!({"class": "human", "style": "compact", "fields": []});
     let human_row = row_of(h.tenant, firing(h.tenant), &destination, human, None);
     assert_eq!(

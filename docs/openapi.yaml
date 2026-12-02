@@ -2656,9 +2656,16 @@ components:
             type: string
         include_event:
           type: boolean
-    DestinationWebhookBody:
-      type: string
-      enum: [canonical, text, slack, ntfy]
+    DestinationWebhookConfig:
+      type: object
+      description: |-
+        Webhook-only settings. An omitted `body` is canonical on create and unchanged on patch.
+        Slack incoming webhooks have no silent flag: quiet hours set to `silent` send a normal
+        Slack message.
+      properties:
+        body:
+          type: string
+          enum: [canonical, text, slack, ntfy]
     DestinationBody:
       type: object
       description: |-
@@ -2670,6 +2677,20 @@ components:
         `name` and `config` that is `null` takes its default. Unknown fields are rejected.
       additionalProperties: false
       required: [kind, name, config]
+      if:
+        properties:
+          kind:
+            const: webhook
+      then:
+        properties:
+          config:
+            $ref: '#/components/schemas/DestinationWebhookConfig'
+      else:
+        properties:
+          config:
+            not:
+              type: object
+              required: [body]
       properties:
         kind:
           type: string
@@ -2689,9 +2710,6 @@ components:
         config:
           type: object
           description: The kind's config; problems come back under `/config`.
-          properties:
-            body:
-              $ref: '#/components/schemas/DestinationWebhookBody'
         mentions:
           oneOf:
             - $ref: '#/components/schemas/DestinationMentions'
@@ -2738,6 +2756,22 @@ components:
         - default_format
         - quiet_schedule
         - created_at
+      if:
+        properties:
+          kind:
+            const: webhook
+      then:
+        properties:
+          config:
+            oneOf:
+              - $ref: '#/components/schemas/DestinationWebhookConfig'
+              - type: 'null'
+      else:
+        properties:
+          config:
+            not:
+              type: object
+              required: [body]
       properties:
         id:
           type: string
@@ -2759,16 +2793,13 @@ components:
         config:
           type: [object, 'null']
           description: Public kind config. An omitted webhook `body` means canonical.
-          properties:
-            body:
-              $ref: '#/components/schemas/DestinationWebhookBody'
         config_error:
           type: [string, 'null']
           enum: [kind_unavailable, unreadable, null]
         config_generation:
           type: integer
           minimum: 1
-          description: Bumped when the URL, channel or webhook body preset changes; queued rows are then skipped.
+          description: Bumped when the URL or channel changes; queued rows are then skipped.
         mentions:
           type: object
           required: [roles, users]
@@ -2819,6 +2850,7 @@ components:
         left out, and `{"rotate_secret": true}` rotates its secret (409 during overlap).
         The class is kept unless explicitly changed; switching a Human webhook to `canonical`
         requires `class` set to `machine`. Unknown fields, `kind` included, are rejected.
+        Only a webhook destination accepts `config.body` (see DestinationWebhookConfig).
       additionalProperties: false
       minProperties: 1
       properties:
@@ -2833,9 +2865,6 @@ components:
           type: [boolean, 'null']
         config:
           type: [object, 'null']
-          properties:
-            body:
-              $ref: '#/components/schemas/DestinationWebhookBody'
         mentions:
           oneOf:
             - $ref: '#/components/schemas/DestinationMentions'

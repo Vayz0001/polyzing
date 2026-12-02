@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
-use axum::http::{Request, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, SystemClock};
 use polyzing_core::crypto::{ApiKey, ApiKeyPepper, PasswordHash};
@@ -125,7 +125,7 @@ impl FakeWebhook {
 impl DestinationKindOps for FakeWebhook {
     fn prepare<'a>(
         &'a self,
-        _tenant: TenantId,
+        tenant: TenantId,
         _id: DestinationId,
         config: &'a Value,
         current: Option<&'a StoredDestination>,
@@ -134,10 +134,20 @@ impl DestinationKindOps for FakeWebhook {
         let reveal = (current.is_none() || rotate)
             .then(|| SecretString::from(Self::secret(self.made.fetch_add(1, Ordering::SeqCst))));
         Box::pin(async move {
+            let mut public = match current {
+                Some(saved) => self
+                    .public_config(tenant, saved)
+                    .map_err(|_| PrepareError::Unavailable("unreadable fixture".to_owned()))?,
+                None => json!({"url": "https://hooks.example/...", "secret": "whsec_********"}),
+            };
+            if let Some(body) = config.get("body") {
+                public["body"] = body.clone();
+            }
             Ok(PreparedConfig {
-                sealed: b"sealed".to_vec(),
+                sealed: serde_json::to_vec(&public)
+                    .map_err(|error| PrepareError::Unavailable(error.to_string()))?,
                 target: "https://hooks.example/in".to_owned(),
-                public: json!({"url": "https://hooks.example/...", "secret": "whsec_********"}),
+                public,
                 reveal,
             })
         })
@@ -146,9 +156,9 @@ impl DestinationKindOps for FakeWebhook {
     fn public_config(
         &self,
         _tenant: TenantId,
-        _destination: &StoredDestination,
+        destination: &StoredDestination,
     ) -> Result<Value, ConfigUnreadable> {
-        Ok(json!({"url": "https://hooks.example/...", "secret": "whsec_********"}))
+        serde_json::from_slice(&destination.config_enc).map_err(|_| ConfigUnreadable)
     }
 
     fn verify<'a>(
@@ -529,6 +539,125 @@ async fn a_webhook_signing_secret_is_shown_once_and_never_cached() -> TestResult
     assert!(!rotated.html.contains(&first));
     assert_eq!(rotated.cache_control.as_deref(), Some("no-store"));
     assert!(!h.get(&detail).await?.ok()?.html.contains(&second));
+    Ok(())
+}
+
+#[tokio::test]
+async fn webhook_api_enforces_the_preset_class_on_create_and_patch() -> TestResult {
+    let h = harness().await?;
+    let request = async |method, path: &str, body: Value| {
+        h.send(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, "localhost:18080")
+                .header(ORIGIN, SITE)
+                .header(COOKIE, format!("__Host-pz_session={}", h.session))
+                .header("x-csrf-token", &h.csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))?,
+        )
+        .await
+    };
+    let create = async |name, preset, class: Option<&str>| -> TestResult<String> {
+        let mut body = json!({"kind": "webhook", "name": name, "config": {
+            "url": "https://hooks.example/in", "body": preset
+        }});
+        if let Some(class) = class {
+            body["class"] = json!(class);
+        }
+        let reply = request(Method::POST, "/v1/destinations", body).await?;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.html);
+        let saved: Value = serde_json::from_str(&reply.html)?;
+        assert_eq!(
+            saved["class"],
+            class.unwrap_or(if preset == "canonical" {
+                "machine"
+            } else {
+                "human"
+            })
+        );
+        Ok(format!(
+            "/v1/destinations/{}",
+            saved["id"].as_str().ok_or("missing id")?
+        ))
+    };
+    let human = create("Text", "text", None).await?;
+    let overridden = create("Machine text", "text", Some("machine")).await?;
+    let canonical = create("JSON", "canonical", None).await?;
+    let accepted = request(Method::PATCH, &overridden, json!({"class": "human"})).await?;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.html);
+    let saved: Value = serde_json::from_str(&accepted.html)?;
+    assert_eq!(saved["class"], "human");
+    for (path, patch) in [
+        (canonical, json!({"class": "human"})),
+        (human, json!({"config": {"body": "canonical"}})),
+    ] {
+        let refused = request(Method::PATCH, &path, patch).await?;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.html
+        );
+        let problem: Value = serde_json::from_str(&refused.html)?;
+        assert_eq!(problem["errors"][0]["pointer"], "/class");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_webhook_with_unreadable_config_can_still_be_renamed() -> TestResult {
+    let h = harness().await?;
+    let id = DestinationId::new(SystemClock.now());
+    let new = NewDestination {
+        id,
+        kind: DestinationKind::Webhook,
+        class: DestinationClass::Human,
+        name: "Unreadable".parse()?,
+        auto_route: false,
+        mentions: AllowedMentions::default(),
+        config: SealedConfig {
+            sealed: b"unreadable".to_vec(),
+            target: "https://hooks.example/in".to_owned(),
+        },
+        digest_every: None,
+        digest_max_items: None,
+        default_format: None,
+        quiet_schedule: None,
+    };
+    h.store
+        .create_destination(
+            h.tenant,
+            &new,
+            &Limits::default(),
+            AuditActor::System,
+            SystemClock.now(),
+        )
+        .await?;
+    let path = format!("/destinations/{id}");
+    let form = h.get(&path).await?.ok()?;
+    let select =
+        between(&form.html, "name=\"webhook_body\"", "</select>").ok_or("no body selector")?;
+    let selected = select
+        .lines()
+        .find(|line| line.contains(" selected"))
+        .ok_or("no selected option")?;
+    let preset = between(selected, "value=\"", "\"").ok_or("no selected value")?;
+    let reply = h
+        .post(
+            &path,
+            &[
+                ("name", "Renamed"),
+                ("class", "human"),
+                ("webhook_body", preset),
+            ],
+        )
+        .await?
+        .ok()?;
+    let saved = h.only_destination().await?;
+    assert_eq!(saved.name.as_str(), "Renamed", "{}", reply.html);
+    assert_eq!(saved.config_enc, new.config.sealed);
     Ok(())
 }
 

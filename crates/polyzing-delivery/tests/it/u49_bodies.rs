@@ -32,6 +32,7 @@ use polyzing_net::egress::EgressPolicy;
 use polyzing_store::alerts::{AlertOrigin, NewAlert};
 use polyzing_store::auth::{AuditActor, NewSource, SourceName, SourceStore};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::error::StoreError;
 use polyzing_store::outbox::{
     ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue, DigestMember,
     NewDelivery,
@@ -42,6 +43,7 @@ use polyzing_store::rules::{
 };
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_webhook::{FakeWebhook, Verdict};
 use polyzing_testkit::tempdir::TempDir;
@@ -246,6 +248,99 @@ async fn alert_and_digest_goldens_are_signed_over_the_transmitted_bytes() {
             assert_eq!(got.body, expected.as_bytes(), "{preset}");
         }
     }
+    w.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_a_preset_keeps_the_url_target_and_rerenders_the_same_delivery() {
+    let w = World::open().await;
+    let to = w.destination("canonical", DestinationClass::Machine).await;
+    let url = w.receiver.url("/hook");
+    let legacy = ContentHash::of_json(&Value::from(url)).to_string();
+    let unchanged = w
+        .sender
+        .prepare(w.tenant, to.id, &json!({}), Some(&to))
+        .await
+        .unwrap();
+    assert_eq!(unchanged.target, legacy);
+
+    let (row, _) = w.rows(&to).await;
+    for preset in ["text", "slack"] {
+        let current = w.store.destination(w.tenant, to.id).await.unwrap().unwrap();
+        let prepared = w
+            .sender
+            .prepare(w.tenant, to.id, &json!({"body": preset}), Some(&current))
+            .await
+            .unwrap();
+        assert_eq!(prepared.target, legacy, "{preset}");
+        let patch = DestinationPatch {
+            config: Some(SealedConfig {
+                sealed: prepared.sealed,
+                target: prepared.target,
+            }),
+            ..DestinationPatch::default()
+        };
+        let (_, saved) = w
+            .store
+            .update_destination(w.tenant, to.id, &patch, AuditActor::System, NOW)
+            .await
+            .unwrap();
+        assert_eq!(saved.config_generation, row.destination_generation);
+        assert_eq!(w.send(&saved, &row).await, SendOutcome::Sent(None));
+    }
+    let requests = w.receiver.received();
+    assert_eq!(requests.len(), 2);
+    let id = row.id.to_string();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.id.as_deref() == Some(id.as_str()) && r.verdict == Verdict::Verified)
+    );
+    assert_ne!(requests[0].body, requests[1].body);
+    w.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_version_lookup_retries_but_an_absent_version_fails_to_render() {
+    let w = World::open().await;
+    let to = w.destination("text", DestinationClass::Human).await;
+    let (row, _) = w.rows(&to).await;
+    let mut missing = row.clone();
+    let DeliveryContent::Transition(transition) = &mut missing.content else {
+        unreachable!()
+    };
+    transition.rule_id = polyzing_core::ids::RuleId::new(NOW);
+    assert_eq!(
+        w.send(&to, &missing).await,
+        SendOutcome::Permanent {
+            error: DeliveryError::Render,
+            scope: FailureScope::Delivery
+        }
+    );
+
+    // Make only this fixture's version query fail, then restore it for the same delivery id.
+    let change_column = async |sql: &'static str| {
+        w.store
+            .writer()
+            .run(WriteLane::Control, move |tx, _| {
+                tx.execute(sql, [])
+                    .map_err(|error| StoreError::Backend(error.into()))
+            })
+            .await
+            .unwrap();
+    };
+    change_column("ALTER TABLE rule_versions RENAME COLUMN body_json TO body_unavailable").await;
+    assert_eq!(
+        w.send(&to, &row).await,
+        SendOutcome::Retry {
+            after: None,
+            error: DeliveryError::Network
+        }
+    );
+    assert!(w.receiver.received().is_empty());
+    change_column("ALTER TABLE rule_versions RENAME COLUMN body_unavailable TO body_json").await;
+    assert_eq!(w.send(&to, &row).await, SendOutcome::Sent(None));
+    assert_eq!(w.receiver.received()[0].verdict, Verdict::Verified);
     w.store.close().await.unwrap();
 }
 

@@ -369,7 +369,7 @@ async fn changed<S: WebStore>(
         .transpose()?
         .flatten();
     let class = change.class.unwrap_or(current.class);
-    if change.class.is_some() || requested.is_some() {
+    if class != current.class || requested.is_some() {
         let preset = if requested.is_none()
             && current.kind == DestinationKind::Webhook
             && class == DestinationClass::Human

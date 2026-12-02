@@ -197,6 +197,9 @@ impl HumanRenderer {
             .ok_or(BodyError::MissingRuleVersion)
     }
 
+    /// Renders each attempt using the destination's current preset, item limit and public URL.
+    /// These settings may change the bytes under the same delivery id: Human receivers don't
+    /// deduplicate by `webhook-id`. Canonical webhook retries still use the committed bytes.
     pub(crate) async fn render(
         &self,
         preset: HumanBody,
@@ -274,5 +277,34 @@ fn human_alert<'a>(
         transition,
         trigger: version.body.trigger.kind,
         rule_name: version.body.name.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ntfy_maps_severity_to_headers_and_silent_only_lowers_priority() {
+        for (severity, priority, tags) in [
+            (Severity::Info, "2", "information_source"),
+            (Severity::Warn, "3", "warning"),
+            (Severity::Error, "4", "x"),
+            (Severity::Critical, "5", "rotating_light"),
+        ] {
+            for (notify, expected) in [(Notify::Push, priority), (Notify::Silent, "1")] {
+                let msg = HumanBody::Ntfy
+                    .message(
+                        "Build failed".to_owned(),
+                        "Build\r\nstatus",
+                        severity,
+                        notify,
+                    )
+                    .unwrap();
+                assert_eq!(msg.headers["title"], "Build  status");
+                assert_eq!(msg.headers["priority"], expected);
+                assert_eq!(msg.headers["tags"], tags);
+            }
+        }
     }
 }

@@ -91,12 +91,16 @@
   <input id="destination-url" name="url" type="url" autocomplete="off" spellcheck="false"{% if form.existing.is_none() %} required{% endif %} value="">
   {%- if form.kind.is_webhook() %}
   <label for="destination-body">Webhook body</label>
-  <select id="destination-body" name="webhook_body">
-    <option value="canonical"{% if form.fields.webhook_body.is_empty() || form.fields.webhook_body == "canonical" %} selected{% endif %}>Canonical JSON</option>
+  <select id="destination-body" name="webhook_body" aria-describedby="destination-body-help">
+    {%- if form.existing.is_some() %}
+    <option value=""{% if form.fields.webhook_body.is_empty() %} selected{% endif %}>Keep current</option>
+    {%- endif %}
+    <option value="canonical"{% if form.fields.webhook_body == "canonical" || (form.existing.is_none() && form.fields.webhook_body.is_empty()) %} selected{% endif %}>Canonical JSON</option>
     <option value="text"{% if form.fields.webhook_body == "text" %} selected{% endif %}>Plain text</option>
     <option value="slack"{% if form.fields.webhook_body == "slack" %} selected{% endif %}>Slack</option>
     <option value="ntfy"{% if form.fields.webhook_body == "ntfy" %} selected{% endif %}>ntfy</option>
   </select>
+  <span id="destination-body-help">Slack incoming webhooks have no silent flag. Quiet hours set to “silent” send a normal Slack message.</span>
   {%- endif %}
   <label for="destination-class">Class</label>
   <select id="destination-class" name="class">
