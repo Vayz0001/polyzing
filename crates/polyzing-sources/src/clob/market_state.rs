@@ -1,4 +1,235 @@
 //! The market-state task: per-rule-version detector registrations from the compiled sets, epochs on
 //! reconnect, edges with incident numbers on the edges lane (A §3.6, §6.4).
 //!
-//! Stub: U35 (milestone 2).
+//! [`MarketState`] is driven by the sources controller (U45), which turns the compiled sets into
+//! one [`Registration`] per rule version and token ([`DetectorSpec::from_rule`]) and registers
+//! them here: a rule edit registers the new version and unregisters the old one, in the order
+//! [`Registry::register`] asks for. Each registration holds its token through [`Subscriptions`];
+//! the token's shard ([`super::shards`]) keeps its book and detectors and answers whether the
+//! registration fits the tenant's `detectors_per_token`. A shard opens with its first token and
+//! closes with its last. The lifecycle socket, with no token, runs only while
+//! [`MarketState::set_lifecycle`] says lifecycle rules exist (A §3.12).
+//!
+//! [`DetectorSpec::from_rule`]: polyzing_core::detect::registry::DetectorSpec::from_rule
+//! [`Registry::register`]: polyzing_core::detect::registry::Registry::register
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::sync::Arc;
+
+use polyzing_core::clock::Clock;
+use polyzing_core::detect::registry::{RegisterError, Registration};
+use polyzing_core::entitlements::Limits;
+use polyzing_core::ids::{ConditionId, RuleId, RuleVersion, TokenId};
+use polyzing_core::seams::EdgeSink;
+use polyzing_net::ws::WsConnector;
+use tokio::sync::{broadcast, oneshot};
+use url::Url;
+
+use super::MarketHint;
+use super::resnapshot::Resnapshots;
+use super::shards::{Command, Hints, Role, ShardDeps, ShardHandle, ShardStats};
+use super::subscriptions::{Acquired, Holder, Released, ShardId, Subscriptions};
+
+/// What the market-state task needs.
+pub struct MarketStateDeps {
+    /// The clock every wait runs on.
+    pub clock: Arc<dyn Clock>,
+    /// The process's WebSocket connector.
+    pub connector: Arc<WsConnector>,
+    /// The market channel (`POLYZING_CLOB_WS_URL`).
+    pub ws_url: Url,
+    /// REST book snapshots (`POLYZING_CLOB_URL`).
+    pub resnapshots: Resnapshots,
+    /// The engine's edges lane.
+    pub edges: Arc<dyn EdgeSink>,
+    /// Where lifecycle hints go ([`crate::clob`]'s consumers subscribe to it).
+    pub hints: broadcast::Sender<MarketHint>,
+}
+
+impl fmt::Debug for MarketStateDeps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MarketStateDeps")
+            .field("ws_url", &self.ws_url.origin().ascii_serialization())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a registration was not taken.
+#[derive(Debug, thiserror::Error)]
+pub enum WatchError {
+    /// The shard refused it: a limit, a repeat or a token that is no group key.
+    #[error(transparent)]
+    Register(#[from] RegisterError),
+    /// The token's shard stopped; the process is going down.
+    #[error("the market-state shard has stopped")]
+    Stopped,
+}
+
+/// The market-state task's state: subscriptions, shards and the lifecycle socket.
+#[derive(Debug)]
+pub struct MarketState {
+    deps: Arc<ShardDeps>,
+    hints: broadcast::Sender<MarketHint>,
+    subscriptions: Subscriptions,
+    held: HashMap<Holder, BTreeSet<TokenId>>,
+    shards: BTreeMap<ShardId, ShardHandle>,
+    lifecycle: Option<ShardHandle>,
+}
+
+impl MarketState {
+    /// No shard and no lifecycle socket yet. Must be used inside a tokio runtime.
+    #[must_use]
+    pub fn new(deps: MarketStateDeps) -> Self {
+        let MarketStateDeps {
+            clock,
+            connector,
+            ws_url,
+            resnapshots,
+            edges,
+            hints,
+        } = deps;
+        Self {
+            deps: Arc::new(ShardDeps {
+                clock,
+                connector,
+                url: ws_url,
+                resnapshots,
+                edges,
+            }),
+            hints,
+            subscriptions: Subscriptions::new(),
+            held: HashMap::new(),
+            shards: BTreeMap::new(),
+            lifecycle: None,
+        }
+    }
+
+    /// Registers a rule version's detector on a token of `market` (when known, so a market's
+    /// tokens share a socket), under its tenant's `limits`. Waits only for the shard's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`WatchError`] when the shard refused it or has stopped; nothing was kept then.
+    pub async fn register(
+        &mut self,
+        registration: Registration,
+        limits: &Limits,
+        market: Option<ConditionId>,
+    ) -> Result<(), WatchError> {
+        let holder = (registration.rule_id, registration.rule_version);
+        let token = registration.token;
+        let shard = match self.subscriptions.acquire(token, market, holder) {
+            Acquired::New(shard) | Acquired::Shared(shard) => shard,
+            Acquired::Duplicate(_) => return Err(RegisterError::Duplicate.into()),
+        };
+        let deps = &self.deps;
+        let handle = self
+            .shards
+            .entry(shard)
+            .or_insert_with(|| ShardHandle::spawn(Arc::clone(deps), Role::Books));
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Register {
+            registration,
+            limits: Box::new(limits.clone()),
+            reply,
+        };
+        let registered = match handle.send(command) {
+            Ok(()) => match answer.await {
+                Ok(registered) => registered.map_err(WatchError::from),
+                Err(_) => Err(WatchError::Stopped),
+            },
+            Err(_) => Err(WatchError::Stopped),
+        };
+        match registered {
+            Ok(()) => {
+                self.held.entry(holder).or_default().insert(token);
+                Ok(())
+            }
+            Err(err) => {
+                if let Released::Unsubscribed { shard, empty: true } =
+                    self.subscriptions.release(&token, &holder)
+                {
+                    self.shards.remove(&shard);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Removes a rule version from every token it watches; a token no rule version holds any
+    /// more is unsubscribed, and a shard left with no token closes.
+    pub fn unregister(&mut self, rule_id: RuleId, rule_version: RuleVersion) {
+        let holder = (rule_id, rule_version);
+        let Some(tokens) = self.held.remove(&holder) else {
+            return;
+        };
+        let mut touched = BTreeSet::new();
+        for token in &tokens {
+            match self.subscriptions.release(token, &holder) {
+                Released::Kept(shard) | Released::Unsubscribed { shard, .. } => {
+                    touched.insert(shard);
+                }
+                Released::NotHeld => {}
+            }
+        }
+        for shard in touched {
+            let empty = self.subscriptions.tokens_of(shard).is_empty();
+            if empty {
+                // Dropping the handle stops the shard and closes its socket.
+                self.shards.remove(&shard);
+            } else if let Some(handle) = self.shards.get(&shard) {
+                let command = Command::Unregister {
+                    rule_id,
+                    rule_version,
+                };
+                if handle.send(command).is_err() {
+                    tracing::warn!("a stopped market-state shard missed an unregistration");
+                }
+            }
+        }
+    }
+
+    /// Opens the lifecycle socket while `wanted` (lifecycle rules exist), and closes it otherwise.
+    pub fn set_lifecycle(&mut self, wanted: bool) {
+        match (wanted, self.lifecycle.is_some()) {
+            (true, false) => {
+                let role = Role::Lifecycle(Hints::new(self.hints.clone()));
+                self.lifecycle = Some(ShardHandle::spawn(Arc::clone(&self.deps), role));
+            }
+            (false, true) => self.lifecycle = None,
+            _ => {}
+        }
+    }
+
+    /// How many book shards are open.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// How many tokens are subscribed.
+    #[must_use]
+    pub fn token_count(&self) -> usize {
+        self.subscriptions.token_count()
+    }
+
+    /// What the open shards and the lifecycle socket have done, summed.
+    #[must_use]
+    pub fn stats(&self) -> ShardStats {
+        self.shards
+            .values()
+            .chain(&self.lifecycle)
+            .fold(ShardStats::default(), |sum, shard| sum.plus(shard.stats()))
+    }
+
+    /// Stops every shard and the lifecycle socket and waits until they have.
+    pub async fn shutdown(self) {
+        let Self {
+            shards, lifecycle, ..
+        } = self;
+        for shard in shards.into_values().chain(lifecycle) {
+            shard.stop().await;
+        }
+    }
+}
