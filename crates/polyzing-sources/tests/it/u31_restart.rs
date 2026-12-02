@@ -11,9 +11,8 @@ use std::collections::BTreeMap;
 use polyzing_core::clock::Clock as _;
 use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::SourcePart;
-use polyzing_core::seams::{ChainFilter, CursorKey, SourceCursor};
+use polyzing_core::seams::ChainFilter;
 use polyzing_store::chain::GapReason;
-use polyzing_store::markets::SourceCursors;
 
 use crate::u31_pipeline::{DEPTH, PATIENCE, Rig, Spec, following, interest, trades, wallet};
 
@@ -31,15 +30,7 @@ fn size(rig: &Rig, holder: polyzing_core::ids::Wallet, token_id: u64) -> i64 {
 }
 
 async fn covered_from(rig: &Rig, filter: ChainFilter) -> Option<BlockNumber> {
-    rig.store
-        .source_cursors(&[CursorKey::CoveredFrom(filter)])
-        .await
-        .unwrap()
-        .into_iter()
-        .find_map(|cursor| match cursor {
-            SourceCursor::CoveredFrom { from, .. } => Some(from),
-            _ => None,
-        })
+    rig.covered_from(filter).await
 }
 
 #[tokio::test]

@@ -8,9 +8,11 @@
 //!
 //! - **Parts follow the interest.** With no chain part wanted there is no feed, so no
 //!   connection and no subscription. A filter that starts gets its `covered_from` persisted
-//!   before it is subscribed: S1 and S4 from the head (a gap row records what an idle S1 or S4
-//!   left uncovered after the cursor), a wallet from the block after `finalized`, where its
-//!   positions are seeded. A filter resumed after a restart keeps its stored coverage.
+//!   before it is subscribed: S1 and S4 from the head (a gap row, written first, records what an
+//!   idle S1 or S4 left uncovered after the cursor), a wallet from the block after `finalized`,
+//!   where its positions are seeded. A filter resumed after a restart keeps its stored coverage.
+//!   A store failure is never taken for "no coverage": a read, a delete or a gap that fails is
+//!   tried again, and what depends on it waits.
 //! - **Backfills** run once a new subscription or a feed gap's subscription is live again, up to
 //!   the feed's current head; the wallets they concern are paused in the sequencer meanwhile.
 //! - **Sweeps** (`finality.rs`) deliver what the live feed missed, retract on positive evidence
@@ -206,6 +208,8 @@ pub struct ChainStats {
     pub unseen_resubscribes: u64,
     /// Subscriptions resubscribed after a provider refused them.
     pub refused_resubscribes: u64,
+    /// Store writes and reads that failed and are tried again.
+    pub store_errors: u64,
     /// Log keys the sequencer retains.
     pub retained_keys: usize,
     /// Blocks the sequencer remembers as seen, orphaned or given up.
@@ -347,6 +351,7 @@ struct Counters {
     s1_resubscribes: u64,
     unseen_resubscribes: u64,
     refused_resubscribes: u64,
+    store_errors: u64,
 }
 
 struct Chain<S> {
@@ -374,7 +379,11 @@ struct Chain<S> {
 
     parts: ChainParts,
     coverage: Coverage,
+    /// Wanted filters whose stored coverage is still to be read.
+    unread: BTreeSet<ChainFilter>,
     adding: BTreeSet<ChainFilter>,
+    /// Stopped filters whose stored coverage is still to be deleted.
+    stale: BTreeSet<ChainFilter>,
     probe_at: UtcMillis,
     chunks: WalletChunks,
     subscribed: BTreeMap<Carried, LogFilter>,
@@ -450,7 +459,9 @@ where
             probe_job: None,
             parts: ChainParts::default(),
             coverage: Coverage::new(),
+            unread: BTreeSet::new(),
             adding: BTreeSet::new(),
+            stale: BTreeSet::new(),
             probe_at: now,
             chunks: WalletChunks::new(),
             subscribed: BTreeMap::new(),
@@ -562,41 +573,91 @@ where
             .collect();
         self.stop_filters(&removed).await;
         self.adding.retain(|filter| wanted.contains(filter));
+        self.unread.retain(|filter| wanted.contains(filter));
         let new: Vec<ChainFilter> = wanted
             .iter()
-            .filter(|filter| self.coverage.get(**filter).is_none() && !self.adding.contains(filter))
+            .filter(|filter| {
+                self.coverage.get(**filter).is_none()
+                    && !self.adding.contains(filter)
+                    && !self.unread.contains(filter)
+            })
             .copied()
             .collect();
-        let mut resumed = Vec::new();
-        if !new.is_empty() {
-            let keys: Vec<CursorKey> = new
-                .iter()
-                .map(|filter| CursorKey::CoveredFrom(*filter))
-                .collect();
-            let stored = match self.store.source_cursors(&keys).await {
-                Ok(cursors) => Coverage::stored(&cursors),
-                Err(error) => {
-                    warn!(%error, "stored chain coverage could not be read; the filters start afresh");
-                    BTreeMap::new()
-                }
-            };
-            for filter in new {
-                match stored.get(&filter) {
-                    Some(from) => {
-                        self.cover(filter, *from);
-                        self.cap_trades |= filter == ChainFilter::Trades;
-                        resumed.push(filter);
-                    }
-                    None => {
-                        self.adding.insert(filter);
-                    }
-                }
+        for filter in new {
+            // A filter stopped here whose stored coverage is not deleted yet starts afresh; the
+            // coverage it is started with replaces the stale one.
+            if self.stale.remove(&filter) {
+                self.adding.insert(filter);
+            } else {
+                self.unread.insert(filter);
             }
         }
+        let resumed = self.read_coverage().await;
         self.resubscribe();
         self.started(resumed);
         self.spawn_probe();
         Ok(())
+    }
+
+    /// Reads the stored coverage of the filters waiting for it: a stored one resumes, one with
+    /// none starts at the head. A failed read leaves them waiting for the next tick: an error is
+    /// not "no coverage", and a filter started at the head would skip what its stored coverage
+    /// still owes. Returns the resumed filters.
+    async fn read_coverage(&mut self) -> Vec<ChainFilter> {
+        if self.unread.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<CursorKey> = self
+            .unread
+            .iter()
+            .map(|filter| CursorKey::CoveredFrom(*filter))
+            .collect();
+        let stored = match self.store.source_cursors(&keys).await {
+            Ok(cursors) => Coverage::stored(&cursors),
+            Err(error) => {
+                warn!(%error, "stored chain coverage could not be read; it is read again");
+                self.store_failed();
+                return Vec::new();
+            }
+        };
+        let mut resumed = Vec::new();
+        for filter in std::mem::take(&mut self.unread) {
+            match stored.get(&filter) {
+                Some(from) => {
+                    self.cover(filter, *from);
+                    self.cap_trades |= filter == ChainFilter::Trades;
+                    resumed.push(filter);
+                }
+                None => {
+                    self.adding.insert(filter);
+                }
+            }
+        }
+        resumed
+    }
+
+    /// Deletes the stored coverage of stopped filters. A failed delete is tried again at the
+    /// next tick: a filter followed again later must never resume from coverage with a hole.
+    async fn delete_coverage(&mut self) {
+        if self.stale.is_empty() {
+            return;
+        }
+        let keys = self
+            .stale
+            .iter()
+            .map(|filter| CursorKey::CoveredFrom(*filter))
+            .collect();
+        match self.store.delete_source_cursors(keys).await {
+            Ok(_) => self.stale.clear(),
+            Err(error) => {
+                warn!(%error, "stopped chain filters' coverage could not be deleted; it is tried again");
+                self.store_failed();
+            }
+        }
+    }
+
+    fn store_failed(&mut self) {
+        self.counters.store_errors = self.counters.store_errors.saturating_add(1);
     }
 
     /// Covers `filter` from `from` in memory; its coverage is already stored.
@@ -627,13 +688,8 @@ where
                 self.sequencer.resume_wallet(wallet);
             }
         }
-        let keys = filters
-            .iter()
-            .map(|filter| CursorKey::CoveredFrom(*filter))
-            .collect();
-        if let Err(error) = self.store.delete_source_cursors(keys).await {
-            warn!(%error, "stopped chain filters keep their stored coverage");
-        }
+        self.stale.extend(filters.iter().copied());
+        self.delete_coverage().await;
     }
 
     /// Closes the feed and forgets every filter: no rule needs the chain.
@@ -644,6 +700,7 @@ where
         }
         self.stop_filters(&running).await;
         let now = self.clock.now();
+        self.unread.clear();
         self.feed = None;
         self.status = None;
         self.jobs = JoinSet::new();
@@ -736,16 +793,23 @@ where
         if starts.is_empty() {
             return;
         }
+        // The gap goes first: a crash before the coverage leaves the filter to start again,
+        // recording another gap, but never covered with its gap unrecorded.
+        for gap in gaps {
+            if let Err(error) = self.store.record_gap(gap).await {
+                warn!(%error, "an idle start's gap could not be recorded; the filters start later");
+                self.store_failed();
+                self.adding.extend(starts.iter().map(|(filter, _)| *filter));
+                self.probe_at = now.saturating_add(PROBE_RETRY);
+                return;
+            }
+        }
         if let Err(error) = self.store.set_coverage(starts.clone()).await {
             warn!(%error, "chain coverage could not be stored; the filters start later");
+            self.store_failed();
             self.adding.extend(starts.iter().map(|(filter, _)| *filter));
             self.probe_at = now.saturating_add(PROBE_RETRY);
             return;
-        }
-        for gap in gaps {
-            if let Err(error) = self.store.record_gap(gap).await {
-                warn!(%error, "an idle start's gap could not be recorded");
-            }
         }
         for (filter, from) in &starts {
             self.cover(*filter, *from);
@@ -1236,6 +1300,12 @@ where
         for (_, request) in due {
             self.dispatch(request);
         }
+        let resumed = self.read_coverage().await;
+        if !resumed.is_empty() {
+            self.resubscribe();
+            self.started(resumed);
+        }
+        self.delete_coverage().await;
         self.spawn_probe();
         self.watchdogs(now);
         if matches!(self.sweep, SweepPhase::Idle { next_at } if now >= next_at) {
@@ -1281,22 +1351,15 @@ where
     /// Caps S1's coverage at an hour below `head`, recording what it leaves out as a gap. Only an
     /// S1 that was not read live is capped (a resume, a feed gap): one read live all along was
     /// delivered as it happened, however far its sweep lags.
-    async fn cap_trades(&mut self, head: BlockNumber) {
+    /// Returns false when the gap could not be recorded, so nothing was capped.
+    async fn cap_trades(&mut self, head: BlockNumber) -> bool {
         let cursor = self.cursor.map(|cursor| cursor.number);
         let Some(start) = self.coverage.start(ChainFilter::Trades, cursor) else {
-            return;
+            return true;
         };
         let (capped, Some((from, through))) = capped_start(start, head) else {
-            return;
+            return true;
         };
-        self.coverage.set(ChainFilter::Trades, capped);
-        if let Err(error) = self
-            .store
-            .set_coverage(vec![(ChainFilter::Trades, capped)])
-            .await
-        {
-            warn!(%error, "S1's capped coverage could not be stored; it is capped again after a restart");
-        }
         let gap = Gap {
             filter: ChainFilter::Trades,
             from,
@@ -1305,8 +1368,22 @@ where
             recorded_at: self.clock.now(),
         };
         if let Err(error) = self.store.record_gap(gap).await {
-            warn!(%error, "S1's backfill cap gap could not be recorded");
+            warn!(%error, "S1's backfill cap gap could not be recorded; the sweep waits");
+            self.store_failed();
+            return false;
         }
+        self.coverage.set(ChainFilter::Trades, capped);
+        if let Err(error) = self
+            .store
+            .set_coverage(vec![(ChainFilter::Trades, capped)])
+            .await
+        {
+            // The gap is recorded: a restart from the older coverage caps it again, recording an
+            // overlapping gap, which hides nothing.
+            warn!(%error, "S1's capped coverage could not be stored; it is capped again after a restart");
+            self.store_failed();
+        }
+        true
     }
 
     async fn start_sweep(&mut self, now: UtcMillis) {
@@ -1314,7 +1391,9 @@ where
             return;
         };
         if self.cap_trades {
-            self.cap_trades(head).await;
+            if !self.cap_trades(head).await {
+                return;
+            }
             // While S1's gap is open the head may be stale, as during an outage: the cap applies
             // again once S1 is live at a fresh head.
             self.cap_trades = self.gaps.contains_key(&Carried::Trades);
@@ -2233,6 +2312,7 @@ where
             s1_resubscribes: self.counters.s1_resubscribes,
             unseen_resubscribes: self.counters.unseen_resubscribes,
             refused_resubscribes: self.counters.refused_resubscribes,
+            store_errors: self.counters.store_errors,
             retained_keys: self.sequencer.retained_keys(),
             retained_markers: self.sequencer.retained_markers(),
             retained_legs: self.legs.retained_legs(),

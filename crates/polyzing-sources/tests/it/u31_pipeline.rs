@@ -40,6 +40,7 @@ use polyzing_core::seams::{
     ChainBlock, EngineStopped, FactSink, FactsItem, FinalizedPosition, PositionState, StopTrigger,
     UnknownReason, stop_signal,
 };
+use polyzing_core::seams::{ChainFilter, CursorKey, SourceCursor};
 use polyzing_net::ws::WsConnector;
 use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::abi;
@@ -51,8 +52,10 @@ use polyzing_sources::chain::provider::{Provider, ProviderConfig, ProviderRole};
 use polyzing_sources::chain::sequencer::{LogKey, Release};
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
-use polyzing_store::chain::{ChainStore, GapReason};
-use polyzing_store::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
+use polyzing_store::chain::{ChainStore, Fill, Gap, GapReason};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::markets::SourceCursors;
+use polyzing_store::seen::{SeenBlock, SeenChange, SeenFact, SeenFactWrite, SeenFacts, SeenState};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
@@ -709,6 +712,91 @@ impl WalletLedger for Positions {
     }
 }
 
+/// Store calls the tests make fail: each call of a kind switched on fails.
+#[derive(Debug, Default)]
+pub(crate) struct Faults {
+    pub(crate) read_coverage: bool,
+    pub(crate) delete_coverage: bool,
+    pub(crate) record_gap: bool,
+    pub(crate) record_fills: bool,
+}
+
+/// The store the chain task runs on: SQLite, failing where the test says.
+pub(crate) struct Flaky {
+    inner: Arc<SqliteStore>,
+    faults: Arc<Mutex<Faults>>,
+}
+
+impl Flaky {
+    fn fails(&self, which: impl Fn(&Faults) -> bool) -> StoreResult<()> {
+        if which(&lock(&self.faults)) {
+            Err(StoreError::Saturated)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ChainStore for Flaky {
+    async fn chain_cursor(&self) -> StoreResult<Option<ChainBlock>> {
+        self.inner.chain_cursor().await
+    }
+
+    async fn record_gap(&self, gap: Gap) -> StoreResult<()> {
+        self.fails(|faults| faults.record_gap)?;
+        self.inner.record_gap(gap).await
+    }
+
+    async fn gaps_since(&self, since: UtcMillis, limit: NonZeroU32) -> StoreResult<Vec<Gap>> {
+        self.inner.gaps_since(since, limit).await
+    }
+
+    async fn record_fills(&self, fills: Vec<Fill>) -> StoreResult<()> {
+        self.fails(|faults| faults.record_fills)?;
+        self.inner.record_fills(fills).await
+    }
+
+    async fn fills_between(
+        &self,
+        wallets: &[Wallet],
+        from: UtcMillis,
+        to: UtcMillis,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<Fill>> {
+        self.inner.fills_between(wallets, from, to, limit).await
+    }
+}
+
+impl SourceCursors for Flaky {
+    async fn source_cursors(&self, keys: &[CursorKey]) -> StoreResult<Vec<SourceCursor>> {
+        self.fails(|faults| faults.read_coverage)?;
+        self.inner.source_cursors(keys).await
+    }
+
+    async fn set_coverage(&self, coverage: Vec<(ChainFilter, BlockNumber)>) -> StoreResult<()> {
+        self.inner.set_coverage(coverage).await
+    }
+
+    async fn delete_source_cursors(&self, keys: Vec<CursorKey>) -> StoreResult<u64> {
+        self.fails(|faults| faults.delete_coverage)?;
+        self.inner.delete_source_cursors(keys).await
+    }
+}
+
+impl SeenFacts for Flaky {
+    async fn lookup(&self, keys: &[FactKey], now: UtcMillis) -> StoreResult<Vec<SeenFact>> {
+        self.inner.lookup(keys, now).await
+    }
+
+    async fn in_blocks(
+        &self,
+        from: BlockNumber,
+        through: BlockNumber,
+    ) -> StoreResult<Vec<SeenFact>> {
+        self.inner.in_blocks(from, through).await
+    }
+}
+
 struct NoMarkets;
 
 impl MarketResolver for NoMarkets {
@@ -748,6 +836,7 @@ pub(crate) struct Rig {
     pub(crate) standby: FakeRpc,
     pub(crate) store: Arc<SqliteStore>,
     pub(crate) book: Arc<Mutex<Book>>,
+    faults: Arc<Mutex<Faults>>,
     interest: watch::Sender<Arc<SourceInterest>>,
     run: Option<Run>,
     /// Log notifications the fakes delivered in this run.
@@ -830,6 +919,7 @@ impl Rig {
             standby,
             store,
             book: Arc::new(Mutex::new(Book::default())),
+            faults: Arc::new(Mutex::new(Faults::default())),
             interest: watch::Sender::new(Arc::new(interest)),
             run: None,
             sent: 0,
@@ -853,6 +943,23 @@ impl Rig {
 
     pub(crate) fn book(&self) -> MutexGuard<'_, Book> {
         lock(&self.book)
+    }
+
+    pub(crate) fn faults(&self) -> MutexGuard<'_, Faults> {
+        lock(&self.faults)
+    }
+
+    /// The `covered_from` SQLite holds for `filter`.
+    pub(crate) async fn covered_from(&self, filter: ChainFilter) -> Option<BlockNumber> {
+        self.store
+            .source_cursors(&[CursorKey::CoveredFrom(filter)])
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|cursor| match cursor {
+                SourceCursor::CoveredFrom { from, .. } => Some(from),
+                _ => None,
+            })
     }
 
     /// Starts a chain task over the store; its engine takes `steps` finality steps, if limited.
@@ -881,7 +988,10 @@ impl Rig {
                 registry: ContractRegistry::polygon(),
                 resolver: Arc::new(NoMarkets),
                 facts: engine,
-                store: Arc::clone(&self.store),
+                store: Arc::new(Flaky {
+                    inner: Arc::clone(&self.store),
+                    faults: Arc::clone(&self.faults),
+                }),
                 interest: self.interest.subscribe(),
                 ledger: Box::new(Positions::new(Arc::clone(&self.book))),
                 resolutions: None,
@@ -1435,6 +1545,114 @@ async fn a_header_from_a_provider_not_final_through_the_block_retracts_nothing()
         .await;
     assert_eq!(rig.retractions(&fill.leg()), 0);
     assert_eq!(rig.stats().sweep_missing_total, 1, "{:?}", rig.stats());
+}
+
+#[tokio::test]
+async fn a_failed_coverage_read_at_start_is_tried_again_never_reseeded_at_the_head() {
+    let followed = wallet(80);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let seeded = rig.covered_from(ChainFilter::Wallet(followed)).await;
+    assert!(seeded.is_some());
+    rig.kill().await;
+    let mut fills = Vec::new();
+    let blocks: Vec<Vec<Spec>> = (0..20)
+        .map(|i| {
+            let fill = Spec::fill(900 + i, followed, Some(wallet(81)), 7, 2_000_000);
+            fills.push(fill.clone());
+            vec![fill]
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    rig.faults().read_coverage = true;
+    rig.start().await;
+    for _ in 0..5 {
+        rig.second().await;
+    }
+    rig.faults().read_coverage = false;
+    rig.until("finality passes the fills", 40, |rig| rig.cursor() >= last)
+        .await;
+    assert_eq!(
+        rig.covered_from(ChainFilter::Wallet(followed)).await,
+        seeded
+    );
+    for fill in &fills {
+        assert_eq!(rig.alerts(&fill.leg()), 1, "{fill:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_coverage_delete_is_tried_again() {
+    let (kept, dropped) = (wallet(82), wallet(83));
+    let mut rig = Rig::new(following(&[kept, dropped])).await;
+    rig.start_live().await;
+    assert!(
+        rig.covered_from(ChainFilter::Wallet(dropped))
+            .await
+            .is_some()
+    );
+    rig.faults().delete_coverage = true;
+    rig.set_interest(following(&[kept]));
+    for _ in 0..3 {
+        rig.second().await;
+    }
+    assert!(
+        rig.covered_from(ChainFilter::Wallet(dropped))
+            .await
+            .is_some()
+    );
+    rig.faults().delete_coverage = false;
+    for _ in 0..10 {
+        if rig
+            .covered_from(ChainFilter::Wallet(dropped))
+            .await
+            .is_none()
+        {
+            break;
+        }
+        rig.second().await;
+    }
+    assert_eq!(rig.covered_from(ChainFilter::Wallet(dropped)).await, None);
+}
+
+#[tokio::test]
+async fn an_idle_start_stores_its_coverage_only_after_its_gap_row() {
+    let followed = wallet(84);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_gap = true;
+    rig.set_interest(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ));
+    for _ in 0..3 {
+        rig.second().await;
+    }
+    assert_eq!(
+        rig.covered_from(ChainFilter::Trades).await,
+        None,
+        "S1 waits for its gap row"
+    );
+    rig.faults().record_gap = false;
+    for _ in 0..10 {
+        if rig.covered_from(ChainFilter::Trades).await.is_some() {
+            break;
+        }
+        rig.second().await;
+    }
+    let covered = rig.covered_from(ChainFilter::Trades).await.unwrap();
+    let gaps = rig.gap_reasons().await;
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    let (reason, from, through) = gaps[0];
+    assert_eq!(reason, GapReason::IdleStart);
+    assert!(from <= through);
+    assert_eq!(through + 1, covered.get());
 }
 
 /// The finality states, by name.
