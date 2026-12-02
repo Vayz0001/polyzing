@@ -810,7 +810,8 @@ fn a_token_is_three_parts_the_first_the_bots_id() {
 }
 
 /// Serves one request on a loopback socket: returns the origin and a task giving the request's
-/// head and body as text, after answering `body` with 200.
+/// head and body as text, the body read through its Content-Length, after answering `body` with
+/// 200.
 #[cfg(test)]
 async fn one_request(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -819,9 +820,25 @@ async fn one_request(body: &'static str) -> (String, tokio::task::JoinHandle<Str
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut read = Vec::new();
         let mut buffer = [0_u8; 4096];
-        while !String::from_utf8_lossy(&read).contains("\r\n\r\n") {
+        let head_end = loop {
+            if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
             let n = socket.read(&mut buffer).await.unwrap();
             assert!(n > 0, "closed before the head ended");
+            read.extend_from_slice(&buffer[..n]);
+        };
+        let length = String::from_utf8_lossy(&read[..head_end])
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while read.len() < head_end + length {
+            let n = socket.read(&mut buffer).await.unwrap();
+            assert!(n > 0, "closed before the body ended");
             read.extend_from_slice(&buffer[..n]);
         }
         let answer = format!(
@@ -1114,6 +1131,9 @@ async fn a_bot_post_carries_the_token_only_in_its_authorization_header() {
         head.contains(&format!("\r\nauthorization: Bot {TOKEN}\r\n")),
         "{head}"
     );
+    let (_, body) = head.split_once("\r\n\r\n").unwrap();
+    let message: Value = serde_json::from_str(body).unwrap();
+    assert!(message.is_object(), "{body}");
     assert_eq!(head.matches(TOKEN_PART).count(), 1, "{head}");
 }
 
