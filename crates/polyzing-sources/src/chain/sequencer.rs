@@ -13,10 +13,11 @@
 //! finality prunes it or it falls [`RETAINED_BLOCKS`] behind the newest head; a log arriving
 //! below either bound is late, so a forgotten log is never released twice.
 //!
-//! When the fallback timer closes a group, its block is refetched by hash, one request per
-//! subscription and block however many providers held part of it. An S2 group's fills go out at
-//! once and the refetch adds the rest as leg revisions; an S3 group's transfers stay held until
-//! the refetch answers or is given up, since a position delta must come out in order. A removal
+//! When the fallback timer closes a group, its block is refetched by hash, however many providers
+//! held part of it: one request per S2 subscription and block, and one per S3 block hash across
+//! every S3 chunk. An S2 group's fills go out at once and the refetch adds the rest as leg
+//! revisions; while an S3 refetch is out, every S2/S3 log of its block stays held until it answers
+//! or is given up, since a position delta must come out in order. A removal
 //! orphans its whole block: the block's held logs are dropped, and a fetch of it is ignored until
 //! a live log of the block arrives again. Held logs and refetches the late floor passes are
 //! discarded and reported, never released out of order.
@@ -394,8 +395,12 @@ impl Sequencer {
 
     /// The answer to `refetch`: the block's logs from `eth_getLogs` by `blockHash`, each with the
     /// subscription whose filter matched it. For an S3 refetch that is the union of every S3
-    /// chunk's filter. The block's groups in the refetch's scope close, the refetch is answered
-    /// (unless the handle is stale), and the logs go in as with [`Sequencer::on_fetched`].
+    /// chunk's filter. While the refetch is outstanding, the block's groups in its scope close
+    /// and it is answered. The logs go in as with [`Sequencer::on_fetched`].
+    ///
+    /// A stale handle (answered, given up, or cancelled by a removal of the block) closes
+    /// nothing: its fetch may predate a re-inclusion of the block, whose new groups may still
+    /// be missing logs that this answer dropped as removed.
     pub fn on_refetched(
         &mut self,
         provider: &ProviderName,
@@ -403,13 +408,13 @@ impl Sequencer {
         logs: Vec<(Subscription, DecodedLog)>,
     ) -> Fetched {
         let scope = Scope::of(refetch.subscription, refetch.block_hash);
-        self.close_scope(scope);
         if self
             .refetching
             .get(&scope)
             .is_some_and(|request| request.refetch.request == refetch.request)
             && let Some(request) = self.refetching.remove(&scope)
         {
+            self.close_scope(scope);
             self.unhold_request(request);
         }
         let mut fetched = Fetched::default();
@@ -942,27 +947,20 @@ impl Sequencer {
 
     /// Releases closed logs in block order while no group of their block or an earlier one is
     /// open and no refetch of an earlier block is outstanding, skipping (and then blocking)
-    /// wallet-token pairs that an earlier held log, a refetch's held transfer or a paused wallet
-    /// holds back. While an S3 refetch of a block is out, every S3 transfer of the block waits.
+    /// wallet-token pairs that an earlier held log or a paused wallet holds back. While an S3
+    /// refetch of a block is out, nothing of the block goes out.
     fn release_ready(&mut self) {
         let open_floor = self.groups.values().map(|group| group.block).min();
         // A refetch may still bring logs of its own block, which may follow that block's released
-        // logs but no later block's; its held transfers hold back their pairs in its block. An S3
-        // refetch may bring a transfer that comes before any S3 transfer of its block (a chunk
-        // can miss what another chunk delivered), so all of them wait for it.
+        // logs but no later block's. An S3 refetch may bring a transfer that comes before any log
+        // of its block for the same wallet and token (a chunk can miss what another chunk
+        // delivered), and which wallets the chunks follow is not known here, so the whole block
+        // waits for it.
         let refetch_floor = self.refetch_floor();
-        let mut floor_pairs: Option<Vec<(Wallet, TokenId)>> = refetch_floor.map(|floor| {
-            self.refetching
-                .values()
-                .filter(|request| request.refetch.block == floor)
-                .flat_map(|request| &request.held)
-                .flat_map(|entry| self.pairs(&entry.log.event))
-                .collect()
-        });
-        let transfers_wait = refetch_floor.is_some_and(|floor| {
+        let s3_floor = refetch_floor.filter(|floor| {
             self.refetching
                 .iter()
-                .any(|(scope, request)| scope.waits() && request.refetch.block == floor)
+                .any(|(scope, request)| scope.waits() && request.refetch.block == *floor)
         });
         let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
         let mut going: Vec<ReadyKey> = Vec::new();
@@ -970,20 +968,14 @@ impl Sequencer {
             let block = ready_key.0;
             if open_floor.is_some_and(|floor| block >= floor)
                 || refetch_floor.is_some_and(|floor| block > floor)
+                || s3_floor == Some(block)
             {
                 break;
             }
-            if refetch_floor == Some(block) {
-                blocked.extend(floor_pairs.take().into_iter().flatten());
-            }
             let pairs = self.pairs(&entry.log.event);
-            let waiting = transfers_wait
-                && refetch_floor == Some(block)
-                && waits_for_refetch(entry.subscription);
-            let held = waiting
-                || pairs
-                    .iter()
-                    .any(|pair| blocked.contains(pair) || self.paused.contains_key(&pair.0));
+            let held = pairs
+                .iter()
+                .any(|pair| blocked.contains(pair) || self.paused.contains_key(&pair.0));
             if held {
                 blocked.extend(pairs);
             } else {
