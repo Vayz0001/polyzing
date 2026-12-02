@@ -310,6 +310,7 @@ enum Done {
     ),
     Swept(Result<Option<Swept>, FetchError>),
     Checked(Result<Checked, FetchError>),
+    Headers(Result<(ProviderName, Vec<ChainBlock>), FetchError>),
 }
 
 /// What woke the task.
@@ -348,6 +349,13 @@ struct Unsent {
 }
 
 impl Unsent {
+    fn has_leg_at(&self, block: BlockNumber) -> bool {
+        self.updates.iter().any(|update| match update {
+            LegUpdate::Revised { leg, .. } => leg.block == block,
+            LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => false,
+        })
+    }
+
     fn leg_blocks(&self) -> BTreeSet<BlockNumber> {
         self.updates
             .iter()
@@ -468,6 +476,9 @@ struct Chain<S> {
     jobs: JoinSet<Done>,
     sweep_job: Option<Id>,
     probe_job: Option<Id>,
+    header_job: Option<Id>,
+    /// The provider that served the last headers read for facts: the next read asks it first.
+    headers_from: Option<ProviderName>,
 
     parts: ChainParts,
     coverage: Coverage,
@@ -553,6 +564,8 @@ where
             jobs: JoinSet::new(),
             sweep_job: None,
             probe_job: None,
+            header_job: None,
+            headers_from: None,
             parts: ChainParts::default(),
             coverage: Coverage::new(),
             unread: BTreeSet::new(),
@@ -809,6 +822,7 @@ where
         self.jobs = JoinSet::new();
         self.sweep_job = None;
         self.probe_job = None;
+        self.header_job = None;
         self.adding.clear();
         self.chunks.clear();
         self.subscribed.clear();
@@ -1162,6 +1176,12 @@ where
                     self.checked(checked).await?;
                 }
             }
+            Done::Headers(read) => {
+                if self.header_job == Some(id) {
+                    self.header_job = None;
+                }
+                self.headers_read(read).await?;
+            }
         }
         Ok(())
     }
@@ -1176,6 +1196,9 @@ where
         }
         if self.probe_job == Some(error.id()) {
             self.probe_job = None;
+        }
+        if self.header_job == Some(error.id()) {
+            self.header_job = None;
         }
     }
 
@@ -2337,9 +2360,9 @@ where
         self.send_unsent().await
     }
 
-    /// Sends the waiting batches in order, each once its legs' block headers are known: one
-    /// not remembered is read from the providers. A read that fails leaves the batch, and every
-    /// later one, waiting for the next tick.
+    /// Sends the waiting batches in order, each once its legs' block headers are known. Headers
+    /// not remembered are read by a job, so a slow or rate-limited provider never holds the task
+    /// back; the batch, and every later one, waits for it, and finality stays below their legs.
     async fn send_unsent(&mut self) -> Result<(), ChainError> {
         while let Some(front) = self.unsent.front_mut() {
             let mut missing = BTreeSet::new();
@@ -2357,33 +2380,8 @@ where
                 }
             }
             if !missing.is_empty() {
-                let providers = self.providers.clone();
-                let read = on_first(&providers, |provider| {
-                    let missing = &missing;
-                    async move {
-                        let mut headers = Vec::with_capacity(missing.len());
-                        for number in missing {
-                            let tag = BlockTag::Number(*number);
-                            headers
-                                .push(provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?);
-                        }
-                        Ok(headers)
-                    }
-                })
-                .await;
-                let headers = match read {
-                    Ok((_, headers)) => headers,
-                    Err(error) => {
-                        warn!(%error, "block headers for facts could not be read; the facts wait");
-                        return Ok(());
-                    }
-                };
-                for header in headers {
-                    self.times.record(header);
-                    if let Some(front) = self.unsent.front_mut() {
-                        front.times.insert(header.number, header.time);
-                    }
-                }
+                self.spawn_headers(missing);
+                return Ok(());
             }
             let Some(batch) = self.unsent.pop_front() else {
                 break;
@@ -2391,6 +2389,61 @@ where
             self.send_batch(batch).await?;
         }
         Ok(())
+    }
+
+    /// Reads the headers of `missing` blocks, first from the provider that served the last
+    /// ones, unless a read is already out.
+    fn spawn_headers(&mut self, missing: BTreeSet<BlockNumber>) {
+        if self.header_job.is_some() {
+            return;
+        }
+        let mut providers = self.providers.clone();
+        if let Some(served) = &self.headers_from {
+            providers.sort_by_key(|provider| provider.config().name() != served);
+        }
+        let handle = self.jobs.spawn(async move {
+            let read = on_first(&providers, |provider| {
+                let missing = &missing;
+                async move {
+                    let mut headers = Vec::with_capacity(missing.len());
+                    for number in missing {
+                        let tag = BlockTag::Number(*number);
+                        headers.push(provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?);
+                    }
+                    Ok(headers)
+                }
+            })
+            .await;
+            Done::Headers(read)
+        });
+        self.header_job = Some(handle.id());
+    }
+
+    /// Remembers the headers a job read and sends what can go. A read that failed leaves the
+    /// batches waiting for the next tick.
+    async fn headers_read(
+        &mut self,
+        read: Result<(ProviderName, Vec<ChainBlock>), FetchError>,
+    ) -> Result<(), ChainError> {
+        match read {
+            Ok((provider, headers)) => {
+                self.headers_from = Some(provider);
+                // A batch keeps its headers itself: one far below the head is not remembered.
+                for header in headers {
+                    for batch in &mut self.unsent {
+                        if batch.has_leg_at(header.number) {
+                            batch.times.entry(header.number).or_insert(header.time);
+                        }
+                    }
+                    self.times.record(header);
+                }
+                self.send_unsent().await
+            }
+            Err(error) => {
+                warn!(%error, "block headers for facts could not be read; the facts wait");
+                Ok(())
+            }
+        }
     }
 
     /// Sends one batch's leg updates, enriched with their markets in one lookup, then its

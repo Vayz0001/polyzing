@@ -243,6 +243,9 @@ pub(crate) struct Model {
     pub(crate) refuse_logs: bool,
     /// The hot provider leaves `eth_getLogs` by range unanswered while set.
     pub(crate) hot_hangs_ranges: bool,
+    /// The hot provider answers a block header asked for by number or hash with 429 and
+    /// `Retry-After: 120` while set.
+    pub(crate) hot_limits_headers: bool,
     /// The blocks from the first number on as the standby still serves them: a stale node.
     stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
@@ -969,6 +972,13 @@ impl Rig {
                     return RpcReply::Error {
                         code: -32_000,
                         message: "down".to_owned(),
+                    };
+                }
+                let numbered = !matches!(params[0].as_str(), Some("latest" | "finalized"));
+                if on_hot && numbered && model.hot_limits_headers {
+                    return RpcReply::Status {
+                        status: 429,
+                        retry_after: Some(120),
                     };
                 }
                 let n = match params[0].as_str() {
@@ -2366,6 +2376,49 @@ async fn a_sweep_takes_nothing_of_a_block_removed_while_it_was_out_and_reinstate
         .filter(|key| key.block_hash.to_string() == new)
         .count();
     assert_eq!(at_new, 2, "the ledger took each fill once, at its new hash");
+}
+
+/// Mines a block with `spec` and sends its log, then its head, waiting for nothing but ticks:
+/// the log's block header is not known when the log arrives.
+async fn fill_before_its_head(rig: &mut Rig, spec: &Spec) -> u64 {
+    let (n, head, note) = {
+        let mut model = rig.model();
+        let n = model.mine(vec![spec.clone()]);
+        let hash = model.hash_of(n);
+        (
+            n,
+            model.block_json(n),
+            model.log_json(n, 0, spec, false, &hash),
+        )
+    };
+    let sent = rig
+        .hot
+        .notify(|params| is_logs(params) && matches(&params[1], spec), note);
+    assert_eq!(sent, 1);
+    rig.tick().await;
+    let what = format!("fill {} alerts", spec.tx);
+    eventually(&what, || rig.alerts(&spec.leg()) == 1).await;
+    assert!(rig.hot.notify(is_heads, head) > 0);
+    rig.tick().await;
+    n
+}
+
+#[tokio::test]
+async fn a_rate_limited_header_read_never_holds_the_chain_task_back() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.model().hot_limits_headers = true;
+    let first = Spec::fill(95, wallet(95), None, 7, 2_000_000);
+    fill_before_its_head(&mut rig, &first).await;
+    // The hot provider now holds its calls for two minutes: the task goes on ticking and the
+    // standby serves the next header.
+    let second = Spec::fill(96, wallet(96), None, 7, 2_000_000);
+    let n = fill_before_its_head(&mut rig, &second).await;
+    let own = UtcMillis::from_millis(i64::try_from(Model::time(n)).unwrap() * 1_000);
+    assert_eq!(rig.book().occurred.get(&second.leg()), Some(&own));
+    for _ in 0..5 {
+        rig.tick().await;
+    }
 }
 
 /// The finality states, by name.
