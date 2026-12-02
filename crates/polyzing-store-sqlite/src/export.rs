@@ -385,18 +385,23 @@ fn value(row: &Row<'_>, idx: usize, field: &Field) -> rusqlite::Result<Value> {
 /// Deletes the tenant's row, and with it every row it owns.
 fn delete(tx: &Transaction<'_>, tenant: TenantId) -> StoreResult<()> {
     let key = tenant_key(tenant);
-    let default: bool = tx
+    // Unknown first, so an unknown id is NotFound however far the instance is set up.
+    let (exists, default): (bool, bool) = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM instance WHERE default_tenant_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM tenants WHERE id = ?1),
+                 EXISTS (SELECT 1 FROM instance WHERE default_tenant_id = ?1)",
             [key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(store_error)?;
+    if !exists {
+        return Err(StoreError::NotFound);
+    }
     if default {
         return Err(StoreError::Conflict);
     }
     // The tenant may hold the highest seqs; the floor keeps a restart from handing them out
-    // again (migration 0015). A refused deletion rolls it back with the job.
+    // again (migration 0015). A failure after it rolls it back with the job.
     let highest = highest_seq(tx).map_err(store_error)?;
     let raised = tx
         .execute(
@@ -404,18 +409,16 @@ fn delete(tx: &Transaction<'_>, tenant: TenantId) -> StoreResult<()> {
             [highest.get()],
         )
         .map_err(store_error)?;
+    // Without the instance row (before first boot's bootstrap) there is no floor to keep, so the
+    // deletion is refused rather than risk a reused seq.
     if raised != 1 {
         return Err(StoreError::Backend(
             format!("the instance row is missing: {raised} rows updated").into(),
         ));
     }
-    match tx
-        .execute("DELETE FROM tenants WHERE id = ?1", [key])
-        .map_err(store_error)?
-    {
-        0 => Err(StoreError::NotFound),
-        _ => Ok(()),
-    }
+    tx.execute("DELETE FROM tenants WHERE id = ?1", [key])
+        .map_err(store_error)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -914,3 +914,32 @@ async fn erasing_prunes_every_unreferenced_fact_and_keeps_what_the_other_tenant_
     assert_eq!(count(&store, fills("fill:shared")).await.unwrap(), 1);
     assert_eq!(count(&store, fills("fill:only-2")).await.unwrap(), 1);
 }
+
+/// A store with tenant `a` and no instance row yet: before first boot's bootstrap.
+async fn before_bootstrap() -> TestResult<(SqliteBackend, SqliteStore, TenantId)> {
+    let backend = SqliteBackend::default();
+    let store = backend.open().await?;
+    let a = store.create_tenant(&TenantSlug::new("a")?, T0).await?;
+    Ok((backend, store, a))
+}
+
+#[tokio::test]
+async fn an_unknown_tenant_is_not_found_even_before_bootstrap() {
+    let (_backend, store, _a) = before_bootstrap().await.unwrap();
+    let deleted = store.delete_tenant(TenantId::new(T0)).await;
+    assert!(matches!(deleted, Err(StoreError::NotFound)), "{deleted:?}");
+}
+
+#[tokio::test]
+async fn erasing_a_tenant_before_bootstrap_fails_closed_and_deletes_nothing() {
+    let (_backend, store, a) = before_bootstrap().await.unwrap();
+    events(&store, a, &["a-1"]).await.unwrap();
+    let before = rows_of(&store, a).await.unwrap();
+    let erased = erase_tenant(&store, a, PRUNE_BATCH).await;
+    assert!(
+        matches!(erased, Err(EraseError::NotDeleted(StoreError::Backend(_)))),
+        "{erased:?}"
+    );
+    assert!(store.tenant(a).await.unwrap().is_some());
+    assert_eq!(rows_of(&store, a).await.unwrap(), before);
+}
