@@ -209,8 +209,8 @@ struct ChannelInfo {
     #[serde(rename = "type")]
     kind: u8,
     guild_id: Option<DiscordGuildId>,
-    #[serde(default)]
-    permission_overwrites: Vec<Overwrite>,
+    /// Discord always sends it for a guild channel; one without it is not read as open.
+    permission_overwrites: Option<Vec<Overwrite>>,
 }
 
 /// The `discord_bot_channel` destination kind: admits the tenant's own guilds and their channels
@@ -290,7 +290,11 @@ impl<S: DiscordInstallationStore + Send + Sync> DiscordBotChannelKind<S> {
         if info.guild_id != Some(channel.guild) || !is_postable(info.kind) {
             return Ok(false);
         }
-        let allowed = postable(bot, channel.guild, &[&info.permission_overwrites]).await?;
+        let overwrites = info
+            .permission_overwrites
+            .as_deref()
+            .ok_or(BotReadError::Unreadable)?;
+        let allowed = postable(bot, channel.guild, &[overwrites]).await?;
         Ok(allowed == [true])
     }
 

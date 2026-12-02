@@ -187,7 +187,7 @@ fn guilds_reply(ids: &[(u64, &str)]) -> Reply {
 fn channel_reply(channel: u64, guild: u64, kind: u8) -> Reply {
     reply(
         200,
-        &json!({"id": channel.to_string(), "type": kind, "guild_id": guild.to_string(), "name": "alerts"}),
+        &json!({"id": channel.to_string(), "type": kind, "guild_id": guild.to_string(), "name": "alerts", "permission_overwrites": []}),
     )
 }
 
@@ -721,9 +721,9 @@ async fn the_channel_picker_lists_text_and_announcement_channels_in_order() {
         200,
         &json!([
             {"id": "301", "type": 2, "name": "voice", "position": 0},
-            {"id": "302", "type": 0, "name": "general", "position": 2},
+            {"id": "302", "type": 0, "name": "general", "position": 2, "permission_overwrites": []},
             {"id": "303", "type": 4, "name": "category", "position": 0},
-            {"id": "304", "type": 5, "name": "news", "position": 1},
+            {"id": "304", "type": 5, "name": "news", "position": 1, "permission_overwrites": []},
         ]),
     )]);
     h.fake.reply(membership(GUILD_A));
@@ -999,7 +999,7 @@ async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
     h.fake.reply([reply(
         200,
         &json!([
-            {"id": "301", "type": 0, "name": "open", "position": 0},
+            {"id": "301", "type": 0, "name": "open", "position": 0, "permission_overwrites": []},
             {"id": "302", "type": 0, "name": "read-only", "position": 1, "permission_overwrites": [
                 {"id": everyone, "type": role, "allow": "0", "deny": "2048"},
             ]},
@@ -1484,4 +1484,53 @@ async fn a_global_limit_met_on_a_read_holds_sends_and_a_route_limit_does_not() {
             assert!(matches!(sent, SendOutcome::Sent(_)), "{sent:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_postable_channel_without_its_overwrites_is_unavailable_never_open() {
+    let h = harness().await;
+    h.claim(&[(GUILD_A, "Alpha")]).await;
+    h.fake.reply([reply(
+        200,
+        &json!([
+            {"id": "301", "type": 2, "name": "voice", "position": 0},
+            {"id": "302", "type": 0, "name": "unknown", "position": 1},
+        ]),
+    )]);
+    assert_eq!(
+        within(h.setup.channels(h.a, guild(GUILD_A))).await,
+        Err(DiscordSetupError::Unavailable)
+    );
+    let asked = h.fake.received().len();
+
+    h.fake.reply([reply(
+        200,
+        &json!({"id": CHANNEL_A.to_string(), "type": 0, "guild_id": GUILD_A.to_string(), "name": "alerts"}),
+    )]);
+    let refused = h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await;
+    assert!(
+        matches!(refused, Err(PrepareError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        h.fake.received().len(),
+        asked + 1,
+        "refused on the channel alone, before the bot's membership is read"
+    );
+
+    // A channel nobody posts in needs none; an explicit empty list is no overwrite at all.
+    h.fake.reply([reply(
+        200,
+        &json!([
+            {"id": "301", "type": 2, "name": "voice", "position": 0},
+            {"id": "302", "type": 0, "name": "open", "position": 1, "permission_overwrites": []},
+        ]),
+    )]);
+    h.fake.reply(membership(GUILD_A));
+    assert_eq!(
+        within(h.setup.channels(h.a, guild(GUILD_A)))
+            .await
+            .map(|channels| channels.len()),
+        Ok(1)
+    );
 }

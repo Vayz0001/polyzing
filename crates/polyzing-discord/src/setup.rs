@@ -100,8 +100,8 @@ struct ListedChannel {
     kind: u8,
     name: Option<String>,
     position: Option<i64>,
-    #[serde(default)]
-    permission_overwrites: Vec<Overwrite>,
+    /// Discord always sends it for a guild channel; one without it is not read as open.
+    permission_overwrites: Option<Vec<Overwrite>>,
 }
 
 /// A channel's permission overwrite, of a role (the guild's id for @everyone) or of a member.
@@ -425,8 +425,10 @@ impl<S: DiscordInstallationStore + Send + Sync> BotSetup<S> {
         listed.retain(|channel| is_postable(channel.kind));
         let overwrites: Vec<&[Overwrite]> = listed
             .iter()
-            .map(|channel| channel.permission_overwrites.as_slice())
-            .collect();
+            .map(|channel| channel.permission_overwrites.as_deref())
+            .collect::<Option<_>>()
+            .ok_or(BotReadError::Unreadable)
+            .map_err(unavailable)?;
         let allowed = postable(self.installs.bot(), guild, &overwrites)
             .await
             .map_err(unavailable)?;

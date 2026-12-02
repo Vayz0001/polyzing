@@ -415,7 +415,7 @@ mod tests {
             // The startup claim.
             ok(json!([{"id": everyone, "name": "Trading desk"}])),
             // Prepare: the channel, the bot's user, the guild's roles and the bot's member.
-            ok(json!({"id": CHANNEL.to_string(), "type": 0, "guild_id": everyone})),
+            ok(json!({"id": CHANNEL.to_string(), "type": 0, "guild_id": everyone, "permission_overwrites": []})),
             ok(json!({"id": "123456789012345678"})),
             ok(json!([{"id": everyone, "permissions": "19456"}])),
             ok(json!({"roles": []})),
