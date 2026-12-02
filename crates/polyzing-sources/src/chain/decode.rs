@@ -446,7 +446,8 @@ fn item(id: Word, value: Word) -> Result<TransferItem, AbiError> {
 }
 
 fn ctf_resolution(log: &RawLog) -> Result<Resolution, AbiError> {
-    let [condition, _oracle, _question] = indexed(log)?;
+    let [condition, oracle, _question] = indexed(log)?;
+    abi::address(&oracle)?;
     let words = Words::new(&log.data)?;
     let slots = abi::small_uint(&words.word(0)?)?;
     let mut tails = words.tails(2);

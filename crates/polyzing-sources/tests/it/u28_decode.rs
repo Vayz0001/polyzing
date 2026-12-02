@@ -1341,3 +1341,28 @@ fn ctf_settlements_are_checked_against_their_abi() {
         assert_eq!(decoder.decode(&log), Err(error));
     }
 }
+
+/// A Conditional Tokens resolution's indexed oracle is an address word.
+#[test]
+fn a_ctf_resolutions_oracle_is_an_address() {
+    let decoder = decoder();
+    let mut oracle = address_word(EXCHANGE_V3);
+    oracle[0] = 1;
+    let log = log_of(
+        CONDITIONAL_TOKENS,
+        vec![
+            abi::CTF_CONDITION_RESOLUTION,
+            [0xcc; 32],
+            oracle,
+            [0x22; 32],
+        ],
+        &[word(2), word(64), word(2), word(0), word(1)],
+    );
+    assert_eq!(
+        decoder.decode(&log),
+        Err(malformed(
+            Topic::CtfConditionResolution,
+            AbiError::NotAnAddress
+        ))
+    );
+}
