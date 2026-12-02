@@ -360,9 +360,9 @@ fn tick_size_change_sets_the_tick_and_re_epochs_depth_only_when_it_changes() {
     let mut book = synced_book();
     let epoch = book.epoch();
     let bid_depth = book.depth_epoch(BookSide::Bid);
-    book.tick_size_change(tick(10));
+    book.tick_size_change(tick(10), at(1));
     assert_eq!(book.depth_epoch(BookSide::Bid), bid_depth);
-    book.tick_size_change(tick(1));
+    book.tick_size_change(tick(1), at(2));
     assert_eq!(book.tick(), tick(1));
     assert_ne!(book.depth_epoch(BookSide::Bid), bid_depth);
     assert_eq!(book.epoch(), epoch);
@@ -379,6 +379,80 @@ fn tick_size_change_sets_the_tick_and_re_epochs_depth_only_when_it_changes() {
     book.apply_snapshot(&with_tick, Origin::Socket);
     assert_eq!(book.tick(), tick(10));
     assert_ne!(book.depth_epoch(BookSide::Ask), ask_depth);
+}
+
+#[test]
+fn an_older_snapshot_never_rolls_back_a_newer_tick() {
+    let mut book = Book::new(tick(10));
+    book.tick_size_change(tick(1), at(1));
+    let rest = Snapshot {
+        tick: Some(tick(10)),
+        ..snapshot(0, &[(500, 100)], &[(520, 100)])
+    };
+    assert_eq!(
+        book.apply_snapshot(&rest, Origin::Rest),
+        SnapshotOutcome::Applied
+    );
+    assert_eq!(book.tick(), tick(1));
+    // Nor does an older tick frame; a snapshot at the tick's time or later sets it.
+    book.tick_size_change(tick(10), at(0));
+    assert_eq!(book.tick(), tick(1));
+    let newer = Snapshot {
+        tick: Some(tick(10)),
+        ..snapshot(1, &[(500, 100)], &[(520, 100)])
+    };
+    assert_eq!(
+        book.apply_snapshot(&newer, Origin::Socket),
+        SnapshotOutcome::Applied
+    );
+    assert_eq!(book.tick(), tick(10));
+}
+
+#[test]
+fn a_zero_size_after_a_repeated_price_removes_the_level() {
+    let mut book = Book::new(tick(10));
+    let repeated = snapshot(
+        0,
+        &[(500, 10), (500, 0), (490, 0), (490, 20)],
+        &[(520, 5), (520, 0)],
+    );
+    assert_eq!(
+        book.apply_snapshot(&repeated, Origin::Socket),
+        SnapshotOutcome::Applied
+    );
+    assert_eq!(book.best(), best(Some(490), None));
+    assert_eq!(
+        book.depth(BookSide::Bid, p(20)),
+        Some(Usdc::from_micros(9_800_000).unwrap())
+    );
+}
+
+#[test]
+fn an_unreported_change_at_or_above_a_desynced_best_leaves_that_side_unknown() {
+    let mut book = synced_book();
+    let next = change(2, BookSide::Ask, 530, 150, Some(best(Some(490), Some(520))));
+    assert_eq!(book.apply_price_change(&next), ChangeOutcome::Mismatch);
+    // The reported best bid goes in a frame that reports no best levels: no bid is known.
+    let removal = change(3, BookSide::Bid, 490, 0, None);
+    assert_eq!(book.apply_price_change(&removal), ChangeOutcome::Applied);
+    assert_eq!(book.best(), best(None, Some(520)));
+    // A better ask than the reported one leaves the ask unknown too.
+    let better = change(4, BookSide::Ask, 510, 10, None);
+    assert_eq!(book.apply_price_change(&better), ChangeOutcome::Applied);
+    assert_eq!(book.best(), best(None, None));
+    // A fresh report brings both back, and a snapshot repairs the book.
+    let report = change(5, BookSide::Bid, 480, 10, Some(best(Some(480), Some(510))));
+    assert_eq!(book.apply_price_change(&report), ChangeOutcome::Applied);
+    assert_eq!(book.best(), best(Some(480), Some(510)));
+    let removal = change(6, BookSide::Ask, 510, 0, None);
+    book.apply_price_change(&removal);
+    assert_eq!(book.best(), best(Some(480), None));
+    let repair = snapshot(7, &[(480, 10)], &[(515, 10)]);
+    assert_eq!(
+        book.apply_snapshot(&repair, Origin::Rest),
+        SnapshotOutcome::Applied
+    );
+    assert_eq!(book.best(), best(Some(480), Some(515)));
 }
 
 #[test]

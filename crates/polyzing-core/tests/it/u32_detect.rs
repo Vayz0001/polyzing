@@ -17,13 +17,16 @@ use polyzing_core::detect::window::{Bucket, DetectorWindow, MAX_SKEW, Window, ob
 use polyzing_core::entitlements::{Cap, LimitExceeded, LimitKind, Limits};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::kinds::{Edge, EventKind, SignalEdge};
-use polyzing_core::ids::{EventId, RuleId, RuleVersion, TenantId, TokenId};
+use polyzing_core::ids::{
+    DestinationId, EventId, ListId, RuleId, RuleVersion, SourceId, TenantId, TokenId,
+};
 use polyzing_core::money::{Bps, Price, Shares, SignedUsdc, Usdc, parse_strict};
-use polyzing_core::rules::ast::{BookPrice, OnUnknown};
+use polyzing_core::rules::ast::{BookPrice, ListKind, OnUnknown, RuleBody};
 use polyzing_core::rules::catalog::{FactType, TriggerKind, facts, facts_schema};
 use polyzing_core::rules::compile::{
-    BookSide, CompiledFrequency, CompiledRule, CompiledSeverity, CompiledTrigger, DepthDirection,
-    FireMode, MoveDirection, Rearm, Selector,
+    AnyRules, BookSide, CompiledFrequency, CompiledRule, CompiledSeverity, CompiledTrigger,
+    DepthDirection, DestinationRef, FireMode, MoveDirection, Rearm, RefResolver, Selector, compile,
+    parse_json,
 };
 use polyzing_core::severity::{Scope, Severity};
 use proptest::prelude::*;
@@ -474,6 +477,187 @@ fn a_spec_comes_from_a_compiled_detector_rule_and_only_with_a_fixed_window() {
     );
 }
 
+/// A tenant with no destinations, lists or sources.
+struct NoRefs;
+
+impl RefResolver for NoRefs {
+    fn destination(&self, _id: DestinationId) -> Option<DestinationRef<'_>> {
+        None
+    }
+
+    fn list(&self, _id: ListId) -> Option<ListKind> {
+        None
+    }
+
+    fn has_source(&self, _id: SourceId) -> bool {
+        false
+    }
+
+    fn auto_route(&self) -> &[DestinationId] {
+        &[]
+    }
+
+    fn any_rules(&self) -> AnyRules {
+        AnyRules {
+            tenant: 0,
+            instance: 0,
+            instance_cap: Cap::Unlimited,
+        }
+    }
+}
+
+/// Whether compile accepts a `kind` detector rule with `window`, which must then make a detector
+/// spec; compile may refuse only the window.
+fn compiles_with_window(kind: &str, window: &str) -> bool {
+    let trigger = match kind {
+        "book.price_move" => json!({"kind": kind, "tokens": {"ids": [TOKEN.to_string()]},
+            "price": "best_bid", "direction": "down", "delta": "0.05", "window": window}),
+        _ => json!({"kind": kind, "tokens": {"ids": [TOKEN.to_string()]}, "side": "bid",
+            "band": {"from": "best", "width": "0.02"}, "direction": "grow",
+            "delta_usd": "20000", "window": window}),
+    };
+    let rule = json!({"schema": "polyzing.rule/v1", "name": "Window", "trigger": trigger,
+        "severity": "warn", "routes": []});
+    let body: RuleBody = parse_json(&rule).unwrap();
+    match compile(&body, &NoRefs, &Limits::default()) {
+        Ok(compiled) => {
+            // from_rule refuses a window that is not a DetectorWindow.
+            let spec = DetectorSpec::from_rule(&compiled);
+            assert!(spec.is_ok(), "{kind} {window}: {spec:?}");
+            true
+        }
+        Err(errors) => {
+            assert!(
+                errors
+                    .iter()
+                    .all(|error| error.pointer == "/trigger/window"),
+                "{kind} {window}: {errors:?}"
+            );
+            false
+        }
+    }
+}
+
+#[test]
+fn every_window_compile_accepts_is_a_detector_window() {
+    let accepted: Vec<_> = (1..=7_200_u64)
+        .filter(|seconds| compiles_with_window("book.price_move", &format!("{seconds}s")))
+        .map(Duration::from_secs)
+        .collect();
+    let windows: Vec<_> = DetectorWindow::ALL
+        .iter()
+        .map(|window| window.as_duration())
+        .collect();
+    assert_eq!(accepted, windows);
+    for window in DetectorWindow::ALL {
+        for kind in ["book.price_move", "book.depth_change"] {
+            assert!(
+                compiles_with_window(kind, window.as_str()),
+                "{kind} {window:?}"
+            );
+        }
+    }
+    for refused in ["2m", "90m", "2h", "1d"] {
+        assert!(
+            !compiles_with_window("book.depth_change", refused),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn a_rule_registered_on_a_known_false_reading_fires_at_the_next_crossing() {
+    let mut shard = Shard::new(tick(10));
+    let edited = rule(1);
+    let added = rule(2);
+    shard.register(edited, bid_move(MoveDirection::Down, 50, 10));
+    ladder(&mut shard);
+    assert!(shard.bids(10, &[(500, 0)]).is_empty(), "0.03 is not 0.05");
+    // A new rule on the shared key, and an edit: version 2 comes before version 1 goes.
+    shard.register(added, bid_move(MoveDirection::Down, 50, 10));
+    shard
+        .registry
+        .register(
+            Registration {
+                tenant: tenant(1),
+                rule_id: edited,
+                rule_version: version(2),
+                token: TOKEN,
+                spec: bid_move(MoveDirection::Down, 50, 10),
+            },
+            &Limits::default(),
+        )
+        .unwrap();
+    shard.registry.unregister(edited, version(1));
+    let fired = shard.bids(20, &[(470, 0)]);
+    assert_eq!(
+        summary(&fired),
+        [(added, Edge::Crossed, 1), (edited, Edge::Crossed, 1)]
+    );
+    assert_eq!(fired[1].rule_version, version(2));
+}
+
+#[test]
+fn a_depth_rule_registered_on_a_known_false_reading_fires_at_the_next_crossing() {
+    let mut shard = Shard::new(tick(10));
+    shard.register(rule(1), bid_wall(100));
+    wall_book(&mut shard);
+    assert!(
+        shard.bids(1, &[(490, 1_090)]).is_empty(),
+        "$44.10 more is not $100"
+    );
+    shard.register(rule(2), bid_wall(100));
+    assert_eq!(
+        summary(&shard.bids(2, &[(490, 1_300)])),
+        [(rule(1), Edge::Crossed, 1), (rule(2), Edge::Crossed, 1)]
+    );
+}
+
+#[test]
+fn a_waiting_rule_arms_below_its_threshold_not_only_below_its_clear_level() {
+    let mut shard = Shard::new(tick(10));
+    shard.register(rule(1), bid_move(MoveDirection::Down, 50, 10));
+    shard.snapshot(
+        0,
+        &[(500, 100), (460, 100), (450, 100), (440, 100)],
+        &[(600, 100)],
+    );
+    assert!(shard.bids(10, &[(500, 0)]).is_empty(), "0.04 is not 0.05");
+    assert_eq!(
+        summary(&shard.bids(20, &[(460, 0)])),
+        [(rule(1), Edge::Crossed, 1)]
+    );
+    // Registered while the move is exactly the threshold, it waits: a deeper fall without a
+    // reading below 0.05 first fires nothing.
+    shard.register(rule(2), bid_move(MoveDirection::Down, 50, 10));
+    assert!(shard.observe(21).is_empty());
+    assert!(shard.bids(22, &[(450, 0)]).is_empty());
+    // 0.04 is below the threshold, though not below the clear level (0.8 x 0.05): it arms.
+    assert!(shard.bids(30, &[(460, 100)]).is_empty());
+    assert_eq!(
+        summary(&shard.bids(31, &[(460, 0)])),
+        [(rule(2), Edge::Crossed, 1)]
+    );
+}
+
+#[test]
+fn an_older_rest_snapshot_does_not_roll_back_a_newer_tick() {
+    let mut shard = Shard::new(tick(10));
+    shard.register(rule(1), bid_wall(100));
+    shard.book.tick_size_change(tick(1), at(1));
+    let rest = Snapshot {
+        timestamp: at(0),
+        bids: levels(&[(500, 1_000), (490, 1_000), (470, 1_000)]),
+        asks: levels(&[(550, 1_000)]),
+        tick: Some(tick(10)),
+    };
+    shard.book.apply_snapshot(&rest, Origin::Rest);
+    assert_eq!(shard.book.tick(), tick(1));
+    assert!(shard.observe(1).is_empty());
+    // The best bid moves two 0.001 ticks: Unknown, though the band gains $1,004.
+    assert!(shard.bids(2, &[(502, 2_000)]).is_empty());
+}
+
 #[test]
 fn incident_numbers_increase_per_open() {
     let mut shard = Shard::new(tick(10));
@@ -707,7 +891,7 @@ fn tick_size_change_changes_the_tick_of_the_unknown_rule() {
         shard.register(rule(1), bid_wall(100));
         wall_book(&mut shard);
         if let Some(new_tick) = new_tick {
-            shard.book.tick_size_change(new_tick);
+            shard.book.tick_size_change(new_tick, at(1));
         }
         assert!(shard.observe(1).is_empty());
         // The best bid moves 0.002 and the band gains $1,004.

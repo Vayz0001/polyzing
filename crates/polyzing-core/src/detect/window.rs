@@ -100,8 +100,8 @@ impl DetectorWindow {
 
     /// Its length.
     #[must_use]
-    pub const fn as_duration(self) -> Duration {
-        Duration::from_secs(self.seconds() as u64)
+    pub fn as_duration(self) -> Duration {
+        Duration::from_secs(u64::from(self.seconds()))
     }
 
     /// The name rules and facts use, such as `1m`.

@@ -222,9 +222,11 @@ impl Registry {
     }
 
     /// Adds a rule version's detector on a token. It shares the series of an existing key;
-    /// a new key counts against the tenant's `detectors_per_token`. The rule starts waiting
-    /// for a reading below its threshold. A new rule version that keeps its key should be
-    /// registered before the old one is unregistered, so the key's observations carry over.
+    /// a new key counts against the tenant's `detectors_per_token`. The rule starts armed when
+    /// the key's latest reading is known and below its threshold, and otherwise waits for such a
+    /// reading, so a condition already true at creation never fires. A new rule version that
+    /// keeps its key should be registered before the old one is unregistered, so the key's
+    /// observations carry over and its next crossing fires.
     ///
     /// # Errors
     ///
@@ -270,7 +272,7 @@ impl Registry {
         if !detectors.series.iter().any(|series| series.key() == key) {
             detectors.series.push(Series::new(key.0, key.1));
         }
-        detectors.rules.push(RuleEdge {
+        let mut rule = RuleEdge {
             tenant,
             rule_id,
             rule_version,
@@ -278,7 +280,12 @@ impl Registry {
             spec,
             phase: Phase::Waiting,
             incident: 0,
-        });
+        };
+        if let Some(tick) = detectors.tick {
+            let reading = rule.reading(&detectors.series, tick);
+            rule.arm_below_threshold(reading.as_ref());
+        }
+        detectors.rules.push(rule);
         Ok(())
     }
 
@@ -335,11 +342,12 @@ impl Registry {
             _ => at,
         };
         detectors.latest = Some(at);
+        let tick = book.tick();
+        detectors.tick = Some(tick);
         let bucket = Bucket::of(at);
         for series in &mut detectors.series {
             series.observe(book, bucket);
         }
-        let tick = book.tick();
         for rule in &mut detectors.rules {
             let reading = rule.reading(&detectors.series, tick);
             // Only a known reading crosses or clears, so an edge always has its reading.
@@ -366,6 +374,8 @@ impl Registry {
 struct Detectors {
     /// The newest observation time.
     latest: Option<UtcMillis>,
+    /// The book's tick at the newest observation, which depth readings need.
+    tick: Option<Tick>,
     /// One series per distinct key.
     series: Vec<Series>,
     /// Every registered rule version, in registration order.
@@ -542,8 +552,8 @@ impl RuleEdge {
     fn step(&mut self, reading: Option<&Reading>, at: UtcMillis) -> Option<Edge> {
         let level = reading.map(|reading| self.level(reading.strength()));
         match (self.phase, level) {
-            (Phase::Waiting, Some(Level::Below | Level::Clear)) => {
-                self.phase = Phase::Armed;
+            (Phase::Waiting, _) => {
+                self.arm_below_threshold(reading);
                 None
             }
             (Phase::Armed, Some(Level::Crossed)) => {
@@ -567,7 +577,15 @@ impl RuleEdge {
                 self.phase = Phase::Open { below_since: None };
                 None
             }
-            (Phase::Waiting | Phase::Armed, _) => None,
+            (Phase::Armed, _) => None,
+        }
+    }
+
+    /// Arms a waiting rule when `reading` is known and below its threshold.
+    fn arm_below_threshold(&mut self, reading: Option<&Reading>) {
+        let below = reading.is_some_and(|reading| self.level(reading.strength()) != Level::Crossed);
+        if self.phase == Phase::Waiting && below {
+            self.phase = Phase::Armed;
         }
     }
 
