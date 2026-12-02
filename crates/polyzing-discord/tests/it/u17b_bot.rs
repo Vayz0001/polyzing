@@ -1077,7 +1077,7 @@ async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
 }
 
 #[tokio::test]
-async fn the_owner_may_post_where_its_roles_deny_and_an_unreadable_guild_is_unavailable() {
+async fn the_owner_may_post_where_its_roles_deny_and_an_unreadable_owner_is_not_the_owner() {
     let h = harness().await;
     h.claim(&[(GUILD_A, "Alpha")]).await;
     let read_only = json!([{"id": GUILD_A.to_string(), "type": 0, "allow": "0", "deny": "2048"}]);
@@ -1093,10 +1093,9 @@ async fn the_owner_may_post_where_its_roles_deny_and_an_unreadable_guild_is_unav
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: large_guild(GUILD_A),
     }]);
-    let refused = h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await;
-    assert!(
-        matches!(refused, Err(PrepareError::Unavailable(_))),
-        "{refused:?}"
+    assert_eq!(
+        pointers(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await),
+        ["/channel_id"]
     );
 }
 
@@ -1339,6 +1338,53 @@ async fn a_guild_larger_than_one_answer_is_admitted_and_listed() {
         Ok(1),
         "the channel listing too"
     );
+}
+
+#[tokio::test]
+async fn a_large_guild_omits_its_read_only_channel_and_lists_the_rest() {
+    let h = harness().await;
+    h.store
+        .claim_guilds(h.a, &[guild(GUILD_A)], T0)
+        .await
+        .unwrap();
+    let open = json!({"id": CHANNEL_A.to_string(), "type": 0, "guild_id": GUILD_A.to_string(), "name": "alerts", "position": 0, "permission_overwrites": []});
+    let read_only = json!({"id": CHANNEL_B.to_string(), "type": 0, "guild_id": GUILD_A.to_string(), "name": "news", "position": 1, "permission_overwrites": [{"id": GUILD_A.to_string(), "type": 0, "allow": "0", "deny": "2048"}]});
+    let origin = by_path(vec![
+        (
+            format!("/api/v10/channels/{CHANNEL_B}"),
+            read_only.to_string(),
+        ),
+        (
+            format!("/api/v10/guilds/{GUILD_A}/channels"),
+            json!([open, read_only]).to_string(),
+        ),
+        (
+            "/api/v10/users/@me".to_owned(),
+            json!({"id": BOT_USER.to_string()}).to_string(),
+        ),
+        (format!("/api/v10/guilds/{GUILD_A}"), large_guild(GUILD_A)),
+        (
+            format!("/api/v10/guilds/{GUILD_A}/roles"),
+            roles_body(GUILD_A, POST),
+        ),
+        (
+            format!("/api/v10/guilds/{GUILD_A}/members/{BOT_USER}"),
+            json!({"roles": [BOT_ROLE.to_string()]}).to_string(),
+        ),
+    ])
+    .await;
+    let (kind, setup) = on_origin(&h, &origin);
+    let channels = within(setup.channels(h.a, guild(GUILD_A))).await.unwrap();
+    assert_eq!(
+        channels
+            .iter()
+            .map(|channel| channel.id.get())
+            .collect::<Vec<_>>(),
+        [CHANNEL_A]
+    );
+    let id = DestinationId::new(h.clock.now());
+    let refused = within(kind.prepare(h.a, id, &config(GUILD_A, CHANNEL_B), None)).await;
+    assert_eq!(pointers(refused), ["/channel_id"]);
 }
 
 // --- A timed-out bot ---------------------------------------------------------------------------

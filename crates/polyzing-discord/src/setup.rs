@@ -15,7 +15,8 @@
 //! Send Messages and Embed Links, as alerts are embeds. A destination's channel is checked alike
 //! when it is saved (`crate::installations`). The roles come from `GET /guilds/{id}/roles`, never
 //! from the guild object, which emojis and stickers can make longer than the client reads; that
-//! object is read for its owner only when the roles deny a channel. A bot under a timeout
+//! object is read for its owner only when the roles deny a channel, and a bot whose ownership
+//! cannot be read is taken not to own the guild, which can only deny it more. A bot under a timeout
 //! (`communication_disabled_until`, read against the clock) posts nowhere until it ends.
 //!
 //! A listing's answer is read up to the Discord client's body limit (64 KiB); a guild with so many
@@ -265,8 +266,9 @@ async fn bot_member(bot: &DiscordBot, guild: DiscordGuildId) -> Result<BotMember
 /// Whether the bot may post in each of `guild`'s channels with `overwrites`, in order.
 ///
 /// Its roles decide, unless they deny a channel: then whether the bot owns the guild is read, from
-/// the guild's own answer, which a large guild can make too long to read. That is rare, as a bot
-/// seldom owns a guild, and answers [`BotReadError::Unreadable`] rather than a guess.
+/// the guild's own answer, which a large guild can make too long to read. A bot whose ownership
+/// cannot be read counts as not owning the guild: ownership only adds permissions, so the guess
+/// can refuse a channel the bot could post in, never admit one it cannot.
 pub(crate) async fn postable(
     bot: &DiscordBot,
     guild: DiscordGuildId,
@@ -283,13 +285,13 @@ pub(crate) async fn postable(
     if by_roles.iter().all(|allowed| *allowed) {
         return Ok(by_roles);
     }
-    let owner: GuildOwner = bot
+    let owner: Result<GuildOwner, BotReadError> = bot
         .read(&Route::GetGuild {
             guild_id: guild.get(),
             with_counts: false,
         })
-        .await?;
-    if owner.owner_id.get() != member.user {
+        .await;
+    if !matches!(owner, Ok(owner) if owner.owner_id.get() == member.user) {
         return Ok(by_roles);
     }
     let owner = member.owning();
