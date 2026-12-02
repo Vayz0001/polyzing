@@ -18,8 +18,7 @@
 //! A chain finality step (`FactsItem::Finality`) or a source cursor advance (`FactsItem::Cursor`)
 //! is not evaluated: the batch that takes it commits it after its other writes, in lane order, so
 //! it lands in the commit of the facts sent before it, or a later one, never an earlier one
-//! (A §6.7). One taken during the final drain at shutdown with no fact beside it is dropped; its
-//! source then replays from the stored cursor, which the engine makes a no-op.
+//! (A §6.7).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;

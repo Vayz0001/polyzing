@@ -311,11 +311,18 @@ pub struct FinalityCommit {
 /// A wallet-token's row only moves forward, by `applied_through`: a written row whose
 /// `applied_through` is older than the stored row's is ignored, so a late or replayed step never
 /// undoes a newer one; a newer one replaces it. One with the same `applied_through` also
-/// replaces it: that is a re-baseline at the same block (the size checked again, `Unknown` back to
-/// `Known`), or a replayed step that writes the same row again.
+/// replaces it, last write wins: that is a re-baseline at the same block (the size checked
+/// again, `Unknown` back to `Known`).
 ///
-/// There is no `last_event_at`: the audit (U33) takes the bound it compares rows against from
-/// the block time of `applied_through`.
+/// The store cannot tell a same-block re-baseline from a replay of the row it superseded
+/// (`Unknown` at B, re-baselined to `Known` at B, then the first row again brings `Unknown`
+/// back), so the producer rules replays out: the position tracker (U33) is the only writer of a
+/// wallet-token's rows; within a run it emits same-block rows in the order it decided them; and
+/// after a restart it emits nothing at or below the stored chain cursor again.
+///
+/// There is no `last_event_at`: the hourly audit (U33) compares each `/v2/positions` row's own
+/// `last_event_at` with `block_time(chain_cursor) - 5 s`, the global chain cursor (A §5), never
+/// with a row's `applied_through`, which a quiet position never advances.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalizedPosition {
     /// The wallet.
