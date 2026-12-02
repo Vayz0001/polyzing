@@ -13,8 +13,9 @@
 //! signing secret, and any unexpired prior secret.
 //!
 //! A URL can hold the receiver's own credential in its path or query, so the URL appears only in
-//! the sealed config. The `target` hashes the URL alone; only changing it skips queued rows
-//! (A §7.1). The public config shows only the URL's origin,
+//! the sealed config. Targets depend on the URL and class, not on the body preset or secret.
+//! A class change skips queued rows whose routing policy no longer applies. The public config
+//! shows only the URL's origin,
 //! marking where a path or query was, the preset if noncanonical, a masked secret, and when
 //! the replaced secret stops signing.
 //!
@@ -30,7 +31,8 @@
 //! included), a timeout, a network error or an egress refusal is a retry, and the actor's
 //! schedule, expiry and disable rule decide what follows (A §7.3). Only a 429's `Retry-After` is
 //! passed on, as a 429 uses none of a row's tries; any other failure keeps to the schedule. A
-//! `Retry-After` date counts from when the answer came. A failed rule-version lookup retries.
+//! `Retry-After` dates count from when the answer came. Failed rule-version lookups retry without
+//! spending a receiver attempt or affecting its failure streak.
 //! A missing version, render error, or unreadable config fails as `failed(render)`.
 //!
 //! **Verify.** `verify` sends a signed ping in the destination's format with a fresh `webhook-id`.
@@ -64,8 +66,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::kinds::{
-    ConfigProblem, ConfigUnreadable, DestinationKindOps, PrepareError, PreparedConfig,
-    VerifyOutcome,
+    ConfigProblem, ConfigTarget, ConfigUnreadable, DestinationKindOps, PrepareError,
+    PreparedConfig, VerifyOutcome,
 };
 use crate::registry::{FailureScope, SendOutcome, SendRequest, Sender};
 use crate::webhook_bodies::{Body, BodyError, HumanRenderer, WebhookBody};
@@ -307,7 +309,7 @@ impl Sender for WebhookSender {
                     tracing::warn!(%error, %destination, %delivery, "a webhook delivery's rule version cannot be read now");
                     return SendOutcome::Retry {
                         after: None,
-                        error: DeliveryError::Network,
+                        error: DeliveryError::Lookup,
                     };
                 }
                 Err(error) => {
@@ -559,9 +561,13 @@ fn rotation_in_progress(until: UtcMillis) -> PrepareError {
     }
 }
 
-/// Hash only the URL so preset and secret edits leave queued work at the same generation.
-fn target(url: &Url) -> String {
-    ContentHash::of_json(&Value::from(url.as_str())).to_string()
+/// Keep the legacy Machine target. Human work is fenced separately because it can be digested.
+fn target(url: &Url) -> ConfigTarget {
+    let url = url.as_str();
+    ConfigTarget::ByClass {
+        machine: ContentHash::of_json(&Value::from(url)).to_string(),
+        human: ContentHash::of_json(&serde_json::json!([url, "human"])).to_string(),
+    }
 }
 
 fn problem(pointer: &str, detail: impl Into<String>) -> ConfigProblem {

@@ -870,6 +870,14 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
                     .retry_at(tenant, id, token, retry(wait), &error, now);
                 (written.await, Some(limited))
             }
+            SendOutcome::Retry {
+                after,
+                error: error @ DeliveryError::Lookup,
+            } => {
+                let at = retry(after.unwrap_or(STORE_RETRY_CAP));
+                let written = self.store.retry_at(tenant, id, token, at, &error, now);
+                (written.await, Some(self.rate_limited))
+            }
             SendOutcome::Retry { after, error } => {
                 let tried = self
                     .row

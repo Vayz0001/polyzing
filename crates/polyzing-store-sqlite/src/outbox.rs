@@ -778,11 +778,10 @@ enum Attempt {
 }
 
 impl Attempt {
-    /// A failed attempt, unless `error` is a render failure: a bug of ours that reached no
-    /// receiver, so it says nothing about the destination.
+    /// A failed attempt, unless it reached no receiver and says nothing about the destination.
     fn failed(error: DeliveryError, disposition: FailDisposition) -> Option<Self> {
         match (error, disposition) {
-            (DeliveryError::Render, _) => None,
+            (DeliveryError::Render | DeliveryError::Lookup, _) => None,
             (error, FailDisposition::Final) => Some(Self::Failed(error)),
             (error, FailDisposition::Refused) => Some(Self::Refused(error)),
         }
@@ -1281,7 +1280,8 @@ fn exclude(
 /// the destination's `config_generation` as it stands in this transaction, and only while the
 /// destination is active: a replay sends to the config it was asked for, and an edit after it
 /// skips the rows again at send. `max_delivery_delay` counts from `now` for them
-/// (`replayed_at`). The rows of a deleted, disabled or suspended destination stay skipped.
+/// (`replayed_at`). Inactive destinations and digests that now target a Machine destination
+/// stay skipped.
 fn requeue_skipped(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1297,7 +1297,8 @@ fn requeue_skipped(
              WHERE tenant_id = ?2 AND destination_id = ?3 AND status = 'skipped'
                AND reason = 'destination_changed'
                AND EXISTS (SELECT 1 FROM destinations
-                           WHERE tenant_id = ?2 AND id = ?3 AND status = 'active')
+                           WHERE tenant_id = ?2 AND id = ?3 AND status = 'active'
+                             AND (deliveries.transition_id IS NOT NULL OR class <> 'machine'))
                AND NOT EXISTS (SELECT 1 FROM deleted_destinations
                                WHERE tenant_id = ?2 AND destination_id = ?3)",
         )?
@@ -1510,17 +1511,21 @@ impl DeliveryQueue for SqliteStore {
     ) -> StoreResult<AttemptCommit> {
         let token = token.clone();
         let attempt = Attempt::failed(*error, FailDisposition::Final);
+        let refund = *error == DeliveryError::Lookup;
         let error = error.to_string();
         self.fence(move |tx| {
             let at = at.as_millis();
             let applied = fenced(
                 tx,
-                &format!("status = 'retrying', next_attempt_at = :at, reason = :error, {RELEASE}"),
+                &format!(
+                    "status = 'retrying', next_attempt_at = :at, reason = :error,
+                          attempts = attempts - (:refund AND claim_sent_at IS NOT NULL), {RELEASE}"
+                ),
                 "",
                 tenant,
                 delivery,
                 &token,
-                &[(":at", &at), (":error", &error)],
+                &[(":at", &at), (":error", &error), (":refund", &refund)],
             )?;
             let Some(row) = applied else {
                 return Ok(AttemptCommit::Lost);

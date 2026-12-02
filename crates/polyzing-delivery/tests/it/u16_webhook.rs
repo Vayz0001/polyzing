@@ -714,7 +714,10 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
             .webhooks
             .prepare(h.tenant, id, &json!({"url": url}), None)
             .await;
-        let target = prepared.unwrap().target;
+        let target = prepared
+            .unwrap()
+            .target
+            .for_class(DestinationClass::Machine);
         assert!(
             !target.contains("hook"),
             "{url}: the target is no URL: {target}"
@@ -1259,7 +1262,7 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
     for shown in [
         format!("{prepared:?}"),
         format!("{:?}", h.webhooks),
-        prepared.target.clone(),
+        format!("{:?}", prepared.target),
         prepared.public.to_string(),
     ] {
         for hidden in [token, "a8Qk4Vn2", "services", "s3cr3t-in-query", "fragment"] {

@@ -104,7 +104,7 @@ impl DestinationKindOps for FakeDiscord {
             }
             Ok(PreparedConfig {
                 sealed: url.clone().into_bytes(),
-                target: url,
+                target: url.into(),
                 public: json!({"url": "https://discord.com/api/webhooks/1/****"}),
                 reveal: None,
             })

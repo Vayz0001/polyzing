@@ -178,7 +178,7 @@ async fn create<S: WebStore>(
         auto_route: auto_route.unwrap_or(false),
         config: SealedConfig {
             sealed: prepared.sealed,
-            target: prepared.target,
+            target: prepared.target.for_class(class),
         },
         mentions: mentions.unwrap_or_default(),
         digest_every,
@@ -398,13 +398,16 @@ async fn changed<S: WebStore>(
     }
     let prepared = match &change.config {
         Some(config) => Some(prepare_change(ctx, tenant, current, config).await?),
+        None if current.kind == DestinationKind::Webhook && class != current.class => {
+            Some(prepare_change(ctx, tenant, current, &json!({})).await?)
+        }
         None => None,
     };
     let (config, public, reveal) = match prepared {
         Some(prepared) => (
             Some(SealedConfig {
                 sealed: prepared.sealed,
-                target: prepared.target,
+                target: prepared.target.for_class(class),
             }),
             Some(prepared.public),
             prepared.reveal,

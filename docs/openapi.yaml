@@ -2210,7 +2210,7 @@ components:
                   `skipped`: `destination_off` or `destination_changed`. `held`: the limit's
                   `kind` as in /limit-exceeded. `muted`: the mute's id. `digested`: `route`,
                   `quiet`, `flood` or `correction`. `retrying` and `failed`: the last error,
-                  such as `http_503`, `timeout`, `network`, `egress` or `render`.
+                  such as `http_503`, `timeout`, `network`, `egress`, `render` or `lookup`.
               digest_id:
                 type: [string, 'null']
                 description: The digest window a digested row belongs to.
@@ -2799,7 +2799,7 @@ components:
         config_generation:
           type: integer
           minimum: 1
-          description: Bumped when the URL or channel changes; queued rows are then skipped.
+          description: Bumped when the URL, channel, or webhook class changes; queued rows are then skipped.
         mentions:
           type: object
           required: [roles, users]

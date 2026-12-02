@@ -90,7 +90,7 @@ async fn rotate<S: WebStore>(
     let patch = DestinationPatch {
         config: Some(SealedConfig {
             sealed: rotated.sealed,
-            target: rotated.target,
+            target: rotated.target.for_class(destination.class),
         }),
         ..DestinationPatch::default()
     };

@@ -5,27 +5,29 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::crypto::MasterKey;
-use polyzing_core::destination::{DestinationClass, DestinationKind};
+use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::event::alert::{
     AlertTransition, TransitionKind, alert_id, delivery_id, transition_id,
 };
 use polyzing_core::event::envelope::{Finality, SourceKind};
 use polyzing_core::event::fact::{ContentHash, FactKey};
-use polyzing_core::ids::{DestinationId, DigestId, EventId, Seq, SourceId, TenantId};
+use polyzing_core::ids::{DeliveryId, DestinationId, DigestId, EventId, Seq, SourceId, TenantId};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::mute::{FactSubjects, MuteSet};
 use polyzing_core::rules::policy::{
     DestinationPolicy, DigestCause, Notify, RouteCtx, RouteOutcome, RouteTarget, route_decision,
 };
 use polyzing_core::schedule::{QuietSchedule, quiet_window};
+use polyzing_core::seams::stop_signal;
 use polyzing_core::severity::Severity;
-use polyzing_delivery::actor::LEASE;
+use polyzing_delivery::actor::{ActorDeps, LEASE, Wakes, run_actors};
 use polyzing_delivery::digest::{Closing, close_window};
-use polyzing_delivery::kinds::{DestinationKindOps, PrepareError};
+use polyzing_delivery::kinds::{DestinationKindOps, KindRegistry, PrepareError};
 use polyzing_delivery::registry::{FailureScope, SendOutcome, SendRequest, Sender};
 use polyzing_delivery::webhook::WebhookSender;
 use polyzing_net::egress::EgressPolicy;
@@ -35,7 +37,7 @@ use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::error::StoreError;
 use polyzing_store::outbox::{
     ClaimToken, ClaimedDelivery, DeliveryContent, DeliveryError, DeliveryQueue, DigestMember,
-    NewDelivery,
+    NewDelivery, WEBHOOK_FAILURE_LIMIT,
 };
 use polyzing_store::rules::{
     DestinationPatch, DestinationStore, NewDestination, NewSchedule, RuleStore, ScheduleStore,
@@ -50,11 +52,13 @@ use polyzing_testkit::tempdir::TempDir;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 
+use super::u15b_actor::FakeEngine;
+
 const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
 const TITLE: &str = "Build <&>";
 
 struct World {
-    sender: WebhookSender,
+    sender: Arc<WebhookSender>,
     receiver: FakeWebhook,
     clock: Arc<ManualClock>,
     tenant: TenantId,
@@ -91,7 +95,7 @@ impl World {
             clock.clone(),
         )
         .unwrap();
-        let sender = sender.with_render_context(store.clone(), None);
+        let sender = Arc::new(sender.with_render_context(store.clone(), None));
         Self {
             sender,
             receiver,
@@ -122,7 +126,7 @@ impl World {
             auto_route: false,
             config: SealedConfig {
                 sealed: prepared.sealed,
-                target: prepared.target,
+                target: prepared.target.for_class(class),
             },
             mentions: Default::default(),
             default_format: None,
@@ -256,13 +260,18 @@ async fn changing_a_preset_keeps_the_url_target_and_rerenders_the_same_delivery(
     let w = World::open().await;
     let to = w.destination("canonical", DestinationClass::Machine).await;
     let url = w.receiver.url("/hook");
-    let legacy = ContentHash::of_json(&Value::from(url)).to_string();
+    let legacy = ContentHash::of_json(&Value::from(url.as_str())).to_string();
+    let human = ContentHash::of_json(&json!([url, "human"])).to_string();
     let unchanged = w
         .sender
         .prepare(w.tenant, to.id, &json!({}), Some(&to))
         .await
         .unwrap();
-    assert_eq!(unchanged.target, legacy);
+    assert_eq!(
+        unchanged.target.for_class(DestinationClass::Machine),
+        legacy
+    );
+    let to = w.destination("ntfy", DestinationClass::Human).await;
 
     let (row, _) = w.rows(&to).await;
     for preset in ["text", "slack"] {
@@ -272,11 +281,17 @@ async fn changing_a_preset_keeps_the_url_target_and_rerenders_the_same_delivery(
             .prepare(w.tenant, to.id, &json!({"body": preset}), Some(&current))
             .await
             .unwrap();
-        assert_eq!(prepared.target, legacy, "{preset}");
+        assert_eq!(
+            prepared.target.clone().for_class(DestinationClass::Machine),
+            legacy,
+            "{preset}"
+        );
+        let target = prepared.target.for_class(DestinationClass::Human);
+        assert_eq!(target, human, "{preset}");
         let patch = DestinationPatch {
             config: Some(SealedConfig {
                 sealed: prepared.sealed,
-                target: prepared.target,
+                target,
             }),
             ..DestinationPatch::default()
         };
@@ -334,13 +349,173 @@ async fn a_failed_version_lookup_retries_but_an_absent_version_fails_to_render()
         w.send(&to, &row).await,
         SendOutcome::Retry {
             after: None,
-            error: DeliveryError::Network
+            error: DeliveryError::Lookup
         }
     );
     assert!(w.receiver.received().is_empty());
     change_column("ALTER TABLE rule_versions RENAME COLUMN body_unavailable TO body_json").await;
     assert_eq!(w.send(&to, &row).await, SendOutcome::Sent(None));
     assert_eq!(w.receiver.received()[0].verdict, Verdict::Verified);
+    w.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() {
+    let w = World::open().await;
+    let to = w.destination("text", DestinationClass::Human).await;
+    let (one, digest) = w.rows(&to).await;
+    let DeliveryContent::Digest { mut members, .. } = digest.content else {
+        unreachable!()
+    };
+    let DigestMember {
+        fact_key,
+        transition,
+        ..
+    } = members.pop().unwrap();
+    w.store
+        .commit_batch(Batch {
+            lane: BatchLane::Facts,
+            items: vec![BatchItem::Alert(NewAlert {
+                tenant: w.tenant,
+                content_hash: ContentHash::of_json(&json!(fact_key.as_str())),
+                fact_key,
+                fact_revision: 0,
+                finality: Finality::NotApplicable,
+                origin: AlertOrigin::Rule,
+                event: None,
+                deliveries: vec![NewDelivery {
+                    id: one.id,
+                    destination: to.id,
+                    transition: transition.id,
+                    decision: polyzing_core::rules::policy::RouteDecision {
+                        outcome: RouteOutcome::Pending(Notify::Push),
+                        digest: None,
+                    },
+                    destination_kind: to.kind,
+                    destination_generation: to.config_generation,
+                    render_spec: one.render_spec,
+                    due_at: NOW,
+                }],
+                fired: transition,
+            })],
+        })
+        .await
+        .unwrap();
+    let sql = async |statement| {
+        w.store
+            .writer()
+            .run(WriteLane::Control, move |tx, _| {
+                tx.execute(statement, [])
+                    .map_err(|error| StoreError::Backend(error.into()))
+            })
+            .await
+            .unwrap();
+    };
+    sql("ALTER TABLE rule_versions RENAME COLUMN body_json TO body_unavailable").await;
+    let sender: Arc<dyn Sender> = w.sender.clone();
+    let (stop, signal) = stop_signal();
+    let worker = tokio::spawn(run_actors(
+        ActorDeps {
+            store: w.store.clone(),
+            clock: w.clock.clone(),
+            senders: KindRegistry::from_contributions([(DestinationKind::Webhook, sender)])
+                .unwrap(),
+            engine: Arc::new(FakeEngine::default()),
+            wakes: Wakes {
+                commits: w.store.writer().high_water(),
+                queue: w.store.queue_changes().subscribe(),
+            },
+        },
+        signal,
+    ));
+    let patience = Duration::from_secs(10);
+    let retry_due = async |id: DeliveryId| {
+        tokio::time::timeout(patience, async {
+            loop {
+                let (status, due): (String, Option<i64>) = w
+                    .store
+                    .reads()
+                    .with(move |tx| {
+                        tx.query_row(
+                            "SELECT status, next_attempt_at FROM deliveries WHERE id = ?1",
+                            [id.as_uuid().as_bytes()],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(status.as_str(), "pending" | "leased" | "retrying"),
+                    "{status}"
+                );
+                if let Some(due) = due
+                    && status == "retrying"
+                    && due > w.clock.now().as_millis()
+                {
+                    break UtcMillis::from_millis(due);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let mut next = NOW;
+    for _ in 0..WEBHOOK_FAILURE_LIMIT.failures {
+        w.clock
+            .advance(next.saturating_duration_since(w.clock.now()));
+        next = retry_due(one.id).await;
+        let streak: i64 = w
+            .store
+            .reads()
+            .with(|tx| {
+                tx.query_row("SELECT count(*) FROM delivery_failure_streaks", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(streak, 0, "no HTTP request reached the destination");
+        assert_eq!(
+            w.store
+                .destination(w.tenant, to.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            DestinationStatus::Active
+        );
+        assert!(next <= NOW.saturating_add(Duration::from_secs(600)));
+    }
+    assert!(w.receiver.received().is_empty());
+    sql("ALTER TABLE rule_versions RENAME COLUMN body_unavailable TO body_json").await;
+    w.clock
+        .advance(next.saturating_duration_since(w.clock.now()));
+    let requests = tokio::time::timeout(patience, w.receiver.wait_for(1))
+        .await
+        .unwrap();
+    assert_eq!(requests[0].verdict, Verdict::Verified);
+    assert_eq!(requests[0].id.as_deref(), Some(one.id.to_string().as_str()));
+    stop.stop();
+    tokio::time::timeout(patience, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let id = one.id;
+    let saved: (String, u32) = w
+        .store
+        .reads()
+        .with(move |tx| {
+            tx.query_row(
+                "SELECT status, attempts FROM deliveries WHERE id = ?1",
+                [id.as_uuid().as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!((saved.0.as_str(), saved.1), ("sent", 1));
     w.store.close().await.unwrap();
 }
 

@@ -101,7 +101,7 @@ impl FakeKind {
         };
         Ok(PreparedConfig {
             sealed: serde_json::to_vec(&sealed).map_err(|_| problem(""))?,
-            target: url.clone(),
+            target: url.clone().into(),
             public: json!({ "url": url, "secret": "whsec_********" }),
             reveal: reveal.then(|| SecretString::from(secret)),
         })
