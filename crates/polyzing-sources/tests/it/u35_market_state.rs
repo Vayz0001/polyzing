@@ -564,21 +564,25 @@ async fn a_burst_of_5000_frames_neither_delays_a_chain_fact_nor_trips_the_watchd
     let at = rig.now().saturating_add(Duration::from_millis(1));
     let mut sent: u64 = 1;
     // Each round queues a burst, then sends a PING, whose PONG the fake queues behind the burst.
-    // Once the reader has received that PONG and the shard has not read it yet, the deadline is
-    // crossed: the PONG still counts. A round whose PONG the shard read too soon tries again.
+    // Once the reader has received that PONG and the shard has not read it yet, the clock passes
+    // the deadline: the PONG still counts. A round whose PONG the shard read too soon tries again.
     for round in 1..=MAX_BURST_ROUNDS {
         for size in 1..=5_000 {
             let frame = change_frame(a, at, ("SELL", "0.99", &size.to_string()), ("0.5", "0.6"));
             rig.send_to(a, &frame);
         }
         if round == 1 {
-            // The chain task sends a fact while the shard works through the burst.
+            // The chain task sends a fact once the shard is working through the burst, and the
+            // fact arrives while burst frames remain.
+            rig.until("the shard reads the burst", |rig| rig.stats().frames > sent)
+                .await;
             let (facts, mut lane) = mpsc::channel(1);
             let chain = tokio::spawn(async move { facts.send("leg").await.is_ok() });
             assert_eq!(within("the chain fact", lane.recv()).await, Some("leg"));
+            let frames = rig.stats().frames;
             assert!(
-                rig.stats().frames < sent + 5_000,
-                "the chain fact waited for the burst: {:?}",
+                frames > sent && frames < sent + 5_000,
+                "the chain fact did not arrive mid-burst: {:?}",
                 rig.stats()
             );
             assert!(within("the chain task", chain).await.unwrap());
@@ -591,7 +595,9 @@ async fn a_burst_of_5000_frames_neither_delays_a_chain_fact_nor_trips_the_watchd
         })
         .await;
         let queued = rig.stats().frames < pong;
-        rig.clock.advance(PONG_WITHIN);
+        // Strictly past the deadline: a PONG judged by when it is read would not count.
+        rig.clock
+            .advance(PONG_WITHIN.saturating_add(Duration::from_millis(1)));
         rig.until("the PONG is read", |rig| rig.stats().frames >= pong)
             .await;
         let stats = rig.stats();
@@ -1123,6 +1129,54 @@ async fn a_token_whose_first_book_never_came_gets_a_rest_snapshot_at_five_minute
         (stats.rest_requests, stats.mismatches, stats.connects),
         (1, 0, 1)
     );
+    rig.state.shutdown().await;
+    rig.fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_mismatch_repair_is_dropped_by_a_reconnect() {
+    let mut rig = Rig::start(64).await;
+    let a = "1001";
+    rig.register(bid_rises(1, token(a))).await;
+    rig.subscribed(a).await;
+    let now = rig.now();
+    rig.send_to(a, &book_frame(a, now, "0.50", "0.60"));
+    rig.send_to(
+        a,
+        &change_frame(a, now, ("BUY", "0.40", "5"), ("0.55", "0.6")),
+    );
+    // No REST handler: the repair fails.
+    rig.until("the failed repair", |rig| rig.fake.requests().len() == 1)
+        .await;
+    rig.fake.close_all(1013);
+    rig.advance_until("a second socket subscribes", SECOND, |rig| {
+        rig.sockets()
+            .get(1)
+            .is_some_and(|socket| socket.contains(a))
+    })
+    .await;
+    let reconnected = rig.now();
+    // The new socket's book never comes: a quiet token, five minutes, not a repair in 30 s.
+    let pongs = rig.stats().pongs;
+    for n in 1..=29 {
+        rig.clock.advance(PING_EVERY);
+        rig.until("the PONG", |rig| rig.stats().pongs >= pongs + n)
+            .await;
+    }
+    for _ in 0..9 {
+        rig.step().await;
+    }
+    assert_eq!(
+        rig.now(),
+        reconnected.saturating_add(Duration::from_secs(299))
+    );
+    assert_eq!(rig.fake.requests().len(), 1);
+    rig.step().await;
+    rig.until("the REST snapshot at five minutes", |rig| {
+        rig.fake.requests().len() == 2
+    })
+    .await;
+    assert_eq!(rig.stats().mismatches, 1);
     rig.state.shutdown().await;
     rig.fake.shutdown().await.unwrap();
 }

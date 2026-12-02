@@ -439,22 +439,44 @@ impl TokenState {
     fn needs_snapshot(&self) -> bool {
         self.book.as_ref().is_none_or(Book::needs_snapshot)
     }
+
+    /// Starts the token over on a socket subscribed at `now`: its book begins a new epoch, with no
+    /// repair outstanding.
+    fn reconnect(&mut self, now: UtcMillis) {
+        if let Some(book) = &mut self.book {
+            book.reconnect();
+        }
+        self.since = now;
+        self.last_book = None;
+        // The new socket sends a fresh book: a repair of the old epoch is moot, and a book that
+        // does not come is a quiet one.
+        self.repair = false;
+    }
 }
 
 /// The liveness probe of one socket: when the next `PING` goes, and whether the socket answers.
 ///
-/// A `PONG` counts when the reader received it by its deadline, however late the shard reads it.
-/// When the deadline passes while received frames wait to be read, the shard reads on: a `PONG`
-/// received in time among them keeps the socket, and an empty buffer or a frame received after the
-/// deadline shows that none came. So a burst never trips the watchdog, and steady traffic without
-/// a `PONG` cannot hold it off.
+/// A `PONG` counts for the oldest `PING` still waiting when the reader received it between that
+/// `PING` and its deadline, however late the shard reads it; one received before it answers an
+/// earlier `PING`. When the deadline passes while received frames wait to be read, the shard reads
+/// on: a `PONG` received in time among them keeps the socket, and an empty buffer or a frame
+/// received after the deadline shows that none came. So a burst never trips the watchdog, and
+/// steady traffic without a `PONG` cannot hold it off. A `PING` that falls due meanwhile gets a
+/// deadline of its own.
 #[derive(Debug)]
 struct Watchdog {
     next_ping: UtcMillis,
-    /// The deadline of the `PING` waiting for its `PONG`.
-    pong_due: Option<UtcMillis>,
-    /// The deadline passed while frames received before it waited to be read.
+    /// The `PING`s waiting for their `PONG`, oldest first.
+    probes: VecDeque<Probe>,
+    /// The oldest probe's deadline passed while frames received before it waited to be read.
     draining: bool,
+}
+
+/// One `PING`: when it was sent and by when its `PONG` must be received.
+#[derive(Clone, Copy, Debug)]
+struct Probe {
+    sent: UtcMillis,
+    due: UtcMillis,
 }
 
 /// What a `PONG` counted as.
@@ -466,7 +488,7 @@ enum Pong {
     ReadLate,
     /// Received after its deadline: it does not count.
     Late,
-    /// No `PING` was waiting for it.
+    /// No `PING` waiting when it was received: it answers one already settled.
     Unasked,
 }
 
@@ -474,35 +496,38 @@ impl Watchdog {
     fn new(now: UtcMillis) -> Self {
         Self {
             next_ping: now.saturating_add(PING_EVERY),
-            pong_due: None,
+            probes: VecDeque::new(),
             draining: false,
         }
     }
 
-    /// When the shard must next look: the next `PING`, or the deadline unless it has passed.
+    /// When the shard must next look: the next `PING`, or the oldest deadline unless it has
+    /// passed.
     fn wake_at(&self) -> UtcMillis {
-        match self.pong_due {
-            Some(due) if !self.draining => due.min(self.next_ping),
+        match self.probes.front() {
+            Some(probe) if !self.draining => probe.due.min(self.next_ping),
             _ => self.next_ping,
         }
     }
 
-    /// Whether a `PING` is due at `now`; one that is counts as sent.
+    /// Whether a `PING` is due at `now`; one that is counts as sent, with its own deadline.
     fn ping(&mut self, now: UtcMillis) -> bool {
         if now < self.next_ping {
             return false;
         }
         self.next_ping = now.saturating_add(PING_EVERY);
-        if self.pong_due.is_none() {
-            self.pong_due = Some(now.saturating_add(PONG_WITHIN));
-        }
+        self.probes.push_back(Probe {
+            sent: now,
+            due: now.saturating_add(PONG_WITHIN),
+        });
         true
     }
 
-    /// Looks at the deadline at `now`, with `waiting` received frames not read yet; says whether
-    /// the socket is silent: the deadline has passed and no frame waits that could be its `PONG`.
+    /// Looks at the oldest deadline at `now`, with `waiting` received frames not read yet; says
+    /// whether the socket is silent: the deadline has passed and no frame waits that could be its
+    /// `PONG`.
     fn expired(&mut self, now: UtcMillis, waiting: u64) -> bool {
-        if self.draining || !self.pong_due.is_some_and(|due| now >= due) {
+        if self.draining || !self.probes.front().is_some_and(|probe| now >= probe.due) {
             return false;
         }
         if waiting == 0 {
@@ -514,26 +539,33 @@ impl Watchdog {
 
     /// Takes a `PONG` the reader received at `received_at`.
     fn pong(&mut self, received_at: UtcMillis) -> Pong {
-        match self.pong_due {
-            Some(due) if received_at <= due => {
-                let read_late = self.draining;
-                self.pong_due = None;
-                self.draining = false;
-                if read_late {
-                    Pong::ReadLate
-                } else {
-                    Pong::Timely
-                }
-            }
-            Some(_) => Pong::Late,
-            None => Pong::Unasked,
+        let Some(probe) = self.probes.front() else {
+            return Pong::Unasked;
+        };
+        if received_at < probe.sent {
+            return Pong::Unasked;
+        }
+        if received_at > probe.due {
+            return Pong::Late;
+        }
+        self.probes.pop_front();
+        let read_late = self.draining;
+        self.draining = false;
+        if read_late {
+            Pong::ReadLate
+        } else {
+            Pong::Timely
         }
     }
 
     /// Whether, past the deadline, the frame just read shows that no `PONG` came in time: it was
     /// received after the deadline, so every frame received before it has been read.
     fn read_after_deadline(&self, received_at: UtcMillis) -> bool {
-        self.draining && self.pong_due.is_some_and(|due| received_at > due)
+        self.draining
+            && self
+                .probes
+                .front()
+                .is_some_and(|probe| received_at > probe.due)
     }
 
     /// Whether, past the deadline, every frame received has been read without a `PONG`.
@@ -712,12 +744,10 @@ impl Shard {
         writer.spawn(write(sink, queued, Arc::clone(&clock)));
         let now = clock.now();
         for state in self.tokens.values_mut() {
-            if let Some(book) = &mut state.book {
-                book.reconnect();
-            }
-            state.since = now;
-            state.last_book = None;
+            state.reconnect(now);
         }
+        // Snapshots queued for the old epoch: the new socket's books replace them.
+        self.queue = Queue::default();
         self.to_subscribe.clear();
         self.to_unsubscribe.clear();
         let mut tokens: Vec<TokenId> = self.tokens.keys().copied().collect();
@@ -1152,6 +1182,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pong_received_before_its_ping_was_sent_does_not_count() {
+        let mut watchdog = Watchdog::new(at(0));
+        // The PONG of an earlier PING, received at 9 s, is read only after the PING of 10 s.
+        assert!(watchdog.ping(at(10)));
+        assert_eq!(watchdog.pong(at(9)), Pong::Unasked);
+        assert!(watchdog.expired(at(15), 0));
+    }
+
+    #[test]
+    fn a_ping_sent_while_the_last_one_drains_gets_its_own_deadline() {
+        let mut watchdog = pinged();
+        assert!(!watchdog.expired(at(15), 3));
+        // The next PING goes at 20 s while frames received before 15 s are still being read.
+        assert!(watchdog.ping(at(20)));
+        assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
+        assert_eq!(watchdog.wake_at(), at(25));
+        assert!(!watchdog.expired(at(24), 0));
+        assert!(watchdog.expired(at(25), 0));
+    }
+
+    #[test]
+    fn the_pong_of_an_overlapping_ping_counts_for_it() {
+        let mut watchdog = pinged();
+        assert!(!watchdog.expired(at(15), 3));
+        assert!(watchdog.ping(at(20)));
+        assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
+        assert_eq!(watchdog.pong(at(21)), Pong::Timely);
+        assert!(!watchdog.expired(at(25), 0));
+        assert_eq!(watchdog.wake_at(), at(30));
+    }
+
+    #[test]
     fn a_pong_nobody_asked_for_changes_nothing() {
         let mut watchdog = Watchdog::new(at(0));
         assert_eq!(watchdog.pong(at(3)), Pong::Unasked);
@@ -1168,6 +1230,22 @@ mod tests {
             }],
             asks: Vec::new(),
             tick: Tick::new(parse_strict("0.01").unwrap()),
+        }
+    }
+
+    /// A change at `seconds` reporting a best bid of 0.55, which the book never saw.
+    fn missed(seconds: u64) -> PriceChange {
+        PriceChange {
+            timestamp: at(seconds),
+            changes: vec![LevelChange {
+                side: BookSide::Bid,
+                price: parse_strict("0.4").unwrap(),
+                size: parse_strict("5").unwrap(),
+            }],
+            reported: Some(Best {
+                bid: Some(parse_strict("0.55").unwrap()),
+                ask: None,
+            }),
         }
     }
 
@@ -1203,24 +1281,24 @@ mod tests {
         let mut state = TokenState::new(at(0));
         state.apply(&snapshot(1), super::Origin::Socket);
         state.last_book = Some(at(1));
-        // The frame reports a best bid of 0.55 that the book never saw.
-        let missed = PriceChange {
-            timestamp: at(2),
-            changes: vec![LevelChange {
-                side: BookSide::Bid,
-                price: parse_strict("0.4").unwrap(),
-                size: parse_strict("5").unwrap(),
-            }],
-            reported: Some(Best {
-                bid: Some(parse_strict("0.55").unwrap()),
-                ask: None,
-            }),
-        };
-        assert_eq!(state.change(&missed), Some(ChangeOutcome::Mismatch));
+        assert_eq!(state.change(&missed(2)), Some(ChangeOutcome::Mismatch));
         state.last_rest = Some(at(2));
         assert_eq!(first_rest(&state, 2), Some(32));
         state.apply(&snapshot(40), super::Origin::Rest);
         assert!(!state.repair);
         assert_eq!(first_rest(&state, 32), Some(302));
+    }
+
+    #[test]
+    fn a_reconnect_drops_an_unrepaired_mismatch_and_waits_five_minutes_for_the_new_book() {
+        let mut state = TokenState::new(at(0));
+        state.apply(&snapshot(1), super::Origin::Socket);
+        state.last_book = Some(at(1));
+        assert_eq!(state.change(&missed(2)), Some(ChangeOutcome::Mismatch));
+        // The REST repair at 2 s failed; the socket reconnects at 10 s.
+        state.last_rest = Some(at(2));
+        state.reconnect(at(10));
+        assert!(state.needs_snapshot());
+        assert_eq!(first_rest(&state, 10), Some(310));
     }
 }

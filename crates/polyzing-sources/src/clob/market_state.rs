@@ -109,7 +109,9 @@ impl MarketState {
     /// tokens share a socket), under its tenant's `limits`. Waits only for the shard's answer.
     ///
     /// Cancel-safe: the token is held from before the wait, so a registration dropped while it
-    /// waits is released by [`MarketState::unregister`] like one that completed.
+    /// waits is released by [`MarketState::unregister`] like one that completed. Its outcome is
+    /// unknown then, even when the shard refused it: until that unregister, registering the same
+    /// rule version again gives [`RegisterError::Duplicate`].
     ///
     /// # Errors
     ///
