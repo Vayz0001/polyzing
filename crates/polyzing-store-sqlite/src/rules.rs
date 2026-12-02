@@ -10,7 +10,7 @@
 mod destinations;
 mod lists;
 mod mutes;
-mod save;
+pub(crate) mod save;
 mod schedules;
 
 use std::error::Error;
@@ -169,7 +169,7 @@ const fn day_of(at: UtcMillis) -> i64 {
 /// A rules job's failure before it becomes a [`StoreError`]: one decided already, or a SQLite
 /// error that [`store_error`] classifies.
 #[derive(Debug)]
-enum Fail {
+pub(crate) enum Fail {
     Store(StoreError),
     Sqlite(rusqlite::Error),
 }

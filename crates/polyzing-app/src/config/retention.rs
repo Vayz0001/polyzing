@@ -1,7 +1,8 @@
 //! Retention: `POLYZING_RETENTION_*`, how long each kind of row is kept (A §10.4).
 //!
 //! Every variable is a whole number of days from 1 to 36500; an unset or blank one keeps its
-//! default. The tenant periods (alerts, events, deliveries, audit log) apply to every tenant; the
+//! default. An alert's delivery rows go with it, so the alerts period bounds the delivery history:
+//! a deliveries period longer than the alerts period is refused. The tenant periods (alerts, events, deliveries, audit log) apply to every tenant; the
 //! others are instance-wide. Seen public facts are kept 2 h, a horizon replay detection depends
 //! on, so it has no variable. No value is a secret.
 //!
@@ -86,6 +87,14 @@ impl RetentionConfig {
                 *field(&mut periods) = Duration::from_secs(u64::from(days) * DAY_SECS);
             }
         }
+        if periods.tenant.deliveries > periods.tenant.alerts {
+            return Err(ConfigError::Invalid {
+                variable: DELIVERIES_DAYS,
+                reason: format!(
+                    "must not be longer than {ALERTS_DAYS}: pruning an alert removes its delivery rows"
+                ),
+            });
+        }
         Ok(Self { periods })
     }
 
@@ -144,8 +153,10 @@ mod tests {
 
     #[test]
     fn every_variable_sets_its_own_period_and_parses_back() {
+        let defaults = days(&RetentionConfig::default());
         for (n, &(variable, _)) in PERIODS.iter().enumerate() {
-            let value = (n + 1).to_string();
+            // A day longer than the default, so the deliveries period stays within the alerts one.
+            let value = (defaults[n].1.parse::<usize>().unwrap() + n + 1).to_string();
             let config = parsed(&[(variable, &value)]).unwrap();
             let shown = days(&config);
             for (m, (other, days)) in shown.iter().enumerate() {
@@ -190,5 +201,26 @@ mod tests {
                 assert_eq!(refused, Some(variable), "{variable}={bad:?}");
             }
         }
+    }
+    #[test]
+    fn a_deliveries_period_longer_than_the_alerts_period_is_refused() {
+        // Pruning an alert takes its delivery rows with it, so the alert period bounds them.
+        let refused = match parsed(&[(ALERTS_DAYS, "10"), (DELIVERIES_DAYS, "11")]) {
+            Err(ConfigError::Invalid { variable, reason }) => Some((variable, reason)),
+            _ => None,
+        };
+        let (variable, reason) = refused.unwrap();
+        assert_eq!(variable, DELIVERIES_DAYS);
+        assert!(reason.contains(ALERTS_DAYS), "{reason}");
+        let shorter_alerts = parsed(&[(ALERTS_DAYS, "29")]);
+        assert!(matches!(
+            shorter_alerts,
+            Err(ConfigError::Invalid {
+                variable: DELIVERIES_DAYS,
+                ..
+            })
+        ));
+        let equal = parsed(&[(ALERTS_DAYS, "10"), (DELIVERIES_DAYS, "10")]).unwrap();
+        assert_eq!(equal.periods.tenant.deliveries, equal.periods.tenant.alerts);
     }
 }

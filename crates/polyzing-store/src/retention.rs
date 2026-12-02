@@ -6,10 +6,15 @@
 //! What is kept, and why:
 //! - Rows an open alert or a pending delivery references are never pruned (A §10.4). An alert
 //!   counts as open while the store still acts on it: an open detector signal (the engine clears
-//!   it), an unacknowledged flood trip (the flood guard rebuilds its hold from it), and an open,
-//!   unacknowledged alert of the built-in system rule (its banner stays until acknowledged). An
-//!   alert with a delivery that may still be sent (pending, leased, retrying, or digested into a
-//!   window not yet sent) is kept too, and so is an event a kept alert's transition reflects.
+//!   it), a latched flood trip not acknowledged yet (the flood guard holds its destination until
+//!   then), and an open, unacknowledged alert of the built-in system rule (its banner stays until
+//!   acknowledged). An alert with a delivery that may still be sent (pending, leased, retrying,
+//!   or digested into a window not yet sent) is kept too, and so is an event a kept alert's
+//!   transition reflects. An open detector signal also keeps its firing delivery rows, digested
+//!   or not, past the deliveries period: its clear goes to the destinations they name (A §7.2).
+//! - Pruning an alert removes its transitions and delivery rows with it, so the alerts period
+//!   bounds the delivery history: a deliveries period longer than the alerts period is refused
+//!   by configuration.
 //! - A `system.rule_route_dropped` event is kept while its rule is undeleted at the version it
 //!   names: activation raises it once per rule version and destination by checking that it is
 //!   stored, so pruning it earlier would raise it again.
@@ -82,7 +87,8 @@ impl Default for InstanceRetention {
 /// Every retention period the pruner applies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPeriods {
-    /// The periods of each tenant's alerts, events, deliveries and audit log.
+    /// The periods of each tenant's alerts, events, deliveries and audit log. Deliveries go with
+    /// their alert, so they are kept no longer than the alerts period whatever theirs.
     pub tenant: Retention,
     /// The instance-wide periods.
     pub instance: InstanceRetention,
@@ -140,7 +146,9 @@ impl PruneCursor {
     }
 }
 
-/// One batch: at most `limit` rows of `target` older than `before`, from `from`.
+/// One batch: at most `limit` rows of `target` older than `before`, from `from`. The limit counts
+/// every row deleted, children included, so a row with more children than the limit goes over
+/// several batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PruneBatch {
     /// What to prune.
@@ -156,7 +164,7 @@ pub struct PruneBatch {
 /// What one batch did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pruned {
-    /// Rows removed, not counting rows a removed row took with it (an alert's transitions).
+    /// Rows removed, every table counted: an alert's transitions and delivery rows too.
     pub removed: u32,
     /// Where the next batch of the target starts; `None` once the target is done for this pass.
     pub next: Option<PruneCursor>,
@@ -311,6 +319,7 @@ mod tests {
         assert_eq!(ago(PruneTarget::Digests(tenant)), Some(30));
         assert_eq!(ago(PruneTarget::AuditLog(tenant)), Some(365));
         assert_eq!(ago(PruneTarget::DeletedRules(tenant)), Some(1));
+        assert_eq!(ago(PruneTarget::DeletedDestinations(tenant)), Some(1));
         assert_eq!(ago(PruneTarget::Suppressions), Some(7));
         assert_eq!(ago(PruneTarget::RuleCounters), Some(400));
         assert_eq!(ago(PruneTarget::Usage), Some(400));

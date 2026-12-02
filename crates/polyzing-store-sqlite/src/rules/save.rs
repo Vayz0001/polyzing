@@ -412,11 +412,11 @@ fn tokens(
 }
 
 /// The detector keys on each token.
-pub(super) type DetectorKeys = HashMap<TokenId, HashSet<String>>;
+pub(crate) type DetectorKeys = HashMap<TokenId, HashSet<String>>;
 
 /// The detector keys on each token of the tenant's live rules' current versions, besides
 /// `except`'s, whatever their status, so pausing and resuming never gets past the limits.
-pub(super) fn detector_keys(
+pub(crate) fn detector_keys(
     tx: &Transaction<'_>,
     tenant: TenantId,
     except: Option<RuleId>,

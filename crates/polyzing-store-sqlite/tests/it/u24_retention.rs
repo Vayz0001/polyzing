@@ -28,7 +28,7 @@ async fn the_retention_suite_passes() {
     let report = run_retention(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "retention",
-        cases: 9,
+        cases: 10,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }
@@ -130,6 +130,332 @@ fn window(tenant: TenantId, window: u8, closed: Option<i64>, row: Option<u8>) ->
         id(200),
         T0.as_millis()
     )
+}
+
+/// Rows of `tables`, together.
+async fn rows(store: &SqliteStore, tables: &[&str]) -> StoreResult<i64> {
+    let mut total = 0;
+    for table in tables {
+        total += count(store, &format!("SELECT count(*) FROM {table}")).await?;
+    }
+    Ok(total)
+}
+
+/// Runs batches of `target` before `before` of at most `limit` rows, checking that each one
+/// changes at most `limit` rows of `tables`, and committing `between` after the first; the
+/// batches run.
+async fn bounded(
+    store: &SqliteStore,
+    target: PruneTarget,
+    before: UtcMillis,
+    limit: u32,
+    tables: &[&str],
+    between: Option<Batch>,
+) -> StoreResult<u64> {
+    let limit = NonZeroU32::new(limit).ok_or(StoreError::NotFound)?;
+    let mut between = between;
+    let mut from = PruneCursor::START;
+    let mut batches = 0;
+    loop {
+        let before_rows = rows(store, tables).await?;
+        let pruned = store
+            .prune(PruneBatch {
+                target,
+                before,
+                from,
+                limit,
+            })
+            .await?;
+        let changed = before_rows - rows(store, tables).await?;
+        assert!(
+            changed <= i64::from(limit.get()),
+            "a batch removed {changed} rows"
+        );
+        assert_eq!(
+            changed,
+            i64::from(pruned.removed),
+            "the batch counts every row it removed"
+        );
+        batches += 1;
+        if let Some(batch) = between.take() {
+            store
+                .commit_batch(batch)
+                .await
+                .map_err(|error| StoreError::Backend(error.to_string().into()))?;
+        }
+        match pruned.next {
+            Some(next) => from = next,
+            None => return Ok(batches),
+        }
+    }
+}
+
+/// An alert in `state` with transitions 1 to `transitions` at `T0` (`seq` onwards) and, for
+/// each, a row to each of destinations 1 to `destinations`, digested into `digest` when given.
+struct AlertRows<'a> {
+    tenant: TenantId,
+    alert: u8,
+    fact_key: &'a str,
+    state: &'a str,
+    transitions: u8,
+    destinations: u8,
+    digest: Option<u8>,
+    seq: i64,
+}
+
+impl AlertRows<'_> {
+    fn sql(&self) -> String {
+        let t0 = T0.as_millis();
+        let tenant = key(self.tenant);
+        let alert = id(self.alert);
+        let last_seq = self.seq + i64::from(self.transitions) - 1;
+        let mut sql = format!(
+            "INSERT INTO alerts (tenant_id, id, rule_id, rule_version, fact_key, fact_revision,
+                 content_hash, finality, severity, state, origin, created_at, last_n, last_seq)
+             VALUES ({tenant}, {alert}, {alert}, 1, '{fact_key}', 0, zeroblob(32), 'final',
+                 'warn', '{state}', 'rule', {t0}, {last_n}, {last_seq});",
+            fact_key = self.fact_key,
+            state = self.state,
+            last_n = self.transitions,
+        );
+        for n in 1..=self.transitions {
+            let kind = if n == 1 { "fired" } else { "updated" };
+            let transition = format!("X'{:02x}{:030x}'", self.alert, n);
+            sql.push_str(&format!(
+                "INSERT INTO alert_transitions (tenant_id, id, alert_id, n, kind, seq, at,
+                     rule_version, severity, facts_json)
+                 VALUES ({tenant}, {transition}, {alert}, {n}, '{kind}', {seq}, {t0}, 1, 'warn',
+                     '{{}}');",
+                seq = self.seq + i64::from(n) - 1,
+            ));
+            for destination in 1..=self.destinations {
+                let (status, digest_id) = match self.digest {
+                    Some(window) => ("digested", id(window)),
+                    None => ("filtered", "NULL".to_owned()),
+                };
+                sql.push_str(&format!(
+                    "INSERT INTO deliveries (tenant_id, id, destination_id, destination_kind,
+                         destination_generation, transition_id, alert_id, transition_n,
+                         digest_id, seq, priority, status, render_spec, created_at)
+                     VALUES ({tenant}, X'{owner:02x}{n:02x}{destination:028x}', {to}, 'webhook',
+                         1, {transition}, {alert}, {n}, {digest_id}, 1, 1, '{status}', '{{}}',
+                         {t0});",
+                    owner = self.alert,
+                    to = id(destination),
+                ));
+            }
+        }
+        sql
+    }
+}
+
+/// `AlertRows` of one transition at seq 1 and one destination, filtered.
+fn one_alert<'a>(tenant: TenantId, alert: u8, fact_key: &'a str, state: &'a str) -> AlertRows<'a> {
+    AlertRows {
+        tenant,
+        alert,
+        fact_key,
+        state,
+        transitions: 1,
+        destinations: 1,
+        digest: None,
+        seq: 1,
+    }
+}
+
+#[tokio::test]
+async fn a_digest_holding_a_correctable_firing_stays_past_its_period() {
+    let (_backend, store, a, _b) = two_tenants().await.unwrap();
+    let t0 = T0.as_millis();
+    let sql = [
+        window(a, 1, Some(t0), Some(11)),
+        digest_row(a, 11, 1, "sent", t0),
+        AlertRows {
+            digest: Some(1),
+            ..one_alert(a, 21, "sig:live", "open")
+        }
+        .sql(),
+        window(a, 2, Some(t0), Some(12)),
+        digest_row(a, 12, 2, "sent", t0),
+        AlertRows {
+            digest: Some(2),
+            seq: 2,
+            ..one_alert(a, 22, "sig:done", "cleared")
+        }
+        .sql(),
+    ]
+    .concat();
+    exec(&store, sql).await.unwrap();
+    // The window of the cleared signal: its member, its row and itself.
+    assert_eq!(
+        drain(&store, PruneTarget::Digests(a), day(30))
+            .await
+            .unwrap(),
+        3
+    );
+    let kept = format!("SELECT count(*) FROM digests WHERE id = {}", id(1));
+    assert_eq!(count(&store, &kept).await.unwrap(), 1);
+    let member = format!(
+        "SELECT count(*) FROM deliveries WHERE alert_id = {}",
+        id(21)
+    );
+    assert_eq!(
+        count(&store, &member).await.unwrap(),
+        1,
+        "the firing row a clear routes by"
+    );
+}
+
+#[tokio::test]
+async fn a_large_digest_goes_over_several_batches_with_other_commits_between_them() {
+    let (_backend, store, a, _b) = two_tenants().await.unwrap();
+    let t0 = T0.as_millis();
+    let sql = [
+        window(a, 1, Some(t0), Some(11)),
+        digest_row(a, 11, 1, "sent", t0),
+        AlertRows {
+            destinations: 10,
+            digest: Some(1),
+            ..one_alert(a, 21, "evt:wide", "open")
+        }
+        .sql(),
+    ]
+    .concat();
+    exec(&store, sql).await.unwrap();
+    let fact = connector(
+        a,
+        polyzing_core::ids::SourceId::new(T0),
+        "between".parse().unwrap(),
+        "app.deploy",
+        T0,
+    );
+    let between = Batch {
+        items: vec![BatchItem::Event(fact)],
+        lane: BatchLane::Facts,
+    };
+    let commits = store.writer().stats().commits;
+    let batches = bounded(
+        &store,
+        PruneTarget::Digests(a),
+        day(30),
+        3,
+        &["deliveries", "digests"],
+        Some(between),
+    )
+    .await
+    .unwrap();
+    assert!(
+        batches >= 4,
+        "10 members, a row and a window at 3 a batch: {batches}"
+    );
+    assert_eq!(store.writer().stats().commits - commits, batches + 1);
+    assert_eq!(rows(&store, &["digests"]).await.unwrap(), 0);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM events").await.unwrap(),
+        1,
+        "the fact queued between batches committed"
+    );
+}
+
+#[tokio::test]
+async fn a_large_alert_goes_over_several_batches_and_moves_the_mark_with_its_transitions() {
+    let (_backend, store, a, _b) = two_tenants().await.unwrap();
+    exec(
+        &store,
+        AlertRows {
+            transitions: 3,
+            destinations: 4,
+            ..one_alert(a, 21, "evt:wide", "cleared")
+        }
+        .sql(),
+    )
+    .await
+    .unwrap();
+    let tables = ["alerts", "alert_transitions", "deliveries"];
+    let batches = bounded(&store, PruneTarget::Alerts(a), day(90), 3, &tables, None)
+        .await
+        .unwrap();
+    assert!(batches >= 6, "16 rows at 3 a batch: {batches}");
+    assert_eq!(rows(&store, &tables).await.unwrap(), 0);
+    let mark = format!(
+        "SELECT pruned_through_seq FROM retention_marks WHERE tenant_id = {} AND topic = 'alerts'",
+        key(a)
+    );
+    assert_eq!(count(&store, &mark).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn a_deleted_rule_with_many_versions_goes_over_several_batches() {
+    let (_backend, store, a, _b) = two_tenants().await.unwrap();
+    let t0 = T0.as_millis();
+    let mut sql = format!(
+        "INSERT INTO rules (tenant_id, id, status, built_in, current_version, created_at,
+             updated_at, deleted_at)
+         VALUES ({a}, {rule}, 'active', 0, 6, {t0}, {t0}, {t0});",
+        a = key(a),
+        rule = id(1),
+    );
+    for version in 1..=6 {
+        sql.push_str(&format!(
+            "INSERT INTO rule_versions (tenant_id, rule_id, version, state_generation, body_json,
+                 trigger_kind, any_subject, saved_at)
+             VALUES ({a}, {rule}, {version}, 1, '{{}}', 'trade', 0, {t0});",
+            a = key(a),
+            rule = id(1),
+        ));
+    }
+    exec(&store, sql).await.unwrap();
+    let tables = ["rules", "rule_versions"];
+    let batches = bounded(
+        &store,
+        PruneTarget::DeletedRules(a),
+        day(1),
+        2,
+        &tables,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(batches >= 4, "7 rows at 2 a batch: {batches}");
+    assert_eq!(rows(&store, &tables).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_tombstone_stays_while_a_delivery_row_or_a_digest_names_it() {
+    let (_backend, store, a, _b) = two_tenants().await.unwrap();
+    let t0 = T0.as_millis();
+    // Every window and digest row of these helpers goes to destination 200.
+    let sql = format!(
+        "INSERT INTO deleted_destinations (tenant_id, destination_id, deleted_at)
+         VALUES ({a}, {named}, {t0}), ({a}, {by_row}, {t0});
+         {window}{row}",
+        a = key(a),
+        named = id(200),
+        by_row = id(1),
+        window = window(a, 1, None, None),
+        row = one_alert(a, 21, "evt:one", "cleared").sql(),
+    );
+    exec(&store, sql).await.unwrap();
+    assert_eq!(
+        drain(&store, PruneTarget::DeletedDestinations(a), day(1))
+            .await
+            .unwrap(),
+        0,
+        "a digest window names one, a delivery row the other"
+    );
+    let free = format!(
+        "DELETE FROM digests; DELETE FROM deliveries WHERE tenant_id = {};",
+        key(a)
+    );
+    exec(&store, free).await.unwrap();
+    let at = UtcMillis::from_millis(t0 + 1);
+    assert_eq!(
+        drain(&store, PruneTarget::DeletedDestinations(a), at)
+            .await
+            .unwrap(),
+        2,
+        "deleted just before the cut-off"
+    );
 }
 
 #[tokio::test]

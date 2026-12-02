@@ -113,14 +113,17 @@ mod tests {
     use std::time::Duration;
 
     use polyzing_core::clock::UtcMillis;
+    use polyzing_core::entitlements::Limits;
     use polyzing_core::event::fact::{ContentHash, FactKey};
     use polyzing_core::ids::EventId;
     use polyzing_core::ids::{Seq, SourceId, TenantId};
+    use polyzing_core::rules::ast::{RuleBody, RuleStatus};
     use polyzing_core::seams::stop_signal;
     use polyzing_core::severity::Severity;
     use polyzing_core::usage::UsageMetric;
     use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
     use polyzing_store::events::{EventFilter, EventOrigin, EventStore, NewEvent};
+    use polyzing_store::rules::RuleStore;
     use polyzing_store::usage::UsageStore;
     use polyzing_store_sqlite::store::SqliteStore;
     use polyzing_testkit::clock::ManualClock;
@@ -169,7 +172,8 @@ mod tests {
             .len()
     }
 
-    async fn samples(store: &SqliteStore, tenant: TenantId) -> usize {
+    /// The tenant's `active_rules_max` rows: each day and its value.
+    async fn active_rules(store: &SqliteStore, tenant: TenantId) -> Vec<(UtcDay, u64)> {
         let rows = store
             .usage(
                 tenant,
@@ -180,7 +184,12 @@ mod tests {
             .unwrap();
         rows.iter()
             .filter(|row| row.metric == UsageMetric::ActiveRulesMax)
-            .count()
+            .map(|row| (row.day, row.value))
+            .collect()
+    }
+
+    async fn samples(store: &SqliteStore, tenant: TenantId) -> usize {
+        active_rules(store, tenant).await.len()
     }
 
     #[tokio::test]
@@ -242,16 +251,36 @@ mod tests {
             clock: clock.clone(),
             periods: RetentionPeriods::default(),
         };
+        let today = UtcDay::of(NOW);
         let mut sampled = None;
         pruner.pass(&mut sampled).await.unwrap();
-        assert_eq!(sampled, Some(UtcDay::of(NOW)));
-        assert_eq!(samples(&store, tenant).await, 1);
+        assert_eq!(sampled, Some(today));
+        assert_eq!(active_rules(&store, tenant).await, [(today, 0)]);
+        let body: RuleBody = serde_json::from_value(serde_json::json!({
+            "schema": "polyzing.rule/v1", "name": "Whale trades",
+            "trigger": {"kind": "trade",
+                "wallets": {"ids": ["0x1111111111111111111111111111111111111111"]}},
+            "routes": [],
+        }))
+        .unwrap();
+        store
+            .create_rule(tenant, &body, RuleStatus::Active, &Limits::default(), NOW)
+            .await
+            .unwrap();
         pruner.pass(&mut sampled).await.unwrap();
-        assert_eq!(samples(&store, tenant).await, 1);
+        assert_eq!(
+            active_rules(&store, tenant).await,
+            [(today, 0)],
+            "a second pass the same day samples nothing"
+        );
         clock.advance(DAY);
         pruner.pass(&mut sampled).await.unwrap();
-        assert_eq!(sampled, Some(UtcDay::of(clock.now())));
-        assert_eq!(samples(&store, tenant).await, 2, "one row per day");
+        let tomorrow = UtcDay::of(clock.now());
+        assert_eq!(sampled, Some(tomorrow));
+        assert_eq!(
+            active_rules(&store, tenant).await,
+            [(today, 0), (tomorrow, 1)]
+        );
     }
 
     #[tokio::test]
