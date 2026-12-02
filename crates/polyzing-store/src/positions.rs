@@ -1,9 +1,9 @@
 //! Finalized positions per wallet and token, changed only by `FinalityCommit` (A §5). Global
 //! rows: no tenant owns them, and no read here filters by one.
 //!
-//! Stub: U33 fills the SQLite implementation (milestone 2). Frozen by U2C: the names and the
-//! trait items and signatures. The row type is `polyzing_core::seams::FinalizedPosition`, which
-//! the chain task sends through the engine.
+//! Frozen by U2C: the names and the trait items and signatures. U33 filled the SQLite
+//! implementation. The row type is `polyzing_core::seams::FinalizedPosition`, which the chain
+//! task sends through the engine.
 
 use std::future::Future;
 
