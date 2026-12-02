@@ -1251,9 +1251,10 @@ impl Socket {
                 Err(err) => {
                     // The log is lost: a gap from here, and the subscription is renewed.
                     tracing::warn!(provider = %session.name(), error = %err, "a provider sent a malformed log");
-                    let opened = session
-                        .queue
-                        .push_gap(id, session.status.borrow().gap_start());
+                    // No status guard is held while the queue is locked: the driver takes the
+                    // queue's lock, then a session's status.
+                    let from = session.status.borrow().gap_start();
+                    let opened = session.queue.push_gap(id, from);
                     if opened {
                         self.forced.insert(id);
                     }

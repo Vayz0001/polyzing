@@ -57,6 +57,14 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// free slot opens again at the next log, and every gap costs the consumer a backfill.
 const LOW_WATER_DIVISOR: usize = 2;
 
+/// A gap also gets its live mark once its subscription has lost no log for this many ticks,
+/// however full the queue still is. Above half full, a consumer that keeps up again could
+/// otherwise wait for its mark until the queue drains, at a large capacity longer than the
+/// hour it can backfill. More than two Polygon blocks: a consumer that cannot keep up loses
+/// logs at every block, so its gap stays open. [`FeedEvent::Gap`] promises this as five seconds
+/// of [`TICK`]s.
+const QUIET_TICKS: u32 = 5;
+
 /// What the feed hands its consumer, in the order it happened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedEvent {
@@ -81,10 +89,12 @@ pub enum FeedEvent {
         received_at: UtcMillis,
     },
     /// The subscription runs on the provider: confirmed after a subscribe, a reconnect, a
-    /// takeover, a fail-back or a renewal, or whole again after a gap on a provider that carries
-    /// it, once the queue has drained below half its capacity. Logs from blocks after the
-    /// provider's head arrive live. After a [`FeedEvent::Gap`] of the subscription, this is
-    /// where to backfill, from the gap's block up to the feed's current status head.
+    /// takeover, a fail-back or a renewal, or whole again after a gap. A gap's stream is whole
+    /// again on a provider that carries the subscription in its wanted generation and confirmed
+    /// it, once the queue has drained below half its capacity or the subscription has lost no
+    /// log for five seconds, whichever comes first. Logs from blocks after the provider's head
+    /// arrive live. After a [`FeedEvent::Gap`] of the subscription, this is where to backfill,
+    /// from the gap's block up to the feed's current status head.
     Live {
         /// The provider.
         provider: ProviderName,
@@ -94,9 +104,10 @@ pub enum FeedEvent {
     /// Logs of the subscription may be missing from block `from` on: a full buffer, a closed
     /// socket, a takeover from a stale provider, a phase change that left it without a carrier,
     /// or S1 moved off the standby. `None` means from the subscription's coverage start. Every gap
-    /// is followed by a [`FeedEvent::Live`] of the subscription as soon as its stream is whole
-    /// again on a provider that carries it; reading that, the consumer (U31) backfills from
-    /// `from` up to the feed's current status head. A gap still waiting for its live mark,
+    /// is followed by a [`FeedEvent::Live`] of the subscription once its stream is whole again
+    /// (see there): at the latest five seconds after its last loss, or when a provider that
+    /// carries it confirms it, whichever is later. Reading that, the consumer (U31) backfills
+    /// from `from` up to the feed's current status head. A gap still waiting for its live mark,
     /// taken or not, absorbs later ones of its subscription; a loss after a queued live mark
     /// gets a gap and a live mark of its own.
     Gap {
@@ -237,6 +248,8 @@ impl Feed {
             members,
             phase: Phase::Normal,
             nudge,
+            #[cfg(test)]
+            before_live: None,
         };
         let (status_tx, status) = watch::channel(driver.status());
         tasks.push(tokio::spawn(driver.run(status_tx)));
@@ -319,19 +332,20 @@ pub(crate) struct FeedQueue {
     low_water: usize,
     queued: Mutex<Queued>,
     ready: Notify,
+    /// Runs after every [`FeedQueue::push_gap`], still inside the step of the session that
+    /// called it: where the driver, on another thread, can look at that session's status.
     #[cfg(test)]
-    on_gap: Option<GapProbe>,
+    on_gap: Option<Probe>,
 }
 
-/// Runs after every [`FeedQueue::push_gap`], still inside the step of the session that called
-/// it: where the driver, on another thread, can look at that session's status.
+/// A test's hook, run with a subscription where another thread can step in.
 #[cfg(test)]
-pub(crate) struct GapProbe(Box<dyn Fn(SubscriptionId) + Send + Sync>);
+pub(crate) struct Probe(Box<dyn Fn(SubscriptionId) + Send + Sync>);
 
 #[cfg(test)]
-impl std::fmt::Debug for GapProbe {
+impl std::fmt::Debug for Probe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("GapProbe")
+        f.write_str("Probe")
     }
 }
 
@@ -339,10 +353,18 @@ impl std::fmt::Debug for GapProbe {
 #[derive(Debug, Default)]
 struct Queued {
     events: VecDeque<FeedEvent>,
-    /// The subscriptions whose last word, queued or already taken, is a gap, with the block that
-    /// gap starts at: each is owed a live mark once its stream is whole again, and until then a
-    /// loss from that block on is in the gap already.
-    open: BTreeMap<SubscriptionId, Option<BlockNumber>>,
+    /// The subscriptions whose last word, queued or already taken, is a gap: each is owed a
+    /// live mark once its stream is whole again.
+    open: BTreeMap<SubscriptionId, OpenGap>,
+}
+
+/// A gap still waiting for its live mark.
+#[derive(Clone, Copy, Debug)]
+struct OpenGap {
+    /// The block it starts at: until its live mark, a loss from there on is in it already.
+    from: Option<BlockNumber>,
+    /// Driver ticks since its subscription last lost a log.
+    quiet_ticks: u32,
 }
 
 impl FeedQueue {
@@ -364,7 +386,7 @@ impl FeedQueue {
         probe: impl Fn(SubscriptionId) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            on_gap: Some(GapProbe(Box::new(probe))),
+            on_gap: Some(Probe(Box::new(probe))),
             ..Self::new(capacity)
         }
     }
@@ -443,16 +465,47 @@ impl FeedQueue {
     }
 
     /// Forgets the gaps of subscriptions no longer wanted, then says which subscriptions are
-    /// owed a live mark, once the queue is below its low water: above it, the next log may be
-    /// lost again, so no stream is whole yet. A forgotten gap gets no live mark, and would
-    /// otherwise absorb the losses of the subscription when it is wanted again.
+    /// owed a live mark: every one once the queue is below its low water, and above it those
+    /// that lost no log for [`QUIET_TICKS`]. Until then the next log may be lost again, so no
+    /// stream is whole yet. A forgotten gap gets no live mark, and would otherwise absorb the
+    /// losses of the subscription when it is wanted again.
     fn owed_live(&self, wanted: &Wanted) -> Vec<SubscriptionId> {
         let mut queued = self.lock();
         queued.open.retain(|id, _| wanted.contains_key(id));
-        if queued.events.len() < self.low_water {
-            queued.open.keys().copied().collect()
-        } else {
-            Vec::new()
+        let drained = queued.events.len() < self.low_water;
+        queued
+            .open
+            .iter()
+            .filter(|(_, gap)| drained || gap.quiet_ticks >= QUIET_TICKS)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Counts a driver tick for every gap still waiting for its live mark.
+    fn count_tick(&self) {
+        for gap in self.lock().open.values_mut() {
+            gap.quiet_ticks = gap.quiet_ticks.saturating_add(1);
+        }
+    }
+
+    /// Queues the live mark of the gap of `subscription` while it is open, from the provider
+    /// `carrier` names, if it names one. `carrier` looks under the queue's lock, and a session
+    /// lets go of a subscription in its status before it queues the gap that follows: so the
+    /// mark goes in either before that gap, which then opens anew, or not at all. Lock order:
+    /// the queue, then a member's mode and status; a session holds neither while it queues.
+    fn close_gap<'a>(
+        &self,
+        subscription: SubscriptionId,
+        carrier: impl FnOnce() -> Option<&'a ProviderName>,
+    ) {
+        let mut queued = self.lock();
+        if !queued.open.contains_key(&subscription) {
+            return;
+        }
+        if let Some(provider) = carrier() {
+            queued.live(provider, subscription);
+            drop(queued);
+            self.ready.notify_one();
         }
     }
 
@@ -480,15 +533,25 @@ impl Queued {
     /// never widened: that mark's backfill may already be done by the time this loss happened,
     /// so the loss needs a gap and a mark of its own.
     fn open_gap(&mut self, subscription: SubscriptionId, from: Option<BlockNumber>) -> bool {
-        // `None`, the coverage start, sorts before every block.
-        if self
-            .open
-            .get(&subscription)
-            .is_some_and(|start| *start <= from)
-        {
-            return false;
+        match self.open.get_mut(&subscription) {
+            Some(gap) => {
+                gap.quiet_ticks = 0;
+                // `None`, the coverage start, sorts before every block.
+                if gap.from <= from {
+                    return false;
+                }
+                gap.from = from;
+            }
+            None => {
+                self.open.insert(
+                    subscription,
+                    OpenGap {
+                        from,
+                        quiet_ticks: 0,
+                    },
+                );
+            }
         }
-        self.open.insert(subscription, from);
         let last_word = self.events.iter_mut().rev().find(|event| {
             matches!(event, FeedEvent::Gap { subscription: id, .. } | FeedEvent::Live { subscription: id, .. } if *id == subscription)
         });
@@ -588,6 +651,15 @@ impl Member {
         self.session.borrow().head.map(|head| head.number)
     }
 
+    /// Whether it carries `id` as `want` and its provider confirmed that generation.
+    fn confirms(&self, id: SubscriptionId, want: &Want) -> bool {
+        let carries = match &*self.mode.borrow() {
+            Mode::Carry(carried) => carried.get(&id) == Some(want),
+            Mode::Poll | Mode::Watch => false,
+        };
+        carries && self.session.borrow().live.get(&id) == Some(&want.generation)
+    }
+
     fn set_mode(&self, mode: Mode) {
         self.mode.send_if_modified(|current| {
             let changed = *current != mode;
@@ -648,6 +720,10 @@ struct Driver {
     members: Vec<Member>,
     phase: Phase,
     nudge: Arc<Notify>,
+    /// Runs when a gap is about to get its live mark: where a session, on another thread, can
+    /// end its socket.
+    #[cfg(test)]
+    before_live: Option<Probe>,
 }
 
 impl Driver {
@@ -677,6 +753,7 @@ impl Driver {
     /// Decides at `now`, then gives every gap whose stream is whole again its live mark.
     fn tick(&mut self, now: UtcMillis) {
         self.decide(now);
+        self.queue.count_tick();
         self.close_gaps();
     }
 
@@ -848,10 +925,11 @@ impl Driver {
         self.close_gaps();
     }
 
-    /// Queues the live mark a gap is owed once a member carries its subscription in the wanted
-    /// generation and the provider has confirmed that generation: from then on the stream is
-    /// whole. Whoever opened the gap may have stopped carrying it, such as a hot provider that
-    /// failed again during the fail-back while the standby carried on.
+    /// Queues the live mark a gap is owed (see [`FeedQueue::owed_live`]) once a member carries
+    /// its subscription in the wanted generation and the provider has confirmed that
+    /// generation: from then on the stream is whole. Whoever opened the gap may have stopped
+    /// carrying it, such as a hot provider that failed again during the fail-back while the
+    /// standby carried on.
     fn close_gaps(&self) {
         let owed: Vec<(SubscriptionId, Want)> = {
             let wanted = self.wanted.borrow();
@@ -862,16 +940,16 @@ impl Driver {
                 .collect()
         };
         for (id, want) in owed {
-            let carrier = self.members.iter().find(|member| {
-                let carries = match &*member.mode.borrow() {
-                    Mode::Carry(carried) => carried.get(&id) == Some(&want),
-                    Mode::Poll | Mode::Watch => false,
-                };
-                carries && member.session.borrow().live.get(&id) == Some(&want.generation)
-            });
-            if let Some(carrier) = carrier {
-                self.queue.push_live(carrier.provider.config().name(), id);
+            #[cfg(test)]
+            if let Some(probe) = &self.before_live {
+                (probe.0)(id);
             }
+            self.queue.close_gap(id, || {
+                self.members
+                    .iter()
+                    .find(|member| member.confirms(id, &want))
+                    .map(|member| member.provider.config().name())
+            });
         }
     }
 
@@ -996,7 +1074,7 @@ mod tests {
     struct Harness {
         clock: polyzing_testkit::clock::ManualClock,
         driver: Driver,
-        sessions: Vec<watch::Sender<SessionStatus>>,
+        sessions: Vec<Arc<watch::Sender<SessionStatus>>>,
         wanted: watch::Sender<Wanted>,
         queue: Arc<FeedQueue>,
     }
@@ -1034,7 +1112,7 @@ mod tests {
             let provider =
                 Arc::new(Provider::new(config, Arc::clone(&shared), Arc::clone(&sockets)).unwrap());
             let (session_tx, session) = watch::channel(SessionStatus::new());
-            sessions.push(session_tx);
+            sessions.push(Arc::new(session_tx));
             let (mode, _) = watch::channel(Mode::Poll);
             Member {
                 governor: provider.config().compute_units().map(CuGovernor::new),
@@ -1054,6 +1132,7 @@ mod tests {
             members,
             phase: Phase::Normal,
             nudge: Arc::new(Notify::new()),
+            before_live: None,
         };
         Harness {
             clock,
@@ -1211,10 +1290,12 @@ mod tests {
         for block in 200..238 {
             h.queue.push_log(&hot, S1, log(block), AT, true);
         }
-        // The hot provider goes silent before the standby passes block 200.
+        // The hot provider goes silent before the standby passes block 200, while the consumer
+        // still reads nothing and the standby's S1 logs find no room either.
         for second in 1..=10 {
             if second % 2 == 0 {
                 h.head(STANDBY, 200);
+                h.queue.push_log(&standby, S1, log(200), AT, true);
             }
             h.tick();
         }
@@ -1295,6 +1376,195 @@ mod tests {
                 }
             ]
         );
+    }
+
+    /// A driver with the hot provider carrying both subscriptions, after a stall: the queue is
+    /// full of S1 logs and six more found no room.
+    fn stalled() -> Harness {
+        let mut h = harness(None);
+        h.want_both();
+        h.enter(Phase::Normal);
+        h.confirm_all(HOT);
+        drain(&h.queue);
+        for _ in 0..70 {
+            h.queue.push_log(&name("hot"), S1, log(100), AT, true);
+        }
+        h
+    }
+
+    /// One second of a consumer taking `takes` events while the hot provider sends a head and
+    /// one log; says whether a live mark is queued after the driver's decision.
+    fn second_of(h: &mut Harness, second: u64, takes: usize, taken: &mut Vec<FeedEvent>) -> bool {
+        h.head(HOT, 100 + second);
+        for _ in 0..takes {
+            taken.extend(h.queue.lock().events.pop_front());
+        }
+        h.queue
+            .push_log(&name("hot"), S1, log(100 + second), AT, true);
+        h.tick();
+        h.queue
+            .lock()
+            .events
+            .iter()
+            .any(|event| matches!(event, FeedEvent::Live { .. }))
+    }
+
+    #[test]
+    fn a_gap_closes_a_few_ticks_after_its_last_loss_while_the_queue_drains_slowly() {
+        let mut h = stalled();
+        let mut taken = Vec::new();
+        // The consumer is back, taking two events a second while one log comes: nothing more
+        // is lost, and the queue stays above half full for half a minute.
+        let mut marked = None;
+        for second in 1..=10 {
+            if second_of(&mut h, second, 2, &mut taken) {
+                marked = Some(second);
+                break;
+            }
+        }
+        assert_eq!(marked, Some(u64::from(QUIET_TICKS)));
+        assert!(h.queue.lock().events.len() > 32);
+        taken.extend(drain(&h.queue));
+        let marks: Vec<&FeedEvent> = taken
+            .iter()
+            .filter(|event| matches!(event, FeedEvent::Gap { .. } | FeedEvent::Live { .. }))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                &FeedEvent::Gap {
+                    subscription: S1,
+                    from: Some(BlockNumber::new(100))
+                },
+                &FeedEvent::Live {
+                    provider: name("hot"),
+                    subscription: S1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_consumer_back_at_parity_gets_its_live_mark_and_no_further_gap() {
+        let mut h = stalled();
+        let mut taken: Vec<FeedEvent> = (0..16)
+            .filter_map(|_| h.queue.lock().events.pop_front())
+            .collect();
+        // Back at parity three quarters full, for five minutes: an event taken for every one
+        // that comes.
+        let mut marked = None;
+        for second in 1..=300 {
+            if second_of(&mut h, second, 1, &mut taken) && marked.is_none() {
+                marked = Some(second);
+            }
+        }
+        assert_eq!(marked, Some(u64::from(QUIET_TICKS)));
+        taken.extend(drain(&h.queue));
+        let marks: Vec<&FeedEvent> = taken
+            .iter()
+            .filter(|event| matches!(event, FeedEvent::Gap { .. } | FeedEvent::Live { .. }))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                &FeedEvent::Gap {
+                    subscription: S1,
+                    from: Some(BlockNumber::new(100))
+                },
+                &FeedEvent::Live {
+                    provider: name("hot"),
+                    subscription: S1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_carrier_whose_socket_ends_as_its_gap_closes_gives_no_live_mark() {
+        let mut h = harness(None);
+        h.want_both();
+        h.enter(Phase::Normal);
+        h.confirm_all(HOT);
+        h.head(HOT, 100);
+        drain(&h.queue);
+        assert!(h.queue.push_gap(S1, Some(BlockNumber::new(98))));
+        // Just as the driver goes to close the gap, the hot provider's socket ends: its status
+        // lets go of S1, and the gap the end opens is in the one still open.
+        let session = Arc::clone(&h.sessions[HOT]);
+        let queue = Arc::clone(&h.queue);
+        h.driver.before_live = Some(Probe(Box::new(move |id| {
+            session.send_modify(|status| {
+                status.link = Link::Connecting;
+                status.live.clear();
+            });
+            assert!(!queue.push_gap(id, Some(BlockNumber::new(98))));
+        })));
+        h.tick();
+        let events = drain(&h.queue);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, FeedEvent::Live { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_gap_closed_while_the_driver_looks_gets_no_second_live_mark() {
+        let mut h = harness(None);
+        h.want_both();
+        h.enter(Phase::TakenOver(Trades::Carried));
+        h.confirm_all(STANDBY);
+        h.head(HOT, 100);
+        h.head(STANDBY, 99);
+        h.enter(Phase::FailingBack(Trades::Carried, None));
+        h.confirm_all(HOT);
+        drain(&h.queue);
+        assert!(h.queue.push_gap(S1, Some(BlockNumber::new(98))));
+        // Both carry S1. Just as the driver goes to close its gap, a log of the standby fits and
+        // closes it first.
+        let queue = Arc::clone(&h.queue);
+        h.driver.before_live = Some(Probe(Box::new(move |id| {
+            queue.push_log(&name("standby"), id, log(100), AT, true);
+        })));
+        h.tick();
+        let lives: Vec<FeedEvent> = drain(&h.queue)
+            .into_iter()
+            .filter(|event| matches!(event, FeedEvent::Live { .. }))
+            .collect();
+        assert_eq!(
+            lives,
+            [FeedEvent::Live {
+                provider: name("standby"),
+                subscription: S1
+            }]
+        );
+    }
+
+    #[test]
+    fn an_open_gap_absorbs_losses_from_its_start_on_and_moves_back_for_earlier_ones() {
+        let queue = FeedQueue::new(NonZeroUsize::MIN);
+        let gap = |subscription, from| FeedEvent::Gap {
+            subscription,
+            from: Some(BlockNumber::new(from)),
+        };
+        assert!(queue.push_gap(S1, Some(BlockNumber::new(10))));
+        // Queued, it moves back to the earliest loss.
+        assert!(!queue.push_gap(S1, Some(BlockNumber::new(8))));
+        assert_eq!(drain(&queue), [gap(S1, 8)]);
+        // Taken, it still holds every loss from its start on.
+        assert!(!queue.push_gap(S1, Some(BlockNumber::new(8))));
+        assert!(!queue.push_gap(S1, Some(BlockNumber::new(12))));
+        assert_eq!(drain(&queue), []);
+        // An earlier one needs a gap of its own, from there.
+        assert!(queue.push_gap(S1, Some(BlockNumber::new(5))));
+        assert_eq!(drain(&queue), [gap(S1, 5)]);
+        // A gap forgotten with its subscription and still queued keeps its start when the
+        // subscription, wanted again, loses later logs.
+        assert!(queue.push_gap(S4, Some(BlockNumber::new(50))));
+        assert!(queue.owed_live(&Wanted::new()).is_empty());
+        assert!(!queue.push_gap(S4, Some(BlockNumber::new(60))));
+        assert_eq!(drain(&queue), [gap(S4, 50)]);
     }
 
     #[test]
