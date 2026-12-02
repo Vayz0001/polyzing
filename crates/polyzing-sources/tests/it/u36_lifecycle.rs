@@ -42,7 +42,7 @@ use polyzing_sources::data_api::tokens::TokenResolver;
 use polyzing_sources::data_api::types::{ParseNotes, parse_resolutions};
 use polyzing_sources::gamma::catalogue::{Catalogue, POLL_EVERY as CATALOGUE_EVERY};
 use polyzing_sources::gamma::client::GammaClient;
-use polyzing_sources::lifecycle::{Lifecycle, LifecycleDeps, UNTAGGED_HOLD};
+use polyzing_sources::lifecycle::{LOOKUP_RETRY, Lifecycle, LifecycleDeps, UNTAGGED_HOLD};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::markets::{CatalogueMarket, MarketStore, SourceCursors, TokenEntry};
@@ -497,6 +497,9 @@ struct GatedStore {
     /// The condition whose next lone `markets` read is held after it reads, until opened.
     hold: Mutex<Option<ConditionId>>,
     reached: Notify,
+    /// The condition whose upsert is signalled on `stored` once committed.
+    watched: Mutex<Option<ConditionId>>,
+    stored: Notify,
     opened: Semaphore,
     failing: AtomicBool,
     reads: AtomicUsize,
@@ -509,6 +512,8 @@ impl GatedStore {
             store: Arc::clone(store),
             hold: Mutex::new(None),
             reached: Notify::new(),
+            watched: Mutex::new(None),
+            stored: Notify::new(),
             opened: Semaphore::new(0),
             failing: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
@@ -517,6 +522,7 @@ impl GatedStore {
 
     fn hold_next(&self, n: u8) {
         *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(condition(n));
+        *self.watched.lock().unwrap_or_else(PoisonError::into_inner) = Some(condition(n));
     }
 
     fn open(&self) {
@@ -538,7 +544,14 @@ impl MarketStore for GatedStore {
         markets: Vec<CatalogueMarket>,
         now: UtcMillis,
     ) -> StoreResult<()> {
-        MarketStore::upsert_markets(self.store.as_ref(), markets, now).await
+        let watched = *self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        let stores_watched = watched
+            .is_some_and(|watched| markets.iter().any(|market| market.condition_id == watched));
+        MarketStore::upsert_markets(self.store.as_ref(), markets, now).await?;
+        if stores_watched {
+            self.stored.notify_one();
+        }
+        Ok(())
     }
 
     async fn markets(&self, conditions: &[ConditionId]) -> StoreResult<Vec<CatalogueMarket>> {
@@ -639,13 +652,18 @@ fn stage(n: u8, stage: MarketStageKind, revision: u16) -> FactKey {
 }
 
 fn hint(n: u8) -> MarketHint {
+    hint_at(n, at(1))
+}
+
+/// Market `n`'s new-market frame, stamped `stamped`.
+fn hint_at(n: u8, stamped: UtcMillis) -> MarketHint {
     MarketHint::Listed {
         condition_id: condition(n),
         tokens: vec![
             token(n.wrapping_mul(2)),
             token(n.wrapping_mul(2).wrapping_add(1)),
         ],
-        at: at(1),
+        at: stamped,
     }
 }
 
@@ -1574,8 +1592,8 @@ async fn a_hint_whose_lookup_misses_while_gamma_stores_the_market_is_still_liste
     let (stop, signal) = stop_signal();
     let catalogue = running.catalogue.clone();
     let task = tokio::spawn(async move { catalogue.run(signal).await });
-    // Gamma stores the market and hands it to the listener meanwhile, or waits for the hint.
-    let _round = tokio::time::timeout(Duration::from_secs(2), running.round_ends(0)).await;
+    // Gamma commits the market while the hint's lookup is still held.
+    within_a_while(gated.stored.notified()).await;
     gated.open();
     running.round_ends(0).await;
     eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
@@ -1600,7 +1618,6 @@ async fn a_hint_repeated_after_a_restart_does_not_list_a_stored_market_again() {
 
     world.restart().await;
     world.clock.advance(Duration::from_secs(2 * 3_600 + 60));
-    world.catalogue(&[9]).await;
     let running = world.start(&[]);
     // The socket sends the market's hint again on reconnect.
     running.hints.send(hint(8)).unwrap();
@@ -1610,15 +1627,6 @@ async fn a_hint_repeated_after_a_restart_does_not_list_a_stored_market_again() {
         [],
         "Gamma's createdAt read already covered it"
     );
-
-    // A stored market hinted after the watermark is news.
-    let mut newer = hint(9);
-    if let MarketHint::Listed { at: hinted, .. } = &mut newer {
-        *hinted = at(20);
-    }
-    running.hints.send(newer).unwrap();
-    eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
-    assert_eq!(running.fact_keys(), [listed(9)]);
     running.stop().await;
 }
 
@@ -1649,18 +1657,21 @@ async fn a_failing_catalogue_lookup_backs_off_and_still_ends_the_hold() {
 
     let reads = gated.reads();
     world.clock.advance(UNTAGGED_HOLD);
-    for _ in 0..500 {
+    // The try at the hold's end fails, and the next waits for the retry.
+    eventually(|| async { gated.reads() == reads + 1 }).await;
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
+    world.clock.advance(LOOKUP_RETRY - Duration::from_millis(1));
+    for _ in 0..100 {
         tokio::task::yield_now().await;
     }
-    assert!(
-        gated.reads() <= reads + 1,
-        "one try at the hold's end, then a wait: {} reads",
-        gated.reads() - reads
-    );
+    assert_eq!(gated.reads(), reads + 1, "no try before the retry is due");
+    world.clock.advance(Duration::from_millis(1));
+    eventually(|| async { gated.reads() == reads + 2 }).await;
     assert_eq!(running.fact_keys(), []);
 
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
     gated.fail(false);
-    world.clock.advance(UNTAGGED_HOLD);
+    world.clock.advance(LOOKUP_RETRY);
     eventually(|| async { !running.lane.stage_cursors().is_empty() }).await;
     assert_eq!(
         running.fact_keys(),
@@ -1734,5 +1745,107 @@ async fn a_listing_cancelled_with_its_catalogue_run_is_sent_by_the_next_run() {
 
     world.first_round(&running).await.stop().await;
     assert_eq!(running.fact_keys(), [listed(4)]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_replayed_hint_stamped_after_the_markets_creation_lists_nothing() {
+    let mut world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(8, at(3))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    world.first_round(&running).await.stop().await;
+    assert_eq!(running.fact_keys(), [listed(8)]);
+    running.stop().await;
+
+    world.restart().await;
+    world.clock.advance(Duration::from_secs(2 * 3_600 + 60));
+    let gated = GatedStore::new(&world.store);
+    let running = world.start_with(
+        &[],
+        Arc::clone(&gated),
+        |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+        Sinks::Lifecycle,
+    );
+    // The socket replays the frame, stamped after Gamma's createdAt and watermark.
+    running.hints.send(hint_at(8, at(4))).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    assert_eq!(running.fact_keys(), [], "Gamma listed it already");
+
+    // Again while the lookup fails, then a read of the overlap that holds the market.
+    gated.fail(true);
+    running.hints.send(hint_at(8, at(5))).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
+    gated.fail(false);
+    world.first_round(&running).await.stop().await;
+    assert_eq!(running.fact_keys(), [], "the overlap does not confirm it");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_reads_watermark_never_commits_before_the_listing_it_found() {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(4, at(8))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let mut held = None;
+    let running = world.start_with(
+        &[],
+        Arc::clone(&world.store),
+        |lane| {
+            let sink = HeldLane::holding(lane, |item| {
+                matches!(item, FactsItem::Fact(fact) if matches!(fact.kind, EventKind::MarketListed(_)))
+            });
+            held = Some(Arc::clone(&sink));
+            sink
+        },
+        Sinks::Both,
+    );
+    let held = held.unwrap();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(held.reached.notified()).await;
+
+    let created = |running: &Running| {
+        running
+            .lane
+            .watermarks()
+            .iter()
+            .any(|(order, _)| *order == GammaOrder::CreatedAt)
+    };
+    let overtook = tokio::time::timeout(
+        Duration::from_millis(500),
+        eventually(|| async { created(&running) }),
+    )
+    .await;
+    assert!(overtook.is_err(), "the watermark waits behind the listing");
+    let key = [CursorKey::GammaWatermark(GammaOrder::CreatedAt)];
+    assert_eq!(
+        world.store.source_cursors(&key).await.unwrap(),
+        [SourceCursor::GammaWatermark {
+            order: GammaOrder::CreatedAt,
+            newest: at(0),
+        }]
+    );
+
+    held.open();
+    running.round_ends(0).await;
+    let order = lane_order(&running.lane);
+    let listing = order
+        .iter()
+        .position(|item| *item == format!("fact {:?}", listed(4)));
+    let watermark = order
+        .iter()
+        .position(|item| item.contains("GammaWatermark") && item.contains("CreatedAt"));
+    assert!(listing.is_some() && listing < watermark, "{order:?}");
+    CatalogueRun { stop, task }.stop().await;
     running.stop().await;
 }

@@ -12,16 +12,24 @@
 //! from, or one no read had stored before. A market in the overlap, at or before that watermark
 //! and stored already, was found by an earlier read, before a restart too, and is not listed
 //! again; a baseline market is stored by the baseline. A market that an `updatedAt` read of the
-//! same run stored first still counts as new. A hint for a market the store holds follows the
-//! same rule, by its time against the `createdAt` watermark, so a hint the socket repeats after a
-//! restart lists nothing. A listing or closure is recorded only once sent. Listed conditions and
-//! waiting hints are remembered for [`LISTING_MEMORY`].
+//! same run stored first still counts as new. A hint for a market the store holds is news only
+//! when such a read stored it, or before any `createdAt` read set a watermark; otherwise Gamma's
+//! reads decided it by its `createdAt`, so a frame the socket repeats after a restart, whatever
+//! its stamp, lists nothing. A waiting hint is confirmed only by a market new to the store. A
+//! listing or closure is recorded only once sent. Listed conditions and waiting hints are
+//! remembered for [`LISTING_MEMORY`].
 //!
 //! **Closures** come from Gamma's `closedTime` read, keyed `mkt:<condition>:closed:0`, by the
 //! same rule: closed after the read's starting watermark, or stored open or not at all before.
 //! A watermark commits only after the facts before it, so a market stored before a crash that
 //! came before its watermark is still newer than the watermark after the restart, and is
 //! reported then; if its fact had committed, seen facts drop the repeat.
+//!
+//! Known gap: a late market, at or below its ordering's restored watermark, that any Gamma read
+//! stored before a crash or a demand stop, and whose listing or closure never committed, is not
+//! reported: afterwards it is stored and inside the overlap, like one already reported. Telling
+//! the two apart needs a durable record of what was reported, which `source_cursors` cannot
+//! hold without a migration.
 //!
 //! **Resolution stages** come from the `/v2/resolutions` poller
 //! ([`crate::data_api::resolutions`]) for watched markets, and from the chain's finalized
@@ -78,7 +86,7 @@ pub const LISTING_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 pub const UNTAGGED_HOLD: Duration = Duration::from_secs(60);
 
 /// How long the catalogue lookup of due stages waits after it failed: one catalogue cycle.
-const LOOKUP_RETRY: Duration = Duration::from_secs(10);
+pub const LOOKUP_RETRY: Duration = Duration::from_secs(10);
 
 /// The most conditions whose last stage is kept in memory; past it the memory starts again from
 /// the store, which holds every stage emitted.
@@ -746,7 +754,7 @@ impl Inner {
             self.wait_for_gamma(*condition_id, *at, now);
             return Ok(());
         };
-        if !self.hinted_news(*condition_id, *at).await? {
+        if !self.hinted_news(*condition_id).await? {
             return Ok(());
         }
         self.facts
@@ -763,11 +771,12 @@ impl Inner {
         listings.waiting.insert(condition, (at, now));
     }
 
-    /// Whether a hint at `at` for a market the store holds is news, by the rule Gamma's reads
-    /// follow: an incremental read of this run stored it first, or it is newer than the
-    /// `createdAt` watermark, which no read has set yet on a first start. A hint the socket
-    /// sends again after a restart is neither.
-    async fn hinted_news(&self, condition: ConditionId, at: UtcMillis) -> Result<bool, StoreError> {
+    /// Whether a hint for a market the store holds is news: an incremental read of this run
+    /// stored it first, or no `createdAt` read has set a watermark yet, as on a first start.
+    /// Otherwise Gamma's `createdAt` reads have decided it by its own `createdAt`, the
+    /// catalogue's time, which the frame's time cannot stand in for: a frame the socket sends
+    /// again carries a new one.
+    async fn hinted_news(&self, condition: ConditionId) -> Result<bool, StoreError> {
         if self.listings().entered.contains_key(&condition) {
             return Ok(true);
         }
@@ -781,7 +790,7 @@ impl Inner {
                     SourceCursor::GammaWatermark { newest, .. } => Some(newest),
                     _ => None,
                 });
-        Ok(mark.is_none_or(|mark| at > mark))
+        Ok(mark.is_none())
     }
 
     /// The listings and closures of markets a catalogue read found: a waiting hint's market from
@@ -802,7 +811,12 @@ impl Inner {
         let mut items = Vec::new();
         for row in markets {
             let condition = row.market.condition_id;
+            // A waiting hint is confirmed only by a market new to the store, never by one an
+            // earlier read stored, which that read decided; a hint whose lookup failed waits
+            // without knowing which it is.
+            let new = row.stored == Stored::Absent || listings.entered.contains_key(&condition);
             if let Some((hinted_at, _)) = listings.waiting.get(&condition).copied()
+                && new
                 && !listings.listed.contains_key(&condition)
                 && listed_here.insert(condition)
             {
@@ -828,6 +842,9 @@ impl Inner {
         read: CatalogueRead,
         markets: &[ReadMarket],
     ) -> Result<(), LifecycleError> {
+        if markets.is_empty() {
+            return Ok(());
+        }
         let mut stages = self.stages.lock().await;
         let conditions: Vec<ConditionId> = markets
             .iter()
