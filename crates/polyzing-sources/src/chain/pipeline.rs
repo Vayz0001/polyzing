@@ -705,11 +705,7 @@ where
 
     async fn run(mut self, stop: StopSignal) -> Result<(), ChainError> {
         self.cursor = self.store.chain_cursor().await?;
-        // A log at or below the durable cursor is final and was handed on before the restart:
-        // it arrives late, as it would have had the process not stopped.
-        if let Some(cursor) = self.cursor {
-            self.sequencer.prune_through(cursor.number);
-        }
+        self.floor_at_cursor();
         self.apply_interest().await?;
         let mut tick_at = self.clock.now();
         loop {
@@ -942,6 +938,7 @@ where
         self.retries.clear();
         self.refused_at.clear();
         self.sequencer = Sequencer::new(Arc::clone(&self.clock), &self.registry);
+        self.floor_at_cursor();
         self.legs = LegAggregator::new();
         self.bases.clear();
         self.pending.clear();
@@ -953,6 +950,15 @@ where
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
+    }
+
+    /// Puts a new sequencer's late floor above the durable cursor. A log at or below it is final
+    /// and was handed on, before a restart or before the chain went idle: it arrives late, as it
+    /// would have had the sequencer stayed, and a removal of it retracts nothing.
+    fn floor_at_cursor(&mut self) {
+        if let Some(cursor) = self.cursor {
+            self.sequencer.prune_through(cursor.number);
+        }
     }
 
     /// Asks the providers for the head and `finalized`, to start the filters being added.

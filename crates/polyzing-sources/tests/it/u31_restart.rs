@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use polyzing_core::clock::Clock as _;
 use polyzing_core::ids::{BlockNumber, TokenId};
-use polyzing_core::rules::interest::SourcePart;
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::ChainFilter;
 use polyzing_store::chain::{Fill, FillState, GapReason};
 
@@ -1472,4 +1472,47 @@ async fn a_leg_in_doubt_whose_wallet_is_no_longer_followed_stops_holding_finalit
     assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
     assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
     assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_final_logs_removal_replayed_after_the_chain_went_idle_arrives_late() {
+    let followed = wallet(78);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let transfer = Spec::transfer(978, wallet(79), followed, 19, 3_000_000);
+    let m = rig.block(vec![transfer.clone()]).await;
+    rig.until("finality reaches the finalized block", 30, |rig| {
+        rig.cursor() >= m && rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 19), 3_000_000);
+    let hash = rig.model().hash_of(m);
+    // No rule needs the chain for a while, so the task drops its sequencer, then a rule needs
+    // the wallet again.
+    rig.set_interest(SourceInterest::default());
+    rig.until_quiet("the feed closes", 10, |rig| !rig.stats().connected)
+        .await;
+    eventually("the sockets close", || rig.hot.subscriptions().is_empty()).await;
+    rig.set_interest(following(&[followed]));
+    let carries = |rig: &Rig| {
+        rig.hot
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], &transfer))
+    };
+    rig.until_quiet("the wallet's transfers are subscribed", 20, carries)
+        .await;
+    // A provider replays the final log's removal: it is late, never a reorg of a final block.
+    let note = rig.model().log_json(m, 0, &transfer, true, &hash);
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &transfer),
+        note,
+    );
+    assert_eq!(sent, 1);
+    rig.until("the removal arrives", 10, |rig| {
+        !rig.book().late_arrivals.is_empty()
+    })
+    .await;
+    assert_eq!(rig.book().late_arrivals, vec![(m, 0)]);
+    assert_eq!(size(&rig, followed, 19), 3_000_000);
 }
