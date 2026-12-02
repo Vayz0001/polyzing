@@ -22,8 +22,8 @@ use polyzing_core::seams::{ChainBlock, ChainFilter};
 use crate::error::StoreResult;
 
 /// A range of blocks a chain filter does not cover, and why: a part started from idle begins at
-/// head, the S1 backfill is capped at 1 h, a backfill that could not finish (A §3.3). Shown on
-/// the health page.
+/// head, and the S1 backfill reaches back at most 1 h (A §3.3). A backfill that fails is tried
+/// again, and the sweeps cover what it leaves, so it is never a gap. Shown on the health page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gap {
     /// The filter whose logs are missing.

@@ -392,12 +392,6 @@ impl WalletChunks {
         self.of.get(wallet).copied()
     }
 
-    /// Whether `wallet` is followed.
-    #[must_use]
-    pub fn follows(&self, wallet: &Wallet) -> bool {
-        self.of.contains_key(wallet)
-    }
-
     /// The chunks that hold a wallet.
     pub fn chunks(&self) -> impl Iterator<Item = u32> + '_ {
         (0_u32..)

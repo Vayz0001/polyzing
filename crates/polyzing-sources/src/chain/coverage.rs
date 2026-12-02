@@ -60,11 +60,6 @@ impl Coverage {
         self.from.remove(&filter);
     }
 
-    /// Forgets every filter.
-    pub fn clear(&mut self) {
-        self.from.clear();
-    }
-
     /// Where `filter` is swept and backfilled from: `max(cursor + 1, covered_from)`, or
     /// `None` while it does not run (A §3.3).
     #[must_use]
