@@ -592,6 +592,11 @@ where
 
     async fn run(mut self, stop: StopSignal) -> Result<(), ChainError> {
         self.cursor = self.store.chain_cursor().await?;
+        // A log at or below the durable cursor is final and was handed on before the restart:
+        // it arrives late, as it would have had the process not stopped.
+        if let Some(cursor) = self.cursor {
+            self.sequencer.prune_through(cursor.number);
+        }
         self.apply_interest().await?;
         let mut tick_at = self.clock.now();
         loop {

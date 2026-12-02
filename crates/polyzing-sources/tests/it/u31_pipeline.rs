@@ -438,7 +438,7 @@ impl Model {
 }
 
 /// Whether the filter object `filter` (an `eth_getLogs` or `eth_subscribe` one) matches `spec`.
-fn matches(filter: &Value, spec: &Spec) -> bool {
+pub(crate) fn matches(filter: &Value, spec: &Spec) -> bool {
     let address = spec.address.to_string();
     let addressed = match &filter["address"] {
         Value::Array(addresses) => addresses.iter().any(|one| one.as_str() == Some(&address)),

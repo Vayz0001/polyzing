@@ -14,7 +14,9 @@ use polyzing_core::rules::interest::SourcePart;
 use polyzing_core::seams::ChainFilter;
 use polyzing_store::chain::GapReason;
 
-use crate::u31_pipeline::{DEPTH, PATIENCE, Rig, Spec, following, interest, trades, wallet};
+use crate::u31_pipeline::{
+    DEPTH, PATIENCE, Rig, Spec, following, interest, is_logs, matches, trades, wallet,
+};
 
 fn token(n: u64) -> TokenId {
     let mut word = [0; 32];
@@ -553,4 +555,65 @@ async fn a_wallet_added_during_a_sweep_and_restarted_before_resubscription_alert
         );
     }
     assert_eq!(rig.alerts(&newer.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_final_transfer_replayed_live_right_after_a_restart_arrives_late() {
+    let followed = wallet(90);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let transfer = Spec::transfer(900, wallet(91), followed, 9, 3_000_000);
+    let m = rig.block(vec![transfer.clone()]).await;
+    rig.until("finality reaches the finalized block", 30, |rig| {
+        rig.cursor() >= m && rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+    let hash = rig.model().hash_of(m);
+    let traced = |rig: &Rig| {
+        rig.book()
+            .ledger_trace
+            .iter()
+            .filter(|key| key.block_hash.to_string() == hash)
+            .count()
+    };
+    assert_eq!(traced(&rig), 1);
+    rig.stop().await;
+    assert_eq!(
+        rig.cursor(),
+        rig.model().finalized(),
+        "SQLite kept the cursor"
+    );
+
+    // No block is mined, so the restarted task takes no finality step before the replay.
+    let cursor = rig.cursor();
+    rig.start().await;
+    let carries = |rig: &Rig| {
+        rig.hot
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], &transfer))
+    };
+    rig.until_quiet("the wallet's transfers are subscribed", 20, carries)
+        .await;
+    let note = rig.model().log_json(m, 0, &transfer, false, &hash);
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &transfer),
+        note,
+    );
+    assert_eq!(sent, 1);
+    for _ in 0..5 {
+        rig.second().await;
+    }
+    assert_eq!(rig.cursor(), cursor, "no finality step yet");
+    for _ in 0..DEPTH + 2 {
+        rig.block(Vec::new()).await;
+    }
+    rig.until("finality passes the new blocks", 30, |rig| {
+        rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    assert_eq!(traced(&rig), 1, "the ledger took the transfer once");
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+    assert_eq!(rig.book().late_arrivals, vec![(m, 0)]);
 }
