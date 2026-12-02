@@ -16,11 +16,9 @@
 
 use std::path::Path;
 
-use polyzing_core::clock::UtcMillis;
-use polyzing_core::ids::{ConfigRevision, TenantId};
+use polyzing_core::ids::TenantId;
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::export::{ExportRow, ExportSection, ExportedTenant, TenantDataStore};
-use polyzing_store::tenancy::{Tenant, TenantSlug, UnknownTenantStatus};
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use serde_json::Value;
@@ -28,7 +26,7 @@ use uuid::Uuid;
 
 use crate::pragmas::{self, PragmaError};
 use crate::store::{SqliteStore, highest_seq, store_error};
-use crate::tenancy::tenant_key;
+use crate::tenancy::{TENANT_COLUMNS, tenant_key, tenant_row};
 use crate::writer::WriteLane;
 
 /// What an exported column holds; `NULL` is `null` in every kind.
@@ -310,9 +308,9 @@ fn export(path: &Path, tenant: TenantId) -> StoreResult<Option<ExportedTenant>> 
     let key = tenant_key(tenant);
     let found = tx
         .query_row(
-            "SELECT slug, status, config_revision, created_at FROM tenants WHERE id = ?1",
+            &format!("SELECT {TENANT_COLUMNS} FROM tenants WHERE id = ?1"),
             [key],
-            |row| header(row, tenant),
+            tenant_row,
         )
         .optional()
         .map_err(store_error)?;
@@ -326,27 +324,6 @@ fn export(path: &Path, tenant: TenantId) -> StoreResult<Option<ExportedTenant>> 
         }
     }
     Ok(Some(exported))
-}
-
-/// The tenant row of `id`: slug, status, config revision and creation time.
-fn header(row: &Row<'_>, id: TenantId) -> rusqlite::Result<Tenant> {
-    let invalid = |idx, error: Box<dyn std::error::Error + Send + Sync>| {
-        rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, error)
-    };
-    let slug: String = row.get(0)?;
-    let status: String = row.get(1)?;
-    let revision: i64 = row.get(2)?;
-    Ok(Tenant {
-        id,
-        slug: TenantSlug::new(&slug).map_err(|error| invalid(0, error.into()))?,
-        status: status
-            .parse()
-            .map_err(|error: UnknownTenantStatus| invalid(1, error.into()))?,
-        config_revision: u64::try_from(revision)
-            .map(ConfigRevision::new)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, revision))?,
-        created_at: UtcMillis::from_millis(row.get(3)?),
-    })
 }
 
 /// The tenant's rows of `section`, each with its allowlisted fields only.
