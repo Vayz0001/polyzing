@@ -2,7 +2,7 @@
 
 PolyZing turns events from your apps into alerts. Run it on your own host, send a connector event, and choose which rules put it in the web inbox, post it to Discord or send a signed webhook. Apps can also read alerts over HTTP or follow the live stream. The inbox and delivery queue share one SQLite database: alerts are stored before delivery, and a retry can deliver the same alert twice.
 
-The connector works today. Built-in Polymarket feeds, including Polygon chain logs and CLOB market data, are in development for milestone 2. PolyZing does not take wallet keys or place orders.
+**Status:** Milestone 1 (connector alerts and delivery) is usable. Milestone 2 (built-in Polymarket sources, including Polygon chain logs and CLOB market data) is in progress. PolyZing does not take wallet keys or place orders.
 
 **Start here:** follow the [Docker Compose quickstart](docs/self-hosting.md#quickstart), sign in and open **Connector**. Create a source with its default rule, then choose **Send test event** and open the alert. No Discord account or external feed is needed.
 

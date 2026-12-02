@@ -1,10 +1,6 @@
 """Receive Standard Webhooks on loopback. Put a TLS proxy in front for remote senders."""
-import base64
-import hmac
+import base64, hmac, os, re, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import os
-import re
-import time
 
 prefix, encoded = os.environ["WEBHOOK_SECRET"].split("_", 1)
 key = base64.b64decode(encoded, validate=True)
@@ -13,7 +9,6 @@ if prefix != "whsec" or not 24 <= len(key) <= 64:
 
 class Receiver(BaseHTTPRequestHandler):
     timeout = 5
-
     def do_POST(self):
         ident, stamp, sigs = (self.headers.get(f"webhook-{name}", "") for name in ("id", "timestamp", "signature"))
         size = self.headers.get("Content-Length", "")
@@ -24,9 +19,8 @@ class Receiver(BaseHTTPRequestHandler):
         body = self.rfile.read(int(size))
         mac = hmac.digest(key, f"{ident}.{stamp}.".encode("ascii") + body, "sha256")
         expected = b"v1," + base64.b64encode(mac)
-        if len(body) != int(size) or abs(int(time.time()) - int(stamp)) > 300 or not any(
-            hmac.compare_digest(sig.encode("latin-1"), expected) for sig in sigs.split(" ")
-        ):
+        signed = any(hmac.compare_digest(sig, expected) for sig in sigs.encode("latin-1").split(b" "))
+        if len(body) != int(size) or abs(int(time.time()) - int(stamp)) > 300 or not signed:
             return self.send_error(401)
         print(ident, flush=True)
         self.send_response(204)

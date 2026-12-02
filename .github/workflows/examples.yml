@@ -16,6 +16,8 @@ jobs:
           persist-credentials: false
       - name: Check documented configuration and endpoints
         run: python3 examples/check_docs.py
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
       - name: Build PolyZing
         run: cargo build --locked -p polyzing
       - name: Smoke-test the Python examples against PolyZing

@@ -1,5 +1,7 @@
 """Exercise both examples with a real, disposable PolyZing instance."""
+import base64
 from contextlib import closing, contextmanager
+import hmac
 from http.client import HTTPConnection
 import json
 import os
@@ -21,6 +23,13 @@ def request(path, body=None, headers=None, port=APP):
         conn.request("GET" if body is None else "POST", path, body, headers or {})
         reply = conn.getresponse()
         return reply.status, reply.headers, reply.read()
+
+
+def signed_headers(key, timestamp, body):
+    ident = "example-smoke"
+    digest = hmac.digest(key, f"{ident}.{timestamp}.".encode("ascii") + body, "sha256")
+    return {"webhook-id": ident, "webhook-timestamp": str(timestamp),
+            "webhook-signature": "v1," + base64.b64encode(digest).decode("ascii")}
 
 
 @contextmanager
@@ -82,17 +91,26 @@ with TemporaryDirectory() as temp:
         ) as receiver:
             invalid = {"webhook-id": "invalid", "webhook-timestamp": str(int(time.time())), "webhook-signature": "v1,bad"}
             wait_for(receiver, lambda: request("/", "{}", invalid, HOOK)[0] == 401, "signature rejection")
+            key = base64.b64decode(hook["secret"].removeprefix("whsec_"), validate=True)
+            body, now = b'{"type":"ping"}', int(time.time())
+            fresh = signed_headers(key, now, body)
+            assert request("/", body, fresh, HOOK)[0] == 204, "valid test signature rejected"
+            assert request("/", b'{"type":"pong"}', fresh, HOOK)[0] == 401, "changed body accepted"
+            stale = signed_headers(key, now - 301, body)
+            assert request("/", body, stale, HOOK)[0] == 401, "stale signature accepted"
             # The receiver has only the old secret; the second signature must work after rotation.
             post(f"/v1/destinations/{hook['id']}/rotate-secret", {}, owner, 200)
             assert post(f"/v1/destinations/{hook['id']}/verify", {}, owner, 200)["verified"]
             rule = post("/v1/rules", {"schema": "polyzing.rule/v1", "name": "CI example", "severity": "from_event",
                         "trigger": {"kind": "connector", "sources": {"ids": [source]}},
+                        "where": {"field": "event.amount.total", "op": "gt", "value": "1.00"},
                         "routes": [{"destination": hook["id"]}]}, owner)
-            post("/v1/events", {"kind": "app.deploy", "title": "CI example"}, {"Authorization": f"Bearer {writer}"})
+            post("/v1/events", {"kind": "app.deploy", "title": "CI example", "amounts": {"total": "1.50"}},
+                 {"Authorization": f"Bearer {writer}"})
             frame = json.loads(run([sys.executable, HERE / "sse_consumer.py", f"{ORIGIN}/v1/stream?topics=alerts"],
                                    env={**env, "POLYZING_KEY": reader, "LAST_EVENT_ID": "c1_0000000000000000"},
                                    timeout=20, check=True, capture_output=True, text=True).stdout)
             assert frame["id"] and frame["event"] == "alert" and frame["data"]["type"] == "alert.fired"
             assert frame["data"]["rule"]["id"] == rule["id"]
             wait_for(receiver, lambda: any(line.startswith("dlv_") for line in receipts.read_text().splitlines()), "signed alert")
-print("Signed ping and alert accepted; bad signature rejected; alert read over SSE")
+print("Signed ping and alert accepted; bad, changed-body and stale signatures rejected; alert read over SSE")

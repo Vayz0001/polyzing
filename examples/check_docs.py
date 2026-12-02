@@ -43,7 +43,7 @@ def endpoints():
                 raise ValueError(f"cannot read methods for {path}")
             for method, handler in methods:
                 if handler != "not_implemented":
-                    yield f"{method.upper()} {path.replace('{*', '{')}"
+                    yield f"{method.upper()} {path}"
 
 
 def rows(name, pattern):

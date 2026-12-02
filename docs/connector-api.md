@@ -21,7 +21,7 @@ SSE starts at the live tail unless you supply `Last-Event-ID` (preferred over `a
 
 ## Receive a signed webhook
 
-Create a **Webhook** destination and copy the signing secret when shown. Route a rule to that destination. Run [the Python receiver](../examples/webhook_receiver.py) with the secret in `WEBHOOK_SECRET`; it binds `127.0.0.1:18082` by default (`WEBHOOK_PORT` overrides the port). Point the destination to the receiver through HTTPS; for a loopback-only test, see the [test-only egress setting](security.md). Use **Verify** to send a signed ping. The receiver checks the timestamp and HMAC of the raw body before acknowledging. A production receiver should enforce request limits, persist processed `webhook-id` values to avoid duplicate effects, and return 2xx only after durable acceptance. A retry keeps the ID but can have a different timestamp. During rotation both secrets sign for 24 hours.
+Create a **Webhook** destination and copy the signing secret when shown. Route a rule to that destination. Run [the Python receiver](../examples/webhook_receiver.py) with the secret in `WEBHOOK_SECRET`; it binds `127.0.0.1:18082` by default (`WEBHOOK_PORT` overrides the port). Point the destination to the receiver through HTTPS; for a loopback-only test, see the [test-only egress setting](security.md). Choose **Send a signed ping** to check delivery. The receiver checks the timestamp and HMAC of the raw body before acknowledging. A production receiver should enforce request limits, persist processed `webhook-id` values to avoid duplicate effects, and return 2xx only after durable acceptance. A retry keeps the ID but can have a different timestamp. During rotation both secrets sign for 24 hours.
 
 ## Endpoint reference
 
@@ -33,7 +33,7 @@ These are the implemented API and operations endpoints, not browser form routes.
 | `/readyz` | GET | Readiness |
 | `/metrics` | GET | Prometheus metrics (loopback or Owner) |
 | `/v1/openapi.yaml` | GET | OpenAPI document |
-| `/v1/openapi/{file}` | GET | Referenced schemas and examples; `file` may include subdirectories |
+| `/v1/openapi/{*file}` | GET | Referenced schemas and examples; `file` may include subdirectories |
 | `/v1/events` | GET, POST | Pull or ingest events |
 | `/v1/sources` | GET, POST | List or create sources |
 | `/v1/sources/{id}` | GET, PATCH, DELETE | Inspect, change or delete a source |
