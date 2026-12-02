@@ -255,14 +255,31 @@ impl ChainStore for SqliteStore {
                         .bind(from.as_millis())
                         .sql(" AND occurred_at < ")
                         .bind(to.as_millis())
-                        .any_of("wallet", chunk.iter().map(|wallet| wallet.as_bytes().to_vec()))
+                        .any_of(
+                            "wallet",
+                            chunk.iter().map(|wallet| wallet.as_bytes().to_vec()),
+                        )
                         .sql(" ORDER BY occurred_at, tx, wallet, token, side, role LIMIT ")
                         .bind(i64::from(limit.get()));
                     found.extend(query.rows(tx, fill)?);
                 }
                 found.sort_by(|a, b| {
-                    (a.occurred_at, a.tx, a.wallet, a.token, side_of(a.side), role_name(a.role))
-                        .cmp(&(b.occurred_at, b.tx, b.wallet, b.token, side_of(b.side), role_name(b.role)))
+                    (
+                        a.occurred_at,
+                        a.tx,
+                        a.wallet,
+                        a.token,
+                        side_of(a.side),
+                        role_name(a.role),
+                    )
+                        .cmp(&(
+                            b.occurred_at,
+                            b.tx,
+                            b.wallet,
+                            b.token,
+                            side_of(b.side),
+                            role_name(b.role),
+                        ))
                 });
                 found.truncate(usize::try_from(limit.get()).unwrap_or(usize::MAX));
                 Ok(found)

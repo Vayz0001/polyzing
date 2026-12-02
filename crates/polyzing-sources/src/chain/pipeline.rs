@@ -2,4 +2,2168 @@
 //! tracking and the facts lane, awaiting when it is full; never emits a finality step past the
 //! lowest held block (A §3.3).
 //!
-//! Stub: U31 (milestone 2).
+//! One task owns every piece of chain state and reads the feed (U27), so nothing here is shared
+//! or locked. Network work (probes, backfills, refetches, sweeps) runs in jobs beside it, and
+//! the task applies each job's result when it lands, re-checking what changed meanwhile.
+//!
+//! - **Parts follow the interest.** With no chain part wanted there is no feed, so no
+//!   connection and no subscription. A filter that starts gets its `covered_from` persisted
+//!   before it is subscribed: S1 and S4 from the head (a gap row records what an idle S1 or S4
+//!   left uncovered after the cursor), a wallet from the block after `finalized`, where its
+//!   positions are seeded. A filter resumed after a restart keeps its stored coverage.
+//! - **Backfills** run once a new subscription or a feed gap's subscription is live again, up to
+//!   the feed's current head; the wallets they concern are paused in the sequencer meanwhile.
+//! - **Sweeps** (`finality.rs`) deliver what the live feed missed, retract on positive evidence
+//!   and send the finality step after the range's facts, capped below the sequencer's lowest
+//!   held block and below every filter that started while the sweep was out.
+//! - **Facts** carry their block's time as `occurred_at`, so the engine records, and does not
+//!   deliver, a fact from before a rule version's activation.
+//! - **Memory** stays bounded when finality stalls: the sequencer and legs keep 400 blocks, and
+//!   pending state below the head's 400-block cap is dropped, its wallets' positions marked
+//!   `Unknown(finality_stalled)` through the [`WalletLedger`].
+//! - **Watchdogs:** S1 silent for 5 s while heads advance is resubscribed, as is a subscription
+//!   two sweeps in a row found logs it missed after it went live, and one a provider refused.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::FutureExt as _;
+use polyzing_core::clock::{Clock, Sleep, UtcMillis};
+use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
+use polyzing_core::event::fact::{ChainId, FactKey};
+use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
+use polyzing_core::ids::{BlockHash, BlockNumber, EventId, TokenId, Wallet};
+use polyzing_core::rules::interest::SourceInterest;
+use polyzing_core::seams::{
+    ChainBlock, ChainFilter, CursorKey, FactSink, FactsItem, FinalityCommit, FinalizedPosition,
+    StopSignal,
+};
+use polyzing_core::severity::Scope;
+use polyzing_store::chain::{ChainStore, Fill as StoredFill, Gap, GapReason};
+use polyzing_store::error::StoreError;
+use polyzing_store::markets::SourceCursors;
+use polyzing_store::seen::{SeenFact, SeenFacts};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
+use tracing::warn;
+
+use crate::chain::backfill::{
+    BACKFILL_RETRY, BACKFILL_TRIES, BACKFILL_WINDOW, Backfill, BackfillLogs, FetchError, Owing,
+    fetch, on_first,
+};
+use crate::chain::blocktime::BlockTimes;
+use crate::chain::contracts::ContractRegistry;
+use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
+use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
+use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
+use crate::chain::finality::{
+    self, Checked, Checks, Evidence, FinalityState, Lacking, PENDING_CAP_BLOCKS, Pending,
+    SWEEP_EVERY, SweepPlan, Swept, leg_key, leg_parts,
+};
+use crate::chain::legs::{LegAggregator, LegUpdate};
+use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
+use crate::chain::rpc::{BlockTag, LogFilter};
+use crate::chain::sequencer::{
+    LogState, Refetch, Release, SequencedLog, Sequencer, Stream, Subscription,
+};
+use crate::chain::subscriptions::{
+    Carried, ChainParts, Filters, REFUSED_RETRY, SilenceWatch, UnseenWatch, WalletChunks,
+    fetch_subscription, wanted,
+};
+use crate::chain::{ChainHealth, ChainResolution, ProviderName, RawLog};
+use crate::data_api::MarketResolver;
+
+/// How often the task checks its watchdogs, retries and the sweep schedule.
+pub const TICK: Duration = Duration::from_secs(1);
+
+/// How long past the sequencer's fallback a group waits for its provider's next head before its
+/// block is refetched: most groups close on that head, and each refetch costs a request.
+pub const REFETCH_GRACE: Duration = Duration::from_millis(1_500);
+
+/// How long a started filter's backfill waits at most for its subscriptions' live marks.
+pub const LIVE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a failed probe of the head waits before it is tried again.
+pub const PROBE_RETRY: Duration = Duration::from_secs(5);
+
+const TRADES: Subscription = Subscription {
+    stream: Stream::Trades,
+    chunk: 0,
+};
+
+/// The positions of followed wallets, kept by the tracker (U33) inside the chain task: it sees
+/// every S2/S3 log in release order and answers with the position facts to send and, at each
+/// finality step, the rows to commit with it.
+pub trait WalletLedger: Send {
+    /// `wallet` is covered from `from` on: resumed from its stored coverage, or new and seeded
+    /// at the block before `from`.
+    fn covered(&mut self, wallet: Wallet, from: BlockNumber);
+
+    /// `wallet` is no longer followed.
+    fn dropped(&mut self, wallet: Wallet);
+
+    /// What the sequencer released, in order; returns the position facts it makes.
+    fn released(&mut self, released: &[Release]) -> Vec<Envelope>;
+
+    /// Final logs the sequencer had already forgotten (finality ran more than 400 blocks behind,
+    /// or the process was down), each once and in block order; returns the position facts.
+    fn late(&mut self, logs: &[DecodedLog]) -> Vec<Envelope>;
+
+    /// `wallet`'s pending state fell below the 400-block cap and was dropped: its positions are
+    /// `Unknown(finality_stalled)` until they are re-baselined.
+    fn stalled(&mut self, wallet: Wallet);
+
+    /// Finality reached `through`: the position rows to commit with the step.
+    fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition>;
+}
+
+/// A ledger that tracks nothing, while no positions are wanted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoLedger;
+
+impl WalletLedger for NoLedger {
+    fn covered(&mut self, _wallet: Wallet, _from: BlockNumber) {}
+
+    fn dropped(&mut self, _wallet: Wallet) {}
+
+    fn released(&mut self, _released: &[Release]) -> Vec<Envelope> {
+        Vec::new()
+    }
+
+    fn late(&mut self, _logs: &[DecodedLog]) -> Vec<Envelope> {
+        Vec::new()
+    }
+
+    fn stalled(&mut self, _wallet: Wallet) {}
+
+    fn finalize(&mut self, _through: BlockNumber) -> Vec<FinalizedPosition> {
+        Vec::new()
+    }
+}
+
+/// What the chain task runs on.
+pub struct ChainDeps<S> {
+    /// The clock.
+    pub clock: Arc<dyn Clock>,
+    /// The providers, in configuration order: at least one hot, at most one standby.
+    pub providers: Vec<Arc<Provider>>,
+    /// The contracts.
+    pub registry: ContractRegistry,
+    /// Enriches legs with their markets.
+    pub resolver: Arc<dyn MarketResolver>,
+    /// The facts lane into the engine.
+    pub facts: Arc<dyn FactSink>,
+    /// The store: the cursor, gaps, fills, coverage and seen facts.
+    pub store: Arc<S>,
+    /// What the rules need.
+    pub interest: watch::Receiver<Arc<SourceInterest>>,
+    /// The followed wallets' positions.
+    pub ledger: Box<dyn WalletLedger>,
+    /// Where final resolutions go (lifecycle, U36), if anywhere.
+    pub resolutions: Option<mpsc::Sender<ChainResolution>>,
+    /// The feed queue's capacity.
+    pub feed_capacity: NonZeroUsize,
+}
+
+/// Counters and sizes of the chain task, for the health page and tests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainStats {
+    /// Blocks between the head and the chain cursor (or the earliest coverage before one).
+    pub finality_lag_blocks: Option<u64>,
+    /// What that lag means.
+    pub finality: FinalityState,
+    /// Whether the feed runs: false while no rule needs the chain.
+    pub connected: bool,
+    /// The newest head read from the feed.
+    pub head: Option<BlockNumber>,
+    /// Logs read from the feed.
+    pub logs_read: u64,
+    /// Probes, backfills, refetches and sweep phases running.
+    pub jobs: usize,
+    /// When the task last ran its once-a-second checks.
+    pub checked_at: Option<UtcMillis>,
+    /// The live log subscriptions wanted.
+    pub subscriptions: usize,
+    /// Logs a sweep found missing under a canonical hash, retracting nothing.
+    pub sweep_missing_total: u64,
+    /// Sweeps that found logs a live subscription missed.
+    pub sweep_found_unseen_total: u64,
+    /// S1 resubscribed after a silence while heads advanced.
+    pub s1_resubscribes: u64,
+    /// Subscriptions resubscribed after two sweeps in a row found logs they missed.
+    pub unseen_resubscribes: u64,
+    /// Subscriptions resubscribed after a provider refused them.
+    pub refused_resubscribes: u64,
+    /// Log keys the sequencer retains.
+    pub retained_keys: usize,
+    /// Blocks the sequencer remembers as seen, orphaned or given up.
+    pub retained_markers: usize,
+    /// Legs the aggregator keeps.
+    pub retained_legs: usize,
+    /// Blocks with pending logs or legs.
+    pub pending_blocks: usize,
+    /// Pending logs and legs.
+    pub pending_facts: usize,
+    /// Block headers remembered.
+    pub block_times: usize,
+    /// Wallets marked `Unknown(finality_stalled)` in this stall.
+    pub stalled_wallets: usize,
+}
+
+/// Why the chain task ended.
+#[derive(Debug, thiserror::Error)]
+pub enum ChainError {
+    /// The providers make no feed.
+    #[error(transparent)]
+    Feed(#[from] FeedError),
+    /// The store failed at start.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The engine stopped taking facts.
+    #[error("the engine stopped")]
+    EngineStopped,
+}
+
+/// The running chain task.
+#[derive(Debug)]
+pub struct ChainTask {
+    /// Its health.
+    pub health: watch::Receiver<ChainHealth>,
+    /// Its counters and sizes.
+    pub stats: watch::Receiver<ChainStats>,
+    /// The task, which ends on stop or when the engine stops.
+    pub task: JoinHandle<Result<(), ChainError>>,
+}
+
+/// Starts the chain task.
+pub fn spawn<S>(deps: ChainDeps<S>, stop: StopSignal) -> ChainTask
+where
+    S: ChainStore + SourceCursors + SeenFacts + 'static,
+{
+    let (health_tx, health) = watch::channel(ChainHealth::default());
+    let (stats_tx, stats) = watch::channel(ChainStats::default());
+    let chain = Chain::new(deps, health_tx, stats_tx);
+    ChainTask {
+        health,
+        stats,
+        task: tokio::spawn(chain.run(stop)),
+    }
+}
+
+/// A job's result.
+enum Done {
+    Probe(Result<(ChainBlock, ChainBlock), FetchError>),
+    Backfill(Box<Backfill>, Result<BackfillLogs, FetchError>),
+    Refetch(
+        Refetch,
+        Result<(ProviderName, Vec<(Subscription, RawLog)>), FetchError>,
+    ),
+    Swept(Result<Option<Swept>, FetchError>),
+    Checked(Result<Checked, FetchError>),
+}
+
+/// What woke the task.
+enum Wake {
+    Stop,
+    Job(Result<(Id, Done), JoinError>),
+    Feed(FeedEvent),
+    Fallback,
+    Interest(bool),
+    Tick,
+}
+
+/// A backfill to dispatch, built afresh from the head and cursor each time it is tried.
+#[derive(Clone, Debug)]
+struct Request {
+    owing: Owing,
+    /// A gap's first block; `None` from the coverage start.
+    from: Option<BlockNumber>,
+    wallets: Vec<Wallet>,
+    tries: u32,
+}
+
+/// A started filter waiting for its subscriptions' live marks before its backfill.
+#[derive(Debug)]
+struct Awaiting {
+    filter: ChainFilter,
+    carried: BTreeSet<Carried>,
+    since: UtcMillis,
+}
+
+/// A feed gap waiting for its subscription's live mark.
+#[derive(Debug)]
+struct OpenGap {
+    from: Option<BlockNumber>,
+    wallets: Vec<Wallet>,
+}
+
+/// A sweep out in its first phase.
+#[derive(Debug, Default)]
+struct Flight {
+    /// The filters running when it was planned.
+    started: BTreeSet<ChainFilter>,
+    /// Blocks seen removed live meanwhile.
+    removed: BTreeMap<BlockHash, BlockNumber>,
+}
+
+/// A swept range in its second phase.
+#[derive(Debug)]
+struct Round {
+    provider: ProviderName,
+    from: BlockNumber,
+    to: ChainBlock,
+    finalized: BlockNumber,
+    flight: Flight,
+    evidence: Evidence,
+    lacking: Vec<Lacking>,
+    resolutions: Vec<DecodedLog>,
+    /// The first block whose logs were dropped as removed during the first phase.
+    dropped: Option<BlockNumber>,
+}
+
+#[derive(Debug)]
+enum SweepPhase {
+    Idle { next_at: UtcMillis },
+    Fetching(Flight),
+    Checking(Box<Round>),
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    sweep_missing_total: u64,
+    sweep_found_unseen_total: u64,
+    s1_resubscribes: u64,
+    unseen_resubscribes: u64,
+    refused_resubscribes: u64,
+}
+
+struct Chain<S> {
+    clock: Arc<dyn Clock>,
+    providers: Vec<Arc<Provider>>,
+    registry: ContractRegistry,
+    filters: Filters,
+    decoder: Decoder,
+    resolver: Arc<dyn MarketResolver>,
+    facts: Arc<dyn FactSink>,
+    store: Arc<S>,
+    interest: watch::Receiver<Arc<SourceInterest>>,
+    interest_closed: bool,
+    ledger: Box<dyn WalletLedger>,
+    resolutions: Option<mpsc::Sender<ChainResolution>>,
+    feed_capacity: NonZeroUsize,
+    health: watch::Sender<ChainHealth>,
+    stats: watch::Sender<ChainStats>,
+
+    feed: Option<Feed>,
+    status: Option<watch::Receiver<FeedStatus>>,
+    jobs: JoinSet<Done>,
+    sweep_job: Option<Id>,
+    probe_job: Option<Id>,
+
+    parts: ChainParts,
+    coverage: Coverage,
+    adding: BTreeSet<ChainFilter>,
+    probe_at: UtcMillis,
+    chunks: WalletChunks,
+    subscribed: BTreeMap<Carried, LogFilter>,
+    /// The first block each subscription delivered live from, once the head after its live mark
+    /// is known.
+    live_from: BTreeMap<Carried, Option<BlockNumber>>,
+    awaiting: Vec<Awaiting>,
+    gaps: BTreeMap<Carried, OpenGap>,
+    retries: Vec<(UtcMillis, Request)>,
+    refused_at: BTreeMap<SubscriptionId, UtcMillis>,
+
+    sequencer: Sequencer,
+    legs: LegAggregator,
+    pending: Pending,
+    times: BlockTimes,
+    cursor: Option<ChainBlock>,
+    head: Option<ChainBlock>,
+    head_received_at: Option<UtcMillis>,
+    finalized: Option<BlockNumber>,
+    last_trade_log_at: Option<UtcMillis>,
+    sweep: SweepPhase,
+    /// Facts released at or below this block are final: the range a sweep is applying.
+    final_through: Option<BlockNumber>,
+    /// Late logs up to this block were handed on once already.
+    late_through: Option<BlockNumber>,
+    silence: SilenceWatch,
+    unseen: UnseenWatch,
+    stalled: BTreeSet<Wallet>,
+    /// S1 resumed from stored coverage and is capped at an hour by the next sweep.
+    cap_trades: bool,
+    counters: Counters,
+    logs_read: u64,
+    checked_at: Option<UtcMillis>,
+}
+
+impl<S> Chain<S>
+where
+    S: ChainStore + SourceCursors + SeenFacts + 'static,
+{
+    fn new(
+        deps: ChainDeps<S>,
+        health: watch::Sender<ChainHealth>,
+        stats: watch::Sender<ChainStats>,
+    ) -> Self {
+        let now = deps.clock.now();
+        Self {
+            sequencer: Sequencer::new(Arc::clone(&deps.clock), &deps.registry),
+            filters: Filters::new(&deps.registry),
+            decoder: Decoder::new(deps.registry.clone()),
+            registry: deps.registry,
+            clock: deps.clock,
+            providers: deps.providers,
+            resolver: deps.resolver,
+            facts: deps.facts,
+            store: deps.store,
+            interest: deps.interest,
+            interest_closed: false,
+            ledger: deps.ledger,
+            resolutions: deps.resolutions,
+            feed_capacity: deps.feed_capacity,
+            health,
+            stats,
+            feed: None,
+            status: None,
+            jobs: JoinSet::new(),
+            sweep_job: None,
+            probe_job: None,
+            parts: ChainParts::default(),
+            coverage: Coverage::new(),
+            adding: BTreeSet::new(),
+            probe_at: now,
+            chunks: WalletChunks::new(),
+            subscribed: BTreeMap::new(),
+            live_from: BTreeMap::new(),
+            awaiting: Vec::new(),
+            gaps: BTreeMap::new(),
+            retries: Vec::new(),
+            refused_at: BTreeMap::new(),
+            legs: LegAggregator::new(),
+            pending: Pending::new(),
+            times: BlockTimes::new(),
+            cursor: None,
+            head: None,
+            head_received_at: None,
+            finalized: None,
+            last_trade_log_at: None,
+            sweep: SweepPhase::Idle { next_at: now },
+            final_through: None,
+            late_through: None,
+            silence: SilenceWatch::new(now),
+            unseen: UnseenWatch::new(),
+            stalled: BTreeSet::new(),
+            cap_trades: false,
+            counters: Counters::default(),
+            logs_read: 0,
+            checked_at: None,
+        }
+    }
+
+    async fn run(mut self, stop: StopSignal) -> Result<(), ChainError> {
+        self.cursor = self.store.chain_cursor().await?;
+        self.apply_interest().await?;
+        let mut tick_at = self.clock.now();
+        loop {
+            let fallback: Sleep = match self.sequencer.next_fallback() {
+                Some(at) => self.clock.sleep_until(at.saturating_add(REFETCH_GRACE)),
+                None => Box::pin(std::future::pending()),
+            };
+            let tick = self.clock.sleep_until(tick_at);
+            let stopped = stop.stopped();
+            let feed = self.feed.as_ref();
+            let next_event = async move {
+                match feed {
+                    Some(feed) => feed.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let interest_open = !self.interest_closed;
+            let wake = tokio::select! {
+                () = stopped => Wake::Stop,
+                Some(done) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => Wake::Job(done),
+                event = next_event => Wake::Feed(event),
+                () = fallback => Wake::Fallback,
+                changed = self.interest.changed(), if interest_open => Wake::Interest(changed.is_ok()),
+                () = tick => Wake::Tick,
+            };
+            match wake {
+                Wake::Stop => return Ok(()),
+                Wake::Job(Ok((id, done))) => self.done(id, done).await?,
+                Wake::Job(Err(error)) => self.job_failed(&error),
+                Wake::Feed(event) => self.on_feed(event).await?,
+                Wake::Fallback => {
+                    let refetches = self.sequencer.close_expired();
+                    self.release().await?;
+                    for refetch in refetches {
+                        self.spawn_refetch(refetch);
+                    }
+                    self.release().await?;
+                }
+                Wake::Interest(true) => self.apply_interest().await?,
+                Wake::Interest(false) => self.interest_closed = true,
+                Wake::Tick => {
+                    let now = self.clock.now();
+                    tick_at = tick_at.saturating_add(TICK).max(now.saturating_add(TICK));
+                    self.tick(now).await?;
+                    self.checked_at = Some(now);
+                }
+            }
+            self.publish();
+        }
+    }
+
+    // --- interest and subscriptions ---
+
+    async fn apply_interest(&mut self) -> Result<(), ChainError> {
+        let interest = Arc::clone(&*self.interest.borrow_and_update());
+        let parts = ChainParts::of(&interest);
+        if parts.is_idle() {
+            self.go_idle().await;
+            self.parts = parts;
+            return Ok(());
+        }
+        if self.feed.is_none() {
+            let feed = Feed::spawn(
+                Arc::clone(&self.clock),
+                self.providers.clone(),
+                self.feed_capacity,
+            )?;
+            self.status = Some(feed.status());
+            self.feed = Some(feed);
+        }
+        let wanted = parts.filters();
+        self.parts = parts;
+        let removed: Vec<ChainFilter> = self
+            .coverage
+            .filters()
+            .filter(|filter| !wanted.contains(filter))
+            .collect();
+        self.stop_filters(&removed).await;
+        self.adding.retain(|filter| wanted.contains(filter));
+        let new: Vec<ChainFilter> = wanted
+            .iter()
+            .filter(|filter| self.coverage.get(**filter).is_none() && !self.adding.contains(filter))
+            .copied()
+            .collect();
+        let mut resumed = Vec::new();
+        if !new.is_empty() {
+            let keys: Vec<CursorKey> = new
+                .iter()
+                .map(|filter| CursorKey::CoveredFrom(*filter))
+                .collect();
+            let stored = match self.store.source_cursors(&keys).await {
+                Ok(cursors) => Coverage::stored(&cursors),
+                Err(error) => {
+                    warn!(%error, "stored chain coverage could not be read; the filters start afresh");
+                    BTreeMap::new()
+                }
+            };
+            for filter in new {
+                match stored.get(&filter) {
+                    Some(from) => {
+                        self.cover(filter, *from);
+                        self.cap_trades |= filter == ChainFilter::Trades;
+                        resumed.push(filter);
+                    }
+                    None => {
+                        self.adding.insert(filter);
+                    }
+                }
+            }
+        }
+        self.resubscribe();
+        self.started(resumed);
+        self.spawn_probe();
+        Ok(())
+    }
+
+    /// Covers `filter` from `from` in memory; its coverage is already stored.
+    fn cover(&mut self, filter: ChainFilter, from: BlockNumber) {
+        self.coverage.set(filter, from);
+        if let ChainFilter::Wallet(wallet) = filter {
+            self.ledger.covered(wallet, from);
+        }
+    }
+
+    /// Stops `filters` and forgets their stored coverage, so a later start begins afresh.
+    async fn stop_filters(&mut self, filters: &[ChainFilter]) {
+        if filters.is_empty() {
+            return;
+        }
+        for filter in filters {
+            self.coverage.remove(*filter);
+            if let ChainFilter::Wallet(wallet) = filter {
+                self.ledger.dropped(*wallet);
+            }
+        }
+        let stopped: Vec<Awaiting> = self
+            .awaiting
+            .extract_if(.., |waiting| filters.contains(&waiting.filter))
+            .collect();
+        for waiting in stopped {
+            if let ChainFilter::Wallet(wallet) = waiting.filter {
+                self.sequencer.resume_wallet(wallet);
+            }
+        }
+        let keys = filters
+            .iter()
+            .map(|filter| CursorKey::CoveredFrom(*filter))
+            .collect();
+        if let Err(error) = self.store.delete_source_cursors(keys).await {
+            warn!(%error, "stopped chain filters keep their stored coverage");
+        }
+    }
+
+    /// Closes the feed and forgets every filter: no rule needs the chain.
+    async fn go_idle(&mut self) {
+        let running: Vec<ChainFilter> = self.coverage.filters().collect();
+        if self.feed.is_none() && running.is_empty() && self.adding.is_empty() {
+            return;
+        }
+        self.stop_filters(&running).await;
+        let now = self.clock.now();
+        self.feed = None;
+        self.status = None;
+        self.jobs = JoinSet::new();
+        self.sweep_job = None;
+        self.probe_job = None;
+        self.adding.clear();
+        self.chunks.clear();
+        self.subscribed.clear();
+        self.live_from.clear();
+        self.awaiting.clear();
+        self.gaps.clear();
+        self.retries.clear();
+        self.refused_at.clear();
+        self.sequencer = Sequencer::new(Arc::clone(&self.clock), &self.registry);
+        self.legs = LegAggregator::new();
+        self.pending.clear();
+        self.sweep = SweepPhase::Idle { next_at: now };
+        self.final_through = None;
+        self.late_through = None;
+        self.unseen = UnseenWatch::new();
+        self.stalled.clear();
+    }
+
+    /// Asks the providers for the head and `finalized`, to start the filters being added.
+    fn spawn_probe(&mut self) {
+        if self.adding.is_empty() || self.probe_job.is_some() || self.clock.now() < self.probe_at {
+            return;
+        }
+        let providers = self.providers.clone();
+        let handle = self.jobs.spawn(async move {
+            let probed = on_first(&providers, |provider| async move {
+                let head = provider
+                    .block(BlockTag::Latest)
+                    .await?
+                    .ok_or(FetchError::NoBlock(BlockTag::Latest))?;
+                let finalized = provider
+                    .block(BlockTag::Finalized)
+                    .await?
+                    .ok_or(FetchError::NoBlock(BlockTag::Finalized))?;
+                Ok((head, finalized))
+            })
+            .await;
+            Done::Probe(probed.map(|(_, blocks)| blocks))
+        });
+        self.probe_job = Some(handle.id());
+    }
+
+    /// Starts the filters being added: S1 and S4 at the head, a wallet after `finalized`; their
+    /// coverage is stored before they are subscribed.
+    async fn probed(&mut self, probed: Result<(ChainBlock, ChainBlock), FetchError>) {
+        let now = self.clock.now();
+        let (head, finalized) = match probed {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                warn!(%error, "the chain head could not be read to start a filter");
+                self.probe_at = now.saturating_add(PROBE_RETRY);
+                return;
+            }
+        };
+        self.times.record(head);
+        self.times.record(finalized);
+        self.note_finalized(finalized.number);
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let wanted = self.parts.filters();
+        let mut starts = Vec::new();
+        let mut gaps = Vec::new();
+        for filter in std::mem::take(&mut self.adding) {
+            if !wanted.contains(&filter) {
+                continue;
+            }
+            let start = match filter {
+                ChainFilter::Trades | ChainFilter::Resolutions => head.number,
+                ChainFilter::Wallet(_) => next(finalized.number),
+            };
+            let from = cursor.map_or(start, |cursor| start.max(next(cursor)));
+            if !matches!(filter, ChainFilter::Wallet(_))
+                && let Some((first, last)) = idle_gap(cursor, from)
+            {
+                gaps.push(Gap {
+                    filter,
+                    from: first,
+                    through: last,
+                    reason: GapReason::IdleStart,
+                    recorded_at: now,
+                });
+            }
+            starts.push((filter, from));
+        }
+        if starts.is_empty() {
+            return;
+        }
+        if let Err(error) = self.store.set_coverage(starts.clone()).await {
+            warn!(%error, "chain coverage could not be stored; the filters start later");
+            self.adding.extend(starts.iter().map(|(filter, _)| *filter));
+            self.probe_at = now.saturating_add(PROBE_RETRY);
+            return;
+        }
+        for gap in gaps {
+            if let Err(error) = self.store.record_gap(gap).await {
+                warn!(%error, "an idle start's gap could not be recorded");
+            }
+        }
+        for (filter, from) in &starts {
+            self.cover(*filter, *from);
+        }
+        self.resubscribe();
+        self.started(starts.into_iter().map(|(filter, _)| filter).collect());
+    }
+
+    /// Subscribes what the covered filters need and unsubscribes the rest.
+    fn resubscribe(&mut self) {
+        let wallets: BTreeSet<Wallet> = self
+            .parts
+            .wallets
+            .iter()
+            .filter(|wallet| self.coverage.get(ChainFilter::Wallet(**wallet)).is_some())
+            .copied()
+            .collect();
+        self.chunks.set(&wallets);
+        let covered = ChainParts {
+            trades: self.parts.trades && self.coverage.get(ChainFilter::Trades).is_some(),
+            resolutions: false,
+            wallets,
+        };
+        let wanted = wanted(&covered, &self.chunks, &self.filters);
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        let now = self.clock.now();
+        for (carried, filter) in &wanted {
+            if self.subscribed.get(carried) != Some(filter) {
+                feed.subscribe(carried.id(), filter.clone());
+                self.live_from.remove(carried);
+                if *carried == Carried::Trades {
+                    self.silence.heard(now);
+                }
+            }
+        }
+        for carried in self.subscribed.keys() {
+            if !wanted.contains_key(carried) {
+                feed.unsubscribe(carried.id());
+            }
+        }
+        self.live_from
+            .retain(|carried, _| wanted.contains_key(carried));
+        let closed: Vec<Carried> = self
+            .gaps
+            .keys()
+            .filter(|carried| !wanted.contains_key(carried))
+            .copied()
+            .collect();
+        self.subscribed = wanted;
+        for carried in closed {
+            if let Some(gap) = self.gaps.remove(&carried) {
+                self.resume(&gap.wallets);
+            }
+        }
+    }
+
+    /// Queues the backfill of each started filter until its subscriptions are live; a wallet
+    /// is paused meanwhile, so its live logs wait for the older ones.
+    fn started(&mut self, filters: Vec<ChainFilter>) {
+        let now = self.clock.now();
+        for filter in filters {
+            let carried = match filter {
+                ChainFilter::Trades => BTreeSet::from([Carried::Trades]),
+                ChainFilter::Resolutions => continue,
+                ChainFilter::Wallet(wallet) => {
+                    let Some(chunk) = self.chunks.chunk_of(&wallet) else {
+                        continue;
+                    };
+                    self.sequencer.pause_wallet(wallet);
+                    BTreeSet::from([
+                        Carried::Fills(chunk),
+                        Carried::TransfersFrom(chunk),
+                        Carried::TransfersTo(chunk),
+                    ])
+                }
+            };
+            self.awaiting.push(Awaiting {
+                filter,
+                carried,
+                since: now,
+            });
+        }
+    }
+
+    fn resume(&mut self, wallets: &[Wallet]) {
+        for wallet in wallets {
+            self.sequencer.resume_wallet(*wallet);
+        }
+    }
+
+    // --- the feed ---
+
+    async fn on_feed(&mut self, event: FeedEvent) -> Result<(), ChainError> {
+        match event {
+            FeedEvent::Head {
+                provider,
+                head,
+                received_at,
+            } => {
+                self.times.record(head);
+                self.sequencer.on_head(&provider, head.number);
+                if self.head.is_none_or(|known| head.number > known.number) {
+                    for from in self.live_from.values_mut() {
+                        from.get_or_insert(next(head.number));
+                    }
+                    self.head = Some(head);
+                    self.head_received_at = Some(received_at);
+                    self.silence.head();
+                }
+                self.release().await?;
+                self.cap_pending();
+            }
+            FeedEvent::Log {
+                provider,
+                subscription,
+                log,
+                received_at,
+            } => {
+                self.logs_read = self.logs_read.saturating_add(1);
+                self.on_log(&provider, subscription, &log, received_at)
+                    .await?;
+            }
+            FeedEvent::Live { subscription, .. } => self.on_live(Carried::of(subscription)),
+            FeedEvent::Gap { subscription, from } => self.on_gap(Carried::of(subscription), from),
+        }
+        Ok(())
+    }
+
+    async fn on_log(
+        &mut self,
+        provider: &ProviderName,
+        id: SubscriptionId,
+        raw: &RawLog,
+        received_at: UtcMillis,
+    ) -> Result<(), ChainError> {
+        let carried = Carried::of(id);
+        let (Some(subscription), true) = (
+            carried.subscription(),
+            self.subscribed.contains_key(&carried),
+        ) else {
+            return Ok(());
+        };
+        if carried == Carried::Trades {
+            self.silence.heard(received_at);
+            self.last_trade_log_at = Some(received_at);
+        }
+        // A log that does not decode is counted by the decoder; it is not a fact.
+        let Ok(log) = self.decoder.decode(raw) else {
+            return Ok(());
+        };
+        if log.removed {
+            if let SweepPhase::Fetching(Flight { removed, .. }) = &mut self.sweep {
+                removed.insert(raw.block_hash, raw.block);
+            }
+            if let SweepPhase::Checking(round) = &mut self.sweep {
+                round.flight.removed.insert(raw.block_hash, raw.block);
+            }
+        } else if !self.coverage.covers(&log) {
+            return Ok(());
+        }
+        let _arrival = self.sequencer.on_log(provider, subscription, log);
+        self.release().await
+    }
+
+    fn on_live(&mut self, carried: Carried) {
+        if !self.subscribed.contains_key(&carried) {
+            return;
+        }
+        // A resubscribe confirms its new generation before the old one goes, so the stream stays
+        // whole: only a gap or a new filter moves where it is live from.
+        let head = self.status_head();
+        self.live_from
+            .entry(carried)
+            .or_insert_with(|| head.map(next));
+        for waiting in &mut self.awaiting {
+            waiting.carried.remove(&carried);
+        }
+        let ready: Vec<Awaiting> = self
+            .awaiting
+            .extract_if(.., |waiting| waiting.carried.is_empty())
+            .collect();
+        for waiting in ready {
+            self.dispatch(Request::filter(waiting.filter));
+        }
+        if let Some(gap) = self.gaps.remove(&carried) {
+            self.dispatch(Request {
+                owing: Owing::Gap(carried),
+                from: gap.from,
+                wallets: gap.wallets,
+                tries: 0,
+            });
+        }
+    }
+
+    fn on_gap(&mut self, carried: Carried, from: Option<BlockNumber>) {
+        if !self.subscribed.contains_key(&carried) {
+            return;
+        }
+        self.live_from.remove(&carried);
+        if let Some(gap) = self.gaps.get_mut(&carried) {
+            gap.from = gap.from.zip(from).map(|(open, new)| open.min(new));
+            return;
+        }
+        let wallets = carried
+            .chunk()
+            .map(|chunk| self.chunks.wallets(chunk))
+            .unwrap_or_default();
+        for wallet in &wallets {
+            self.sequencer.pause_wallet(*wallet);
+        }
+        self.gaps.insert(carried, OpenGap { from, wallets });
+    }
+
+    // --- jobs ---
+
+    async fn done(&mut self, id: Id, done: Done) -> Result<(), ChainError> {
+        match done {
+            Done::Probe(probed) => {
+                self.probe_job = None;
+                self.probed(probed).await;
+                self.spawn_probe();
+            }
+            Done::Backfill(backfill, fetched) => self.backfilled(*backfill, fetched).await?,
+            Done::Refetch(refetch, fetched) => self.refetched(&refetch, fetched).await?,
+            Done::Swept(swept) => {
+                if self.sweep_job == Some(id) {
+                    self.sweep_job = None;
+                    self.swept(swept).await?;
+                }
+            }
+            Done::Checked(checked) => {
+                if self.sweep_job == Some(id) {
+                    self.sweep_job = None;
+                    self.checked(checked).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn job_failed(&mut self, error: &JoinError) {
+        warn!(%error, "a chain job ended without a result");
+        if self.sweep_job == Some(error.id()) {
+            self.sweep_job = None;
+            self.sweep = SweepPhase::Idle {
+                next_at: self.clock.now().saturating_add(SWEEP_EVERY),
+            };
+        }
+        if self.probe_job == Some(error.id()) {
+            self.probe_job = None;
+        }
+    }
+
+    fn status_head(&self) -> Option<BlockNumber> {
+        let status = self
+            .status
+            .as_ref()
+            .and_then(|status| status.borrow().head.map(|head| head.number));
+        status.max(self.head.map(|head| head.number))
+    }
+
+    /// The first block the filters of `carried` cover after the cursor.
+    fn carried_start(&self, carried: Carried) -> Option<BlockNumber> {
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        match carried.chunk() {
+            None => self.coverage.start(ChainFilter::Trades, cursor),
+            Some(chunk) => self
+                .chunks
+                .wallets(chunk)
+                .into_iter()
+                .filter_map(|wallet| self.coverage.start(ChainFilter::Wallet(wallet), cursor))
+                .min(),
+        }
+    }
+
+    /// Starts `request`'s backfill from its start, the cursor and the backfill window up to the
+    /// feed's current head; with nothing to fetch its wallets resume at once.
+    fn dispatch(&mut self, request: Request) {
+        let Some(head) = self.status_head() else {
+            let at = self.clock.now().saturating_add(BACKFILL_RETRY);
+            self.retries.push((at, request));
+            return;
+        };
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let found: Option<(BlockNumber, Vec<(Subscription, LogFilter)>)> = match request.owing {
+            Owing::Filter(ChainFilter::Trades) => self
+                .coverage
+                .start(ChainFilter::Trades, cursor)
+                .zip(self.filters.trades())
+                .map(|(start, filter)| (start, vec![(TRADES, filter)])),
+            Owing::Filter(filter @ ChainFilter::Wallet(wallet)) => {
+                self.coverage.start(filter, cursor).map(|start| {
+                    let filters = self
+                        .filters
+                        .wallet(wallet)
+                        .into_iter()
+                        .map(|(stream, filter)| (fetch_subscription(stream), filter))
+                        .collect();
+                    (start, filters)
+                })
+            }
+            Owing::Filter(ChainFilter::Resolutions) => None,
+            Owing::Gap(carried) => carried
+                .subscription()
+                .zip(self.subscribed.get(&carried).cloned())
+                .zip(request.from.or_else(|| self.carried_start(carried)))
+                .map(|((subscription, filter), start)| (start, vec![(subscription, filter)])),
+        };
+        let floor = BlockNumber::new(head.get().saturating_sub(BACKFILL_WINDOW));
+        let Some((start, filters)) = found else {
+            self.resume(&request.wallets);
+            return;
+        };
+        let from = start.max(floor).max(cursor.map_or(start, next));
+        if from > head {
+            self.resume(&request.wallets);
+            return;
+        }
+        let backfill = Backfill {
+            owing: request.owing,
+            filters,
+            from,
+            to: head,
+            wallets: request.wallets,
+            tries: request.tries,
+        };
+        let providers = self.providers.clone();
+        self.jobs.spawn(async move {
+            let fetched = fetch(&providers, &backfill).await;
+            Done::Backfill(Box::new(backfill), fetched)
+        });
+    }
+
+    async fn backfilled(
+        &mut self,
+        backfill: Backfill,
+        fetched: Result<BackfillLogs, FetchError>,
+    ) -> Result<(), ChainError> {
+        match fetched {
+            Ok((provider, logs)) => {
+                let cursor = self.cursor.map(|cursor| cursor.number);
+                let mut keys = HashSet::new();
+                for (subscription, raws) in logs {
+                    let mut blocks: BTreeMap<(BlockNumber, BlockHash), Vec<DecodedLog>> =
+                        BTreeMap::new();
+                    for log in raws.iter().filter_map(|raw| self.decoder.decode(raw).ok()) {
+                        let swept = cursor.is_some_and(|cursor| log.block <= cursor);
+                        if log.removed || swept || !self.coverage.covers(&log) {
+                            continue;
+                        }
+                        if keys.insert((subscription, log.key)) {
+                            blocks
+                                .entry((log.block, log.key.block_hash))
+                                .or_default()
+                                .push(log);
+                        }
+                    }
+                    for ((_, hash), logs) in blocks {
+                        // A log the sequencer finds late is below its floor, in a block the
+                        // sweep delivers in order.
+                        let _fetched =
+                            self.sequencer
+                                .on_fetched(&provider, subscription, hash, logs);
+                    }
+                }
+                self.resume(&backfill.wallets);
+            }
+            Err(error) => {
+                let tries = backfill.tries.saturating_add(1);
+                if tries < BACKFILL_TRIES {
+                    let at = self.clock.now().saturating_add(BACKFILL_RETRY);
+                    let from = matches!(backfill.owing, Owing::Gap(_)).then_some(backfill.from);
+                    self.retries.push((
+                        at,
+                        Request {
+                            owing: backfill.owing,
+                            from,
+                            wallets: backfill.wallets,
+                            tries,
+                        },
+                    ));
+                } else {
+                    warn!(%error, owing = ?backfill.owing, "a backfill is given up; sweeps deliver its blocks once final");
+                    self.resume(&backfill.wallets);
+                }
+            }
+        }
+        self.release().await
+    }
+
+    /// Refetches a block the fallback timer closed a group of, on its provider first.
+    fn spawn_refetch(&mut self, refetch: Refetch) {
+        let subscription = refetch.subscription;
+        let filters: Vec<(Subscription, LogFilter)> = match subscription.stream {
+            Stream::Trades => Vec::new(),
+            Stream::WalletFills => self
+                .filters
+                .fills(&self.chunks.wallets(subscription.chunk))
+                .map(|filter| (subscription, filter))
+                .into_iter()
+                .collect(),
+            Stream::WalletTransfers => self
+                .chunks
+                .chunks()
+                .flat_map(|chunk| {
+                    let wallets = self.chunks.wallets(chunk);
+                    let transfers = Subscription {
+                        stream: Stream::WalletTransfers,
+                        chunk,
+                    };
+                    [
+                        self.filters.transfers_from(&wallets),
+                        self.filters.transfers_to(&wallets),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(move |filter| (transfers, filter))
+                })
+                .collect(),
+        };
+        if filters.is_empty() {
+            self.sequencer.give_up(&refetch);
+            return;
+        }
+        let mut providers = self.providers.clone();
+        providers.sort_by_key(|provider| provider.config().name() != &refetch.provider);
+        self.jobs.spawn(async move {
+            let hash = refetch.block_hash;
+            let fetched = on_first(&providers, |provider| {
+                let filters = &filters;
+                async move {
+                    let mut logs = Vec::new();
+                    for (subscription, filter) in filters {
+                        for raw in provider.get_logs_at(filter, hash).await? {
+                            logs.push((*subscription, raw));
+                        }
+                    }
+                    Ok(logs)
+                }
+            })
+            .await;
+            Done::Refetch(refetch, fetched)
+        });
+    }
+
+    async fn refetched(
+        &mut self,
+        refetch: &Refetch,
+        fetched: Result<(ProviderName, Vec<(Subscription, RawLog)>), FetchError>,
+    ) -> Result<(), ChainError> {
+        match fetched {
+            Ok((provider, raws)) => {
+                let mut keys = HashSet::new();
+                let logs: Vec<(Subscription, DecodedLog)> = raws
+                    .iter()
+                    .filter_map(|(subscription, raw)| {
+                        let log = self.decoder.decode(raw).ok()?;
+                        let fresh =
+                            self.coverage.covers(&log) && keys.insert((*subscription, log.key));
+                        fresh.then_some((*subscription, log))
+                    })
+                    .collect();
+                // A refetched block is recent: a late log here is one the sweep delivers.
+                let _fetched = self.sequencer.on_refetched(&provider, refetch, logs);
+            }
+            Err(error) => {
+                warn!(%error, block = refetch.block.get(), "a held block could not be refetched; it is given up");
+                self.sequencer.give_up(refetch);
+            }
+        }
+        self.release().await
+    }
+
+    // --- the tick ---
+
+    async fn tick(&mut self, now: UtcMillis) -> Result<(), ChainError> {
+        let due: Vec<Awaiting> = self
+            .awaiting
+            .extract_if(.., |waiting| {
+                now.saturating_duration_since(waiting.since) >= LIVE_WAIT
+            })
+            .collect();
+        for waiting in due {
+            self.dispatch(Request::filter(waiting.filter));
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retries)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.retries = later;
+        for (_, request) in due {
+            self.dispatch(request);
+        }
+        self.spawn_probe();
+        self.watchdogs(now);
+        if matches!(self.sweep, SweepPhase::Idle { next_at } if now >= next_at) {
+            self.start_sweep(now).await;
+        }
+        Ok(())
+    }
+
+    fn watchdogs(&mut self, now: UtcMillis) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        if self.subscribed.contains_key(&Carried::Trades) && self.silence.due(now) {
+            feed.resubscribe(SubscriptionId::Trades);
+            self.counters.s1_resubscribes = self.counters.s1_resubscribes.saturating_add(1);
+        }
+        let refused: BTreeSet<SubscriptionId> =
+            self.status.as_ref().map_or_else(BTreeSet::new, |status| {
+                status
+                    .borrow()
+                    .providers
+                    .iter()
+                    .flat_map(|provider| provider.refused.iter().copied())
+                    .collect()
+            });
+        self.refused_at.retain(|id, _| refused.contains(id));
+        for id in refused {
+            let due = self
+                .refused_at
+                .get(&id)
+                .is_none_or(|at| now.saturating_duration_since(*at) >= REFUSED_RETRY);
+            if due && self.subscribed.contains_key(&Carried::of(id)) {
+                feed.resubscribe(id);
+                self.refused_at.insert(id, now);
+                self.counters.refused_resubscribes =
+                    self.counters.refused_resubscribes.saturating_add(1);
+            }
+        }
+    }
+
+    // --- sweeps ---
+
+    /// Caps a resumed S1's coverage at an hour below `head`, recording what it leaves out as a
+    /// gap. Only a resume is capped: a running S1 was read live, and its sweep only lags.
+    async fn cap_trades(&mut self, head: BlockNumber) {
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let Some(start) = self.coverage.start(ChainFilter::Trades, cursor) else {
+            return;
+        };
+        let (capped, Some((from, through))) = capped_start(start, head) else {
+            return;
+        };
+        self.coverage.set(ChainFilter::Trades, capped);
+        if let Err(error) = self
+            .store
+            .set_coverage(vec![(ChainFilter::Trades, capped)])
+            .await
+        {
+            warn!(%error, "S1's capped coverage could not be stored; it is capped again after a restart");
+        }
+        let gap = Gap {
+            filter: ChainFilter::Trades,
+            from,
+            through,
+            reason: GapReason::BackfillCap,
+            recorded_at: self.clock.now(),
+        };
+        if let Err(error) = self.store.record_gap(gap).await {
+            warn!(%error, "S1's backfill cap gap could not be recorded");
+        }
+    }
+
+    async fn start_sweep(&mut self, now: UtcMillis) {
+        let Some(head) = self.status_head() else {
+            return;
+        };
+        if std::mem::take(&mut self.cap_trades) {
+            self.cap_trades(head).await;
+        }
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut filters = Vec::new();
+        for (carried, filter, built) in [
+            (Carried::Trades, ChainFilter::Trades, self.filters.trades()),
+            (
+                Carried::Resolutions,
+                ChainFilter::Resolutions,
+                self.filters.resolutions(),
+            ),
+        ] {
+            if let (Some(start), Some(built)) = (self.coverage.start(filter, cursor), built) {
+                filters.push((carried, built, start));
+            }
+        }
+        for chunk in self.chunks.chunks() {
+            let Some(start) = self.carried_start(Carried::Fills(chunk)) else {
+                continue;
+            };
+            for carried in [
+                Carried::Fills(chunk),
+                Carried::TransfersFrom(chunk),
+                Carried::TransfersTo(chunk),
+            ] {
+                if let Some(built) = self.filters.of(carried, &self.chunks) {
+                    filters.push((carried, built, start));
+                }
+            }
+        }
+        let Some(from) = filters.iter().map(|(_, _, start)| *start).min() else {
+            self.sweep = SweepPhase::Idle {
+                next_at: now.saturating_add(SWEEP_EVERY),
+            };
+            return;
+        };
+        let plan = SweepPlan { from, filters };
+        let providers = self.sweep_providers();
+        let store = Arc::clone(&self.store);
+        let handle = self
+            .jobs
+            .spawn(async move { Done::Swept(finality::sweep(&providers, &*store, &plan).await) });
+        self.sweep_job = Some(handle.id());
+        self.sweep = SweepPhase::Fetching(Flight {
+            started: self.coverage.filters().collect(),
+            removed: BTreeMap::new(),
+        });
+    }
+
+    /// The providers in sweep order: the standby first while finality is far behind.
+    fn sweep_providers(&self) -> Vec<Arc<Provider>> {
+        let mut providers = self.providers.clone();
+        if self.finality_state() == FinalityState::OtherProvider {
+            providers.sort_by_key(|provider| provider.config().role() == ProviderRole::Hot);
+        }
+        providers
+    }
+
+    fn lag(&self) -> Option<u64> {
+        let head = self.status_head()?;
+        let base = match self.cursor {
+            Some(cursor) => cursor.number,
+            None => previous(
+                self.coverage
+                    .filters()
+                    .filter_map(|filter| self.coverage.get(filter))
+                    .min()?,
+            )?,
+        };
+        Some(head.get().saturating_sub(base.get()))
+    }
+
+    fn finality_state(&self) -> FinalityState {
+        self.lag().map_or(FinalityState::Healthy, FinalityState::of)
+    }
+
+    fn note_finalized(&mut self, finalized: BlockNumber) {
+        self.finalized = self.finalized.max(Some(finalized));
+    }
+
+    async fn swept(&mut self, swept: Result<Option<Swept>, FetchError>) -> Result<(), ChainError> {
+        let now = self.clock.now();
+        let idle = SweepPhase::Idle {
+            next_at: now.saturating_add(SWEEP_EVERY),
+        };
+        let flight = match std::mem::replace(&mut self.sweep, idle) {
+            SweepPhase::Fetching(flight) => flight,
+            other => {
+                self.sweep = other;
+                return Ok(());
+            }
+        };
+        let swept = match swept {
+            Ok(Some(swept)) => swept,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                warn!(%error, "a finality sweep failed; it runs again");
+                return Ok(());
+            }
+        };
+        self.times.record(swept.to);
+        self.note_finalized(swept.finalized);
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut dropped: Option<BlockNumber> = None;
+        let mut keys = HashSet::new();
+        let mut kept: Vec<(Carried, DecodedLog)> = Vec::new();
+        for (carried, raws) in swept.logs {
+            for raw in raws {
+                if raw.removed {
+                    continue;
+                }
+                if flight.removed.contains_key(&raw.block_hash) {
+                    dropped = Some(dropped.map_or(raw.block, |block| block.min(raw.block)));
+                    continue;
+                }
+                let Ok(log) = self.decoder.decode(&raw) else {
+                    continue;
+                };
+                let behind = cursor.is_some_and(|cursor| log.block <= cursor);
+                if behind
+                    || !self.coverage.covers(&log)
+                    || !keys.insert((carried.subscription(), log.key))
+                {
+                    continue;
+                }
+                kept.push((carried, log));
+            }
+        }
+        let evidence = Evidence::of(kept.iter().map(|(_, log)| log));
+        let mut resolutions = Vec::new();
+        let mut blocks: BTreeMap<(Carried, BlockNumber, BlockHash), Vec<DecodedLog>> =
+            BTreeMap::new();
+        for (carried, log) in kept {
+            if carried.subscription().is_none() {
+                resolutions.push(log);
+            } else {
+                blocks
+                    .entry((carried, log.block, log.key.block_hash))
+                    .or_default()
+                    .push(log);
+            }
+        }
+        self.final_through = Some(swept.to.number);
+        let delivered = self
+            .deliver_swept(&swept.provider, swept.to.number, blocks)
+            .await;
+        self.final_through = None;
+        delivered?;
+        let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
+        let round = Round {
+            provider: swept.provider,
+            from: swept.from,
+            to: swept.to,
+            finalized: swept.finalized,
+            flight,
+            evidence,
+            lacking,
+            resolutions,
+            dropped,
+        };
+        let mut checks = Checks {
+            known: round.evidence.canonical.clone(),
+            ..Checks::default()
+        };
+        let mut retries = HashSet::new();
+        for lacking in &round.lacking {
+            if !checks.known.contains_key(&lacking.block()) {
+                checks.headers.insert(lacking.block());
+            }
+            if let Some(filter) = self.retry_filter(lacking)
+                && retries.insert((lacking.hash(), filter.clone()))
+            {
+                checks
+                    .retries
+                    .push((lacking.block(), lacking.hash(), filter));
+            }
+        }
+        if let Some(through) = self.through(&round, &round.evidence.canonical)
+            && through < round.to.number
+        {
+            checks.headers.insert(through);
+        }
+        if checks.headers.is_empty() && checks.retries.is_empty() {
+            return self.finish(round, Checked::default()).await;
+        }
+        let providers = self.sweep_providers();
+        let swept_by = round.provider.clone();
+        let handle = self.jobs.spawn(async move {
+            Done::Checked(finality::check(&providers, &swept_by, &checks).await)
+        });
+        self.sweep_job = Some(handle.id());
+        self.sweep = SweepPhase::Checking(Box::new(round));
+        Ok(())
+    }
+
+    /// Hands a sweep's logs to the sequencer: a log missed live goes out `delayed`, one the
+    /// sequencer holds as removed is included again first, and one it had forgotten goes on as
+    /// late. Counts the subscriptions that missed a log after they went live.
+    async fn deliver_swept(
+        &mut self,
+        provider: &ProviderName,
+        to: BlockNumber,
+        blocks: BTreeMap<(Carried, BlockNumber, BlockHash), Vec<DecodedLog>>,
+    ) -> Result<(), ChainError> {
+        let mut unseen = BTreeSet::new();
+        let mut late = Vec::new();
+        for ((carried, block, hash), logs) in blocks {
+            let Some(subscription) = carried.subscription() else {
+                continue;
+            };
+            let live_from = self.live_from.get(&carried).copied().flatten();
+            for log in &logs {
+                match self.sequencer.state(&log.key) {
+                    Some(LogState::Removed) => {
+                        let _arrival = self.sequencer.on_log(provider, subscription, log.clone());
+                    }
+                    None if live_from.is_some_and(|from| block >= from) => {
+                        unseen.insert(carried);
+                    }
+                    Some(_) | None => {}
+                }
+            }
+            let fetched = self
+                .sequencer
+                .on_fetched(provider, subscription, hash, logs);
+            late.extend(fetched.late);
+        }
+        self.release().await?;
+        self.apply_late(late, provider, to).await?;
+        if !unseen.is_empty() {
+            self.counters.sweep_found_unseen_total =
+                self.counters.sweep_found_unseen_total.saturating_add(1);
+            metrics::counter!("sweep_found_unseen_total").increment(1);
+        }
+        let again = self.unseen.sweep(unseen);
+        if let Some(feed) = &self.feed {
+            for carried in again {
+                if self.subscribed.contains_key(&carried) {
+                    feed.resubscribe(carried.id());
+                    self.counters.unseen_resubscribes =
+                        self.counters.unseen_resubscribes.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands on final logs the sequencer had forgotten, each once: their legs as delayed final
+    /// facts, their transfers to the ledger.
+    async fn apply_late(
+        &mut self,
+        mut late: Vec<DecodedLog>,
+        provider: &ProviderName,
+        to: BlockNumber,
+    ) -> Result<(), ChainError> {
+        let floor = self.late_through;
+        late.retain(|log| !log.removed && floor.is_none_or(|floor| log.block > floor));
+        self.late_through = Some(floor.map_or(to, |floor| floor.max(to)));
+        if late.is_empty() {
+            return Ok(());
+        }
+        late.sort_by_key(|log| (log.block, log.key.log_index));
+        let fills: Vec<Release> = late
+            .iter()
+            .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
+            .map(|log| {
+                Release::Log(SequencedLog {
+                    provider: provider.clone(),
+                    subscription: TRADES,
+                    log: log.clone(),
+                    delayed: true,
+                    observed: 0,
+                })
+            })
+            .collect();
+        let updates = LegAggregator::new().apply(&fills);
+        let positions = self.ledger.late(&late);
+        self.emit(updates, positions).await
+    }
+
+    /// What the swept range `from..=to` lacks: released logs still pending, and legs
+    /// `seen_facts` holds that are not pending here.
+    fn lacking(
+        &self,
+        from: BlockNumber,
+        to: BlockNumber,
+        evidence: &Evidence,
+        seen: &[SeenFact],
+    ) -> Vec<Lacking> {
+        let mut lacking = Vec::new();
+        let mut held = HashSet::new();
+        for log in self.pending.logs_between(from, to) {
+            if log.log.removed || !self.coverage.covers(&log.log) {
+                continue;
+            }
+            held.extend(leg_key(&log.log));
+            if !evidence.keys.contains(&log.log.key) {
+                lacking.push(Lacking::Held(log.clone()));
+            }
+        }
+        for fact in seen {
+            let Some(block) = fact.state.block else {
+                continue;
+            };
+            let (Some(hash), false) = (block.hash, fact.retracted) else {
+                continue;
+            };
+            let Some((wallet, role)) = leg_parts(&fact.fact_key) else {
+                continue;
+            };
+            let outside = block.number < from || block.number > to;
+            if outside
+                || !self.coverage.covers_leg(wallet, role, block.number)
+                || held.contains(&fact.fact_key)
+                || evidence.legs.contains(&(fact.fact_key.clone(), hash))
+            {
+                continue;
+            }
+            lacking.push(Lacking::Seen {
+                key: fact.fact_key.clone(),
+                block: block.number,
+                hash,
+            });
+        }
+        lacking
+    }
+
+    /// The filter to ask another provider for a lacking fact with.
+    fn retry_filter(&self, lacking: &Lacking) -> Option<LogFilter> {
+        let trades = self.coverage.get(ChainFilter::Trades).is_some();
+        match lacking {
+            Lacking::Held(log) => match &log.log.event {
+                ChainEvent::Fill(_) if trades && log.subscription.stream == Stream::Trades => {
+                    self.filters.trades()
+                }
+                ChainEvent::Fill(fill) => self.filters.fills(&[fill.maker]),
+                ChainEvent::Transfer(transfer) => {
+                    if self
+                        .coverage
+                        .get(ChainFilter::Wallet(transfer.from))
+                        .is_some()
+                    {
+                        self.filters.transfers_from(&[transfer.from])
+                    } else {
+                        self.filters.transfers_to(&[transfer.to])
+                    }
+                }
+                ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => None,
+            },
+            Lacking::Seen { key, .. } => {
+                let (wallet, role) = leg_parts(key)?;
+                if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
+                    self.filters.fills(&[wallet])
+                } else if trades && role == Role::Taker {
+                    self.filters.trades()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    async fn checked(&mut self, checked: Result<Checked, FetchError>) -> Result<(), ChainError> {
+        let now = self.clock.now();
+        let idle = SweepPhase::Idle {
+            next_at: now.saturating_add(SWEEP_EVERY),
+        };
+        let round = match std::mem::replace(&mut self.sweep, idle) {
+            SweepPhase::Checking(round) => round,
+            other => {
+                self.sweep = other;
+                return Ok(());
+            }
+        };
+        match checked {
+            Ok(checked) => self.finish(*round, checked).await,
+            Err(error) => {
+                warn!(%error, "a sweep's blocks could not be checked; it runs again");
+                Ok(())
+            }
+        }
+    }
+
+    /// Where the finality step of `round` may go: its last block, below the sequencer's lowest
+    /// held block, below a block removed while it was out, and below every filter that started
+    /// since it was planned.
+    fn through(
+        &self,
+        round: &Round,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+    ) -> Option<BlockNumber> {
+        let mut through = round.to.number;
+        let removed = round
+            .flight
+            .removed
+            .iter()
+            .filter(|(hash, block)| canonical.get(block) == Some(hash))
+            .map(|(_, block)| *block);
+        let caps = self
+            .sequencer
+            .lowest_held_block()
+            .into_iter()
+            .chain(round.dropped)
+            .chain(removed)
+            .chain(
+                self.coverage
+                    .filters()
+                    .filter(|filter| !round.flight.started.contains(filter))
+                    .filter_map(|filter| self.coverage.get(filter)),
+            );
+        for cap in caps {
+            through = through.min(previous(cap)?);
+        }
+        (through >= round.from).then_some(through)
+    }
+
+    /// Settles a checked round: retracts what a reorg took, counts what a provider left out,
+    /// confirms the range's pending legs, sends its resolutions and then its finality step.
+    async fn finish(&mut self, round: Round, checked: Checked) -> Result<(), ChainError> {
+        let now = self.clock.now();
+        for header in checked.headers.values() {
+            self.times.record(*header);
+        }
+        let mut canonical = round.evidence.canonical.clone();
+        canonical.extend(
+            checked
+                .headers
+                .iter()
+                .map(|(number, header)| (*number, header.hash)),
+        );
+        let found = Evidence::of(
+            checked
+                .refetched
+                .iter()
+                .filter_map(|raw| self.decoder.decode(raw).ok())
+                .collect::<Vec<_>>()
+                .iter(),
+        );
+        let mut missing = 0_u64;
+        let mut retracted = Vec::new();
+        for lacking in &round.lacking {
+            let Some(canonical_hash) = canonical.get(&lacking.block()) else {
+                continue;
+            };
+            let reorged = *canonical_hash != lacking.hash();
+            match lacking {
+                Lacking::Held(log) => {
+                    if !self.pending.holds(log.log.block, &log.log.key) {
+                        continue;
+                    }
+                    if reorged {
+                        let mut removed = log.log.clone();
+                        removed.removed = true;
+                        let _arrival =
+                            self.sequencer
+                                .on_log(&log.provider, log.subscription, removed);
+                    } else if !found.keys.contains(&log.log.key) {
+                        missing = missing.saturating_add(1);
+                    }
+                }
+                Lacking::Seen { key, hash, .. } => {
+                    if reorged {
+                        if !round.evidence.leg_keys.contains(key) {
+                            retracted.push(key.clone());
+                        }
+                    } else if !found.legs.contains(&(key.clone(), *hash)) {
+                        missing = missing.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if missing > 0 {
+            warn!(
+                missing,
+                "a sweep lacks logs under canonical hashes; nothing is retracted"
+            );
+            self.counters.sweep_missing_total =
+                self.counters.sweep_missing_total.saturating_add(missing);
+            metrics::counter!("sweep_missing_total").increment(missing);
+        }
+        self.final_through = Some(round.to.number);
+        let settled = self
+            .settle(&round, retracted, &canonical, &checked.headers, now)
+            .await;
+        self.final_through = None;
+        settled
+    }
+
+    async fn settle(
+        &mut self,
+        round: &Round,
+        retracted: Vec<FactKey>,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+        headers: &BTreeMap<BlockNumber, ChainBlock>,
+        now: UtcMillis,
+    ) -> Result<(), ChainError> {
+        self.release().await?;
+        for key in retracted {
+            self.pending.forget_leg(&key);
+            let envelope = retraction(now, &round.provider, key, Finality::Final);
+            self.send(FactsItem::Fact(Box::new(envelope))).await?;
+        }
+        let through = self.through(round, canonical);
+        let through_block = through.and_then(|through| {
+            if through == round.to.number {
+                Some(round.to)
+            } else {
+                headers.get(&through).copied()
+            }
+        });
+        let Some(through_block) = through_block else {
+            return Ok(());
+        };
+        let through = through_block.number;
+        for (block, envelope) in self.pending.take_legs_through(through) {
+            let hash = match &envelope.kind {
+                EventKind::TradeLeg(leg) => leg.block_hash,
+                _ => None,
+            };
+            if hash.is_some() && hash == canonical.get(&block).copied() {
+                let confirmed = Envelope {
+                    id: EventId::new(now),
+                    observed_at: now,
+                    finality: Finality::Final,
+                    ..envelope
+                };
+                self.send(FactsItem::Fact(Box::new(confirmed))).await?;
+            }
+        }
+        for log in round.resolutions.iter().filter(|log| log.block <= through) {
+            if let ChainEvent::Resolution(resolution) = &log.event {
+                let block = ChainBlock {
+                    number: log.block,
+                    hash: log.key.block_hash,
+                    time: self.times.time_of(log.block).unwrap_or(now),
+                };
+                self.resolve(resolution.clone().at(log.key.tx, block)).await;
+            }
+        }
+        let positions = self.ledger.finalize(through);
+        self.send(FactsItem::Finality(FinalityCommit {
+            through_block,
+            positions,
+        }))
+        .await?;
+        self.cursor = Some(through_block);
+        self.sequencer.prune_through(through);
+        self.legs.prune_through(through);
+        self.pending.prune_through(through);
+        let caught_up = through == round.to.number && round.to.number < round.finalized;
+        self.sweep = SweepPhase::Idle {
+            next_at: if caught_up {
+                now
+            } else {
+                now.saturating_add(SWEEP_EVERY)
+            },
+        };
+        if self
+            .status_head()
+            .is_some_and(|head| head.get().saturating_sub(through.get()) <= PENDING_CAP_BLOCKS)
+        {
+            self.stalled.clear();
+        }
+        Ok(())
+    }
+
+    async fn resolve(&mut self, resolution: ChainResolution) {
+        let Some(sender) = &self.resolutions else {
+            return;
+        };
+        if sender.send(resolution).await.is_err() {
+            warn!("lifecycle stopped taking chain resolutions");
+            self.resolutions = None;
+        }
+    }
+
+    // --- releases and facts ---
+
+    async fn release(&mut self) -> Result<(), ChainError> {
+        let released = self.sequencer.drain();
+        if released.is_empty() {
+            return Ok(());
+        }
+        self.pending.track(&released);
+        let updates = self.legs.apply(&released);
+        let positions = self.ledger.released(&released);
+        self.emit(updates, positions).await
+    }
+
+    /// Sends leg updates, enriched with their markets in one lookup, then `positions`; stores
+    /// the fills of followed wallets.
+    async fn emit(
+        &mut self,
+        updates: Vec<LegUpdate>,
+        positions: Vec<Envelope>,
+    ) -> Result<(), ChainError> {
+        if updates.is_empty() && positions.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let mut tokens: Vec<TokenId> = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } if leg.market == MarketLink::Unknown => {
+                    Some(leg.token)
+                }
+                LegUpdate::Revised { .. }
+                | LegUpdate::Retracted { .. }
+                | LegUpdate::Invalid { .. } => None,
+            })
+            .collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        let markets: HashMap<TokenId, MarketLink> = if tokens.is_empty() {
+            HashMap::new()
+        } else {
+            let links = self.resolver.markets(&tokens).await;
+            tokens.into_iter().zip(links).collect()
+        };
+        let final_through = self
+            .final_through
+            .or(self.cursor.map(|cursor| cursor.number));
+        let in_sweep = self.final_through.is_some();
+        let mut envelopes = Vec::with_capacity(updates.len() + positions.len());
+        let mut fills = Vec::new();
+        for update in updates {
+            match update {
+                LegUpdate::Revised {
+                    leg,
+                    revision,
+                    provider,
+                    delayed,
+                } => {
+                    let mut leg = *leg;
+                    if leg.market == MarketLink::Unknown
+                        && let Some(link) = markets.get(&leg.token)
+                    {
+                        leg.market = link.clone();
+                    }
+                    let finality = if final_through.is_some_and(|through| leg.block <= through) {
+                        Finality::Final
+                    } else {
+                        Finality::Pending
+                    };
+                    let occurred_at = self.times.time_of(leg.block).unwrap_or(now);
+                    if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
+                        fills.extend(fill_row(&leg, revision, occurred_at));
+                    }
+                    let block = leg.block;
+                    let envelope = Envelope {
+                        schema: SchemaVersion::V1,
+                        id: EventId::new(now),
+                        fact_key: leg.fact_key(ChainId::POLYGON),
+                        revision,
+                        scope: Scope::Public,
+                        source: SourceRef::Chain {
+                            provider: provider.to_string(),
+                        },
+                        occurred_at,
+                        observed_at: now,
+                        finality,
+                        delayed,
+                        kind: EventKind::TradeLeg(leg),
+                    };
+                    self.pending.leg(&envelope, block);
+                    envelopes.push(envelope);
+                }
+                LegUpdate::Retracted { id, provider } => {
+                    let key = id.fact_key(ChainId::POLYGON);
+                    self.pending.forget_leg(&key);
+                    let finality = if in_sweep {
+                        Finality::Final
+                    } else {
+                        Finality::Pending
+                    };
+                    envelopes.push(retraction(now, &provider, key, finality));
+                }
+                LegUpdate::Invalid { id, error } => {
+                    warn!(%error, leg = %id.fact_key(ChainId::POLYGON), "a leg's fills make no leg");
+                }
+            }
+        }
+        envelopes.extend(positions);
+        if !fills.is_empty()
+            && let Err(error) = self.store.record_fills(fills).await
+        {
+            warn!(%error, "followed wallets' fills could not be stored");
+        }
+        for envelope in envelopes {
+            self.send(FactsItem::Fact(Box::new(envelope))).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends `item` on the facts lane, waiting while it is full (`engine_backpressure`).
+    async fn send(&mut self, item: FactsItem) -> Result<(), ChainError> {
+        let facts = Arc::clone(&self.facts);
+        let mut sending = facts.send(item);
+        let sent = match (&mut sending).now_or_never() {
+            Some(sent) => sent,
+            None => {
+                self.health
+                    .send_modify(|health| health.engine_backpressure = true);
+                let sent = sending.await;
+                self.health
+                    .send_modify(|health| health.engine_backpressure = false);
+                sent
+            }
+        };
+        sent.map_err(|_| ChainError::EngineStopped)
+    }
+
+    /// Drops pending state below the head's 400-block cap; its wallets' positions become
+    /// `Unknown(finality_stalled)`.
+    fn cap_pending(&mut self) {
+        let Some(head) = self.head else {
+            return;
+        };
+        let floor = BlockNumber::new(head.number.get().saturating_sub(PENDING_CAP_BLOCKS));
+        for wallet in self.pending.drop_below(floor) {
+            if self.coverage.get(ChainFilter::Wallet(wallet)).is_some()
+                && self.stalled.insert(wallet)
+            {
+                self.ledger.stalled(wallet);
+            }
+        }
+    }
+
+    fn publish(&self) {
+        let status = self.status.as_ref().map(|status| status.borrow().clone());
+        let (head, head_received_at) = match status
+            .as_ref()
+            .and_then(|status| status.head.zip(status.head_received_at))
+        {
+            Some((head, at)) if self.head.is_none_or(|known| head.number >= known.number) => {
+                (Some(head), Some(at))
+            }
+            _ => (self.head, self.head_received_at),
+        };
+        let providers = status
+            .map(|status| {
+                status
+                    .providers
+                    .into_iter()
+                    .map(|provider| provider.health)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.health.send_if_modified(|health| {
+            let next = ChainHealth {
+                head,
+                head_received_at,
+                finalized: self.finalized,
+                cursor: self.cursor,
+                providers,
+                oldest_open_group: self.sequencer.oldest_open_group(),
+                last_trade_log_at: self.last_trade_log_at,
+                engine_backpressure: health.engine_backpressure,
+                sweep_found_unseen_total: self.counters.sweep_found_unseen_total,
+            };
+            let changed = *health != next;
+            *health = next;
+            changed
+        });
+        let lag = self.lag();
+        if let Some(lag) = lag {
+            // Saturates: u32::MAX blocks is centuries of Polygon, and f64 holds every u32 exactly.
+            let blocks = u32::try_from(lag).unwrap_or(u32::MAX);
+            metrics::gauge!("finality_lag_blocks").set(f64::from(blocks));
+        }
+        let stats = ChainStats {
+            finality_lag_blocks: lag,
+            finality: lag.map_or(FinalityState::Healthy, FinalityState::of),
+            connected: self.feed.is_some(),
+            head: self.head.map(|head| head.number),
+            logs_read: self.logs_read,
+            jobs: self.jobs.len(),
+            checked_at: self.checked_at,
+            subscriptions: self.subscribed.len(),
+            sweep_missing_total: self.counters.sweep_missing_total,
+            sweep_found_unseen_total: self.counters.sweep_found_unseen_total,
+            s1_resubscribes: self.counters.s1_resubscribes,
+            unseen_resubscribes: self.counters.unseen_resubscribes,
+            refused_resubscribes: self.counters.refused_resubscribes,
+            retained_keys: self.sequencer.retained_keys(),
+            retained_markers: self.sequencer.retained_markers(),
+            retained_legs: self.legs.retained_legs(),
+            pending_blocks: self.pending.blocks(),
+            pending_facts: self.pending.facts(),
+            block_times: self.times.len(),
+            stalled_wallets: self.stalled.len(),
+        };
+        self.stats.send_if_modified(|current| {
+            let changed = *current != stats;
+            *current = stats;
+            changed
+        });
+    }
+}
+
+impl Request {
+    /// The backfill of a started filter; a wallet resumes when it ends.
+    fn filter(filter: ChainFilter) -> Self {
+        let wallets = match filter {
+            ChainFilter::Wallet(wallet) => vec![wallet],
+            ChainFilter::Trades | ChainFilter::Resolutions => Vec::new(),
+        };
+        Self {
+            owing: Owing::Filter(filter),
+            from: None,
+            wallets,
+            tries: 0,
+        }
+    }
+}
+
+/// A retraction of the leg `of` after a reorg.
+fn retraction(
+    now: UtcMillis,
+    provider: &ProviderName,
+    of: FactKey,
+    finality: Finality,
+) -> Envelope {
+    Envelope {
+        schema: SchemaVersion::V1,
+        id: EventId::new(now),
+        fact_key: of.clone(),
+        revision: 0,
+        scope: Scope::Public,
+        source: SourceRef::Chain {
+            provider: provider.to_string(),
+        },
+        occurred_at: now,
+        observed_at: now,
+        finality,
+        delayed: false,
+        kind: EventKind::Retraction {
+            of,
+            reason: RetractReason::Reorg,
+        },
+    }
+}
+
+/// The stored row of a followed wallet's leg.
+fn fill_row(leg: &TradeLeg, revision: u16, occurred_at: UtcMillis) -> Option<StoredFill> {
+    Some(StoredFill {
+        tx: leg.tx,
+        wallet: leg.wallet,
+        token: leg.token,
+        side: leg.side,
+        role: leg.role,
+        revision,
+        protocol: leg.protocol,
+        exchange: leg.exchange,
+        block: leg.block,
+        block_hash: leg.block_hash?,
+        occurred_at,
+        shares: leg.shares,
+        notional: leg.notional,
+        price: leg.price,
+        fill_count: leg.fills,
+        condition_id: match &leg.market {
+            MarketLink::Known(market) => Some(market.condition_id),
+            MarketLink::Combo { condition_id } => Some(*condition_id),
+            MarketLink::Unknown => None,
+        },
+    })
+}

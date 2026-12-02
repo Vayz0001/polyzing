@@ -92,7 +92,11 @@ fn fill(wallet_n: u8, tx: u8, seconds: u64, revision: u16) -> Option<Fill> {
         wallet: wallet(wallet_n),
         token: TokenId::from_be_bytes(token),
         side: Side::Buy,
-        role: if tx % 2 == 0 { Role::Taker } else { Role::Maker },
+        role: if tx.is_multiple_of(2) {
+            Role::Taker
+        } else {
+            Role::Maker
+        },
         revision,
         protocol: ProtocolVersion::PmV2,
         exchange: wallet(0xe3),
@@ -103,7 +107,7 @@ fn fill(wallet_n: u8, tx: u8, seconds: u64, revision: u16) -> Option<Fill> {
         notional: Usdc::from_micros(5_000_000 * scale)?,
         price: Price::from_micros(500_000)?,
         fill_count: revision.checked_add(1)?,
-        condition_id: (tx % 3 != 0).then(|| ConditionId::from_bytes([tx; 32])),
+        condition_id: (!tx.is_multiple_of(3)).then(|| ConditionId::from_bytes([tx; 32])),
     })
 }
 
@@ -235,14 +239,23 @@ where
     suite.case("gaps round-trip, newest first within the limit");
     let gaps = [
         gap(ChainFilter::Trades, 1_000, GapReason::BackfillCap, 1),
-        gap(ChainFilter::Wallet(wallet(3)), 2_000, GapReason::IdleStart, 2),
-        gap(ChainFilter::Resolutions, 3_000, GapReason::BackfillFailed, 3),
+        gap(
+            ChainFilter::Wallet(wallet(3)),
+            2_000,
+            GapReason::IdleStart,
+            2,
+        ),
+        gap(ChainFilter::Resolutions, 3_000, GapReason::IdleStart, 3),
     ];
     for one in &gaps {
         suite.ok("record_gap", store.record_gap(one.clone()).await)?;
     }
     let newest = suite.ok("gaps_since", store.gaps_since(at(1), limit(2)).await)?;
-    suite.eq("the newest two gaps", &vec![gaps[2].clone(), gaps[1].clone()], &newest)?;
+    suite.eq(
+        "the newest two gaps",
+        &vec![gaps[2].clone(), gaps[1].clone()],
+        &newest,
+    )?;
     let later = suite.ok("gaps_since", store.gaps_since(at(3), limit(10)).await)?;
     suite.eq("the gaps since the last", &vec![gaps[2].clone()], &later)?;
     let store = suite.ok("reopen", backend.reopen(store).await)?;
@@ -255,20 +268,30 @@ where
     let wallets = [wallet(1), wallet(2)];
     let read = suite.ok(
         "fills_between",
-        store.fills_between(&wallets, at(10), at(31), limit(10)).await,
+        store
+            .fills_between(&wallets, at(10), at(31), limit(10))
+            .await,
     )?;
     let expected = fills(&suite, &[(1, 10, 10, 0), (2, 20, 20, 0), (1, 30, 30, 0)])?;
     suite.eq("every fill, oldest first", &expected, &read)?;
     let first_two = suite.ok(
         "fills_between",
-        store.fills_between(&wallets, at(0), at(100), limit(2)).await,
+        store
+            .fills_between(&wallets, at(0), at(100), limit(2))
+            .await,
     )?;
     suite.eq("the oldest two", &expected[..2].to_vec(), &first_two)?;
     let before_to = suite.ok(
         "fills_between",
-        store.fills_between(&wallets, at(11), at(30), limit(10)).await,
+        store
+            .fills_between(&wallets, at(11), at(30), limit(10))
+            .await,
     )?;
-    suite.eq("the fills in [11, 30)", &expected[1..2].to_vec(), &before_to)?;
+    suite.eq(
+        "the fills in [11, 30)",
+        &expected[1..2].to_vec(),
+        &before_to,
+    )?;
 
     suite.case("a fill's newer revision replaces it, an older one does not");
     let newer = fills(&suite, &[(1, 10, 10, 2)])?;
@@ -277,14 +300,18 @@ where
     suite.ok("record_fills", store.record_fills(older).await)?;
     let read = suite.ok(
         "fills_between",
-        store.fills_between(&[wallet(1)], at(0), at(11), limit(10)).await,
+        store
+            .fills_between(&[wallet(1)], at(0), at(11), limit(10))
+            .await,
     )?;
     suite.eq("the newest revision", &newer, &read)?;
 
     suite.case("fills are read only for the wallets asked");
     let only = suite.ok(
         "fills_between",
-        store.fills_between(&[wallet(2)], at(0), at(100), limit(10)).await,
+        store
+            .fills_between(&[wallet(2)], at(0), at(100), limit(10))
+            .await,
     )?;
     suite.eq("wallet 2's fills", &expected[1..2].to_vec(), &only)?;
     let nobody = suite.ok(
@@ -294,7 +321,9 @@ where
     suite.eq("no wallet's fills", &Vec::<Fill>::new(), &nobody)?;
     let stranger = suite.ok(
         "fills_between",
-        store.fills_between(&[wallet(9)], at(0), at(100), limit(10)).await,
+        store
+            .fills_between(&[wallet(9)], at(0), at(100), limit(10))
+            .await,
     )?;
     suite.eq("an unknown wallet's fills", &Vec::<Fill>::new(), &stranger)?;
 

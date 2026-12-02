@@ -1,5 +1,519 @@
 //! The finality sweep every 10 s over `(cursor, finalized]`: late logs enter `delayed`, retraction
 //! only on positive evidence, a log missing under a matching hash is a provider fault; the finality
-//! step after each swept range (A §3.3).
+//! step after each swept range (A §3.3, §3.9).
 //!
-//! Stub: U31 (milestone 2).
+//! A sweep runs in two phases off the chain task, which keeps reading the feed meanwhile. The
+//! first reads `finalized`, the range's last header and every running filter's logs over the
+//! range, and the facts `seen_facts` holds in it. The chain task then hands the logs to the
+//! sequencer, so a log missed live goes out `delayed`, and lists what it released or the engine
+//! recorded in the range that the sweep lacks. The second phase reads the canonical header of each
+//! such block: another hash is positive evidence of a reorg, and the fact is retracted; the same
+//! hash means a provider left a log out, so another provider is asked for the block and a log
+//! still missing is counted, never retracted. Only then does the finality step go out, never past
+//! the sequencer's lowest held block.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use polyzing_core::event::envelope::{Envelope, Finality};
+use polyzing_core::event::fact::{ChainId, FactKey};
+use polyzing_core::event::kinds::Role;
+use polyzing_core::ids::{BlockHash, BlockNumber, Wallet};
+use polyzing_core::seams::ChainBlock;
+use polyzing_store::seen::{SeenFact, SeenFacts};
+use tracing::warn;
+
+use crate::chain::backfill::{FetchError, on_first};
+use crate::chain::decode::{ChainEvent, DecodedLog};
+use crate::chain::legs::LegId;
+use crate::chain::provider::Provider;
+use crate::chain::rpc::{BlockTag, LogFilter};
+use crate::chain::sequencer::{LogKey, Release, SequencedLog, Stream};
+use crate::chain::subscriptions::Carried;
+use crate::chain::{ProviderName, RawLog};
+
+/// How often a sweep runs while finality keeps up.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// The most blocks one sweep covers; a sweep that falls behind runs again at once.
+pub const MAX_SWEEP_BLOCKS: u64 = 300;
+
+/// Finality more than this many blocks behind the head is Degraded (A §3.9).
+pub const DEGRADED_LAG_BLOCKS: u64 = 60;
+
+/// Finality more than this many blocks behind the head sweeps on the other provider first.
+pub const OTHER_PROVIDER_LAG_BLOCKS: u64 = 400;
+
+/// Pending S2/S3 state is kept for at most this many blocks below the head; what falls below
+/// leaves its wallet `Unknown(finality_stalled)` (A §3.3).
+pub const PENDING_CAP_BLOCKS: u64 = 400;
+
+/// How far finality is behind, as the health page shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FinalityState {
+    /// Within [`DEGRADED_LAG_BLOCKS`] of the head.
+    #[default]
+    Healthy,
+    /// More than [`DEGRADED_LAG_BLOCKS`] behind.
+    Degraded,
+    /// More than [`OTHER_PROVIDER_LAG_BLOCKS`] behind: sweeps go to the other provider first.
+    OtherProvider,
+}
+
+impl FinalityState {
+    /// The state at a lag of `lag` blocks between the head and the chain cursor.
+    #[must_use]
+    pub const fn of(lag: u64) -> Self {
+        if lag > OTHER_PROVIDER_LAG_BLOCKS {
+            Self::OtherProvider
+        } else if lag > DEGRADED_LAG_BLOCKS {
+            Self::Degraded
+        } else {
+            Self::Healthy
+        }
+    }
+}
+
+/// The fact key of a decoded fill's leg.
+#[must_use]
+pub fn leg_key(log: &DecodedLog) -> Option<FactKey> {
+    match &log.event {
+        ChainEvent::Fill(fill) => Some(LegId::of(fill, log.key.tx).fact_key(ChainId::POLYGON)),
+        ChainEvent::Transfer(_) | ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => None,
+    }
+}
+
+/// The followed wallets a decoded log concerns: a fill's order wallet, a transfer's two sides.
+#[must_use]
+pub fn wallets_of(log: &DecodedLog) -> Vec<Wallet> {
+    match &log.event {
+        ChainEvent::Fill(fill) => vec![fill.maker],
+        ChainEvent::Transfer(transfer) => vec![transfer.from, transfer.to],
+        ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => Vec::new(),
+    }
+}
+
+/// The wallet and role of a trade leg's fact key, `leg:<chain>:<tx>:<wallet>:<token>:<side>:<role>`.
+#[must_use]
+pub fn leg_parts(key: &FactKey) -> Option<(Wallet, Role)> {
+    let parts: Vec<&str> = key.as_str().split(':').collect();
+    let ["leg", _, _, wallet, _, _, role] = parts.as_slice() else {
+        return None;
+    };
+    let role = match *role {
+        "taker" => Role::Taker,
+        "maker" => Role::Maker,
+        _ => return None,
+    };
+    Some((Wallet::from_str(wallet).ok()?, role))
+}
+
+/// What finality has not confirmed yet: every log released from a block not yet swept, and the
+/// newest pending envelope of every leg.
+#[derive(Debug, Default)]
+pub struct Pending {
+    logs: BTreeMap<BlockNumber, Vec<SequencedLog>>,
+    legs: BTreeMap<BlockNumber, HashMap<FactKey, Envelope>>,
+    leg_blocks: HashMap<FactKey, BlockNumber>,
+}
+
+impl Pending {
+    /// Nothing pending.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Tracks what the sequencer released: a log joins its block, a removal leaves it.
+    pub fn track(&mut self, released: &[Release]) {
+        for release in released {
+            match release {
+                Release::Log(log) => self
+                    .logs
+                    .entry(log.log.block)
+                    .or_default()
+                    .push(log.clone()),
+                Release::Removed(log) => {
+                    if let Some(logs) = self.logs.get_mut(&log.log.block) {
+                        logs.retain(|held| held.log.key != log.log.key);
+                        if logs.is_empty() {
+                            self.logs.remove(&log.log.block);
+                        }
+                    }
+                }
+                Release::Lapsed(_) | Release::GaveUp(_) => {}
+            }
+        }
+    }
+
+    /// Records the leg envelope just sent for `block`: a pending one waits for its confirmation,
+    /// a final one needs none.
+    pub fn leg(&mut self, envelope: &Envelope, block: BlockNumber) {
+        self.forget_leg(&envelope.fact_key);
+        if envelope.finality == Finality::Pending {
+            self.legs
+                .entry(block)
+                .or_default()
+                .insert(envelope.fact_key.clone(), envelope.clone());
+            self.leg_blocks.insert(envelope.fact_key.clone(), block);
+        }
+    }
+
+    /// Forgets the leg `key`, retracted or final.
+    pub fn forget_leg(&mut self, key: &FactKey) {
+        let Some(block) = self.leg_blocks.remove(key) else {
+            return;
+        };
+        if let Some(legs) = self.legs.get_mut(&block) {
+            legs.remove(key);
+            if legs.is_empty() {
+                self.legs.remove(&block);
+            }
+        }
+    }
+
+    /// The released logs of blocks `from` to `to`.
+    pub fn logs_between(
+        &self,
+        from: BlockNumber,
+        to: BlockNumber,
+    ) -> impl Iterator<Item = &SequencedLog> + '_ {
+        self.logs.range(from..=to).flat_map(|(_, logs)| logs)
+    }
+
+    /// Whether the released log `key` of `block` is still pending.
+    #[must_use]
+    pub fn holds(&self, block: BlockNumber, key: &LogKey) -> bool {
+        self.logs
+            .get(&block)
+            .is_some_and(|logs| logs.iter().any(|log| log.log.key == *key))
+    }
+
+    /// Takes the pending leg envelopes of blocks up to `through`.
+    pub fn take_legs_through(&mut self, through: BlockNumber) -> Vec<(BlockNumber, Envelope)> {
+        let kept = self.legs.split_off(&next(through));
+        let taken = std::mem::replace(&mut self.legs, kept);
+        let mut legs = Vec::new();
+        for (block, envelopes) in taken {
+            for (key, envelope) in envelopes {
+                self.leg_blocks.remove(&key);
+                legs.push((block, envelope));
+            }
+        }
+        legs
+    }
+
+    /// Forgets every log up to `through`, which finality has swept.
+    pub fn prune_through(&mut self, through: BlockNumber) {
+        self.logs = self.logs.split_off(&next(through));
+    }
+
+    /// Drops everything below `floor`, past the pending cap; returns the wallets whose S2/S3
+    /// state was dropped.
+    pub fn drop_below(&mut self, floor: BlockNumber) -> BTreeSet<Wallet> {
+        let kept = self.logs.split_off(&floor);
+        let dropped = std::mem::replace(&mut self.logs, kept);
+        let kept_legs = self.legs.split_off(&floor);
+        for (_, legs) in std::mem::replace(&mut self.legs, kept_legs) {
+            for key in legs.keys() {
+                self.leg_blocks.remove(key);
+            }
+        }
+        dropped
+            .values()
+            .flatten()
+            .filter(|log| log.subscription.stream != Stream::Trades)
+            .flat_map(|log| wallets_of(&log.log))
+            .collect()
+    }
+
+    /// How many blocks hold pending logs or legs.
+    #[must_use]
+    pub fn blocks(&self) -> usize {
+        self.logs
+            .keys()
+            .chain(self.legs.keys())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    /// How many logs and legs are pending.
+    #[must_use]
+    pub fn facts(&self) -> usize {
+        self.logs.values().map(Vec::len).sum::<usize>() + self.leg_blocks.len()
+    }
+
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+const fn next(block: BlockNumber) -> BlockNumber {
+    crate::chain::coverage::next(block)
+}
+
+/// What a swept range showed.
+#[derive(Debug, Default)]
+pub struct Evidence {
+    /// The keys of its logs.
+    pub keys: HashSet<LogKey>,
+    /// The hash of every block it has a log in, which is canonical: the range is final.
+    pub canonical: BTreeMap<BlockNumber, BlockHash>,
+    /// Every leg it holds, at its block hash.
+    pub legs: HashSet<(FactKey, BlockHash)>,
+    /// Every leg it holds, at any hash.
+    pub leg_keys: HashSet<FactKey>,
+}
+
+impl Evidence {
+    /// The evidence of `logs`.
+    #[must_use]
+    pub fn of<'a>(logs: impl IntoIterator<Item = &'a DecodedLog>) -> Self {
+        let mut evidence = Self::default();
+        for log in logs {
+            evidence.add(log);
+        }
+        evidence
+    }
+
+    /// Adds `log`.
+    pub fn add(&mut self, log: &DecodedLog) {
+        self.keys.insert(log.key);
+        self.canonical.insert(log.block, log.key.block_hash);
+        if let Some(key) = leg_key(log) {
+            self.legs.insert((key.clone(), log.key.block_hash));
+            self.leg_keys.insert(key);
+        }
+    }
+}
+
+/// Something released or recorded in a swept range that the sweep lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lacking {
+    /// A log the sequencer released, still pending.
+    Held(SequencedLog),
+    /// A leg `seen_facts` holds at `hash` that is not pending here, such as after a restart.
+    Seen {
+        /// The leg.
+        key: FactKey,
+        /// Its block.
+        block: BlockNumber,
+        /// The hash it was seen at.
+        hash: BlockHash,
+    },
+}
+
+impl Lacking {
+    /// Its block.
+    #[must_use]
+    pub const fn block(&self) -> BlockNumber {
+        match self {
+            Self::Held(log) => log.log.block,
+            Self::Seen { block, .. } => *block,
+        }
+    }
+
+    /// The hash it was released or seen at.
+    #[must_use]
+    pub const fn hash(&self) -> BlockHash {
+        match self {
+            Self::Held(log) => log.log.key.block_hash,
+            Self::Seen { hash, .. } => *hash,
+        }
+    }
+}
+
+/// What to sweep: from where, and every running filter with its first block.
+#[derive(Clone, Debug)]
+pub struct SweepPlan {
+    /// The first block: after the cursor, or the earliest coverage before the first cursor.
+    pub from: BlockNumber,
+    /// The filters, each with the subscription it stands for and its first covered block.
+    pub filters: Vec<(Carried, LogFilter, BlockNumber)>,
+}
+
+/// One range as the first phase fetched it.
+#[derive(Debug)]
+pub struct Swept {
+    /// The provider that served it.
+    pub provider: ProviderName,
+    /// The first block.
+    pub from: BlockNumber,
+    /// The last block's header.
+    pub to: ChainBlock,
+    /// The provider's `finalized` block.
+    pub finalized: BlockNumber,
+    /// Every filter's logs.
+    pub logs: Vec<(Carried, Vec<RawLog>)>,
+    /// The facts `seen_facts` holds in the range.
+    pub seen: Vec<SeenFact>,
+}
+
+/// The first phase: `finalized`, the range up to it (at most [`MAX_SWEEP_BLOCKS`]), its logs and
+/// seen facts. `None` when nothing past `plan.from` is final yet.
+///
+/// # Errors
+///
+/// [`FetchError`] when every provider failed, or the store did.
+pub async fn sweep<S: SeenFacts>(
+    providers: &[Arc<Provider>],
+    store: &S,
+    plan: &SweepPlan,
+) -> Result<Option<Swept>, FetchError> {
+    let (provider, found) = on_first(providers, |provider| async move {
+        let finalized = provider
+            .block(BlockTag::Finalized)
+            .await?
+            .ok_or(FetchError::NoBlock(BlockTag::Finalized))?;
+        if finalized.number < plan.from {
+            return Ok(None);
+        }
+        let last = BlockNumber::new(
+            finalized
+                .number
+                .get()
+                .min(plan.from.get().saturating_add(MAX_SWEEP_BLOCKS - 1)),
+        );
+        let to = if last == finalized.number {
+            finalized
+        } else {
+            let tag = BlockTag::Number(last);
+            provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?
+        };
+        let mut logs = Vec::with_capacity(plan.filters.len());
+        for (carried, filter, start) in &plan.filters {
+            let from = plan.from.max(*start);
+            if from <= to.number {
+                logs.push((*carried, provider.get_logs(filter, from, to.number).await?));
+            }
+        }
+        Ok(Some((finalized.number, to, logs)))
+    })
+    .await?;
+    let Some((finalized, to, logs)) = found else {
+        return Ok(None);
+    };
+    let seen = store.in_blocks(plan.from, to.number).await?;
+    Ok(Some(Swept {
+        provider,
+        from: plan.from,
+        to,
+        finalized,
+        logs,
+        seen,
+    }))
+}
+
+/// What the second phase checks.
+#[derive(Clone, Debug, Default)]
+pub struct Checks {
+    /// The blocks whose canonical header to read.
+    pub headers: BTreeSet<BlockNumber>,
+    /// The canonical hashes the sweep already showed.
+    pub known: BTreeMap<BlockNumber, BlockHash>,
+    /// Blocks to ask another provider for, with the filter of what is missing, when their hash
+    /// turns out canonical.
+    pub retries: Vec<(BlockNumber, BlockHash, LogFilter)>,
+}
+
+/// What the second phase found.
+#[derive(Debug, Default)]
+pub struct Checked {
+    /// The canonical headers read.
+    pub headers: BTreeMap<BlockNumber, ChainBlock>,
+    /// What the other providers returned for the retried blocks.
+    pub refetched: Vec<RawLog>,
+}
+
+/// The second phase: canonical headers from the first provider that serves them all, then each
+/// retry whose hash is canonical on the providers other than `swept_by`. A retry that fails
+/// counts its logs as missing, which only a counter shows, so it never holds finality back.
+///
+/// # Errors
+///
+/// [`FetchError`] when no provider served the headers.
+pub async fn check(
+    providers: &[Arc<Provider>],
+    swept_by: &ProviderName,
+    checks: &Checks,
+) -> Result<Checked, FetchError> {
+    let (_, headers) = on_first(providers, |provider| async move {
+        let mut headers = BTreeMap::new();
+        for number in &checks.headers {
+            let tag = BlockTag::Number(*number);
+            let header = provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?;
+            headers.insert(*number, header);
+        }
+        Ok(headers)
+    })
+    .await?;
+    let others: Vec<Arc<Provider>> = providers
+        .iter()
+        .filter(|provider| provider.config().name() != swept_by)
+        .cloned()
+        .collect();
+    let retry_on = if others.is_empty() {
+        providers
+    } else {
+        &others
+    };
+    let mut refetched = Vec::new();
+    for (block, hash, filter) in &checks.retries {
+        let canonical = headers
+            .get(block)
+            .map(|header: &ChainBlock| header.hash)
+            .or_else(|| checks.known.get(block).copied());
+        if canonical != Some(*hash) {
+            continue;
+        }
+        match on_first(retry_on, |provider| async move {
+            Ok(provider.get_logs_at(filter, *hash).await?)
+        })
+        .await
+        {
+            Ok((_, logs)) => refetched.extend(logs),
+            Err(error) => {
+                warn!(%error, block = block.get(), "a missing log's block could not be asked again")
+            }
+        }
+    }
+    Ok(Checked { headers, refetched })
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::ids::{TokenId, TxHash};
+    use polyzing_core::money::Side;
+
+    use super::*;
+
+    #[test]
+    fn lag_states() {
+        assert_eq!(FinalityState::of(0), FinalityState::Healthy);
+        assert_eq!(FinalityState::of(60), FinalityState::Healthy);
+        assert_eq!(FinalityState::of(61), FinalityState::Degraded);
+        assert_eq!(FinalityState::of(400), FinalityState::Degraded);
+        assert_eq!(FinalityState::of(401), FinalityState::OtherProvider);
+    }
+
+    #[test]
+    fn a_leg_key_gives_its_wallet_and_role() {
+        let wallet = Wallet::from_bytes([7; 20]);
+        for role in [Role::Taker, Role::Maker] {
+            let key = FactKey::trade_leg(
+                ChainId::POLYGON,
+                TxHash::from_bytes([1; 32]),
+                wallet,
+                TokenId::from_be_bytes([2; 32]),
+                Side::Buy,
+                role,
+            );
+            assert_eq!(leg_parts(&key), Some((wallet, role)));
+        }
+        let other: FactKey = "evt:0198d4a2-0000-7000-8000-000000000000".parse().unwrap();
+        assert_eq!(leg_parts(&other), None);
+    }
+}

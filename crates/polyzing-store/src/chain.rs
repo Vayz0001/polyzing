@@ -13,7 +13,9 @@ use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::kinds::Role;
-use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, TxHash, Wallet};
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, TxHash, Wallet,
+};
 use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::seams::{ChainBlock, ChainFilter};
 
@@ -43,13 +45,11 @@ pub enum GapReason {
     IdleStart,
     /// The S1 backfill reaches back at most 1 h; older blocks stay uncovered.
     BackfillCap,
-    /// A backfill kept failing and was given up.
-    BackfillFailed,
 }
 
 impl GapReason {
     /// Every reason.
-    pub const ALL: [Self; 3] = [Self::IdleStart, Self::BackfillCap, Self::BackfillFailed];
+    pub const ALL: [Self; 2] = [Self::IdleStart, Self::BackfillCap];
 
     /// The reason's name, as stores and the health page write it.
     #[must_use]
@@ -57,7 +57,6 @@ impl GapReason {
         match self {
             Self::IdleStart => "idle_start",
             Self::BackfillCap => "backfill_cap",
-            Self::BackfillFailed => "backfill_failed",
         }
     }
 }

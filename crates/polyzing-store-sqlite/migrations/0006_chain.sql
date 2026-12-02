@@ -20,7 +20,7 @@ CREATE TABLE gaps (
     filter TEXT NOT NULL CHECK (filter IN ('trades', 'resolutions') OR filter LIKE 'wallet:0x%'),
     from_block INTEGER NOT NULL CHECK (from_block >= 0),
     through_block INTEGER NOT NULL CHECK (through_block >= from_block),
-    reason TEXT NOT NULL CHECK (reason IN ('idle_start', 'backfill_cap', 'backfill_failed')),
+    reason TEXT NOT NULL CHECK (reason IN ('idle_start', 'backfill_cap')),
     recorded_at INTEGER NOT NULL
 ) STRICT;
 

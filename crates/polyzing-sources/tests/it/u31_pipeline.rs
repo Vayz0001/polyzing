@@ -1,2 +1,1264 @@
 //! U31 (milestone 2): the chain pipeline: retractions, sweeps, delayed logs, finality steps, gaps
 //! and watchdogs.
+//!
+//! The rig models one chain served by two fake providers on loopback, a hot one and a standby,
+//! under a `ManualClock`: a block every two virtual seconds, `finalized` four blocks behind the
+//! head, `eth_getLogs` by range and by block hash, reorgs that rehash a block and everything
+//! after it, logs a provider leaves out and `eth_getLogs` failing outright. The engine is a fake
+//! that commits seen facts and finality steps to a real SQLite store, the way the engine dedups
+//! them, and books alerts (first sightings and reinstatements), retractions and final
+//! confirmations; a fake ledger sums transfers into positions committed with each step. Each
+//! step advances the clock a second and waits until the chain task has read what the fakes sent
+//! and finished its jobs.
+#![cfg(test)]
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::event::envelope::{Envelope, Finality};
+use polyzing_core::event::fact::{ContentHash, FactKey};
+use polyzing_core::event::json::event_v1;
+use polyzing_core::event::kinds::{EventKind, MarketLink};
+use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId, Wallet};
+use polyzing_core::money::{Shares, Usdc};
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
+use polyzing_core::seams::{
+    ChainBlock, EngineStopped, FactSink, FactsItem, FinalizedPosition, PositionState, StopTrigger,
+    UnknownReason, stop_signal,
+};
+use polyzing_net::ws::WsConnector;
+use polyzing_sources::chain::ProviderName;
+use polyzing_sources::chain::abi;
+use polyzing_sources::chain::contracts::ContractRegistry;
+use polyzing_sources::chain::decode::{ChainEvent, DecodedLog};
+use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainStats, ChainTask, WalletLedger};
+use polyzing_sources::chain::provider::{Provider, ProviderConfig, ProviderRole};
+use polyzing_sources::chain::sequencer::{LogKey, Release};
+use polyzing_sources::data_api::MarketResolver;
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::chain::{ChainStore, GapReason};
+use polyzing_store::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_testkit::clock::ManualClock;
+use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
+use polyzing_testkit::tempdir::TempDir;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use url::Url;
+
+pub(crate) const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
+pub(crate) const FIRST_BLOCK: u64 = 98_000_000;
+/// `finalized` is this many blocks behind the head.
+pub(crate) const DEPTH: u64 = 4;
+const PATIENCE: Duration = Duration::from_secs(30);
+const SECOND: Duration = Duration::from_secs(1);
+
+pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
+pub(crate) const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
+
+pub(crate) fn wallet(n: u8) -> Wallet {
+    Wallet::from_bytes([n; 20])
+}
+
+pub(crate) fn exchange() -> Wallet {
+    Wallet::from_str(CTF_EXCHANGE).unwrap()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn word(value: u64) -> [u8; 32] {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+fn padded(address: Wallet) -> [u8; 32] {
+    let mut word = [0; 32];
+    word[12..].copy_from_slice(address.as_bytes());
+    word
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("0x{digits}")
+}
+
+fn quantity(value: u64) -> String {
+    format!("{value:#x}")
+}
+
+fn number(value: &Value) -> u64 {
+    u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+}
+
+/// One log as the model keeps it; its block and hash come from where it is mined.
+#[derive(Clone, Debug)]
+pub(crate) struct Spec {
+    pub(crate) address: Wallet,
+    pub(crate) topics: Vec<[u8; 32]>,
+    pub(crate) data: Vec<u8>,
+    /// Its transaction, unique in the test: a reorg may mine it again elsewhere.
+    pub(crate) tx: u64,
+}
+
+impl Spec {
+    /// An `OrderFilled` of `maker`'s order buying `shares` micro-shares of `token` at 0.5; a taker
+    /// fill when `taker` is None (the exchange).
+    pub(crate) fn fill(
+        tx: u64,
+        maker: Wallet,
+        taker: Option<Wallet>,
+        token: u64,
+        shares: u64,
+    ) -> Self {
+        let taker = taker.unwrap_or_else(exchange);
+        let mut data = Vec::new();
+        for value in [0, token, shares / 2, shares, 0, 0, 0] {
+            data.extend(word(value));
+        }
+        Self {
+            address: exchange(),
+            topics: vec![abi::ORDER_FILLED, word(tx), padded(maker), padded(taker)],
+            data,
+            tx,
+        }
+    }
+
+    /// A `TransferSingle` of `amount` micro-shares of `token` from `from` to `to`.
+    pub(crate) fn transfer(tx: u64, from: Wallet, to: Wallet, token: u64, amount: u64) -> Self {
+        let mut data = Vec::new();
+        data.extend(word(token));
+        data.extend(word(amount));
+        Self {
+            address: Wallet::from_str(CONDITIONAL_TOKENS).unwrap(),
+            topics: vec![
+                abi::TRANSFER_SINGLE,
+                padded(exchange()),
+                padded(from),
+                padded(to),
+            ],
+            data,
+            tx,
+        }
+    }
+
+    /// The leg key of a fill of `maker`'s buy order on `token`.
+    pub(crate) fn leg(&self) -> FactKey {
+        let maker = Wallet::from_bytes(self.topics[2][12..].try_into().unwrap());
+        let taker = Wallet::from_bytes(self.topics[3][12..].try_into().unwrap());
+        let token = TokenId::from_be_bytes(self.data[32..64].try_into().unwrap());
+        let role = if taker == exchange() {
+            polyzing_core::event::kinds::Role::Taker
+        } else {
+            polyzing_core::event::kinds::Role::Maker
+        };
+        FactKey::trade_leg(
+            polyzing_core::event::fact::ChainId::POLYGON,
+            tx_hash(self.tx).parse().unwrap(),
+            maker,
+            token,
+            polyzing_core::money::Side::Buy,
+            role,
+        )
+    }
+}
+
+fn tx_hash(tx: u64) -> String {
+    format!("0x{tx:064x}")
+}
+
+struct Mined {
+    salt: u64,
+    logs: Vec<Spec>,
+}
+
+/// The modelled chain both fakes serve.
+#[derive(Default)]
+pub(crate) struct Model {
+    blocks: BTreeMap<u64, Mined>,
+    pub(crate) head: u64,
+    salt: u64,
+    /// `eth_getLogs` fails while set.
+    pub(crate) fail_logs: bool,
+    /// `eth_getLogs` fails for a one-wallet filter of this wallet reaching past `finalized`:
+    /// a new wallet's backfill, not a sweep.
+    pub(crate) fail_backfill_of: Option<Wallet>,
+    /// Transactions `eth_getLogs` leaves out, whatever the hash.
+    pub(crate) omit: HashSet<u64>,
+}
+
+impl Model {
+    pub(crate) fn finalized(&self) -> u64 {
+        self.head - DEPTH
+    }
+
+    fn hash(&self, n: u64) -> Option<String> {
+        self.blocks
+            .get(&n)
+            .map(|mined| format!("0x{:016x}{n:048x}", mined.salt))
+    }
+
+    pub(crate) fn time(n: u64) -> u64 {
+        1_764_504_000 + 2 * (n - FIRST_BLOCK)
+    }
+
+    fn block_json(&self, n: u64) -> Value {
+        match self.hash(n) {
+            None => Value::Null,
+            Some(hash) => json!({
+                "number": quantity(n),
+                "hash": hash,
+                "parentHash": self.hash(n - 1).unwrap_or_else(|| format!("0x{:064x}", 0)),
+                "timestamp": quantity(Self::time(n)),
+            }),
+        }
+    }
+
+    /// Mines the next block with `logs`.
+    pub(crate) fn mine(&mut self, logs: Vec<Spec>) -> u64 {
+        self.head += 1;
+        self.blocks.insert(
+            self.head,
+            Mined {
+                salt: self.salt,
+                logs,
+            },
+        );
+        self.head
+    }
+
+    /// Rehashes block `from` and every later block, leaving out the transactions `dropped`.
+    pub(crate) fn reorg(&mut self, from: u64, dropped: &[u64]) {
+        self.salt += 1;
+        for (_, mined) in self.blocks.range_mut(from..) {
+            mined.salt = self.salt;
+            mined.logs.retain(|log| !dropped.contains(&log.tx));
+        }
+    }
+
+    pub(crate) fn hash_of(&self, n: u64) -> String {
+        self.hash(n).unwrap()
+    }
+
+    pub(crate) fn log_json(
+        &self,
+        n: u64,
+        index: usize,
+        spec: &Spec,
+        removed: bool,
+        hash: &str,
+    ) -> Value {
+        let _ = self;
+        json!({
+            "address": spec.address.to_string(),
+            "topics": spec.topics.iter().map(|topic| hex(topic)).collect::<Vec<_>>(),
+            "data": hex(&spec.data),
+            "blockNumber": quantity(n),
+            "blockHash": hash,
+            "transactionHash": tx_hash(spec.tx),
+            "transactionIndex": "0x0",
+            "logIndex": quantity(u64::try_from(index).unwrap()),
+            "removed": removed,
+        })
+    }
+
+    fn logs(&self, params: &Value) -> RpcReply {
+        let filter = &params[0];
+        if self.fail_logs {
+            return RpcReply::Error {
+                code: -32_000,
+                message: "logs unavailable".to_owned(),
+            };
+        }
+        let range: Vec<u64> = match filter.get("blockHash") {
+            Some(hash) => self
+                .blocks
+                .keys()
+                .copied()
+                .filter(|n| self.hash(*n).as_deref() == hash.as_str())
+                .collect(),
+            None => {
+                let to = number(&filter["toBlock"]);
+                if let Some(wallet) = self.fail_backfill_of {
+                    let topics = filter["topics"].as_array().cloned().unwrap_or_default();
+                    let one = |topic: Option<&Value>| {
+                        topic.and_then(Value::as_array).is_some_and(|words| {
+                            words.len() == 1 && words[0] == hex(&padded(wallet))
+                        })
+                    };
+                    if to > self.finalized() && (one(topics.get(2)) || one(topics.get(3))) {
+                        return RpcReply::Error {
+                            code: -32_000,
+                            message: "backfill unavailable".to_owned(),
+                        };
+                    }
+                }
+                (number(&filter["fromBlock"])..=to.min(self.head)).collect()
+            }
+        };
+        let mut found = Vec::new();
+        for n in range {
+            let Some(mined) = self.blocks.get(&n) else {
+                continue;
+            };
+            let hash = self.hash_of(n);
+            for (index, spec) in mined.logs.iter().enumerate() {
+                if !self.omit.contains(&spec.tx) && matches(filter, spec) {
+                    found.push(self.log_json(n, index, spec, false, &hash));
+                }
+            }
+        }
+        RpcReply::Result(Value::Array(found))
+    }
+}
+
+/// Whether the filter object `filter` (an `eth_getLogs` or `eth_subscribe` one) matches `spec`.
+fn matches(filter: &Value, spec: &Spec) -> bool {
+    let address = spec.address.to_string();
+    let addressed = match &filter["address"] {
+        Value::Array(addresses) => addresses.iter().any(|one| one.as_str() == Some(&address)),
+        Value::String(one) => *one == address,
+        _ => true,
+    };
+    let topics = filter["topics"].as_array().cloned().unwrap_or_default();
+    addressed
+        && topics
+            .iter()
+            .enumerate()
+            .all(|(index, wanted)| match wanted {
+                Value::Null => true,
+                Value::Array(words) => spec.topics.get(index).is_some_and(|topic| {
+                    words.iter().any(|word| word.as_str() == Some(&hex(topic)))
+                }),
+                _ => false,
+            })
+}
+
+fn is_heads(params: &Value) -> bool {
+    params[0] == "newHeads"
+}
+
+pub(crate) fn is_logs(params: &Value) -> bool {
+    params[0] == "logs"
+}
+
+/// What the fake engine booked, across restarts.
+#[derive(Debug, Default)]
+pub(crate) struct Book {
+    /// First sightings and reinstatements, per fact.
+    pub(crate) alerts: BTreeMap<FactKey, u32>,
+    pub(crate) retracted: Vec<FactKey>,
+    pub(crate) finals: BTreeSet<FactKey>,
+    pub(crate) delayed: BTreeSet<FactKey>,
+    /// The `occurred_at` of each fact's first sighting.
+    pub(crate) occurred: BTreeMap<FactKey, UtcMillis>,
+    pub(crate) cursor: Option<ChainBlock>,
+    /// The position rows committed with the finality steps.
+    pub(crate) positions: BTreeMap<(Wallet, TokenId), FinalizedPosition>,
+    /// Wallets the ledger was told are stalled.
+    pub(crate) stalled: BTreeSet<Wallet>,
+    /// Facts sent, by the run that sent them.
+    pub(crate) facts: u64,
+}
+
+/// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
+pub(crate) struct Engine {
+    store: Arc<SqliteStore>,
+    clock: ManualClock,
+    book: Arc<Mutex<Book>>,
+    /// Finality steps it takes before it stops, if limited.
+    steps_left: Mutex<Option<u32>>,
+}
+
+impl Engine {
+    async fn take(&self, item: FactsItem) -> Result<(), EngineStopped> {
+        let now = self.clock.now();
+        match &item {
+            FactsItem::Fact(envelope) => self.fact(envelope, now).await,
+            FactsItem::Finality(commit) => {
+                {
+                    let mut left = lock(&self.steps_left);
+                    if let Some(left) = left.as_mut() {
+                        if *left == 0 {
+                            return Err(EngineStopped);
+                        }
+                        *left -= 1;
+                    }
+                }
+                self.commit(vec![BatchItem::FinalityCommit {
+                    through_block: commit.through_block,
+                    positions: Arc::from(Vec::new()),
+                }])
+                .await;
+                let mut book = lock(&self.book);
+                book.cursor = Some(commit.through_block);
+                for position in &commit.positions {
+                    book.positions
+                        .insert((position.wallet, position.token), position.clone());
+                }
+            }
+            FactsItem::Cursor(cursor) => self.commit(vec![BatchItem::SourceCursor(*cursor)]).await,
+        }
+        Ok(())
+    }
+
+    async fn fact(&self, envelope: &Envelope, now: UtcMillis) {
+        lock(&self.book).facts += 1;
+        if let EventKind::Retraction { of, .. } = &envelope.kind {
+            let seen = self
+                .store
+                .lookup(std::slice::from_ref(of), now)
+                .await
+                .unwrap();
+            if seen.iter().any(|fact| !fact.retracted) {
+                self.seen(of, SeenChange::Retract, now).await;
+                lock(&self.book).retracted.push(of.clone());
+            }
+            return;
+        }
+        let key = &envelope.fact_key;
+        let payload = event_v1(envelope).unwrap();
+        let hash = ContentHash::of_json(&payload["payload"]);
+        let block = match &envelope.kind {
+            EventKind::TradeLeg(leg) => Some(SeenBlock {
+                number: leg.block,
+                hash: leg.block_hash,
+            }),
+            _ => None,
+        };
+        let state = SeenState {
+            revision: envelope.revision,
+            content_hash: hash,
+            block,
+        };
+        let seen = self
+            .store
+            .lookup(std::slice::from_ref(key), now)
+            .await
+            .unwrap();
+        let (change, alert) = match seen.first() {
+            None => (Some(SeenChange::First(state)), true),
+            Some(fact) if fact.retracted => (Some(SeenChange::Update(state)), true),
+            Some(fact) if envelope.revision < fact.state.revision => (None, false),
+            Some(fact) if fact.state.content_hash == hash => (None, false),
+            Some(_) => (Some(SeenChange::Update(state)), false),
+        };
+        if let Some(change) = change {
+            self.seen(key, change, now).await;
+        }
+        let mut book = lock(&self.book);
+        if alert {
+            *book.alerts.entry(key.clone()).or_default() += 1;
+            book.occurred
+                .entry(key.clone())
+                .or_insert(envelope.occurred_at);
+        }
+        if envelope.finality == Finality::Final {
+            book.finals.insert(key.clone());
+        }
+        if envelope.delayed {
+            book.delayed.insert(key.clone());
+        }
+    }
+
+    async fn seen(&self, key: &FactKey, change: SeenChange, now: UtcMillis) {
+        self.commit(vec![BatchItem::SeenFact(SeenFactWrite {
+            fact_key: key.clone(),
+            at: now,
+            change,
+        })])
+        .await;
+    }
+
+    async fn commit(&self, items: Vec<BatchItem>) {
+        self.store
+            .commit_batch(Batch {
+                items,
+                lane: BatchLane::Facts,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+impl FactSink for Engine {
+    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
+        Box::pin(self.take(item))
+    }
+}
+
+/// A ledger that sums followed wallets' transfers per token: pending by block, folded into the
+/// committed sizes at each finality step.
+pub(crate) struct Positions {
+    book: Arc<Mutex<Book>>,
+    followed: BTreeSet<Wallet>,
+    sizes: BTreeMap<(Wallet, TokenId), i64>,
+    pending: BTreeMap<BlockNumber, Vec<(LogKey, Wallet, TokenId, i64)>>,
+    stalled: BTreeSet<Wallet>,
+}
+
+impl Positions {
+    fn new(book: Arc<Mutex<Book>>) -> Self {
+        let sizes = lock(&book)
+            .positions
+            .iter()
+            .map(|(key, position)| (*key, position.size.as_micros()))
+            .collect();
+        Self {
+            book,
+            followed: BTreeSet::new(),
+            sizes,
+            pending: BTreeMap::new(),
+            stalled: BTreeSet::new(),
+        }
+    }
+
+    fn add(&mut self, log: &DecodedLog) {
+        let ChainEvent::Transfer(transfer) = &log.event else {
+            return;
+        };
+        for item in &transfer.items {
+            for (wallet, sign) in [(transfer.from, -1), (transfer.to, 1)] {
+                if self.followed.contains(&wallet) && !self.stalled.contains(&wallet) {
+                    self.pending.entry(log.block).or_default().push((
+                        log.key,
+                        wallet,
+                        item.token,
+                        sign * item.amount.as_micros(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl WalletLedger for Positions {
+    fn covered(&mut self, wallet: Wallet, _from: BlockNumber) {
+        self.followed.insert(wallet);
+    }
+
+    fn dropped(&mut self, wallet: Wallet) {
+        self.followed.remove(&wallet);
+    }
+
+    fn released(&mut self, released: &[Release]) -> Vec<Envelope> {
+        for release in released {
+            match release {
+                Release::Log(log) => self.add(&log.log),
+                Release::Removed(log) => {
+                    if let Some(deltas) = self.pending.get_mut(&log.log.block) {
+                        deltas.retain(|(key, ..)| *key != log.log.key);
+                    }
+                }
+                Release::Lapsed(_) | Release::GaveUp(_) => {}
+            }
+        }
+        Vec::new()
+    }
+
+    fn late(&mut self, logs: &[DecodedLog]) -> Vec<Envelope> {
+        for log in logs {
+            self.add(log);
+        }
+        Vec::new()
+    }
+
+    fn stalled(&mut self, wallet: Wallet) {
+        self.stalled.insert(wallet);
+        for deltas in self.pending.values_mut() {
+            for (_, held, token, _) in deltas.iter() {
+                if *held == wallet {
+                    self.sizes.entry((wallet, *token)).or_default();
+                }
+            }
+            deltas.retain(|(_, held, ..)| *held != wallet);
+        }
+        lock(&self.book).stalled.insert(wallet);
+    }
+
+    fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition> {
+        let later = self.pending.split_off(&BlockNumber::new(through.get() + 1));
+        let mut changed = BTreeSet::new();
+        for (_, deltas) in std::mem::replace(&mut self.pending, later) {
+            for (_, wallet, token, delta) in deltas {
+                *self.sizes.entry((wallet, token)).or_default() += delta;
+                changed.insert((wallet, token));
+            }
+        }
+        for (wallet, token) in self.sizes.keys() {
+            if self.stalled.contains(wallet) {
+                changed.insert((*wallet, *token));
+            }
+        }
+        changed
+            .into_iter()
+            .map(|(wallet, token)| FinalizedPosition {
+                wallet,
+                token,
+                protocol: ProtocolVersion::CtfV1,
+                size: Shares::from_micros(self.sizes[&(wallet, token)]).unwrap(),
+                cost_basis: Usdc::from_micros(0).unwrap(),
+                baseline_block: through,
+                applied_through: through,
+                state: if self.stalled.contains(&wallet) {
+                    PositionState::Unknown(UnknownReason::FinalityStalled)
+                } else {
+                    PositionState::Known
+                },
+            })
+            .collect()
+    }
+}
+
+struct NoMarkets;
+
+impl MarketResolver for NoMarkets {
+    fn markets<'a>(&'a self, tokens: &'a [TokenId]) -> BoxFuture<'a, Vec<MarketLink>> {
+        Box::pin(async move { vec![MarketLink::Unknown; tokens.len()] })
+    }
+}
+
+pub(crate) fn interest(parts: &[SourcePart], wallets: &[Wallet]) -> SourceInterest {
+    SourceInterest {
+        parts: parts.iter().copied().collect(),
+        wallets: wallets.iter().map(|wallet| (*wallet, 1)).collect(),
+        ..SourceInterest::default()
+    }
+}
+
+pub(crate) fn trades() -> SourceInterest {
+    interest(&[SourcePart::TakerTrades, SourcePart::Catalogue], &[])
+}
+
+pub(crate) fn following(wallets: &[Wallet]) -> SourceInterest {
+    interest(
+        &[SourcePart::WalletActivity, SourcePart::Catalogue],
+        wallets,
+    )
+}
+
+struct Run {
+    task: ChainTask,
+    stop: StopTrigger,
+}
+
+pub(crate) struct Rig {
+    pub(crate) clock: ManualClock,
+    pub(crate) model: Arc<Mutex<Model>>,
+    pub(crate) hot: FakeRpc,
+    pub(crate) standby: FakeRpc,
+    pub(crate) store: Arc<SqliteStore>,
+    pub(crate) book: Arc<Mutex<Book>>,
+    interest: watch::Sender<Arc<SourceInterest>>,
+    run: Option<Run>,
+    /// Log notifications the fakes delivered in this run.
+    sent: u64,
+    _dir: TempDir,
+}
+
+fn config(name: &str, role: ProviderRole, fake: &FakeRpc) -> ProviderConfig {
+    ProviderConfig::new(
+        ProviderName::new(name).unwrap(),
+        role,
+        Url::parse(&fake.ws_url()).unwrap(),
+        Url::parse(&fake.http_url()).unwrap(),
+    )
+    .unwrap()
+    .with_requests_per_second(NonZeroU32::new(100_000).unwrap())
+}
+
+impl Rig {
+    /// A chain of ten blocks, the fakes, the store, and no chain task yet.
+    pub(crate) async fn new(interest: SourceInterest) -> Self {
+        let clock = ManualClock::new(START);
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let model = Arc::new(Mutex::new(Model {
+            head: FIRST_BLOCK - 1,
+            ..Model::default()
+        }));
+        for _ in 0..10 {
+            lock(&model).mine(Vec::new());
+        }
+        let hot = FakeRpc::spawn(Arc::clone(&shared)).await.unwrap();
+        let standby = FakeRpc::spawn(Arc::clone(&shared)).await.unwrap();
+        for fake in [&hot, &standby] {
+            let blocks = Arc::clone(&model);
+            fake.on("eth_getBlockByNumber", move |params| {
+                let model = lock(&blocks);
+                let n = match params[0].as_str() {
+                    Some("latest") => model.head,
+                    Some("finalized") => model.finalized(),
+                    _ => number(&params[0]),
+                };
+                RpcReply::Result(model.block_json(n))
+            });
+            let logs = Arc::clone(&model);
+            fake.on("eth_getLogs", move |params| lock(&logs).logs(params));
+        }
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared))
+                .await
+                .unwrap(),
+        );
+        Self {
+            clock,
+            model,
+            hot,
+            standby,
+            store,
+            book: Arc::new(Mutex::new(Book::default())),
+            interest: watch::Sender::new(Arc::new(interest)),
+            run: None,
+            sent: 0,
+            _dir: dir,
+        }
+    }
+
+    pub(crate) fn model(&self) -> MutexGuard<'_, Model> {
+        lock(&self.model)
+    }
+
+    pub(crate) fn book(&self) -> MutexGuard<'_, Book> {
+        lock(&self.book)
+    }
+
+    /// Starts a chain task over the store; its engine takes `steps` finality steps, if limited.
+    pub(crate) async fn start_with(&mut self, steps: Option<u32>) {
+        let shared: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
+        let providers = [
+            config("hot", ProviderRole::Hot, &self.hot),
+            config("standby", ProviderRole::Standby, &self.standby),
+        ]
+        .map(|config| {
+            Arc::new(Provider::new(config, Arc::clone(&shared), Arc::clone(&sockets)).unwrap())
+        })
+        .to_vec();
+        let engine = Arc::new(Engine {
+            store: Arc::clone(&self.store),
+            clock: self.clock.clone(),
+            book: Arc::clone(&self.book),
+            steps_left: Mutex::new(steps),
+        });
+        let (stop, signal) = stop_signal();
+        let task = pipeline::spawn(
+            ChainDeps {
+                clock: shared,
+                providers,
+                registry: ContractRegistry::polygon(),
+                resolver: Arc::new(NoMarkets),
+                facts: engine,
+                store: Arc::clone(&self.store),
+                interest: self.interest.subscribe(),
+                ledger: Box::new(Positions::new(Arc::clone(&self.book))),
+                resolutions: None,
+                feed_capacity: NonZeroUsize::new(4_096).unwrap(),
+            },
+            signal,
+        );
+        self.sent = 0;
+        let mut stats = task.stats.clone();
+        self.run = Some(Run { task, stop });
+        let started =
+            tokio::time::timeout(PATIENCE, stats.wait_for(|stats| stats.checked_at.is_some()))
+                .await;
+        assert!(matches!(started, Ok(Ok(_))), "the chain task never started");
+    }
+
+    pub(crate) async fn start(&mut self) {
+        self.start_with(None).await;
+    }
+
+    /// Stops the chain task as a shutdown would.
+    pub(crate) async fn stop(&mut self) {
+        let run = self.run.take().unwrap();
+        run.stop.stop();
+        let ended = tokio::time::timeout(PATIENCE, run.task.task).await;
+        assert!(
+            matches!(ended, Ok(Ok(Ok(())))),
+            "the chain task did not stop cleanly"
+        );
+        self.drop_sockets().await;
+    }
+
+    /// Kills the chain task where it stands, as kill -9 would: nothing more reaches the store.
+    pub(crate) async fn kill(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.task.task.abort();
+            let _ = run.task.task.await;
+            drop(run.stop);
+        }
+        self.drop_sockets().await;
+    }
+
+    /// Waits for the chain task to end by itself, such as after its engine stopped.
+    pub(crate) async fn ended(&mut self) {
+        let run = self.run.take().unwrap();
+        let ended = tokio::time::timeout(PATIENCE, run.task.task).await;
+        assert!(ended.is_ok(), "the chain task did not end");
+        self.drop_sockets().await;
+    }
+
+    async fn drop_sockets(&mut self) {
+        for fake in [&self.hot, &self.standby] {
+            fake.drop_connections();
+        }
+        eventually("the fakes' sockets close", || {
+            self.hot.subscriptions().is_empty() && self.standby.subscriptions().is_empty()
+        })
+        .await;
+    }
+
+    /// Whether the chain task has ended by itself.
+    pub(crate) fn task_ended(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_none_or(|run| run.task.task.is_finished())
+    }
+
+    /// Blocks pass while the chain task is down: mined, but nobody hears them.
+    pub(crate) fn down(&mut self, blocks: Vec<Vec<Spec>>) {
+        let count = u32::try_from(blocks.len()).unwrap();
+        for logs in blocks {
+            self.model().mine(logs);
+        }
+        self.clock.advance(2 * SECOND * count);
+    }
+
+    /// Advances one virtual second and waits only until the chain task has checked at it.
+    pub(crate) async fn tick(&mut self) {
+        self.clock.advance(SECOND);
+        let now = self.clock.now();
+        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+        let ticked = tokio::time::timeout(
+            PATIENCE,
+            stats.wait_for(|stats| stats.checked_at >= Some(now)),
+        )
+        .await;
+        assert!(
+            matches!(ticked, Ok(Ok(_))),
+            "the chain task never checked at {now:?}"
+        );
+    }
+
+    pub(crate) fn stats(&self) -> ChainStats {
+        self.run.as_ref().unwrap().task.stats.borrow().clone()
+    }
+
+    pub(crate) fn set_interest(&self, interest: SourceInterest) {
+        self.interest.send_replace(Arc::new(interest));
+    }
+
+    /// One virtual second, then waits until the chain task has checked at it, read every log the
+    /// fakes sent and finished its jobs.
+    pub(crate) async fn second(&mut self) {
+        self.clock.advance(SECOND);
+        self.settle().await;
+    }
+
+    pub(crate) async fn settle(&mut self) {
+        let now = self.clock.now();
+        let sent = self.sent;
+        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+        let settled = tokio::time::timeout(
+            PATIENCE,
+            stats.wait_for(|stats| {
+                stats.checked_at >= Some(now) && stats.logs_read >= sent && stats.jobs == 0
+            }),
+        )
+        .await;
+        // A closed watch means the task ended, such as after its engine stopped.
+        assert!(
+            settled.is_ok(),
+            "the chain task never settled at {now:?}: {:?}",
+            self.stats()
+        );
+    }
+
+    /// Mines a block with `logs`, announces it and its logs (unless `live` is false) to the
+    /// fakes' subscribers, and lets two seconds pass.
+    pub(crate) async fn block_with(&mut self, logs: Vec<Spec>, live: bool) -> u64 {
+        let (n, head, notes) = {
+            let mut model = self.model();
+            let n = model.mine(logs.clone());
+            let hash = model.hash_of(n);
+            let notes: Vec<(Spec, Value)> = logs
+                .iter()
+                .enumerate()
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, false, &hash)))
+                .collect();
+            (n, model.block_json(n), notes)
+        };
+        let heard = self.hot.notify(is_heads, head.clone()) > 0;
+        if heard {
+            let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+            let read = tokio::time::timeout(
+                PATIENCE,
+                stats.wait_for(|stats| stats.head >= Some(BlockNumber::new(n))),
+            )
+            .await;
+            assert!(read.is_ok(), "the chain task never read head {n}");
+        }
+        if live {
+            for (spec, note) in notes {
+                self.sent += u64::try_from(
+                    self.hot
+                        .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
+                )
+                .unwrap();
+            }
+        }
+        self.second().await;
+        self.second().await;
+        n
+    }
+
+    pub(crate) async fn block(&mut self, logs: Vec<Spec>) -> u64 {
+        self.block_with(logs, true).await
+    }
+
+    /// Sends the logs of block `n` at its hash `hash` again, marked removed.
+    pub(crate) async fn removed(&mut self, n: u64, hash: &str, logs: &[Spec]) {
+        let notes: Vec<(Spec, Value)> = {
+            let model = self.model();
+            logs.iter()
+                .enumerate()
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, true, hash)))
+                .collect()
+        };
+        for (spec, note) in notes {
+            self.sent += u64::try_from(
+                self.hot
+                    .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
+            )
+            .unwrap();
+        }
+        self.settle().await;
+    }
+
+    /// Blocks pass, two seconds each, until `check` holds, for at most `blocks` blocks.
+    pub(crate) async fn until(&mut self, what: &str, blocks: u32, check: impl Fn(&Self) -> bool) {
+        for _ in 0..blocks {
+            if check(self) {
+                return;
+            }
+            self.block(Vec::new()).await;
+        }
+        assert!(check(self), "never: {what}; {:?}", self.stats());
+    }
+
+    /// Seconds pass, without blocks, until `check` holds, for at most `seconds`.
+    pub(crate) async fn until_quiet(
+        &mut self,
+        what: &str,
+        seconds: u32,
+        check: impl Fn(&Self) -> bool,
+    ) {
+        for _ in 0..seconds {
+            if check(self) {
+                return;
+            }
+            self.second().await;
+        }
+        assert!(check(self), "never: {what}; {:?}", self.stats());
+    }
+
+    pub(crate) fn alerts(&self, key: &FactKey) -> u32 {
+        self.book().alerts.get(key).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn retractions(&self, key: &FactKey) -> usize {
+        self.book()
+            .retracted
+            .iter()
+            .filter(|retracted| *retracted == key)
+            .count()
+    }
+
+    pub(crate) fn cursor(&self) -> u64 {
+        self.book().cursor.map_or(0, |cursor| cursor.number.get())
+    }
+
+    pub(crate) fn subscribed_logs(&self) -> bool {
+        self.hot.subscriptions().iter().any(is_logs)
+    }
+
+    /// Starts the chain task and lets it subscribe and finish its first backfills.
+    pub(crate) async fn start_live(&mut self) {
+        self.start().await;
+        self.until("the chain task subscribes", 20, Self::subscribed_logs)
+            .await;
+        for _ in 0..3 {
+            self.block(Vec::new()).await;
+        }
+    }
+
+    pub(crate) async fn gap_reasons(&self) -> Vec<(GapReason, u64, u64)> {
+        self.store
+            .gaps_since(UtcMillis::from_millis(0), NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|gap| (gap.reason, gap.from.get(), gap.through.get()))
+            .collect()
+    }
+}
+
+/// Waits, in real time, until `check` holds.
+pub(crate) async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(PATIENCE, async {
+        while !check() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "never: {what}");
+}
+
+// --- the tests ---
+
+#[tokio::test]
+async fn no_subscription_and_no_connection_while_no_rule_needs_the_chain() {
+    let mut rig = Rig::new(interest(
+        &[SourcePart::Catalogue, SourcePart::WalletActivity],
+        &[],
+    ))
+    .await;
+    rig.start().await;
+    for _ in 0..5 {
+        rig.second().await;
+    }
+    assert!(!rig.stats().connected);
+    assert_eq!(rig.stats().subscriptions, 0);
+    assert!(rig.hot.calls().is_empty() && rig.standby.calls().is_empty());
+
+    rig.set_interest(trades());
+    rig.until("S1 runs", 20, Rig::subscribed_logs).await;
+    assert!(rig.stats().connected);
+
+    rig.set_interest(SourceInterest::default());
+    rig.until_quiet("the feed closes", 10, |rig| !rig.stats().connected)
+        .await;
+    eventually("the sockets close", || rig.hot.subscriptions().is_empty()).await;
+    assert_eq!(rig.stats().subscriptions, 0);
+}
+
+#[tokio::test]
+async fn a_removed_log_and_a_hash_mismatch_each_retract() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+
+    let removed = Spec::fill(1, wallet(1), None, 7, 2_000_000);
+    let n = rig.block(vec![removed.clone()]).await;
+    assert_eq!(rig.alerts(&removed.leg()), 1);
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[1]);
+    rig.removed(n, &old, std::slice::from_ref(&removed)).await;
+    assert_eq!(rig.retractions(&removed.leg()), 1, "removed: true retracts");
+
+    let reorged = Spec::fill(2, wallet(2), None, 7, 2_000_000);
+    let n = rig.block(vec![reorged.clone()]).await;
+    assert_eq!(rig.alerts(&reorged.leg()), 1);
+    rig.model().reorg(n, &[2]);
+    rig.until("the sweep passes the reorged block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(
+        rig.retractions(&reorged.leg()),
+        1,
+        "a hash mismatch retracts"
+    );
+    assert_eq!(rig.retractions(&removed.leg()), 1);
+    assert_eq!(rig.alerts(&removed.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_sweep_re_delivers_a_canonical_block_whose_logs_were_spuriously_removed() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let fill = Spec::fill(3, wallet(3), None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    let hash = rig.model().hash_of(n);
+    rig.removed(n, &hash, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    rig.until("the sweep passes the block", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.alerts(&fill.leg()), 2, "the sweep reinstates the log");
+    assert!(rig.book().finals.contains(&fill.leg()));
+}
+
+#[tokio::test]
+async fn a_sweep_missing_a_log_under_a_matching_hash_retracts_nothing_and_counts_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let fill = Spec::fill(4, wallet(4), None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    rig.model().omit.insert(4);
+    rig.until("the sweep passes the block", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.retractions(&fill.leg()), 0);
+    assert_eq!(rig.stats().sweep_missing_total, 1);
+    let asked_again = rig
+        .standby
+        .calls()
+        .iter()
+        .any(|call| call.method == "eth_getLogs" && call.params[0].get("blockHash").is_some());
+    assert!(asked_again, "the other provider is asked for the block");
+}
+
+#[tokio::test]
+async fn a_log_missed_live_is_emitted_delayed_at_its_block_time() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let fill = Spec::fill(5, wallet(5), None, 7, 2_000_000);
+    let n = rig.block_with(vec![fill.clone()], false).await;
+    assert_eq!(rig.alerts(&fill.leg()), 0);
+    rig.until("the sweep passes the block", 30, |rig| rig.cursor() >= n)
+        .await;
+    let book = rig.book();
+    assert_eq!(book.alerts.get(&fill.leg()), Some(&1));
+    assert!(book.delayed.contains(&fill.leg()));
+    assert!(book.finals.contains(&fill.leg()));
+    let time = i64::try_from(Model::time(n)).unwrap() * 1_000;
+    assert_eq!(
+        book.occurred.get(&fill.leg()),
+        Some(&UtcMillis::from_millis(time))
+    );
+    drop(book);
+    assert!(
+        rig.stats().sweep_found_unseen_total >= 1,
+        "{:?}",
+        rig.stats()
+    );
+}
+
+#[tokio::test]
+async fn live_legs_are_pending_until_the_sweep_confirms_them_final() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let fill = Spec::fill(6, wallet(6), None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert!(!rig.book().finals.contains(&fill.leg()));
+    assert!(!rig.book().delayed.contains(&fill.leg()));
+    rig.until("the sweep passes the block", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert!(rig.book().finals.contains(&fill.leg()));
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert_eq!(rig.stats().sweep_found_unseen_total, 0);
+}
+
+#[tokio::test]
+async fn a_silent_s1_with_live_heads_is_resubscribed() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let subscribes = |rig: &Rig| {
+        rig.hot
+            .calls()
+            .iter()
+            .filter(|call| call.method == "eth_subscribe" && is_logs(&call.params))
+            .count()
+    };
+    let before = subscribes(&rig);
+    for _ in 0..4 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.stats().s1_resubscribes >= 1, "{:?}", rig.stats());
+    eventually("S1 is subscribed again", || subscribes(&rig) > before).await;
+}
+
+#[tokio::test]
+async fn get_logs_failing_keeps_memory_bounded_marks_the_wallet_stalled_and_recovers() {
+    let followed = wallet(9);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_logs = true;
+    let mut tx = 100;
+    let mut alerted = Vec::new();
+    let mut degraded = false;
+    let mut at_15_minutes = None;
+    // 30 virtual minutes: 900 blocks of the wallet buying and receiving.
+    for block in 0..900_u64 {
+        tx += 2;
+        let fill = Spec::fill(tx, followed, Some(wallet(10)), 11, 1_000_000);
+        let transfer = Spec::transfer(tx + 1, wallet(10), followed, 11, 1_000_000);
+        alerted.push(fill.leg());
+        rig.block(vec![fill, transfer]).await;
+        let stats = rig.stats();
+        degraded |= stats.finality == pipeline_state::DEGRADED;
+        assert!(stats.pending_blocks <= 402, "{stats:?}");
+        assert!(stats.retained_keys <= 2 * 402, "{stats:?}");
+        assert!(stats.retained_legs <= 402, "{stats:?}");
+        assert!(stats.block_times <= 2_100, "{stats:?}");
+        if block == 450 {
+            at_15_minutes = Some(stats);
+        }
+    }
+    // The last block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    let stats = rig.stats();
+    let half = at_15_minutes.unwrap();
+    assert!(degraded, "finality over 60 blocks behind shows Degraded");
+    assert_eq!(stats.finality, pipeline_state::OTHER_PROVIDER);
+    assert!(
+        stats.pending_facts.abs_diff(half.pending_facts) <= 8,
+        "flat: {half:?} then {stats:?}"
+    );
+    assert!(
+        stats.retained_keys.abs_diff(half.retained_keys) <= 8,
+        "flat: {half:?} then {stats:?}"
+    );
+    assert!(rig.book().stalled.contains(&followed));
+    let unalerted: Vec<_> = alerted.iter().filter(|key| rig.alerts(key) != 1).collect();
+    assert!(
+        unalerted.is_empty(),
+        "{} fills not alerted once: {unalerted:?}",
+        unalerted.len()
+    );
+
+    rig.model().fail_logs = false;
+    let facts_before = rig.book().facts;
+    rig.until("finality catches up", 120, |rig| {
+        rig.stats().finality == pipeline_state::HEALTHY
+    })
+    .await;
+    assert!(
+        alerted.iter().all(|key| rig.alerts(key) == 1),
+        "no alert twice"
+    );
+    let replayed = rig.book().facts - facts_before;
+    assert!(
+        replayed <= 2 * 900 + 200,
+        "bounded replay: {replayed} facts"
+    );
+    let book = rig.book();
+    let position = book
+        .positions
+        .get(&(followed, TokenId::from_be_bytes(word(11))))
+        .unwrap();
+    assert_eq!(
+        position.state,
+        PositionState::Unknown(UnknownReason::FinalityStalled)
+    );
+}
+
+/// The finality states, by name.
+mod pipeline_state {
+    use polyzing_sources::chain::finality::FinalityState;
+
+    pub(crate) const HEALTHY: FinalityState = FinalityState::Healthy;
+    pub(crate) const DEGRADED: FinalityState = FinalityState::Degraded;
+    pub(crate) const OTHER_PROVIDER: FinalityState = FinalityState::OtherProvider;
+}
