@@ -92,6 +92,8 @@ impl RuleVersions for FakeRules {
 // --- The harness -------------------------------------------------------------------------------
 
 struct Harness {
+    /// The key every bot of the test seals and opens configs with.
+    key: MasterKey,
     clock: ManualClock,
     rules: Arc<FakeRules>,
     store: SqliteStore,
@@ -106,9 +108,14 @@ struct Harness {
 }
 
 #[cfg(test)]
-fn bot_on(origin: DiscordOrigin, clock: &ManualClock, rules: &Arc<FakeRules>) -> DiscordBot {
+fn bot_on(
+    origin: DiscordOrigin,
+    clock: &ManualClock,
+    rules: &Arc<FakeRules>,
+    key: &MasterKey,
+) -> DiscordBot {
     let sender = DiscordSender::new(
-        MasterKey::generate().unwrap().secret_cipher().unwrap(),
+        key.secret_cipher().unwrap(),
         origin,
         Arc::new(clock.clone()),
         Arc::clone(rules) as Arc<dyn RuleVersions>,
@@ -133,7 +140,8 @@ async fn harness() -> Harness {
     let fake = FakeDiscord::spawn().await.unwrap();
     let rules = Arc::new(FakeRules::default());
     let origin = DiscordOrigin::replacement(&fake.origin()).unwrap();
-    let bot = Arc::new(bot_on(origin, &clock, &rules));
+    let key = MasterKey::generate().unwrap();
+    let bot = Arc::new(bot_on(origin, &clock, &rules, &key));
     let installs = Arc::new(Installations::new(
         store.clone(),
         Arc::clone(&bot),
@@ -143,6 +151,7 @@ async fn harness() -> Harness {
     Harness {
         kind: DiscordBotChannelKind::new(Arc::clone(&installs)),
         setup: BotSetup::new(Arc::clone(&installs)).unwrap(),
+        key,
         clock,
         rules,
         store,
@@ -281,13 +290,18 @@ impl Harness {
     /// A's Human bot channel destination for `CHANNEL_A` of `GUILD_A`, which A owns, that allows
     /// mentioning role 111 and user 222.
     async fn destination(&self) -> StoredDestination {
+        self.destination_on(CHANNEL_A).await
+    }
+
+    /// As [`Self::destination`], for `channel` of `GUILD_A`.
+    async fn destination_on(&self, channel: u64) -> StoredDestination {
         self.claim(&[(GUILD_A, "Alpha")]).await;
-        self.fake.reply([channel_reply(CHANNEL_A, GUILD_A, 0)]);
+        self.fake.reply([channel_reply(channel, GUILD_A, 0)]);
         self.fake.reply(membership(GUILD_A));
         let id = DestinationId::new(self.clock.now());
         let prepared = within(
             self.kind
-                .prepare(self.a, id, &config(GUILD_A, CHANNEL_A), None),
+                .prepare(self.a, id, &config(GUILD_A, channel), None),
         )
         .await
         .unwrap();
@@ -823,7 +837,12 @@ async fn the_token_goes_only_in_a_bot_authorization_header() {
     let clock = ManualClock::new(T0);
     let rules = Arc::new(FakeRules::default());
     let (origin, request) = one_request("[]").await;
-    let bot = bot_on(DiscordOrigin::replacement(&origin).unwrap(), &clock, &rules);
+    let bot = bot_on(
+        DiscordOrigin::replacement(&origin).unwrap(),
+        &clock,
+        &rules,
+        &MasterKey::generate().unwrap(),
+    );
     let installs = Arc::new(Installations::new(
         NoInstalls,
         Arc::new(bot),
@@ -1026,4 +1045,82 @@ async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
     h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &json!([]))]);
     h.fake.reply(membership(GUILD_A));
     assert!(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_bot_post_carries_the_token_only_in_its_authorization_header() {
+    let h = harness().await;
+    let destination = h.destination().await;
+    let row = h.routed(&destination, Value::Null);
+    let (origin, request) = one_request(r#"{"id": "1300000000000000077"}"#).await;
+    let bot = bot_on(
+        DiscordOrigin::replacement(&origin).unwrap(),
+        &h.clock,
+        &h.rules,
+        &h.key,
+    );
+    let send = SendRequest {
+        tenant: h.a,
+        destination: &destination,
+        delivery: &row,
+        now: T0,
+    };
+    let outcome = within(bot.send(send)).await;
+    assert!(matches!(outcome, SendOutcome::Sent(_)), "{outcome:?}");
+    let head = within(request).await.unwrap();
+    assert!(
+        head.to_ascii_lowercase().starts_with(&format!(
+            "post /api/v10/channels/{CHANNEL_A}/messages http/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("\r\nauthorization: Bot {TOKEN}\r\n")),
+        "{head}"
+    );
+    assert_eq!(head.matches(TOKEN_PART).count(), 1, "{head}");
+}
+
+#[tokio::test]
+async fn a_held_channel_holds_every_destination_on_it_and_no_other() {
+    let h = harness().await;
+    let first = h.destination().await;
+    let second = h.destination().await;
+    let elsewhere = h.destination_on(CHANNEL_B).await;
+    assert_ne!(first.id, second.id);
+    h.fake.reply([Reply::Status {
+        status: 200,
+        headers: vec![
+            ("x-ratelimit-remaining".to_owned(), "0".to_owned()),
+            ("x-ratelimit-reset-after".to_owned(), "3".to_owned()),
+        ],
+        body: json!({"id": MESSAGE.to_string()}).to_string(),
+    }]);
+    assert!(matches!(
+        h.send(&first, &h.routed(&first, Value::Null)).await,
+        SendOutcome::Sent(_)
+    ));
+    let sent = h.fake.received().len();
+    assert_eq!(
+        h.send(&second, &h.routed(&second, Value::Null)).await,
+        SendOutcome::Retry {
+            after: Some(Duration::from_secs(3)),
+            error: DeliveryError::Http(429),
+        },
+        "another destination on the held channel shares its hold"
+    );
+    assert_eq!(h.fake.received().len(), sent, "held without a request");
+
+    h.fake
+        .reply([reply(200, &json!({"id": MESSAGE.to_string()}))]);
+    assert!(matches!(
+        h.send(&elsewhere, &h.routed(&elsewhere, Value::Null)).await,
+        SendOutcome::Sent(_)
+    ));
+    let received = h.fake.received();
+    assert_eq!(received.len(), sent + 1, "another channel is not held");
+    assert_eq!(
+        received[sent].path,
+        format!("/api/v10/channels/{CHANNEL_B}/messages")
+    );
 }

@@ -107,17 +107,34 @@ fn failed(error: impl std::error::Error + Send + Sync + 'static) -> StartError {
 mod tests {
     use std::io::Write;
     use std::net::SocketAddr;
+    use std::num::NonZeroU32;
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
     use polyzing_core::clock::UtcMillis;
     use polyzing_core::crypto::PasswordHash;
+    use polyzing_core::destination::DestinationClass;
     use polyzing_core::entitlements::{ConfigEntitlements, Limits};
-    use polyzing_core::seams::BotStatus;
-    use polyzing_delivery::kinds::KindOpsRegistry;
+    use polyzing_core::event::alert::{
+        AlertTransition, TransitionKind, alert_id, delivery_id, transition_id,
+    };
+    use polyzing_core::event::fact::FactKey;
+    use polyzing_core::ids::{DestinationId, EventId, RuleVersion};
+    use polyzing_core::rules::ast::{RuleBody, RuleStatus};
+    use polyzing_core::rules::catalog::{TriggerKind, example_facts};
+    use polyzing_core::rules::policy::Notify;
+    use polyzing_core::seams::{BotStatus, DiscordGuildId};
+    use polyzing_core::severity::Severity;
+    use polyzing_delivery::kinds::{KindOpsRegistry, VerifyOutcome};
+    use polyzing_delivery::registry::{SendOutcome, SendRequest};
     use polyzing_engine::engine::Engine;
     use polyzing_net::http::DiscordOrigin;
     use polyzing_store::auth::{AuditActor, UserStore as _};
+    use polyzing_store::discord::DiscordInstallationStore as _;
+    use polyzing_store::outbox::{ClaimedDelivery, DeliveryContent};
+    use polyzing_store::rules::{
+        AllowedMentions, DestinationStore as _, NewDestination, RuleStore as _, SealedConfig,
+    };
     use polyzing_store_sqlite::store::SqliteStore;
     use polyzing_testkit::clock::ManualClock;
     use polyzing_testkit::fake_discord::{FakeDiscord, Reply};
@@ -360,5 +377,168 @@ mod tests {
         assert!(page.contains("Trading desk"), "{page}");
         assert!(!page.contains(TOKEN_PART), "{page}");
         assert!(!page.contains("Zz9fake"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn a_send_and_a_verify_never_log_the_token() {
+        const GUILD: u64 = 1_100_000_000_000_000_001;
+        const CHANNEL: u64 = 1_110_000_000_000_000_001;
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("discord_token");
+        std::fs::write(&file, format!("{TOKEN}\n")).unwrap();
+        let bot = DiscordBotConfig::from_env(&Env::from_pairs([(
+            TOKEN_FILE,
+            file.display().to_string(),
+        )]))
+        .unwrap();
+        let fake = FakeDiscord::spawn().await.unwrap();
+        let ok = |body: serde_json::Value| Reply::Status {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.to_string(),
+        };
+        let unauthorized = || Reply::Status {
+            status: 401,
+            headers: Vec::new(),
+            body: json!({"message": "401: Unauthorized", "code": 0}).to_string(),
+        };
+        let everyone = GUILD.to_string();
+        fake.reply([
+            // The startup claim.
+            ok(json!([{"id": everyone, "name": "Trading desk"}])),
+            // Prepare: the channel, the bot's user, the guild and the bot's member.
+            ok(json!({"id": CHANNEL.to_string(), "type": 0, "guild_id": everyone})),
+            ok(json!({"id": "123456789012345678"})),
+            ok(json!({"id": everyone, "owner_id": "1", "roles": [
+                {"id": everyone, "permissions": "19456"},
+            ]})),
+            ok(json!({"roles": []})),
+            // The verify and the send, refused.
+            unauthorized(),
+            unauthorized(),
+        ]);
+        let discord = DiscordConfig {
+            origin: DiscordOrigin::replacement(&fake.origin()).unwrap(),
+        };
+        let ctx = ctx(&dir).await;
+        let tenant = ctx.store.ensure_default_tenant(T0).await.unwrap();
+        let mut component = start(&ctx, &discord, &bot).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), fake.wait_for(1))
+            .await
+            .unwrap();
+        let (_, kind) = component.kind_ops.pop().unwrap();
+        let (_, sender) = component.senders.pop().unwrap();
+        // The startup claim may still be writing; claiming again is harmless.
+        ctx.store
+            .claim_guilds(tenant, &[DiscordGuildId::new(GUILD)], T0)
+            .await
+            .unwrap();
+
+        let id = DestinationId::new(T0);
+        let config = json!({"guild_id": everyone, "channel_id": CHANNEL.to_string()});
+        let prepared = kind.prepare(tenant, id, &config, None).await.unwrap();
+        let new = NewDestination {
+            id,
+            kind: DestinationKind::DiscordBotChannel,
+            class: DestinationClass::Human,
+            name: "Alerts".parse().unwrap(),
+            auto_route: false,
+            config: SealedConfig {
+                sealed: prepared.sealed,
+                target: prepared.target,
+            },
+            mentions: AllowedMentions::default(),
+            digest_every: None,
+            digest_max_items: None,
+            default_format: None,
+            quiet_schedule: None,
+        };
+        ctx.store
+            .create_destination(tenant, &new, &Limits::default(), AuditActor::System, T0)
+            .await
+            .unwrap();
+        let destination = ctx.store.destination(tenant, id).await.unwrap().unwrap();
+        let body: RuleBody = serde_json::from_value(json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Ops",
+            "trigger": {"kind": "system"},
+            "routes": [{"destination": id}],
+        }))
+        .unwrap();
+        let saved = ctx
+            .store
+            .create_rule(tenant, &body, RuleStatus::Active, &Limits::default(), T0)
+            .await
+            .unwrap();
+        let fact = FactKey::event(EventId::new(T0));
+        let alert = alert_id(tenant, saved.rule, &fact);
+        let transition = AlertTransition {
+            alert_id: alert,
+            id: transition_id(alert, NonZeroU32::MIN),
+            n: NonZeroU32::MIN,
+            kind: TransitionKind::Fired,
+            at: T0,
+            rule_id: saved.rule,
+            rule_version: RuleVersion::FIRST,
+            severity: Severity::Warn,
+            facts: example_facts(TriggerKind::System).unwrap(),
+            corrects: None,
+        };
+        let row = ClaimedDelivery {
+            tenant,
+            id: delivery_id(transition.id, id),
+            destination: id,
+            destination_generation: destination.config_generation,
+            render_spec: json!({"class": "human", "style": "compact", "fields": ["event.kind"]}),
+            notify: Notify::Push,
+            attempts: 0,
+            created_at: T0,
+            queued_at: T0,
+            lease_until: T0.saturating_add(Duration::from_secs(60)),
+            event: None,
+            content: DeliveryContent::Transition(transition),
+        };
+
+        let verified = kind.verify(tenant, &destination).await;
+        let sent = sender
+            .send(SendRequest {
+                tenant,
+                destination: &destination,
+                delivery: &row,
+                now: T0,
+            })
+            .await;
+        component.stop.stop();
+        for task in component.tasks {
+            task.handle.await.unwrap().unwrap();
+        }
+
+        let posts: Vec<String> = fake
+            .received()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| request.path.clone())
+            .collect();
+        let messages = format!("/api/v10/channels/{CHANNEL}/messages");
+        assert_eq!(posts, [messages.clone(), messages], "a verify and a send");
+        assert!(
+            matches!(verified, VerifyOutcome::Failed { .. }),
+            "{verified:?}"
+        );
+        assert!(matches!(sent, SendOutcome::Permanent { .. }), "{sent:?}");
+        let logged = logs.text();
+        assert!(!logged.is_empty());
+        for shown in [logged, format!("{verified:?} {sent:?}")] {
+            assert!(!shown.contains(TOKEN_PART), "{shown}");
+            assert!(!shown.contains("Zz9fake"), "{shown}");
+        }
     }
 }
