@@ -1,2 +1,682 @@
 //! U28 (milestone 2): the sequencer and legs: release on arrival, group closes, refetch revisions,
 //! ordered release across providers, re-inclusion.
+
+#![cfg(test)]
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::event::kinds::{MarketLink, Role, TradeLeg};
+use polyzing_core::ids::{BlockHash, BlockNumber, ProtocolVersion, TokenId, TxHash, Wallet};
+use polyzing_core::money::{FillAmounts, Price, Shares, Side, Usdc, notional_and_price};
+use polyzing_sources::chain::ProviderName;
+use polyzing_sources::chain::decode::{ChainEvent, DecodedLog, Fill, Transfer, TransferItem};
+use polyzing_sources::chain::legs::{LegAggregator, LegError, LegId, LegUpdate};
+use polyzing_sources::chain::sequencer::{
+    Arrival, FALLBACK_CLOSE, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, Sequencer,
+    Stream, Subscription,
+};
+use polyzing_testkit::clock::ManualClock;
+use polyzing_testkit::prng::XorShift64;
+
+const S1: Subscription = Subscription {
+    stream: Stream::Trades,
+    chunk: 0,
+};
+const S2: Subscription = Subscription {
+    stream: Stream::WalletFills,
+    chunk: 0,
+};
+const S3: Subscription = Subscription {
+    stream: Stream::WalletTransfers,
+    chunk: 0,
+};
+const N: u64 = 98_000_000;
+
+fn exchange() -> Wallet {
+    Wallet::from_str("0xe3333700ca9d93003f00f0f71f8515005f6c00aa").unwrap()
+}
+
+fn ledger() -> Wallet {
+    Wallet::from_str("0x006f54f7f9a22e0000cc2ab60031000000ae9fef").unwrap()
+}
+
+fn alpha() -> ProviderName {
+    ProviderName::new("alpha").unwrap()
+}
+
+fn beta() -> ProviderName {
+    ProviderName::new("beta").unwrap()
+}
+
+fn wallet(n: u8) -> Wallet {
+    Wallet::from_bytes([n; 20])
+}
+
+/// A V2 binary position id.
+fn token(n: u8) -> TokenId {
+    let mut bytes = [n; 32];
+    bytes[0] = 1;
+    TokenId::from_be_bytes(bytes)
+}
+
+fn tx(n: u8) -> TxHash {
+    TxHash::from_bytes([n; 32])
+}
+
+/// The hash of block `number` on fork `fork`.
+fn hash(number: u64, fork: u8) -> BlockHash {
+    let mut bytes = [fork; 32];
+    bytes[..8].copy_from_slice(&number.to_be_bytes());
+    BlockHash::from_bytes(bytes)
+}
+
+fn word(value: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+fn amounts(collateral: u64, shares: u64) -> FillAmounts {
+    notional_and_price(Side::Buy, word(collateral), word(shares)).unwrap()
+}
+
+fn sequencer() -> (ManualClock, Sequencer) {
+    let clock = ManualClock::new(UtcMillis::from_millis(1_764_504_000_000));
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    (clock, Sequencer::new(shared))
+}
+
+#[derive(Clone, Copy)]
+struct At {
+    block: u64,
+    fork: u8,
+    tx: u8,
+    index: u32,
+}
+
+fn at(block: u64, tx: u8, index: u32) -> At {
+    At {
+        block,
+        fork: 0,
+        tx,
+        index,
+    }
+}
+
+fn decoded(at: At, event: ChainEvent) -> DecodedLog {
+    DecodedLog {
+        key: LogKey {
+            block_hash: hash(at.block, at.fork),
+            tx: tx(at.tx),
+            log_index: at.index,
+        },
+        block: BlockNumber::new(at.block),
+        removed: false,
+        event,
+    }
+}
+
+/// An `OrderFilled` of `maker`'s buy order; `taker` decides the role.
+fn fill(
+    at: At,
+    maker: Wallet,
+    taker: Wallet,
+    token: TokenId,
+    collateral: u64,
+    shares: u64,
+) -> DecodedLog {
+    decoded(
+        at,
+        ChainEvent::Fill(Fill {
+            exchange: exchange(),
+            protocol: ProtocolVersion::PmV2,
+            maker,
+            taker,
+            side: Side::Buy,
+            token,
+            amounts: amounts(collateral, shares),
+        }),
+    )
+}
+
+fn taker_fill(at: At, wallet: Wallet, token: TokenId, collateral: u64, shares: u64) -> DecodedLog {
+    fill(at, wallet, exchange(), token, collateral, shares)
+}
+
+fn maker_fill(at: At, wallet: Wallet, token: TokenId, collateral: u64, shares: u64) -> DecodedLog {
+    fill(at, wallet, self::wallet(0xee), token, collateral, shares)
+}
+
+fn transfer(at: At, from: Wallet, to: Wallet, token: TokenId) -> DecodedLog {
+    decoded(
+        at,
+        ChainEvent::Transfer(Transfer {
+            ledger: ledger(),
+            protocol: ProtocolVersion::PmV2,
+            operator: exchange(),
+            from,
+            to,
+            items: vec![TransferItem {
+                token,
+                amount: Shares::from_micros(1_000_000).unwrap(),
+            }],
+        }),
+    )
+}
+
+fn removed(mut log: DecodedLog) -> DecodedLog {
+    log.removed = true;
+    log
+}
+
+fn released_keys(releases: &[Release]) -> Vec<(u64, u32)> {
+    releases
+        .iter()
+        .map(|release| match release {
+            Release::Log(entry) => Some((entry.log.block.get(), entry.log.key.log_index)),
+            Release::Removed(_) => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .expect("only logs, no removals")
+}
+
+fn revised(update: LegUpdate) -> Option<(TradeLeg, u16, bool, ProviderName)> {
+    match update {
+        LegUpdate::Revised {
+            leg,
+            revision,
+            delayed,
+            provider,
+        } => Some((*leg, revision, delayed, provider)),
+        _ => None,
+    }
+}
+
+/// The single leg update of a batch, revised.
+fn only_leg(updates: Vec<LegUpdate>) -> (TradeLeg, u16, bool) {
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let (leg, revision, delayed, _) = revised(updates.into_iter().next().unwrap()).expect("a leg");
+    (leg, revision, delayed)
+}
+
+#[test]
+fn an_s1_leg_is_released_on_arrival() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let log = taker_fill(at(N, 1, 4), wallet(1), token(1), 400_000, 1_000_000);
+    assert_eq!(
+        sequencer.on_log(&alpha(), S1, log.clone()),
+        Arrival::Released
+    );
+    assert_eq!(sequencer.lowest_held_block(), None);
+    let released = sequencer.drain();
+    assert_eq!(released.len(), 1);
+    let (leg, revision, delayed) = only_leg(legs.apply(&released));
+    assert_eq!((revision, delayed, leg.fills), (0, false, 1));
+    assert_eq!(
+        (leg.wallet, leg.role, leg.side),
+        (wallet(1), Role::Taker, Side::Buy)
+    );
+    assert_eq!(leg.price, Price::from_micros(400_000).unwrap());
+    assert_eq!(leg.block_hash, Some(hash(N, 0)));
+    assert_eq!(leg.market, MarketLink::Unknown);
+    assert_eq!(sequencer.state(&log.key), Some(LogState::Live));
+    // The same log again, from the other provider, is a duplicate.
+    assert_eq!(sequencer.on_log(&beta(), S1, log), Arrival::Duplicate);
+    assert!(sequencer.drain().is_empty());
+}
+
+#[test]
+fn s2_logs_of_one_block_250_ms_apart_give_one_leg() {
+    let (clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let first = maker_fill(at(N, 1, 3), wallet(1), token(1), 300_000, 1_000_000);
+    let second = maker_fill(at(N, 1, 7), wallet(1), token(1), 330_000, 1_000_000);
+    assert_eq!(sequencer.on_log(&alpha(), S2, first), Arrival::Held);
+    clock.advance(Duration::from_millis(250));
+    assert_eq!(sequencer.on_log(&alpha(), S2, second), Arrival::Held);
+    assert!(sequencer.drain().is_empty());
+    assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N)));
+    // Head N arrives before its logs; it does not close them.
+    sequencer.on_head(&alpha(), BlockNumber::new(N));
+    assert!(sequencer.drain().is_empty());
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    let released = sequencer.drain();
+    assert_eq!(released_keys(&released), [(N, 3), (N, 7)]);
+    let (leg, revision, _) = only_leg(legs.apply(&released));
+    assert_eq!((revision, leg.fills, leg.role), (0, 2, Role::Maker));
+    assert_eq!(leg.shares, Shares::from_micros(2_000_000).unwrap());
+    assert_eq!(leg.notional, Usdc::from_micros(630_000).unwrap());
+    assert_eq!(leg.price, Price::from_micros(315_000).unwrap());
+    assert_eq!(sequencer.lowest_held_block(), None);
+}
+
+#[test]
+fn a_group_closes_on_its_own_providers_next_head() {
+    let (_clock, mut sequencer) = sequencer();
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 3), wallet(1), token(1), 1, 2),
+    );
+    sequencer.on_head(&beta(), BlockNumber::new(N + 5));
+    assert!(sequencer.drain().is_empty());
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 3)]);
+}
+
+#[test]
+fn a_dead_providers_group_closes_after_one_second_and_a_refetch_revises_it() {
+    let (clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let opened = clock.now();
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 3), wallet(1), token(1), 300_000, 1_000_000),
+    );
+    clock.advance(Duration::from_millis(200));
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 2, 4), wallet(2), token(2), 500_000, 1_000_000),
+    );
+    assert_eq!(
+        sequencer.next_fallback(),
+        Some(opened.saturating_add(FALLBACK_CLOSE))
+    );
+
+    clock.advance(Duration::from_millis(799));
+    assert!(sequencer.close_expired().is_empty());
+    assert_eq!(
+        sequencer.oldest_open_group(),
+        Some(Duration::from_millis(999))
+    );
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        sequencer.close_expired(),
+        [Refetch {
+            provider: alpha(),
+            subscription: S2,
+            block: BlockNumber::new(N),
+            block_hash: hash(N, 0),
+        }]
+    );
+    assert_eq!(sequencer.oldest_open_group(), None);
+    let first = legs.apply(&sequencer.drain());
+    assert_eq!(first.len(), 2);
+
+    // The refetch by hash, from the other provider, has the whole block: one more fill of wallet
+    // 1's leg and a new leg of wallet 3. The two fills already seen are duplicates.
+    let fetched = vec![
+        maker_fill(at(N, 1, 3), wallet(1), token(1), 300_000, 1_000_000),
+        maker_fill(at(N, 1, 5), wallet(1), token(1), 100_000, 1_000_000),
+        maker_fill(at(N, 2, 4), wallet(2), token(2), 500_000, 1_000_000),
+        maker_fill(at(N, 3, 9), wallet(3), token(3), 900_000, 1_000_000),
+    ];
+    assert_eq!(sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched), 2);
+    let updates = legs.apply(&sequencer.drain());
+    assert_eq!(updates.len(), 2);
+    let mut updates = updates
+        .into_iter()
+        .map(|update| revised(update).expect("a leg"));
+    let (leg, revision, delayed, provider) = updates.next().unwrap();
+    assert_eq!(
+        (leg.wallet, revision, leg.fills, delayed),
+        (wallet(1), 1, 2, true)
+    );
+    assert_eq!(provider, beta());
+    assert_eq!(leg.notional, Usdc::from_micros(400_000).unwrap());
+    let (leg, revision, _, _) = updates.next().unwrap();
+    assert_eq!((leg.wallet, revision), (wallet(3), 0));
+}
+
+#[tokio::test]
+async fn the_fallback_timer_runs_on_the_clock() {
+    let (clock, mut sequencer) = sequencer();
+    assert!(sequencer.fallback_timer().is_none());
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 1, 3), wallet(1), wallet(2), token(1)),
+    );
+    let timer = sequencer.fallback_timer().unwrap();
+    let waiting = tokio::spawn(timer);
+    clock.wait_for_sleepers(1).await;
+    clock.advance(Duration::from_millis(999));
+    assert!(!waiting.is_finished());
+    clock.advance(Duration::from_millis(1));
+    waiting.await.unwrap();
+    assert_eq!(sequencer.close_expired().len(), 1);
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 3)]);
+}
+
+#[test]
+fn a_wallet_tokens_logs_release_in_block_order_across_providers() {
+    let (_clock, mut sequencer) = sequencer();
+    // Alpha is slow with block N; beta already has N + 1 for the same wallet and token, and for
+    // another wallet.
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 1, 2), wallet(9), wallet(1), token(1)),
+    );
+    sequencer.on_log(
+        &beta(),
+        S3,
+        transfer(at(N + 1, 2, 1), wallet(1), wallet(9), token(1)),
+    );
+    sequencer.on_log(
+        &beta(),
+        S3,
+        transfer(at(N + 1, 3, 6), wallet(5), wallet(9), token(5)),
+    );
+    sequencer.on_head(&beta(), BlockNumber::new(N + 2));
+    assert!(sequencer.drain().is_empty());
+    assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N)));
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    assert_eq!(
+        released_keys(&sequencer.drain()),
+        [(N, 2), (N + 1, 1), (N + 1, 6)]
+    );
+    assert_eq!(sequencer.lowest_held_block(), None);
+}
+
+#[test]
+fn a_paused_wallet_holds_its_logs_until_its_backfill_ends() {
+    let (_clock, mut sequencer) = sequencer();
+    sequencer.pause_wallet(wallet(1));
+    sequencer.pause_wallet(wallet(1));
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 1, 2), wallet(9), wallet(1), token(1)),
+    );
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 2, 3), wallet(9), wallet(2), token(2)),
+    );
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N + 1, 3, 1), wallet(1), token(1), 1, 2),
+    );
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 2));
+    // The backfill finds an older transfer of the same pair.
+    sequencer.on_fetched(
+        &beta(),
+        S3,
+        hash(N - 1, 0),
+        vec![transfer(at(N - 1, 4, 8), wallet(9), wallet(1), token(1))],
+    );
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 3)]);
+    assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N - 1)));
+    assert!(sequencer.resume_wallet(wallet(1)));
+    assert!(sequencer.drain().is_empty());
+    assert!(sequencer.resume_wallet(wallet(1)));
+    assert_eq!(
+        released_keys(&sequencer.drain()),
+        [(N - 1, 8), (N, 2), (N + 1, 1)]
+    );
+    assert!(!sequencer.resume_wallet(wallet(1)));
+}
+
+#[test]
+fn shuffled_input_gives_the_same_legs() {
+    let logs: Vec<DecodedLog> = vec![
+        maker_fill(at(N, 1, 1), wallet(1), token(1), 100_000, 1_000_000),
+        maker_fill(at(N, 1, 2), wallet(2), token(1), 200_000, 1_000_000),
+        maker_fill(at(N, 1, 3), wallet(1), token(1), 150_000, 1_000_000),
+        taker_fill(at(N, 1, 4), wallet(3), token(2), 850_000, 3_000_000),
+        maker_fill(at(N, 2, 5), wallet(1), token(1), 120_000, 1_000_000),
+        maker_fill(at(N, 2, 6), wallet(2), token(2), 880_000, 2_000_000),
+        taker_fill(at(N, 2, 7), wallet(4), token(1), 230_000, 2_000_000),
+        maker_fill(at(N, 2, 8), wallet(1), token(1), 130_000, 1_000_000),
+    ];
+    let legs_for = |order: &[DecodedLog]| {
+        let (_clock, mut sequencer) = sequencer();
+        for (at, log) in order.iter().enumerate() {
+            let provider = if at % 2 == 0 { alpha() } else { beta() };
+            sequencer.on_log(&provider, S2, log.clone());
+        }
+        sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+        sequencer.on_head(&beta(), BlockNumber::new(N + 1));
+        let released = sequencer.drain();
+        let fills: usize = released.len();
+        assert_eq!(fills, order.len());
+        LegAggregator::new()
+            .apply(&released)
+            .into_iter()
+            .map(|update| {
+                let (leg, revision, _, _) = revised(update).expect("a leg");
+                (leg, revision)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = legs_for(&logs);
+    assert_eq!(expected.len(), 6);
+    assert!(expected.iter().all(|(_, revision)| *revision == 0));
+    let mut prng = XorShift64::new(28);
+    for _ in 0..20 {
+        let mut shuffled = logs.clone();
+        prng.shuffle(&mut shuffled);
+        assert_eq!(legs_for(&shuffled), expected);
+    }
+}
+
+#[test]
+fn a_reorg_retracts_and_reinclusion_at_the_same_index_restores() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let log = taker_fill(at(N, 1, 5), wallet(1), token(1), 400_000, 1_000_000);
+    sequencer.on_log(&alpha(), S1, log.clone());
+    let (_, revision, _) = only_leg(legs.apply(&sequencer.drain()));
+    assert_eq!(revision, 0);
+
+    assert_eq!(
+        sequencer.on_log(&alpha(), S1, removed(log.clone())),
+        Arrival::Removed
+    );
+    assert_eq!(sequencer.state(&log.key), Some(LogState::Removed));
+    assert_eq!(
+        sequencer.on_log(&beta(), S1, removed(log.clone())),
+        Arrival::Duplicate
+    );
+    let released = sequencer.drain();
+    assert!(matches!(released.as_slice(), [Release::Removed(_)]));
+    let id = LegId {
+        tx: tx(1),
+        wallet: wallet(1),
+        token: token(1),
+        side: Side::Buy,
+        role: Role::Taker,
+    };
+    assert_eq!(
+        legs.apply(&released),
+        [LegUpdate::Retracted {
+            id,
+            provider: alpha()
+        }]
+    );
+
+    assert_eq!(
+        sequencer.on_log(&alpha(), S1, log.clone()),
+        Arrival::Released
+    );
+    assert_eq!(sequencer.state(&log.key), Some(LogState::Reincluded));
+    let (leg, revision, _) = only_leg(legs.apply(&sequencer.drain()));
+    assert_eq!((revision, leg.fills), (1, 1));
+    assert_eq!(leg.notional, Usdc::from_micros(400_000).unwrap());
+}
+
+#[test]
+fn reinclusion_at_another_block_and_index_moves_the_leg() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let old = taker_fill(at(N, 1, 5), wallet(1), token(1), 400_000, 1_000_000);
+    sequencer.on_log(&alpha(), S1, old.clone());
+    legs.apply(&sequencer.drain());
+    sequencer.on_log(&alpha(), S1, removed(old.clone()));
+    let new_fork = At {
+        block: N + 1,
+        fork: 7,
+        tx: 1,
+        index: 9,
+    };
+    let new = taker_fill(new_fork, wallet(1), token(1), 400_000, 1_000_000);
+    assert_eq!(
+        sequencer.on_log(&alpha(), S1, new.clone()),
+        Arrival::Released
+    );
+    let updates = legs.apply(&sequencer.drain());
+    let (leg, revision, _) = only_leg(updates);
+    assert_eq!(revision, 1);
+    assert_eq!(
+        (leg.block, leg.block_hash, leg.fills),
+        (BlockNumber::new(N + 1), Some(hash(N + 1, 7)), 1)
+    );
+    assert_eq!(sequencer.state(&old.key), Some(LogState::Removed));
+    assert_eq!(sequencer.state(&new.key), Some(LogState::Live));
+}
+
+#[test]
+fn a_log_removed_while_held_is_never_released() {
+    let (_clock, mut sequencer) = sequencer();
+    let log = maker_fill(at(N, 1, 3), wallet(1), token(1), 1, 2);
+    sequencer.on_log(&alpha(), S2, log.clone());
+    assert_eq!(
+        sequencer.on_log(&alpha(), S2, removed(log.clone())),
+        Arrival::Removed
+    );
+    assert_eq!(sequencer.lowest_held_block(), None);
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    assert!(sequencer.drain().is_empty());
+    // A removal for a log never seen is remembered, so the log's later arrival is a
+    // re-inclusion.
+    let unseen = maker_fill(at(N, 2, 4), wallet(1), token(1), 1, 2);
+    assert_eq!(
+        sequencer.on_log(&alpha(), S2, removed(unseen.clone())),
+        Arrival::Removed
+    );
+    assert_eq!(
+        sequencer.on_log(&alpha(), S2, unseen.clone()),
+        Arrival::Held
+    );
+    assert_eq!(sequencer.state(&unseen.key), Some(LogState::Reincluded));
+}
+
+#[test]
+fn an_s1_copy_releases_a_held_wallet_copy_at_once() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let log = taker_fill(at(N, 1, 4), wallet(1), token(1), 400_000, 1_000_000);
+    assert_eq!(sequencer.on_log(&alpha(), S2, log.clone()), Arrival::Held);
+    assert_eq!(
+        sequencer.on_log(&beta(), S2, log.clone()),
+        Arrival::Duplicate
+    );
+    assert_eq!(
+        sequencer.on_log(&alpha(), S1, log.clone()),
+        Arrival::Released
+    );
+    assert_eq!(sequencer.lowest_held_block(), None);
+    let released = sequencer.drain();
+    assert_eq!(released.len(), 1);
+    assert!(matches!(&released[0], Release::Log(entry) if entry.subscription == S1));
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    assert!(sequencer.drain().is_empty());
+    let (_, revision, _) = only_leg(legs.apply(&released));
+    assert_eq!(revision, 0);
+    // A later delivery of the same fill changes nothing.
+    assert!(legs.apply(&released).is_empty());
+}
+
+#[test]
+fn released_keys_and_legs_stay_bounded_without_finality() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    for step in 0..2_000u64 {
+        let block = N + step;
+        let mut log = taker_fill(at(block, 0, 1), wallet(1), token(1), 1, 2);
+        let mut distinct = [0u8; 32];
+        distinct[..8].copy_from_slice(&step.to_be_bytes());
+        log.key.tx = TxHash::from_bytes(distinct);
+        sequencer.on_head(&alpha(), BlockNumber::new(block));
+        sequencer.on_log(&alpha(), S1, log);
+        legs.apply(&sequencer.drain());
+    }
+    let bound = usize::try_from(RETAINED_BLOCKS + 1).unwrap();
+    assert!(
+        sequencer.retained_keys() <= bound,
+        "{}",
+        sequencer.retained_keys()
+    );
+    assert!(legs.retained_legs() <= bound, "{}", legs.retained_legs());
+    assert!(sequencer.retained_keys() >= bound - 1);
+    assert!(legs.retained_legs() >= bound - 1);
+}
+
+#[test]
+fn finality_prunes_keys_and_later_logs_there_are_late() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    for step in 0..10u8 {
+        let log = taker_fill(at(N + u64::from(step), step, 1), wallet(1), token(1), 1, 2);
+        sequencer.on_log(&alpha(), S1, log);
+    }
+    legs.apply(&sequencer.drain());
+    sequencer.prune_through(BlockNumber::new(N + 4));
+    legs.prune_through(BlockNumber::new(N + 4));
+    assert_eq!(sequencer.retained_keys(), 5);
+    assert_eq!(legs.retained_legs(), 5);
+    let below = taker_fill(at(N + 4, 4, 1), wallet(1), token(1), 1, 2);
+    assert_eq!(sequencer.on_log(&alpha(), S1, below.clone()), Arrival::Late);
+    assert_eq!(
+        sequencer.on_fetched(&alpha(), S1, below.key.block_hash, vec![below]),
+        0
+    );
+    let kept = taker_fill(at(N + 5, 5, 1), wallet(1), token(1), 1, 2);
+    assert_eq!(sequencer.on_log(&alpha(), S1, kept), Arrival::Duplicate);
+    // Pruning never moves back.
+    sequencer.prune_through(BlockNumber::new(N));
+    assert_eq!(sequencer.retained_keys(), 5);
+    // A backfilled S1 log is released at once, marked delayed.
+    let backfilled = taker_fill(at(N + 20, 20, 1), wallet(1), token(1), 1, 2);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S1, hash(N + 20, 0), vec![backfilled]),
+        1
+    );
+    let released = sequencer.drain();
+    assert!(matches!(released.as_slice(), [Release::Log(entry)] if entry.delayed));
+}
+
+#[test]
+fn a_leg_whose_sums_overflow_is_invalid() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let half = u64::try_from(i64::MAX / 2 + 1).unwrap();
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 1), wallet(1), token(1), 1, half),
+    );
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 2), wallet(1), token(1), 1, half),
+    );
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    let updates = legs.apply(&sequencer.drain());
+    assert!(matches!(
+        updates.as_slice(),
+        [LegUpdate::Invalid {
+            error: LegError::AmountOverflow,
+            ..
+        }]
+    ));
+}
