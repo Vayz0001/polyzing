@@ -15,7 +15,8 @@
 //! Send Messages and Embed Links, as alerts are embeds. A destination's channel is checked alike
 //! when it is saved (`crate::installations`). The roles come from `GET /guilds/{id}/roles`, never
 //! from the guild object, which emojis and stickers can make longer than the client reads; that
-//! object is read for its owner only when the roles deny a channel.
+//! object is read for its owner only when the roles deny a channel. A bot under a timeout
+//! (`communication_disabled_until`, read against the clock) posts nowhere until it ends.
 //!
 //! A listing's answer is read up to the Discord client's body limit (64 KiB); a guild with so many
 //! channels or roles that the answer is cut answers `Unavailable`. Guilds are read 50 a page, at
@@ -25,6 +26,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::TenantId;
 use polyzing_core::seams::{
     BotStatus, DiscordChannel, DiscordChannelId, DiscordGuild, DiscordGuildId, DiscordRole,
@@ -36,6 +38,7 @@ use twilight_http::routing::Route;
 use twilight_model::guild::Permissions;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{GenericMarker, RoleMarker, UserMarker};
+use twilight_model::util::Timestamp;
 use url::Url;
 
 use crate::installations::Installations;
@@ -131,10 +134,12 @@ struct RolePermissions {
     permissions: Permissions,
 }
 
-/// The bot's member in a guild: its roles.
+/// The bot's member in a guild: its roles, and the end of a timeout it is under.
 #[derive(Deserialize)]
 struct BotMemberRoles {
     roles: Vec<Id<RoleMarker>>,
+    #[serde(default)]
+    communication_disabled_until: Option<Timestamp>,
 }
 
 /// The bot in one guild: what it may do there before any channel's overwrites (Discord's
@@ -144,6 +149,8 @@ pub(crate) struct BotMember {
     user: u64,
     roles: Vec<u64>,
     base: Permissions,
+    /// When a timeout on the bot ends, in microseconds since the Unix epoch.
+    timed_out_until: Option<i64>,
 }
 
 impl BotMember {
@@ -164,7 +171,17 @@ impl BotMember {
             user,
             roles,
             base,
+            timed_out_until: None,
         }
+    }
+
+    /// Whether the bot is under a timeout at `now`, which leaves a member only View Channel and
+    /// Read Message History. Discord times out neither the owner nor an administrator.
+    fn timed_out(&self, now: UtcMillis) -> bool {
+        !self.base.contains(Permissions::ADMINISTRATOR)
+            && self
+                .timed_out_until
+                .is_some_and(|until| until > now.as_millis().saturating_mul(1_000))
     }
 
     /// What the bot may do in a channel with `overwrites`: @everyone's overwrite, then its roles'
@@ -232,12 +249,17 @@ async fn bot_member(bot: &DiscordBot, guild: DiscordGuildId) -> Result<BotMember
             user_id: me.id.get(),
         })
         .await?;
-    Ok(BotMember::new(
-        guild.get(),
-        me.id.get(),
-        &roles,
-        member.roles.iter().map(|role| role.get()).collect(),
-    ))
+    Ok(BotMember {
+        timed_out_until: member
+            .communication_disabled_until
+            .map(Timestamp::as_micros),
+        ..BotMember::new(
+            guild.get(),
+            me.id.get(),
+            &roles,
+            member.roles.iter().map(|role| role.get()).collect(),
+        )
+    })
 }
 
 /// Whether the bot may post in each of `guild`'s channels with `overwrites`, in order.
@@ -251,6 +273,9 @@ pub(crate) async fn postable(
     overwrites: &[&[Overwrite]],
 ) -> Result<Vec<bool>, BotReadError> {
     let member = bot_member(bot, guild).await?;
+    if member.timed_out(bot.now()) {
+        return Ok(vec![false; overwrites.len()]);
+    }
     let by_roles: Vec<bool> = overwrites
         .iter()
         .map(|overwrites| member.can_post(overwrites))
@@ -588,5 +613,20 @@ mod tests {
         let other_denies = overwrite(OTHER_ROLE, ROLE_OVERWRITE, none, POST);
         let role_id_as_member = overwrite(BOT_ROLE, MEMBER_OVERWRITE, none, POST);
         assert!(bot(POST, none).can_post(&[other_denies, role_id_as_member]));
+    }
+
+    #[test]
+    fn a_timeout_holds_until_it_ends_and_never_holds_an_administrator() {
+        let timed_out = BotMember {
+            timed_out_until: Some(10_000_000),
+            ..bot(POST, Permissions::empty())
+        };
+        assert!(timed_out.timed_out(UtcMillis::from_millis(9_999)));
+        assert!(!timed_out.timed_out(UtcMillis::from_millis(10_000)));
+        let administrator = BotMember {
+            timed_out_until: Some(10_000_000),
+            ..bot(Permissions::empty(), Permissions::ADMINISTRATOR)
+        };
+        assert!(!administrator.timed_out(UtcMillis::UNIX_EPOCH));
     }
 }

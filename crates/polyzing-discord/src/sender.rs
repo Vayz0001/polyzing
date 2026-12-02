@@ -708,6 +708,11 @@ impl DiscordBot {
         self.sender.cipher()
     }
 
+    /// The time now, on the bot's clock.
+    pub(crate) fn now(&self) -> UtcMillis {
+        self.sender.clock.now()
+    }
+
     /// Reads `route` as JSON, once, without a retry.
     pub(crate) async fn read<T: DeserializeOwned>(
         &self,

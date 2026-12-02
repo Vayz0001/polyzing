@@ -1320,3 +1320,59 @@ async fn a_guild_larger_than_one_answer_is_admitted_and_listed() {
         "the channel listing too"
     );
 }
+
+// --- A timed-out bot ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_timed_out_bot_posts_nowhere_until_its_timeout_ends() {
+    let h = harness().await;
+    h.claim(&[(GUILD_A, "Alpha")]).await;
+    // T0 is 16:00:00Z; the timeout ends ten minutes later.
+    let until = "2025-11-24T16:10:00.000000+00:00";
+    let timed_out = || {
+        let [me, roles, _] = membership(GUILD_A);
+        [
+            me,
+            roles,
+            reply(
+                200,
+                &json!({"roles": [BOT_ROLE.to_string()], "communication_disabled_until": until}),
+            ),
+        ]
+    };
+    let listing = || {
+        reply(
+            200,
+            &json!([{"id": CHANNEL_A.to_string(), "type": 0, "name": "alerts", "position": 0, "permission_overwrites": []}]),
+        )
+    };
+
+    h.clock.advance(Duration::from_secs(599));
+    h.fake.reply([listing()]);
+    h.fake.reply(timed_out());
+    assert_eq!(
+        within(h.setup.channels(h.a, guild(GUILD_A))).await,
+        Ok(Vec::new()),
+        "a second before the timeout ends"
+    );
+    h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &json!([]))]);
+    h.fake.reply(timed_out());
+    assert_eq!(
+        pointers(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await),
+        ["/channel_id"]
+    );
+
+    h.clock.advance(Duration::from_secs(1));
+    h.fake.reply([listing()]);
+    h.fake.reply(timed_out());
+    assert_eq!(
+        within(h.setup.channels(h.a, guild(GUILD_A)))
+            .await
+            .map(|channels| channels.len()),
+        Ok(1),
+        "when the timeout ends"
+    );
+    h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &json!([]))]);
+    h.fake.reply(timed_out());
+    assert!(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await.is_ok());
+}
