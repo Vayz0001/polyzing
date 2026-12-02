@@ -45,7 +45,7 @@ use twilight_http::routing::Route;
 
 use crate::errors::rate_limit_wait;
 use crate::sender::{Attempt, BotReadError, DiscordBot, snowflake};
-use crate::setup::{Overwrite, bot_guilds, bot_member, is_postable};
+use crate::setup::{Overwrite, bot_guilds, is_postable, postable};
 use crate::webhook::TEST_MESSAGE;
 
 /// A bot channel destination's config: a channel of a guild.
@@ -290,8 +290,8 @@ impl<S: DiscordInstallationStore + Send + Sync> DiscordBotChannelKind<S> {
         if info.guild_id != Some(channel.guild) || !is_postable(info.kind) {
             return Ok(false);
         }
-        let member = bot_member(bot, channel.guild).await?;
-        Ok(member.can_post(&info.permission_overwrites))
+        let allowed = postable(bot, channel.guild, &[&info.permission_overwrites]).await?;
+        Ok(allowed == [true])
     }
 
     /// Asks Discord whether the bot may post in `channel`.

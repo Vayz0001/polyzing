@@ -211,8 +211,8 @@ fn channel_with(channel: u64, guild: u64, overwrites: &Value) -> Reply {
     )
 }
 
-/// What the bot reads of itself in `guild` to know where it may post: its user, the guild (its
-/// owner and roles, @everyone allowed to post) and its member, holding `BOT_ROLE`.
+/// What the bot reads of itself in `guild` to know where it may post: its user, the guild's roles
+/// (@everyone allowed to post) and its member, holding `BOT_ROLE`.
 fn membership(guild: u64) -> [Reply; 3] {
     [
         reply(
@@ -221,22 +221,25 @@ fn membership(guild: u64) -> [Reply; 3] {
         ),
         reply(
             200,
-            &json!({
-                "id": guild.to_string(),
-                "name": "Alpha",
-                "owner_id": "1300000000000000099",
-                "roles": [
-                    {"id": guild.to_string(), "name": "@everyone", "permissions": POST},
-                    {"id": BOT_ROLE.to_string(), "name": "PolyZing", "permissions": "0"},
-                    {"id": OTHER_ROLE.to_string(), "name": "Readers", "permissions": "0"},
-                ],
-            }),
+            &json!([
+                {"id": guild.to_string(), "name": "@everyone", "permissions": POST, "position": 0},
+                {"id": BOT_ROLE.to_string(), "name": "PolyZing", "permissions": "0", "position": 1},
+                {"id": OTHER_ROLE.to_string(), "name": "Readers", "permissions": "0", "position": 2},
+            ]),
         ),
         reply(
             200,
             &json!({"roles": [BOT_ROLE.to_string()], "joined_at": "2025-11-24T16:00:00Z"}),
         ),
     ]
+}
+
+/// `GET /guilds/{guild}`, small, owned by `owner`.
+fn guild_of(guild: u64, owner: u64) -> Reply {
+    reply(
+        200,
+        &json!({"id": guild.to_string(), "name": "Alpha", "owner_id": owner.to_string()}),
+    )
 }
 
 fn config(guild: u64, channel: u64) -> Value {
@@ -1015,6 +1018,8 @@ async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
         ]),
     )]);
     h.fake.reply(membership(GUILD_A));
+    // Roles deny some channels, so whether the bot owns the guild is read.
+    h.fake.reply([guild_of(GUILD_A, 1_300_000_000_000_000_099)]);
     let channels = within(h.setup.channels(h.a, guild(GUILD_A))).await.unwrap();
     assert_eq!(
         channels
@@ -1027,6 +1032,7 @@ async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
     let read_only = json!([{"id": everyone, "type": role, "allow": "0", "deny": "2048"}]);
     h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &read_only)]);
     h.fake.reply(membership(GUILD_A));
+    h.fake.reply([guild_of(GUILD_A, 1_300_000_000_000_000_099)]);
     assert_eq!(
         pointers(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await),
         ["/channel_id"],
@@ -1034,17 +1040,47 @@ async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
     );
     let asked = paths(&h.fake.received());
     assert_eq!(
-        asked[asked.len() - 3..],
+        asked[asked.len() - 4..],
         [
             "GET /api/v10/users/@me".to_owned(),
-            format!("GET /api/v10/guilds/{GUILD_A}"),
+            format!("GET /api/v10/guilds/{GUILD_A}/roles"),
             format!("GET /api/v10/guilds/{GUILD_A}/members/{BOT_USER}"),
+            format!("GET /api/v10/guilds/{GUILD_A}"),
         ]
     );
 
     h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &json!([]))]);
     h.fake.reply(membership(GUILD_A));
     assert!(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await.is_ok());
+    assert_eq!(
+        paths(&h.fake.received()).last().map(String::as_str),
+        Some(format!("GET /api/v10/guilds/{GUILD_A}/members/{BOT_USER}").as_str()),
+        "the guild is not read when the roles allow posting"
+    );
+}
+
+#[tokio::test]
+async fn the_owner_may_post_where_its_roles_deny_and_an_unreadable_guild_is_unavailable() {
+    let h = harness().await;
+    h.claim(&[(GUILD_A, "Alpha")]).await;
+    let read_only = json!([{"id": GUILD_A.to_string(), "type": 0, "allow": "0", "deny": "2048"}]);
+    h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &read_only)]);
+    h.fake.reply(membership(GUILD_A));
+    h.fake.reply([guild_of(GUILD_A, BOT_USER)]);
+    assert!(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await.is_ok());
+
+    h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &read_only)]);
+    h.fake.reply(membership(GUILD_A));
+    h.fake.reply([Reply::Status {
+        status: 200,
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        body: large_guild(GUILD_A),
+    }]);
+    let refused = h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await;
+    assert!(
+        matches!(refused, Err(PrepareError::Unavailable(_))),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -1122,5 +1158,165 @@ async fn a_held_channel_holds_every_destination_on_it_and_no_other() {
     assert_eq!(
         received[sent].path,
         format!("/api/v10/channels/{CHANNEL_B}/messages")
+    );
+}
+
+// --- Large guilds ------------------------------------------------------------------------------
+
+/// Serves Discord on a loopback socket by path, whatever the order of the requests: each gets the
+/// body `routes` gives its path and query with 200, or a 404. Returns the origin.
+#[cfg(test)]
+async fn by_path(routes: Vec<(String, String)>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut read = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !String::from_utf8_lossy(&read).contains("\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&read).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            let (status, body) = routes
+                .iter()
+                .find(|(route, _)| route == path)
+                .map_or(("404 Not Found", "{}"), |(_, body)| {
+                    ("200 OK", body.as_str())
+                });
+            let answer = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // The client stops reading a body past its limit; the next request is a new socket.
+            if socket.write_all(answer.as_bytes()).await.is_ok() {
+                socket.shutdown().await.ok();
+            }
+        }
+    });
+    origin
+}
+
+/// `GET /guilds/{guild}` of a boosted guild owned by someone else: 500 emojis and 60 stickers
+/// make it larger than the Discord client reads (64 KiB).
+fn large_guild(guild: u64) -> String {
+    let emojis: Vec<Value> = (0..500_u64)
+        .map(|n| {
+            json!({
+                "id": (1_400_000_000_000_000_000 + n).to_string(),
+                "name": format!("emoji_number_{n}"),
+                "roles": [],
+                "require_colons": true,
+                "managed": false,
+                "animated": n % 2 == 0,
+                "available": true,
+            })
+        })
+        .collect();
+    let stickers: Vec<Value> = (0..60_u64)
+        .map(|n| {
+            json!({
+                "id": (1_500_000_000_000_000_000 + n).to_string(),
+                "name": format!("sticker {n}"),
+                "description": "a sticker with a description long enough to take some room",
+                "tags": "smile,wave,thumbs up",
+                "type": 2,
+                "format_type": 1,
+                "available": true,
+                "guild_id": guild.to_string(),
+            })
+        })
+        .collect();
+    json!({
+        "id": guild.to_string(),
+        "name": "Boosted",
+        "owner_id": "1300000000000000099",
+        "premium_tier": 3,
+        "roles": [{"id": guild.to_string(), "name": "@everyone", "permissions": POST}],
+        "emojis": emojis,
+        "stickers": stickers,
+    })
+    .to_string()
+}
+
+/// `GET /guilds/{guild}/roles` where @everyone has `everyone`, and `BOT_ROLE` nothing more.
+fn roles_body(guild: u64, everyone: &str) -> String {
+    json!([
+        {"id": guild.to_string(), "name": "@everyone", "permissions": everyone, "position": 0, "mentionable": false},
+        {"id": BOT_ROLE.to_string(), "name": "PolyZing", "permissions": "0", "position": 1, "mentionable": false},
+    ])
+    .to_string()
+}
+
+/// A bot and its helpers on `origin`, sharing the harness's store, key, clock and rules.
+#[cfg(test)]
+fn on_origin(
+    h: &Harness,
+    origin: &str,
+) -> (DiscordBotChannelKind<SqliteStore>, BotSetup<SqliteStore>) {
+    let bot = bot_on(
+        DiscordOrigin::replacement(origin).unwrap(),
+        &h.clock,
+        &h.rules,
+        &h.key,
+    );
+    let installs = Arc::new(Installations::new(
+        h.store.clone(),
+        Arc::new(bot),
+        Arc::new(h.clock.clone()),
+        h.a,
+    ));
+    (
+        DiscordBotChannelKind::new(Arc::clone(&installs)),
+        BotSetup::new(installs).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_guild_larger_than_one_answer_is_admitted_and_listed() {
+    let h = harness().await;
+    h.store
+        .claim_guilds(h.a, &[guild(GUILD_A)], T0)
+        .await
+        .unwrap();
+    let large = large_guild(GUILD_A);
+    assert!(large.len() > 80_000, "{}", large.len());
+    let channel = json!({"id": CHANNEL_A.to_string(), "type": 0, "guild_id": GUILD_A.to_string(), "name": "alerts", "position": 0, "permission_overwrites": []});
+    let origin = by_path(vec![
+        (
+            format!("/api/v10/channels/{CHANNEL_A}"),
+            channel.to_string(),
+        ),
+        (
+            format!("/api/v10/guilds/{GUILD_A}/channels"),
+            json!([channel]).to_string(),
+        ),
+        (
+            "/api/v10/users/@me".to_owned(),
+            json!({"id": BOT_USER.to_string()}).to_string(),
+        ),
+        (format!("/api/v10/guilds/{GUILD_A}"), large),
+        (
+            format!("/api/v10/guilds/{GUILD_A}/roles"),
+            roles_body(GUILD_A, POST),
+        ),
+        (
+            format!("/api/v10/guilds/{GUILD_A}/members/{BOT_USER}"),
+            json!({"roles": [BOT_ROLE.to_string()]}).to_string(),
+        ),
+    ])
+    .await;
+    let (kind, setup) = on_origin(&h, &origin);
+    let id = DestinationId::new(h.clock.now());
+    let prepared = within(kind.prepare(h.a, id, &config(GUILD_A, CHANNEL_A), None)).await;
+    assert!(prepared.is_ok(), "{prepared:?}");
+    let channels = within(setup.channels(h.a, guild(GUILD_A))).await;
+    assert_eq!(
+        channels.map(|channels| channels.len()),
+        Ok(1),
+        "the channel listing too"
     );
 }

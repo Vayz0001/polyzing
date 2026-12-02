@@ -13,7 +13,9 @@
 //! permission hierarchy, computed here from the guild's roles, the bot's member and each channel's
 //! overwrites (@everyone, then the bot's roles, then the bot itself), must leave it View Channel,
 //! Send Messages and Embed Links, as alerts are embeds. A destination's channel is checked alike
-//! when it is saved (`crate::installations`).
+//! when it is saved (`crate::installations`). The roles come from `GET /guilds/{id}/roles`, never
+//! from the guild object, which emojis and stickers can make longer than the client reads; that
+//! object is read for its owner only when the roles deny a channel.
 //!
 //! A listing's answer is read up to the Discord client's body limit (64 KiB); a guild with so many
 //! channels or roles that the answer is cut answers `Unavailable`. Guilds are read 50 a page, at
@@ -115,13 +117,14 @@ struct CurrentUser {
     id: Id<UserMarker>,
 }
 
-/// A guild's owner and roles, as `GET /guilds/{id}` gives them.
+/// A guild's owner, as `GET /guilds/{id}` gives it. Only the owner is read, but the answer is the
+/// whole guild, emojis and stickers included, which a large guild makes too long to read.
 #[derive(Deserialize)]
-struct GuildRoles {
+struct GuildOwner {
     owner_id: Id<UserMarker>,
-    roles: Vec<RolePermissions>,
 }
 
+/// A role's permissions, as `GET /guilds/{id}/roles` lists them.
 #[derive(Deserialize)]
 struct RolePermissions {
     id: Id<RoleMarker>,
@@ -144,19 +147,14 @@ pub(crate) struct BotMember {
 }
 
 impl BotMember {
-    /// The bot of `user`, holding `roles`, in `guild` of `owner` with `guild_roles`.
-    fn new(
-        guild: u64,
-        user: u64,
-        owner: u64,
-        guild_roles: &[RolePermissions],
-        roles: Vec<u64>,
-    ) -> Self {
+    /// The bot of `user`, holding `roles`, in `guild` with `guild_roles`, as one of its
+    /// members; the owner is [`Self::owning`].
+    fn new(guild: u64, user: u64, guild_roles: &[RolePermissions], roles: Vec<u64>) -> Self {
         let held = guild_roles
             .iter()
             .filter(|role| role.id.get() == guild || roles.contains(&role.id.get()))
             .fold(Permissions::empty(), |base, role| base | role.permissions);
-        let base = if user == owner || held.contains(Permissions::ADMINISTRATOR) {
+        let base = if held.contains(Permissions::ADMINISTRATOR) {
             Permissions::all()
         } else {
             held
@@ -205,22 +203,27 @@ impl BotMember {
         permissions
     }
 
+    /// The bot as the guild's owner, who may do anything.
+    fn owning(self) -> Self {
+        Self {
+            base: Permissions::all(),
+            ..self
+        }
+    }
+
     /// Whether the bot may post an alert in a channel with `overwrites`.
     pub(crate) fn can_post(&self, overwrites: &[Overwrite]) -> bool {
         self.in_channel(overwrites).contains(POST)
     }
 }
 
-/// The bot in `guild`, read from Discord: its user, the guild's owner and roles, and its member.
-pub(crate) async fn bot_member(
-    bot: &DiscordBot,
-    guild: DiscordGuildId,
-) -> Result<BotMember, BotReadError> {
+/// The bot in `guild` as one of its members, read from Discord: its user, the guild's roles and
+/// its member. The guild's owner is not read here: see [`postable`].
+async fn bot_member(bot: &DiscordBot, guild: DiscordGuildId) -> Result<BotMember, BotReadError> {
     let me: CurrentUser = bot.read(&Route::GetCurrentUser).await?;
-    let info: GuildRoles = bot
-        .read(&Route::GetGuild {
+    let roles: Vec<RolePermissions> = bot
+        .read(&Route::GetGuildRoles {
             guild_id: guild.get(),
-            with_counts: false,
         })
         .await?;
     let member: BotMemberRoles = bot
@@ -232,10 +235,43 @@ pub(crate) async fn bot_member(
     Ok(BotMember::new(
         guild.get(),
         me.id.get(),
-        info.owner_id.get(),
-        &info.roles,
+        &roles,
         member.roles.iter().map(|role| role.get()).collect(),
     ))
+}
+
+/// Whether the bot may post in each of `guild`'s channels with `overwrites`, in order.
+///
+/// Its roles decide, unless they deny a channel: then whether the bot owns the guild is read, from
+/// the guild's own answer, which a large guild can make too long to read. That is rare, as a bot
+/// seldom owns a guild, and answers [`BotReadError::Unreadable`] rather than a guess.
+pub(crate) async fn postable(
+    bot: &DiscordBot,
+    guild: DiscordGuildId,
+    overwrites: &[&[Overwrite]],
+) -> Result<Vec<bool>, BotReadError> {
+    let member = bot_member(bot, guild).await?;
+    let by_roles: Vec<bool> = overwrites
+        .iter()
+        .map(|overwrites| member.can_post(overwrites))
+        .collect();
+    if by_roles.iter().all(|allowed| *allowed) {
+        return Ok(by_roles);
+    }
+    let owner: GuildOwner = bot
+        .read(&Route::GetGuild {
+            guild_id: guild.get(),
+            with_counts: false,
+        })
+        .await?;
+    if owner.owner_id.get() != member.user {
+        return Ok(by_roles);
+    }
+    let owner = member.owning();
+    Ok(overwrites
+        .iter()
+        .map(|overwrites| owner.can_post(overwrites))
+        .collect())
 }
 
 /// A role as Discord lists it.
@@ -362,10 +398,15 @@ impl<S: DiscordInstallationStore + Send + Sync> BotSetup<S> {
             .await
             .map_err(unavailable)?;
         listed.retain(|channel| is_postable(channel.kind));
-        let member = bot_member(self.installs.bot(), guild)
+        let overwrites: Vec<&[Overwrite]> = listed
+            .iter()
+            .map(|channel| channel.permission_overwrites.as_slice())
+            .collect();
+        let allowed = postable(self.installs.bot(), guild, &overwrites)
             .await
             .map_err(unavailable)?;
-        listed.retain(|channel| member.can_post(&channel.permission_overwrites));
+        let mut allowed = allowed.into_iter();
+        listed.retain(|_| allowed.next().unwrap_or(false));
         listed.sort_unstable_by_key(|channel| (channel.position.unwrap_or(i64::MAX), channel.id));
         Ok(listed
             .into_iter()
@@ -481,7 +522,6 @@ mod tests {
         BotMember::new(
             GUILD,
             BOT,
-            99,
             &[
                 role(GUILD, everyone),
                 role(BOT_ROLE, own),
@@ -519,7 +559,7 @@ mod tests {
 
         let deny_all = [overwrite(GUILD, ROLE_OVERWRITE, none, Permissions::all())];
         assert!(bot(none, Permissions::ADMINISTRATOR).can_post(&deny_all));
-        let owner = BotMember::new(GUILD, BOT, BOT, &[role(GUILD, none)], Vec::new());
+        let owner = BotMember::new(GUILD, BOT, &[role(GUILD, none)], Vec::new()).owning();
         assert!(owner.can_post(&deny_all));
     }
 
@@ -536,13 +576,7 @@ mod tests {
         let role_denies_view = overwrite(BOT_ROLE, ROLE_OVERWRITE, none, view);
         assert!(!bot(POST, none).can_post(&[role_denies_view]));
         // Across the bot's roles an allow wins over a deny.
-        let second = BotMember::new(
-            GUILD,
-            BOT,
-            99,
-            &[role(GUILD, POST)],
-            vec![BOT_ROLE, OTHER_ROLE],
-        );
+        let second = BotMember::new(GUILD, BOT, &[role(GUILD, POST)], vec![BOT_ROLE, OTHER_ROLE]);
         let other_allows_view = overwrite(OTHER_ROLE, ROLE_OVERWRITE, view, none);
         assert!(second.can_post(&[role_denies_view, other_allows_view]));
         // The member's own overwrite is last.
