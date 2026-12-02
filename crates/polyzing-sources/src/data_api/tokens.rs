@@ -147,8 +147,8 @@ impl<S: MarketStore + SourceCursors + 'static> DynStore for S {
 pub struct ResolverStats {
     /// `/v2/tokens` calls sent.
     pub lookups: u64,
-    /// Tokens answered `Unknown`: not known to `/v2/tokens`, not answered within 2 s, or a
-    /// connector event's combo id.
+    /// Tokens answered `Unknown`: not known to `/v2/tokens`, not answered within 2 s, or its
+    /// lookup failed. A combo id is never looked up and not counted.
     pub unresolved: u64,
 }
 

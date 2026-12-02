@@ -479,11 +479,12 @@ async fn known_tokens_answer_at_once_and_unknown_ones_go_out_together_after_200_
         .collect();
     assert_eq!(conditions, [condition(30), condition(10), condition(20)]);
     assert_eq!(known(&b[0]).unwrap().protocol, ProtocolVersion::CtfV1);
-    assert_eq!(
-        world.token_calls(),
-        [vec![first.to_string(), second.to_string()]],
-        "one call for both callers, each token once"
-    );
+    // Each caller reads the store before joining the batch, so either may join first.
+    let mut calls = world.token_calls();
+    calls.iter_mut().for_each(|ids| ids.sort_unstable());
+    let mut both = vec![first.to_string(), second.to_string()];
+    both.sort_unstable();
+    assert_eq!(calls, [both], "one call for both callers, each token once");
     assert_eq!(
         resolver.stats(),
         ResolverStats {
@@ -670,6 +671,25 @@ async fn a_v1_token_starting_with_byte_3_is_looked_up_and_resolves_to_its_market
         assert_eq!(market.outcome.as_deref(), Some("Up"));
     }
     assert_eq!(world.token_calls(), [vec![V1_TOP_BYTE_3.to_owned()]]);
+}
+
+#[tokio::test]
+async fn a_combo_shaped_id_under_another_condition_is_looked_up() {
+    let world = World::new().await;
+    world.data_knows(Vec::new());
+    let resolver = world.resolver();
+    let events = world
+        .resolve(2, async move {
+            let mut events = [event(Some(json!({
+                "condition_id": LONE_COMBO_CONDITION,
+                "token_id": COMBO,
+            })))];
+            resolver.enrich(&mut events).await;
+            events
+        })
+        .await;
+    assert_eq!(events[0].market(), &MarketLink::Unknown);
+    assert_eq!(world.token_calls(), [vec![COMBO.to_owned()]]);
 }
 
 #[tokio::test]
