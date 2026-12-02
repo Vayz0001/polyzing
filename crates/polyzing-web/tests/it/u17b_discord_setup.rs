@@ -10,17 +10,22 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
-use axum::http::{Request, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{Method, Request, StatusCode};
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, SystemClock};
-use polyzing_core::crypto::PasswordHash;
-use polyzing_core::ids::TenantId;
+use polyzing_core::crypto::{ApiKey, MasterKey, PasswordHash};
+use polyzing_core::destination::{DestinationClass, DestinationKind};
+use polyzing_core::entitlements::Limits;
+use polyzing_core::ids::{DestinationId, TenantId};
 use polyzing_core::seams::{
     BotStatus, DiscordChannel, DiscordChannelId, DiscordGuild, DiscordGuildId, DiscordRole,
     DiscordRoleId, DiscordSetup, DiscordSetupError,
 };
-use polyzing_store::auth::{AuditActor, UserStore};
+use polyzing_store::auth::{
+    ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey, UserStore,
+};
+use polyzing_store::rules::{AllowedMentions, DestinationStore, NewDestination, SealedConfig};
 use polyzing_store::tenancy::TenantStore;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::tempdir::TempDir;
@@ -123,7 +128,11 @@ impl DiscordSetup for FakeSetup {
 
 struct Harness {
     app: Router,
+    store: Arc<SqliteStore>,
+    tenant: TenantId,
     session: String,
+    /// A `destinations:manage` API key of `tenant`.
+    key: String,
     _dir: TempDir,
 }
 
@@ -148,9 +157,22 @@ async fn harness(mode: Mode) -> TestResult<Harness> {
     store
         .create_owner(tenant, &hash, AuditActor::System, clock.now())
         .await?;
+    let master = MasterKey::generate()?;
+    let key = ApiKey::generate()?;
+    let scopes: ApiScopes = [ApiScope::DestinationsManage].into_iter().collect();
+    let new_key = NewApiKey {
+        id: key.id(),
+        mac: key.mac(&master.api_key_pepper()?),
+        grant: KeyGrant::new(scopes, None)?,
+        expires_at: None,
+    };
+    store
+        .create_api_key(tenant, &new_key, AuditActor::System, clock.now())
+        .await?;
+    let store = Arc::new(store);
     let base = support::app_ctx()?;
     let ctx = AppCtx {
-        store: Arc::new(store),
+        store: Arc::clone(&store),
         clock,
         entitlements: base.entitlements,
         ingest: base.ingest,
@@ -167,7 +189,7 @@ async fn harness(mode: Mode) -> TestResult<Harness> {
         wallet_status: base.wallet_status,
         public_replay: base.public_replay,
         destination_kinds: base.destination_kinds,
-        api_key_pepper: base.api_key_pepper,
+        api_key_pepper: Arc::new(master.api_key_pepper_subkey()?),
         settings: base.settings,
         metrics: base.metrics,
     };
@@ -193,7 +215,10 @@ async fn harness(mode: Mode) -> TestResult<Harness> {
         .to_owned();
     Ok(Harness {
         app,
+        store,
+        tenant,
         session,
+        key: key.expose_secret().to_owned(),
         _dir: dir,
     })
 }
@@ -225,6 +250,30 @@ impl Harness {
 
     async fn get(&self, path: &str) -> TestResult<Answer> {
         self.get_as(path, Some(&self.session)).await
+    }
+
+    /// `method` of `path` with `body` as JSON, with the harness's API key.
+    async fn api(&self, method: Method, path: &str, body: &Value) -> TestResult<Answer> {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "localhost:18080")
+            .header(AUTHORIZATION, format!("Bearer {}", self.key))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body)?))?;
+        let response = self.app.clone().oneshot(request).await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok(Answer {
+            status,
+            content_type,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
     }
 }
 
@@ -375,5 +424,79 @@ async fn every_endpoint_needs_a_credential() -> TestResult {
     let page = h.get_as("/discord", None).await?;
     assert_ne!(page.status, StatusCode::OK);
     assert!(!page.text.contains("Add the bot"), "{}", page.text);
+    Ok(())
+}
+
+/// The pointers of a validation answer.
+fn pointers(answer: &Answer) -> Vec<String> {
+    answer.json()["errors"]
+        .as_array()
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| error["pointer"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// People read a bot channel: a Machine class would skip the Human flood guard and quiet policy
+/// while still notifying the channel, so neither create nor PATCH may make one Machine-class.
+#[tokio::test]
+async fn a_bot_channel_is_never_machine_class() -> TestResult {
+    let h = harness(Mode::Ready).await?;
+    let body = json!({
+        "kind": "discord_bot_channel",
+        "name": "Chat",
+        "class": "machine",
+        "config": {"guild_id": GUILD.to_string(), "channel_id": "301"},
+    });
+    let created = h.api(Method::POST, "/v1/destinations", &body).await?;
+    assert_eq!(
+        created.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        created.text
+    );
+    assert_eq!(pointers(&created), ["/class"]);
+    assert!(h.store.destinations(h.tenant).await?.is_empty());
+
+    let now = SystemClock.now();
+    let id = DestinationId::new(now);
+    let new = NewDestination {
+        id,
+        kind: DestinationKind::DiscordBotChannel,
+        class: DestinationClass::Human,
+        name: "Chat".parse()?,
+        auto_route: false,
+        config: SealedConfig {
+            sealed: b"sealed elsewhere".to_vec(),
+            target: format!("{GUILD}/301"),
+        },
+        mentions: AllowedMentions::default(),
+        digest_every: None,
+        digest_max_items: None,
+        default_format: None,
+        quiet_schedule: None,
+    };
+    h.store
+        .create_destination(h.tenant, &new, &Limits::default(), AuditActor::System, now)
+        .await?;
+    let before = h.store.destination(h.tenant, id).await?;
+    let patched = h
+        .api(
+            Method::PATCH,
+            &format!("/v1/destinations/{id}"),
+            &json!({"class": "machine"}),
+        )
+        .await?;
+    assert_eq!(
+        patched.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        patched.text
+    );
+    assert_eq!(pointers(&patched), ["/class"]);
+    assert_eq!(h.store.destination(h.tenant, id).await?, before);
     Ok(())
 }

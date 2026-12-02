@@ -624,6 +624,9 @@ fn check_class(
         (DestinationKind::DiscordWebhook, DestinationClass::Machine, _) => {
             Some("Discord webhooks are read by people, so they are Human-class")
         }
+        (DestinationKind::DiscordBotChannel, DestinationClass::Machine, _) => {
+            Some("Discord bot channels are read by people, so they are Human-class")
+        }
         _ => None,
     };
     refusal.map_or(Ok(()), |detail| Err(invalid("/class", detail)))
