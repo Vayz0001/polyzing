@@ -232,6 +232,32 @@ mod tests {
     }
 
     #[test]
+    fn a_resolution_keeps_a_payout_above_u64_max() {
+        let above = PayoutNumerator::from_be_bytes(word(1, 8));
+        let resolution = ChainResolution {
+            condition_id: ConditionId::from_bytes([0xcc; 32]),
+            protocol: ProtocolVersion::PmV2,
+            payouts: vec![PayoutNumerator::from_be_bytes([0; 32]), above],
+            tx: TxHash::from_bytes([0xaa; 32]),
+            block: ChainBlock {
+                number: BlockNumber::new(98_000_000),
+                hash: BlockHash::from_bytes([0xbb; 32]),
+                time: UtcMillis::from_millis(1_764_504_000_000),
+            },
+        };
+        let winners: Vec<usize> = resolution
+            .payouts
+            .iter()
+            .enumerate()
+            .filter(|(_, payout)| !payout.is_zero())
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(winners, [1]);
+        assert_eq!(resolution.payouts[1].as_be_bytes(), &word(1, 8));
+        assert!(resolution.payouts[1] > PayoutNumerator::from_be_bytes(word(u64::MAX, 0)));
+    }
+
+    #[test]
     fn provider_names_are_short_lowercase_labels() {
         for good in ["publicnode", "drpc", "alchemy-1", "my_node", "a"] {
             assert_eq!(ProviderName::new(good).unwrap().as_str(), good);

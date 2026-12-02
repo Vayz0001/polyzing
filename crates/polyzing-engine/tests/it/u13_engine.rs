@@ -2171,6 +2171,41 @@ async fn a_stop_commits_the_lane_writes_the_lanes_hold_without_a_fact() {
     assert_eq!(faulty.lane_writes(), [committed]);
 }
 
+/// Waits until the lane writes committed so far number at least `count`.
+#[cfg(test)]
+async fn lane_writes_committed(faulty: &Faulty, count: usize) {
+    let mut commits = 1;
+    loop {
+        faulty.called("lane_writes", commits).await;
+        if faulty.lane_writes().iter().map(Vec::len).sum::<usize>() >= count {
+            return;
+        }
+        commits += 1;
+    }
+}
+
+#[tokio::test]
+async fn lane_writes_queued_before_a_normal_run_fill_batches_of_at_most_256() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let (engine, handle) = Engine::new();
+    let cursors = cursor_advances(300);
+    for cursor in &cursors {
+        handle.send(FactsItem::Cursor(*cursor)).await.unwrap();
+    }
+    // The loop takes the first cursor, then drains the rest: the one it already holds counts
+    // toward the batch's 256 too.
+    let running = world.run(engine, handle, faulty.clone());
+    lane_writes_committed(&faulty, cursors.len()).await;
+    let commits = faulty.lane_writes();
+    let sizes: Vec<usize> = commits.iter().map(Vec::len).collect();
+    assert!(sizes.iter().all(|size| *size <= 256), "{sizes:?}");
+    let committed: Vec<BatchItem> = commits.into_iter().flatten().collect();
+    let sent: Vec<BatchItem> = cursors.into_iter().map(BatchItem::SourceCursor).collect();
+    assert_eq!(committed, sent);
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn more_lane_writes_than_one_batch_takes_commit_in_order_across_batches() {
     let world = World::new().await;
