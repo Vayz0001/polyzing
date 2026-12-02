@@ -1752,6 +1752,58 @@ async fn a_stalled_consumer_costs_one_gap_one_live_mark_and_no_resubscribe() {
 }
 
 #[tokio::test]
+async fn a_log_of_a_replaced_filter_leaves_the_new_filters_gap_open() {
+    let mut rig = Rig::start(None, 4).await;
+    // The provider never answers a subscribe to the new filter, so it runs the old one on.
+    rig.hot
+        .on("eth_subscribe", subscribe_except(WALLET, RpcReply::Hang));
+    rig.feed.subscribe(S4, filter_on(CTF));
+    until(&mut rig.status, |status| {
+        status.providers[HOT].live.contains(&S4)
+    })
+    .await;
+    rig.take_queued();
+    rig.feed.subscribe(S4, filter_on(WALLET));
+    eventually("the new filter is asked for", || {
+        rig.hot
+            .calls()
+            .iter()
+            .any(|call| logs_on(WALLET)(&call.params))
+    })
+    .await;
+    // The old filter's logs fill the queue, and the last ones find no room.
+    let n = rig.head.fetch_add(1, Ordering::SeqCst) + 1;
+    for index in 0..6 {
+        let to = rig.hot.notify(logs_on(CTF), log_json(CTF, n, index, false));
+        assert_eq!(to, 1);
+    }
+    // A head after them shows they were read.
+    rig.second().await;
+    let heard = rig
+        .fakes()
+        .map(|fake| fake.notify(is_heads, head_json(n)) > 0);
+    rig.until_heard(heard).await;
+    let from = rig.events.len();
+    rig.take_queued();
+    assert!(
+        position(&rig.events[from..], gap_of(S4)).is_some(),
+        "{:?}",
+        rig.gaps()
+    );
+    // Another log of the old filter fits, and a decision follows: neither makes the new
+    // filter's stream whole.
+    assert_eq!(rig.hot.notify(logs_on(CTF), log_json(CTF, n, 6, false)), 1);
+    rig.take_log(key_of(n, 6)).await;
+    rig.second().await;
+    rig.take_queued();
+    assert!(
+        position(&rig.events[from..], live_on("hot", S4)).is_none(),
+        "{:?}",
+        &rig.events[from..]
+    );
+}
+
+#[tokio::test]
 async fn a_socket_without_heads_is_replaced_thirty_seconds_after_the_last() {
     let clock = ManualClock::new(START);
     let fake = FakeRpc::spawn(Arc::new(clock.clone())).await.unwrap();

@@ -821,6 +821,12 @@ impl Session {
         let ended = socket.serve(self, breaks).await;
         let mode = self.mode.borrow().clone();
         let from = self.status.borrow().gap_start();
+        // The driver closes a gap as soon as a carrier's status shows its subscription live, and
+        // can look from another thread at any moment: the status lets go before the gaps go in.
+        self.set(|status| {
+            status.live.clear();
+            status.refused.clear();
+        });
         for key in socket.live.keys() {
             if let Key::Logs(id) = *key
                 && mode.generation(*key).is_some()
@@ -828,10 +834,6 @@ impl Session {
                 self.queue.push_gap(id, from);
             }
         }
-        self.set(|status| {
-            status.live.clear();
-            status.refused.clear();
-        });
         ended
     }
 
@@ -1174,13 +1176,13 @@ impl Socket {
             self.remote.remove(&old.id);
             self.retire.push(old.id);
         }
-        session
-            .queue
-            .push_gap(id, session.status.borrow().gap_start());
+        let from = session.status.borrow().gap_start();
+        // Off the status before the gap goes in, as at a socket's end.
         session.set(|status| {
             status.live.remove(&id);
             status.refused.insert(id, generation);
         });
+        session.queue.push_gap(id, from);
         Ok(!self.retire.is_empty())
     }
 
@@ -1333,10 +1335,10 @@ mod tests {
         use crate::chain::failover::{Feed, FeedEvent, FeedStatus};
         use crate::chain::governor::DRPC_FREE;
 
-        const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
+        pub(super) const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
         const FIRST: u64 = 98_000_000;
-        const EXCHANGE: &str = "0xe3333700ca9d93003f00f0f71f8515005f6c00aa";
-        const PATIENCE: Duration = Duration::from_secs(20);
+        pub(super) const EXCHANGE: &str = "0xe3333700ca9d93003f00f0f71f8515005f6c00aa";
+        pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
         fn hash(n: u64) -> String {
             format!("0x{n:064x}")
@@ -1369,7 +1371,7 @@ mod tests {
             params[0] == "newHeads"
         }
 
-        fn is_logs(params: &Value) -> bool {
+        pub(super) fn is_logs(params: &Value) -> bool {
             params[0] == "logs"
         }
 
@@ -1497,6 +1499,139 @@ mod tests {
             // Billed for every frame the provider sent, read or dropped, and the renewal.
             let spent = provider.compute_units_spent().unwrap();
             assert!(spent >= before + 41 * 20, "{spent} after {before}");
+        }
+    }
+
+    /// The driver gives a gap its live mark once a carrier's status shows the subscription live
+    /// in the wanted generation, and on the multi-thread runtime it can look at any moment: a
+    /// gap must go in only after the status stopped showing what the gap is about.
+    mod gaps {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use polyzing_testkit::clock::ManualClock;
+        use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
+        use tokio::sync::mpsc;
+        use tokio::task::JoinHandle;
+
+        use super::overflow::{EXCHANGE, PATIENCE, START, is_logs};
+        use super::*;
+
+        const S1: SubscriptionId = SubscriptionId::Trades;
+        const GENERATION: u64 = 7;
+
+        /// For each gap queued, the generation the session's status showed its subscription
+        /// live in at that moment, if any: what the driver would have read then.
+        type Seen = mpsc::UnboundedReceiver<Option<u64>>;
+
+        /// A session of its own over `fake`, carrying S1 and confirmed.
+        async fn carrying(
+            fake: &FakeRpc,
+            clock: &ManualClock,
+        ) -> (
+            JoinHandle<()>,
+            watch::Sender<Mode>,
+            watch::Receiver<SessionStatus>,
+            Seen,
+        ) {
+            let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+            let config = ProviderConfig::new(
+                ProviderName::new("hot").unwrap(),
+                ProviderRole::Hot,
+                Url::parse(&fake.ws_url()).unwrap(),
+                Url::parse(&fake.http_url()).unwrap(),
+            )
+            .unwrap();
+            let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
+            let provider = Arc::new(Provider::new(config, shared, sockets).unwrap());
+            let (status, mut watched) = watch::channel(SessionStatus::new());
+            let probed = watched.clone();
+            let (seen_tx, seen) = mpsc::unbounded_channel();
+            let queue = Arc::new(FeedQueue::with_gap_probe(
+                NonZeroUsize::new(64).unwrap(),
+                move |id| {
+                    seen_tx
+                        .send(probed.borrow().live.get(&id).copied())
+                        .unwrap();
+                },
+            ));
+            let filter = LogFilter::new(vec![EXCHANGE.parse().unwrap()], Vec::new()).unwrap();
+            let want = Want {
+                filter,
+                generation: GENERATION,
+            };
+            let (mode, mode_rx) = watch::channel(Mode::Carry([(S1, want)].into()));
+            let session = Session {
+                provider,
+                mode: mode_rx,
+                status,
+                queue,
+                nudge: Arc::new(Notify::new()),
+            };
+            let task = tokio::spawn(session.run());
+            tokio::time::timeout(
+                PATIENCE,
+                watched.wait_for(|status| status.live.contains_key(&S1)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (task, mode, watched, seen)
+        }
+
+        async fn next_seen(seen: &mut Seen) -> Option<u64> {
+            tokio::time::timeout(PATIENCE, seen.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_closed_socket_shows_nothing_live_once_its_gaps_go_in() {
+            let clock = ManualClock::new(START);
+            let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+            let fake = FakeRpc::spawn(shared).await.unwrap();
+            let (task, _mode, _status, mut seen) = carrying(&fake, &clock).await;
+            fake.drop_connections();
+            assert_eq!(next_seen(&mut seen).await, None);
+            task.abort();
+        }
+
+        #[tokio::test]
+        async fn a_refused_renewal_is_not_live_once_its_gap_goes_in() {
+            let clock = ManualClock::new(START);
+            let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+            let fake = FakeRpc::spawn(shared).await.unwrap();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&asked);
+            // The fake's own subscribe, until a log filter is asked a second time.
+            fake.on("eth_subscribe", move |params| {
+                if is_logs(params) && counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                    RpcReply::Error {
+                        code: -32_005,
+                        message: "limit exceeded".to_owned(),
+                    }
+                } else {
+                    RpcReply::Error {
+                        code: -32_601,
+                        message: "built in".to_owned(),
+                    }
+                }
+            });
+            let (task, _mode, mut status, mut seen) = carrying(&fake, &clock).await;
+            // A malformed log opens a gap while S1 runs on, and renews it; the provider refuses
+            // the renewal, so from then on nothing of S1 runs.
+            assert_eq!(fake.notify(is_logs, json!({ "malformed": true })), 1);
+            assert_eq!(next_seen(&mut seen).await, Some(GENERATION));
+            assert_eq!(next_seen(&mut seen).await, None);
+            tokio::time::timeout(
+                PATIENCE,
+                status.wait_for(|status| status.refused.contains_key(&S1)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            task.abort();
         }
     }
 }
