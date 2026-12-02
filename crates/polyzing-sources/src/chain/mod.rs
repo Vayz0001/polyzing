@@ -165,17 +165,71 @@ pub struct ChainResolution {
     pub condition_id: ConditionId,
     /// The generation that resolved it.
     pub protocol: ProtocolVersion,
-    /// The payout of each outcome slot, in slot order.
-    pub payouts: Vec<u64>,
+    /// The payout numerator of each outcome slot, in slot order.
+    pub payouts: Vec<PayoutNumerator>,
     /// The transaction.
     pub tx: TxHash,
     /// The block, with its time.
     pub block: ChainBlock,
 }
 
+/// One outcome slot's payout numerator: the ABI's `uint256` word, big-endian, kept whole.
+/// Numerators are small in practice, but nothing in the ABI bounds them, and a value cut to fit
+/// would name the wrong winner. Ordered numerically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PayoutNumerator([u8; 32]);
+
+impl PayoutNumerator {
+    /// The numerator in the 32-byte big-endian ABI word `word`.
+    #[must_use]
+    pub const fn from_be_bytes(word: [u8; 32]) -> Self {
+        Self(word)
+    }
+
+    /// The 32-byte big-endian ABI word.
+    #[must_use]
+    pub const fn as_be_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Whether the slot pays nothing: a losing outcome.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.0.iter().all(|byte| *byte == 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The word of `value` shifted left by `bytes` whole bytes.
+    fn word(value: u64, bytes: usize) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        let end = 32 - bytes;
+        word[end - 8..end].copy_from_slice(&value.to_be_bytes());
+        word
+    }
+
+    #[test]
+    fn payout_numerators_keep_the_whole_uint256() {
+        let zero = PayoutNumerator::from_be_bytes([0; 32]);
+        let one = PayoutNumerator::from_be_bytes(word(1, 0));
+        let max_u64 = PayoutNumerator::from_be_bytes(word(u64::MAX, 0));
+        // 2^64: one more than u64::MAX, which a u64 cannot hold.
+        let above = PayoutNumerator::from_be_bytes(word(1, 8));
+        let max = PayoutNumerator::from_be_bytes([0xff; 32]);
+        assert!(zero.is_zero());
+        for paying in [one, max_u64, above, max] {
+            assert!(!paying.is_zero(), "{paying:?}");
+        }
+        assert_eq!(above.as_be_bytes(), &word(1, 8));
+        assert_eq!(above.as_be_bytes()[23], 1);
+        assert!(above.as_be_bytes()[24..].iter().all(|byte| *byte == 0));
+        let mut ordered = vec![max, above, zero, max_u64, one];
+        ordered.sort();
+        assert_eq!(ordered, [zero, one, max_u64, above, max]);
+    }
 
     #[test]
     fn provider_names_are_short_lowercase_labels() {

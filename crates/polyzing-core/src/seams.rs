@@ -49,6 +49,7 @@ use crate::ids::{
     SourceId, TenantId, TokenId, Wallet,
 };
 use crate::money::{Shares, Usdc};
+use crate::rules::catalog::TriggerKind;
 
 /// One of the engine's three intake lanes, drained control first, then edges, then facts (A §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -294,17 +295,27 @@ pub struct ChainBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalityCommit {
     /// The last finalized block swept for every running filter: the new `chain_cursor`. Never
-    /// past the lowest block the chain task still holds. A commit at or below the stored cursor
-    /// leaves the cursor where it is and still writes its positions.
+    /// past the lowest block the chain task still holds. The stored cursor never moves back: a
+    /// step at or below it leaves the cursor where it is.
     pub through_block: ChainBlock,
     /// The finalized rows that changed in the range, at most one per wallet and token; an empty
-    /// list only advances the cursor.
+    /// list only advances the cursor. Each row is written by the forward-only rule of
+    /// [`FinalizedPosition`], whatever `through_block` is.
     pub positions: Vec<FinalizedPosition>,
 }
 
 /// The finalized position of one wallet in one token (A §5): what the `positions` table holds,
 /// written only by [`FinalityCommit`]. The pending suffix past `applied_through` lives in the
 /// chain task's memory and is recomputed from the chain at start.
+///
+/// A wallet-token's row only moves forward, by `applied_through`: a written row whose
+/// `applied_through` is older than the stored row's is ignored, so a late or replayed step never
+/// undoes a newer one; a newer one replaces it. One with the same `applied_through` also
+/// replaces it: that is a re-baseline at the same block (the size checked again, `Unknown` back to
+/// `Known`), or a replayed step that writes the same row again.
+///
+/// There is no `last_event_at`: the audit (U33) takes the bound it compares rows against from
+/// the block time of `applied_through`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalizedPosition {
     /// The wallet.
@@ -1009,19 +1020,40 @@ pub struct PublicReplayPage {
     pub coverage: ReplayCoverage,
 }
 
-/// How completely stored public rows cover a dry run's window, per kind of public fact, so a
-/// dry run says "no stored data, try shadow" instead of reporting 0 matches (A §6.8).
+/// How completely stored public rows cover a dry run's window, per public trigger kind, so a dry
+/// run says "no stored data, try shadow" instead of reporting 0 matches (A §6.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReplayCoverage {
-    /// Trade legs (`trade` rules).
-    pub trades: Coverage,
-    /// Position changes (`position.changed` rules).
-    pub positions: Coverage,
-    /// New markets and lifecycle stages (`market.created` and `market.resolution` rules).
-    pub markets: Coverage,
-    /// Detector edges (`book.price_move` and `book.depth_change` rules); books are never
-    /// stored, so this is `None` unless edges that fired were kept.
-    pub book_signals: Coverage,
+    /// Trade legs, for `trade` rules.
+    pub trade: Coverage,
+    /// Position changes, for `position.changed` rules.
+    pub position_changed: Coverage,
+    /// Price-move edges, for `book.price_move` rules. Books are never stored, so this is
+    /// `None` unless edges that fired were kept.
+    pub book_price_move: Coverage,
+    /// Depth-change edges, for `book.depth_change` rules, likewise.
+    pub book_depth_change: Coverage,
+    /// New markets, for `market.created` rules.
+    pub market_created: Coverage,
+    /// Lifecycle and resolution stages, for `market.resolution` rules.
+    pub market_resolution: Coverage,
+}
+
+impl ReplayCoverage {
+    /// The coverage for rules of `kind`, or `None` for the connector and system kinds, which
+    /// have no public rows.
+    #[must_use]
+    pub const fn of(&self, kind: TriggerKind) -> Option<Coverage> {
+        match kind {
+            TriggerKind::Trade => Some(self.trade),
+            TriggerKind::PositionChanged => Some(self.position_changed),
+            TriggerKind::BookPriceMove => Some(self.book_price_move),
+            TriggerKind::BookDepthChange => Some(self.book_depth_change),
+            TriggerKind::MarketCreated => Some(self.market_created),
+            TriggerKind::MarketResolution => Some(self.market_resolution),
+            TriggerKind::Connector | TriggerKind::System => None,
+        }
+    }
 }
 
 /// How completely stored rows cover a window for one kind of public fact.
@@ -1482,6 +1514,35 @@ mod tests {
             from: BlockNumber::new(90),
         };
         assert_eq!(later.key(), keys[2]);
+    }
+
+    #[test]
+    fn replay_coverage_answers_each_public_trigger_kind_on_its_own() {
+        let coverage = ReplayCoverage {
+            trade: Coverage::Full,
+            position_changed: Coverage::Partial,
+            book_price_move: Coverage::None,
+            book_depth_change: Coverage::Partial,
+            market_created: Coverage::Full,
+            market_resolution: Coverage::None,
+        };
+        let answers: Vec<_> = TriggerKind::ALL
+            .into_iter()
+            .map(|kind| (kind, coverage.of(kind)))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                (TriggerKind::Trade, Some(Coverage::Full)),
+                (TriggerKind::PositionChanged, Some(Coverage::Partial)),
+                (TriggerKind::BookPriceMove, Some(Coverage::None)),
+                (TriggerKind::BookDepthChange, Some(Coverage::Partial)),
+                (TriggerKind::MarketCreated, Some(Coverage::Full)),
+                (TriggerKind::MarketResolution, Some(Coverage::None)),
+                (TriggerKind::Connector, None),
+                (TriggerKind::System, None),
+            ]
+        );
     }
 
     #[test]

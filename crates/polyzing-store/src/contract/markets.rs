@@ -10,10 +10,10 @@ use crate::markets::{MarketStore, SourceCursors};
 /// after a reopen too, and an upsert replaces a market while a stored token entry is kept;
 /// batched reads return only what is stored, for empty, duplicate and unknown keys; search finds
 /// by question and slug, best first, within its limit, and reads `%` and `_` in a query as
-/// text; source cursors of every key kind round-trip whether set directly or committed as
-/// `BatchItem::SourceCursor`, are replaced by a later value and deleted by key; a set of several
-/// cursors is all or nothing, and a cursor in a batch that rolls back is not written. The rows are
-/// global, so there is no tenant to isolate.
+/// text; `covered_from` set directly round-trips and a later set replaces it, all or nothing
+/// for several filters; every cursor kind committed as `BatchItem::SourceCursor` round-trips, a
+/// later commit replaces it and a batch that rolls back writes none; cursors are deleted by key.
+/// The rows are global, so there is no tenant to isolate.
 #[expect(clippy::todo, reason = "stub: U30")]
 pub async fn run_markets<B>(_backend: &B) -> Result<SuiteReport, ContractFailure>
 where

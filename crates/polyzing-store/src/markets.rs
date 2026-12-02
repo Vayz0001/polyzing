@@ -16,8 +16,10 @@ use std::future::Future;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::ids::{ConditionId, TokenId};
-use polyzing_core::seams::{CursorKey, MarketHit, MarketQuery, MarketSlug, SourceCursor};
+use polyzing_core::ids::{BlockNumber, ConditionId, TokenId};
+use polyzing_core::seams::{
+    ChainFilter, CursorKey, MarketHit, MarketQuery, MarketSlug, SourceCursor,
+};
 
 use crate::error::StoreResult;
 
@@ -73,8 +75,9 @@ pub trait MarketStore: Send + Sync {
 }
 
 /// Source cursors: chain coverage, reconcile and poll watermarks, and resolution stages (U30's
-/// `source_cursors` table, A §10.2). Advances that cover facts are written by `commit_batch`
-/// (`BatchItem::SourceCursor`); this trait reads them and sets `covered_from`.
+/// `source_cursors` table, A §10.2). Advances that cover facts are written only by
+/// `commit_batch` (`BatchItem::SourceCursor`); this trait reads every cursor and writes only
+/// `covered_from`.
 pub trait SourceCursors: Send + Sync {
     /// The stored cursors among `keys`, in one query; a key never set is absent.
     fn source_cursors(
@@ -82,12 +85,12 @@ pub trait SourceCursors: Send + Sync {
         keys: &[CursorKey],
     ) -> impl Future<Output = StoreResult<Vec<SourceCursor>>> + Send;
 
-    /// Sets each of `cursors`, replacing the stored value of its key, in one writer job: a
-    /// runtime filter's `covered_from` before its backfill starts. A cursor that covers facts
-    /// goes through the facts lane instead.
-    fn set_source_cursors(
+    /// Sets `covered_from` of each filter, replacing its stored value, in one writer job: a
+    /// runtime filter's coverage, stored before its backfill starts. Every other cursor covers
+    /// facts and commits with them, so this is the only direct cursor write.
+    fn set_coverage(
         &self,
-        cursors: Vec<SourceCursor>,
+        coverage: Vec<(ChainFilter, BlockNumber)>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Deletes the cursors of `keys`, such as the coverage of a wallet nobody follows any more

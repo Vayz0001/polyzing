@@ -13,6 +13,16 @@ use crate::positions::PositionStore;
 /// together or not at all, so a batch that rolls back leaves both; reads of no wallet, an unknown
 /// wallet and a repeated wallet; `forget_wallets` deletes only the wallets named. The rows are
 /// global, so there is no tenant to isolate.
+///
+/// The forward-only rule of `FinalizedPosition` is specified by these cases, which U33 makes
+/// pass under these names:
+/// - `older_applied_through_is_ignored`: a commit whose row has an older `applied_through` than
+///   the stored row leaves the stored row, even when its `through_block` is below the cursor;
+/// - `same_block_rebaseline_replaces`: a row with the same `applied_through` replaces the stored
+///   one (`Unknown` back to `Known` with a new size and `baseline_block`);
+/// - `newer_applied_through_replaces`: a newer row replaces the stored one;
+/// - `older_applied_through_is_ignored_after_reopen` and
+///   `same_block_rebaseline_replaces_after_reopen`: the same two cases against a reopened store.
 #[expect(clippy::todo, reason = "stub: U33")]
 pub async fn run_positions<B>(_backend: &B) -> Result<SuiteReport, ContractFailure>
 where

@@ -8,8 +8,10 @@ use rusqlite::Transaction;
 
 use crate::batch::TxError;
 
-/// Replaces the rows of `positions` (one per wallet and token) for a batch's
-/// `BatchItem::FinalityCommit`, before its cursor advance. Never `TxError::Conflict`.
+/// Writes the rows of `positions` (one per wallet and token) for a batch's
+/// `BatchItem::FinalityCommit`, before its cursor advance, by the forward-only rule of
+/// `FinalizedPosition`: a row older by `applied_through` than the stored one is ignored, and a
+/// newer or same-block row replaces it. Never `TxError::Conflict`.
 #[expect(clippy::todo, reason = "stub: U33")]
 pub fn write_finalized(
     _tx: &Transaction<'_>,
