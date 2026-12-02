@@ -12,7 +12,7 @@ use polyzing_core::clock::Clock as _;
 use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::SourcePart;
 use polyzing_core::seams::ChainFilter;
-use polyzing_store::chain::GapReason;
+use polyzing_store::chain::{Fill, FillState, GapReason};
 
 use crate::u31_pipeline::{
     DEPTH, PATIENCE, Rig, Spec, following, interest, is_logs, matches, trades, wallet,
@@ -1038,4 +1038,146 @@ async fn a_late_replay_that_adds_a_fill_to_a_recorded_leg_revises_it() {
     );
     assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
     assert!(rig.book().finals.contains(&leg));
+}
+
+#[tokio::test]
+async fn a_row_an_identical_replay_rewrote_is_retracted_by_a_reorg_while_down() {
+    let followed = wallet(74);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(974, followed, Some(wallet(75)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(stored_leg(&rig, followed).await, vec![(2_000_000, 1, 0)]);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    // The restart's backfill replays the leg as it was; the sweeps wait, so finality stays
+    // below it until the next stop.
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.second().await;
+    }
+    assert!(rig.cursor() < n);
+    let replayed: Vec<(i64, u16)> = stored_leg(&rig, followed)
+        .await
+        .into_iter()
+        .map(|(shares, fills, _)| (shares, fills))
+        .collect();
+    assert_eq!(replayed, vec![(2_000_000, 1)]);
+    rig.kill().await;
+
+    // A reorg drops the fill while the task is down.
+    rig.model().reorg(n, &[974]);
+    rig.model().fail_sweeps = false;
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}
+
+/// Stores `row` again, current at `revision`, as a write the engine never committed before a
+/// crash would have left it.
+async fn store_uncommitted(rig: &Rig, row: Fill, revision: u16) {
+    use polyzing_store::chain::ChainStore as _;
+    let row = Fill {
+        revision,
+        state: FillState::Current,
+        ..row
+    };
+    rig.store.record_fills(vec![row]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_row_newer_than_the_engines_record_is_retracted_by_a_reorg_while_down() {
+    let followed = wallet(76);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(976, followed, Some(wallet(77)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    let row = rig.stored_fills(followed).await.remove(0);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    store_uncommitted(&rig, row, 3).await;
+
+    rig.model().reorg(n, &[976]);
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_row_back_at_a_hash_the_engine_holds_retracted_is_retracted_once_that_hash_is_gone() {
+    let followed = wallet(78);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(978, followed, Some(wallet(79)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    let row = rig.stored_fills(followed).await.remove(0);
+    // A removal the engine records, then a reinstatement of the row at the same hash that it
+    // never committed, and a reorg while the task is down.
+    let old = rig.model().hash_of(n);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg's block is not final yet");
+    store_uncommitted(&rig, row, 2).await;
+    rig.model().reorg(n, &[978]);
+
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_live_removal_after_a_restart_retracts_a_row_newer_than_the_replay() {
+    let followed = wallet(80);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(980, followed, Some(wallet(81)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    let row = rig.stored_fills(followed).await.remove(0);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    store_uncommitted(&rig, row, 3).await;
+
+    // The restart replays the leg; the sweeps wait, so it stays pending until its block is
+    // removed live.
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[980]);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
 }

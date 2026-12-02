@@ -319,8 +319,17 @@ pub enum Lacking {
         block: BlockNumber,
         /// The hash it was seen at.
         hash: BlockHash,
-        /// The revision it was seen at.
-        revision: u16,
+    },
+    /// A followed wallet's leg `seen_facts` holds retracted at `hash`: its stored row goes once
+    /// a checked header shows another hash there, whatever revision a write the engine never
+    /// committed left it at.
+    Retracted {
+        /// The leg.
+        key: FactKey,
+        /// Its block.
+        block: BlockNumber,
+        /// The hash it was retracted at.
+        hash: BlockHash,
     },
 }
 
@@ -330,7 +339,7 @@ impl Lacking {
     pub const fn block(&self) -> BlockNumber {
         match self {
             Self::Held(log) => log.log.block,
-            Self::Seen { block, .. } => *block,
+            Self::Seen { block, .. } | Self::Retracted { block, .. } => *block,
         }
     }
 
@@ -339,7 +348,7 @@ impl Lacking {
     pub const fn hash(&self) -> BlockHash {
         match self {
             Self::Held(log) => log.log.key.block_hash,
-            Self::Seen { hash, .. } => *hash,
+            Self::Seen { hash, .. } | Self::Retracted { hash, .. } => *hash,
         }
     }
 }

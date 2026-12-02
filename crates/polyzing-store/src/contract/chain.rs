@@ -18,6 +18,7 @@ use polyzing_core::seams::{ChainBlock, ChainFilter};
 use crate::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
 use crate::chain::{ChainStore, Fill, FillState, Gap, GapReason};
 use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
+use crate::error::StoreError;
 use crate::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
 
 const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
@@ -385,7 +386,10 @@ where
         &read,
     )?;
 
-    suite.case("a retraction names its row by leg, hash and revision, and inserts nothing");
+    suite.case(
+        "a retraction names its row by leg, hash and revision, inserts nothing, and is refused \
+         under a newer current row at its hash",
+    );
     let wallet_4 = |tx| fill(4, tx, 50, 1).ok_or_else(|| suite.failure("a valid fill", tx));
     let (kept, absent) = (wallet_4(51)?, wallet_4(52)?);
     // A retraction carries nothing of its row but the leg, the hash and the revision.
@@ -402,10 +406,16 @@ where
     suite.ok("record_fills", store.record_fills(vec![kept.clone()]).await)?;
     suite.ok(
         "record_fills",
-        store
-            .record_fills(vec![mark(&kept, 0), mark(&absent, 5)])
-            .await,
+        store.record_fills(vec![mark(&absent, 5)]).await,
     )?;
+    // Retracting an older revision than the current row at the hash marks nothing; it is a
+    // conflict, not a retraction done.
+    match store.record_fills(vec![mark(&kept, 0)]).await {
+        Err(StoreError::Conflict) => {}
+        other => {
+            return Err(suite.failure("StoreError::Conflict", format_args!("{other:?}")));
+        }
+    }
     suite.ok(
         "record_fills",
         store.record_fills(vec![absent.clone()]).await,
@@ -417,7 +427,7 @@ where
             .await,
     )?;
     suite.eq(
-        "a retraction of an older revision leaves the row; one of no row makes none",
+        "a refused retraction leaves the row; one of no row makes none",
         &vec![kept.clone(), absent.clone()],
         &read,
     )?;
@@ -435,6 +445,10 @@ where
         "a retraction at the row's revision marks it",
         &vec![absent],
         &read,
+    )?;
+    suite.ok(
+        "record_fills",
+        store.record_fills(vec![mark(&kept, 1)]).await,
     )?;
 
     Ok(suite.passed())

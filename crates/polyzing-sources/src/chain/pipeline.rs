@@ -1828,17 +1828,6 @@ where
         self.final_through = None;
         let late = delivered?;
         let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
-        // A leg the engine holds retracted keeps no current stored fill at its hash, also when the
-        // row's retraction was still owed when the process stopped.
-        for fact in swept.seen.iter().filter(|fact| fact.retracted) {
-            if let Some(SeenBlock {
-                number,
-                hash: Some(hash),
-            }) = fact.state.block
-            {
-                self.owe_retraction(&fact.fact_key, number, hash, fact.state.revision);
-            }
-        }
         let round = Round {
             provider: swept.provider,
             from: swept.from,
@@ -1996,7 +1985,7 @@ where
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, and legs
-    /// `seen_facts` holds that are not pending here.
+    /// `seen_facts` holds, current or retracted, that are not pending here.
     fn lacking(
         &self,
         from: BlockNumber,
@@ -2016,29 +2005,31 @@ where
             }
         }
         for fact in seen {
-            let Some(block) = fact.state.block else {
-                continue;
-            };
-            let (Some(hash), false) = (block.hash, fact.retracted) else {
+            let Some(SeenBlock {
+                number: block,
+                hash: Some(hash),
+            }) = fact.state.block
+            else {
                 continue;
             };
             let Some((wallet, role)) = leg_parts(&fact.fact_key) else {
                 continue;
             };
-            let outside = block.number < from || block.number > to;
-            if outside
-                || !self.coverage.covers_leg(wallet, role, block.number)
-                || held.contains(&fact.fact_key)
-                || evidence.legs.contains(&(fact.fact_key.clone(), hash))
+            let key = fact.fact_key.clone();
+            if block < from
+                || block > to
+                || held.contains(&key)
+                || evidence.legs.contains(&(key.clone(), hash))
             {
                 continue;
             }
-            lacking.push(Lacking::Seen {
-                key: fact.fact_key.clone(),
-                block: block.number,
-                hash,
-                revision: fact.state.revision,
-            });
+            if !fact.retracted {
+                if self.coverage.covers_leg(wallet, role, block) {
+                    lacking.push(Lacking::Seen { key, block, hash });
+                }
+            } else if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
+                lacking.push(Lacking::Retracted { key, block, hash });
+            }
         }
         lacking
     }
@@ -2066,6 +2057,7 @@ where
                 ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => None,
             }
             .map(|filter| (log.subscription, filter)),
+            Lacking::Retracted { .. } => None,
             Lacking::Seen { key, .. } => {
                 let (wallet, role) = leg_parts(key)?;
                 if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
@@ -2208,18 +2200,20 @@ where
                         missing = missing.saturating_add(1);
                     }
                 }
-                Lacking::Seen {
-                    key,
-                    block,
-                    hash,
-                    revision,
-                } => {
+                Lacking::Seen { key, block, hash } => {
                     if reorged {
                         if !round.evidence.leg_keys.contains(key) {
-                            retracted.push((key.clone(), *block, *hash, *revision));
+                            retracted.push((key.clone(), *block, *hash));
                         }
                     } else if !found.legs.contains(&(key.clone(), *hash)) {
                         missing = missing.saturating_add(1);
+                    }
+                }
+                // The engine holds the leg retracted already; its stored row goes too, also when
+                // its retraction was still owed when the process stopped.
+                Lacking::Retracted { key, block, hash } => {
+                    if reorged {
+                        self.owe_retraction(key, *block, *hash);
                     }
                 }
             }
@@ -2383,16 +2377,16 @@ where
     async fn settle(
         &mut self,
         round: &Round,
-        retracted: Vec<(FactKey, BlockNumber, BlockHash, u16)>,
+        retracted: Vec<(FactKey, BlockNumber, BlockHash)>,
         canonical: &BTreeMap<BlockNumber, BlockHash>,
         headers: &BTreeMap<BlockNumber, ChainBlock>,
         now: UtcMillis,
     ) -> Result<(), ChainError> {
         self.recovered(round, canonical);
         self.release().await?;
-        for (key, block, hash, revision) in retracted {
+        for (key, block, hash) in retracted {
             self.pending.forget_leg(&key);
-            self.owe_retraction(&key, block, hash, revision);
+            self.owe_retraction(&key, block, hash);
             let envelope = retraction(now, &round.provider, key, Finality::Final);
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
@@ -2723,7 +2717,7 @@ where
                     {
                         fills.extend(fill_row(
                             leg,
-                            envelope.revision,
+                            ANY_REVISION,
                             envelope.occurred_at,
                             FillState::Retracted,
                         ));
@@ -2800,7 +2794,6 @@ where
                 key: key.clone(),
                 block,
                 hash,
-                revision: 0,
             };
             let Some((subscription, filter)) = self.retry_filter(&lacking) else {
                 continue;
@@ -2915,17 +2908,11 @@ where
         }
     }
 
-    /// Owes the retraction of the stored row of the leg `key` at `hash`, up to `revision`, when
-    /// the leg is a followed wallet's. It names the row by leg, hash and revision, so it needs
-    /// nothing read back, and repeating it changes nothing.
-    fn owe_retraction(
-        &mut self,
-        key: &FactKey,
-        block: BlockNumber,
-        hash: BlockHash,
-        revision: u16,
-    ) {
-        let Some(mark) = retraction_mark(key, block, hash, revision) else {
+    /// Owes the retraction of the stored row of the leg `key` at `hash` when the leg is a
+    /// followed wallet's. It names the row by leg and hash, so it needs nothing read back, and
+    /// repeating it changes nothing.
+    fn owe_retraction(&mut self, key: &FactKey, block: BlockNumber, hash: BlockHash) {
+        let Some(mark) = retraction_mark(key, block, hash) else {
             return;
         };
         if self
@@ -3161,15 +3148,10 @@ fn content_hash(envelope: &Envelope) -> Option<ContentHash> {
     Some(ContentHash::of_json(event.get("payload")?))
 }
 
-/// The retraction of the stored row of the leg `key` at `hash`. `record_fills` marks that row
-/// retracted, unless it is a newer revision than `revision`, and reads nothing else of a
-/// retraction: the row's content is not known here and is left empty.
-fn retraction_mark(
-    key: &FactKey,
-    block: BlockNumber,
-    hash: BlockHash,
-    revision: u16,
-) -> Option<StoredFill> {
+/// The retraction of the stored row of the leg `key` at `hash`, at any revision.
+/// `record_fills` reads nothing else of a retraction: the row's content is not known here and
+/// is left empty.
+fn retraction_mark(key: &FactKey, block: BlockNumber, hash: BlockHash) -> Option<StoredFill> {
     let (tx, wallet, token, side, role) = leg_identity(key)?;
     Some(StoredFill {
         tx,
@@ -3177,7 +3159,7 @@ fn retraction_mark(
         token,
         side,
         role,
-        revision,
+        revision: ANY_REVISION,
         protocol: ProtocolVersion::CtfV1,
         exchange: Wallet::from_bytes([0; 20]),
         block,
@@ -3191,6 +3173,13 @@ fn retraction_mark(
         state: FillState::Retracted,
     })
 }
+
+/// The revision of every retraction mark: the highest, so the mark retracts the stored row at
+/// its hash whatever revision it is at. A replay of identical content stores a revision the
+/// engine never took, and a crash can leave a row the engine never committed; neither is current
+/// at a hash a removal or a checked header took. A reinstatement at that hash stores its row
+/// after the mark.
+const ANY_REVISION: u16 = u16::MAX;
 
 /// The stored row of a followed wallet's leg.
 fn fill_row(

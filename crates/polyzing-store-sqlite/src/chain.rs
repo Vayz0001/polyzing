@@ -15,7 +15,7 @@ use polyzing_core::ids::{
 use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::seams::{ChainBlock, ChainFilter};
 use polyzing_store::chain::{ChainStore, Fill, FillState, Gap, GapReason};
-use polyzing_store::error::StoreResult;
+use polyzing_store::error::{StoreError, StoreResult};
 use rusqlite::{Row, Transaction, params};
 
 use crate::batch::TxError;
@@ -147,27 +147,55 @@ fn insert_gap(tx: &Transaction<'_>, gap: &Gap) -> rusqlite::Result<()> {
 }
 
 /// Inserts `fill`, or replaces the stored row of its leg when `fill` is not an older revision.
-/// A retraction inserts nothing: it marks the stored row of its leg retracted while that row is
-/// at the block hash it retracts and not a newer revision, and reads nothing else of `fill`, so
-/// the chain task can retract a row by leg, hash and revision without reading it back.
-fn upsert_fill(tx: &Transaction<'_>, fill: &Fill) -> rusqlite::Result<()> {
+/// A retraction goes to `retract_fill`.
+fn upsert_fill(tx: &Transaction<'_>, fill: &Fill) -> StoreResult<()> {
     if fill.state == FillState::Retracted {
-        tx.prepare_cached(
+        return retract_fill(tx, fill);
+    }
+    insert_fill(tx, fill).map_err(store_error)
+}
+
+/// Marks the stored row of `fill`'s leg retracted while that row is at the block hash it
+/// retracts and not a newer revision. It inserts nothing and reads nothing else of `fill`, so
+/// the chain task can retract a row by leg, hash and revision without reading it back. A current
+/// row at that hash that is a newer revision is a conflict: a retraction that marks nothing there
+/// is not a retraction done.
+fn retract_fill(tx: &Transaction<'_>, fill: &Fill) -> StoreResult<()> {
+    let leg = params![
+        fill.tx.as_bytes(),
+        fill.wallet.as_bytes(),
+        fill.token.as_be_bytes(),
+        side_of(fill.side),
+        role_name(fill.role),
+        fill.block_hash.as_bytes(),
+        fill.revision,
+    ];
+    let marked = tx
+        .prepare_cached(
             "UPDATE fills SET state = 'retracted'
              WHERE tx = ?1 AND wallet = ?2 AND token = ?3 AND side = ?4 AND role = ?5
                  AND block_hash = ?6 AND revision <= ?7",
-        )?
-        .execute(params![
-            fill.tx.as_bytes(),
-            fill.wallet.as_bytes(),
-            fill.token.as_be_bytes(),
-            side_of(fill.side),
-            role_name(fill.role),
-            fill.block_hash.as_bytes(),
-            fill.revision,
-        ])?;
+        )
+        .and_then(|mut update| update.execute(leg))
+        .map_err(store_error)?;
+    if marked > 0 {
         return Ok(());
     }
+    let newer: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM fills
+             WHERE tx = ?1 AND wallet = ?2 AND token = ?3 AND side = ?4 AND role = ?5
+                 AND block_hash = ?6 AND revision > ?7 AND state = 'current')",
+        )
+        .and_then(|mut current| current.query_row(leg, |row| row.get(0)))
+        .map_err(store_error)?;
+    if newer {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+fn insert_fill(tx: &Transaction<'_>, fill: &Fill) -> rusqlite::Result<()> {
     tx.prepare_cached(&format!(
         "INSERT INTO fills ({FILL_COLUMNS})
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
@@ -246,10 +274,7 @@ impl ChainStore for SqliteStore {
         }
         self.writer()
             .run(WriteLane::Facts, move |tx, _| {
-                fills
-                    .iter()
-                    .try_for_each(|fill| upsert_fill(tx, fill))
-                    .map_err(store_error)
+                fills.iter().try_for_each(|fill| upsert_fill(tx, fill))
             })
             .await
     }
