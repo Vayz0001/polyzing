@@ -58,7 +58,7 @@ use polyzing_store::markets::SourceCursors;
 use polyzing_store::seen::{SeenBlock, SeenChange, SeenFact, SeenFactWrite, SeenFacts, SeenState};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
-use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
+use polyzing_testkit::fake_rpc::{FakeRpc, RpcCall, RpcReply};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -238,6 +238,8 @@ pub(crate) struct Model {
     pub(crate) standby_fork: Option<Fork>,
     /// Blocks from the first number on are this many seconds later than the two-second rhythm.
     pub(crate) shift: Option<(u64, u64)>,
+    /// Log subscriptions are refused while set.
+    pub(crate) refuse_logs: bool,
 }
 
 /// A provider on another fork: blocks from `from` on have other hashes there, and it counts
@@ -468,6 +470,8 @@ pub(crate) struct Book {
     pub(crate) activated_at: Option<UtcMillis>,
     /// Facts recorded, not delivered, as from before the activation.
     pub(crate) before_activation: BTreeSet<FactKey>,
+    /// Live wallet logs the sequencer could not place, by block and log index.
+    pub(crate) late_arrivals: Vec<(u64, u64)>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -710,6 +714,12 @@ impl WalletLedger for Positions {
         Vec::new()
     }
 
+    fn arrived_late(&mut self, log: &DecodedLog) {
+        lock(&self.book)
+            .late_arrivals
+            .push((log.block.get(), u64::from(log.key.log_index)));
+    }
+
     fn stalled(&mut self, wallet: Wallet) {
         self.stalled.insert(wallet);
         for deltas in self.pending.values_mut() {
@@ -946,8 +956,9 @@ impl Rig {
                 lock(&logs).logs(params, on_hot)
             });
             let subscribe = Arc::clone(&model);
-            fake.on("eth_subscribe", move |_| {
-                if lock(&subscribe).down {
+            fake.on("eth_subscribe", move |params| {
+                let model = lock(&subscribe);
+                if model.down || (model.refuse_logs && is_logs(params)) {
                     RpcReply::Error {
                         code: -32_000,
                         message: "down".to_owned(),
@@ -1600,6 +1611,11 @@ async fn get_logs_failing_keeps_memory_bounded_marks_the_wallet_stalled_and_reco
         position.state,
         PositionState::Unknown(UnknownReason::FinalityStalled)
     );
+    assert_eq!(
+        rig.stats().sweep_found_unseen_total,
+        0,
+        "logs below the sequencer's floor were not missed live"
+    );
 }
 
 #[tokio::test]
@@ -1849,6 +1865,123 @@ async fn a_fill_the_store_refuses_holds_finality_back_until_it_is_stored() {
     let stored = rig.stored_fills(followed).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].block.get(), n);
+}
+
+#[tokio::test]
+async fn a_live_wallet_log_below_the_cursor_reaches_the_ledger_as_late() {
+    let followed = wallet(64);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let fill = Spec::fill(64, followed, Some(wallet(65)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.until("finality passes the fill", 30, |rig| rig.cursor() >= n)
+        .await;
+    // The provider sends the log again, live, after finality has pruned its key.
+    let note = {
+        let model = rig.model();
+        let hash = model.hash_of(n);
+        model.log_json(n, 0, &fill, false, &hash)
+    };
+    let sent = rig
+        .hot
+        .notify(|params| is_logs(params) && matches(&params[1], &fill), note);
+    assert_eq!(sent, 1);
+    eventually("the ledger hears of the late log", || {
+        !rig.book().late_arrivals.is_empty()
+    })
+    .await;
+    assert_eq!(rig.book().late_arrivals, vec![(n, 0)]);
+    assert_eq!(rig.alerts(&fill.leg()), 1, "a late log is no new fact");
+}
+
+/// Calls on `fake` that subscribed to logs.
+fn log_subscribes(fake: &FakeRpc) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| call.method == "eth_subscribe" && is_logs(&call.params))
+        .count()
+}
+
+#[tokio::test]
+async fn a_subscription_two_sweeps_in_a_row_find_logs_missing_from_is_resubscribed() {
+    let followed = wallet(66);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let before = log_subscribes(&rig.hot);
+    // The subscription stays open, but its provider sends none of its logs.
+    let mut fills = Vec::new();
+    for tx in 660..720 {
+        let fill = Spec::fill(tx, followed, Some(wallet(67)), 7, 1_000_000);
+        fills.push(fill.clone());
+        rig.block_with(vec![fill], false).await;
+        if rig.stats().unseen_resubscribes > 0 {
+            break;
+        }
+    }
+    let stats = rig.stats();
+    assert_eq!(stats.unseen_resubscribes, 1, "{stats:?}");
+    assert!(stats.sweep_found_unseen_total >= 2, "{stats:?}");
+    eventually("the wallet's logs are subscribed again", || {
+        log_subscribes(&rig.hot) > before
+    })
+    .await;
+    rig.until("finality passes the fills", 30, |rig| {
+        fills
+            .iter()
+            .all(|fill| rig.book().finals.contains(&fill.leg()))
+    })
+    .await;
+    for fill in &fills {
+        assert_eq!(rig.alerts(&fill.leg()), 1, "{fill:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_subscription_is_asked_again() {
+    let followed = wallet(68);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.model().refuse_logs = true;
+    rig.start().await;
+    for _ in 0..3 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(!rig.subscribed_logs());
+    let refused = log_subscribes(&rig.hot);
+    assert!(refused > 0);
+    rig.model().refuse_logs = false;
+    rig.until(
+        "the refused subscription is asked again",
+        30,
+        Rig::subscribed_logs,
+    )
+    .await;
+    assert!(rig.stats().refused_resubscribes >= 1, "{:?}", rig.stats());
+    assert!(log_subscribes(&rig.hot) > refused);
+}
+
+#[tokio::test]
+async fn finality_far_behind_sweeps_on_the_standby_first() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let cursor = rig.cursor();
+    rig.down(vec![Vec::new(); 450]);
+    let (hot_before, standby_before) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.start().await;
+    rig.until("finality moves", 30, |rig| rig.cursor() > cursor)
+        .await;
+    let from = quantity(cursor + 1);
+    let swept_from = |calls: &[RpcCall]| {
+        calls
+            .iter()
+            .any(|call| call.method == "eth_getLogs" && call.params[0]["fromBlock"] == from)
+    };
+    assert!(swept_from(&rig.standby.calls()[standby_before..]));
+    assert!(!swept_from(&rig.hot.calls()[hot_before..]));
 }
 
 /// The finality states, by name.

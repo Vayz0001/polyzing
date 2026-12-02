@@ -68,7 +68,8 @@ use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
 use crate::chain::rpc::{BlockTag, LogFilter};
 use crate::chain::sequencer::{
-    Fetched, LogKey, LogState, Refetch, Release, SequencedLog, Sequencer, Stream, Subscription,
+    Arrival, Fetched, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, SequencedLog, Sequencer,
+    Stream, Subscription,
 };
 use crate::chain::subscriptions::{
     Carried, ChainParts, Filters, REFUSED_RETRY, SilenceWatch, UnseenWatch, WalletChunks,
@@ -135,6 +136,13 @@ pub trait WalletLedger: Send {
     /// or the process was down), each once and in block order; returns the position facts.
     fn late(&mut self, logs: &[DecodedLog]) -> Vec<Envelope>;
 
+    /// A live S2/S3 log the sequencer could not place ([`Arrival::Late`]): below the keys it
+    /// retains, so it cannot be told from a replay, or an S3 log of a block whose refetch was
+    /// given up. The ledger marks the wallets it touches `Unknown(late_log)` until they are
+    /// re-baselined (A §3.3). A sweep that reaches its block before finality passes it hands
+    /// it to [`WalletLedger::late`] too, if it is new.
+    fn arrived_late(&mut self, log: &DecodedLog);
+
     /// `wallet`'s pending state fell below the 400-block cap and was dropped: its positions are
     /// `Unknown(finality_stalled)` until they are re-baselined.
     fn stalled(&mut self, wallet: Wallet);
@@ -159,6 +167,8 @@ impl WalletLedger for NoLedger {
     fn late(&mut self, _logs: &[DecodedLog]) -> Vec<Envelope> {
         Vec::new()
     }
+
+    fn arrived_late(&mut self, _log: &DecodedLog) {}
 
     fn stalled(&mut self, _wallet: Wallet) {}
 
@@ -1050,7 +1060,13 @@ where
         } else if !self.coverage.covers(&log) {
             return Ok(());
         }
-        let _arrival = self.sequencer.on_log(provider, subscription, log);
+        let wallet_log = (subscription.stream != Stream::Trades).then(|| log.clone());
+        let arrival = self.sequencer.on_log(provider, subscription, log);
+        if arrival == Arrival::Late
+            && let Some(log) = wallet_log
+        {
+            self.ledger.arrived_late(&log);
+        }
         self.release().await
     }
 
@@ -1687,6 +1703,10 @@ where
     ) -> Result<Vec<DecodedLog>, ChainError> {
         let mut missed: Vec<(Carried, LogKey)> = Vec::new();
         let mut fetched: FetchedBlocks = BTreeMap::new();
+        // Below the sequencer's floor a key is forgotten, so a log there was not missed live.
+        let floor = self
+            .status_head()
+            .map(|head| BlockNumber::new(head.get().saturating_sub(RETAINED_BLOCKS)));
         for ((block, hash), logs) in blocks {
             for (carried, log) in logs {
                 let Some(subscription) = carried.subscription() else {
@@ -1695,6 +1715,7 @@ where
                 let live_from = self.live_from.get(&carried).copied().flatten();
                 if self.sequencer.state(&log.key).is_none()
                     && live_from.is_some_and(|from| block >= from)
+                    && floor.is_none_or(|floor| block >= floor)
                 {
                     missed.push((carried, log.key));
                 }
