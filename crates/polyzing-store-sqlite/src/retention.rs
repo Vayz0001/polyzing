@@ -9,9 +9,13 @@
 //! asks for another.
 //!
 //! The limit counts every row a batch deletes, children included: an alert's delivery rows and
-//! transitions, a digest window's rows, a deleted rule's versions. A parent larger than the limit
-//! is deleted over several batches, children first, so it is never left without what the next
-//! batch finds it by.
+//! transitions, a digest window's rows, a deleted rule's versions. An alert is deleted whole in
+//! one batch, as a writer reading or correcting it must never meet it without its firing: a batch
+//! starts an alert only when all its rows fit in what is left of the limit, and an alert larger
+//! than the whole limit takes a batch of its own. Its rows are bounded by its revisions times its
+//! destinations. A digest window's delivery row goes in its first batch, so no replay or retry
+//! sends it once its members start going, and the members and the window follow over as many
+//! batches as they need. A deleted rule's rows go over several batches too, children first.
 //!
 //! The firing rows of an open detector signal stay whatever their age, in a digest window or
 //! not: its clear is routed to the destinations of its firing rows (A §7.2), and the receiver must
@@ -37,13 +41,13 @@ use crate::usage::sample_gauge;
 use crate::writer::WriteLane;
 
 /// A page of the tenant's alerts by `last_seq`: rowid, `last_seq`, the time of the latest
-/// transition (its creation once a batch that deleted part of it took that transition), and
-/// whether the alert is kept: an open detector signal, a latched flood trip not
-/// acknowledged yet (it holds its destination until then), an open unacknowledged alert of the
-/// built-in system rule other than a flood trip, or one with a delivery row that may still be
-/// sent (pending, leased, retrying, or digested into a window not sent yet).
+/// transition, whether the alert is kept, and its rows with its transitions and delivery rows.
+/// It is kept when it is an open detector signal, a latched flood trip not acknowledged yet (it
+/// holds its destination until then), an open unacknowledged alert of the built-in system rule
+/// other than a flood trip, or one with a delivery row that may still be sent: pending, leased,
+/// retrying, or digested into a window not sent yet or whose delivery a replay can send again.
 const ALERTS_PAGE: &str = "
-    SELECT a.rowid, a.last_seq, coalesce(t.at, a.created_at),
+    SELECT a.rowid, a.last_seq, t.at,
         (a.state = 'open' AND substr(a.fact_key, 1, 4) = 'sig:')
         OR (a.acknowledged_at IS NULL AND (
             (a.origin = 'flood_trip' AND a.flood_latched = 1)
@@ -54,13 +58,16 @@ const ALERTS_PAGE: &str = "
             OR (d.status = 'digested' AND EXISTS (SELECT 1 FROM digests g
                 WHERE g.id = d.digest_id AND (g.closed_at IS NULL OR EXISTS (
                     SELECT 1 FROM deliveries s WHERE s.id = g.delivery_id
-                    AND s.status IN ('pending', 'leased', 'retrying')))))))
-    FROM alerts a LEFT JOIN alert_transitions t ON t.alert_id = a.id AND t.n = a.last_n
+                    AND (s.status IN ('pending', 'leased', 'retrying')
+                        OR (s.status = 'skipped' AND s.reason = 'destination_changed')))))))),
+        1 + (SELECT count(*) FROM alert_transitions n WHERE n.alert_id = a.id)
+            + (SELECT count(*) FROM deliveries d WHERE d.alert_id = a.id)
+    FROM alerts a JOIN alert_transitions t ON t.alert_id = a.id AND t.n = a.last_n
     WHERE a.tenant_id = ?1 AND a.last_seq > ?2
     ORDER BY a.last_seq LIMIT ?3";
 
-/// A page of the tenant's events by `seq`: rowid, `seq`, `observed_at`, and whether the event
-/// is kept: an alert transition reflects it, or it is a `system.rule_route_dropped` whose rule is
+/// A page of the tenant's events by `seq`: rowid, `seq`, `observed_at`, whether the event is
+/// kept, and its one row. It is kept when an alert transition reflects it, or it is a `system.rule_route_dropped` whose rule is
 /// undeleted at the version it names, so activation does not raise it again.
 const EVENTS_PAGE: &str = "
     SELECT e.rowid, e.seq, e.observed_at,
@@ -69,7 +76,8 @@ const EVENTS_PAGE: &str = "
             WHERE r.id = unhex(substr(json_extract(e.payload_json, '$.payload.details.rule_id'), 5))
                 AND r.tenant_id = e.tenant_id AND r.deleted_at IS NULL
                 AND r.current_version
-                    = json_extract(e.payload_json, '$.payload.details.rule_version')))
+                    = json_extract(e.payload_json, '$.payload.details.rule_version'))),
+        1
     FROM events e WHERE e.tenant_id = ?1 AND e.seq > ?2
     ORDER BY e.seq LIMIT ?3";
 
@@ -97,10 +105,14 @@ const DIGESTS_PAGE: &str = "
                 AND substr(a.fact_key, 1, 4) = 'sig:')
     ORDER BY g.closed_at LIMIT ?3";
 
-/// Up to ?2 rows of digest window ?1, its members before its own delivery row.
-const DIGEST_ROWS: &str = "
+/// The delivery row of digest window ?1, which sends its members.
+const DIGEST_DELIVERY: &str = "
+    DELETE FROM deliveries WHERE digest_id = ?1 AND transition_id IS NULL";
+
+/// Up to ?2 members of digest window ?1.
+const DIGEST_MEMBERS: &str = "
     DELETE FROM deliveries WHERE rowid IN (SELECT rowid FROM deliveries
-        WHERE digest_id = ?1 ORDER BY transition_id IS NULL LIMIT ?2)";
+        WHERE digest_id = ?1 LIMIT ?2)";
 
 const AUDIT_LOG: &str = "
     DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log
@@ -129,16 +141,8 @@ const RULE_CHILDREN: [&str; 5] = [
          WHERE tenant_id = ?1 AND rule_id = ?2 LIMIT ?3)",
 ];
 
-/// Up to ?2 delivery rows of alert ?1.
-const ALERT_DELIVERIES: &str = "
-    DELETE FROM deliveries WHERE rowid IN (SELECT rowid FROM deliveries
-        WHERE alert_id = ?1 LIMIT ?2)";
-
-/// Up to ?2 transitions of alert ?1, oldest first, with their seqs.
-const ALERT_TRANSITIONS: &str = "
-    DELETE FROM alert_transitions WHERE rowid IN (SELECT rowid FROM alert_transitions
-        WHERE alert_id = ?1 ORDER BY n LIMIT ?2)
-    RETURNING seq";
+/// The transitions of alert ?1, with their seqs.
+const ALERT_TRANSITIONS: &str = "DELETE FROM alert_transitions WHERE alert_id = ?1 RETURNING seq";
 
 /// Tombstones of destinations deleted before ?2 that no delivery row, digest window or system
 /// notice names any more.
@@ -287,80 +291,59 @@ fn instance_rows(
 struct Stream {
     tenant: TenantId,
     topic: StreamTopic,
-    /// Selects rowid, seq, time and kept after ?2 for tenant ?1, at most ?3, in `seq` order.
+    /// Selects rowid, seq, time, kept and the row's rows with its children after ?2 for tenant
+    /// ?1, at most ?3, in `seq` order.
     page: &'static str,
-    /// Deletes the row at a rowid and `seq`, at most a budget of rows of it and its children.
-    remove: fn(&Transaction<'_>, i64, i64, u32) -> rusqlite::Result<Removal>,
+    /// Deletes the row at a rowid and `seq` with its children.
+    remove: fn(&Transaction<'_>, i64, i64) -> rusqlite::Result<Removed>,
 }
 
-/// What a batch removed of one stream row: the rows deleted, the highest `seq` among them, and
-/// whether the row itself went or the rest of it waits for the next batch.
-struct Removal {
+/// What removing one stream row deleted: its rows with its children, and the highest `seq`
+/// among them.
+struct Removed {
     rows: u32,
     highest: Option<i64>,
-    whole: bool,
 }
 
 /// An event has no children.
-fn remove_event(
-    tx: &Transaction<'_>,
-    rowid: i64,
-    seq: i64,
-    _budget: u32,
-) -> rusqlite::Result<Removal> {
-    tx.prepare_cached("DELETE FROM events WHERE rowid = ?1")?
+fn remove_event(tx: &Transaction<'_>, rowid: i64, seq: i64) -> rusqlite::Result<Removed> {
+    let rows = tx
+        .prepare_cached("DELETE FROM events WHERE rowid = ?1")?
         .execute([rowid])?;
-    Ok(Removal {
-        rows: 1,
+    Ok(Removed {
+        rows: count(rows),
         highest: Some(seq),
-        whole: true,
     })
 }
 
-/// An alert's delivery rows go first, then its transitions oldest first, then the alert, each
-/// within the budget. The page still finds a part-deleted alert, by its creation time once its
-/// latest transition went.
-fn remove_alert(
-    tx: &Transaction<'_>,
-    rowid: i64,
-    _seq: i64,
-    budget: u32,
-) -> rusqlite::Result<Removal> {
+/// An alert goes with its delivery rows and transitions, all in one batch.
+fn remove_alert(tx: &Transaction<'_>, rowid: i64, _seq: i64) -> rusqlite::Result<Removed> {
     let id: Vec<u8> = tx
         .prepare_cached("SELECT id FROM alerts WHERE rowid = ?1")?
         .query_row([rowid], |row| row.get(0))?;
-    let mut rows = count(
-        tx.prepare_cached(ALERT_DELIVERIES)?
-            .execute(params![id, budget])?,
-    );
-    let mut highest = None;
-    if rows < budget {
-        let seqs = tx
-            .prepare_cached(ALERT_TRANSITIONS)?
-            .query_map(params![id, budget - rows], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows = rows.saturating_add(count(seqs.len()));
-        highest = seqs.into_iter().max();
-    }
-    if rows >= budget {
-        return Ok(Removal {
-            rows,
-            highest,
-            whole: false,
-        });
-    }
-    tx.prepare_cached("DELETE FROM alerts WHERE rowid = ?1")?
+    let deliveries = tx
+        .prepare_cached("DELETE FROM deliveries WHERE alert_id = ?1")?
+        .execute([&id])?;
+    let seqs = tx
+        .prepare_cached(ALERT_TRANSITIONS)?
+        .query_map([&id], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let alert = tx
+        .prepare_cached("DELETE FROM alerts WHERE rowid = ?1")?
         .execute([rowid])?;
-    Ok(Removal {
-        rows: rows.saturating_add(1),
-        highest,
-        whole: true,
+    let rows = count(deliveries)
+        .saturating_add(count(seqs.len()))
+        .saturating_add(count(alert));
+    Ok(Removed {
+        rows,
+        highest: seqs.into_iter().max(),
     })
 }
 
-/// One page of a stream: removes its rows older than the batch's `before` that are not kept,
-/// up to the first row that is young enough or the batch's limit of rows deleted, and moves the
-/// stream's mark to the highest `seq` removed. The cursor is the last row passed whole.
+/// One page of a stream: removes its rows older than the batch's `before` that are not kept, up
+/// to the first row that is young enough or does not fit in what is left of the batch's limit,
+/// and moves the stream's mark to the highest `seq` removed. A row larger than the whole limit
+/// is removed alone. The cursor is the last row passed.
 fn prune_stream(
     tx: &Transaction<'_>,
     stream: &Stream,
@@ -381,6 +364,7 @@ fn prune_stream(
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, bool>(3)?,
+                    row.get::<_, u32>(4)?,
                 ))
             },
         )?
@@ -389,20 +373,17 @@ fn prune_stream(
     let mut removed = 0_u32;
     let mut last = batch.from;
     let mut highest = None;
-    for &(rowid, seq, at, kept) in &page {
+    for &(rowid, seq, at, kept, rows) in &page {
         if at >= batch.before.as_millis() {
             return finish(tx, stream, highest, removed, None);
         }
         if !kept {
-            if removed >= limit {
+            if removed > 0 && removed.saturating_add(rows) > limit {
                 return finish(tx, stream, highest, removed, Some(last));
             }
-            let removal = (stream.remove)(tx, rowid, seq, limit - removed)?;
+            let removal = (stream.remove)(tx, rowid, seq)?;
             removed = removed.saturating_add(removal.rows);
             highest = highest.max(removal.highest);
-            if !removal.whole {
-                return finish(tx, stream, highest, removed, Some(last));
-            }
         }
         last = PruneCursor::from_raw(seq);
     }
@@ -434,8 +415,9 @@ fn finish(
     Ok(Pruned { removed, next })
 }
 
-/// Removes digest windows, each with its member rows and then its delivery row, until the batch
-/// has removed its limit of rows; a window with more rows than that goes over several batches.
+/// Removes digest windows, each with its delivery row, then its members, then itself, until the
+/// batch has removed its limit of rows; a window with more rows than that goes over several
+/// batches, its delivery row in the first so nothing sends it part-deleted.
 fn prune_digests(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -448,12 +430,17 @@ fn prune_digests(
             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut rows = tx.prepare_cached(DIGEST_ROWS)?;
+    let mut delivery = tx.prepare_cached(DIGEST_DELIVERY)?;
+    let mut members = tx.prepare_cached(DIGEST_MEMBERS)?;
     let mut window = tx.prepare_cached("DELETE FROM digests WHERE rowid = ?1")?;
     let mut removed = 0_u32;
     for (rowid, id) in &windows {
+        removed = removed.saturating_add(count(delivery.execute([id])?));
+        if removed >= limit.get() {
+            return Ok(deleted(removed, limit));
+        }
         let budget = limit.get() - removed;
-        removed = removed.saturating_add(count(rows.execute(params![id, budget])?));
+        removed = removed.saturating_add(count(members.execute(params![id, budget])?));
         if removed >= limit.get() {
             return Ok(deleted(removed, limit));
         }

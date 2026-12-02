@@ -158,8 +158,9 @@ pub fn add_rule_counters(
 /// Milliseconds in a UTC day.
 const DAY_MILLIS: i64 = 86_400_000;
 
-/// State groups one prune job deletes at most, so the writer is never held long.
-const PRUNE_BATCH: u32 = 1_000;
+/// State groups one prune job deletes at most, so the writer is never held long: the pruner's
+/// batch.
+const PRUNE_BATCH: u32 = polyzing_store::retention::PRUNE_BATCH.get();
 
 /// The UTC day of `at`, in days since the Unix epoch.
 const fn day_of(at: UtcMillis) -> i64 {

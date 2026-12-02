@@ -1,7 +1,8 @@
 //! The pruner (A §10.4): every [`PRUNE_EVERY`] it removes the rows past their retention period,
-//! in batches of at most [`PRUNE_BATCH`] rows, each batch one writer job on the facts lane. The
-//! next batch is queued only after the previous one committed, so a large prune never holds the
-//! writer longer than one batch and every other job runs between batches.
+//! in batches of at most [`PRUNE_BATCH`] rows (an alert larger than that goes whole in a batch of
+//! its own), each batch one writer job on the facts lane. The next batch is queued only after the
+//! previous one committed, so a large prune never holds the writer longer than one batch and
+//! every other job runs between batches.
 //!
 //! What is kept, and why:
 //! - Rows an open alert or a pending delivery references are never pruned (A §10.4). An alert
@@ -9,8 +10,8 @@
 //!   it), a latched flood trip not acknowledged yet (the flood guard holds its destination until
 //!   then), and an open, unacknowledged alert of the built-in system rule (its banner stays until
 //!   acknowledged). An alert with a delivery that may still be sent (pending, leased, retrying,
-//!   or digested into a window not yet sent) is kept too, and so is an event a kept alert's
-//!   transition reflects. An open detector signal also keeps its firing delivery rows, digested
+//!   or digested into a window not yet sent or whose delivery a replay can send again) is kept
+//!   too, and so is an event a kept alert's transition reflects. An open detector signal also keeps its firing delivery rows, digested
 //!   or not, past the deliveries period: its clear goes to the destinations they name (A §7.2).
 //! - Pruning an alert removes its transitions and delivery rows with it, so the alerts period
 //!   bounds the delivery history: a deliveries period longer than the alerts period is refused
@@ -147,8 +148,10 @@ impl PruneCursor {
 }
 
 /// One batch: at most `limit` rows of `target` older than `before`, from `from`. The limit counts
-/// every row deleted, children included, so a row with more children than the limit goes over
-/// several batches.
+/// every row deleted, children included. An alert is never split: a batch takes one only when
+/// all its rows fit, and one larger than the whole limit goes alone, its size bounded by its
+/// revisions times its destinations. A digest window or a deleted rule larger than the limit
+/// goes over several batches, a window's delivery row first so nothing sends it part-deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PruneBatch {
     /// What to prune.
@@ -218,7 +221,8 @@ pub fn plan(
 }
 
 /// Runs one pass at `now`: every target of [`plan`] over every tenant, batch after batch of at
-/// most `limit` rows, then the expired rule state. Returns the rows removed.
+/// most `limit` rows, then the expired rule state in batches of at most [`PRUNE_BATCH`] rows.
+/// Returns the rows removed.
 ///
 /// # Errors
 ///
