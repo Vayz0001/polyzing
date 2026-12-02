@@ -424,6 +424,8 @@ pub(crate) struct Book {
     pub(crate) revisions: BTreeMap<FactKey, u16>,
     /// The legs whose fills reached the ledger.
     pub(crate) ledger_legs: BTreeSet<FactKey>,
+    /// Release batches the ledger got out of block and log index order.
+    pub(crate) unordered: Vec<Vec<(u64, u64)>>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -628,6 +630,16 @@ impl WalletLedger for Positions {
     }
 
     fn released(&mut self, released: &[Release]) -> Vec<Envelope> {
+        let order: Vec<(u64, u64)> = released
+            .iter()
+            .filter_map(|release| match release {
+                Release::Log(log) => Some((log.log.block.get(), u64::from(log.log.key.log_index))),
+                Release::Removed(_) | Release::Lapsed(_) | Release::GaveUp(_) => None,
+            })
+            .collect();
+        if !order.is_sorted() {
+            lock(&self.book).unordered.push(order);
+        }
         for release in released {
             match release {
                 Release::Log(log) => self.add(&log.log),

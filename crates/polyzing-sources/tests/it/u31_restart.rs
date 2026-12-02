@@ -6,6 +6,8 @@
 //! position rows is U33's gate.
 #![cfg(test)]
 
+use std::collections::BTreeMap;
+
 use polyzing_core::clock::Clock as _;
 use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::SourcePart;
@@ -143,6 +145,72 @@ async fn a_recorded_fill_only_another_provider_returns_is_confirmed_and_reaches_
     assert_eq!(rig.stats().sweep_missing_total, 0);
     assert_eq!(rig.retractions(&fill.leg()), 0);
     assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+}
+
+#[tokio::test]
+async fn overlapping_wallet_recovery_is_ordered_counts_each_transfer_once_and_is_exact() {
+    // 110 wallets make two chunks: the first and the last are in different ones, so a transfer
+    // between them matches two transfer subscriptions.
+    let wallets: Vec<_> = (1..=110).map(wallet).collect();
+    let (a, b) = (wallets[0], wallets[109]);
+    let outside = wallet(200);
+    let mut rig = Rig::new(following(&wallets)).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+
+    // 500 blocks while down: transfers between the two below the sequencer's 400-block floor at
+    // the restart, then fills and transfers interleaved in the range only the sweep delivers
+    // (below the restart backfill's 200 blocks) and in the backfill's own range.
+    let mut expected: BTreeMap<_, i64> = BTreeMap::new();
+    let mut tx = 800;
+    let blocks: Vec<Vec<Spec>> = (1..=500_u64)
+        .map(|offset| {
+            tx += 3;
+            let amount = 1_000 + offset;
+            let signed = i64::try_from(amount).unwrap();
+            match offset {
+                1 => {
+                    *expected.entry(a).or_default() += 1_000_000;
+                    vec![Spec::transfer(tx, outside, a, 14, 1_000_000)]
+                }
+                1..=40 if offset.is_multiple_of(4) => {
+                    *expected.entry(a).or_default() -= signed;
+                    *expected.entry(b).or_default() += signed;
+                    vec![Spec::transfer(tx, a, b, 14, amount)]
+                }
+                150 | 170 | 400 | 420 => {
+                    *expected.entry(a).or_default() += signed;
+                    vec![
+                        Spec::transfer(tx, outside, a, 14, amount),
+                        Spec::fill(tx + 1, a, Some(outside), 14, 2_000_000),
+                    ]
+                }
+                160 | 410 => vec![Spec::fill(tx + 1, a, Some(outside), 14, 2_000_000)],
+                _ => Vec::new(),
+            }
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    rig.start_live().await;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    for (holder, size_of) in &expected {
+        assert_eq!(size(&rig, *holder, 14), *size_of, "exact for {holder:?}");
+    }
+    assert!(
+        rig.book().unordered.is_empty(),
+        "{:?}",
+        rig.book().unordered
+    );
+    assert!(
+        rig.book().after_final.is_empty(),
+        "{:?}",
+        rig.book().after_final
+    );
 }
 
 #[tokio::test]

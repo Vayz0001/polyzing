@@ -66,7 +66,7 @@ use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
 use crate::chain::rpc::{BlockTag, LogFilter};
 use crate::chain::sequencer::{
-    Fetched, LogState, Refetch, Release, SequencedLog, Sequencer, Stream, Subscription,
+    Fetched, LogKey, LogState, Refetch, Release, SequencedLog, Sequencer, Stream, Subscription,
 };
 use crate::chain::subscriptions::{
     Carried, ChainParts, Filters, REFUSED_RETRY, SilenceWatch, UnseenWatch, WalletChunks,
@@ -87,6 +87,9 @@ pub const LIVE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a failed probe of the head waits before it is tried again.
 pub const PROBE_RETRY: Duration = Duration::from_secs(5);
+
+/// Fetched logs by block, each with the subscription it goes in under.
+type FetchedBlocks = BTreeMap<(BlockNumber, BlockHash), Vec<(Subscription, DecodedLog)>>;
 
 const TRADES: Subscription = Subscription {
     stream: Stream::Trades,
@@ -399,8 +402,9 @@ struct Chain<S> {
     sweep: SweepPhase,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
-    /// Late logs up to this block were handed on once already.
-    late_through: Option<BlockNumber>,
+    /// Late logs handed on already, by key with their block, until finality passes it: a log
+    /// two subscriptions matched, or a range swept again, is handed on once.
+    late_handed: HashMap<LogKey, BlockNumber>,
     silence: SilenceWatch,
     unseen: UnseenWatch,
     stalled: BTreeSet<Wallet>,
@@ -466,7 +470,7 @@ where
             last_trade_log_at: None,
             sweep: SweepPhase::Idle { next_at: now },
             final_through: None,
-            late_through: None,
+            late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
             stalled: BTreeSet::new(),
@@ -659,7 +663,7 @@ where
         self.pending.clear();
         self.sweep = SweepPhase::Idle { next_at: now };
         self.final_through = None;
-        self.late_through = None;
+        self.late_handed.clear();
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
     }
@@ -1087,9 +1091,8 @@ where
             Ok((provider, logs)) => {
                 let cursor = self.cursor.map(|cursor| cursor.number);
                 let mut keys = HashSet::new();
+                let mut blocks = FetchedBlocks::new();
                 for (subscription, raws) in logs {
-                    let mut blocks: BTreeMap<(BlockNumber, BlockHash), Vec<DecodedLog>> =
-                        BTreeMap::new();
                     for log in raws.iter().filter_map(|raw| self.decoder.decode(raw).ok()) {
                         let swept = cursor.is_some_and(|cursor| log.block <= cursor);
                         if log.removed || swept || !self.coverage.covers(&log) {
@@ -1099,17 +1102,13 @@ where
                             blocks
                                 .entry((log.block, log.key.block_hash))
                                 .or_default()
-                                .push(log);
+                                .push((subscription, log));
                         }
                     }
-                    for ((_, hash), logs) in blocks {
-                        // A log the sequencer finds late is below its floor, in a block the
-                        // sweep delivers in order.
-                        let _fetched =
-                            self.sequencer
-                                .on_fetched(&provider, subscription, hash, logs);
-                    }
                 }
+                // A log the sequencer finds late is below its floor, in a block the sweep
+                // delivers once final.
+                let _fetched = self.deliver_blocks(&provider, blocks);
                 self.resume(&backfill.wallets);
             }
             Err(error) => {
@@ -1448,22 +1447,20 @@ where
         }
         let evidence = Evidence::of(kept.iter().map(|(_, log)| log));
         let mut resolutions = Vec::new();
-        let mut blocks: BTreeMap<(Carried, BlockNumber, BlockHash), Vec<DecodedLog>> =
+        let mut blocks: BTreeMap<(BlockNumber, BlockHash), Vec<(Carried, DecodedLog)>> =
             BTreeMap::new();
         for (carried, log) in kept {
             if carried.subscription().is_none() {
                 resolutions.push(log);
             } else {
                 blocks
-                    .entry((carried, log.block, log.key.block_hash))
+                    .entry((log.block, log.key.block_hash))
                     .or_default()
-                    .push(log);
+                    .push((carried, log));
             }
         }
         self.final_through = Some(swept.to.number);
-        let delivered = self
-            .deliver_swept(&swept.provider, swept.to.number, blocks)
-            .await;
+        let delivered = self.deliver_swept(&swept.provider, blocks).await;
         self.final_through = None;
         delivered?;
         let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
@@ -1516,34 +1513,37 @@ where
     async fn deliver_swept(
         &mut self,
         provider: &ProviderName,
-        to: BlockNumber,
-        blocks: BTreeMap<(Carried, BlockNumber, BlockHash), Vec<DecodedLog>>,
+        blocks: BTreeMap<(BlockNumber, BlockHash), Vec<(Carried, DecodedLog)>>,
     ) -> Result<(), ChainError> {
-        let mut unseen = BTreeSet::new();
-        let mut late = Vec::new();
-        for ((carried, block, hash), logs) in blocks {
-            let Some(subscription) = carried.subscription() else {
-                continue;
-            };
-            let live_from = self.live_from.get(&carried).copied().flatten();
-            for log in &logs {
-                match self.sequencer.state(&log.key) {
-                    Some(LogState::Removed) => {
-                        let _arrival = self.sequencer.on_log(provider, subscription, log.clone());
-                    }
-                    None if live_from.is_some_and(|from| block >= from) => {
-                        unseen.insert(carried);
-                    }
-                    Some(_) | None => {}
+        let mut missed: Vec<(Carried, LogKey)> = Vec::new();
+        let mut fetched: FetchedBlocks = BTreeMap::new();
+        for ((block, hash), logs) in blocks {
+            for (carried, log) in logs {
+                let Some(subscription) = carried.subscription() else {
+                    continue;
+                };
+                let live_from = self.live_from.get(&carried).copied().flatten();
+                if self.sequencer.state(&log.key).is_none()
+                    && live_from.is_some_and(|from| block >= from)
+                {
+                    missed.push((carried, log.key));
                 }
+                fetched
+                    .entry((block, hash))
+                    .or_default()
+                    .push((subscription, log));
             }
-            let fetched = self
-                .sequencer
-                .on_fetched(provider, subscription, hash, logs);
-            late.extend(fetched.late);
         }
+        let late = self.deliver_blocks(provider, fetched).late;
+        // A log the sequencer had forgotten was not missed live: its block is past its floor.
+        let forgotten: HashSet<LogKey> = late.iter().map(|log| log.key).collect();
+        let unseen: BTreeSet<Carried> = missed
+            .into_iter()
+            .filter(|(_, key)| !forgotten.contains(key))
+            .map(|(carried, _)| carried)
+            .collect();
         self.release().await?;
-        self.apply_late(late, provider, to).await?;
+        self.apply_late(late, provider).await?;
         if !unseen.is_empty() {
             self.counters.sweep_found_unseen_total =
                 self.counters.sweep_found_unseen_total.saturating_add(1);
@@ -1562,21 +1562,23 @@ where
         Ok(())
     }
 
-    /// Hands on final logs the sequencer had forgotten, each once: their legs as delayed final
-    /// facts, their transfers to the ledger.
+    /// Hands on final logs the sequencer had forgotten, each once by key whichever subscriptions
+    /// matched it or however often its range is swept: their legs as delayed final facts, their
+    /// transfers to the ledger, in block and log index order.
     async fn apply_late(
         &mut self,
         mut late: Vec<DecodedLog>,
         provider: &ProviderName,
-        to: BlockNumber,
     ) -> Result<(), ChainError> {
-        let floor = self.late_through;
-        late.retain(|log| !log.removed && floor.is_none_or(|floor| log.block > floor));
-        self.late_through = Some(floor.map_or(to, |floor| floor.max(to)));
+        late.retain(|log| !log.removed && !self.late_handed.contains_key(&log.key));
+        late.sort_by_key(|log| (log.block, log.key.log_index));
+        late.dedup_by_key(|log| log.key);
         if late.is_empty() {
             return Ok(());
         }
-        late.sort_by_key(|log| (log.block, log.key.log_index));
+        for log in &late {
+            self.late_handed.insert(log.key, log.block);
+        }
         let fills: Vec<Release> = late
             .iter()
             .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
@@ -1822,10 +1824,7 @@ where
     ) -> Result<(), ChainError> {
         let cursor = self.cursor.map(|cursor| cursor.number);
         let mut keys = HashSet::new();
-        let mut blocks: BTreeMap<
-            (BlockNumber, BlockHash, Subscription),
-            (ProviderName, Vec<DecodedLog>),
-        > = BTreeMap::new();
+        let mut blocks: BTreeMap<ProviderName, FetchedBlocks> = BTreeMap::new();
         for (provider, subscription, log) in refetched {
             let behind = cursor.is_some_and(|cursor| log.block <= cursor);
             if log.removed
@@ -1837,21 +1836,44 @@ where
                 continue;
             }
             blocks
-                .entry((log.block, log.key.block_hash, subscription))
-                .or_insert_with(|| (provider, Vec::new()))
-                .1
-                .push(log);
+                .entry(provider)
+                .or_default()
+                .entry((log.block, log.key.block_hash))
+                .or_default()
+                .push((subscription, log));
         }
         if blocks.is_empty() {
             return Ok(());
         }
         let mut late = Vec::new();
-        for ((_, hash, subscription), (provider, logs)) in blocks {
-            late.extend(self.fetched_block(&provider, subscription, hash, logs).late);
+        for (provider, blocks) in blocks {
+            late.extend(self.deliver_blocks(&provider, blocks).late);
         }
         self.release().await?;
-        self.apply_late(late, &round.provider, round.to.number)
-            .await
+        self.apply_late(late, &round.provider).await
+    }
+
+    /// Hands fetched logs to the sequencer block by block and, within a block, in log index
+    /// order across subscriptions, so a wallet's fills and transfers go in as they happened:
+    /// the sequencer releases what is ready as it arrives.
+    fn deliver_blocks(&mut self, provider: &ProviderName, blocks: FetchedBlocks) -> Fetched {
+        let mut all = Fetched::default();
+        for ((_, hash), mut logs) in blocks {
+            logs.sort_by_key(|(_, log)| log.key.log_index);
+            let mut runs: Vec<(Subscription, Vec<DecodedLog>)> = Vec::new();
+            for (subscription, log) in logs {
+                match runs.last_mut() {
+                    Some((last, run)) if *last == subscription => run.push(log),
+                    _ => runs.push((subscription, vec![log])),
+                }
+            }
+            for (subscription, run) in runs {
+                let fetched = self.fetched_block(provider, subscription, hash, run);
+                all.new = all.new.saturating_add(fetched.new);
+                all.late.extend(fetched.late);
+            }
+        }
+        all
     }
 
     /// Hands one block's fetched logs of `subscription` to the sequencer; one it holds as
@@ -1933,6 +1955,7 @@ where
         self.sequencer.prune_through(through);
         self.legs.prune_through(through);
         self.bases.retain(|_, (block, _)| *block > through);
+        self.late_handed.retain(|_, block| *block > through);
         self.pending.prune_through(through);
         let caught_up = through == round.to.number && round.to.number < round.finalized;
         self.sweep = SweepPhase::Idle {
