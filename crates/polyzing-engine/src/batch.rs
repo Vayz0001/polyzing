@@ -14,6 +14,11 @@
 //! batch that would hold more, counting committed groups and the ones it fires, removes the least
 //! recently fired, as rule-state writes in the same commit, and drops them from memory once it
 //! commits.
+//!
+//! A chain finality step (`FactsItem::Finality`) or a source cursor advance (`FactsItem::Cursor`)
+//! is not evaluated: the batch that takes it commits it after its other writes, in lane order, so
+//! it lands in the commit of the facts sent before it, or a later one, never an earlier one
+//! (A §6.7).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -163,6 +168,10 @@ pub(crate) struct Core<S> {
     /// What corrections read of each rule version seen: its trigger kind, labels and routes.
     pub(crate) versions: VersionCache,
     scratch: Scratch,
+    /// Writes taken from the facts lane for the next batch, in lane order: finality steps and
+    /// source cursor advances. They commit at its end, after every fact sent before them, which
+    /// the batch or an earlier one holds (A §6.7).
+    lane_writes: Vec<BatchItem>,
 }
 
 impl<S: EngineStore> Core<S> {
@@ -192,6 +201,7 @@ impl<S: EngineStore> Core<S> {
             delivered: HashMap::new(),
             versions: VersionCache::default(),
             scratch: Scratch::new(),
+            lane_writes: Vec::new(),
         };
         let tenants = core.store.tenants().await.map_err(EngineError::Failed)?;
         let mut dropped = Vec::new();
@@ -319,18 +329,30 @@ impl<S: EngineStore> Core<S> {
                 items.push(Item::Fact(Box::new(edge_envelope(edge, self.clock.now()))))
             }
             Taken::Fact(item) => match *item {
-                FactsItem::Fact(envelope) => items.push(Item::Fact(Box::new(envelope))),
+                FactsItem::Fact(envelope) => items.push(Item::Fact(envelope)),
+                FactsItem::Finality(commit) => self.lane_writes.push(BatchItem::FinalityCommit {
+                    through_block: commit.through_block,
+                    positions: commit.positions.into(),
+                }),
+                FactsItem::Cursor(cursor) => self.lane_writes.push(BatchItem::SourceCursor(cursor)),
             },
         }
     }
 
-    /// Plans and commits `items` as one batch, rebuilding it after a conflict, and answers its
-    /// requests after COMMIT.
+    /// The finality steps and cursor advances held for the next batch.
+    pub(crate) fn lane_writes(&self) -> usize {
+        self.lane_writes.len()
+    }
+
+    /// Plans and commits `items` as one batch, with the lane writes taken since the last one at
+    /// its end, rebuilding it after a conflict, and answers its requests after COMMIT. A batch of
+    /// lane writes alone commits too.
     pub(crate) async fn run_batch(&mut self, items: Vec<Item>) -> Result<(), EngineError> {
         let mut items: Vec<(usize, Item)> = items.into_iter().enumerate().collect();
+        let lane_writes = std::mem::take(&mut self.lane_writes);
         let mut excluded = HashSet::new();
         let mut failures = 0;
-        while !items.is_empty() {
+        while !items.is_empty() || !lane_writes.is_empty() {
             let now = self.clock.now();
             let lookups = match Lookups::load(&*self.store, &items, &self.signals, now).await {
                 Ok(lookups) => lookups,
@@ -345,7 +367,7 @@ impl<S: EngineStore> Core<S> {
                     continue;
                 }
             };
-            let plan = self.plan(&items, lookups, &excluded, now);
+            let plan = self.plan(&items, lookups, &excluded, &lane_writes, now);
             let lane = if items.iter().any(|(_, item)| item.is_control()) {
                 BatchLane::Control
             } else {
@@ -413,12 +435,13 @@ impl<S: EngineStore> Core<S> {
         self.clock.sleep(wait).await;
     }
 
-    /// Plans every item of the batch on a fresh overlay.
+    /// Plans every item of the batch on a fresh overlay, then the batch's lane writes.
     fn plan(
         &mut self,
         items: &[(usize, Item)],
         lookups: Lookups,
         excluded: &HashSet<Origin>,
+        lane_writes: &[BatchItem],
         now: UtcMillis,
     ) -> Plan {
         // A block time ahead of the clock is clock skew or a bad fact; counting it would age
@@ -464,6 +487,7 @@ impl<S: EngineStore> Core<S> {
             published: HashSet::new(),
             trips: Vec::new(),
             delivered,
+            lane_writes,
         };
         let outcomes = items
             .iter()
@@ -622,6 +646,8 @@ pub(crate) struct Planner<'a> {
     published: HashSet<(FactKey, u16)>,
     pub(crate) trips: Vec<(TenantId, FloodTripped)>,
     delivered: HashMap<TenantId, u32>,
+    /// The finality steps and source cursors the batch commits after everything else.
+    lane_writes: &'a [BatchItem],
 }
 
 /// Which counter of a rule to add to.
@@ -1284,6 +1310,9 @@ impl<'a> Planner<'a> {
                 Err(error) => error!(%error, "a usage increment was refused"),
             }
         }
+        for write in self.lane_writes {
+            self.push(write.clone());
+        }
         Plan {
             items: self.items,
             origins: self.origins,
@@ -1452,7 +1481,184 @@ fn after_latest_trips(
 
 #[cfg(test)]
 mod tests {
+    use polyzing_core::entitlements::ConfigEntitlements;
+    use polyzing_core::event::kinds::MarketStageKind;
+    use polyzing_core::ids::{
+        BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, Wallet,
+    };
+    use polyzing_core::money::{Shares, Usdc};
+    use polyzing_core::seams::{
+        ChainBlock, FinalityCommit, FinalizedPosition, GammaOrder, PositionState, SourceCursor,
+        TradeFeed,
+    };
+    use polyzing_store_sqlite::store::SqliteStore;
+    use polyzing_testkit::clock::ManualClock;
+    use polyzing_testkit::tempdir::TempDir;
+
     use super::*;
+    use crate::engine::Taken;
+
+    /// An engine core on a fresh store with no tenant, and the receiver that keeps its interest
+    /// watch open.
+    async fn core(dir: &TempDir) -> (Core<SqliteStore>, watch::Receiver<Arc<SourceInterest>>) {
+        let clock = ManualClock::new(at(1_764_504_000));
+        let path = dir.path().join("polyzing.db");
+        let store = SqliteStore::open(&path, Arc::new(clock.clone()))
+            .await
+            .unwrap();
+        let (interest, watched) = watch::channel(Arc::new(SourceInterest::default()));
+        let entitlements = Arc::new(ConfigEntitlements::default());
+        let core = Core::start(store, Arc::new(clock), entitlements, interest)
+            .await
+            .unwrap();
+        (core, watched)
+    }
+
+    /// A finality step through `block` that finalizes one position of 12 shares.
+    fn finality(block: u64) -> FinalityCommit {
+        let wallet: Wallet = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        FinalityCommit {
+            through_block: ChainBlock {
+                number: BlockNumber::new(block),
+                hash: BlockHash::from_bytes([7; 32]),
+                time: at(1_764_503_990),
+            },
+            positions: vec![FinalizedPosition {
+                wallet,
+                token: TokenId::from_be_bytes([9; 32]),
+                protocol: ProtocolVersion::CtfV1,
+                size: Shares::from_micros(12_000_000).unwrap(),
+                cost_basis: Usdc::from_micros(6_000_000).unwrap(),
+                baseline_block: BlockNumber::new(block - 5),
+                applied_through: BlockNumber::new(block),
+                state: PositionState::Known,
+            }],
+        }
+    }
+
+    fn committed(step: &FinalityCommit) -> BatchItem {
+        BatchItem::FinalityCommit {
+            through_block: step.through_block,
+            positions: step.positions.clone().into(),
+        }
+    }
+
+    /// Plans `items` with `writes` on fresh lookups, as one attempt of `run_batch` does.
+    async fn planned(core: &mut Core<SqliteStore>, items: Vec<Item>, writes: &[BatchItem]) -> Plan {
+        let items: Vec<(usize, Item)> = items.into_iter().enumerate().collect();
+        let now = core.clock.now();
+        let lookups = Lookups::load(&*core.store, &items, &core.signals, now)
+            .await
+            .unwrap();
+        core.plan(&items, lookups, &HashSet::new(), writes, now)
+    }
+
+    #[tokio::test]
+    async fn a_finality_step_commits_last_after_the_facts_sent_before_it() {
+        let dir = TempDir::new().unwrap();
+        let (mut core, _interest) = core(&dir).await;
+        let fact = example_envelope(TriggerKind::Trade).unwrap();
+        let mut items = Vec::new();
+        for item in [
+            FactsItem::Fact(Box::new(fact.clone())),
+            FactsItem::Finality(finality(10)),
+        ] {
+            core.take(Taken::Fact(Box::new(item)), &mut items).await;
+        }
+        // The step is held for the batch, never evaluated as a fact.
+        assert_eq!(items.len(), 1);
+        assert_eq!(core.lane_writes, [committed(&finality(10))]);
+        let writes = std::mem::take(&mut core.lane_writes);
+        let plan = planned(&mut core, items, &writes).await;
+        let seen = plan.items.iter().position(
+            |item| matches!(item, BatchItem::SeenFact(write) if write.fact_key == fact.fact_key),
+        );
+        let step = plan.items.iter().position(|item| *item == writes[0]);
+        assert!(seen.is_some(), "{:?}", plan.items);
+        assert_eq!(step, Some(plan.items.len() - 1), "{:?}", plan.items);
+        // No lane item owns it, so a conflict on it is never blamed on the fact.
+        assert_eq!(plan.origins.last(), Some(&None));
+        assert_eq!(plan.origins.len(), plan.items.len());
+    }
+
+    #[tokio::test]
+    async fn finality_steps_without_facts_make_a_batch_of_their_own_in_lane_order() {
+        let dir = TempDir::new().unwrap();
+        let (mut core, _interest) = core(&dir).await;
+        let mut items = Vec::new();
+        for block in [10, 13] {
+            let item = FactsItem::Finality(finality(block));
+            core.take(Taken::Fact(Box::new(item)), &mut items).await;
+        }
+        assert!(items.is_empty());
+        let writes = std::mem::take(&mut core.lane_writes);
+        let plan = planned(&mut core, items, &writes).await;
+        assert_eq!(
+            plan.items,
+            [committed(&finality(10)), committed(&finality(13))]
+        );
+        // And a batch without one carries none.
+        let plan = planned(&mut core, Vec::new(), &[]).await;
+        assert!(plan.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cursor_advances_commit_with_the_facts_they_cover_in_lane_order() {
+        let dir = TempDir::new().unwrap();
+        let (mut core, _interest) = core(&dir).await;
+        let fact = example_envelope(TriggerKind::Trade).unwrap();
+        let condition: ConditionId =
+            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                .parse()
+                .unwrap();
+        let reconciled = SourceCursor::ReconciledThrough {
+            feed: TradeFeed::Taker,
+            through: at(1_764_503_995),
+        };
+        let watermark = SourceCursor::GammaWatermark {
+            order: GammaOrder::CreatedAt,
+            newest: at(1_764_503_999),
+        };
+        let stage = SourceCursor::ResolutionStage {
+            condition,
+            stage: MarketStageKind::Resolved,
+            revision: 0,
+        };
+        let mut items = Vec::new();
+        for item in [
+            FactsItem::Fact(Box::new(fact.clone())),
+            FactsItem::Cursor(reconciled),
+            FactsItem::Finality(finality(10)),
+            FactsItem::Cursor(watermark),
+            FactsItem::Cursor(stage),
+        ] {
+            core.take(Taken::Fact(Box::new(item)), &mut items).await;
+        }
+        // Cursors are held for the batch like finality steps, in the order they were sent.
+        assert_eq!(items.len(), 1);
+        let expected = [
+            BatchItem::SourceCursor(reconciled),
+            committed(&finality(10)),
+            BatchItem::SourceCursor(watermark),
+            BatchItem::SourceCursor(stage),
+        ];
+        assert_eq!(core.lane_writes, expected);
+        let writes = std::mem::take(&mut core.lane_writes);
+        let plan = planned(&mut core, items, &writes).await;
+        // The fact's writes come first and the cursors close the batch, owned by no lane item.
+        let seen = plan.items.iter().position(
+            |item| matches!(item, BatchItem::SeenFact(write) if write.fact_key == fact.fact_key),
+        );
+        assert!(seen.is_some_and(|seen| seen < plan.items.len() - expected.len()));
+        assert_eq!(plan.items[plan.items.len() - expected.len()..], expected);
+        assert!(
+            plan.origins[plan.origins.len() - expected.len()..]
+                .iter()
+                .all(Option::is_none)
+        );
+    }
 
     fn group(text: &str) -> GroupKey {
         text.parse().unwrap()

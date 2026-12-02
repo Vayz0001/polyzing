@@ -22,8 +22,10 @@ use polyzing_core::ids::{
     AlertId, ConfigRevision, DeliveryId, DestinationId, DigestId, EventId, RuleId, RuleVersion,
     SourceId, TenantId, TokenId, TxHash,
 };
-use polyzing_core::ids::{BlockNumber, MuteId, Seq, StateGeneration, Wallet};
-use polyzing_core::money::Usdc;
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, MuteId, ProtocolVersion, Seq, StateGeneration, Wallet,
+};
+use polyzing_core::money::{Shares, Usdc};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::catalog::{TriggerKind, example_envelope};
@@ -31,8 +33,9 @@ use polyzing_core::rules::firing::{FLOOD_LIMIT, Suppression};
 use polyzing_core::rules::interest::SourcePart;
 use polyzing_core::rules::policy::DigestCause;
 use polyzing_core::seams::{
-    Activation, EdgeSink, EngineControl, EngineUnavailable, FactSink, FactsItem, IngestBatch,
-    IngestEvent, IngestSink, Lane, RuleTest, StopTrigger, stop_signal,
+    Activation, ChainBlock, EdgeSink, EngineControl, EngineUnavailable, FactSink, FactsItem,
+    FinalityCommit, FinalizedPosition, IngestBatch, IngestEvent, IngestSink, Lane, PositionState,
+    RuleTest, SourceCursor, StopTrigger, TradeFeed, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_engine::engine::{Engine, EngineDeps, EngineError, EngineHandle, EngineStore};
@@ -317,7 +320,10 @@ impl World {
         let marker = self.system(SystemKind::FeedDegraded, Severity::Info);
         let id = marker.id;
         let mut high_water = self.store.writer().high_water();
-        handle.send(FactsItem::Fact(marker)).await.unwrap();
+        handle
+            .send(FactsItem::Fact(Box::new(marker)))
+            .await
+            .unwrap();
         timeout(PATIENCE, async {
             while self.store.event(self.tenant, id).await.unwrap().is_none() {
                 high_water.changed().await.unwrap();
@@ -542,10 +548,14 @@ async fn a_cooldown_suppressed_fact_replayed_after_the_cooldown_and_a_restart_do
 
     let fired = world.leg(1, 60_000, 0);
     let suppressed = world.leg(2, 70_000, 0);
-    running.handle.send(FactsItem::Fact(fired)).await.unwrap();
     running
         .handle
-        .send(FactsItem::Fact(suppressed.clone()))
+        .send(FactsItem::Fact(Box::new(fired)))
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(suppressed.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -581,7 +591,7 @@ async fn a_cooldown_suppressed_fact_replayed_after_the_cooldown_and_a_restart_do
     let running = world.start();
     running
         .handle
-        .send(FactsItem::Fact(suppressed))
+        .send(FactsItem::Fact(Box::new(suppressed)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -610,7 +620,7 @@ async fn replaying_committed_facts_after_two_hours_of_downtime_creates_nothing()
     for leg in &legs {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -628,7 +638,7 @@ async fn replaying_committed_facts_after_two_hours_of_downtime_creates_nothing()
     for leg in &legs {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -644,7 +654,7 @@ async fn replaying_committed_facts_after_two_hours_of_downtime_creates_nothing()
     for leg in &legs {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -673,17 +683,25 @@ async fn a_late_fill_gives_one_updated_and_consumes_no_frequency_state() {
 
     let leg = world.leg(1, 60_000, 0);
     let key = leg.fact_key.clone();
-    running.handle.send(FactsItem::Fact(leg)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(leg)))
+        .await
+        .unwrap();
     world.flush(&running.handle).await;
     world.clock.advance(Duration::from_secs(10));
     let late = world.leg(1, 75_000, 1);
     running
         .handle
-        .send(FactsItem::Fact(late.clone()))
+        .send(FactsItem::Fact(Box::new(late.clone())))
         .await
         .unwrap();
     // The same revision again changes nothing.
-    running.handle.send(FactsItem::Fact(late)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(late)))
+        .await
+        .unwrap();
     world.flush(&running.handle).await;
 
     let alert = world
@@ -718,10 +736,14 @@ async fn a_revision_below_every_threshold_updates_its_alert_with_matches_false()
     running.activate(world.tenant, revision).await;
     let leg = world.leg(1, 60_000, 0);
     let key = leg.fact_key.clone();
-    running.handle.send(FactsItem::Fact(leg)).await.unwrap();
     running
         .handle
-        .send(FactsItem::Fact(world.leg(1, 40_000, 1)))
+        .send(FactsItem::Fact(Box::new(leg)))
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(world.leg(1, 40_000, 1))))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -754,7 +776,7 @@ async fn a_retracted_fact_seen_again_gives_one_reinstated_transition() {
     let key = leg.fact_key.clone();
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     let mut retraction = world.leg(9, 1, 0);
@@ -764,7 +786,7 @@ async fn a_retracted_fact_seen_again_gives_one_reinstated_transition() {
     };
     running
         .handle
-        .send(FactsItem::Fact(retraction))
+        .send(FactsItem::Fact(Box::new(retraction)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -781,7 +803,7 @@ async fn a_retracted_fact_seen_again_gives_one_reinstated_transition() {
     for _ in 0..2 {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -1319,10 +1341,14 @@ async fn a_destination_disabled_event_creates_a_system_alert_routed_to_the_ops_d
     let (disabled_id, quiet_id) = (disabled.id, quiet.id);
     running
         .handle
-        .send(FactsItem::Fact(disabled))
+        .send(FactsItem::Fact(Box::new(disabled)))
         .await
         .unwrap();
-    running.handle.send(FactsItem::Fact(quiet)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(quiet)))
+        .await
+        .unwrap();
     world.flush(&running.handle).await;
 
     let alert = world
@@ -2030,7 +2056,11 @@ async fn stopping_commits_what_the_lanes_hold_then_refuses_new_work() {
     running.activate(world.tenant, revision).await;
     let leg = world.leg(1, 60_000, 0);
     let key = leg.fact_key.clone();
-    running.handle.send(FactsItem::Fact(leg)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(leg)))
+        .await
+        .unwrap();
     let handle = running.handle.clone();
     running.stop().await;
     assert!(
@@ -2047,11 +2077,152 @@ async fn stopping_commits_what_the_lanes_hold_then_refuses_new_work() {
     );
     assert!(
         handle
-            .send(FactsItem::Fact(world.leg(2, 60_000, 0)))
+            .send(FactsItem::Fact(Box::new(world.leg(2, 60_000, 0))))
             .await
             .is_err()
     );
     assert!(handle.ready().await.is_err());
+}
+
+/// A finality step through `block` that finalizes one position of 12 shares.
+#[cfg(test)]
+fn finality_step(block: u64) -> FinalityCommit {
+    FinalityCommit {
+        through_block: ChainBlock {
+            number: BlockNumber::new(block),
+            hash: BlockHash::from_bytes([7; 32]),
+            time: START,
+        },
+        positions: vec![FinalizedPosition {
+            wallet: "0x1111111111111111111111111111111111111111"
+                .parse()
+                .unwrap(),
+            token: TokenId::from_be_bytes([9; 32]),
+            protocol: ProtocolVersion::CtfV1,
+            size: Shares::from_micros(12_000_000).unwrap(),
+            cost_basis: Usdc::from_micros(6_000_000).unwrap(),
+            baseline_block: BlockNumber::new(block - 5),
+            applied_through: BlockNumber::new(block),
+            state: PositionState::Known,
+        }],
+    }
+}
+
+/// `count` distinct taker-feed cursor advances, in sending order.
+#[cfg(test)]
+fn cursor_advances(count: i64) -> Vec<SourceCursor> {
+    (0..count)
+        .map(|n| SourceCursor::ReconciledThrough {
+            feed: TradeFeed::Taker,
+            through: START.saturating_add(Duration::from_millis(n.unsigned_abs())),
+        })
+        .collect()
+}
+
+/// Runs `engine` on `store` with its stop already asked for, so it takes nothing in its loop and
+/// only the shutdown drain commits what the lanes hold.
+#[cfg(test)]
+async fn run_stopped(world: &World, engine: Engine, store: Faulty) {
+    let (stop, signal) = stop_signal();
+    stop.stop();
+    let deps = EngineDeps {
+        store,
+        clock: Arc::new(world.clock.clone()),
+        entitlements: Arc::new(ConfigEntitlements::default()),
+        stop: signal,
+    };
+    timeout(PATIENCE, engine.run(deps)).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_lone_finality_step_commits_once_with_its_positions() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let running = world.start_on(faulty.clone());
+    let step = finality_step(10);
+    running
+        .handle
+        .send(FactsItem::Finality(step.clone()))
+        .await
+        .unwrap();
+    // No fact goes with it, and it still commits.
+    faulty.called("lane_writes", 1).await;
+    // The next batch, a fact alone, does not carry it again.
+    world.flush(&running.handle).await;
+    let expected = BatchItem::FinalityCommit {
+        through_block: step.through_block,
+        positions: step.positions.into(),
+    };
+    assert_eq!(faulty.lane_writes(), [vec![expected]]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_stop_commits_the_lane_writes_the_lanes_hold_without_a_fact() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let (engine, handle) = Engine::new();
+    let cursors = cursor_advances(3);
+    for cursor in &cursors {
+        handle.send(FactsItem::Cursor(*cursor)).await.unwrap();
+    }
+    run_stopped(&world, engine, faulty.clone()).await;
+    let committed: Vec<BatchItem> = cursors.into_iter().map(BatchItem::SourceCursor).collect();
+    assert_eq!(faulty.lane_writes(), [committed]);
+}
+
+/// Waits until the lane writes committed so far number at least `count`.
+#[cfg(test)]
+async fn lane_writes_committed(faulty: &Faulty, count: usize) {
+    let mut commits = 1;
+    loop {
+        faulty.called("lane_writes", commits).await;
+        if faulty.lane_writes().iter().map(Vec::len).sum::<usize>() >= count {
+            return;
+        }
+        commits += 1;
+    }
+}
+
+#[tokio::test]
+async fn lane_writes_queued_before_a_normal_run_fill_batches_of_at_most_256() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let (engine, handle) = Engine::new();
+    let cursors = cursor_advances(300);
+    for cursor in &cursors {
+        handle.send(FactsItem::Cursor(*cursor)).await.unwrap();
+    }
+    // The loop takes the first cursor, then drains the rest: the one it already holds counts
+    // toward the batch's 256 too.
+    let running = world.run(engine, handle, faulty.clone());
+    lane_writes_committed(&faulty, cursors.len()).await;
+    let commits = faulty.lane_writes();
+    let sizes: Vec<usize> = commits.iter().map(Vec::len).collect();
+    assert!(sizes.iter().all(|size| *size <= 256), "{sizes:?}");
+    let committed: Vec<BatchItem> = commits.into_iter().flatten().collect();
+    let sent: Vec<BatchItem> = cursors.into_iter().map(BatchItem::SourceCursor).collect();
+    assert_eq!(committed, sent);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn more_lane_writes_than_one_batch_takes_commit_in_order_across_batches() {
+    let world = World::new().await;
+    let faulty = world.faulty();
+    let (engine, handle) = Engine::new();
+    // A batch takes at most 256 events (A §6.7), and a lane write counts as one.
+    let cursors = cursor_advances(300);
+    for cursor in &cursors {
+        handle.send(FactsItem::Cursor(*cursor)).await.unwrap();
+    }
+    run_stopped(&world, engine, faulty.clone()).await;
+    let commits = faulty.lane_writes();
+    assert!(commits.len() >= 2, "{} commits", commits.len());
+    assert!(commits.iter().all(|commit| commit.len() <= 256));
+    let committed: Vec<BatchItem> = commits.into_iter().flatten().collect();
+    let sent: Vec<BatchItem> = cursors.into_iter().map(BatchItem::SourceCursor).collect();
+    assert_eq!(committed, sent);
 }
 
 /// What the next commits answer instead of committing, in order.
@@ -2076,6 +2247,10 @@ struct Faults {
     called: tokio::sync::Notify,
     /// The events each commit carried, in commit order, for commits that carried any.
     events_per_commit: Mutex<Vec<usize>>,
+    /// The finality steps and source cursors each commit carried, in commit order, for commits
+    /// that carried any. They are recorded and not written: the chain cursor, position and
+    /// source cursor writes are later units' stubs.
+    lane_writes: Mutex<Vec<Vec<BatchItem>>>,
     /// When set, `open_signal_alerts` waits for it before it reads.
     open_signals: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
@@ -2143,6 +2318,11 @@ impl Faulty {
         self.faults.events_per_commit.lock().unwrap().clone()
     }
 
+    /// The lane writes each commit so far carried, leaving out commits without any.
+    fn lane_writes(&self) -> Vec<Vec<BatchItem>> {
+        self.faults.lane_writes.lock().unwrap().clone()
+    }
+
     /// Holds the next `open_signal_alerts` (the restart clear's read) until the returned gate is
     /// notified.
     fn hold_open_signals(&self) -> Arc<tokio::sync::Notify> {
@@ -2192,7 +2372,19 @@ impl BatchCommitter for Faulty {
         if events > 0 {
             self.faults.events_per_commit.lock().unwrap().push(events);
         }
-        self.inner.commit_batch(batch).await
+        let Batch { items, lane } = batch;
+        let (lane_writes, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
+            matches!(
+                item,
+                BatchItem::FinalityCommit { .. } | BatchItem::SourceCursor(_)
+            )
+        });
+        let committed = self.inner.commit_batch(Batch { items, lane }).await?;
+        if !lane_writes.is_empty() {
+            self.faults.lane_writes.lock().unwrap().push(lane_writes);
+            self.count("lane_writes");
+        }
+        Ok(committed)
     }
 }
 
@@ -2671,11 +2863,11 @@ async fn a_conflict_then_a_full_writer_queue_leave_out_only_the_conflicting_fact
     let mut request = handle.submit(world.batch(vec![event]));
     poll_once(&mut request);
     handle
-        .send(FactsItem::Fact(conflicting.clone()))
+        .send(FactsItem::Fact(Box::new(conflicting.clone())))
         .await
         .unwrap();
     handle
-        .send(FactsItem::Fact(unrelated.clone()))
+        .send(FactsItem::Fact(Box::new(unrelated.clone())))
         .await
         .unwrap();
     let running = world.run(engine, handle.clone(), store);
@@ -2750,7 +2942,7 @@ async fn a_retraction_after_a_pause_still_goes_to_the_firing_destinations() {
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -2768,7 +2960,7 @@ async fn a_retraction_after_a_pause_still_goes_to_the_firing_destinations() {
     let retraction = world.retraction(&leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(retraction))
+        .send(FactsItem::Fact(Box::new(retraction)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -2848,7 +3040,7 @@ async fn a_retraction_meets_mutes_on_the_alerts_own_wallet() {
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -2873,7 +3065,7 @@ async fn a_retraction_meets_mutes_on_the_alerts_own_wallet() {
     let retraction = world.retraction(&leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(retraction))
+        .send(FactsItem::Fact(Box::new(retraction)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -3125,7 +3317,7 @@ async fn a_replayed_older_finality_never_downgrades_an_alert() {
     ] {
         running
             .handle
-            .send(FactsItem::Fact(sighting(finality)))
+            .send(FactsItem::Fact(Box::new(sighting(finality))))
             .await
             .unwrap();
         world.flush(&running.handle).await;
@@ -3339,7 +3531,7 @@ async fn with_every_web_read_connection_busy_a_retraction_still_completes() {
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -3348,7 +3540,7 @@ async fn with_every_web_read_connection_busy_a_retraction_still_completes() {
     let mut high_water = world.store.writer().high_water();
     running
         .handle
-        .send(FactsItem::Fact(world.retraction(&leg.fact_key)))
+        .send(FactsItem::Fact(Box::new(world.retraction(&leg.fact_key))))
         .await
         .unwrap();
     // Read on the writer: every web read connection is held.
@@ -3393,7 +3585,7 @@ async fn a_retraction_after_a_revision_in_the_same_batch_keeps_the_revisions_fac
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -3403,9 +3595,12 @@ async fn a_retraction_after_a_revision_in_the_same_batch_keeps_the_revisions_fac
     let (engine, handle) = Engine::new();
     let revised = world.leg(1, 70_000, 1);
     assert_eq!(revised.fact_key, leg.fact_key);
-    handle.send(FactsItem::Fact(revised)).await.unwrap();
     handle
-        .send(FactsItem::Fact(world.retraction(&leg.fact_key)))
+        .send(FactsItem::Fact(Box::new(revised)))
+        .await
+        .unwrap();
+    handle
+        .send(FactsItem::Fact(Box::new(world.retraction(&leg.fact_key))))
         .await
         .unwrap();
     let store = world.faulty();

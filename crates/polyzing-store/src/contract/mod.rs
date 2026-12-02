@@ -6,8 +6,8 @@
 //! rules, so a failed case is returned as a `ContractFailure`, never a panic; [`Suite`] counts
 //! cases and builds the failures. Every suite covers two-tenant isolation for each read and
 //! list it touches (A §10.6). Frozen by U00b2: the names, `Backend`'s items and the runner
-//! signatures of the milestone 1 suites; U2C adds the runners of `markets`, `chain` and
-//! `positions`, U24 the one of `retention`.
+//! signatures of the milestone 1 suites; U2C added the runners of `markets`, `chain` and
+//! `positions`, U24 adds the one of `retention`.
 
 use std::fmt;
 use std::future::Future;
@@ -27,8 +27,11 @@ pub mod tenancy;
 
 pub use alerts::run_alerts;
 pub use auth::run_auth;
+pub use chain::run_chain;
 pub use events::run_events;
+pub use markets::run_markets;
 pub use outbox::run_outbox;
+pub use positions::run_positions;
 pub use rules::run_rules;
 pub use tenancy::run_tenancy;
 

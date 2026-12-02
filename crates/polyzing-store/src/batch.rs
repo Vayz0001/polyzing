@@ -2,12 +2,15 @@
 //!
 //! The SQLite implementation runs one writer job calling the transaction function of each item's
 //! module in order. Frozen by U00b2: the names, `commit_batch`'s signature, `CommitError::Conflict`
-//! and `BatchItem`'s variants (BUILD-PLAN 0.1). U2C adds `BatchItem::FinalityCommit { through_block,
-//! positions }` for milestone 2.
+//! and `BatchItem`'s variants (BUILD-PLAN 0.1). U2C added
+//! `BatchItem::FinalityCommit { through_block, positions }` and, with owner approval,
+//! `BatchItem::SourceCursor` for milestone 2.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use polyzing_core::ids::Seq;
+use polyzing_core::seams::{ChainBlock, FinalizedPosition, SourceCursor};
 
 use crate::alerts::{AlertFinalityChange, NewAlert, NewTransition};
 use crate::error::StoreError;
@@ -61,6 +64,24 @@ pub enum BatchItem {
     RuleCounters(RuleCountersIncrement),
     /// A usage flow increment.
     Usage(UsageIncrement),
+    /// The chain's finality step (`polyzing_core::seams::FinalityCommit`, A §3.3, §6.7): the
+    /// finalized positions of the swept range, then `chain_cursor` to `through_block`. It comes
+    /// after the facts sent before it, so the cursor never passes a fact that is not durable.
+    /// It never conflicts, and nothing it writes moves back: the cursor stays when
+    /// `through_block` is at or below it, and each position row follows
+    /// `polyzing_core::seams::FinalizedPosition`'s rule on `applied_through`.
+    FinalityCommit {
+        /// The new chain cursor (U31's `chain::write_chain_cursor`).
+        through_block: ChainBlock,
+        /// The finalized rows that changed, at most one per wallet and token (U33's
+        /// `positions::write_finalized`). Shared, so a batch rebuilt after a conflict does not
+        /// copy them again.
+        positions: Arc<[FinalizedPosition]>,
+    },
+    /// A source cursor advance (`polyzing_core::seams::FactsItem::Cursor`), after the facts it
+    /// covers, so the watermark and those facts commit together. Replaces the stored value of its
+    /// key (U30's `markets::write_source_cursor`); never conflicts.
+    SourceCursor(SourceCursor),
 }
 
 /// What a committed batch reports back to the engine.

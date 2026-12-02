@@ -16,10 +16,15 @@
 //!   and none exposes the instance-wide interest, so a tenant never learns what others follow
 //!   (A §6.8, §13).
 //! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
+//! - Durable progress: [`FactsItem::Finality`] carries a [`FinalityCommit`] (the chain cursor as
+//!   a [`ChainBlock`] and the range's [`FinalizedPosition`]s) from the chain task (U31, U33), and
+//!   [`FactsItem::Cursor`] a [`SourceCursor`] advance from any source, through the engine into
+//!   the commit of the facts sent before them, or a later one (A §3.3, §6.7).
 //!
-//! Frozen by U00b3, changed only with owner approval: every item here. Planned extensions: U2C
-//! adds the chain finality item to [`FactsItem`] and fills the fields of [`WalletStatus`] and
-//! [`PublicReplayPage`] for milestone 2.
+//! Frozen by U00b3, changed only with owner approval: every item here. U2C, with owner approval,
+//! boxed [`FactsItem::Fact`]'s envelope and added [`FactsItem::Finality`] and
+//! [`FactsItem::Cursor`] with their payload types, and filled the fields of [`WalletStatus`] and
+//! [`PublicReplayPage`] for milestone 2; those are frozen the same way.
 
 use std::fmt;
 use std::future::{Future, ready};
@@ -38,10 +43,13 @@ use crate::clock::UtcMillis;
 use crate::enrich::EnrichHook;
 use crate::event::connector::{ConnectorEvent, ItemOutcome};
 use crate::event::envelope::Envelope;
-use crate::event::kinds::{SignalEdge, Tag};
+use crate::event::kinds::{MarketLink, MarketStageKind, SignalEdge, Tag};
 use crate::ids::{
-    AlertId, ConditionId, ConfigRevision, EventId, RuleId, SourceId, TenantId, TokenId, Wallet,
+    AlertId, BlockHash, BlockNumber, ConditionId, ConfigRevision, EventId, ProtocolVersion, RuleId,
+    SourceId, TenantId, TokenId, Wallet,
 };
+use crate::money::{Shares, Usdc};
+use crate::rules::catalog::TriggerKind;
 
 /// One of the engine's three intake lanes, drained control first, then edges, then facts (A §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -248,13 +256,249 @@ pub trait EngineControl: Send + Sync {
     ) -> BoxFuture<'_, Result<(), EngineUnavailable>>;
 }
 
-/// One item of the facts lane. Items commit in the order they were sent (A §2, §6.7).
+/// One item of the facts lane. Items commit in the order they were sent (A §2, §6.7): a
+/// [`FactsItem::Finality`] or [`FactsItem::Cursor`] commits in the same transaction as every
+/// fact sent before it, or a later one, never an earlier one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FactsItem {
     /// An enriched fact: a public fact from a Polymarket source, or a system event raised by
     /// delivery or a source. Its markets are resolved, or `Unknown`, before it is sent, so the
-    /// engine never waits on the network.
-    Fact(Envelope),
+    /// engine never waits on the network. Boxed: an envelope is several times larger than the
+    /// other items.
+    Fact(Box<Envelope>),
+    /// The chain's finality step, sent after the facts of the swept range and never past the
+    /// lowest block the chain task still holds, so the cursor never passes a fact that is not
+    /// durable (A §3.3, §6.7).
+    Finality(FinalityCommit),
+    /// A source cursor advance, sent after the facts it covers, so a crash never leaves a
+    /// watermark past facts that were not committed. `reconciled_through`, the Gamma
+    /// watermarks and the resolution stages advance only this way; `covered_from` is set
+    /// directly, before its backfill starts.
+    Cursor(SourceCursor),
+}
+
+/// A Polygon block as the chain task knows it: number, hash and timestamp. The chain cursor, a
+/// head and a finalized block are each one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChainBlock {
+    /// The block number.
+    pub number: BlockNumber,
+    /// The block hash.
+    pub hash: BlockHash,
+    /// The block's timestamp (one-second resolution on Polygon).
+    pub time: UtcMillis,
+}
+
+/// One finality step of the chain task (A §3.3, §5, §6.7): `chain_cursor` advances to
+/// `through_block`, and the positions finalized by the swept range are written, both in one
+/// commit. Positions change only here, so a replay never applies a transfer twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalityCommit {
+    /// The last finalized block swept for every running filter: the new `chain_cursor`. Never
+    /// past the lowest block the chain task still holds. The stored cursor never moves back: a
+    /// step at or below it leaves the cursor where it is.
+    pub through_block: ChainBlock,
+    /// The finalized rows that changed in the range, at most one per wallet and token; an empty
+    /// list only advances the cursor. Each row is written by the forward-only rule of
+    /// [`FinalizedPosition`], whatever `through_block` is.
+    pub positions: Vec<FinalizedPosition>,
+}
+
+/// The finalized position of one wallet in one token (A §5): what the `positions` table holds,
+/// written only by [`FinalityCommit`]. The pending suffix past `applied_through` lives in the
+/// chain task's memory and is recomputed from the chain at start.
+///
+/// A wallet-token's row only moves forward, by `applied_through`: a written row whose
+/// `applied_through` is older than the stored row's is ignored, so a late or replayed step never
+/// undoes a newer one; a newer one replaces it. One with the same `applied_through` also
+/// replaces it, last write wins: that is a re-baseline at the same block (the size checked
+/// again, `Unknown` back to `Known`).
+///
+/// The store cannot tell a same-block re-baseline from a replay of the row it superseded
+/// (`Unknown` at B, re-baselined to `Known` at B, then the first row again brings `Unknown`
+/// back), so the producer rules replays out: the position tracker (U33) is the only writer of a
+/// wallet-token's rows; within a run it emits same-block rows in the order it decided them; and
+/// after a restart it emits nothing at or below the stored chain cursor again.
+///
+/// There is no `last_event_at`: the hourly audit (U33) compares each `/v2/positions` row's own
+/// `last_event_at` with `block_time(chain_cursor) - 5 s`, the global chain cursor (A §5), never
+/// with a row's `applied_through`, which a quiet position never advances.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedPosition {
+    /// The wallet.
+    pub wallet: Wallet,
+    /// The outcome token.
+    pub token: TokenId,
+    /// The ledger the token lives on: CTF for `CtfV1`, the PositionManager for `PmV2`, which
+    /// `balanceOfBatch` checks are made against.
+    pub protocol: ProtocolVersion,
+    /// Shares held after every transfer through `applied_through`; zero is a known-closed
+    /// position. For an `Unknown` position, the last size the tracker computed.
+    pub size: Shares,
+    /// What the shares held cost, from the notional of the fills that changed them.
+    pub cost_basis: Usdc,
+    /// The block the baseline was read at: a `balanceOfBatch` at a finalized block, or a recent
+    /// `balanceOf` less the logged transfers since (A §5).
+    pub baseline_block: BlockNumber,
+    /// The last block whose transfers are applied. A row below its wallet's `covered_from - 1`
+    /// is re-baselined, never resumed (A §3.3).
+    pub applied_through: BlockNumber,
+    /// Whether the size is known.
+    pub state: PositionState,
+}
+
+/// Whether a position's size is known (A §5). Trade alerts fire either way; open and close
+/// alerts need `Known`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PositionState {
+    /// From a checked baseline and every transfer since.
+    Known,
+    /// Not known until the wallet-token is re-baselined, for this reason.
+    Unknown(UnknownReason),
+}
+
+/// Why a position is `Unknown` (A §3.3, §3.8, §5). Re-baselining the wallet-token is the only
+/// way back to `Known`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnknownReason {
+    /// Both chain providers are stale and the Data API failover runs (A §3.8).
+    ChainDown,
+    /// A position-affecting log arrived below `chain_cursor`, after its range was finalized.
+    LateLog,
+    /// Two consecutive hourly audits disagreed with `/v2/positions`.
+    AuditMismatch,
+    /// Finality stalled past 400 blocks while heads advanced, and the wallet's pending state was
+    /// dropped.
+    FinalityStalled,
+    /// The baseline check (`balanceOfBatch` or `balanceOf`) failed.
+    BaselineFailed,
+    /// The wallet's coverage has a gap the backfill could not close.
+    Gap,
+}
+
+impl UnknownReason {
+    /// Every reason.
+    pub const ALL: [Self; 6] = [
+        Self::ChainDown,
+        Self::LateLog,
+        Self::AuditMismatch,
+        Self::FinalityStalled,
+        Self::BaselineFailed,
+        Self::Gap,
+    ];
+
+    /// The reason's name, as stores, the API and the wallet page write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChainDown => "chain_down",
+            Self::LateLog => "late_log",
+            Self::AuditMismatch => "audit_mismatch",
+            Self::FinalityStalled => "finality_stalled",
+            Self::BaselineFailed => "baseline_failed",
+            Self::Gap => "gap",
+        }
+    }
+}
+
+/// One persisted source cursor (A §10.2 `source_cursors`): which cursor ([`CursorKey`]) and
+/// its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceCursor {
+    /// `covered_from` of a chain filter: its logs are covered from this block on. A runtime
+    /// filter persists it before its backfill starts, and a filter is swept and backfilled from
+    /// `max(chain_cursor + 1, covered_from)` (A §3.3).
+    CoveredFrom {
+        /// The filter.
+        filter: ChainFilter,
+        /// The first covered block.
+        from: BlockNumber,
+    },
+    /// `reconciled_through` of a Data API trade feed: every eligible row up to this time was
+    /// compared with the chain. It advances only over fully read pages (A §3.8).
+    ReconciledThrough {
+        /// The feed.
+        feed: TradeFeed,
+        /// The newest compared row time.
+        through: UtcMillis,
+    },
+    /// The newest Gamma server timestamp an incremental read reached for one ordering; the next
+    /// read goes back to it minus 30 s, never to local time (A §3.5).
+    GammaWatermark {
+        /// The ordering.
+        order: GammaOrder,
+        /// The newest server timestamp read.
+        newest: UtcMillis,
+    },
+    /// The last resolution stage emitted for a watched condition, so only changes are emitted
+    /// (A §3.4).
+    ResolutionStage {
+        /// The market's condition.
+        condition: ConditionId,
+        /// The stage emitted last.
+        stage: MarketStageKind,
+        /// Its revision (a second proposal after a dispute is revision 1).
+        revision: u16,
+    },
+}
+
+impl SourceCursor {
+    /// Which cursor this is.
+    #[must_use]
+    pub const fn key(&self) -> CursorKey {
+        match *self {
+            Self::CoveredFrom { filter, .. } => CursorKey::CoveredFrom(filter),
+            Self::ReconciledThrough { feed, .. } => CursorKey::ReconciledThrough(feed),
+            Self::GammaWatermark { order, .. } => CursorKey::GammaWatermark(order),
+            Self::ResolutionStage { condition, .. } => CursorKey::ResolutionStage(condition),
+        }
+    }
+}
+
+/// Which source cursor: a [`SourceCursor`] without its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CursorKey {
+    /// A chain filter's `covered_from`.
+    CoveredFrom(ChainFilter),
+    /// A trade feed's `reconciled_through`.
+    ReconciledThrough(TradeFeed),
+    /// A Gamma ordering's watermark.
+    GammaWatermark(GammaOrder),
+    /// A watched condition's last emitted resolution stage.
+    ResolutionStage(ConditionId),
+}
+
+/// A chain log filter whose coverage is tracked (A §3.3). Followed wallets are tracked one by
+/// one, whatever chunk of 100 their subscription is in, so adding a wallet never moves another's
+/// coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChainFilter {
+    /// S1: taker `OrderFilled` logs of the three exchanges.
+    Trades,
+    /// S4: condition resolution events.
+    Resolutions,
+    /// S2 and S3 of one followed wallet: its fills as maker and its ERC-1155 transfers.
+    Wallet(Wallet),
+}
+
+/// A Data API `/v2/trades` feed (A §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TradeFeed {
+    /// `taker_only=true`: one row per taker leg.
+    Taker,
+    /// `taker_only=false`: maker and taker rows, read for followed wallets.
+    Full,
+}
+
+/// A Gamma incremental read's ordering (A §3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GammaOrder {
+    /// `order=updatedAt`: changed markets.
+    UpdatedAt,
+    /// `order=createdAt`: new markets.
+    CreatedAt,
+    /// `closed=true&order=closedTime`: closures.
+    ClosedTime,
 }
 
 /// The facts lane, for sources and for components that raise system events.
@@ -690,9 +934,59 @@ pub trait DiscordSetup: Send + Sync {
 }
 
 /// A followed wallet's seeding status and the `Unknown` reasons of its positions, for the wallet
-/// page (A §5, §9). Fields: U2C.
+/// page (A §5, §9).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WalletStatus {}
+pub struct WalletStatus {
+    /// The wallet.
+    pub wallet: Wallet,
+    /// Where seeding its positions stands.
+    pub seeding: Seeding,
+    /// The block its chain filters cover from (`covered_from`), once its subscription started.
+    pub covered_from: Option<BlockNumber>,
+    /// Its positions, zero-size ones included while their rows are kept.
+    pub positions: Vec<WalletPosition>,
+    /// When its last hourly audit against `/v2/positions` finished.
+    pub last_audit: Option<UtcMillis>,
+}
+
+/// Where seeding a followed wallet's positions stands (A §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Seeding {
+    /// Followed, waiting for its turn under the seeding budget.
+    Queued,
+    /// Reading `/v2/positions` and checking balances since `since`.
+    Running {
+        /// When it started.
+        since: UtcMillis,
+    },
+    /// Baselined at finalized block `block`.
+    Done {
+        /// When it finished.
+        at: UtcMillis,
+        /// The block the baseline was checked at.
+        block: BlockNumber,
+    },
+    /// The last attempt failed at `at`; it is retried, and its positions stay `Unknown`.
+    Failed {
+        /// When it failed.
+        at: UtcMillis,
+    },
+}
+
+/// One position of a followed wallet, for the wallet page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletPosition {
+    /// The outcome token.
+    pub token: TokenId,
+    /// Its market; a combo is excluded from the v1 audit, which the page says.
+    pub market: MarketLink,
+    /// Shares held, pending (not yet finalized) transfers included.
+    pub size: Shares,
+    /// What the shares held cost.
+    pub cost_basis: Usdc,
+    /// Whether the size is known, and why not.
+    pub state: PositionState,
+}
 
 /// Why a wallet status gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -722,9 +1016,76 @@ pub trait WalletStatusView: Send + Sync {
 
 /// One page of stored public rows (chain legs, positions changes, market events) that the
 /// tenant's own lists select, oldest first, with the coverage that tells "no stored data" from
-/// "no match" (A §6.8). Fields: U2C.
+/// "no match" (A §6.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicReplayPage {}
+pub struct PublicReplayPage {
+    /// The rows as the envelopes the engine evaluated, oldest first.
+    pub events: Vec<Envelope>,
+    /// Whether rows of the window were left out because the page reached its limit.
+    pub truncated: bool,
+    /// How completely the stored rows cover the window, per kind of public fact.
+    pub coverage: ReplayCoverage,
+}
+
+/// How completely stored public rows cover a dry run's window, per public trigger kind, so a dry
+/// run says "no stored data, try shadow" instead of reporting 0 matches (A §6.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReplayCoverage {
+    /// Trade legs, for `trade` rules.
+    pub trade: Coverage,
+    /// Position changes, for `position.changed` rules.
+    pub position_changed: Coverage,
+    /// Price-move edges, for `book.price_move` rules. Books are never stored, so this is
+    /// `None` unless edges that fired were kept.
+    pub book_price_move: Coverage,
+    /// Depth-change edges, for `book.depth_change` rules, likewise.
+    pub book_depth_change: Coverage,
+    /// New markets, for `market.created` rules.
+    pub market_created: Coverage,
+    /// Lifecycle and resolution stages, for `market.resolution` rules.
+    pub market_resolution: Coverage,
+}
+
+impl ReplayCoverage {
+    /// The coverage for rules of `kind`, or `None` for the connector and system kinds, which
+    /// have no public rows.
+    #[must_use]
+    pub const fn of(&self, kind: TriggerKind) -> Option<Coverage> {
+        match kind {
+            TriggerKind::Trade => Some(self.trade),
+            TriggerKind::PositionChanged => Some(self.position_changed),
+            TriggerKind::BookPriceMove => Some(self.book_price_move),
+            TriggerKind::BookDepthChange => Some(self.book_depth_change),
+            TriggerKind::MarketCreated => Some(self.market_created),
+            TriggerKind::MarketResolution => Some(self.market_resolution),
+            TriggerKind::Connector | TriggerKind::System => None,
+        }
+    }
+}
+
+/// How completely stored rows cover a window for one kind of public fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Coverage {
+    /// No row of the kind is stored for the window.
+    None,
+    /// Some rows are stored, but not every one a rule could match: only those an alert
+    /// referenced, or the window starts before the wallets' coverage.
+    Partial,
+    /// Every row of the kind that the tenant's lists select is stored for the whole window.
+    Full,
+}
+
+impl Coverage {
+    /// The API name: `none`, `partial` or `full`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Partial => "partial",
+            Self::Full => "full",
+        }
+    }
+}
 
 /// Why a public replay gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -1061,6 +1422,133 @@ mod tests {
                 .public_between(tenant(), RECEIVED, RECEIVED, limit)
                 .now_or_never(),
             Some(Err(PublicReplayError::NotConfigured))
+        );
+    }
+
+    #[test]
+    fn unknown_reasons_and_coverages_have_distinct_snake_case_names() {
+        let reasons: std::collections::BTreeSet<_> = UnknownReason::ALL
+            .into_iter()
+            .map(UnknownReason::as_str)
+            .collect();
+        assert_eq!(reasons.len(), UnknownReason::ALL.len());
+        assert_eq!(UnknownReason::ChainDown.as_str(), "chain_down");
+        assert_eq!(UnknownReason::LateLog.as_str(), "late_log");
+        assert_eq!(UnknownReason::AuditMismatch.as_str(), "audit_mismatch");
+        assert_eq!(UnknownReason::FinalityStalled.as_str(), "finality_stalled");
+        let coverages = [Coverage::None, Coverage::Partial, Coverage::Full].map(Coverage::as_str);
+        assert_eq!(coverages, ["none", "partial", "full"]);
+        for name in reasons.into_iter().chain(coverages) {
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_cursor_has_the_key_of_its_kind_and_subject() {
+        let wallet: Wallet = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let condition: ConditionId =
+            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                .parse()
+                .unwrap();
+        let at = UtcMillis::from_millis(1_764_504_000_000);
+        let cursors = [
+            SourceCursor::CoveredFrom {
+                filter: ChainFilter::Trades,
+                from: BlockNumber::new(5),
+            },
+            SourceCursor::CoveredFrom {
+                filter: ChainFilter::Resolutions,
+                from: BlockNumber::new(5),
+            },
+            SourceCursor::CoveredFrom {
+                filter: ChainFilter::Wallet(wallet),
+                from: BlockNumber::new(9),
+            },
+            SourceCursor::ReconciledThrough {
+                feed: TradeFeed::Taker,
+                through: at,
+            },
+            SourceCursor::ReconciledThrough {
+                feed: TradeFeed::Full,
+                through: at,
+            },
+            SourceCursor::GammaWatermark {
+                order: GammaOrder::UpdatedAt,
+                newest: at,
+            },
+            SourceCursor::GammaWatermark {
+                order: GammaOrder::CreatedAt,
+                newest: at,
+            },
+            SourceCursor::GammaWatermark {
+                order: GammaOrder::ClosedTime,
+                newest: at,
+            },
+            SourceCursor::ResolutionStage {
+                condition,
+                stage: MarketStageKind::ResolutionDisputed,
+                revision: 1,
+            },
+        ];
+        let keys: Vec<CursorKey> = cursors.iter().map(SourceCursor::key).collect();
+        assert_eq!(
+            keys,
+            [
+                CursorKey::CoveredFrom(ChainFilter::Trades),
+                CursorKey::CoveredFrom(ChainFilter::Resolutions),
+                CursorKey::CoveredFrom(ChainFilter::Wallet(wallet)),
+                CursorKey::ReconciledThrough(TradeFeed::Taker),
+                CursorKey::ReconciledThrough(TradeFeed::Full),
+                CursorKey::GammaWatermark(GammaOrder::UpdatedAt),
+                CursorKey::GammaWatermark(GammaOrder::CreatedAt),
+                CursorKey::GammaWatermark(GammaOrder::ClosedTime),
+                CursorKey::ResolutionStage(condition),
+            ]
+        );
+        // Every cursor names its own row, so a set of them never overwrites itself.
+        assert_eq!(
+            keys.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            keys.len()
+        );
+        // A new value keeps the key: setting it replaces the row.
+        let later = SourceCursor::CoveredFrom {
+            filter: ChainFilter::Wallet(wallet),
+            from: BlockNumber::new(90),
+        };
+        assert_eq!(later.key(), keys[2]);
+    }
+
+    #[test]
+    fn replay_coverage_answers_each_public_trigger_kind_on_its_own() {
+        let coverage = ReplayCoverage {
+            trade: Coverage::Full,
+            position_changed: Coverage::Partial,
+            book_price_move: Coverage::None,
+            book_depth_change: Coverage::Partial,
+            market_created: Coverage::Full,
+            market_resolution: Coverage::None,
+        };
+        let answers: Vec<_> = TriggerKind::ALL
+            .into_iter()
+            .map(|kind| (kind, coverage.of(kind)))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                (TriggerKind::Trade, Some(Coverage::Full)),
+                (TriggerKind::PositionChanged, Some(Coverage::Partial)),
+                (TriggerKind::BookPriceMove, Some(Coverage::None)),
+                (TriggerKind::BookDepthChange, Some(Coverage::Partial)),
+                (TriggerKind::MarketCreated, Some(Coverage::Full)),
+                (TriggerKind::MarketResolution, Some(Coverage::None)),
+                (TriggerKind::Connector, None),
+                (TriggerKind::System, None),
+            ]
         );
     }
 
