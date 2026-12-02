@@ -780,3 +780,113 @@ async fn a_wallet_whose_backfill_is_given_up_waits_for_the_sweeps_before_its_liv
     assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
     assert_eq!(size(&rig, followed, 17), 0);
 }
+
+#[tokio::test]
+async fn late_transfers_between_chunks_reach_the_ledger_once_also_when_their_range_is_swept_again()
+{
+    // 110 wallets make two chunks: a transfer between the first and the last matches a transfer
+    // subscription of each.
+    let wallets: Vec<_> = (1..=110).map(wallet).collect();
+    let (a, b) = (wallets[0], wallets[109]);
+    let outside = wallet(200);
+    let mut rig = Rig::new(following(&wallets)).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let start = rig.model().head;
+
+    // 500 blocks while down: a fill of a's, then transfers to a and from a to b, all below the
+    // floor of a sequencer that has heard the head.
+    let blocks: Vec<Vec<Spec>> = (1..=500_u64)
+        .map(|offset| match offset {
+            2 => vec![Spec::fill(990, a, Some(outside), 18, 2_000_000)],
+            4 => vec![Spec::transfer(991, outside, a, 18, 1_000_000)],
+            6 | 8 | 10 => vec![Spec::transfer(990 + offset, a, b, 18, 100_000)],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    // The sweeps wait until the feed's heads are in, so what they bring is late; the store
+    // refuses the fill's row, so the finality step stops below it and the next sweeps bring the
+    // range again.
+    rig.model().fail_sweeps = true;
+    rig.faults().record_fills = true;
+    rig.start_live().await;
+    rig.model().fail_sweeps = false;
+    let again = |rig: &Rig| {
+        rig.model()
+            .swept
+            .iter()
+            .any(|(from, to)| *from == start + 2 && *to >= start + 10)
+    };
+    rig.until_quiet("a sweep brings the late range again", 60, again)
+        .await;
+    rig.settle().await;
+    assert_eq!(rig.cursor(), start + 1, "below the refused row");
+    let took = |rig: &Rig, holder| {
+        rig.book()
+            .pair_trace
+            .get(&(holder, token(18)))
+            .map_or(0, Vec::len)
+    };
+    assert_eq!(took(&rig, a), 4, "{:?}", rig.book().pair_trace);
+    assert_eq!(took(&rig, b), 3, "{:?}", rig.book().pair_trace);
+
+    rig.faults().record_fills = false;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    assert_eq!(took(&rig, a), 4);
+    assert_eq!(took(&rig, b), 3);
+    assert_eq!(size(&rig, a, 18), 700_000);
+    assert_eq!(size(&rig, b, 18), 300_000);
+}
+
+#[tokio::test]
+async fn s1_is_not_capped_while_its_gap_cannot_be_recorded() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let cursor = rig.cursor();
+    let start = rig.model().head;
+
+    // 2,000 blocks while down: a taker trade more than an hour back from the head, one within.
+    let old = Spec::fill(995, wallet(95), None, 7, 2_000_000);
+    let recent = Spec::fill(996, wallet(95), None, 7, 2_000_000);
+    let blocks: Vec<Vec<Spec>> = (1..=2_000_u64)
+        .map(|offset| match offset {
+            100 => vec![old.clone()],
+            1_900 => vec![recent.clone()],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    rig.faults().record_gap = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.second().await;
+    }
+    assert!(rig.gap_reasons().await.is_empty());
+    assert_eq!(rig.cursor(), cursor, "no sweep without the cap's gap");
+    assert_eq!(rig.alerts(&old.leg()), 0);
+
+    rig.faults().record_gap = false;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    assert_eq!(capped[0].1, cursor + 1);
+    assert!(capped[0].2 > start + 100, "{gaps:?}");
+    assert_eq!(rig.alerts(&old.leg()), 0, "in the gap");
+    assert_eq!(rig.alerts(&recent.leg()), 1);
+}

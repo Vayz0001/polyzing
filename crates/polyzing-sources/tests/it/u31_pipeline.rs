@@ -253,6 +253,8 @@ pub(crate) struct Model {
     /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
     /// backfill.
     pub(crate) fail_sweeps: bool,
+    /// The ranges, first and last block, of the sweeps' `eth_getLogs` answered, in order.
+    pub(crate) swept: Vec<(u64, u64)>,
     /// The blocks from the first number on as the standby still serves them: a stale node.
     stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
@@ -423,7 +425,7 @@ impl Model {
         })
     }
 
-    fn logs(&self, params: &Value, hot: bool) -> RpcReply {
+    fn logs(&mut self, params: &Value, hot: bool) -> RpcReply {
         let filter = &params[0];
         if hot && self.hot_hangs_ranges && filter.get("blockHash").is_none() {
             return RpcReply::Hang;
@@ -443,11 +445,14 @@ impl Model {
                 .collect(),
             None => {
                 let to = number(&filter["toBlock"]);
-                if self.fail_sweeps && to <= self.finalized() {
-                    return RpcReply::Error {
-                        code: -32_000,
-                        message: "sweep unavailable".to_owned(),
-                    };
+                if to <= self.finalized() {
+                    if self.fail_sweeps {
+                        return RpcReply::Error {
+                            code: -32_000,
+                            message: "sweep unavailable".to_owned(),
+                        };
+                    }
+                    self.swept.push((number(&filter["fromBlock"]), to));
                 }
                 if let Some(wallet) = self.fail_backfill_of {
                     let topics = filter["topics"].as_array().cloned().unwrap_or_default();
