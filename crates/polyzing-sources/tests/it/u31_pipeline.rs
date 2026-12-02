@@ -250,6 +250,11 @@ pub(crate) struct Model {
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
     pub(crate) hot_omit_logs: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, both providers leave out of `eth_getLogs` by range, never
+    /// out of one by block hash.
+    pub(crate) range_omit_logs: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, both providers leave out of every `eth_getLogs`.
+    pub(crate) omit_logs: HashSet<(u64, usize)>,
     /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
     /// backfill.
     pub(crate) fail_sweeps: bool,
@@ -481,6 +486,9 @@ impl Model {
             };
             for (index, spec) in mined.logs.iter().enumerate() {
                 let omitted = self.omit.contains(&spec.tx)
+                    || self.omit_logs.contains(&(n, index))
+                    || (filter.get("blockHash").is_none()
+                        && self.range_omit_logs.contains(&(n, index)))
                     || (hot
                         && (self.hot_omit.contains(&spec.tx)
                             || self.hot_omit_logs.contains(&(n, index))));

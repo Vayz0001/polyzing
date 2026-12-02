@@ -890,3 +890,152 @@ async fn s1_is_not_capped_while_its_gap_cannot_be_recorded() {
     assert_eq!(rig.alerts(&old.leg()), 0, "in the gap");
     assert_eq!(rig.alerts(&recent.leg()), 1);
 }
+
+/// Records a followed wallet's two-fill leg, kills the task before finality reaches it and keeps
+/// it down 450 blocks, so the restart's sweep hands the leg's block as late logs; `omit` shapes
+/// what the providers return. Returns the leg's block and key.
+async fn replay_a_recorded_leg_below_the_floor(
+    rig: &mut Rig,
+    followed: polyzing_core::ids::Wallet,
+    omit: impl FnOnce(&mut crate::u31_pipeline::Model, u64),
+) -> (u64, polyzing_core::event::fact::FactKey) {
+    rig.start_live().await;
+    let first = Spec::fill(970, followed, Some(wallet(71)), 7, 2_000_000);
+    let second = Spec::fill(970, followed, Some(wallet(71)), 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    // The block's group closes on the next head, with both fills.
+    rig.block(Vec::new()).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        omit(&mut model, n);
+        // The sweeps wait for the feed's heads, so the leg's block is below the floor.
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the leg", 60, |rig| rig.cursor() >= n)
+        .await;
+    (n, leg)
+}
+
+/// The followed wallet's stored row: its shares, fill count and revision.
+async fn stored_leg(rig: &Rig, followed: polyzing_core::ids::Wallet) -> Vec<(i64, u16, u16)> {
+    rig.stored_fills(followed)
+        .await
+        .into_iter()
+        .map(|fill| (fill.shares.as_micros(), fill.fill_count, fill.revision))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_late_replay_that_lacks_one_fill_of_a_recorded_leg_never_replaces_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let first = Spec::fill(940, wallet(94), None, 7, 2_000_000);
+    let second = Spec::fill(940, wallet(94), None, 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![1, 2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    // 450 blocks while down: block n is more than 400 below the head at the restart, so the
+    // sweep hands its logs as late ones.
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        model.range_omit_logs.insert((n, 1));
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the leg", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.book().leg_fills.get(&leg),
+        Some(&vec![1, 2]),
+        "the complete leg is never replaced"
+    );
+}
+
+#[tokio::test]
+async fn a_late_replay_both_providers_leave_a_fill_out_of_keeps_the_recorded_leg() {
+    let followed = wallet(72);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let (_, leg) = replay_a_recorded_leg_below_the_floor(&mut rig, followed, |model, n| {
+        model.omit_logs.insert((n, 1));
+    })
+    .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_late_replay_the_standby_answers_whole_keeps_the_recorded_leg_at_its_revision() {
+    let followed = wallet(73);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let (_, leg) = replay_a_recorded_leg_below_the_floor(&mut rig, followed, |model, n| {
+        // Every sweep lacks the fill; only the standby has it by block hash.
+        model.range_omit_logs.insert((n, 1));
+        model.hot_omit_logs.insert((n, 1));
+    })
+    .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(rig.book().finals.contains(&leg));
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_late_replay_that_adds_a_fill_to_a_recorded_leg_revises_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Two fills of one taker leg, of which the feed delivers only the first.
+    let first = Spec::fill(941, wallet(95), None, 7, 2_000_000);
+    let second = Spec::fill(941, wallet(95), None, 7, 4_000_000);
+    let n = rig.block_with(vec![first.clone(), second], false).await;
+    let note = {
+        let model = rig.model();
+        model.log_json(n, 0, &first, false, &model.hash_of(n))
+    };
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &first),
+        note,
+    );
+    assert_eq!(sent, 1);
+    let leg = first.leg();
+    rig.until_quiet("the first fill is recorded", 10, |rig| {
+        rig.book().leg_fills.contains_key(&leg)
+    })
+    .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![1]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the leg", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.book().leg_fills.get(&leg),
+        Some(&vec![1, 2]),
+        "the replay revises the leg with the fill it adds"
+    );
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(rig.book().finals.contains(&leg));
+}

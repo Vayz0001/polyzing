@@ -381,6 +381,19 @@ impl Unsent {
     }
 }
 
+/// What the engine recorded of a leg this run has not built yet: its block hash, content hash
+/// and revision.
+#[derive(Clone, Debug)]
+struct Recorded {
+    hash: BlockHash,
+    content: ContentHash,
+    revision: u16,
+}
+
+/// A leg in doubt is compared whole when it has more fills than this; up to it, every part of
+/// its fills is too, to tell a replay that adds fills from one that lacks some.
+const DOUBT_PARTS_UP_TO: usize = 10;
+
 /// A replayed leg whose content differs from what the engine recorded of it at the same block
 /// hash: a provider may have left one of its fills out. It is held, and finality below it,
 /// until the providers were asked for the leg's logs in that block, so an incomplete replay
@@ -389,10 +402,73 @@ impl Unsent {
 struct Doubt {
     block: BlockNumber,
     hash: BlockHash,
-    /// The newest envelope of the leg, not sent yet, and its stored row.
+    /// The newest envelope of the leg, not sent yet.
     envelope: Envelope,
-    row: Option<StoredFill>,
+    recorded: Recorded,
     checking: bool,
+}
+
+impl Doubt {
+    /// What to send of the leg, given every fill of it the providers returned in its block: at
+    /// the recorded revision when they make the recorded leg, at the next one when a part of
+    /// them does (the replay adds fills), and nothing otherwise: the recorded leg may have a fill
+    /// they all left out, so it is kept.
+    fn resolve(&self, fills: &[SequencedLog]) -> Option<Envelope> {
+        let all = self.envelope_of(fills, self.recorded.revision)?;
+        if content_hash(&all).as_ref() == Some(&self.recorded.content) {
+            return Some(all);
+        }
+        if fills.len() > DOUBT_PARTS_UP_TO {
+            return None;
+        }
+        let whole = (1_u32 << fills.len()).saturating_sub(1);
+        let recorded_part = (1..whole).any(|mask| {
+            let part: Vec<SequencedLog> = fills
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1_u32 << index) != 0)
+                .map(|(_, fill)| fill.clone())
+                .collect();
+            self.envelope_of(&part, 0)
+                .and_then(|envelope| content_hash(&envelope))
+                .as_ref()
+                == Some(&self.recorded.content)
+        });
+        recorded_part.then(|| Envelope {
+            revision: self.recorded.revision.saturating_add(1),
+            ..all
+        })
+    }
+
+    /// The held envelope with the leg `fills` make, at `revision`.
+    fn envelope_of(&self, fills: &[SequencedLog], revision: u16) -> Option<Envelope> {
+        let EventKind::TradeLeg(held) = &self.envelope.kind else {
+            return None;
+        };
+        let released: Vec<Release> = fills.iter().cloned().map(Release::Log).collect();
+        let leg = LegAggregator::new()
+            .apply(&released)
+            .into_iter()
+            .rev()
+            .find_map(|update| match update {
+                LegUpdate::Revised { leg, .. }
+                    if leg.fact_key(ChainId::POLYGON) == self.envelope.fact_key =>
+                {
+                    Some(*leg)
+                }
+                LegUpdate::Revised { .. }
+                | LegUpdate::Retracted { .. }
+                | LegUpdate::Invalid { .. } => None,
+            })?;
+        Some(Envelope {
+            revision,
+            kind: EventKind::TradeLeg(TradeLeg {
+                market: held.market.clone(),
+                ..leg
+            }),
+            ..self.envelope.clone()
+        })
+    }
 }
 
 /// A started filter waiting for its subscriptions' live marks before its backfill.
@@ -526,7 +602,7 @@ struct Chain<S> {
     fills_owed: Vec<(StoredFill, Made)>,
     /// What the engine recorded of the legs first built here since their last batch: the
     /// block hash and content hash of each.
-    recorded: HashMap<FactKey, (BlockHash, ContentHash)>,
+    recorded: HashMap<FactKey, Recorded>,
     doubtful: BTreeMap<FactKey, Doubt>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
@@ -2630,7 +2706,7 @@ where
                         delayed,
                         kind: EventKind::TradeLeg(leg),
                     };
-                    let Some(envelope) = self.doubt(envelope, row.clone(), block, hash) else {
+                    let Some(envelope) = self.doubt(envelope, block, hash) else {
                         continue;
                     };
                     fills.extend(row);
@@ -2680,22 +2756,20 @@ where
     fn doubt(
         &mut self,
         envelope: Envelope,
-        row: Option<StoredFill>,
         block: BlockNumber,
         hash: Option<BlockHash>,
     ) -> Option<Envelope> {
         if let Some(doubt) = self.doubtful.get_mut(&envelope.fact_key) {
             doubt.envelope = envelope;
-            doubt.row = row;
             return None;
         }
-        let Some((recorded_hash, content)) = self.recorded.remove(&envelope.fact_key) else {
+        let Some(recorded) = self.recorded.remove(&envelope.fact_key) else {
             return Some(envelope);
         };
-        let Some(hash) = hash.filter(|hash| *hash == recorded_hash) else {
+        let Some(hash) = hash.filter(|hash| *hash == recorded.hash) else {
             return Some(envelope);
         };
-        if content_hash(&envelope) == Some(content) {
+        if content_hash(&envelope).as_ref() == Some(&recorded.content) {
             return Some(envelope);
         }
         self.doubtful.insert(
@@ -2704,7 +2778,7 @@ where
                 block,
                 hash,
                 envelope,
-                row,
+                recorded,
                 checking: false,
             },
         );
@@ -2747,9 +2821,10 @@ where
         }
     }
 
-    /// Hands what the providers returned for a leg in doubt to the sequencer, so a fill the
-    /// replay left out joins the leg, then sends the leg's newest envelope. Unless every
-    /// provider, or at least two, answered, the leg stays in doubt for the next tick.
+    /// Settles a leg in doubt with every fill of it the providers returned in its block (see
+    /// [`Doubt::resolve`]), late ones included; they also go to the sequencer, so the live legs
+    /// stay whole. Unless every provider, or at least two, answered, the leg stays in doubt for
+    /// the next tick.
     async fn cross_checked(
         &mut self,
         key: FactKey,
@@ -2767,6 +2842,8 @@ where
             return Ok(());
         }
         let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut fills: Vec<SequencedLog> = Vec::new();
+        let mut taken = HashSet::new();
         for (provider, logs) in answers {
             let Ok(raws) = logs else {
                 continue;
@@ -2776,26 +2853,51 @@ where
                 .filter_map(|raw| self.decoder.decode(raw).ok())
                 .filter(|log| {
                     !log.removed
+                        && log.key.block_hash == hash
                         && cursor.is_none_or(|cursor| log.block > cursor)
                         && self.coverage.covers(log)
                 })
                 .map(|log| (subscription, log))
                 .collect();
+            for (_, log) in &logs {
+                if leg_key(log).as_ref() == Some(&key) && taken.insert(log.key) {
+                    fills.push(SequencedLog {
+                        provider: provider.clone(),
+                        subscription,
+                        log: log.clone(),
+                        delayed: true,
+                        observed: 0,
+                    });
+                }
+            }
             if !logs.is_empty() {
                 let blocks = FetchedBlocks::from([((block, hash), logs)]);
                 let _late = self.deliver_blocks(&provider, blocks, Fetch::Unchecked);
             }
         }
-        // A fill the replay lacked now makes a newer envelope, which replaces the held one.
         self.release().await?;
         let Some(doubt) = self.doubtful.remove(&key) else {
             return Ok(());
         };
-        self.fills_owed
-            .extend(doubt.row.map(|row| (row, Made::Released)));
+        fills.sort_by_key(|fill| fill.log.key.log_index);
+        let Some(envelope) = doubt.resolve(&fills) else {
+            warn!(leg = %key, "the providers' fills of a replayed leg make neither the recorded leg nor more of it; the recorded leg is kept");
+            return Ok(());
+        };
+        if let EventKind::TradeLeg(leg) = &envelope.kind
+            && self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some()
+        {
+            let row = fill_row(
+                leg,
+                envelope.revision,
+                envelope.occurred_at,
+                FillState::Current,
+            );
+            self.fills_owed.extend(row.map(|row| (row, Made::Released)));
+        }
         self.store_fills().await;
-        self.pending.leg(&doubt.envelope, doubt.block);
-        self.send(FactsItem::Fact(Box::new(doubt.envelope))).await
+        self.pending.leg(&envelope, doubt.block);
+        self.send(FactsItem::Fact(Box::new(envelope))).await
     }
 
     /// Stores the fill rows owed. What fails stays owed, holding finality below it, and is tried
@@ -2871,8 +2973,14 @@ where
                     false,
                 ) = (fact.state.block, fact.retracted)
                 {
-                    self.recorded
-                        .insert(fact.fact_key.clone(), (hash, fact.state.content_hash));
+                    self.recorded.insert(
+                        fact.fact_key.clone(),
+                        Recorded {
+                            hash,
+                            content: fact.state.content_hash,
+                            revision: fact.state.revision,
+                        },
+                    );
                 }
                 self.bases.insert(fact.fact_key, (*block, base));
             }
