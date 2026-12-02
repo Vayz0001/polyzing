@@ -677,3 +677,106 @@ async fn a_replay_that_lacks_one_fill_of_a_recorded_leg_never_replaces_it() {
     assert!(rig.book().finals.contains(&leg));
     assert_eq!(rig.alerts(&leg), 1);
 }
+
+#[tokio::test]
+async fn a_recovering_wallet_takes_its_transfers_in_block_order_across_late_and_released_logs() {
+    let followed = wallet(96);
+    let outside = wallet(97);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let start = rig.model().head;
+
+    // 460 blocks while down. At the restart the sequencer's floor is 400 blocks back and the
+    // backfill reaches 200: the transfer in is late, the first transfer out only a sweep
+    // delivers, and the second one is the backfill's. Out of order the balance goes negative.
+    let blocks: Vec<Vec<Spec>> = (1..=460_u64)
+        .map(|offset| match offset {
+            10 => vec![Spec::transfer(960, outside, followed, 16, 1_000_000)],
+            100 => vec![Spec::transfer(961, followed, outside, 16, 600_000)],
+            300 => vec![Spec::transfer(962, followed, outside, 16, 400_000)],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    // The sweeps fail at first, so the backfill delivers before them.
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let trace = rig.book().pair_trace[&(followed, token(16))].clone();
+    let order: Vec<(u64, u64)> = trace
+        .iter()
+        .map(|(block, index, _)| (*block, *index))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(start + 10, 0), (start + 100, 0), (start + 300, 0)],
+        "{trace:?}"
+    );
+    assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
+    assert_eq!(size(&rig, followed, 16), 0);
+}
+
+#[tokio::test]
+async fn a_wallet_whose_backfill_is_given_up_waits_for_the_sweeps_before_its_live_logs() {
+    let followed = wallet(98);
+    let outside = wallet(99);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let start = rig.model().head;
+    let blocks: Vec<Vec<Spec>> = (1..=100_u64)
+        .map(|offset| match offset {
+            10 => vec![Spec::transfer(980, outside, followed, 17, 1_000_000)],
+            90 => vec![Spec::transfer(981, followed, outside, 17, 600_000)],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+
+    // The wallet's backfill fails until it is given up, and the sweeps fail meanwhile: the
+    // transfers while down come only from the sweeps, after a newer live one.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    rig.start_live().await;
+    for _ in 0..40 {
+        rig.second().await;
+    }
+    let live = Spec::transfer(982, followed, outside, 17, 400_000);
+    let n = rig.block(vec![live]).await;
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = false;
+        model.fail_backfill_of = None;
+    }
+    rig.until("finality passes the live transfer", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    let trace = rig.book().pair_trace[&(followed, token(17))].clone();
+    let order: Vec<(u64, u64)> = trace
+        .iter()
+        .map(|(block, index, _)| (*block, *index))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(start + 10, 0), (start + 90, 0), (n, 0)],
+        "{trace:?}"
+    );
+    assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
+    assert_eq!(size(&rig, followed, 17), 0);
+}

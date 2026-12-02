@@ -5,9 +5,11 @@
 //! log's key [`RETAINED_BLOCKS`] blocks below the newest head, so an older log could not be told
 //! from one it already released; those blocks are the finality sweep's, which takes them in block
 //! order as late logs, each once. A followed wallet is paused in the sequencer while its backfill
-//! runs, so its live logs wait for the older ones. A backfill that keeps failing is given up: the
-//! sweep still delivers its blocks once they are final, delayed. S1's one-hour cap is a coverage
-//! cap the pipeline applies before each sweep, recorded as a gap.
+//! runs, so its live logs wait for the older ones, and stays paused until a sweep has delivered
+//! every block below the backfill's range, so they wait for the sweeps' too. A backfill that keeps
+//! failing is given up: the sweep still delivers its blocks once they are final, delayed, and the
+//! wallet stays paused until it has. S1's one-hour cap is a coverage cap the pipeline applies
+//! before each sweep, recorded as a gap.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -78,6 +80,9 @@ pub struct Backfill {
     pub owing: Owing,
     /// The filters.
     pub filters: Vec<(Subscription, LogFilter)>,
+    /// The first block owed. `from` is above it when the window clamped the range: the sweeps
+    /// deliver the blocks between.
+    pub start: BlockNumber,
     /// The first block.
     pub from: BlockNumber,
     /// The last block: the feed's head when it was dispatched.

@@ -116,12 +116,10 @@ const TRADES: Subscription = Subscription {
 /// every S2/S3 log in release order and answers with the position facts to send and, at each
 /// finality step, the rows to commit with it.
 ///
-/// Each log reaches the ledger once, but not always in block order across a recovery: a
-/// backfill reaches only `BACKFILL_WINDOW` blocks below the head and a given-up one none, so the
-/// older blocks of a long gap, an outage or a restart come from the sweeps after newer live
-/// logs. What holds is that every log at or below a finality step's block arrives before
-/// [`WalletLedger::finalize`] of that step, so a ledger that folds its pending logs by block and
-/// log index commits exact positions.
+/// Each log reaches the ledger once, and a followed wallet's logs reach it in block and log
+/// index order, released and late together: a recovering wallet stays paused until the sweeps
+/// have delivered the blocks its backfill left to them. Every log at or below a finality step's
+/// block arrives before [`WalletLedger::finalize`] of that step.
 pub trait WalletLedger: Send {
     /// `wallet` is covered from `from` on: resumed from its stored coverage, or new and seeded
     /// at the block before `from`.
@@ -481,6 +479,10 @@ struct Chain<S> {
     /// is known.
     live_from: BTreeMap<Carried, Option<BlockNumber>>,
     awaiting: Vec<Awaiting>,
+    /// Wallets kept paused after a backfill, one pause each, until a sweep has delivered every
+    /// block through the one given: those below a clamped backfill's range, or a given-up one's
+    /// whole range. Their logs then go out in block order with the sweeps' older ones.
+    recovering: Vec<(Wallet, BlockNumber)>,
     gaps: BTreeMap<Carried, OpenGap>,
     retries: Vec<(UtcMillis, Request)>,
     refused_at: BTreeMap<SubscriptionId, UtcMillis>,
@@ -569,6 +571,7 @@ where
             subscribed: BTreeMap::new(),
             live_from: BTreeMap::new(),
             awaiting: Vec::new(),
+            recovering: Vec::new(),
             gaps: BTreeMap::new(),
             retries: Vec::new(),
             refused_at: BTreeMap::new(),
@@ -799,6 +802,15 @@ where
                 self.sequencer.resume_wallet(wallet);
             }
         }
+        let recovering: Vec<(Wallet, BlockNumber)> = self
+            .recovering
+            .extract_if(.., |(wallet, _)| {
+                filters.contains(&ChainFilter::Wallet(*wallet))
+            })
+            .collect();
+        for (wallet, _) in recovering {
+            self.sequencer.resume_wallet(wallet);
+        }
         self.stale.extend(filters.iter().copied());
         self.delete_coverage().await;
     }
@@ -823,6 +835,7 @@ where
         self.subscribed.clear();
         self.live_from.clear();
         self.awaiting.clear();
+        self.recovering.clear();
         self.gaps.clear();
         self.retries.clear();
         self.refused_at.clear();
@@ -1017,6 +1030,36 @@ where
     fn resume(&mut self, wallets: &[Wallet]) {
         for wallet in wallets {
             self.sequencer.resume_wallet(*wallet);
+        }
+    }
+
+    /// Keeps `wallets` paused until a sweep has delivered every block through `through`; at
+    /// once resumes them if finality already passed it.
+    fn recover(&mut self, wallets: &[Wallet], through: BlockNumber) {
+        if self.cursor.is_some_and(|cursor| cursor.number >= through) {
+            self.resume(wallets);
+            return;
+        }
+        self.recovering
+            .extend(wallets.iter().map(|wallet| (*wallet, through)));
+    }
+
+    /// Resumes each recovering wallet `round` delivered whole through its block, planned with
+    /// the wallet followed. Called after the round's late logs reached the ledger, so the
+    /// wallet's held logs follow them.
+    fn recovered(&mut self, round: &Round, canonical: &BTreeMap<BlockNumber, BlockHash>) {
+        let Some(delivered) = self.delivered(round, canonical) else {
+            return;
+        };
+        let started = &round.flight.started;
+        let resumed: Vec<(Wallet, BlockNumber)> = self
+            .recovering
+            .extract_if(.., |(wallet, through)| {
+                *through <= delivered && started.contains(&ChainFilter::Wallet(*wallet))
+            })
+            .collect();
+        for (wallet, _) in resumed {
+            self.sequencer.resume_wallet(wallet);
         }
     }
 
@@ -1270,6 +1313,7 @@ where
         let backfill = Backfill {
             owing: request.owing,
             filters,
+            start,
             from,
             to: head,
             wallets: request.wallets,
@@ -1309,7 +1353,10 @@ where
                 // A log the sequencer finds late is below its floor, in a block the sweep
                 // delivers once final.
                 let _fetched = self.deliver_blocks(&provider, blocks, Fetch::Unchecked);
-                self.resume(&backfill.wallets);
+                match previous(backfill.from).filter(|_| backfill.from > backfill.start) {
+                    Some(below) => self.recover(&backfill.wallets, below),
+                    None => self.resume(&backfill.wallets),
+                }
             }
             Err(error) => {
                 let tries = backfill.tries.saturating_add(1);
@@ -1327,7 +1374,7 @@ where
                     ));
                 } else {
                     warn!(%error, owing = ?backfill.owing, "a backfill is given up; sweeps deliver its blocks once final");
-                    self.resume(&backfill.wallets);
+                    self.recover(&backfill.wallets, backfill.to);
                 }
             }
         }
@@ -1961,15 +2008,13 @@ where
         }
     }
 
-    /// Where the finality step of `round` may go: its last block, below the sequencer's lowest
-    /// held block, below a block removed while it was out or answered from another fork, and
-    /// below every filter that started since it was planned.
-    fn through(
+    /// The last block `round` delivered whole: its last block, below a block whose swept logs a
+    /// removal dropped, one removed while it was out, and one answered from another fork.
+    fn delivered(
         &self,
         round: &Round,
         canonical: &BTreeMap<BlockNumber, BlockHash>,
     ) -> Option<BlockNumber> {
-        let mut through = round.to.number;
         let removed = round
             .flight
             .removed
@@ -1984,13 +2029,25 @@ where
             .iter()
             .filter(|(block, hash)| canonical.get(block) != Some(hash))
             .map(|(block, _)| *block);
+        let mut delivered = round.to.number;
+        for cap in round.dropped.into_iter().chain(removed).chain(off_fork) {
+            delivered = delivered.min(previous(cap)?);
+        }
+        Some(delivered)
+    }
+
+    /// Where the finality step of `round` may go: through what it delivered whole, below the
+    /// sequencer's lowest held block and below every filter that started since it was planned.
+    fn through(
+        &self,
+        round: &Round,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+    ) -> Option<BlockNumber> {
+        let mut through = self.delivered(round, canonical)?;
         let caps = self
             .sequencer
             .lowest_held_block()
             .into_iter()
-            .chain(round.dropped)
-            .chain(removed)
-            .chain(off_fork)
             .chain(
                 self.unsent
                     .iter()
@@ -2238,6 +2295,7 @@ where
         headers: &BTreeMap<BlockNumber, ChainBlock>,
         now: UtcMillis,
     ) -> Result<(), ChainError> {
+        self.recovered(round, canonical);
         self.release().await?;
         for (key, block, hash, revision) in retracted {
             self.pending.forget_leg(&key);

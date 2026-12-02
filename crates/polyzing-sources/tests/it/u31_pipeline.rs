@@ -250,6 +250,9 @@ pub(crate) struct Model {
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
     pub(crate) hot_omit_logs: HashSet<(u64, usize)>,
+    /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
+    /// backfill.
+    pub(crate) fail_sweeps: bool,
     /// The blocks from the first number on as the standby still serves them: a stale node.
     stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
@@ -440,6 +443,12 @@ impl Model {
                 .collect(),
             None => {
                 let to = number(&filter["toBlock"]);
+                if self.fail_sweeps && to <= self.finalized() {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "sweep unavailable".to_owned(),
+                    };
+                }
                 if let Some(wallet) = self.fail_backfill_of {
                     let topics = filter["topics"].as_array().cloned().unwrap_or_default();
                     let one = |topic: Option<&Value>| {
@@ -548,7 +557,13 @@ pub(crate) struct Book {
     pub(crate) ledger_trace: Vec<LogKey>,
     /// The fill counts of the trade legs the engine recorded as new or revised, in order.
     pub(crate) leg_fills: BTreeMap<FactKey, Vec<u16>>,
+    /// Per followed wallet and token, the transfers the ledger took, released or late, in the
+    /// order it took them.
+    pub(crate) pair_trace: BTreeMap<(Wallet, TokenId), Vec<Took>>,
 }
+
+/// A transfer the ledger took: its block, its log index and the balance after it, from 0.
+pub(crate) type Took = (u64, u64, i64);
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
 pub(crate) struct Engine {
@@ -745,12 +760,15 @@ impl Positions {
         for item in &transfer.items {
             for (wallet, sign) in [(transfer.from, -1), (transfer.to, 1)] {
                 if self.followed.contains(&wallet) && !self.stalled.contains(&wallet) {
-                    self.pending.entry(log.block).or_default().push((
-                        log.key,
-                        wallet,
-                        item.token,
-                        sign * item.amount.as_micros(),
-                    ));
+                    let delta = sign * item.amount.as_micros();
+                    self.pending
+                        .entry(log.block)
+                        .or_default()
+                        .push((log.key, wallet, item.token, delta));
+                    let mut book = lock(&self.book);
+                    let trace = book.pair_trace.entry((wallet, item.token)).or_default();
+                    let balance = trace.last().map_or(0, |(.., balance)| *balance) + delta;
+                    trace.push((log.block.get(), u64::from(log.key.log_index), balance));
                 }
             }
         }
