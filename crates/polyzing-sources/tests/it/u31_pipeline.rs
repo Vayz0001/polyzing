@@ -201,6 +201,8 @@ pub(crate) struct Model {
     pub(crate) fail_backfill_of: Option<Wallet>,
     /// Transactions `eth_getLogs` leaves out, whatever the hash.
     pub(crate) omit: HashSet<u64>,
+    /// Every call fails and every subscription is refused while set: both providers are down.
+    pub(crate) down: bool,
 }
 
 impl Model {
@@ -280,7 +282,7 @@ impl Model {
 
     fn logs(&self, params: &Value) -> RpcReply {
         let filter = &params[0];
-        if self.fail_logs {
+        if self.fail_logs || self.down {
             return RpcReply::Error {
                 code: -32_000,
                 message: "logs unavailable".to_owned(),
@@ -373,6 +375,9 @@ pub(crate) struct Book {
     pub(crate) positions: BTreeMap<(Wallet, TokenId), FinalizedPosition>,
     /// Wallets the ledger was told are stalled.
     pub(crate) stalled: BTreeSet<Wallet>,
+    /// Logs the ledger got at or below a block it had already finalized: the one order the
+    /// chain task promises is every log of a step before the step.
+    pub(crate) after_final: Vec<LogKey>,
     /// Facts sent, by the run that sent them.
     pub(crate) facts: u64,
 }
@@ -511,6 +516,7 @@ pub(crate) struct Positions {
     sizes: BTreeMap<(Wallet, TokenId), i64>,
     pending: BTreeMap<BlockNumber, Vec<(LogKey, Wallet, TokenId, i64)>>,
     stalled: BTreeSet<Wallet>,
+    finalized: Option<BlockNumber>,
 }
 
 impl Positions {
@@ -526,6 +532,7 @@ impl Positions {
             sizes,
             pending: BTreeMap::new(),
             stalled: BTreeSet::new(),
+            finalized: None,
         }
     }
 
@@ -533,6 +540,12 @@ impl Positions {
         let ChainEvent::Transfer(transfer) = &log.event else {
             return;
         };
+        if self
+            .finalized
+            .is_some_and(|finalized| log.block <= finalized)
+        {
+            lock(&self.book).after_final.push(log.key);
+        }
         for item in &transfer.items {
             for (wallet, sign) in [(transfer.from, -1), (transfer.to, 1)] {
                 if self.followed.contains(&wallet) && !self.stalled.contains(&wallet) {
@@ -593,6 +606,7 @@ impl WalletLedger for Positions {
     }
 
     fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition> {
+        self.finalized = self.finalized.max(Some(through));
         let later = self.pending.split_off(&BlockNumber::new(through.get() + 1));
         let mut changed = BTreeSet::new();
         for (_, deltas) in std::mem::replace(&mut self.pending, later) {
@@ -702,6 +716,12 @@ impl Rig {
             let blocks = Arc::clone(&model);
             fake.on("eth_getBlockByNumber", move |params| {
                 let model = lock(&blocks);
+                if model.down {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "down".to_owned(),
+                    };
+                }
                 let n = match params[0].as_str() {
                     Some("latest") => model.head,
                     Some("finalized") => model.finalized(),
@@ -711,6 +731,17 @@ impl Rig {
             });
             let logs = Arc::clone(&model);
             fake.on("eth_getLogs", move |params| lock(&logs).logs(params));
+            let subscribe = Arc::clone(&model);
+            fake.on("eth_subscribe", move |_| {
+                if lock(&subscribe).down {
+                    RpcReply::Error {
+                        code: -32_000,
+                        message: "down".to_owned(),
+                    }
+                } else {
+                    RpcReply::Result(Value::Null)
+                }
+            });
         }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("polyzing.db");
@@ -843,6 +874,25 @@ impl Rig {
         self.run
             .as_ref()
             .is_none_or(|run| run.task.task.is_finished())
+    }
+
+    /// Both providers go down for as long as `blocks` take, with the chain task running: their
+    /// sockets close, every call fails and every subscription is refused, while time passes a
+    /// minute at a time; then they come back.
+    pub(crate) async fn outage(&mut self, blocks: Vec<Vec<Spec>>) {
+        self.model().down = true;
+        for fake in [&self.hot, &self.standby] {
+            fake.drop_connections();
+        }
+        let minutes = blocks.len().div_ceil(30);
+        for logs in blocks {
+            self.model().mine(logs);
+        }
+        for _ in 0..minutes {
+            self.clock.advance(60 * SECOND);
+            self.tick().await;
+        }
+        self.model().down = false;
     }
 
     /// Blocks pass while the chain task is down: mined, but nobody hears them.

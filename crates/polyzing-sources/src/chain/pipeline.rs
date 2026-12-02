@@ -96,6 +96,13 @@ const TRADES: Subscription = Subscription {
 /// The positions of followed wallets, kept by the tracker (U33) inside the chain task: it sees
 /// every S2/S3 log in release order and answers with the position facts to send and, at each
 /// finality step, the rows to commit with it.
+///
+/// Each log reaches the ledger once, but not always in block order across a recovery: a
+/// backfill reaches only `BACKFILL_WINDOW` blocks below the head and a given-up one none, so the
+/// older blocks of a long gap, an outage or a restart come from the sweeps after newer live
+/// logs. What holds is that every log at or below a finality step's block arrives before
+/// [`WalletLedger::finalize`] of that step, so a ledger that folds its pending logs by block and
+/// log index commits exact positions.
 pub trait WalletLedger: Send {
     /// `wallet` is covered from `from` on: resumed from its stored coverage, or new and seeded
     /// at the block before `from`.
@@ -393,7 +400,8 @@ struct Chain<S> {
     silence: SilenceWatch,
     unseen: UnseenWatch,
     stalled: BTreeSet<Wallet>,
-    /// S1 resumed from stored coverage and is capped at an hour by the next sweep.
+    /// S1 was not read live for a while (it resumed from stored coverage, or its feed had a gap):
+    /// the next sweep caps it at an hour below the head.
     cap_trades: bool,
     counters: Counters,
     logs_read: u64,
@@ -929,6 +937,7 @@ where
             return;
         }
         self.live_from.remove(&carried);
+        self.cap_trades |= carried == Carried::Trades;
         if let Some(gap) = self.gaps.get_mut(&carried) {
             gap.from = gap.from.zip(from).map(|(open, new)| open.min(new));
             return;
@@ -1264,8 +1273,9 @@ where
 
     // --- sweeps ---
 
-    /// Caps a resumed S1's coverage at an hour below `head`, recording what it leaves out as a
-    /// gap. Only a resume is capped: a running S1 was read live, and its sweep only lags.
+    /// Caps S1's coverage at an hour below `head`, recording what it leaves out as a gap. Only an
+    /// S1 that was not read live is capped (a resume, a feed gap): one read live all along was
+    /// delivered as it happened, however far its sweep lags.
     async fn cap_trades(&mut self, head: BlockNumber) {
         let cursor = self.cursor.map(|cursor| cursor.number);
         let Some(start) = self.coverage.start(ChainFilter::Trades, cursor) else {
@@ -1298,8 +1308,11 @@ where
         let Some(head) = self.status_head() else {
             return;
         };
-        if std::mem::take(&mut self.cap_trades) {
+        if self.cap_trades {
             self.cap_trades(head).await;
+            // While S1's gap is open the head may be stale, as during an outage: the cap applies
+            // again once S1 is live at a fresh head.
+            self.cap_trades = self.gaps.contains_key(&Carried::Trades);
         }
         let cursor = self.cursor.map(|cursor| cursor.number);
         let mut filters = Vec::new();

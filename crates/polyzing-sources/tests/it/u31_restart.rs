@@ -247,8 +247,8 @@ async fn a_three_hour_outage_backfills_s1_for_an_hour_and_records_a_gap_while_s2
     let (_, from, through) = *capped[0];
     assert_eq!(from, cursor + 1);
     assert!(
-        (last - 1_801..last + 40).contains(&through),
-        "an hour back: {through} for {last}"
+        (last - 1_801..=last - 1_780).contains(&through),
+        "an hour back from the head at the restart: {through} for {last}"
     );
     for (n, fill) in &taker {
         let expected = u32::from(*n > through);
@@ -261,6 +261,85 @@ async fn a_three_hour_outage_backfills_s1_for_an_hour_and_records_a_gap_while_s2
     assert!(
         wallet_fills.iter().all(|fill| rig.alerts(&fill.leg()) == 1),
         "S2 is complete"
+    );
+    let covered = covered_from(&rig, ChainFilter::Trades).await.unwrap();
+    assert_eq!(covered.get(), through + 1);
+}
+
+#[tokio::test]
+async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete_and_exact() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let start = rig.model().head;
+
+    // Three hours: a taker trade every 100 blocks, the wallet's fill and a transfer to it between.
+    let mut taker = Vec::new();
+    let mut wallet_fills = Vec::new();
+    let mut received = 0;
+    let blocks: Vec<Vec<Spec>> = (1..=5_400_u64)
+        .map(|offset| {
+            let n = start + offset;
+            if offset.is_multiple_of(100) {
+                let fill = Spec::fill(20_000 + offset, wallet(46), None, 7, 2_000_000);
+                taker.push((n, fill.clone()));
+                vec![fill]
+            } else if offset % 100 == 50 {
+                let fill = Spec::fill(20_000 + offset, followed, Some(wallet(47)), 7, 2_000_000);
+                wallet_fills.push(fill.clone());
+                received += i64::try_from(offset).unwrap();
+                let transfer = Spec::transfer(30_000 + offset, wallet(47), followed, 13, offset);
+                vec![fill, transfer]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    rig.outage(blocks).await;
+    let cursor = rig.cursor();
+    assert!(
+        cursor <= start,
+        "no sweep ran while the providers were down"
+    );
+
+    let last = start + 5_400;
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    let (_, from, through) = *capped[0];
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (last - 1_801..=last - 1_780).contains(&through),
+        "an hour back from the head S1 came back at: {through} for {last}"
+    );
+    for (n, fill) in &taker {
+        let expected = u32::from(*n > through);
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            expected,
+            "S1 at {n}, gap through {through}"
+        );
+    }
+    assert!(
+        wallet_fills.iter().all(|fill| rig.alerts(&fill.leg()) == 1),
+        "S2 is complete"
+    );
+    assert_eq!(size(&rig, followed, 13), received, "sizes are exact");
+    assert!(
+        rig.book().after_final.is_empty(),
+        "{:?}",
+        rig.book().after_final
     );
     let covered = covered_from(&rig, ChainFilter::Trades).await.unwrap();
     assert_eq!(covered.get(), through + 1);
