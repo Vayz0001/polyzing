@@ -34,6 +34,8 @@
 //! the same holds, and reads the guild, channel and role listings for the setup helpers
 //! (`crate::setup`). The token goes only in an `Authorization: Bot` header marked sensitive, so
 //! `Debug` of a request shows no token; it is never in a path, a log, an error or a `Debug`.
+//! The token's own buffers are wiped when dropped, but not every copy: the header value and the
+//! HTTP client's buffers are not, so a memory dump of the process can still hold it.
 //! A new bot can post without ever connecting to the gateway: every call here is plain HTTP.
 
 use std::collections::HashMap;
@@ -579,7 +581,8 @@ impl BotToken {
         self.token.expose_secret()
     }
 
-    /// The `Authorization` header's value, in a buffer wiped on drop.
+    /// The `Authorization` header's value, in a buffer wiped on drop. The header made from it, and
+    /// the transport's copies, are not wiped.
     fn authorization(&self) -> Zeroizing<String> {
         let token = self.expose();
         let mut value = Zeroizing::new(String::with_capacity(4 + token.len()));

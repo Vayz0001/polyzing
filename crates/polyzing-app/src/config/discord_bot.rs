@@ -27,7 +27,7 @@ pub const BUILT: bool = true;
 pub const TOKEN_FILE: &str = "POLYZING_DISCORD_TOKEN_FILE";
 
 /// A token file is never longer than this: a token is about 72 characters.
-pub const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+pub const MAX_TOKEN_FILE_BYTES: usize = 4096;
 
 /// The Discord bot. `Debug` shows the file's path and the bot's application id, never the token.
 #[derive(Clone, Debug, Default)]
@@ -92,13 +92,16 @@ fn read_token(path: &std::path::Path) -> Result<BotToken, ConfigError> {
     if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
         return Err(invalid("not a regular file".to_owned()));
     }
-    let mut bytes = Zeroizing::new(Vec::new());
+    // Sized for the longest read, one byte past the limit to catch a longer file, so the buffer
+    // never grows: growing would leave the bytes read so far in a freed allocation, unwiped.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_TOKEN_FILE_BYTES + 1));
+    let limit = u64::try_from(MAX_TOKEN_FILE_BYTES + 1).unwrap_or(u64::MAX);
     std::fs::File::open(path)
         .map_err(unreadable)?
-        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .take(limit)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
-    if u64::try_from(bytes.len()).map_or(true, |len| len > MAX_TOKEN_FILE_BYTES) {
+    if bytes.len() > MAX_TOKEN_FILE_BYTES {
         return Err(invalid(format!(
             "the file is longer than {MAX_TOKEN_FILE_BYTES} bytes"
         )));
@@ -209,5 +212,19 @@ mod tests {
             assert!(!shown.contains(secretish), "{shown}");
             assert!(!shown.contains("Zz9fake"), "{shown}");
         }
+    }
+
+    #[test]
+    fn a_file_of_the_largest_length_is_read_and_one_byte_more_is_refused() {
+        let padded = |len: usize| {
+            let mut contents = TOKEN.as_bytes().to_vec();
+            contents.resize(len, b'\n');
+            contents
+        };
+        let (_dir, parsed) = with_file(&padded(MAX_TOKEN_FILE_BYTES));
+        assert!(parsed.unwrap().token.is_some());
+        let (_dir, parsed) = with_file(&padded(MAX_TOKEN_FILE_BYTES + 1));
+        let error = parsed.unwrap_err();
+        assert!(error.to_string().contains("longer than 4096 bytes"), "{error}");
     }
 }
