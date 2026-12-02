@@ -15,8 +15,8 @@ use polyzing_core::seams::ChainFilter;
 use polyzing_store::chain::{Fill, FillState, GapReason};
 
 use crate::u31_pipeline::{
-    DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest,
-    is_logs, matches, ranges_of, trades, wallet,
+    DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_logs, matches,
+    ranges_of, trades, wallet,
 };
 
 fn token(n: u64) -> TokenId {

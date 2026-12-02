@@ -1850,14 +1850,153 @@ async fn store_failing_keeps_memory_bounded(
     assert_eq!(rig.stored_fills(followed).await.len(), legs.len());
 }
 
+/// 30 virtual minutes of a followed wallet's fills while the store refuses their rows: the
+/// pending state stays below the 400-block cap plus a sweep's range, but every row owed is kept,
+/// one per leg, as its leg went out and nothing need make the row again; once the store works
+/// again every fill is alerted once and stored.
 #[tokio::test]
-async fn refused_fill_rows_keep_memory_bounded_and_are_all_stored_after() {
-    store_failing_keeps_memory_bounded(
-        wallet(12),
-        |faults, on| faults.record_fills = on,
-        |stats| stats.owed_fills,
-    )
+async fn refused_fill_rows_are_kept_past_the_cap_and_all_stored_after() {
+    let followed = wallet(12);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_fills = true;
+    let mut legs = Vec::new();
+    for tx in 301..=1_200_u64 {
+        let fill = Spec::fill(tx, followed, Some(wallet(13)), 12, 1_000_000);
+        legs.push(fill.leg());
+        rig.block(vec![fill]).await;
+        let stats = rig.stats();
+        // A log and a leg a block, below the cap.
+        assert!(stats.pending_facts <= 2 * 402, "{stats:?}");
+        // A block's leg is built once the next head closes its group.
+        assert!(
+            stats.owed_fills <= legs.len() && legs.len() <= stats.owed_fills + 1,
+            "{stats:?}"
+        );
+    }
+    assert!(rig.book().stalled.contains(&followed));
+
+    rig.faults().record_fills = false;
+    rig.until("finality catches up", 120, |rig| {
+        rig.stats().finality == pipeline_state::HEALTHY
+    })
     .await;
+    assert_eq!(rig.stats().owed_fills, 0);
+    let unalerted: Vec<_> = legs.iter().filter(|key| rig.alerts(key) != 1).collect();
+    assert!(
+        unalerted.is_empty(),
+        "{} fills not alerted once: {unalerted:?}",
+        unalerted.len()
+    );
+    assert_eq!(rig.stored_fills(followed).await.len(), legs.len());
+}
+
+#[tokio::test]
+async fn retraction_only_batches_behind_a_blocked_queue_keep_memory_bounded() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    // The engine's recorded revisions cannot be read, so the queue waits at its first new leg.
+    // Each block brings a new leg and the removal of the one before: a batch of one retraction.
+    rig.faults().lookup = true;
+    let mut before: Option<(u64, String, Spec)> = None;
+    let mut at_27_minutes = None;
+    for block in 0..900_u64 {
+        let fill = Spec::fill(1_000 + block, wallet(15), None, 7, 1_000_000);
+        let n = rig.block(vec![fill.clone()]).await;
+        if let Some((m, hash, spec)) = before.take() {
+            rig.removed(m, &hash, &[spec]).await;
+        }
+        before = Some((n, rig.model().hash_of(n), fill));
+        let stats = rig.stats();
+        // Two facts a block: what released logs made goes below the cap, what a sweep's late
+        // logs made is within its range.
+        assert!(stats.unsent_facts <= 2 * (402 + 300), "{stats:?}");
+        if block == 800 {
+            at_27_minutes = Some(stats);
+        }
+    }
+    let stats = rig.stats();
+    let earlier = at_27_minutes.unwrap();
+    assert!(
+        stats.unsent_facts.abs_diff(earlier.unsent_facts) <= 8,
+        "flat: {earlier:?} then {stats:?}"
+    );
+
+    rig.faults().lookup = false;
+    rig.until("finality catches up", 120, |rig| {
+        rig.stats().finality == pipeline_state::HEALTHY
+    })
+    .await;
+    assert_eq!(rig.stats().unsent_facts, 0);
+}
+
+#[tokio::test]
+async fn a_retraction_waiting_behind_a_blocked_batch_holds_finality_below_its_block() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(1_990, wallet(18), None, 7, 1_000_000);
+    let m = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    // The engine's recorded revisions cannot be read, so the next new leg's batch waits; then a
+    // reorg drops the first fill, and its removal queues a batch of one retraction behind it.
+    rig.faults().lookup = true;
+    let n = rig
+        .block(vec![Spec::fill(1_991, wallet(19), None, 7, 1_000_000)])
+        .await;
+    let old = rig.model().hash_of(m);
+    rig.model().reorg(m, &[1_990]);
+    rig.removed(m, &old, std::slice::from_ref(&fill)).await;
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.cursor() < m,
+        "finality waits below the queued retraction"
+    );
+
+    rig.faults().lookup = false;
+    rig.until("finality passes the blocked leg", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stats().unsent_facts, 0);
+}
+
+#[tokio::test]
+async fn a_refused_fill_row_past_the_cap_is_stored_although_the_sweeps_leave_its_log_out() {
+    let followed = wallet(16);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_fills = true;
+    let fill = Spec::fill(989, followed, Some(wallet(17)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    // Every later answer leaves the log out, under its block's own hash.
+    rig.model().omit_logs.insert((n, 0));
+    for _ in 0..420 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "finality stays below the owed row");
+    assert!(rig.book().stalled.contains(&followed), "past the cap");
+
+    rig.faults().record_fills = false;
+    rig.until("finality passes the fill", 60, |rig| rig.cursor() >= n)
+        .await;
+    let stored = rig.stored_fills(followed).await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].shares.as_micros(), 2_000_000);
+    assert_eq!(rig.alerts(&fill.leg()), 1);
 }
 
 #[tokio::test]

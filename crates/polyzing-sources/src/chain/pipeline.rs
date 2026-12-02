@@ -330,15 +330,14 @@ struct Request {
     tries: u32,
 }
 
-/// What made a batch of facts or an owed fill row, which says whether the pending cap may drop
-/// it.
+/// What made a batch of facts, which says whether the pending cap may drop it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Made {
     /// Logs the sequencer released: once it has forgotten their block, the sweep hands the block
     /// again as late logs, so what the cap drops comes back.
     Released,
-    /// Late logs, or a sweep's record of a retracted leg: nothing makes it again. It holds
-    /// finality below it, so the sweep range bounds it.
+    /// Late logs: nothing makes them again. The batch holds finality below it, so the sweep range
+    /// bounds it.
     Swept,
 }
 
@@ -356,6 +355,10 @@ struct Unsent {
     in_sweep: bool,
     /// Block times already known for it, by block and hash, such as the headers its sweep read.
     times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+    /// The lowest and the highest block of the logs that made it, whatever it holds: legs,
+    /// retractions or positions. Finality stays below the lowest while it waits, and the pending
+    /// cap drops it, when released logs made it, once the highest is below the cap.
+    blocks: Option<(BlockNumber, BlockNumber)>,
 }
 
 impl Unsent {
@@ -596,10 +599,12 @@ struct Chain<S> {
     sweep: SweepPhase,
     /// Facts waiting for their block times, in the order they were made.
     unsent: VecDeque<Unsent>,
-    /// Fill rows waiting for the store, in the order they were made.
-    /// Fill rows, current or retracted, the store has not taken yet. Finality stays below their
-    /// blocks until it has; a crash loses them, and the replay or the sweep makes them again.
-    fills_owed: Vec<(StoredFill, Made)>,
+    /// Fill rows, current or retracted, the store has not taken yet, in the order they were made,
+    /// one per leg and block hash. Finality stays below their blocks until it has. The pending
+    /// cap never drops them: their legs went out, and a provider may leave a log out of every
+    /// later answer under its block's own hash, so nothing would make the row again. A crash
+    /// loses them, and the replay or the sweep makes them again.
+    fills_owed: Vec<StoredFill>,
     /// What the engine recorded of the legs first built here since their last batch: the
     /// block hash and content hash of each.
     recorded: HashMap<FactKey, Recorded>,
@@ -1983,7 +1988,9 @@ where
             .collect();
         let updates = LegAggregator::new().apply(&fills);
         let positions = self.ledger.late(&late);
-        self.emit(Made::Swept, updates, positions, times).await
+        let blocks = bounds(late.iter().map(|log| log.block));
+        self.emit(Made::Swept, updates, positions, times, blocks)
+            .await
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, and legs
@@ -2138,9 +2145,9 @@ where
             .chain(
                 self.unsent
                     .iter()
-                    .filter_map(|batch| batch.leg_blocks().first().map(|(block, _)| *block)),
+                    .filter_map(|batch| batch.blocks.map(|(lowest, _)| lowest)),
             )
-            .chain(self.fills_owed.iter().map(|(row, _)| row.block))
+            .chain(self.fills_owed.iter().map(|row| row.block))
             .chain(self.doubtful.values().map(|doubt| doubt.block))
             .chain(
                 self.coverage
@@ -2492,7 +2499,12 @@ where
         self.pending.track(&released);
         let updates = self.legs.apply(&released);
         let positions = self.ledger.released(&released);
-        self.emit(Made::Released, updates, positions, BTreeMap::new())
+        let blocks = bounds(released.iter().map(|release| match release {
+            Release::Log(log) | Release::Removed(log) => log.log.block,
+            Release::Lapsed(pair) => pair.block,
+            Release::GaveUp(refetch) => refetch.block,
+        }));
+        self.emit(Made::Released, updates, positions, BTreeMap::new(), blocks)
             .await
     }
 
@@ -2504,6 +2516,7 @@ where
         updates: Vec<LegUpdate>,
         positions: Vec<Envelope>,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+        blocks: Option<(BlockNumber, BlockNumber)>,
     ) -> Result<(), ChainError> {
         if updates.is_empty() && positions.is_empty() {
             return Ok(());
@@ -2517,6 +2530,7 @@ where
                 .or(self.cursor.map(|cursor| cursor.number)),
             in_sweep: self.final_through.is_some(),
             times,
+            blocks,
         });
         self.send_unsent().await
     }
@@ -2621,12 +2635,12 @@ where
     /// `batch.times`.
     async fn send_batch(&mut self, batch: Unsent) -> Result<(), ChainError> {
         let Unsent {
-            made,
             updates,
             positions,
             final_through,
             in_sweep,
             times,
+            ..
         } = batch;
         let now = self.clock.now();
         let mut tokens: Vec<TokenId> = updates
@@ -2740,8 +2754,9 @@ where
             }
         }
         envelopes.extend(positions);
-        self.fills_owed
-            .extend(fills.into_iter().map(|row| (row, made)));
+        for row in fills {
+            self.owe_fill(row);
+        }
         self.store_fills().await;
         for envelope in envelopes {
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
@@ -2891,7 +2906,9 @@ where
                 envelope.occurred_at,
                 FillState::Current,
             );
-            self.fills_owed.extend(row.map(|row| (row, Made::Released)));
+            if let Some(row) = row {
+                self.owe_fill(row);
+            }
         }
         self.store_fills().await;
         self.pending.leg(&envelope, doubt.block);
@@ -2905,8 +2922,7 @@ where
             return;
         }
         let owed = std::mem::take(&mut self.fills_owed);
-        let rows = owed.iter().map(|(row, _)| row.clone()).collect();
-        if let Err(error) = self.store.record_fills(rows).await {
+        if let Err(error) = self.store.record_fills(owed.clone()).await {
             warn!(%error, "followed wallets' fills could not be stored; finality waits for them");
             self.store_failed();
             self.fills_owed = owed;
@@ -2924,10 +2940,32 @@ where
             .coverage
             .get(ChainFilter::Wallet(mark.wallet))
             .is_some()
-            && !self.fills_owed.iter().any(|(row, _)| *row == mark)
         {
-            self.fills_owed.push((mark, Made::Swept));
+            self.owe_fill(mark);
         }
+    }
+
+    /// Owes `row`. It takes the place of a row of its leg at its block hash owed already, unless
+    /// that one is a newer revision: the store would end with `row` either way.
+    fn owe_fill(&mut self, row: StoredFill) {
+        self.fills_owed.retain(|owed| {
+            (
+                owed.tx,
+                owed.wallet,
+                owed.token,
+                owed.side,
+                owed.role,
+                owed.block_hash,
+            ) != (
+                row.tx,
+                row.wallet,
+                row.token,
+                row.side,
+                row.role,
+                row.block_hash,
+            ) || owed.revision > row.revision
+        });
+        self.fills_owed.push(row);
     }
 
     /// Reads the revision the engine recorded of each leg `updates` builds for the first time
@@ -2999,9 +3037,9 @@ where
     }
 
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
-    /// `Unknown(finality_stalled)`. Facts not sent and fill rows not stored that released logs
-    /// made go with it: those logs were pending too, so their wallets are among these, and the
-    /// sweep hands their blocks again as late logs.
+    /// `Unknown(finality_stalled)`. Facts not sent that released logs made go with it: those logs
+    /// were pending too, so their wallets are among these, and the sweep hands their blocks again
+    /// as late logs. Fill rows owed stay (`fills_owed`).
     fn cap_pending(&mut self) {
         let Some(head) = self.head else {
             return;
@@ -3015,14 +3053,8 @@ where
             }
         }
         self.unsent.retain(|batch| {
-            batch.made == Made::Swept
-                || batch
-                    .leg_blocks()
-                    .last()
-                    .is_none_or(|(block, _)| *block >= floor)
+            batch.made == Made::Swept || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
         });
-        self.fills_owed
-            .retain(|(row, made)| *made == Made::Swept || row.block >= floor);
     }
 
     fn publish(&self) {
@@ -3187,6 +3219,14 @@ fn retraction_mark(key: &FactKey, block: BlockNumber, hash: BlockHash) -> Option
         fill_count: 0,
         condition_id: None,
         state: FillState::Retracted,
+    })
+}
+
+/// The lowest and the highest of `blocks`.
+fn bounds(blocks: impl IntoIterator<Item = BlockNumber>) -> Option<(BlockNumber, BlockNumber)> {
+    blocks.into_iter().fold(None, |bounds, block| match bounds {
+        None => Some((block, block)),
+        Some((lowest, highest)) => Some((lowest.min(block), highest.max(block))),
     })
 }
 
