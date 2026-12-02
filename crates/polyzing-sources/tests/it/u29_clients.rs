@@ -1657,6 +1657,16 @@ mod capture {
                 .unwrap_or(0)
         }
 
+        /// Each counter whose rendered key starts with `prefix`: the rest of its key and its count.
+        pub(super) fn counters_with_prefix(&self, prefix: &str) -> Vec<(String, u64)> {
+            self.counters
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(key, count)| Some((key.strip_prefix(prefix)?.to_owned(), *count)))
+                .collect()
+        }
+
         pub(super) fn logs(&self) -> Vec<String> {
             self.logs.lock().unwrap().clone()
         }
@@ -1790,11 +1800,12 @@ async fn throttled_waits_carry_up_to_a_second_of_jitter() {
 }
 
 #[test]
-fn every_recorded_fixture_parses_without_unknown_fields() {
+fn every_recorded_fixture_parses_without_unknown_fields_or_rejected_rows() {
     let root =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../polyzing-testkit/fixtures");
     let mut checked = Vec::new();
     let mut unclassified = Vec::new();
+    let mut unscanned = Vec::new();
     for dir in ["data_api", "gamma"] {
         let mut paths: Vec<_> = std::fs::read_dir(root.join(dir))
             .unwrap()
@@ -1805,37 +1816,50 @@ fn every_recorded_fixture_parses_without_unknown_fields() {
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
             let body = std::fs::read(&path).unwrap();
             let mut notes = ParseNotes::default();
-            match name.as_str() {
+            let (rows, rejected) = match name.as_str() {
                 // `/v2/positions/combos` is not a route of this client.
                 "v2_positions_combos_combo_holder.json" => continue,
-                name if name.starts_with("v2_trades_") => {
-                    parse_trades(&body, &mut notes).unwrap();
-                }
-                name if name.starts_with("v2_positions_open_") => {
-                    parse_positions(&body, &mut notes).unwrap();
-                }
+                name if name.starts_with("v2_trades_") => (
+                    "data",
+                    parse_trades(&body, &mut notes).unwrap().rows.rejected,
+                ),
+                name if name.starts_with("v2_positions_open_") => (
+                    "data",
+                    parse_positions(&body, &mut notes).unwrap().rows.rejected,
+                ),
                 name if name.starts_with("v2_tokens_") => {
-                    parse_tokens(&body, &mut notes).unwrap();
+                    ("data", parse_tokens(&body, &mut notes).unwrap().rejected)
                 }
-                name if name.starts_with("v2_resolutions_") => {
-                    parse_resolutions(&body, &mut notes).unwrap();
-                }
+                name if name.starts_with("v2_resolutions_") => (
+                    "data",
+                    parse_resolutions(&body, &mut notes).unwrap().rejected,
+                ),
                 name if name.starts_with("v2_status") => {
                     parse_status(&body, &mut notes).unwrap();
+                    ("data", Vec::new())
                 }
-                name if name.starts_with("markets_keyset_") => {
-                    parse_markets(&body, &mut notes).unwrap();
-                }
+                name if name.starts_with("markets_keyset_") => (
+                    "markets",
+                    parse_markets(&body, &mut notes).unwrap().markets.rejected,
+                ),
                 other => {
                     unclassified.push(format!("{dir}/{other}"));
                     continue;
                 }
-            }
+            };
             let unknown: Vec<_> = notes.unknown_fields().collect();
             assert!(
                 unknown.is_empty(),
                 "{dir}/{name} has fields no parser knows: {unknown:?}"
             );
+            assert!(
+                rejected.is_empty(),
+                "{dir}/{name} has rejected rows: {rejected:?}"
+            );
+            unscanned.extend(nested_objects(&body, rows).into_iter().filter(|field| {
+                !SCANNED_NESTED.contains(&field.as_str())
+                    && !UNSCANNED_NESTED.contains(&field.as_str())
+            }));
             checked.push(name);
         }
     }
@@ -1843,7 +1867,77 @@ fn every_recorded_fixture_parses_without_unknown_fields() {
         unclassified.is_empty(),
         "no parser is named for {unclassified:?}"
     );
+    assert!(
+        unscanned.is_empty(),
+        "rows hold objects whose fields nothing checks: {unscanned:?}"
+    );
     assert_eq!(checked.len(), 10, "{checked:?}");
+}
+
+/// Row fields holding objects whose own fields the parsers scan.
+const SCANNED_NESTED: &[&str] = &["tags"];
+
+/// Row fields holding objects the parsers neither read nor scan, so a new field inside them goes
+/// unnoticed: Gamma's market `events`, `feeSchedule` and `cryptoMarketConfig`.
+const UNSCANNED_NESTED: &[&str] = &["cryptoMarketConfig", "events", "feeSchedule"];
+
+/// The fields of the rows under `rows` that hold an object or an array of objects.
+#[cfg(test)]
+fn nested_objects(body: &[u8], rows: &str) -> std::collections::BTreeSet<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let rows = value[rows].as_array().cloned().unwrap_or_default();
+    rows.iter()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(|row| row.iter())
+        .filter(|(_, field)| {
+            field.is_object()
+                || field
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(serde_json::Value::is_object))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+#[test]
+fn nested_and_rejected_objects_note_their_unknown_fields() {
+    let market = |extra: &str| {
+        format!(
+            r#""conditionId":"0x{c}","version":"v1","closed":false,"updatedAt":"2026-11-30T07:45:27Z","outcomes":"[\"Yes\", \"No\"]","clobTokenIds":"[\"10\", \"11\"]"{extra}"#,
+            c = "01".repeat(32)
+        )
+    };
+    // A renamed required field rejects the row, and its new name is still noted.
+    let mut notes = ParseNotes::default();
+    let renamed = market("").replace("conditionId", "conditionHash");
+    let page = parse_markets(&gamma_page(&renamed), &mut notes).unwrap();
+    assert_eq!(page.markets.rejected.len(), 1);
+    assert_eq!(
+        notes.unknown_fields().collect::<Vec<_>>(),
+        ["conditionHash"]
+    );
+
+    let mut notes = ParseNotes::default();
+    let renamed = String::from_utf8(trade_page(&[r#""size":1,"price":0.5"#]))
+        .unwrap()
+        .replace("proxy_wallet", "proxyWallet");
+    let page = parse_trades(renamed.as_bytes(), &mut notes).unwrap();
+    assert_eq!(page.rows.rejected.len(), 1);
+    assert_eq!(notes.unknown_fields().collect::<Vec<_>>(), ["proxyWallet"]);
+
+    let mut notes = ParseNotes::default();
+    let page = parse_markets(
+        &gamma_page(&market(
+            r#","tags":[{"id":"1","slug":"crypto","brandNewTagField":true}]"#,
+        )),
+        &mut notes,
+    )
+    .unwrap();
+    assert_eq!(page.markets.parsed[0].tags.len(), 1);
+    assert_eq!(
+        notes.unknown_fields().collect::<Vec<_>>(),
+        ["tags.brandNewTagField"]
+    );
 }
 
 #[test]
@@ -1904,59 +1998,75 @@ fn one_response_notes_a_bounded_number_of_unknown_names() {
 }
 
 #[test]
-fn unknown_fields_are_counted_and_logged_once_by_name_within_a_bound() {
+fn clients_share_one_bound_on_unknown_field_labels() {
     let names_per_call = 30;
-    let calls = MAX_SEEN_FIELDS.div_ceil(names_per_call) + 1;
+    let calls = MAX_SEEN_FIELDS.div_ceil(names_per_call);
     let ((), seen) = observed(async move {
-        let fake = FakeDataApi::spawn().await.unwrap();
-        let served = Arc::new(AtomicUsize::new(0));
-        fake.on("/v2/tokens", move |_| {
-            let call = served.fetch_add(1, Ordering::SeqCst) % calls;
-            let fields: String = (call * names_per_call..(call + 1) * names_per_call)
-                .map(|n| format!(r#","f{n:03}":"SECRET""#))
-                .collect();
-            ok(format!(
-                r#"{{"data":[{{"token_id":"1","condition_id":"0x{c}","module":"binary"{fields}}}]}}"#,
-                c = "0c".repeat(32)
-            )
-            .as_bytes())
-        });
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
-        let client = data_client(Arc::clone(&clock), &fake.origin(), budget(clock));
         let batch = TokenBatch::new([TokenId::from_be_bytes([1; 32])]).unwrap();
-        // Every response once, then the first again.
-        for _ in 0..=calls {
-            let rows = client.tokens(&batch).await.unwrap();
-            assert_eq!(rows.parsed.len(), 1);
+        // Two clients, as when a client is recreated, each sent names the other never sees.
+        for prefix in ["a", "b"] {
+            let fake = FakeDataApi::spawn().await.unwrap();
+            let served = Arc::new(AtomicUsize::new(0));
+            fake.on("/v2/tokens", move |_| {
+                let call = served.fetch_add(1, Ordering::SeqCst) % calls;
+                let fields: String = (call * names_per_call..(call + 1) * names_per_call)
+                    .map(|n| format!(r#","{prefix}{n:03}":"SECRET""#))
+                    .collect();
+                ok(format!(
+                    r#"{{"data":[{{"token_id":"1","condition_id":"0x{c}","module":"binary"{fields}}}]}}"#,
+                    c = "0c".repeat(32)
+                )
+                .as_bytes())
+            });
+            let client = data_client(
+                Arc::clone(&clock),
+                &fake.origin(),
+                budget(Arc::clone(&clock)),
+            );
+            // Every response once, then the first again.
+            for _ in 0..=calls {
+                let rows = client.tokens(&batch).await.unwrap();
+                assert_eq!(rows.parsed.len(), 1);
+            }
+            fake.shutdown().await.unwrap();
         }
-        fake.shutdown().await.unwrap();
     });
 
-    let count = |field: &str| {
-        seen.counter(
-            "api_unknown_fields_total",
-            &[("endpoint", "tokens"), ("field", field)],
-        )
-    };
-    assert_eq!(count("f000"), 2, "seen again on the repeat");
-    assert_eq!(count(&format!("f{:03}", MAX_SEEN_FIELDS - 1)), 1);
+    // Other tests in this process may hold labels of the shared bound too, so these bound the
+    // labels from above rather than name them.
+    let counted = seen
+        .counters_with_prefix(r#"api_unknown_fields_total[("endpoint", "tokens"), ("field", ""#);
+    let total: u64 = counted.iter().map(|(_, count)| count).sum();
+    let names = 2 * calls * names_per_call;
+    let repeats = 2 * names_per_call;
     assert_eq!(
-        count(&format!("f{MAX_SEEN_FIELDS:03}")),
-        0,
-        "past the bound"
+        total,
+        u64::try_from(names + repeats).unwrap(),
+        "once per response"
     );
-    let past_the_bound = calls * names_per_call - MAX_SEEN_FIELDS;
-    assert_eq!(count(OTHER_FIELD), u64::try_from(past_the_bound).unwrap());
+    let labelled: Vec<_> = counted
+        .iter()
+        .filter(|(label, _)| label.as_str() != format!(r#"{OTHER_FIELD}")]"#))
+        .collect();
+    assert!(
+        labelled.len() <= MAX_SEEN_FIELDS,
+        "{} labels between two clients",
+        labelled.len()
+    );
+    assert!(
+        labelled
+            .iter()
+            .filter(|(label, _)| label.starts_with("a00") || label.starts_with("b00"))
+            .all(|(_, count)| *count == 2),
+        "a labelled name keeps its label on the repeat: {labelled:?}"
+    );
     let logs = seen.logs();
     let first_sightings = logs
         .iter()
         .filter(|line| line.contains("does not know"))
         .count();
-    assert_eq!(
-        first_sightings,
-        MAX_SEEN_FIELDS + 1,
-        "each name once, and the overflow once: {logs:?}"
-    );
+    assert_eq!(first_sightings, labelled.len() + 1, "{logs:?}");
     assert!(logs.iter().all(|line| !line.contains("SECRET")), "{logs:?}");
 }
 

@@ -753,8 +753,9 @@ fn wire<'a, W: Deserialize<'a>>(
     object(raw, known, "", notes).map_err(|err| RowError::Shape(err.to_string()))
 }
 
-/// Parses the JSON object `raw` as `W`, then notes the names of its fields that `known` (sorted)
-/// does not list, each prefixed with `prefix`. Serde's `flatten` would collect them in one pass,
+/// Notes the names of the JSON object `raw`'s fields that `known` (sorted) does not list, each
+/// prefixed with `prefix`, then parses it as `W`. The names are noted first so that a renamed
+/// field which makes `W` fail is still seen. Serde's `flatten` would collect them in one pass,
 /// but it cannot hold the borrowed raw values these wires use.
 pub(crate) fn object<'a, W: Deserialize<'a>>(
     raw: &'a str,
@@ -762,7 +763,6 @@ pub(crate) fn object<'a, W: Deserialize<'a>>(
     prefix: &'static str,
     notes: &mut ParseNotes,
 ) -> Result<W, serde_json::Error> {
-    let parsed = serde_json::from_str(raw)?;
     let mut fields = serde_json::Deserializer::from_str(raw);
     fields.deserialize_map(FieldScan {
         known,
@@ -770,7 +770,7 @@ pub(crate) fn object<'a, W: Deserialize<'a>>(
         notes,
     })?;
     fields.end()?;
-    Ok(parsed)
+    serde_json::from_str(raw)
 }
 
 /// Visits an object's field names, skipping their values.

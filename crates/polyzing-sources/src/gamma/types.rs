@@ -8,8 +8,10 @@
 //! ids cannot be read, or when it has a different number of outcomes and ids, since its tokens
 //! could not be mapped. A tag whose slug is not a valid [`Tag`] is left out, since no rule can name
 //! it, and counted as dropped in [`ParseNotes`], as are invalid slugs. Market and envelope field
-//! names that Gamma is not known to send are noted there too; a tag's own fields are not read
-//! beyond its slug and are not checked.
+//! names that Gamma is not known to send are noted there too, as are a tag's (as `tags.<name>`).
+//! The market objects the client neither reads nor checks are `events`, `feeSchedule` and
+//! `cryptoMarketConfig`: a new field inside them goes unnoticed. The recorded-fixture test fails
+//! when a market gains another such object.
 
 use std::fmt;
 
@@ -128,6 +130,21 @@ pub fn parse_gamma_time(text: &str) -> Result<UtcMillis, TimeError> {
 // The fields of the envelope and of a market that Gamma is known to send: those of the recorded
 // fixtures and `tags`. Sorted, for a binary search.
 const ENVELOPE_FIELDS: &[&str] = &["markets", "next_cursor"];
+/// A tag's fields, as Gamma documents its tag object.
+const TAG_FIELDS: &[&str] = &[
+    "createdAt",
+    "createdBy",
+    "forceHide",
+    "forceShow",
+    "id",
+    "isCarousel",
+    "label",
+    "publishedAt",
+    "requiresTranslation",
+    "slug",
+    "updatedAt",
+    "updatedBy",
+];
 const MARKET_FIELDS: &[&str] = &[
     "acceptingOrders",
     "acceptingOrdersTimestamp",
@@ -272,11 +289,12 @@ struct MarketWire<'a> {
     #[serde(default)]
     closed_time: Option<&'a str>,
     #[serde(default)]
-    tags: Option<Vec<TagWire>>,
+    tags: Option<Vec<&'a RawValue>>,
 }
 
 #[derive(Deserialize)]
 struct TagWire {
+    // The other tag fields are known only to be ignored.
     #[serde(default)]
     slug: Option<String>,
 }
@@ -352,11 +370,15 @@ fn invalid(field: &'static str, reason: impl fmt::Display) -> RowError {
     RowError::invalid(field, reason)
 }
 
-/// The tags whose slugs are valid; the others are noted as dropped.
-fn tags(wire: Vec<TagWire>, notes: &mut ParseNotes) -> Vec<Tag> {
-    wire.into_iter()
-        .filter_map(|tag| {
-            let parsed = tag.slug.and_then(|slug| slug.parse().ok());
+/// The tags whose slugs are valid; the others, and anything that is not a tag object, are noted
+/// as dropped.
+fn tags(raw: Vec<&RawValue>, notes: &mut ParseNotes) -> Vec<Tag> {
+    raw.into_iter()
+        .filter_map(|raw| {
+            let parsed = object::<TagWire>(raw.get(), TAG_FIELDS, "tags.", notes)
+                .ok()
+                .and_then(|tag| tag.slug)
+                .and_then(|slug| slug.parse().ok());
             if parsed.is_none() {
                 notes.note_dropped("tags.slug");
             }
@@ -385,11 +407,11 @@ fn optional_time(field: &'static str, text: Option<&str>) -> Result<Option<UtcMi
 
 #[cfg(test)]
 mod tests {
-    use super::{ENVELOPE_FIELDS, MARKET_FIELDS};
+    use super::{ENVELOPE_FIELDS, MARKET_FIELDS, TAG_FIELDS};
 
     #[test]
     fn known_field_lists_are_sorted_for_their_binary_search() {
-        for list in [ENVELOPE_FIELDS, MARKET_FIELDS] {
+        for list in [ENVELOPE_FIELDS, MARKET_FIELDS, TAG_FIELDS] {
             assert!(list.is_sorted_by(|a, b| a < b), "{list:?}");
         }
     }

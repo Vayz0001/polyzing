@@ -14,9 +14,11 @@
 //!
 //! Field names a response carries that the parsers do not know are counted in
 //! `api_unknown_fields_total{endpoint,field}` and logged the first time each is seen (names only,
-//! never values). At most [`MAX_SEEN_FIELDS`] names per client get their own label; later ones
-//! are counted as [`OTHER_FIELD`], so a hostile upstream cannot grow memory or the metric's
-//! cardinality. Values dropped as invalid (slugs, tags) are counted in
+//! never values); the counter counts the responses that carry a name, not its occurrences in
+//! their rows. Metric labels are process-wide, so is their bound: at most [`MAX_SEEN_FIELDS`]
+//! names, over every client and endpoint, get their own label, and later ones are counted as
+//! [`OTHER_FIELD`], so neither a hostile upstream nor recreated clients can grow memory or the
+//! metric's cardinality. Values dropped as invalid (slugs, tags) are counted in
 //! `api_values_dropped_total{endpoint,field}`, and rejected rows in
 //! `api_rows_rejected_total{route}`.
 //!
@@ -58,7 +60,7 @@ pub const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The wait after a 429 or 503 that names none.
 const MISSING_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// The most unknown field names, over all endpoints, one client counts under their own label.
+/// The most unknown field names, over all clients and endpoints, counted under their own label.
 pub const MAX_SEEN_FIELDS: usize = 64;
 
 /// `Retry-After` as an HTTP date (RFC 9110 IMF-fixdate): `Wed, 02 Dec 2026 03:18:24 GMT`.
@@ -440,9 +442,45 @@ pub(crate) struct Fetcher {
     origin: Url,
     budget: Arc<Budget>,
     clock: Arc<dyn Clock>,
-    /// The unknown field names with their own label, by endpoint; at most [`MAX_SEEN_FIELDS`]
-    /// besides one [`OTHER_FIELD`] per endpoint.
-    seen_fields: Arc<Mutex<BTreeSet<(&'static str, String)>>>,
+}
+
+/// The unknown field names that have their own metric label, shared by every client in the
+/// process.
+static SEEN_FIELDS: SeenFields = SeenFields::new();
+
+/// Unknown field names with their own label, by endpoint: at most [`MAX_SEEN_FIELDS`] of them,
+/// and the endpoints whose names overflowed into [`OTHER_FIELD`].
+struct SeenFields(Mutex<SeenNames>);
+
+struct SeenNames {
+    named: BTreeSet<(&'static str, String)>,
+    overflowed: BTreeSet<&'static str>,
+}
+
+impl SeenFields {
+    const fn new() -> Self {
+        Self(Mutex::new(SeenNames {
+            named: BTreeSet::new(),
+            overflowed: BTreeSet::new(),
+        }))
+    }
+
+    /// The label `name` of `endpoint` is counted under, and whether that label is new.
+    fn label_of<'n>(&self, endpoint: &'static str, name: &'n str) -> (&'n str, bool) {
+        // A poisoned set is still a set of names: a panic elsewhere cannot leave it half-written.
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if name != OTHER_FIELD {
+            let key = (endpoint, name.to_owned());
+            if seen.named.contains(&key) {
+                return (name, false);
+            }
+            if seen.named.len() < MAX_SEEN_FIELDS {
+                seen.named.insert(key);
+                return (name, true);
+            }
+        }
+        (OTHER_FIELD, seen.overflowed.insert(endpoint))
+    }
 }
 
 impl Fetcher {
@@ -467,19 +505,18 @@ impl Fetcher {
             origin,
             budget,
             clock,
-            seen_fields: Arc::default(),
         })
     }
 
     /// Counts what parsing a response of `endpoint` noted, and logs each unknown field name the
-    /// first time this client sees it.
+    /// first time the process sees it.
     pub(crate) fn report(&self, endpoint: &'static str, notes: &ParseNotes) {
         for (field, count) in notes.dropped() {
             metrics::counter!("api_values_dropped_total", "endpoint" => endpoint, "field" => field)
                 .increment(count);
         }
         for name in notes.unknown_fields() {
-            let (label, first) = self.label_of(endpoint, name);
+            let (label, first) = SEEN_FIELDS.label_of(endpoint, name);
             if first {
                 tracing::warn!(
                     endpoint,
@@ -490,28 +527,6 @@ impl Fetcher {
             metrics::counter!("api_unknown_fields_total", "endpoint" => endpoint, "field" => label.to_owned())
                 .increment(1);
         }
-    }
-
-    /// The label `name` is counted under, and whether this is its first sighting.
-    fn label_of<'n>(&self, endpoint: &'static str, name: &'n str) -> (&'n str, bool) {
-        // A poisoned set is still a set of names: a panic elsewhere cannot leave it half-written.
-        let mut seen = self
-            .seen_fields
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let key = (endpoint, name.to_owned());
-        if seen.contains(&key) {
-            return (name, false);
-        }
-        let others = seen
-            .iter()
-            .filter(|(_, field)| field == OTHER_FIELD)
-            .count();
-        if name != OTHER_FIELD && seen.len().saturating_sub(others) < MAX_SEEN_FIELDS {
-            seen.insert(key);
-            return (name, true);
-        }
-        (OTHER_FIELD, seen.insert((endpoint, OTHER_FIELD.to_owned())))
     }
 
     /// `_cb=<now in ms>`: the CDNs in front of both APIs cache listings for up to 300 s, and a
@@ -597,4 +612,53 @@ fn parse_retry_after(value: &str, now: UtcMillis) -> Option<Duration> {
 struct ErrorBody {
     #[serde(default)]
     code: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SEEN_FIELDS, OTHER_FIELD, SeenFields};
+
+    #[test]
+    fn the_seen_names_are_bounded_over_every_endpoint() {
+        let seen = SeenFields::new();
+        let names: Vec<String> = (0..=MAX_SEEN_FIELDS).map(|n| format!("f{n}")).collect();
+        let (first, rest) = names.split_at(MAX_SEEN_FIELDS / 2);
+        for name in first {
+            assert_eq!(seen.label_of("trades", name), (name.as_str(), true));
+        }
+        let (fits, past) = rest.split_at(rest.len() - 1);
+        for name in fits {
+            assert_eq!(seen.label_of("gamma_markets", name), (name.as_str(), true));
+        }
+        assert_eq!(
+            seen.label_of("trades", &first[0]),
+            (first[0].as_str(), false)
+        );
+        assert_eq!(
+            seen.label_of("gamma_markets", &past[0]),
+            (OTHER_FIELD, true)
+        );
+        assert_eq!(
+            seen.label_of("gamma_markets", "another"),
+            (OTHER_FIELD, false)
+        );
+        assert_eq!(seen.label_of("trades", "another"), (OTHER_FIELD, true));
+        assert_eq!(
+            seen.label_of("trades", &first[0]),
+            (first[0].as_str(), false)
+        );
+        assert_eq!(
+            seen.label_of("tokens", &first[0]),
+            (OTHER_FIELD, true),
+            "names are per endpoint"
+        );
+    }
+
+    #[test]
+    fn a_noted_overflow_is_never_a_name_of_its_own() {
+        let seen = SeenFields::new();
+        assert_eq!(seen.label_of("tokens", OTHER_FIELD), (OTHER_FIELD, true));
+        assert_eq!(seen.label_of("tokens", "f0"), ("f0", true));
+        assert_eq!(seen.label_of("tokens", OTHER_FIELD), (OTHER_FIELD, false));
+    }
 }
