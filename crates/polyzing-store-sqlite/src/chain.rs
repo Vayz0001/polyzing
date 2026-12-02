@@ -146,9 +146,28 @@ fn insert_gap(tx: &Transaction<'_>, gap: &Gap) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Inserts `fill`, or replaces the stored row of its leg when `fill` is not an older revision;
-/// a retraction replaces it only at the block hash it retracts.
+/// Inserts `fill`, or replaces the stored row of its leg when `fill` is not an older revision.
+/// A retraction inserts nothing: it marks the stored row of its leg retracted while that row is
+/// at the block hash it retracts and not a newer revision, and reads nothing else of `fill`, so
+/// the chain task can retract a row by leg, hash and revision without reading it back.
 fn upsert_fill(tx: &Transaction<'_>, fill: &Fill) -> rusqlite::Result<()> {
+    if fill.state == FillState::Retracted {
+        tx.prepare_cached(
+            "UPDATE fills SET state = 'retracted'
+             WHERE tx = ?1 AND wallet = ?2 AND token = ?3 AND side = ?4 AND role = ?5
+                 AND block_hash = ?6 AND revision <= ?7",
+        )?
+        .execute(params![
+            fill.tx.as_bytes(),
+            fill.wallet.as_bytes(),
+            fill.token.as_be_bytes(),
+            side_of(fill.side),
+            role_name(fill.role),
+            fill.block_hash.as_bytes(),
+            fill.revision,
+        ])?;
+        return Ok(());
+    }
     tx.prepare_cached(&format!(
         "INSERT INTO fills ({FILL_COLUMNS})
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
@@ -158,8 +177,7 @@ fn upsert_fill(tx: &Transaction<'_>, fill: &Fill) -> rusqlite::Result<()> {
              shares = excluded.shares, notional = excluded.notional, price = excluded.price,
              fill_count = excluded.fill_count, condition_id = excluded.condition_id,
              state = excluded.state
-         WHERE excluded.revision >= fills.revision
-             AND (excluded.state = 'current' OR excluded.block_hash = fills.block_hash)"
+         WHERE excluded.revision >= fills.revision"
     ))?
     .execute(params![
         fill.tx.as_bytes(),

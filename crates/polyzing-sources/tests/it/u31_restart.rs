@@ -617,3 +617,35 @@ async fn a_final_transfer_replayed_live_right_after_a_restart_arrives_late() {
     assert_eq!(size(&rig, followed, 9), 3_000_000);
     assert_eq!(rig.book().late_arrivals, vec![(m, 0)]);
 }
+
+#[tokio::test]
+async fn a_fill_retraction_the_store_refused_before_a_crash_is_stored_after_restart() {
+    let followed = wallet(92);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(920, followed, Some(wallet(93)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.stored_fills(followed).await.len(), 1);
+    // A reorg drops the fill: the engine commits its retraction, the store refuses the row's.
+    rig.faults().record_fills = true;
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[920]);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await.len(), 1, "refused");
+    rig.kill().await;
+    assert!(rig.cursor() < n, "finality stayed below the refused row");
+
+    rig.faults().record_fills = false;
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}

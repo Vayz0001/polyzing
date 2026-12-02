@@ -385,5 +385,57 @@ where
         &read,
     )?;
 
+    suite.case("a retraction names its row by leg, hash and revision, and inserts nothing");
+    let wallet_4 = |tx| fill(4, tx, 50, 1).ok_or_else(|| suite.failure("a valid fill", tx));
+    let (kept, absent) = (wallet_4(51)?, wallet_4(52)?);
+    // A retraction carries nothing of its row but the leg, the hash and the revision.
+    let mark = |row: &Fill, revision| Fill {
+        revision,
+        occurred_at: at(0),
+        shares: Shares::ZERO,
+        notional: Usdc::ZERO,
+        fill_count: 0,
+        condition_id: None,
+        state: FillState::Retracted,
+        ..row.clone()
+    };
+    suite.ok("record_fills", store.record_fills(vec![kept.clone()]).await)?;
+    suite.ok(
+        "record_fills",
+        store
+            .record_fills(vec![mark(&kept, 0), mark(&absent, 5)])
+            .await,
+    )?;
+    suite.ok(
+        "record_fills",
+        store.record_fills(vec![absent.clone()]).await,
+    )?;
+    let read = suite.ok(
+        "fills_between",
+        store
+            .fills_between(&[wallet(4)], at(0), at(100), limit(10))
+            .await,
+    )?;
+    suite.eq(
+        "a retraction of an older revision leaves the row; one of no row makes none",
+        &vec![kept.clone(), absent.clone()],
+        &read,
+    )?;
+    suite.ok(
+        "record_fills",
+        store.record_fills(vec![mark(&kept, 1)]).await,
+    )?;
+    let read = suite.ok(
+        "fills_between",
+        store
+            .fills_between(&[wallet(4)], at(0), at(100), limit(10))
+            .await,
+    )?;
+    suite.eq(
+        "a retraction at the row's revision marks it",
+        &vec![absent],
+        &read,
+    )?;
+
     Ok(suite.passed())
 }

@@ -20,7 +20,8 @@ use std::time::Duration;
 use polyzing_core::event::envelope::{Envelope, Finality};
 use polyzing_core::event::fact::{ChainId, FactKey};
 use polyzing_core::event::kinds::Role;
-use polyzing_core::ids::{BlockHash, BlockNumber, Wallet};
+use polyzing_core::ids::{BlockHash, BlockNumber, TokenId, TxHash, Wallet};
+use polyzing_core::money::Side;
 use polyzing_core::seams::ChainBlock;
 use polyzing_store::seen::{SeenFact, SeenFacts};
 use tracing::warn;
@@ -98,16 +99,33 @@ pub fn wallets_of(log: &DecodedLog) -> Vec<Wallet> {
 /// The wallet and role of a trade leg's fact key, `leg:<chain>:<tx>:<wallet>:<token>:<side>:<role>`.
 #[must_use]
 pub fn leg_parts(key: &FactKey) -> Option<(Wallet, Role)> {
+    leg_identity(key).map(|(_, wallet, _, _, role)| (wallet, role))
+}
+
+/// The transaction, wallet, token, side and role of a trade leg's fact key.
+#[must_use]
+pub fn leg_identity(key: &FactKey) -> Option<(TxHash, Wallet, TokenId, Side, Role)> {
     let parts: Vec<&str> = key.as_str().split(':').collect();
-    let ["leg", _, _, wallet, _, _, role] = parts.as_slice() else {
+    let ["leg", _, tx, wallet, token, side, role] = parts.as_slice() else {
         return None;
+    };
+    let side = match *side {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        _ => return None,
     };
     let role = match *role {
         "taker" => Role::Taker,
         "maker" => Role::Maker,
         _ => return None,
     };
-    Some((Wallet::from_str(wallet).ok()?, role))
+    Some((
+        TxHash::from_str(tx).ok()?,
+        Wallet::from_str(wallet).ok()?,
+        TokenId::from_str(token).ok()?,
+        side,
+        role,
+    ))
 }
 
 /// What finality has not confirmed yet: every log released from a block not yet swept, and the
@@ -301,6 +319,8 @@ pub enum Lacking {
         block: BlockNumber,
         /// The hash it was seen at.
         hash: BlockHash,
+        /// The revision it was seen at.
+        revision: u16,
     },
 }
 
