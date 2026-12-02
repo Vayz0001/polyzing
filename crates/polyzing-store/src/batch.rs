@@ -2,12 +2,13 @@
 //!
 //! The SQLite implementation runs one writer job calling the transaction function of each item's
 //! module in order. Frozen by U00b2: the names, `commit_batch`'s signature, `CommitError::Conflict`
-//! and `BatchItem`'s variants (BUILD-PLAN 0.1). U2C adds `BatchItem::FinalityCommit { through_block,
-//! positions }` for milestone 2.
+//! and `BatchItem`'s variants (BUILD-PLAN 0.1). U2C added
+//! `BatchItem::FinalityCommit { through_block, positions }` for milestone 2.
 
 use std::future::Future;
 
 use polyzing_core::ids::Seq;
+use polyzing_core::seams::{ChainBlock, FinalizedPosition};
 
 use crate::alerts::{AlertFinalityChange, NewAlert, NewTransition};
 use crate::error::StoreError;
@@ -61,6 +62,18 @@ pub enum BatchItem {
     RuleCounters(RuleCountersIncrement),
     /// A usage flow increment.
     Usage(UsageIncrement),
+    /// The chain's finality step (`polyzing_core::seams::FinalityCommit`, A §3.3, §6.7): the
+    /// finalized positions of the swept range, then `chain_cursor` to `through_block`. It comes
+    /// after the facts sent before it, so the cursor never passes a fact that is not durable.
+    /// Rows are replaced, never inserted twice, so it never conflicts; the cursor never moves
+    /// back.
+    FinalityCommit {
+        /// The new chain cursor (U31's `chain::write_chain_cursor`).
+        through_block: ChainBlock,
+        /// The finalized rows that changed, at most one per wallet and token (U33's
+        /// `positions::write_finalized`).
+        positions: Vec<FinalizedPosition>,
+    },
 }
 
 /// What a committed batch reports back to the engine.

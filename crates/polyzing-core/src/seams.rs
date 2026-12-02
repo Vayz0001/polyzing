@@ -16,10 +16,15 @@
 //!   and none exposes the instance-wide interest, so a tenant never learns what others follow
 //!   (A §6.8, §13).
 //! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
+//! - Chain finality: a [`FinalityCommit`] (the chain cursor as a [`ChainBlock`] and the range's
+//!   [`FinalizedPosition`]s) goes from the chain task (U31, U33) to `commit_batch` as
+//!   `BatchItem::FinalityCommit`, in the commit of the facts sent before it or a later one
+//!   (A §3.3, §6.7). The facts-lane item that carries it to the engine is planned as
+//!   `FactsItem::Finality(FinalityCommit)`.
 //!
-//! Frozen by U00b3, changed only with owner approval: every item here. Planned extensions: U2C
-//! adds the chain finality item to [`FactsItem`] and fills the fields of [`WalletStatus`] and
-//! [`PublicReplayPage`] for milestone 2.
+//! Frozen by U00b3, changed only with owner approval: every item here. U2C added the finality
+//! payload types and the fields of [`WalletStatus`] and [`PublicReplayPage`] for milestone 2;
+//! those are frozen by U2C the same way.
 
 use std::fmt;
 use std::future::{Future, ready};
@@ -38,10 +43,12 @@ use crate::clock::UtcMillis;
 use crate::enrich::EnrichHook;
 use crate::event::connector::{ConnectorEvent, ItemOutcome};
 use crate::event::envelope::Envelope;
-use crate::event::kinds::{SignalEdge, Tag};
+use crate::event::kinds::{MarketLink, SignalEdge, Tag};
 use crate::ids::{
-    AlertId, ConditionId, ConfigRevision, EventId, RuleId, SourceId, TenantId, TokenId, Wallet,
+    AlertId, BlockHash, BlockNumber, ConditionId, ConfigRevision, EventId, ProtocolVersion, RuleId,
+    SourceId, TenantId, TokenId, Wallet,
 };
+use crate::money::{Shares, Usdc};
 
 /// One of the engine's three intake lanes, drained control first, then edges, then facts (A §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -255,6 +262,113 @@ pub enum FactsItem {
     /// delivery or a source. Its markets are resolved, or `Unknown`, before it is sent, so the
     /// engine never waits on the network.
     Fact(Envelope),
+}
+
+/// A Polygon block as the chain task knows it: number, hash and timestamp. The chain cursor, a
+/// head and a finalized block are each one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChainBlock {
+    /// The block number.
+    pub number: BlockNumber,
+    /// The block hash.
+    pub hash: BlockHash,
+    /// The block's timestamp (one-second resolution on Polygon).
+    pub time: UtcMillis,
+}
+
+/// One finality step of the chain task (A §3.3, §5, §6.7): `chain_cursor` advances to
+/// `through_block`, and the positions finalized by the swept range are written, both in one
+/// commit. Positions change only here, so a replay never applies a transfer twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalityCommit {
+    /// The last finalized block swept for every running filter: the new `chain_cursor`. Never
+    /// past the lowest block the chain task still holds. A commit at or below the stored cursor
+    /// leaves the cursor where it is and still writes its positions.
+    pub through_block: ChainBlock,
+    /// The finalized rows that changed in the range, at most one per wallet and token; an empty
+    /// list only advances the cursor.
+    pub positions: Vec<FinalizedPosition>,
+}
+
+/// The finalized position of one wallet in one token (A §5): what the `positions` table holds,
+/// written only by [`FinalityCommit`]. The pending suffix past `applied_through` lives in the
+/// chain task's memory and is recomputed from the chain at start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedPosition {
+    /// The wallet.
+    pub wallet: Wallet,
+    /// The outcome token.
+    pub token: TokenId,
+    /// The ledger the token lives on: CTF for `CtfV1`, the PositionManager for `PmV2`, which
+    /// `balanceOfBatch` checks are made against.
+    pub protocol: ProtocolVersion,
+    /// Shares held after every transfer through `applied_through`; zero is a known-closed
+    /// position. For an `Unknown` position, the last size the tracker computed.
+    pub size: Shares,
+    /// What the shares held cost, from the notional of the fills that changed them.
+    pub cost_basis: Usdc,
+    /// The block the baseline was read at: a `balanceOfBatch` at a finalized block, or a recent
+    /// `balanceOf` less the logged transfers since (A §5).
+    pub baseline_block: BlockNumber,
+    /// The last block whose transfers are applied. A row below its wallet's `covered_from - 1`
+    /// is re-baselined, never resumed (A §3.3).
+    pub applied_through: BlockNumber,
+    /// Whether the size is known.
+    pub state: PositionState,
+}
+
+/// Whether a position's size is known (A §5). Trade alerts fire either way; open and close
+/// alerts need `Known`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PositionState {
+    /// From a checked baseline and every transfer since.
+    Known,
+    /// Not known until the wallet-token is re-baselined, for this reason.
+    Unknown(UnknownReason),
+}
+
+/// Why a position is `Unknown` (A §3.3, §3.8, §5). Re-baselining the wallet-token is the only
+/// way back to `Known`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnknownReason {
+    /// Both chain providers are stale and the Data API failover runs (A §3.8).
+    ChainDown,
+    /// A position-affecting log arrived below `chain_cursor`, after its range was finalized.
+    LateLog,
+    /// Two consecutive hourly audits disagreed with `/v2/positions`.
+    AuditMismatch,
+    /// Finality stalled past 400 blocks while heads advanced, and the wallet's pending state was
+    /// dropped.
+    FinalityStalled,
+    /// The baseline check (`balanceOfBatch` or `balanceOf`) failed.
+    BaselineFailed,
+    /// The wallet's coverage has a gap the backfill could not close.
+    Gap,
+}
+
+impl UnknownReason {
+    /// Every reason.
+    pub const ALL: [Self; 6] = [
+        Self::ChainDown,
+        Self::LateLog,
+        Self::AuditMismatch,
+        Self::FinalityStalled,
+        Self::BaselineFailed,
+        Self::Gap,
+    ];
+
+    /// The reason's name, as stores, the API and the wallet page write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChainDown => "chain_down",
+            Self::LateLog => "late_log",
+            Self::AuditMismatch => "audit_mismatch",
+            Self::FinalityStalled => "finality_stalled",
+            Self::BaselineFailed => "baseline_failed",
+            Self::Gap => "gap",
+        }
+    }
 }
 
 /// The facts lane, for sources and for components that raise system events.
@@ -690,9 +804,59 @@ pub trait DiscordSetup: Send + Sync {
 }
 
 /// A followed wallet's seeding status and the `Unknown` reasons of its positions, for the wallet
-/// page (A §5, §9). Fields: U2C.
+/// page (A §5, §9).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WalletStatus {}
+pub struct WalletStatus {
+    /// The wallet.
+    pub wallet: Wallet,
+    /// Where seeding its positions stands.
+    pub seeding: Seeding,
+    /// The block its chain filters cover from (`covered_from`), once its subscription started.
+    pub covered_from: Option<BlockNumber>,
+    /// Its positions, zero-size ones included while their rows are kept.
+    pub positions: Vec<WalletPosition>,
+    /// When its last hourly audit against `/v2/positions` finished.
+    pub last_audit: Option<UtcMillis>,
+}
+
+/// Where seeding a followed wallet's positions stands (A §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Seeding {
+    /// Followed, waiting for its turn under the seeding budget.
+    Queued,
+    /// Reading `/v2/positions` and checking balances since `since`.
+    Running {
+        /// When it started.
+        since: UtcMillis,
+    },
+    /// Baselined at finalized block `block`.
+    Done {
+        /// When it finished.
+        at: UtcMillis,
+        /// The block the baseline was checked at.
+        block: BlockNumber,
+    },
+    /// The last attempt failed at `at`; it is retried, and its positions stay `Unknown`.
+    Failed {
+        /// When it failed.
+        at: UtcMillis,
+    },
+}
+
+/// One position of a followed wallet, for the wallet page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletPosition {
+    /// The outcome token.
+    pub token: TokenId,
+    /// Its market; a combo is excluded from the v1 audit, which the page says.
+    pub market: MarketLink,
+    /// Shares held, pending (not yet finalized) transfers included.
+    pub size: Shares,
+    /// What the shares held cost.
+    pub cost_basis: Usdc,
+    /// Whether the size is known, and why not.
+    pub state: PositionState,
+}
 
 /// Why a wallet status gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -722,9 +886,55 @@ pub trait WalletStatusView: Send + Sync {
 
 /// One page of stored public rows (chain legs, positions changes, market events) that the
 /// tenant's own lists select, oldest first, with the coverage that tells "no stored data" from
-/// "no match" (A §6.8). Fields: U2C.
+/// "no match" (A §6.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicReplayPage {}
+pub struct PublicReplayPage {
+    /// The rows as the envelopes the engine evaluated, oldest first.
+    pub events: Vec<Envelope>,
+    /// Whether rows of the window were left out because the page reached its limit.
+    pub truncated: bool,
+    /// How completely the stored rows cover the window, per kind of public fact.
+    pub coverage: ReplayCoverage,
+}
+
+/// How completely stored public rows cover a dry run's window, per kind of public fact, so a
+/// dry run says "no stored data, try shadow" instead of reporting 0 matches (A §6.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReplayCoverage {
+    /// Trade legs (`trade` rules).
+    pub trades: Coverage,
+    /// Position changes (`position.changed` rules).
+    pub positions: Coverage,
+    /// New markets and lifecycle stages (`market.created` and `market.resolution` rules).
+    pub markets: Coverage,
+    /// Detector edges (`book.price_move` and `book.depth_change` rules); books are never
+    /// stored, so this is `None` unless edges that fired were kept.
+    pub book_signals: Coverage,
+}
+
+/// How completely stored rows cover a window for one kind of public fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Coverage {
+    /// No row of the kind is stored for the window.
+    None,
+    /// Some rows are stored, but not every one a rule could match: only those an alert
+    /// referenced, or the window starts before the wallets' coverage.
+    Partial,
+    /// Every row of the kind that the tenant's lists select is stored for the whole window.
+    Full,
+}
+
+impl Coverage {
+    /// The API name: `none`, `partial` or `full`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Partial => "partial",
+            Self::Full => "full",
+        }
+    }
+}
 
 /// Why a public replay gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -1062,6 +1272,27 @@ mod tests {
                 .now_or_never(),
             Some(Err(PublicReplayError::NotConfigured))
         );
+    }
+
+    #[test]
+    fn unknown_reasons_and_coverages_have_distinct_snake_case_names() {
+        let reasons: std::collections::BTreeSet<_> = UnknownReason::ALL
+            .into_iter()
+            .map(UnknownReason::as_str)
+            .collect();
+        assert_eq!(reasons.len(), UnknownReason::ALL.len());
+        assert_eq!(UnknownReason::ChainDown.as_str(), "chain_down");
+        assert_eq!(UnknownReason::LateLog.as_str(), "late_log");
+        assert_eq!(UnknownReason::AuditMismatch.as_str(), "audit_mismatch");
+        assert_eq!(UnknownReason::FinalityStalled.as_str(), "finality_stalled");
+        let coverages = [Coverage::None, Coverage::Partial, Coverage::Full].map(Coverage::as_str);
+        assert_eq!(coverages, ["none", "partial", "full"]);
+        for name in reasons.into_iter().chain(coverages) {
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{name}"
+            );
+        }
     }
 
     #[test]
