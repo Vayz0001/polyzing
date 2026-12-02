@@ -18,7 +18,9 @@
 //! their rows. Metric labels are process-wide, so is their bound: at most [`MAX_SEEN_FIELDS`]
 //! names, over every client and endpoint, get their own label, and later ones are counted as
 //! [`OTHER_FIELD`], so neither a hostile upstream nor recreated clients can grow memory or the
-//! metric's cardinality. Values dropped as invalid (slugs, tags) are counted in
+//! metric's cardinality. The [`OTHER_FIELD`] series counts, per response, each distinct name
+//! that overflowed, so unlike a named series it can grow by more than one per response. The names
+//! are reported even when the response then fails to parse. Values dropped as invalid (slugs, tags) are counted in
 //! `api_values_dropped_total{endpoint,field}`, and rejected rows in
 //! `api_rows_rejected_total{route}`.
 //!
@@ -298,8 +300,10 @@ impl DataApiClient {
         let url = self.fetch.url("/v2/trades", &params);
         let body = self.fetch.get(url, &[DATA_API, DATA_API_TRADES]).await?;
         let mut notes = ParseNotes::default();
-        let page = parse_trades(&body, &mut notes)?;
+        let parsed = parse_trades(&body, &mut notes);
+        // Reported before any error: the names may say why the response did not parse.
         self.fetch.report("trades", &notes);
+        let page = parsed?;
         count_rejected("trades", &page.rows);
         Ok(page)
     }
@@ -314,8 +318,10 @@ impl DataApiClient {
         let url = self.fetch.url("/v2/tokens", &[("token_id", ids)]);
         let body = self.fetch.get(url, &[DATA_API]).await?;
         let mut notes = ParseNotes::default();
-        let rows = parse_tokens(&body, &mut notes)?;
+        let parsed = parse_tokens(&body, &mut notes);
+        // Reported before any error: the names may say why the response did not parse.
         self.fetch.report("tokens", &notes);
+        let rows = parsed?;
         count_rejected("tokens", &rows);
         Ok(rows)
     }
@@ -358,8 +364,10 @@ impl DataApiClient {
             let url = self.fetch.url("/v2/positions", &params);
             let body = self.fetch.get(url, &[DATA_API, DATA_API_POSITIONS]).await?;
             let mut notes = ParseNotes::default();
-            let page = parse_positions(&body, &mut notes)?;
+            let parsed = parse_positions(&body, &mut notes);
+            // Reported before any error: the names may say why the response did not parse.
             self.fetch.report("positions", &notes);
+            let page = parsed?;
             let read = rows.parsed.len().saturating_add(rows.rejected.len());
             let mut page_rows = Rows::new();
             page_rows.extend(page.rows, read);
@@ -387,8 +395,10 @@ impl DataApiClient {
         let url = self.fetch.url("/v2/resolutions", &[("condition", ids)]);
         let body = self.fetch.get(url, &[DATA_API]).await?;
         let mut notes = ParseNotes::default();
-        let rows = parse_resolutions(&body, &mut notes)?;
+        let parsed = parse_resolutions(&body, &mut notes);
+        // Reported before any error: the names may say why the response did not parse.
         self.fetch.report("resolutions", &notes);
+        let rows = parsed?;
         count_rejected("resolutions", &rows);
         Ok(rows)
     }
@@ -402,8 +412,10 @@ impl DataApiClient {
         let url = self.fetch.url("/v2/status", &[]);
         let body = self.fetch.get(url, &[DATA_API]).await?;
         let mut notes = ParseNotes::default();
-        let status = parse_status(&body, &mut notes)?;
+        let parsed = parse_status(&body, &mut notes);
+        // Reported before any error: the names may say why the response did not parse.
         self.fetch.report("status", &notes);
+        let status = parsed?;
         Ok(status)
     }
 }

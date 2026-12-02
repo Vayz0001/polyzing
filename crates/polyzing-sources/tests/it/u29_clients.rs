@@ -19,8 +19,8 @@ use polyzing_sources::data_api::client::{
 };
 use polyzing_sources::data_api::types::{
     DataCursor, DecimalText, Lenient, MAX_UNKNOWN_PER_RESPONSE, OTHER_FIELD, ParseError,
-    ParseNotes, ResolutionStatus, RowError, TokenModule, parse_positions, parse_resolutions,
-    parse_status, parse_tokens, parse_trades,
+    ParseNotes, RejectedRow, ResolutionStatus, RowError, TokenModule, parse_positions,
+    parse_resolutions, parse_status, parse_tokens, parse_trades,
 };
 use polyzing_sources::gamma::client::{GammaClient, GammaLimit, GammaListing};
 use polyzing_sources::gamma::types::{parse_gamma_time, parse_markets};
@@ -2123,5 +2123,77 @@ fn invalid_slugs_and_tags_are_counted_as_dropped() {
         dropped("gamma_markets", "slug"),
         0,
         "an empty slug is missing, not invalid"
+    );
+}
+
+#[test]
+fn a_response_that_fails_to_parse_still_reports_its_unknown_fields() {
+    let ((), seen) = observed(async move {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+        let fake = FakeDataApi::spawn().await.unwrap();
+        fake.on("/v2/status", |_| {
+            ok(br#"{"data":{"age_seconds":1,"serving":{"lagSeconds":0}}}"#)
+        });
+        let data = data_client(
+            Arc::clone(&clock),
+            &fake.origin(),
+            budget(Arc::clone(&clock)),
+        );
+        let failed = data.status().await;
+        assert!(matches!(failed, Err(ApiError::Parse(_))), "{failed:?}");
+        fake.shutdown().await.unwrap();
+
+        let gamma = FakeGamma::spawn().await.unwrap();
+        gamma.set_resets(false);
+        gamma.on("/markets/keyset", |_| ok(br#"{"markets":7,"pageInfo":{}}"#));
+        let failed = gamma_client(clock, &gamma.origin())
+            .markets(GammaListing::Open, GammaLimit::MAX, None)
+            .await;
+        assert!(matches!(failed, Err(ApiError::Parse(_))), "{failed:?}");
+        gamma.shutdown().await.unwrap();
+    });
+
+    // The label is the name, or the overflow label when other tests filled the shared bound.
+    for (endpoint, name) in [
+        ("status", "data.serving.lagSeconds"),
+        ("gamma_markets", "envelope.pageInfo"),
+    ] {
+        let counted = seen.counters_with_prefix(&format!(
+            r#"api_unknown_fields_total[("endpoint", "{endpoint}"), ("field", ""#
+        ));
+        let labels: Vec<_> = counted.iter().map(|(label, _)| label.as_str()).collect();
+        assert!(
+            labels == [format!(r#"{name}")]"#)] || labels == [format!(r#"{OTHER_FIELD}")]"#)],
+            "{endpoint}: {counted:?}"
+        );
+        assert_eq!(counted[0].1, 1, "{endpoint}");
+    }
+}
+
+#[test]
+fn a_rejected_markets_tags_are_still_scanned() {
+    let mut notes = ParseNotes::default();
+    let market = format!(
+        r#""conditionId":"0x{c}","version":"v9","closed":false,"updatedAt":"2026-11-30T07:45:27Z","tags":[{{"newField":1}}]"#,
+        c = "01".repeat(32)
+    );
+    let page = parse_markets(&gamma_page(&market), &mut notes).unwrap();
+    assert!(
+        matches!(
+            page.markets.rejected[..],
+            [RejectedRow {
+                error: RowError::Invalid {
+                    field: "version",
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{:?}",
+        page.markets.rejected
+    );
+    assert_eq!(
+        notes.unknown_fields().collect::<Vec<_>>(),
+        ["tags.newField"]
     );
 }

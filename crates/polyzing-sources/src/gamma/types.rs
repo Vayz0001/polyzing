@@ -288,7 +288,11 @@ struct MarketWire<'a> {
     created_at: Option<&'a str>,
     #[serde(default)]
     closed_time: Option<&'a str>,
-    #[serde(default)]
+}
+
+#[derive(Deserialize)]
+struct TagsWire<'a> {
+    #[serde(default, borrow)]
     tags: Option<Vec<&'a RawValue>>,
 }
 
@@ -320,6 +324,7 @@ pub fn parse_markets(body: &[u8], notes: &mut ParseNotes) -> Result<GammaPage, P
 }
 
 fn market(raw: &str, notes: &mut ParseNotes) -> Result<GammaMarket, RowError> {
+    let tags = tags(raw, notes);
     let wire: MarketWire<'_> =
         object(raw, MARKET_FIELDS, "", notes).map_err(|err| RowError::Shape(err.to_string()))?;
     let (protocol, ids) = match wire.version {
@@ -357,7 +362,7 @@ fn market(raw: &str, notes: &mut ParseNotes) -> Result<GammaMarket, RowError> {
         slug: slug(wire.slug, notes),
         protocol,
         outcomes,
-        tags: tags(wire.tags.unwrap_or_default(), notes),
+        tags: tags?,
         end_date: optional_time("endDate", wire.end_date)?,
         closed: wire.closed,
         created_at: optional_time("createdAt", wire.created_at)?,
@@ -370,10 +375,16 @@ fn invalid(field: &'static str, reason: impl fmt::Display) -> RowError {
     RowError::invalid(field, reason)
 }
 
-/// The tags whose slugs are valid; the others, and anything that is not a tag object, are noted
-/// as dropped.
-fn tags(raw: Vec<&RawValue>, notes: &mut ParseNotes) -> Vec<Tag> {
-    raw.into_iter()
+/// The tags of `market` whose slugs are valid; the others, and anything that is not a tag
+/// object, are noted as dropped. Read apart from the market's own validation, so that the tags'
+/// unknown fields are noted even on a market that is rejected.
+fn tags(market: &str, notes: &mut ParseNotes) -> Result<Vec<Tag>, RowError> {
+    let wire: TagsWire<'_> =
+        serde_json::from_str(market).map_err(|err| RowError::Shape(err.to_string()))?;
+    let tags = wire
+        .tags
+        .unwrap_or_default()
+        .into_iter()
         .filter_map(|raw| {
             let parsed = object::<TagWire>(raw.get(), TAG_FIELDS, "tags.", notes)
                 .ok()
@@ -384,7 +395,8 @@ fn tags(raw: Vec<&RawValue>, notes: &mut ParseNotes) -> Vec<Tag> {
             }
             parsed
         })
-        .collect()
+        .collect();
+    Ok(tags)
 }
 
 /// A JSON array of strings encoded inside a JSON string, as Gamma writes `outcomes` and

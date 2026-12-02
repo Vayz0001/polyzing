@@ -113,8 +113,10 @@ impl GammaClient {
         let url = self.fetch.url("/markets/keyset", &params);
         let body = self.fetch.get(url, &[GAMMA_MARKETS]).await?;
         let mut notes = ParseNotes::default();
-        let page = parse_markets(&body, &mut notes)?;
+        let parsed = parse_markets(&body, &mut notes);
+        // Reported before any error: the names may say why the response did not parse.
         self.fetch.report("gamma_markets", &notes);
+        let page = parsed?;
         count_rejected("gamma_markets", &page.markets);
         Ok(page)
     }
