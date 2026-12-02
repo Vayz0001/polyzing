@@ -103,15 +103,15 @@ const RETRACTED_ROW_LIMIT: NonZeroU32 = match NonZeroU32::new(10_000) {
     None => NonZeroU32::MAX,
 };
 
-/// Where fetched logs come from, which decides whether they may include a removed log again.
+/// Whether fetched logs may include a log the sequencer holds as removed again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fetch {
-    /// A backfill near the head: a lagging provider can still serve a block a reorg removed, so
-    /// it never includes a removed log again (U28: a fetch never re-includes).
-    Backfill,
-    /// A sweep of final blocks, or another provider's answer for a block whose final header was
-    /// checked: a removed log it returns was removed spuriously and is included again.
-    Final,
+    /// A backfill, or a sweep's first phase: a lagging provider can still serve a block a reorg
+    /// removed, so a removed log never comes back from it (U28: a fetch never re-includes).
+    Unchecked,
+    /// Logs of a block whose header a provider final through it showed at their hash: a removed
+    /// log among them was removed spuriously and is included again.
+    Checked,
 }
 
 /// Fetched logs by block, each with the subscription it goes in under.
@@ -422,6 +422,9 @@ struct Round {
     resolutions: Vec<DecodedLog>,
     /// Logs the sequencer had forgotten, handed on once the headers of their blocks are read.
     late: Vec<DecodedLog>,
+    /// Swept logs the sequencer holds as removed: included again once their block's checked
+    /// header shows their hash.
+    reinclude: Vec<(Subscription, DecodedLog)>,
     /// The first block whose logs were dropped as removed during the first phase.
     dropped: Option<BlockNumber>,
 }
@@ -1277,7 +1280,7 @@ where
                 }
                 // A log the sequencer finds late is below its floor, in a block the sweep
                 // delivers once final.
-                let _fetched = self.deliver_blocks(&provider, blocks, Fetch::Backfill);
+                let _fetched = self.deliver_blocks(&provider, blocks, Fetch::Unchecked);
                 self.resume(&backfill.wallets);
             }
             Err(error) => {
@@ -1645,6 +1648,12 @@ where
                     .push((carried, log));
             }
         }
+        let reinclude: Vec<(Subscription, DecodedLog)> = blocks
+            .values()
+            .flatten()
+            .filter(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed))
+            .filter_map(|(carried, log)| Some((carried.subscription()?, log.clone())))
+            .collect();
         self.final_through = Some(swept.to.number);
         let delivered = self.deliver_swept(&swept.provider, blocks).await;
         self.final_through = None;
@@ -1660,6 +1669,7 @@ where
             lacking,
             resolutions,
             late,
+            reinclude,
             dropped,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
@@ -1681,6 +1691,9 @@ where
         {
             checks.headers.insert(through);
         }
+        checks
+            .headers
+            .extend(round.reinclude.iter().map(|(_, log)| log.block));
         // The headers of late fills and of resolutions carry the times they are sent with.
         checks.headers.extend(
             round
@@ -1704,8 +1717,8 @@ where
     }
 
     /// Hands a sweep's logs to the sequencer: a log missed live goes out `delayed`, one the
-    /// sequencer holds as removed is included again first, and one it had forgotten goes on as
-    /// late, in the second phase. Counts the subscriptions that missed a log after they went
+    /// sequencer holds as removed waits for its block's checked header in the second phase, and
+    /// one it had forgotten goes on as late, also in the second phase. Counts the subscriptions that missed a log after they went
     /// live, and returns the late logs.
     async fn deliver_swept(
         &mut self,
@@ -1736,7 +1749,9 @@ where
                     .push((subscription, log));
             }
         }
-        let late = self.deliver_blocks(provider, fetched, Fetch::Final).late;
+        let late = self
+            .deliver_blocks(provider, fetched, Fetch::Unchecked)
+            .late;
         // A log the sequencer had forgotten was not missed live: its block is past its floor.
         let forgotten: HashSet<LogKey> = late.iter().map(|log| log.key).collect();
         let unseen: BTreeSet<Carried> = missed
@@ -1906,8 +1921,8 @@ where
     }
 
     /// Where the finality step of `round` may go: its last block, below the sequencer's lowest
-    /// held block, below a block removed while it was out, and below every filter that started
-    /// since it was planned.
+    /// held block, below a block removed while it was out or answered from another fork, and
+    /// below every filter that started since it was planned.
     fn through(
         &self,
         round: &Round,
@@ -1920,12 +1935,21 @@ where
             .iter()
             .filter(|(hash, block)| canonical.get(block) == Some(hash))
             .map(|(_, block)| *block);
+        // A checked header that shows another hash than the swept logs did means the provider
+        // answered from another fork there: what the final block holds is not known yet.
+        let off_fork = round
+            .evidence
+            .canonical
+            .iter()
+            .filter(|(block, hash)| canonical.get(block) != Some(hash))
+            .map(|(block, _)| *block);
         let caps = self
             .sequencer
             .lowest_held_block()
             .into_iter()
             .chain(round.dropped)
             .chain(removed)
+            .chain(off_fork)
             .chain(
                 self.unsent
                     .iter()
@@ -2017,6 +2041,8 @@ where
             Ok(refetched_late) => {
                 let mut late = std::mem::take(&mut round.late);
                 late.extend(refetched_late);
+                let reinclude = std::mem::take(&mut round.reinclude);
+                late.extend(self.reinclude(&round, &checked, reinclude).await?);
                 let times = checked
                     .headers
                     .iter()
@@ -2035,6 +2061,36 @@ where
         settled
     }
 
+    /// Includes again the swept logs the sequencer held as removed whose block's checked header
+    /// shows their hash, unless a removal orphaned the hash while the round was out. Returns
+    /// the logs the sequencer had forgotten.
+    async fn reinclude(
+        &mut self,
+        round: &Round,
+        checked: &Checked,
+        logs: Vec<(Subscription, DecodedLog)>,
+    ) -> Result<Vec<DecodedLog>, ChainError> {
+        let mut blocks = FetchedBlocks::new();
+        for (subscription, log) in logs {
+            let hash = log.key.block_hash;
+            let canonical = checked.headers.get(&log.block).map(|header| header.hash);
+            if canonical == Some(hash) && !round.flight.removed.contains_key(&hash) {
+                blocks
+                    .entry((log.block, hash))
+                    .or_default()
+                    .push((subscription, log));
+            }
+        }
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let late = self
+            .deliver_blocks(&round.provider, blocks, Fetch::Checked)
+            .late;
+        self.release().await?;
+        Ok(late)
+    }
+
     /// Hands what another provider returned for a lacking block to the sequencer like the
     /// sweep's own logs: a log the swept provider left out is present, so a recorded fact only
     /// the other provider had is confirmed, and reaches the ledger, before the step. Returns the
@@ -2049,7 +2105,10 @@ where
         let mut blocks: BTreeMap<ProviderName, FetchedBlocks> = BTreeMap::new();
         for (provider, subscription, log) in refetched {
             let behind = cursor.is_some_and(|cursor| log.block <= cursor);
+            // A block a removal orphaned while the round was out is not taken from anyone.
+            let orphaned = round.flight.removed.contains_key(&log.key.block_hash);
             if log.removed
+                || orphaned
                 || behind
                 || log.block > round.to.number
                 || !self.coverage.covers(&log)
@@ -2069,7 +2128,7 @@ where
             return Ok(late);
         }
         for (provider, blocks) in blocks {
-            late.extend(self.deliver_blocks(&provider, blocks, Fetch::Final).late);
+            late.extend(self.deliver_blocks(&provider, blocks, Fetch::Checked).late);
         }
         self.release().await?;
         Ok(late)
@@ -2103,8 +2162,8 @@ where
         all
     }
 
-    /// Hands one block's fetched logs of `subscription` to the sequencer. A final fetch includes
-    /// a log the sequencer holds as removed again first; a backfill never does.
+    /// Hands one block's fetched logs of `subscription` to the sequencer. A checked fetch includes
+    /// a log the sequencer holds as removed again first; an unchecked one never does.
     fn fetched_block(
         &mut self,
         provider: &ProviderName,
@@ -2113,7 +2172,7 @@ where
         logs: Vec<DecodedLog>,
         fetch: Fetch,
     ) -> Fetched {
-        if fetch == Fetch::Final {
+        if fetch == Fetch::Checked {
             for log in &logs {
                 if self.sequencer.state(&log.key) == Some(LogState::Removed) {
                     let _arrival = self.sequencer.on_log(provider, subscription, log.clone());

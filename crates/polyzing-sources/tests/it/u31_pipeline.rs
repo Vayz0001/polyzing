@@ -502,6 +502,8 @@ pub(crate) struct Book {
     pub(crate) before_activation: BTreeSet<FactKey>,
     /// Live wallet logs the sequencer could not place, by block and log index.
     pub(crate) late_arrivals: Vec<(u64, u64)>,
+    /// Every log the ledger took, released or late, in the order it took them.
+    pub(crate) ledger_trace: Vec<LogKey>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -676,6 +678,7 @@ impl Positions {
     }
 
     fn add(&mut self, log: &DecodedLog) {
+        lock(&self.book).ledger_trace.push(log.key);
         if let Some(leg) = leg_key(log) {
             lock(&self.book).ledger_legs.insert(leg);
         }
@@ -1284,6 +1287,21 @@ impl Rig {
 
     pub(crate) async fn block(&mut self, logs: Vec<Spec>) -> u64 {
         self.block_with(logs, true).await
+    }
+
+    /// Mines an empty block and announces its head to whichever fake carries the heads, then
+    /// lets two seconds pass without waiting for jobs, which may be held up on purpose.
+    pub(crate) async fn block_quietly(&mut self) -> u64 {
+        let (n, head) = {
+            let mut model = self.model();
+            let n = model.mine(Vec::new());
+            (n, model.block_json(n))
+        };
+        let heard = self.hot.notify(is_heads, head.clone()) + self.standby.notify(is_heads, head);
+        assert!(heard > 0, "no fake carries the heads");
+        self.tick().await;
+        self.tick().await;
+        n
     }
 
     /// Mines a block with `logs` and sends its logs before its head, as a provider may, then
@@ -2014,6 +2032,34 @@ async fn finality_far_behind_sweeps_on_the_standby_first() {
     assert!(!swept_from(&rig.hot.calls()[hot_before..]));
 }
 
+/// Whether a call on `fake` from the `from`th on asked `eth_getLogs` for a range holding `n`.
+fn asked_range_with(fake: &FakeRpc, from: usize, n: u64) -> bool {
+    sweeps_with(fake, from, n) > 0
+}
+
+/// The sweeps of `fake` from its `from`th call on whose ranges held `n`: their
+/// `eth_getBlockByNumber("finalized")` calls each followed by a range request holding `n`.
+fn sweeps_with(fake: &FakeRpc, from: usize, n: u64) -> usize {
+    let calls = fake.calls();
+    let mut sweeps = 0;
+    let mut counted = true;
+    for call in calls.get(from..).unwrap_or_default() {
+        let filter = &call.params[0];
+        if call.method == "eth_getBlockByNumber" && call.params[0] == "finalized" {
+            counted = false;
+        } else if !counted
+            && call.method == "eth_getLogs"
+            && filter.get("blockHash").is_none()
+            && number(&filter["fromBlock"]) <= n
+            && n <= number(&filter["toBlock"])
+        {
+            sweeps += 1;
+            counted = true;
+        }
+    }
+    sweeps
+}
+
 /// Calls on `fake` from the `from`th on that asked `eth_getLogs` for a range.
 fn range_calls(fake: &FakeRpc, from: usize) -> usize {
     fake.calls()
@@ -2110,10 +2156,9 @@ async fn a_reorg_while_a_sweep_is_out_on_a_stale_provider_ends_with_the_leg_at_i
     assert_eq!(format!("{}", stored[0].block_hash), new, "{stored:?}");
 }
 
-/// A followed wallet's alerted fill at block `n`, then a reorg at `n` that `moves` the fill to
-/// a new hash of the block or drops it, announced by a removal while the hot provider leaves
-/// every range request unanswered and the standby still serves the old fork. Returns the old
-/// hash and the call counts of both fakes before the hot provider stopped answering.
+/// Stops the hot provider answering range requests, waits until one is out, then reorgs block
+/// `n` behind a stale standby (see [`stale_reorg`]). Returns the old hash and the call counts of
+/// both fakes before the hot provider stopped answering.
 async fn reorg_behind_a_stale_standby(
     rig: &mut Rig,
     fill: &Spec,
@@ -2133,6 +2178,14 @@ async fn reorg_behind_a_stale_standby(
         range_calls(&rig.hot, hot_from) > 0,
         "a range request is out"
     );
+    stale_reorg(rig, fill, n, moves).await;
+    (old, hot_from, standby_from)
+}
+
+/// A reorg at `n` that `moves` the followed wallet's alerted fill to a new hash of the block or
+/// drops it, announced by a removal, while the standby keeps serving the old fork.
+async fn stale_reorg(rig: &mut Rig, fill: &Spec, n: u64, moves: bool) {
+    let old = rig.model().hash_of(n);
     {
         let mut model = rig.model();
         model.stale_standby_from(n);
@@ -2164,7 +2217,6 @@ async fn reorg_behind_a_stale_standby(
         rig.retractions(&fill.leg()) == 1
     })
     .await;
-    (old, hot_from, standby_from)
 }
 
 #[tokio::test]
@@ -2201,6 +2253,119 @@ async fn a_backfill_from_a_lagging_provider_never_brings_back_a_removed_fill() {
     assert_eq!(rig.alerts(&fill.leg()), 1);
     assert_eq!(rig.retractions(&fill.leg()), 1);
     assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_sweep_takes_nothing_of_a_block_removed_while_it_was_out_and_reinstates_once() {
+    let followed = wallet(73);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(73, followed, Some(wallet(74)), 7, 2_000_000);
+    // A second fill in the block never comes live: only sweeps can find it.
+    let missed = Spec::fill(75, followed, Some(wallet(76)), 7, 1_000_000);
+    let n = rig
+        .block_with(vec![fill.clone(), missed.clone()], false)
+        .await;
+    let old = rig.model().hash_of(n);
+    let note = rig.model().log_json(n, 0, &fill, false, &old);
+    let sent = rig
+        .hot
+        .notify(|params| is_logs(params) && matches(&params[1], &fill), note);
+    assert_eq!(sent, 1);
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    // The hot provider stops answering ranges, and blocks pass until a sweep asks it for one
+    // that holds block n.
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().hot_hangs_ranges = true;
+    for _ in 0..60 {
+        if asked_range_with(&rig.hot, hot_from, n) {
+            break;
+        }
+        if rig.model().head < n + 8 {
+            rig.block_quietly().await;
+        } else {
+            rig.tick().await;
+        }
+    }
+    assert!(
+        asked_range_with(&rig.hot, hot_from, n),
+        "a sweep of block n is out"
+    );
+    let traced = rig.book().ledger_trace.len();
+    // While it is out, a reorg moves the fill to a new hash and the removal arrives; the sweep
+    // then gets the old fork from the standby, and the hot provider stays silent.
+    stale_reorg(&mut rig, &fill, n, true).await;
+    for _ in 0..120 {
+        if asked_range_with(&rig.standby, standby_from, n) {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(
+        asked_range_with(&rig.standby, standby_from, n),
+        "the standby answered"
+    );
+    // A later sweep, out after the removal, gets the old fork from the standby too; a third one
+    // starts only once the second has ended.
+    for _ in 0..240 {
+        if sweeps_with(&rig.standby, standby_from, n) >= 3 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(
+        sweeps_with(&rig.standby, standby_from, n) >= 3,
+        "stale sweeps ended"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1, "nothing at the removed hash");
+    assert_eq!(rig.alerts(&missed.leg()), 0, "nothing at the removed hash");
+    assert!(
+        rig.book().ledger_trace[traced..]
+            .iter()
+            .all(|key| key.block_hash.to_string() != old),
+        "the ledger took nothing at the removed hash"
+    );
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(
+        rig.stats().sweep_found_unseen_total,
+        0,
+        "a log at the removed hash is not one live missed"
+    );
+    assert!(rig.cursor() < n, "finality stays below the block");
+
+    {
+        let mut model = rig.model();
+        model.hot_hangs_ranges = false;
+        model.standby_catches_up();
+    }
+    // Requests the hot provider left unanswered time out.
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    let new = rig.model().hash_of(n);
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        2,
+        "reinstated once, at its new hash"
+    );
+    assert_eq!(rig.alerts(&missed.leg()), 1, "found once, at its new hash");
+    let stored = rig.stored_fills(followed).await;
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|fill| fill.block_hash.to_string() == new));
+    let at_new = rig
+        .book()
+        .ledger_trace
+        .iter()
+        .filter(|key| key.block_hash.to_string() == new)
+        .count();
+    assert_eq!(at_new, 2, "the ledger took each fill once, at its new hash");
 }
 
 /// The finality states, by name.
