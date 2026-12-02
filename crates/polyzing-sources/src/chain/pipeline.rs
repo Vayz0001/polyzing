@@ -47,7 +47,7 @@ use polyzing_store::chain::{ChainStore, Fill as StoredFill, Gap, GapReason};
 use polyzing_store::error::StoreError;
 use polyzing_store::markets::SourceCursors;
 use polyzing_store::seen::{SeenFact, SeenFacts};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, watch};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tracing::{error, warn};
 
@@ -173,8 +173,9 @@ pub struct ChainDeps<S> {
     pub interest: watch::Receiver<Arc<SourceInterest>>,
     /// The followed wallets' positions.
     pub ledger: Box<dyn WalletLedger>,
-    /// Where final resolutions go (lifecycle, U36), if anywhere.
-    pub resolutions: Option<mpsc::Sender<ChainResolution>>,
+    /// Where final resolutions go (lifecycle, U36), if anywhere: the app's
+    /// `SourceLinks::chain_resolutions`.
+    pub resolutions: Option<broadcast::Sender<ChainResolution>>,
     /// The feed queue's capacity.
     pub feed_capacity: NonZeroUsize,
 }
@@ -395,7 +396,7 @@ struct Chain<S> {
     interest: watch::Receiver<Arc<SourceInterest>>,
     interest_closed: bool,
     ledger: Box<dyn WalletLedger>,
-    resolutions: Option<mpsc::Sender<ChainResolution>>,
+    resolutions: Option<broadcast::Sender<ChainResolution>>,
     feed_capacity: NonZeroUsize,
     health: watch::Sender<ChainHealth>,
     stats: watch::Sender<ChainStats>,
@@ -863,6 +864,9 @@ where
         self.chunks.set(&wallets);
         let covered = ChainParts {
             trades: self.parts.trades && self.coverage.get(ChainFilter::Trades).is_some(),
+            // S4 has no live subscription: resolutions are published only once final, so the
+            // sweep that reads them by range as finality advances is all they need, and a live
+            // log would only wait for that sweep.
             resolutions: false,
             wallets,
         };
@@ -2093,7 +2097,7 @@ where
                     hash: log.key.block_hash,
                     time: header.time,
                 };
-                self.resolve(resolution.clone().at(log.key.tx, block)).await;
+                self.resolve(resolution.clone().at(log.key.tx, block));
             }
         }
         let positions = self.ledger.finalize(through);
@@ -2125,13 +2129,15 @@ where
         Ok(())
     }
 
-    async fn resolve(&mut self, resolution: ChainResolution) {
+    /// Publishes a final resolution. A broadcast never waits, so a lifecycle that lags loses its
+    /// oldest resolutions rather than holding back the chain task, and a receiver that
+    /// subscribes later still gets the next ones.
+    fn resolve(&self, resolution: ChainResolution) {
         let Some(sender) = &self.resolutions else {
             return;
         };
-        if sender.send(resolution).await.is_err() {
-            warn!("lifecycle stopped taking chain resolutions");
-            self.resolutions = None;
+        if sender.send(resolution).is_err() {
+            warn!("no lifecycle receiver took a chain resolution");
         }
     }
 

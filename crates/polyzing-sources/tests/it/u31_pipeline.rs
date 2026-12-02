@@ -33,7 +33,7 @@ use polyzing_core::event::envelope::{Envelope, Finality};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink};
-use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId, Wallet};
+use polyzing_core::ids::{BlockNumber, ConditionId, ProtocolVersion, TokenId, Wallet};
 use polyzing_core::money::{Shares, Usdc};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
@@ -42,7 +42,6 @@ use polyzing_core::seams::{
 };
 use polyzing_core::seams::{ChainFilter, CursorKey, SourceCursor};
 use polyzing_net::ws::WsConnector;
-use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::abi;
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::{ChainEvent, DecodedLog};
@@ -50,6 +49,7 @@ use polyzing_sources::chain::finality::leg_key;
 use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainStats, ChainTask, WalletLedger};
 use polyzing_sources::chain::provider::{Provider, ProviderConfig, ProviderRole};
 use polyzing_sources::chain::sequencer::{LogKey, Release};
+use polyzing_sources::chain::{ChainResolution, ProviderName};
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::chain::{ChainStore, Fill, Gap, GapReason};
@@ -61,7 +61,7 @@ use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use url::Url;
 
 pub(crate) const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
@@ -156,6 +156,29 @@ impl Spec {
                 padded(exchange()),
                 padded(from),
                 padded(to),
+            ],
+            data,
+            tx,
+        }
+    }
+
+    /// A CTF `ConditionResolution` of condition `condition` paying `payouts` per outcome slot.
+    pub(crate) fn resolution(tx: u64, condition: u64, payouts: &[u64]) -> Self {
+        let mut data = Vec::new();
+        let slots = u64::try_from(payouts.len()).unwrap();
+        for value in [slots, 64, slots]
+            .into_iter()
+            .chain(payouts.iter().copied())
+        {
+            data.extend(word(value));
+        }
+        Self {
+            address: Wallet::from_str(CONDITIONAL_TOKENS).unwrap(),
+            topics: vec![
+                abi::CTF_CONDITION_RESOLUTION,
+                word(condition),
+                padded(exchange()),
+                word(condition),
             ],
             data,
             tx,
@@ -862,6 +885,8 @@ pub(crate) struct Rig {
     faults: Arc<Mutex<Faults>>,
     interest: watch::Sender<Arc<SourceInterest>>,
     run: Option<Run>,
+    /// Where the next start sends final resolutions, if anywhere.
+    pub(crate) resolutions: Option<broadcast::Sender<ChainResolution>>,
     /// Log notifications the fakes delivered in this run.
     sent: u64,
     path: PathBuf,
@@ -945,6 +970,7 @@ impl Rig {
             faults: Arc::new(Mutex::new(Faults::default())),
             interest: watch::Sender::new(Arc::new(interest)),
             run: None,
+            resolutions: None,
             sent: 0,
             path,
             _dir: dir,
@@ -1017,7 +1043,7 @@ impl Rig {
                 }),
                 interest: self.interest.subscribe(),
                 ledger: Box::new(Positions::new(Arc::clone(&self.book))),
-                resolutions: None,
+                resolutions: self.resolutions.clone(),
                 feed_capacity: NonZeroUsize::new(4_096).unwrap(),
             },
             signal,
@@ -1723,6 +1749,45 @@ async fn a_log_before_its_head_takes_its_own_block_time_across_an_activation() {
     assert_eq!(rig.book().occurred.get(&fill.leg()), Some(&own));
     assert_eq!(rig.alerts(&fill.leg()), 1);
     assert!(rig.book().before_activation.is_empty());
+}
+
+#[tokio::test]
+async fn a_lifecycle_that_takes_no_resolutions_never_holds_the_chain_back() {
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::Resolutions,
+            SourcePart::Catalogue,
+        ],
+        &[],
+    ))
+    .await;
+    // Lifecycle has room for one resolution and reads none while the chain goes on.
+    let (sender, mut lifecycle) = broadcast::channel(1);
+    rig.resolutions = Some(sender);
+    rig.start_live().await;
+    let resolved = rig
+        .block(vec![
+            Spec::resolution(80, 1, &[1, 0]),
+            Spec::resolution(81, 2, &[0, 1]),
+        ])
+        .await;
+    let fill = Spec::fill(82, wallet(82), None, 7, 2_000_000);
+    rig.block(vec![fill.clone()]).await;
+    rig.until("the fill after the resolutions is final", 100, |rig| {
+        rig.book().finals.contains(&fill.leg())
+    })
+    .await;
+    // It lagged by the first resolution and still has the second, at its block's own time.
+    assert_eq!(
+        lifecycle.try_recv().unwrap_err(),
+        broadcast::error::TryRecvError::Lagged(1)
+    );
+    let second = lifecycle.try_recv().unwrap();
+    assert_eq!(second.condition_id, ConditionId::from_bytes(word(2)));
+    assert_eq!(second.block.number, BlockNumber::new(resolved));
+    let own = i64::try_from(Model::time(resolved)).unwrap() * 1_000;
+    assert_eq!(second.block.time, UtcMillis::from_millis(own));
 }
 
 /// The finality states, by name.
