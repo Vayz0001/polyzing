@@ -2234,6 +2234,9 @@ where
                 late.extend(refetched_late);
                 let reinclude = std::mem::take(&mut round.reinclude);
                 late.extend(self.reinclude(&round, &checked, reinclude).await?);
+                // Not final after all: such a log waits for a sweep of its canonical block, which
+                // finality stays below (`delivered`).
+                late.retain(|log| !gone(&round, &checked, log));
                 let times = checked
                     .headers
                     .iter()
@@ -3113,6 +3116,17 @@ impl Request {
             tries: 0,
         }
     }
+}
+
+/// Whether `log`'s hash is gone by what `round` learnt while it was out: a removal orphaned it,
+/// or its block's checked header shows another hash.
+fn gone(round: &Round, checked: &Checked, log: &DecodedLog) -> bool {
+    let hash = log.key.block_hash;
+    round.flight.removed.contains_key(&hash)
+        || checked
+            .headers
+            .get(&log.block)
+            .is_some_and(|header| header.hash != hash)
 }
 
 /// A retraction of the leg `of` after a reorg.

@@ -15,7 +15,8 @@ use polyzing_core::seams::ChainFilter;
 use polyzing_store::chain::{Fill, FillState, GapReason};
 
 use crate::u31_pipeline::{
-    DEPTH, PATIENCE, Rig, Spec, following, interest, is_logs, matches, trades, wallet,
+    DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_logs, matches,
+    trades, wallet,
 };
 
 fn token(n: u64) -> TokenId {
@@ -1180,4 +1181,160 @@ async fn a_live_removal_after_a_restart_retracts_a_row_newer_than_the_replay() {
     })
     .await;
     assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+/// Kills the task once finality has stepped, mines `blocks` and then 450 empty ones while it is
+/// down, and starts it again, so the restart's first sweep hands the logs of `blocks` on as late
+/// ones. Block `gated`'s header, which the sweep's second phase reads, stays out until the test
+/// releases it. Returns the first of `blocks` once that read is out.
+async fn a_late_round_with_its_check_out(
+    rig: &mut Rig,
+    blocks: Vec<Vec<Spec>>,
+    gated: usize,
+) -> u64 {
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let first = rig.model().head + 1;
+    let gated = first + u64::try_from(gated).unwrap();
+    let mut blocks = blocks;
+    blocks.extend((0..450).map(|_| Vec::new()));
+    rig.down(blocks);
+    {
+        let mut model = rig.model();
+        model.hang_headers.insert(gated);
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().fail_sweeps = false;
+    let asked = |rig: &Rig| {
+        asked_header(&rig.hot, hot_from, gated) || asked_header(&rig.standby, standby_from, gated)
+    };
+    for _ in 0..60 {
+        if asked(rig) {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(asked(rig), "the round's check of block {gated} is out");
+    // The sweeps after this round fail until the test lets them run.
+    rig.model().fail_sweeps = true;
+    first
+}
+
+/// How many logs the ledger took at `hash`.
+fn ledger_at(rig: &Rig, hash: &str) -> usize {
+    rig.book()
+        .ledger_trace
+        .iter()
+        .filter(|key| key.block_hash.to_string() == hash)
+        .count()
+}
+
+#[tokio::test]
+async fn a_removal_while_a_rounds_checks_are_out_keeps_its_late_logs_out_and_finality_below() {
+    let followed = wallet(82);
+    let mut rig = Rig::new(following(&[followed])).await;
+    // A fill of the followed wallet in block c, whose header the round reads, and a transfer to
+    // it in block b after it, whose header it does not.
+    let fill = Spec::fill(983, followed, Some(wallet(83)), 7, 2_000_000);
+    let transfer = Spec::transfer(982, wallet(83), followed, 9, 3_000_000);
+    let c = a_late_round_with_its_check_out(
+        &mut rig,
+        vec![vec![fill.clone()], vec![transfer.clone()]],
+        0,
+    )
+    .await;
+    let b = c + 1;
+
+    // While the check is out, a reorg moves block b's transfer to a new hash, and its removal
+    // arrives.
+    let old_b = rig.model().hash_of(b);
+    rig.model().reorg(b, &[]);
+    let read = rig.stats().logs_read;
+    let removal = rig.model().log_json(b, 0, &transfer, true, &old_b);
+    let sent = [&rig.hot, &rig.standby]
+        .iter()
+        .map(|fake| {
+            fake.notify(
+                |params| is_logs(params) && matches(&params[1], &transfer),
+                removal.clone(),
+            )
+        })
+        .sum::<usize>();
+    assert_eq!(sent, 1);
+    eventually("the removal is read", || rig.stats().logs_read > read).await;
+    // Released, the check's hung request times out, the other provider answers, and the round
+    // ends with a finality step.
+    rig.model().hang_headers.clear();
+    let before = rig.cursor();
+    for _ in 0..120 {
+        if rig.cursor() > before {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert_eq!(rig.cursor(), c, "finality stays below the removed block");
+    assert_eq!(
+        ledger_at(&rig, &old_b),
+        0,
+        "the ledger took nothing at the removed hash"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1, "block c's fill is final");
+    assert_eq!(size(&rig, followed, 9), 0);
+
+    // A canonical sweep takes the transfer once, at its new hash.
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes block b", 60, |rig| rig.cursor() >= b)
+        .await;
+    let new_b = rig.model().hash_of(b);
+    assert_eq!((ledger_at(&rig, &old_b), ledger_at(&rig, &new_b)), (0, 1));
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_late_log_whose_checked_header_shows_another_hash_waits_for_a_canonical_sweep() {
+    let followed = wallet(84);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let fill = Spec::fill(984, followed, Some(wallet(85)), 7, 2_000_000);
+    let transfer = Spec::transfer(985, wallet(85), followed, 9, 3_000_000);
+    let d = a_late_round_with_its_check_out(&mut rig, vec![vec![fill.clone(), transfer]], 0).await;
+    // While the check is out, a reorg moves block d's logs to a new hash; no removal arrives,
+    // and the header the round reads shows the new hash.
+    let old = rig.model().hash_of(d);
+    rig.model().reorg(d, &[]);
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().hang_headers.clear();
+    for _ in 0..120 {
+        if asked_header(&rig.hot, hot_from, d) || asked_header(&rig.standby, standby_from, d) {
+            break;
+        }
+        rig.tick().await;
+    }
+    rig.settle().await;
+    assert_eq!(
+        ledger_at(&rig, &old),
+        0,
+        "the ledger took nothing at the old hash"
+    );
+    assert_eq!(rig.book().leg_fills.get(&fill.leg()), None, "no envelope");
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert!(rig.cursor() < d, "finality stays below the block");
+
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the block", 60, |rig| rig.cursor() >= d)
+        .await;
+    let new = rig.model().hash_of(d);
+    assert_eq!((ledger_at(&rig, &old), ledger_at(&rig, &new)), (0, 2));
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let stored = rig.stored_fills(followed).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].block_hash.to_string(), new);
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
 }

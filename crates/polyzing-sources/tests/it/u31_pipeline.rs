@@ -246,6 +246,8 @@ pub(crate) struct Model {
     /// The hot provider answers a block header asked for by number or hash with 429 and
     /// `Retry-After: 120` while set.
     pub(crate) hot_limits_headers: bool,
+    /// Block headers, by number, both providers leave unanswered while listed.
+    pub(crate) hang_headers: HashSet<u64>,
     /// Blocks of the forks with these salts are this many seconds later than the others.
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
@@ -1067,6 +1069,9 @@ impl Rig {
                     Some("finalized") => model.finalized_on(on_hot),
                     _ => number(&params[0]),
                 };
+                if numbered && model.hang_headers.contains(&n) {
+                    return RpcReply::Hang;
+                }
                 if on_hot && model.hot_hides.contains(&n) && params[0].as_str() != Some("latest") {
                     return RpcReply::Error {
                         code: -32_000,
@@ -2229,6 +2234,15 @@ async fn finality_far_behind_sweeps_on_the_standby_first() {
     };
     assert!(swept_from(&rig.standby.calls()[standby_before..]));
     assert!(!swept_from(&rig.hot.calls()[hot_before..]));
+}
+
+/// Whether a call on `fake` from the `from`th on asked for block `n`'s header by number.
+pub(crate) fn asked_header(fake: &FakeRpc, from: usize, n: u64) -> bool {
+    fake.calls()
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .any(|call| call.method == "eth_getBlockByNumber" && call.params[0] == quantity(n).as_str())
 }
 
 /// Whether a call on `fake` from the `from`th on asked `eth_getLogs` for a range holding `n`.
