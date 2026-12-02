@@ -3,11 +3,12 @@
 //!
 //! `tenant export <slug>` writes the tenant's export (`polyzing_store::export`) to stdout as one
 //! JSON document; nothing else goes to stdout. `tenant delete <slug> --yes` deletes every row of
-//! the tenant in one writer transaction, then prunes the public facts only its alerts referenced;
-//! without `--yes` it is refused. Both take the instance lock, so they refuse while `serve` runs,
-//! and refuse while migrations are pending, since opening the store would apply them. The default
-//! tenant, which self-host serves, cannot be deleted. Backups written before a deletion still
-//! hold the tenant until they are rotated out.
+//! the tenant in one writer transaction, then prunes the public facts no alert references any
+//! more; without `--yes` it is refused. Both take the instance lock, so they refuse while `serve`
+//! runs, and refuse while migrations are pending, since opening the store would apply them. The
+//! default tenant, which self-host serves, cannot be deleted. Deleted rows stay readable in the
+//! database's free pages until SQLite reuses them, and in backups written before the deletion
+//! until those are rotated out; the command says so.
 //!
 //! Frozen by U00b3: the signatures below and `BUILT`.
 
@@ -59,6 +60,14 @@ pub struct TenantDelete {
 /// The flag that confirms a deletion.
 const CONFIRM: &str = "--yes";
 
+/// Where a deleted tenant's rows can still be read.
+const REMNANTS: &str = "Deleted rows stay in the database's free pages until SQLite reuses them, \
+     and in backups written before now until they are rotated out.";
+
+/// What `tenant delete` without its confirmation is told.
+const CONFIRM_HELP: &str = "--yes, to confirm deleting every row of the tenant (deleted rows stay \
+     in the database's free pages until reused, and in earlier backups until rotated out)";
+
 /// Parses the arguments after `tenant`: `export <slug>` or `delete <slug> --yes`.
 ///
 /// # Errors
@@ -74,9 +83,7 @@ pub fn parse(args: &[String]) -> Result<TenantCommand, UsageError> {
     let slug = TenantSlug::new(slug).map_err(|_| UsageError::Unexpected(slug.clone()))?;
     match (command.as_str(), flags) {
         ("export", []) => Ok(TenantCommand::Export(TenantExport { slug })),
-        ("delete", []) => Err(UsageError::Missing(
-            "--yes, to confirm deleting every row of the tenant",
-        )),
+        ("delete", []) => Err(UsageError::Missing(CONFIRM_HELP)),
         ("delete", [flag]) if flag == CONFIRM => Ok(TenantCommand::Delete(TenantDelete { slug })),
         ("export" | "delete", [extra, ..]) => Err(UsageError::Unexpected(extra.clone())),
         (other, _) => Err(UsageError::Unknown(format!("tenant {other}"))),
@@ -167,13 +174,13 @@ async fn export(store: &SqliteStore, slug: &TenantSlug) -> Result<String, String
         .map_err(|error| format!("writing the export of tenant {slug}: {error}"))
 }
 
-/// Deletes the tenant and prunes what only it kept; what was done.
+/// Deletes the tenant and prunes the public facts no alert references any more; what was done.
 async fn delete(store: &SqliteStore, slug: &TenantSlug) -> Result<String, String> {
     let tenant = find(store, slug).await?;
     match erase_tenant(store, tenant, PRUNE_BATCH).await {
         Ok(pruned) => Ok(format!(
-            "Deleted tenant {slug} and every row it owned; {pruned} public fact(s) only it kept \
-             were pruned. Backups written before now still hold it until they are rotated out."
+            "Deleted tenant {slug} and every row it owned; {pruned} public fact(s) no alert \
+             references any more were pruned. {REMNANTS}"
         )),
         Err(EraseError::NotDeleted(StoreError::Conflict)) => Err(format!(
             "tenant {slug} is the default tenant, which this instance serves; it cannot be deleted"

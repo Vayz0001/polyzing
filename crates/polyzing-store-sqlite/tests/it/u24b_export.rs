@@ -1,7 +1,7 @@
 //! U24b: tenant export and deletion on SQLite (A §10.7). The export holds exactly its allowlist
 //! and a scan of every field finds no hash, session, token, key material or sealed blob; deleting
 //! one of two tenants following one wallet keeps the other's data whole and prunes the public
-//! facts only the deleted tenant kept, and its queued deliveries are never sent afterwards.
+//! facts no alert references any more, and its queued deliveries are never sent afterwards.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -889,4 +889,28 @@ async fn a_refused_or_unknown_deletion_leaves_the_seq_floor_alone() {
         Err(StoreError::NotFound)
     ));
     assert_eq!(seq_floor(&store).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn erasing_prunes_every_unreferenced_fact_and_keeps_what_the_other_tenant_references() {
+    let (_backend, store, a, _b) = seeded().await.unwrap();
+    let stray = format!(
+        "INSERT INTO public_events (fact_key, revision, id, kind, occurred_at, observed_at,
+             payload_json, content_hash)
+         VALUES ('fill:stray', 0, {}, 'trade', {ts}, {ts}, '{{}}', zeroblob(32));",
+        id(0, 2),
+        ts = T0.as_millis()
+    );
+    exec(&store, stray).await.unwrap();
+    assert_eq!(erase_tenant(&store, a, PRUNE_BATCH).await.unwrap(), 2);
+    let fills =
+        |fact: &str| format!("SELECT count(*) FROM public_events WHERE fact_key = '{fact}'");
+    assert_eq!(
+        count(&store, fills("fill:stray")).await.unwrap(),
+        0,
+        "a young orphan unrelated to a goes too (decision 2b)"
+    );
+    assert_eq!(count(&store, fills("fill:only-1")).await.unwrap(), 0);
+    assert_eq!(count(&store, fills("fill:shared")).await.unwrap(), 1);
+    assert_eq!(count(&store, fills("fill:only-2")).await.unwrap(), 1);
 }

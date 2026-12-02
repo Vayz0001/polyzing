@@ -7,9 +7,11 @@
 //! token, sealed blob or content hash: a destination is exported without its sealed config and
 //! target hash, so its secrets are masked by leaving them out.
 //!
-//! Deleting a tenant removes every row it owns in one writer transaction. Global rows it alone
-//! kept (public facts only its alerts referenced) then go through the pruner's last-reference
-//! rule, by [`erase_tenant`], so no tenant's data decides what another tenant keeps.
+//! Deleting a tenant removes every row it owns in one writer transaction. [`erase_tenant`] then
+//! prunes the public facts no alert references any more, by the pruner's last-reference rule
+//! without its grace period: the ones only the deleted tenant's alerts referenced, and any older
+//! orphan with them. Nothing reads an unreferenced fact, and alerts are deduplicated by fact key
+//! and seen facts, not by public fact rows, so removing one early re-fires nothing.
 
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -168,7 +170,7 @@ pub trait TenantDataStore: Send + Sync {
 
     /// Deletes the tenant and every row it owns in one writer transaction, its queued delivery
     /// rows too: a delivery claimed before the deletion is never authorized to send after it.
-    /// Global rows stay; [`erase_tenant`] prunes the ones only the tenant kept.
+    /// Global rows stay; [`erase_tenant`] prunes the public facts no alert references any more.
     /// `StoreError::NotFound` for an unknown tenant, `StoreError::Conflict` for the instance's
     /// default tenant, which self-host serves.
     fn delete_tenant(&self, tenant: TenantId) -> impl Future<Output = StoreResult<()>> + Send;
@@ -183,13 +185,16 @@ pub enum EraseError {
     /// The tenant and every row it owned are deleted, but pruning the public facts it left
     /// unreferenced failed. [`prune_unreferenced_public_facts`] retries it; otherwise the regular
     /// pruner removes them once they pass the public-facts retention period.
-    #[error("the tenant was deleted, but pruning the public facts only it kept failed: {0}")]
+    #[error(
+        "the tenant was deleted, but pruning the public facts no alert references any more \
+         failed: {0}"
+    )]
     Cleanup(#[source] StoreError),
 }
 
 /// Deletes the tenant ([`TenantDataStore::delete_tenant`]), then prunes the public facts no
-/// alert references any more ([`prune_unreferenced_public_facts`]), so a fact only the deleted
-/// tenant's alerts referenced goes now. Returns the public facts removed.
+/// alert references any more ([`prune_unreferenced_public_facts`]), whichever tenant's alerts
+/// referenced them. Returns the public facts removed.
 ///
 /// # Errors
 ///
