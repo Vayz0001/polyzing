@@ -382,9 +382,14 @@ impl Book {
 /// The levels of a snapshot side by price, without empty ones; a repeated price keeps its last
 /// size, so a zero after it removes the level.
 fn levels(side: &[Level]) -> BTreeMap<Price, Shares> {
-    let mut levels: BTreeMap<Price, Shares> =
-        side.iter().map(|level| (level.price, level.size)).collect();
-    levels.retain(|_, size| *size != Shares::ZERO);
+    let mut levels = BTreeMap::new();
+    for level in side {
+        if level.size == Shares::ZERO {
+            levels.remove(&level.price);
+        } else {
+            levels.insert(level.price, level.size);
+        }
+    }
     levels
 }
 
