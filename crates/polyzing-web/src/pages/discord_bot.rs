@@ -2,11 +2,14 @@
 //! invite URL and installed guilds with one (A §7.4, milestone 2).
 //!
 //! Without a bot it suggests a Discord webhook destination first, which needs no bot, then lists
-//! the steps to make one: the token goes in a file handed to PolyZing as a Compose secret through
-//! `POLYZING_DISCORD_TOKEN_FILE`, never in the environment. With a bot it shows the invite link and
-//! the guilds the bot is in that the tenant owns; listing them is what claims, on self-host, the
-//! guilds the bot joined since startup. The page holds nothing secret: the web never has the token.
-//! Guild names are Discord's, escaped like every value.
+//! the steps to make one: the token goes in a file outside the checkout, readable by the
+//! container's UID 65532, handed to PolyZing as a Compose secret through
+//! `POLYZING_DISCORD_TOKEN_FILE`, never in the environment (docs/self-hosting.md, "Secret files").
+//! With a bot it shows the invite link and the guilds the bot is in that the tenant owns; listing
+//! them is what claims, on self-host, the guilds the bot joined since startup. The destination form
+//! cannot make a bot channel destination yet, so the page points at the API for that. The page
+//! holds nothing secret: the web never has the token. Guild names are Discord's, escaped like every
+//! value.
 
 use askama::Template;
 use axum::Router;
@@ -25,17 +28,18 @@ pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
     Router::new().route("/discord", get(show::<S>))
 }
 
-/// The Compose lines that hand the bot token to PolyZing as a secret.
+/// The Compose lines that hand the bot token to PolyZing as a secret, named as in
+/// `docker-compose.example.yml`.
 const COMPOSE_SECRET: &str = "services:
   polyzing:
     environment:
-      POLYZING_DISCORD_TOKEN_FILE: /run/secrets/discord_token
+      POLYZING_DISCORD_TOKEN_FILE: /run/secrets/polyzing_discord_token
     secrets:
-      - discord_token
+      - polyzing_discord_token
 
 secrets:
-  discord_token:
-    file: ./discord_token.txt";
+  polyzing_discord_token:
+    file: /srv/polyzing-secrets/discord_token";
 
 /// A guild the bot is in that the tenant owns.
 struct GuildRow {

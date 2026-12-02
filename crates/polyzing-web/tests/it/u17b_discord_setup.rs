@@ -238,12 +238,18 @@ async fn without_a_bot_the_page_shows_the_setup_steps_and_suggests_a_webhook() -
     assert!(html.contains("href=\"/destinations/new\""), "{html}");
     assert!(html.contains("Discord Developer Portal"), "{html}");
     for line in [
-        "POLYZING_DISCORD_TOKEN_FILE: /run/secrets/discord_token",
+        "POLYZING_DISCORD_TOKEN_FILE: /run/secrets/polyzing_discord_token",
         "secrets:",
-        "  discord_token:",
-        "    file: ./discord_token.txt",
+        "  polyzing_discord_token:",
+        "    file: /srv/polyzing-secrets/discord_token",
+        "sudo chown 65532 /srv/polyzing-secrets/discord_token",
     ] {
         assert!(html.contains(line), "{line:?} missing: {html}");
+    }
+    // The container runs as UID 65532: a file only its host owner can read stops PolyZing at
+    // startup, and a file beside the checkout can be committed by mistake.
+    for refused in ["chmod 600", "./discord_token.txt", "beside your"] {
+        assert!(!html.contains(refused), "{refused:?} present: {html}");
     }
     assert!(!html.contains("Add the bot to a server"), "{html}");
 
@@ -284,6 +290,11 @@ async fn with_a_bot_the_page_shows_the_invite_and_the_tenants_guilds_escaped() -
     assert!(!html.contains("<b>traders"), "{html}");
     assert!(html.contains(&GUILD.to_string()), "{html}");
     assert!(!html.contains("POLYZING_DISCORD_TOKEN_FILE"), "{html}");
+    // The destination form cannot make a bot channel destination yet: the page sends people to
+    // the API instead of to that form.
+    assert!(!html.contains("href=\"/destinations/new\""), "{html}");
+    assert!(html.contains("POST /v1/destinations"), "{html}");
+    assert!(html.contains("href=\"/v1/openapi.yaml\""), "{html}");
 
     assert_eq!(
         h.get("/v1/discord/bot").await?.json(),
