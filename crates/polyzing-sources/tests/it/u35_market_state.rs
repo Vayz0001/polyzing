@@ -1182,6 +1182,68 @@ async fn a_failed_mismatch_repair_is_dropped_by_a_reconnect() {
 }
 
 #[tokio::test]
+async fn a_repair_answered_after_a_reconnect_is_dropped() {
+    let mut rig = Rig::start(64).await;
+    let a = "1001";
+    let repaired_at = rig.now();
+    rig.fake.on_books(move |_| {
+        let book = json!([{
+            "market": MARKET, "asset_id": "1001", "timestamp": repaired_at.as_millis().to_string(),
+            "hash": "0", "bids": [{ "price": "0.50", "size": "10" }],
+            "asks": [{ "price": "0.70", "size": "10" }], "tick_size": "0.01",
+        }]);
+        Reply::Body {
+            status: 200,
+            headers: Vec::new(),
+            body: book.to_string().into_bytes(),
+        }
+    });
+    rig.register(bid_rises(1, token(a))).await;
+    rig.subscribed(a).await;
+    // Twice the budget is spent: the repair waits for it until after the reconnect.
+    rig.budget.charge(&CLOB_BOOKS, 250).unwrap();
+    rig.send_to(a, &book_frame(a, repaired_at, "0.50", "0.70"));
+    rig.send_to(
+        a,
+        &change_frame(a, repaired_at, ("BUY", "0.40", "5"), ("0.52", "0.7")),
+    );
+    rig.until("the mismatch", |rig| rig.stats().rest_requests == 1)
+        .await;
+    rig.fake.close_all(1013);
+    rig.advance_until("a second socket subscribes", SECOND, |rig| {
+        rig.sockets()
+            .get(1)
+            .is_some_and(|socket| socket.contains(a))
+    })
+    .await;
+    assert!(
+        rig.fake.requests().is_empty(),
+        "{:?} {:?}",
+        rig.now().saturating_duration_since(repaired_at),
+        rig.stats()
+    );
+    rig.advance_until("the old repair is answered", SECOND, |rig| {
+        rig.stats().rest_discarded == 1
+    })
+    .await;
+    assert_eq!(rig.fake.requests().len(), 1);
+    // The new socket's first book is 0.06 above the old repair's 0.50: no crossing, since the
+    // repair's book never reached the new epoch.
+    rig.send_to(a, &book_frame(a, rig.now(), "0.56", "0.70"));
+    rig.until("the new socket's book", |rig| rig.stats().frames == 3)
+        .await;
+    rig.clock.advance(SECOND);
+    rig.send_to(a, &book_frame(a, rig.now(), "0.62", "0.70"));
+    rig.until("the crossing", |rig| !rig.edges.all().is_empty())
+        .await;
+    let edges = rig.edges.all();
+    assert_eq!(edges_of(&edges), [(Edge::Crossed, 1)]);
+    assert_eq!(edges[0].facts["reference_price"], json!("0.560000"));
+    rig.state.shutdown().await;
+    rig.fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_new_socket_starts_every_book_afresh() {
     let mut rig = Rig::start(64).await;
     let a = "1001";

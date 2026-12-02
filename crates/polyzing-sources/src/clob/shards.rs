@@ -12,7 +12,9 @@
 //! when the deadline passes while received frames still wait in the reader's buffer, the shard
 //! reads on, and gives up once the buffer is drained, or a frame received after the deadline is
 //! read, without a `PONG` received in time. A burst of frames therefore never trips it, and a
-//! silent socket does, however much other traffic it carries. A close (1006, 1013 or any other),
+//! silent socket does, however much other traffic it carries. A `PING`'s window opens when the
+//! writer starts writing it, so messages queued ahead of it never shorten it, and a `PONG`
+//! received earlier answers an earlier `PING`. A close (1006, 1013 or any other),
 //! a read error, a failed send and a lost frame ([`ReaderEvent::Overflow`]) all end the socket;
 //! the shard reconnects after a full-jitter backoff, and every book starts a new epoch, which
 //! clears its windows (A §3.6, §3.11).
@@ -27,6 +29,7 @@
 //! off ([`observation_time`]). Every [`SWEEP_EVERY`] the shard observes again, at local time, the synced
 //! books no frame touched since, so a quiet token's windows move on and an open incident can
 //! clear; and it queues REST snapshots for quiet tokens and for books a mismatch left desynced.
+//! A REST answer for a socket that has since ended is dropped: its book belongs to the old epoch.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -35,8 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures_util::stream::SplitSink;
-use futures_util::{SinkExt as _, Stream, StreamExt as _};
+use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use polyzing_core::book::{Book, ChangeOutcome, Origin, PriceChange, Snapshot, SnapshotOutcome};
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::detect::registry::{RegisterError, Registration, Registry};
@@ -100,6 +102,8 @@ pub struct ShardStats {
     pub mismatches: u64,
     /// REST requests started.
     pub rest_requests: u64,
+    /// REST answers dropped because the socket they were asked for had ended.
+    pub rest_discarded: u64,
     /// Edges the edges lane took.
     pub edges_sent: u64,
     /// Edges replaced by a newer one of the same rule version and group while the lane was full.
@@ -130,6 +134,7 @@ impl ShardStats {
             lost: self.lost.saturating_add(other.lost),
             mismatches: self.mismatches.saturating_add(other.mismatches),
             rest_requests: self.rest_requests.saturating_add(other.rest_requests),
+            rest_discarded: self.rest_discarded.saturating_add(other.rest_discarded),
             edges_sent: self.edges_sent.saturating_add(other.edges_sent),
             edges_coalesced: self.edges_coalesced.saturating_add(other.edges_coalesced),
             edges_dropped: self.edges_dropped.saturating_add(other.edges_dropped),
@@ -152,6 +157,7 @@ struct Counters {
     lost: AtomicU64,
     mismatches: AtomicU64,
     rest_requests: AtomicU64,
+    rest_discarded: AtomicU64,
     edges_sent: AtomicU64,
     edges_coalesced: AtomicU64,
     edges_dropped: AtomicU64,
@@ -178,6 +184,7 @@ impl Counters {
             lost: read(&self.lost),
             mismatches: read(&self.mismatches),
             rest_requests: read(&self.rest_requests),
+            rest_discarded: read(&self.rest_discarded),
             edges_sent: read(&self.edges_sent),
             edges_coalesced: read(&self.edges_coalesced),
             edges_dropped: read(&self.edges_dropped),
@@ -313,6 +320,7 @@ impl ShardHandle {
             edges: Coalescer::default(),
             queue: Queue::default(),
             rest: JoinSet::new(),
+            socket: 0,
             to_subscribe: Vec::new(),
             to_unsubscribe: Vec::new(),
         };
@@ -510,17 +518,21 @@ impl Watchdog {
         }
     }
 
-    /// Whether a `PING` is due at `now`; one that is counts as sent, with its own deadline.
+    /// Whether a `PING` is due at `now`; its window opens once it is written ([`Self::sent`]).
     fn ping(&mut self, now: UtcMillis) -> bool {
         if now < self.next_ping {
             return false;
         }
         self.next_ping = now.saturating_add(PING_EVERY);
-        self.probes.push_back(Probe {
-            sent: now,
-            due: now.saturating_add(PONG_WITHIN),
-        });
         true
+    }
+
+    /// A `PING` was written at `at`: its `PONG` must be received within [`PONG_WITHIN`].
+    fn sent(&mut self, at: UtcMillis) {
+        self.probes.push_back(Probe {
+            sent: at,
+            due: at.saturating_add(PONG_WITHIN),
+        });
     }
 
     /// Looks at the oldest deadline at `now`, with `waiting` received frames not read yet; says
@@ -645,7 +657,8 @@ fn len(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-type RestDone = (Vec<TokenId>, Result<Vec<RestBook>, ResnapshotError>);
+/// A finished REST request: the socket it was asked for, its tokens and the books.
+type RestDone = (u64, Vec<TokenId>, Result<Vec<RestBook>, ResnapshotError>);
 
 /// One shard's task state.
 struct Shard {
@@ -658,6 +671,8 @@ struct Shard {
     edges: Coalescer,
     queue: Queue,
     rest: JoinSet<RestDone>,
+    /// The sockets served so far; REST requests carry the one they were asked for.
+    socket: u64,
     /// Tokens added since the last subscribe message.
     to_subscribe: Vec<TokenId>,
     /// Tokens removed since the last unsubscribe message.
@@ -740,9 +755,11 @@ impl Shard {
         let mut reader =
             Reader::spawn(stream, Arc::clone(&clock), ReaderLimits::new(READER_FRAMES));
         let (outgoing, queued) = mpsc::unbounded_channel();
+        let (pings, mut pinged) = mpsc::unbounded_channel();
         let mut writer = JoinSet::new();
-        writer.spawn(write(sink, queued, Arc::clone(&clock)));
+        writer.spawn(write(sink, queued, Arc::clone(&clock), pings));
         let now = clock.now();
+        self.socket = self.socket.wrapping_add(1);
         for state in self.tokens.values_mut() {
             state.reconnect(now);
         }
@@ -753,10 +770,10 @@ impl Shard {
         let mut tokens: Vec<TokenId> = self.tokens.keys().copied().collect();
         tokens.sort_unstable();
         // A failed send shows as the writer ending.
-        let _ = outgoing.send(WsMessage::text(initial(
+        let _ = outgoing.send(Outgoing::Message(WsMessage::text(initial(
             &tokens,
             self.role.custom_features(),
-        )));
+        ))));
         let mut watchdog = Watchdog::new(now);
         let mut next_sweep = now.saturating_add(SWEEP_EVERY);
         // Frames taken from the reader, lost ones included, to tell whether any still wait.
@@ -779,7 +796,7 @@ impl Shard {
                         return Ended::Broken;
                     }
                     if watchdog.ping(now) {
-                        let _ = outgoing.send(WsMessage::text(PING));
+                        let _ = outgoing.send(Outgoing::Ping);
                     }
                     if now >= next_sweep {
                         self.sweep(now);
@@ -791,6 +808,8 @@ impl Shard {
                     None => return Ended::Stopped,
                 },
                 _ = writer.join_next() => return Ended::Broken,
+                // Ahead of the reader: a PING's window is open before its PONG can be read.
+                Some(at) = pinged.recv() => watchdog.sent(at),
                 ready = self.deps.edges.ready(), if self.edges.has_kept() => self.on_ready(ready),
                 Some(done) = self.rest.join_next(), if !self.rest.is_empty() => self.on_rest(done),
                 event = reader.recv() => match event {
@@ -879,16 +898,16 @@ impl Shard {
         }
     }
 
-    fn flush_subscriptions(&mut self, outgoing: &mpsc::UnboundedSender<WsMessage>) {
+    fn flush_subscriptions(&mut self, outgoing: &mpsc::UnboundedSender<Outgoing>) {
         if !self.to_subscribe.is_empty() {
             let message = ws::subscribe(&self.to_subscribe);
             self.to_subscribe.clear();
-            let _ = outgoing.send(WsMessage::text(message));
+            let _ = outgoing.send(Outgoing::Message(WsMessage::text(message)));
         }
         if !self.to_unsubscribe.is_empty() {
             let message = ws::unsubscribe(&self.to_unsubscribe);
             self.to_unsubscribe.clear();
-            let _ = outgoing.send(WsMessage::text(message));
+            let _ = outgoing.send(Outgoing::Message(WsMessage::text(message)));
         }
     }
 
@@ -1050,16 +1069,23 @@ impl Shard {
         }
         bump(&self.counters.rest_requests, 1);
         let resnapshots = self.deps.resnapshots.clone();
+        let socket = self.socket;
         self.rest.spawn(async move {
             let fetched = resnapshots.fetch(&batch).await;
-            (batch, fetched)
+            (socket, batch, fetched)
         });
     }
 
     fn on_rest(&mut self, done: Result<RestDone, JoinError>) {
         let books = match done {
-            Ok((_, Ok(books))) => books,
-            Ok((batch, Err(err))) => {
+            // A book asked for on an ended socket belongs to its epoch: applied to the new one,
+            // it would seed the new windows with an old price.
+            Ok((socket, _, _)) if socket != self.socket => {
+                bump(&self.counters.rest_discarded, 1);
+                return;
+            }
+            Ok((_, _, Ok(books))) => books,
+            Ok((_, batch, Err(err))) => {
                 tracing::warn!(error = %err, tokens = batch.len(), "a REST book snapshot failed; it is asked again later");
                 return;
             }
@@ -1083,14 +1109,33 @@ impl Shard {
     }
 }
 
-/// Sends what the shard queues, each within [`SEND_TIMEOUT`]; ends at the first failure or once
-/// the shard drops its end.
-async fn write(
-    mut sink: SplitSink<WsStream, WsMessage>,
-    mut queued: mpsc::UnboundedReceiver<WsMessage>,
+/// What a shard hands its writer.
+#[derive(Debug)]
+enum Outgoing {
+    /// A subscription message.
+    Message(WsMessage),
+    /// A `PING`, whose window opens when it is written.
+    Ping,
+}
+
+/// Sends what the shard queues, in order, each within [`SEND_TIMEOUT`], and reports on `pings`
+/// the time each `PING` starts its write: a `PONG` received earlier cannot answer it, however
+/// long the messages ahead of it took. Ends at the first failure or once the shard drops its end.
+async fn write<S: Sink<WsMessage> + Unpin>(
+    mut sink: S,
+    mut queued: mpsc::UnboundedReceiver<Outgoing>,
     clock: Arc<dyn Clock>,
+    pings: mpsc::UnboundedSender<UtcMillis>,
 ) {
-    while let Some(message) = queued.recv().await {
+    while let Some(outgoing) = queued.recv().await {
+        let message = match outgoing {
+            Outgoing::Message(message) => message,
+            Outgoing::Ping => {
+                // The shard gone, there is nobody to tell.
+                let _ = pings.send(clock.now());
+                WsMessage::text(PING)
+            }
+        };
         let sent = tokio::select! {
             biased;
             sent = sink.send(message) => sent.is_ok(),
@@ -1113,7 +1158,14 @@ mod tests {
     use polyzing_core::money::parse_strict;
     use polyzing_core::rules::compile::BookSide;
 
-    use super::{Pong, TokenState, Watchdog};
+    use std::sync::Arc;
+
+    use futures_util::sink;
+    use polyzing_core::clock::Clock;
+    use polyzing_testkit::clock::ManualClock;
+    use tokio::sync::{Notify, mpsc};
+
+    use super::{Outgoing, Pong, TokenState, Watchdog, WsMessage, write};
 
     const T0: UtcMillis = UtcMillis::from_millis(1_796_181_685_000);
 
@@ -1127,6 +1179,7 @@ mod tests {
         assert_eq!(watchdog.wake_at(), at(10));
         assert!(!watchdog.ping(at(9)));
         assert!(watchdog.ping(at(10)));
+        watchdog.sent(at(10));
         assert_eq!(watchdog.wake_at(), at(15));
         watchdog
     }
@@ -1186,6 +1239,7 @@ mod tests {
         let mut watchdog = Watchdog::new(at(0));
         // The PONG of an earlier PING, received at 9 s, is read only after the PING of 10 s.
         assert!(watchdog.ping(at(10)));
+        watchdog.sent(at(10));
         assert_eq!(watchdog.pong(at(9)), Pong::Unasked);
         assert!(watchdog.expired(at(15), 0));
     }
@@ -1196,6 +1250,7 @@ mod tests {
         assert!(!watchdog.expired(at(15), 3));
         // The next PING goes at 20 s while frames received before 15 s are still being read.
         assert!(watchdog.ping(at(20)));
+        watchdog.sent(at(20));
         assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
         assert_eq!(watchdog.wake_at(), at(25));
         assert!(!watchdog.expired(at(24), 0));
@@ -1207,10 +1262,52 @@ mod tests {
         let mut watchdog = pinged();
         assert!(!watchdog.expired(at(15), 3));
         assert!(watchdog.ping(at(20)));
+        watchdog.sent(at(20));
         assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
         assert_eq!(watchdog.pong(at(21)), Pong::Timely);
         assert!(!watchdog.expired(at(25), 0));
         assert_eq!(watchdog.wake_at(), at(30));
+    }
+
+    #[tokio::test]
+    async fn a_ping_held_behind_a_stalled_send_opens_its_window_when_written() {
+        let clock = ManualClock::new(at(10));
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        // A socket whose first send stalls until the gate opens.
+        let gate = Arc::new(Notify::new());
+        let opened = Arc::clone(&gate);
+        let socket = Box::pin(sink::unfold(0_u32, move |count, _: WsMessage| {
+            let gate = Arc::clone(&opened);
+            async move {
+                if count == 0 {
+                    gate.notified().await;
+                }
+                Ok::<u32, ()>(count + 1)
+            }
+        }));
+        let (queue, queued) = mpsc::unbounded_channel();
+        let (pings, mut pinged) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write(socket, queued, Arc::clone(&shared), pings));
+        let mut watchdog = Watchdog::new(at(0));
+        queue
+            .send(Outgoing::Message(WsMessage::text("subscribe")))
+            .unwrap();
+        // The writer waits on the subscription's send, within its send timeout.
+        clock.wait_for_sleepers(1).await;
+        assert!(watchdog.ping(at(10)));
+        queue.send(Outgoing::Ping).unwrap();
+        clock.advance(Duration::from_secs(3));
+        gate.notify_one();
+        let written = pinged.recv().await.unwrap();
+        assert_eq!(written, at(13));
+        watchdog.sent(written);
+        // A PONG received while the PING still waited answers an earlier one.
+        assert_eq!(watchdog.pong(at(12)), Pong::Unasked);
+        assert_eq!(watchdog.wake_at(), at(18));
+        assert!(!watchdog.expired(at(17), 0));
+        assert!(watchdog.expired(at(18), 0));
+        drop(queue);
+        writer.await.unwrap();
     }
 
     #[test]
