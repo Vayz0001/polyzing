@@ -3,4 +3,490 @@
 //! `user=&condition=` lookups), `/v2/resolutions` and `/v2/status`, within the page budgets (A
 //! §3.4, §3.10).
 //!
-//! Stub: U29 (milestone 2).
+//! Each page is one GET through a Polymarket [`HttpClient`], whose total timeout bounds every
+//! send and which retries connection resets itself (A §3.11). Before each send the page is taken
+//! from the shared [`Budget`]: the all-`/v2` family and, for trades and positions, the route's
+//! own. A 429 or 503 is sent again after its `Retry-After` plus up to 1 s of jitter, waited on
+//! the caller's `Clock` (A §3.10), at most [`MAX_THROTTLE_RETRIES`] times. A `Retry-After`
+//! longer than [`LONGEST_RETRY_AFTER`] is not waited out here: it comes back as
+//! [`ApiError::Throttled`] so the caller's own schedule decides when to ask again.
+//!
+//! Sizes that the API bounds are typed: [`PageLimit`] never exceeds 1,000, [`TokenBatch`] holds
+//! at most 50 tokens and [`ConditionBatch`] at most 20 conditions, so an over-long request is
+//! unrepresentable rather than a 400. The shared [`Fetcher`] also serves the Gamma client.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use polyzing_core::clock::Clock;
+use polyzing_core::ids::{ConditionId, TokenId, Wallet};
+use polyzing_core::seams::TradeFeed;
+use polyzing_net::backoff::{Backoff, BackoffPolicy};
+use polyzing_net::budget::{
+    Budget, BudgetError, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, Family,
+};
+use polyzing_net::http::{HttpClient, HttpError, Request};
+use serde::Deserialize;
+use url::Url;
+
+use super::types::{
+    DataApiStatus, DataCursor, Page, ParseError, PositionRow, ResolutionRow, Rows, TokenRow,
+    TradeRow, parse_positions, parse_resolutions, parse_status, parse_tokens, parse_trades,
+};
+
+/// How many times one page is sent again after a 429 or 503.
+pub const MAX_THROTTLE_RETRIES: u32 = 3;
+
+/// The longest `Retry-After` a call waits out itself.
+pub const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// The wait after a 429 or 503 that names none.
+const MISSING_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// Jitter added to each throttled wait: uniform from zero to 1 s.
+const THROTTLE_JITTER: BackoffPolicy = BackoffPolicy {
+    base: Duration::from_secs(1),
+    cap: Duration::from_secs(1),
+    down_after: u32::MAX,
+    down_every: Duration::from_secs(1),
+};
+
+/// A page size the Data API accepts: 1 to 1,000 rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageLimit(u16);
+
+impl PageLimit {
+    /// 1,000 rows, the most the API allows.
+    pub const MAX: Self = Self(1_000);
+
+    /// `rows` rows, or `None` outside 1 to 1,000.
+    #[must_use]
+    pub const fn new(rows: u16) -> Option<Self> {
+        if rows == 0 || rows > Self::MAX.0 {
+            None
+        } else {
+            Some(Self(rows))
+        }
+    }
+
+    /// The number of rows.
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// Why a batch was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum BatchError {
+    /// Nothing to ask for.
+    #[error("the batch is empty")]
+    Empty,
+    /// More distinct values than one call takes.
+    #[error("more than {max} distinct values")]
+    TooMany {
+        /// The most one call takes.
+        max: usize,
+    },
+}
+
+/// 1 to 50 distinct tokens for one `/v2/tokens` call, in first-seen order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenBatch(Vec<TokenId>);
+
+impl TokenBatch {
+    /// The most tokens one call takes.
+    pub const MAX: usize = 50;
+
+    /// The distinct tokens of `tokens`.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchError`] for none or more than [`Self::MAX`] distinct tokens.
+    pub fn new(tokens: impl IntoIterator<Item = TokenId>) -> Result<Self, BatchError> {
+        distinct(tokens, Self::MAX).map(Self)
+    }
+
+    /// The tokens.
+    #[must_use]
+    pub fn tokens(&self) -> &[TokenId] {
+        &self.0
+    }
+}
+
+/// 1 to 20 distinct conditions for one `condition=` filter, in first-seen order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionBatch(Vec<ConditionId>);
+
+impl ConditionBatch {
+    /// The most conditions one filter takes.
+    pub const MAX: usize = 20;
+
+    /// The distinct conditions of `conditions`.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchError`] for none or more than [`Self::MAX`] distinct conditions.
+    pub fn new(conditions: impl IntoIterator<Item = ConditionId>) -> Result<Self, BatchError> {
+        distinct(conditions, Self::MAX).map(Self)
+    }
+
+    /// The conditions.
+    #[must_use]
+    pub fn conditions(&self) -> &[ConditionId] {
+        &self.0
+    }
+}
+
+fn distinct<T: PartialEq>(
+    values: impl IntoIterator<Item = T>,
+    max: usize,
+) -> Result<Vec<T>, BatchError> {
+    let mut kept: Vec<T> = Vec::new();
+    for value in values {
+        if !kept.contains(&value) {
+            if kept.len() == max {
+                return Err(BatchError::TooMany { max });
+            }
+            kept.push(value);
+        }
+    }
+    if kept.is_empty() {
+        return Err(BatchError::Empty);
+    }
+    Ok(kept)
+}
+
+/// One `/v2/trades` read: the feed, the first page's size and, for a wallet's own trades, the
+/// wallet. Later pages of a walk re-send the same query with the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradesQuery {
+    /// `taker_only=true` ([`TradeFeed::Taker`]) or `false` ([`TradeFeed::Full`]).
+    pub feed: TradeFeed,
+    /// The first page's size.
+    pub limit: PageLimit,
+    /// `user=`: one wallet's trades instead of the global feed.
+    pub user: Option<Wallet>,
+}
+
+/// One `/v2/positions` read of a wallet's OPEN positions, always with `filter_amount=0` so dust
+/// is listed too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PositionsQuery {
+    /// Every OPEN position of the wallet.
+    Open(Wallet),
+    /// The wallet's OPEN positions in these markets (`user=&condition=`).
+    InMarkets {
+        /// The wallet.
+        wallet: Wallet,
+        /// The markets.
+        conditions: ConditionBatch,
+    },
+}
+
+/// Why a Data API or Gamma call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    /// The send failed: timeout, wire failure, backing off or an oversized body.
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    /// The page budget refused: a wiring bug.
+    #[error(transparent)]
+    Budget(#[from] BudgetError),
+    /// A status other than success, 429 and 503, with the API's error `code` when it gave one.
+    #[error("the API answered {status} ({})", code.as_deref().unwrap_or("no code"))]
+    Status {
+        /// The status.
+        status: u16,
+        /// The `code` of the API's JSON error body.
+        code: Option<String>,
+    },
+    /// 429 or 503 after the retries, or asking for a longer wait than a call waits out.
+    #[error("throttled with {status}; the API asks to wait {retry_after:?}")]
+    Throttled {
+        /// 429 or 503.
+        status: u16,
+        /// The last `Retry-After`, or 1 s when it named none.
+        retry_after: Duration,
+    },
+    /// The response is not the documented shape.
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+}
+
+/// An origin that is not an http or https URL with a host and nothing after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("an API origin is an http or https URL with a host and no credentials, path or query")]
+pub struct InvalidOrigin;
+
+/// The Data API v2 client. Clones share connections and budgets.
+#[derive(Clone, Debug)]
+pub struct DataApiClient {
+    fetch: Fetcher,
+}
+
+impl DataApiClient {
+    /// A client of the Data API at `origin` (`https://data-api.polymarket.com`, or a fake's),
+    /// sending through `http` (a [`polyzing_net::http::ClientKind::Polymarket`] client), taking
+    /// pages from `budget` (which must hold the Data API families) and waiting on `clock`.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidOrigin`] when `origin` is more than an http or https origin.
+    pub fn new(
+        http: HttpClient,
+        origin: Url,
+        budget: Arc<Budget>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, InvalidOrigin> {
+        Fetcher::new(http, origin, budget, clock).map(|fetch| Self { fetch })
+    }
+
+    /// One page of `/v2/trades`, newest first, with a cache buster; `cursor` continues a
+    /// keyset walk from the previous page's [`Page::next`].
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`] when the page could not be read.
+    pub async fn trades(
+        &self,
+        query: &TradesQuery,
+        cursor: Option<&DataCursor>,
+    ) -> Result<Page<TradeRow>, ApiError> {
+        let taker_only = match query.feed {
+            TradeFeed::Taker => "true",
+            TradeFeed::Full => "false",
+        };
+        let mut params = vec![
+            ("taker_only", taker_only.to_owned()),
+            ("limit", query.limit.get().to_string()),
+        ];
+        if let Some(user) = query.user {
+            params.push(("user", user.to_string()));
+        }
+        if let Some(cursor) = cursor {
+            params.push(("cursor", cursor.as_str().to_owned()));
+        }
+        params.push(self.fetch.cache_buster());
+        let url = self.fetch.url("/v2/trades", &params);
+        let body = self.fetch.get(url, &[DATA_API, DATA_API_TRADES]).await?;
+        let page = parse_trades(&body)?;
+        count_rejected("trades", &page.rows);
+        Ok(page)
+    }
+
+    /// What each token of `batch` belongs to; a token the API does not know is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`] when the response could not be read.
+    pub async fn tokens(&self, batch: &TokenBatch) -> Result<Rows<TokenRow>, ApiError> {
+        let ids = join(batch.tokens());
+        let url = self.fetch.url("/v2/tokens", &[("token_id", ids)]);
+        let body = self.fetch.get(url, &[DATA_API]).await?;
+        let rows = parse_tokens(&body)?;
+        count_rejected("tokens", &rows);
+        Ok(rows)
+    }
+
+    /// Up to `max_pages` pages of a wallet's OPEN positions (`limit=1000`), from the first page
+    /// or from `resume`. [`Page::next`] is the cursor to resume from when the cap stopped the
+    /// walk before its end, and `None` once the last page is read. Rejected rows are numbered
+    /// across the pages of this call.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`] when a page could not be read; the pages before it are not returned.
+    pub async fn positions(
+        &self,
+        query: &PositionsQuery,
+        resume: Option<&DataCursor>,
+        max_pages: NonZeroU32,
+    ) -> Result<Page<PositionRow>, ApiError> {
+        let (wallet, conditions) = match query {
+            PositionsQuery::Open(wallet) => (wallet, None),
+            PositionsQuery::InMarkets { wallet, conditions } => (wallet, Some(conditions)),
+        };
+        let mut base = vec![
+            ("user", wallet.to_string()),
+            ("status", "OPEN".to_owned()),
+            ("filter_amount", "0".to_owned()),
+            ("limit", PageLimit::MAX.get().to_string()),
+        ];
+        if let Some(conditions) = conditions {
+            base.push(("condition", join(conditions.conditions())));
+        }
+        let mut rows = Rows::new();
+        let mut cursor = resume.cloned();
+        for _ in 0..max_pages.get() {
+            let mut params = base.clone();
+            if let Some(cursor) = &cursor {
+                params.push(("cursor", cursor.as_str().to_owned()));
+            }
+            let url = self.fetch.url("/v2/positions", &params);
+            let body = self.fetch.get(url, &[DATA_API, DATA_API_POSITIONS]).await?;
+            let page = parse_positions(&body)?;
+            let read = rows.parsed.len().saturating_add(rows.rejected.len());
+            rows.extend(page.rows, read);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        count_rejected("positions", &rows);
+        Ok(Page { rows, next: cursor })
+    }
+
+    /// The oracle state of the markets of `conditions`; a market without one is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`] when the response could not be read.
+    pub async fn resolutions(
+        &self,
+        conditions: &ConditionBatch,
+    ) -> Result<Rows<ResolutionRow>, ApiError> {
+        let ids = join(conditions.conditions());
+        let url = self.fetch.url("/v2/resolutions", &[("condition", ids)]);
+        let body = self.fetch.get(url, &[DATA_API]).await?;
+        let rows = parse_resolutions(&body)?;
+        count_rejected("resolutions", &rows);
+        Ok(rows)
+    }
+
+    /// The Data API's serving lag.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`] when the response could not be read; 503 before the API's first snapshot.
+    pub async fn status(&self) -> Result<DataApiStatus, ApiError> {
+        let url = self.fetch.url("/v2/status", &[]);
+        let body = self.fetch.get(url, &[DATA_API]).await?;
+        Ok(parse_status(&body)?)
+    }
+}
+
+/// `values` comma-separated, as the API's list selectors take them.
+fn join<T: ToString>(values: &[T]) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Counts and logs the rows of a response that did not parse.
+pub(crate) fn count_rejected<T>(route: &'static str, rows: &Rows<T>) {
+    let Some(first) = rows.rejected.first() else {
+        return;
+    };
+    let count = u64::try_from(rows.rejected.len()).unwrap_or(u64::MAX);
+    metrics::counter!("api_rows_rejected_total", "route" => route).increment(count);
+    tracing::warn!(route, count, first = %first.error, "rows that did not parse were skipped");
+}
+
+/// GETs pages of a Polymarket API within the budgets, honouring `Retry-After`; shared by the
+/// Data API and Gamma clients.
+#[derive(Clone, Debug)]
+pub(crate) struct Fetcher {
+    http: HttpClient,
+    origin: Url,
+    budget: Arc<Budget>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Fetcher {
+    pub(crate) fn new(
+        http: HttpClient,
+        origin: Url,
+        budget: Arc<Budget>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, InvalidOrigin> {
+        let origin_only = matches!(origin.scheme(), "http" | "https")
+            && origin.host_str().is_some_and(|host| !host.is_empty())
+            && origin.username().is_empty()
+            && origin.password().is_none()
+            && origin.path() == "/"
+            && origin.query().is_none()
+            && origin.fragment().is_none();
+        if !origin_only {
+            return Err(InvalidOrigin);
+        }
+        Ok(Self {
+            http,
+            origin,
+            budget,
+            clock,
+        })
+    }
+
+    /// `_cb=<now in ms>`: the CDNs in front of both APIs cache listings for up to 300 s, and a
+    /// query they have not seen misses the cache (A §3.4, §3.5).
+    pub(crate) fn cache_buster(&self) -> (&'static str, String) {
+        ("_cb", self.clock.now().as_millis().to_string())
+    }
+
+    /// `path` on the origin with `params` as its query, in order.
+    pub(crate) fn url(&self, path: &str, params: &[(&str, String)]) -> Url {
+        let mut url = self.origin.clone();
+        url.set_path(path);
+        if !params.is_empty() {
+            let mut query = url.query_pairs_mut();
+            for (name, value) in params {
+                query.append_pair(name, value);
+            }
+        }
+        url
+    }
+
+    /// The body of a successful GET of `url`, taking one page of each of `families` per send.
+    pub(crate) async fn get(&self, url: Url, families: &[Family]) -> Result<Vec<u8>, ApiError> {
+        let mut jitter = Backoff::full_jitter(THROTTLE_JITTER);
+        let mut retries = 0;
+        loop {
+            for family in families {
+                self.budget.acquire(family, 1).await?;
+            }
+            let response = self.http.send(Request::get(url.clone())).await?;
+            if response.status.is_success() {
+                return Ok(response.body);
+            }
+            let status = response.status.as_u16();
+            if !matches!(status, 429 | 503) {
+                let code = serde_json::from_slice::<ErrorBody>(&response.body)
+                    .ok()
+                    .and_then(|body| body.code);
+                return Err(ApiError::Status { status, code });
+            }
+            let retry_after = response
+                .headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map_or(MISSING_RETRY_AFTER, Duration::from_secs);
+            if retries >= MAX_THROTTLE_RETRIES || retry_after > LONGEST_RETRY_AFTER {
+                return Err(ApiError::Throttled {
+                    status,
+                    retry_after,
+                });
+            }
+            retries += 1;
+            tracing::debug!(
+                status,
+                ?retry_after,
+                "throttled; waiting before asking again"
+            );
+            self.clock
+                .sleep(retry_after.saturating_add(jitter.next_delay()))
+                .await;
+        }
+    }
+}
+
+/// The part of the Data API's JSON error body the client keeps.
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    code: Option<String>,
+}
