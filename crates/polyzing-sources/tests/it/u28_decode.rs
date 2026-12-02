@@ -1098,3 +1098,246 @@ proptest! {
         }
     }
 }
+
+fn batch_log(words: &[[u8; 32]]) -> RawLog {
+    log_of(
+        POSITION_MANAGER,
+        vec![
+            abi::TRANSFER_BATCH,
+            address_word(EXCHANGE_V3),
+            address_word(ZERO),
+            address_word(EXCHANGE_V3),
+        ],
+        words,
+    )
+}
+
+/// Dynamic arrays sit only where the canonical ABI encoding puts them: the first right after the
+/// head, each next one where the previous ends, the last ending with the data.
+#[test]
+fn array_events_take_only_the_canonical_layout() {
+    let decoder = decoder();
+    let one = decoder
+        .decode(&batch_log(&[
+            word(64),
+            word(128),
+            word(1),
+            word(7),
+            word(1),
+            word(5),
+        ]))
+        .unwrap();
+    assert_eq!(transfer_of(one.event).expect("a transfer").items.len(), 1);
+
+    let mut bytes31 = [0x0d; 32];
+    bytes31[31] = 0;
+    let v2 = |words: &[[u8; 32]]| {
+        log_of(
+            BINARY_MODULE,
+            vec![abi::V2_CONDITION_RESOLVED, bytes31],
+            words,
+        )
+    };
+    let ctf = |words: &[[u8; 32]]| {
+        log_of(
+            CONDITIONAL_TOKENS,
+            vec![
+                abi::CTF_CONDITION_RESOLUTION,
+                [0xcc; 32],
+                address_word(EXCHANGE_V3),
+                [0x22; 32],
+            ],
+            words,
+        )
+    };
+    let cases = [
+        // The values offset aliases the ids array.
+        (
+            batch_log(&[word(64), word(64), word(1), word(7)]),
+            malformed(Topic::TransferBatch, AbiError::BadArray),
+        ),
+        // A gap between the head and the first array.
+        (
+            batch_log(&[
+                word(96),
+                word(160),
+                word(0),
+                word(1),
+                word(7),
+                word(1),
+                word(5),
+            ]),
+            malformed(Topic::TransferBatch, AbiError::BadArray),
+        ),
+        // A truncated tail.
+        (
+            batch_log(&[word(64), word(128), word(1), word(7), word(2), word(5)]),
+            malformed(Topic::TransferBatch, AbiError::BadArray),
+        ),
+        // Trailing garbage.
+        (
+            batch_log(&[
+                word(64),
+                word(128),
+                word(1),
+                word(7),
+                word(1),
+                word(5),
+                word(0xdead),
+            ]),
+            malformed(
+                Topic::TransferBatch,
+                AbiError::WordCount {
+                    expected: 6,
+                    found: 7,
+                },
+            ),
+        ),
+        // An offset into the head: the zero word read as its own empty array.
+        (
+            v2(&[word(0)]),
+            malformed(Topic::V2ConditionResolved, AbiError::BadArray),
+        ),
+        (
+            v2(&[word(32), word(1), word(1), word(9)]),
+            malformed(
+                Topic::V2ConditionResolved,
+                AbiError::WordCount {
+                    expected: 3,
+                    found: 4,
+                },
+            ),
+        ),
+        (
+            ctf(&[word(0), word(0)]),
+            malformed(Topic::CtfConditionResolution, AbiError::BadArray),
+        ),
+        (
+            ctf(&[word(1), word(64), word(1), word(1), word(0)]),
+            malformed(
+                Topic::CtfConditionResolution,
+                AbiError::WordCount {
+                    expected: 4,
+                    found: 5,
+                },
+            ),
+        ),
+    ];
+    let count = u64::try_from(cases.len()).unwrap();
+    for (log, error) in cases {
+        assert_eq!(decoder.decode(&log), Err(error));
+    }
+    assert_eq!(decoder.counts().malformed, count);
+}
+
+/// Conditional Tokens' split, merge and redemption are checked against their ABI, not taken on
+/// topic0 alone.
+#[test]
+fn ctf_settlements_are_checked_against_their_abi() {
+    let decoder = decoder();
+    let stakeholder = address_word("0x50ea9d870f0347402afbf9d42713bb857bda5963");
+    let split_or_merge = |topic0: [u8; 32], words: &[[u8; 32]]| {
+        log_of(
+            CONDITIONAL_TOKENS,
+            vec![topic0, stakeholder, [0; 32], [0xcc; 32]],
+            words,
+        )
+    };
+    let body = [
+        address_word(PUSD),
+        word(96),
+        word(5_000_000),
+        word(2),
+        word(1),
+        word(2),
+    ];
+    let redemption = |words: &[[u8; 32]]| {
+        log_of(
+            CONDITIONAL_TOKENS,
+            vec![
+                abi::CTF_PAYOUT_REDEMPTION,
+                stakeholder,
+                address_word(PUSD),
+                [0; 32],
+            ],
+            words,
+        )
+    };
+    let redeemed = [[0xcc; 32], word(96), word(26), word(2), word(1), word(2)];
+    for (log, kind) in [
+        (
+            split_or_merge(abi::CTF_POSITION_SPLIT, &body),
+            SettlementKind::Split,
+        ),
+        (
+            split_or_merge(abi::CTF_POSITIONS_MERGE, &body),
+            SettlementKind::Merge,
+        ),
+        (redemption(&redeemed), SettlementKind::Redeem),
+    ] {
+        let settlement = settlement_of(decoder.decode(&log).unwrap().event).expect("a settlement");
+        assert_eq!(settlement.kind, kind);
+    }
+
+    let mut padded = body;
+    padded[0][0] = 1;
+    let mut three_topics = split_or_merge(abi::CTF_POSITION_SPLIT, &body);
+    three_topics.topics.pop();
+    let mut bad_stakeholder = split_or_merge(abi::CTF_POSITIONS_MERGE, &body);
+    bad_stakeholder.topics[1][0] = 1;
+    let mut aliased = body;
+    aliased[1] = word(32);
+    let mut long_redemption = redeemed.to_vec();
+    long_redemption.push(word(0));
+    let mut bad_collateral = redemption(&redeemed);
+    bad_collateral.topics[2][0] = 1;
+    let cases = [
+        (
+            split_or_merge(abi::CTF_POSITION_SPLIT, &padded),
+            malformed(Topic::CtfPositionSplit, AbiError::NotAnAddress),
+        ),
+        (
+            three_topics,
+            malformed(
+                Topic::CtfPositionSplit,
+                AbiError::TopicCount {
+                    expected: 4,
+                    found: 3,
+                },
+            ),
+        ),
+        (
+            bad_stakeholder,
+            malformed(Topic::CtfPositionsMerge, AbiError::NotAnAddress),
+        ),
+        (
+            split_or_merge(abi::CTF_POSITIONS_MERGE, &aliased),
+            malformed(Topic::CtfPositionsMerge, AbiError::BadArray),
+        ),
+        (
+            split_or_merge(abi::CTF_POSITION_SPLIT, &body[..5]),
+            malformed(Topic::CtfPositionSplit, AbiError::BadArray),
+        ),
+        (
+            redemption(&long_redemption),
+            malformed(
+                Topic::CtfPayoutRedemption,
+                AbiError::WordCount {
+                    expected: 6,
+                    found: 7,
+                },
+            ),
+        ),
+        (
+            redemption(&[]),
+            malformed(Topic::CtfPayoutRedemption, AbiError::Missing { index: 1 }),
+        ),
+        (
+            bad_collateral,
+            malformed(Topic::CtfPayoutRedemption, AbiError::NotAnAddress),
+        ),
+    ];
+    for (log, error) in cases {
+        assert_eq!(decoder.decode(&log), Err(error));
+    }
+}

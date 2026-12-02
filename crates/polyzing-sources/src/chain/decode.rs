@@ -325,16 +325,20 @@ fn decode_event(registry: &ContractRegistry, log: &RawLog) -> Result<ChainEvent,
     let topic = Topic::of(topic0).ok_or(DecodeError::UnknownTopic)?;
     let malformed = |error| DecodeError::Malformed { topic, error };
     let settlement = |kind, protocol| {
-        Ok(ChainEvent::Settlement(Settlement {
+        ChainEvent::Settlement(Settlement {
             kind,
             protocol,
             contract: log.address,
-        }))
+        })
     };
-    let ctf = ProtocolVersion::CtfV1;
+    let ctf_settlement = |kind| {
+        ctf_settlement(log, kind)
+            .map(|()| settlement(kind, ProtocolVersion::CtfV1))
+            .map_err(malformed)
+    };
     let v2 = ProtocolVersion::PmV2;
     let role = registry.role(&log.address);
-    let ctf_ledger = role == Some(ContractRole::Ledger(ctf));
+    let ctf_ledger = role == Some(ContractRole::Ledger(ProtocolVersion::CtfV1));
     let module = role == Some(ContractRole::Module);
     match (topic, role) {
         (Topic::OrderFilled, Some(ContractRole::Exchange(protocol))) => {
@@ -351,13 +355,13 @@ fn decode_event(registry: &ContractRegistry, log: &RawLog) -> Result<ChainEvent,
         (Topic::V2ConditionResolved, _) if module => v2_resolution(log)
             .map(ChainEvent::Resolution)
             .map_err(malformed),
-        (Topic::CtfPositionSplit, _) if ctf_ledger => settlement(SettlementKind::Split, ctf),
-        (Topic::CtfPositionsMerge, _) if ctf_ledger => settlement(SettlementKind::Merge, ctf),
-        (Topic::CtfPayoutRedemption, _) if ctf_ledger => settlement(SettlementKind::Redeem, ctf),
-        (Topic::V2PositionsSplit, _) if module => settlement(SettlementKind::Split, v2),
-        (Topic::V2PositionsMerged, _) if module => settlement(SettlementKind::Merge, v2),
-        (Topic::V2PositionRedeemed, _) if module => settlement(SettlementKind::Redeem, v2),
-        (Topic::V2PositionConverted, _) if module => settlement(SettlementKind::Convert, v2),
+        (Topic::CtfPositionSplit, _) if ctf_ledger => ctf_settlement(SettlementKind::Split),
+        (Topic::CtfPositionsMerge, _) if ctf_ledger => ctf_settlement(SettlementKind::Merge),
+        (Topic::CtfPayoutRedemption, _) if ctf_ledger => ctf_settlement(SettlementKind::Redeem),
+        (Topic::V2PositionsSplit, _) if module => Ok(settlement(SettlementKind::Split, v2)),
+        (Topic::V2PositionsMerged, _) if module => Ok(settlement(SettlementKind::Merge, v2)),
+        (Topic::V2PositionRedeemed, _) if module => Ok(settlement(SettlementKind::Redeem, v2)),
+        (Topic::V2PositionConverted, _) if module => Ok(settlement(SettlementKind::Convert, v2)),
         _ => Err(DecodeError::UnexpectedContract { topic }),
     }
 }
@@ -407,8 +411,10 @@ fn transfer(log: &RawLog, topic: Topic, protocol: ProtocolVersion) -> Result<Tra
         let words = words.exactly(2)?;
         vec![item(words.word(0)?, words.word(1)?)?]
     } else {
-        let ids = words.uint_array(0)?;
-        let values = words.uint_array(1)?;
+        let mut tails = words.tails(2);
+        let ids = tails.uint_array(0)?;
+        let values = tails.uint_array(1)?;
+        tails.end()?;
         if ids.len() != values.len() {
             return Err(AbiError::LengthMismatch);
         }
@@ -443,7 +449,9 @@ fn ctf_resolution(log: &RawLog) -> Result<Resolution, AbiError> {
     let [condition, _oracle, _question] = indexed(log)?;
     let words = Words::new(&log.data)?;
     let slots = abi::small_uint(&words.word(0)?)?;
-    let payouts = words.uint_array(1)?;
+    let mut tails = words.tails(2);
+    let payouts = tails.uint_array(1)?;
+    tails.end()?;
     if u64::try_from(payouts.len()).ok() != Some(slots) {
         return Err(AbiError::LengthMismatch);
     }
@@ -457,13 +465,34 @@ fn ctf_resolution(log: &RawLog) -> Result<Resolution, AbiError> {
     })
 }
 
+/// Checks a Conditional Tokens settlement against its ABI; only its kind is kept. Split and
+/// merge index (stakeholder, parentCollectionId, conditionId) and carry (collateralToken,
+/// partition[], amount); a redemption indexes (redeemer, collateralToken, parentCollectionId)
+/// and carries (conditionId, indexSets[], payout).
+fn ctf_settlement(log: &RawLog, kind: SettlementKind) -> Result<(), AbiError> {
+    let [holder, second, _] = indexed(log)?;
+    abi::address(&holder)?;
+    let words = Words::new(&log.data)?;
+    if kind == SettlementKind::Redeem {
+        abi::address(&second)?;
+    } else {
+        abi::address(&words.word(0)?)?;
+    }
+    // The array's tail starts after the three head words, so reading it shows they are there.
+    let mut tails = words.tails(3);
+    tails.uint_array(1)?;
+    tails.end()
+}
+
 fn v2_resolution(log: &RawLog) -> Result<Resolution, AbiError> {
     let [condition] = indexed(log)?;
     // An indexed bytes31 is left-aligned in its topic, which is already the padded id.
     if condition.last() != Some(&0) {
         return Err(AbiError::NotBytes31);
     }
-    let payouts = Words::new(&log.data)?.uint_array(0)?;
+    let mut tails = Words::new(&log.data)?.tails(1);
+    let payouts = tails.uint_array(0)?;
+    tails.end()?;
     Ok(Resolution {
         condition_id: ConditionId::from_bytes(condition),
         protocol: ProtocolVersion::PmV2,

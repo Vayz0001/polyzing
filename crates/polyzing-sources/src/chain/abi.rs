@@ -201,7 +201,8 @@ pub enum AbiError {
     /// The data is not a whole number of 32-byte words.
     #[error("data is not a whole number of 32-byte words")]
     Ragged,
-    /// The event has a fixed number of data words and the log has another.
+    /// The event's layout takes a number of data words and the log has another: a fixed count,
+    /// or for an event with arrays, the head and the tails its offsets and lengths give.
     #[error("expected {expected} data words, found {found}")]
     WordCount {
         /// The event's words.
@@ -221,8 +222,9 @@ pub enum AbiError {
     /// A word that must hold a small integer (a side, an offset, a length) holds more.
     #[error("a small integer word is out of range")]
     OutOfRange,
-    /// A dynamic array whose offset or length points outside the data.
-    #[error("a dynamic array lies outside the data")]
+    /// A dynamic array not where the canonical encoding puts it (an offset into the head, onto
+    /// another array or past a gap) or running past the data.
+    #[error("a dynamic array is not where the canonical encoding puts it")]
     BadArray,
     /// Arrays or counts that must agree (ids and values, slots and payouts) do not.
     #[error("paired arrays or counts differ in length")]
@@ -301,27 +303,72 @@ impl<'a> Words<'a> {
             .ok_or(missing)
     }
 
-    /// The `uint256[]` whose byte offset is in head word `head`: a length word at that offset,
-    /// then that many words.
+    /// The tails after a head of `head` words, to read in order.
+    #[must_use]
+    pub fn tails(self, head: usize) -> Tails<'a> {
+        Tails {
+            words: self,
+            head,
+            next: head,
+        }
+    }
+}
+
+/// The dynamic tails of a canonical ABI encoding, the one `emit` and `abi.encode` produce, read
+/// in order: the first starts right after the head, each next one where the previous ends, and
+/// the last ends with the data. Any other layout (an offset into the head or onto another
+/// array, a gap, trailing words) is refused, so a log's data has one reading.
+#[derive(Clone, Copy, Debug)]
+pub struct Tails<'a> {
+    words: Words<'a>,
+    head: usize,
+    next: usize,
+}
+
+impl Tails<'_> {
+    /// The next tail: the `uint256[]` whose byte offset is in head word `slot`, a length word
+    /// and that many words.
     ///
     /// # Errors
     ///
-    /// [`AbiError::Missing`] without the head word, [`AbiError::BadArray`] when the offset is
-    /// not word-aligned or the array runs past the data.
-    pub fn uint_array(&self, head: usize) -> Result<Vec<Word>, AbiError> {
-        let offset = small_usize(&self.word(head)?).map_err(|_| AbiError::BadArray)?;
-        if !offset.is_multiple_of(32) {
+    /// [`AbiError::Missing`] without the head word, [`AbiError::BadArray`] when `slot` is not
+    /// in the head, the offset is not where this tail starts, or the array runs past the data.
+    pub fn uint_array(&mut self, slot: usize) -> Result<Vec<Word>, AbiError> {
+        if slot >= self.head {
             return Err(AbiError::BadArray);
         }
-        let at = offset / 32;
-        let length_word = self.word(at).map_err(|_| AbiError::BadArray)?;
+        let offset = small_usize(&self.words.word(slot)?).map_err(|_| AbiError::BadArray)?;
+        if Some(offset) != self.next.checked_mul(32) {
+            return Err(AbiError::BadArray);
+        }
+        let length_word = self.words.word(self.next).map_err(|_| AbiError::BadArray)?;
         let length = small_usize(&length_word).map_err(|_| AbiError::BadArray)?;
-        let first = at.checked_add(1).ok_or(AbiError::BadArray)?;
+        let first = self.next.checked_add(1).ok_or(AbiError::BadArray)?;
         let end = first.checked_add(length).ok_or(AbiError::BadArray)?;
-        if end > self.len() {
+        if end > self.words.len() {
             return Err(AbiError::BadArray);
         }
-        (first..end).map(|index| self.word(index)).collect()
+        let array = (first..end)
+            .map(|index| self.words.word(index))
+            .collect::<Result<_, _>>()?;
+        self.next = end;
+        Ok(array)
+    }
+
+    /// Ends the reading: the tails read must end with the data.
+    ///
+    /// # Errors
+    ///
+    /// [`AbiError::WordCount`] when words are left over.
+    pub fn end(self) -> Result<(), AbiError> {
+        if self.next == self.words.len() {
+            Ok(())
+        } else {
+            Err(AbiError::WordCount {
+                expected: self.next,
+                found: self.words.len(),
+            })
+        }
     }
 }
 
@@ -447,15 +494,20 @@ mod tests {
         );
     }
 
+    /// The one array after a one-word head, with the end checked.
+    fn one_array(bytes: &[u8]) -> Result<Vec<Word>, AbiError> {
+        let mut tails = Words::new(bytes)?.tails(1);
+        let array = tails.uint_array(0)?;
+        tails.end()?;
+        Ok(array)
+    }
+
     #[test]
     fn arrays_decode_and_refuse_bad_offsets_and_lengths() {
         let bytes = data(&[word_of(32), word_of(2), word_of(5), word_of(6)]);
-        assert_eq!(
-            Words::new(&bytes).unwrap().uint_array(0),
-            Ok(vec![word_of(5), word_of(6)])
-        );
+        assert_eq!(one_array(&bytes), Ok(vec![word_of(5), word_of(6)]));
         let empty = data(&[word_of(32), word_of(0)]);
-        assert_eq!(Words::new(&empty).unwrap().uint_array(0), Ok(vec![]));
+        assert_eq!(one_array(&empty), Ok(vec![]));
         let cases = [
             data(&[word_of(33), word_of(0)]),
             data(&[word_of(64), word_of(0)]),
@@ -463,13 +515,72 @@ mod tests {
             data(&[word_of(32), word_of(u64::MAX)]),
             data(&[word_of(32), [0xff; 32]]),
             data(&[[0xff; 32]]),
+            // An offset into the head, read as an empty array.
+            data(&[word_of(0)]),
         ];
         for case in cases {
-            assert_eq!(
-                Words::new(&case).unwrap().uint_array(0),
-                Err(AbiError::BadArray)
-            );
+            assert_eq!(one_array(&case), Err(AbiError::BadArray));
         }
+        assert_eq!(one_array(&[]), Err(AbiError::Missing { index: 0 }));
+        let trailing = data(&[word_of(32), word_of(0), word_of(0)]);
+        assert_eq!(
+            one_array(&trailing),
+            Err(AbiError::WordCount {
+                expected: 2,
+                found: 3
+            })
+        );
+    }
+
+    #[test]
+    fn tails_follow_one_another_without_gaps_or_aliases() {
+        let two = |words: &[Word]| {
+            let bytes = data(words);
+            let mut tails = Words::new(&bytes)?.tails(2);
+            let first = tails.uint_array(0)?;
+            let second = tails.uint_array(1)?;
+            tails.end()?;
+            Ok::<_, AbiError>((first, second))
+        };
+        assert_eq!(
+            two(&[
+                word_of(64),
+                word_of(128),
+                word_of(1),
+                word_of(7),
+                word_of(1),
+                word_of(5)
+            ]),
+            Ok((vec![word_of(7)], vec![word_of(5)]))
+        );
+        // The second offset onto the first array, and onto a word inside it.
+        assert_eq!(
+            two(&[word_of(64), word_of(64), word_of(1), word_of(7)]),
+            Err(AbiError::BadArray)
+        );
+        assert_eq!(
+            two(&[word_of(64), word_of(96), word_of(1), word_of(0)]),
+            Err(AbiError::BadArray)
+        );
+        // A word between the arrays.
+        assert_eq!(
+            two(&[
+                word_of(64),
+                word_of(160),
+                word_of(1),
+                word_of(7),
+                word_of(0),
+                word_of(1),
+                word_of(5),
+            ]),
+            Err(AbiError::BadArray)
+        );
+        // A slot outside the head is never an offset.
+        let bytes = data(&[word_of(32), word_of(0)]);
+        assert_eq!(
+            Words::new(&bytes).unwrap().tails(1).uint_array(1),
+            Err(AbiError::BadArray)
+        );
     }
 
     #[test]
