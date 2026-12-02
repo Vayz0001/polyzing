@@ -225,7 +225,7 @@ pub enum ChainError {
     /// The providers make no feed.
     #[error(transparent)]
     Feed(#[from] FeedError),
-    /// The store failed at start.
+    /// The store failed: reading the cursor at start, or the revisions the engine recorded.
     #[error(transparent)]
     Store(#[from] StoreError),
     /// The engine stopped taking facts.
@@ -385,6 +385,10 @@ struct Chain<S> {
 
     sequencer: Sequencer,
     legs: LegAggregator,
+    /// Where the revisions of legs the engine had recorded before this aggregator first built
+    /// them start, with the leg's block: a fresh aggregator (a restart, a late leg) counts from
+    /// 0, and the engine rejects a revision below the one it recorded.
+    bases: HashMap<FactKey, (BlockNumber, u16)>,
     pending: Pending,
     times: BlockTimes,
     cursor: Option<ChainBlock>,
@@ -452,6 +456,7 @@ where
             retries: Vec::new(),
             refused_at: BTreeMap::new(),
             legs: LegAggregator::new(),
+            bases: HashMap::new(),
             pending: Pending::new(),
             times: BlockTimes::new(),
             cursor: None,
@@ -650,6 +655,7 @@ where
         self.refused_at.clear();
         self.sequencer = Sequencer::new(Arc::clone(&self.clock), &self.registry);
         self.legs = LegAggregator::new();
+        self.bases.clear();
         self.pending.clear();
         self.sweep = SweepPhase::Idle { next_at: now };
         self.final_through = None;
@@ -1857,6 +1863,7 @@ where
         self.cursor = Some(through_block);
         self.sequencer.prune_through(through);
         self.legs.prune_through(through);
+        self.bases.retain(|_, (block, _)| *block > through);
         self.pending.prune_through(through);
         let caught_up = through == round.to.number && round.to.number < round.finalized;
         self.sweep = SweepPhase::Idle {
@@ -1928,6 +1935,7 @@ where
             let links = self.resolver.markets(&tokens).await;
             tokens.into_iter().zip(links).collect()
         };
+        self.seed_revisions(&updates, now).await?;
         let final_through = self
             .final_through
             .or(self.cursor.map(|cursor| cursor.number));
@@ -1943,6 +1951,11 @@ where
                     delayed,
                 } => {
                     let mut leg = *leg;
+                    let fact_key = leg.fact_key(ChainId::POLYGON);
+                    let revision = self
+                        .bases
+                        .get(&fact_key)
+                        .map_or(revision, |(_, base)| base.saturating_add(revision));
                     if leg.market == MarketLink::Unknown
                         && let Some(link) = markets.get(&leg.token)
                     {
@@ -1961,7 +1974,7 @@ where
                     let envelope = Envelope {
                         schema: SchemaVersion::V1,
                         id: EventId::new(now),
-                        fact_key: leg.fact_key(ChainId::POLYGON),
+                        fact_key,
                         revision,
                         scope: Scope::Public,
                         source: SourceRef::Chain {
@@ -1999,6 +2012,41 @@ where
         }
         for envelope in envelopes {
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the revision the engine recorded of each leg `updates` builds for the first time
+    /// here, so its revisions go on from the one after it.
+    async fn seed_revisions(
+        &mut self,
+        updates: &[LegUpdate],
+        now: UtcMillis,
+    ) -> Result<(), ChainError> {
+        let first: HashMap<FactKey, BlockNumber> = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised {
+                    leg, revision: 0, ..
+                } => Some((leg.fact_key(ChainId::POLYGON), leg.block)),
+                LegUpdate::Revised { .. }
+                | LegUpdate::Retracted { .. }
+                | LegUpdate::Invalid { .. } => None,
+            })
+            .collect();
+        if first.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<FactKey> = first.keys().cloned().collect();
+        let recorded = self.store.lookup(&keys, now).await?;
+        for key in &keys {
+            self.bases.remove(key);
+        }
+        for fact in recorded {
+            if let Some(block) = first.get(&fact.fact_key) {
+                let base = fact.state.revision.saturating_add(1);
+                self.bases.insert(fact.fact_key, (*block, base));
+            }
         }
         Ok(())
     }

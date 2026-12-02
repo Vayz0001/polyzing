@@ -417,6 +417,10 @@ pub(crate) struct Book {
     pub(crate) after_final: Vec<LogKey>,
     /// Facts sent, by the run that sent them.
     pub(crate) facts: u64,
+    /// Facts the engine rejected as stale: a lower revision than it recorded.
+    pub(crate) stale: Vec<FactKey>,
+    /// The newest revision the engine took of each fact.
+    pub(crate) revisions: BTreeMap<FactKey, u16>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -494,10 +498,14 @@ impl Engine {
             .lookup(std::slice::from_ref(key), now)
             .await
             .unwrap();
+        // The engine's sighting rule (dedup.rs): new, reinstated, stale, same or revised.
+        let stale = seen
+            .first()
+            .is_some_and(|fact| !fact.retracted && envelope.revision < fact.state.revision);
         let (change, alert) = match seen.first() {
             None => (Some(SeenChange::First(state)), true),
             Some(fact) if fact.retracted => (Some(SeenChange::Update(state)), true),
-            Some(fact) if envelope.revision < fact.state.revision => (None, false),
+            Some(_) if stale => (None, false),
             Some(fact) if fact.state.content_hash == hash => (None, false),
             Some(_) => (Some(SeenChange::Update(state)), false),
         };
@@ -505,6 +513,12 @@ impl Engine {
             self.seen(key, change, now).await;
         }
         let mut book = lock(&self.book);
+        if stale {
+            book.stale.push(key.clone());
+            return;
+        }
+        let revision = book.revisions.entry(key.clone()).or_default();
+        *revision = (*revision).max(envelope.revision);
         if alert {
             *book.alerts.entry(key.clone()).or_default() += 1;
             book.occurred

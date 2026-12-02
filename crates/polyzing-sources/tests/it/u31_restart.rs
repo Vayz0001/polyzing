@@ -91,6 +91,31 @@ async fn a_restart_replays_from_the_cursor_with_no_new_alerts() {
 }
 
 #[tokio::test]
+async fn a_restart_replays_a_revised_leg_at_a_revision_the_engine_takes() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Two fills of one taker leg: S1 releases each at once, so the second makes revision 1.
+    let first = Spec::fill(700, wallet(70), None, 7, 2_000_000);
+    let second = Spec::fill(700, wallet(70), None, 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().revisions.get(&leg), Some(&1));
+    assert_eq!(rig.alerts(&leg), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    rig.start_live().await;
+    rig.until("finality passes the leg", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(
+        rig.book().finals.contains(&leg),
+        "the replay confirms it final"
+    );
+    assert_eq!(rig.alerts(&leg), 1);
+}
+
+#[tokio::test]
 async fn a_crash_between_two_batches_of_a_range_leaves_cursor_and_positions_consistent() {
     let followed = wallet(23);
     let mut rig = Rig::new(following(&[followed])).await;
