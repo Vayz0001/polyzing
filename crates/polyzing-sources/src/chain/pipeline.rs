@@ -1455,7 +1455,9 @@ where
                 let tries = backfill.tries.saturating_add(1);
                 if tries < BACKFILL_TRIES {
                     let at = self.clock.now().saturating_add(BACKFILL_RETRY);
-                    let from = matches!(backfill.owing, Owing::Gap(_)).then_some(backfill.from);
+                    // The first block owed, not the window's: a retry clamps again, and its
+                    // wallets recover through the sweeps below what it fetches.
+                    let from = matches!(backfill.owing, Owing::Gap(_)).then_some(backfill.start);
                     self.retries.push((
                         at,
                         Request {

@@ -15,8 +15,8 @@ use polyzing_core::seams::ChainFilter;
 use polyzing_store::chain::{Fill, FillState, GapReason};
 
 use crate::u31_pipeline::{
-    DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_logs, matches,
-    trades, wallet,
+    DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest,
+    is_logs, matches, ranges_of, trades, wallet,
 };
 
 fn token(n: u64) -> TokenId {
@@ -1337,4 +1337,74 @@ async fn a_late_log_whose_checked_header_shows_another_hash_waits_for_a_canonica
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].block_hash.to_string(), new);
     assert_eq!(size(&rig, followed, 9), 3_000_000);
+}
+
+#[tokio::test]
+async fn a_retried_gap_backfill_keeps_the_start_it_owes_so_the_sweeps_deliver_first() {
+    let followed = wallet(86);
+    let outside = wallet(87);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let start = rig.model().head;
+    // The log subscriptions drop and are refused for 300 blocks while the heads come in. The
+    // gap's backfill then reaches 200 blocks back: the first two transfers are the sweeps' to
+    // deliver, the third is the backfill's. Out of order the balance goes negative. The sweeps
+    // wait throughout, and the gap's first backfill fails.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.refuse_logs = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for offset in 1..=300_u64 {
+        let logs = match offset {
+            10 => vec![Spec::transfer(986, outside, followed, 19, 1_000_000)],
+            50 => vec![Spec::transfer(987, followed, outside, 19, 600_000)],
+            250 => vec![Spec::transfer(988, followed, outside, 19, 400_000)],
+            _ => Vec::new(),
+        };
+        rig.block_with(logs, false).await;
+    }
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().refuse_logs = false;
+    // The backfill of each of the three subscriptions, clamped to the window, fails on one
+    // provider and then the other.
+    let failed = |rig: &Rig| {
+        ranges_of(&rig.hot, hot_from, followed, start + 50) >= 3
+            && ranges_of(&rig.standby, standby_from, followed, start + 50) >= 3
+    };
+    for _ in 0..60 {
+        if failed(&rig) {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(failed(&rig), "the gap's backfill failed");
+    rig.tick().await;
+    rig.model().fail_backfill_of = None;
+    // Its retry succeeds while the sweeps still wait.
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let trace = rig.book().pair_trace[&(followed, token(19))].clone();
+    let order: Vec<(u64, u64)> = trace
+        .iter()
+        .map(|(block, index, _)| (*block, *index))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(start + 10, 0), (start + 50, 0), (start + 250, 0)],
+        "{trace:?}"
+    );
+    assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
+    assert_eq!(size(&rig, followed, 19), 0);
 }

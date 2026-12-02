@@ -2236,6 +2236,30 @@ async fn finality_far_behind_sweeps_on_the_standby_first() {
     assert!(!swept_from(&rig.hot.calls()[hot_before..]));
 }
 
+/// How many calls on `fake` from the `from`th on asked `eth_getLogs` of `wallet` for a range
+/// starting after block `after`.
+pub(crate) fn ranges_of(fake: &FakeRpc, from: usize, wallet: Wallet, after: u64) -> usize {
+    let word = hex(&padded(wallet));
+    fake.calls()
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|call| {
+            let filter = &call.params[0];
+            call.method == "eth_getLogs"
+                && filter.get("blockHash").is_none()
+                && number(&filter["fromBlock"]) > after
+                && filter["topics"].as_array().is_some_and(|topics| {
+                    topics.iter().any(|topic| {
+                        topic
+                            .as_array()
+                            .is_some_and(|words| words.iter().any(|w| *w == word))
+                    })
+                })
+        })
+        .count()
+}
+
 /// Whether a call on `fake` from the `from`th on asked for block `n`'s header by number.
 pub(crate) fn asked_header(fake: &FakeRpc, from: usize, n: u64) -> bool {
     fake.calls()
