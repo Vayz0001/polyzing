@@ -17,6 +17,7 @@ use url::Url;
 
 use super::types::{GammaCursor, GammaPage, parse_markets};
 use crate::data_api::client::{ApiError, Fetcher, InvalidOrigin, count_rejected};
+use crate::data_api::types::ParseNotes;
 
 /// A `/markets/keyset` page size: 1 to 100 markets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -111,7 +112,9 @@ impl GammaClient {
         params.push(self.fetch.cache_buster());
         let url = self.fetch.url("/markets/keyset", &params);
         let body = self.fetch.get(url, &[GAMMA_MARKETS]).await?;
-        let page = parse_markets(&body)?;
+        let mut notes = ParseNotes::default();
+        let page = parse_markets(&body, &mut notes)?;
+        self.fetch.report("gamma_markets", &notes);
         count_rejected("gamma_markets", &page.markets);
         Ok(page)
     }

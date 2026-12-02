@@ -16,6 +16,7 @@ Design: the architecture and build plan live outside this repo for now (ARCHITEC
 - **One writer.** Only the writer thread writes to SQLite. Everything else sends it jobs.
 - **Tenants are explicit.** Every user-owned row carries `tenant_id`. Every query on user data filters by it, even though self-host has one tenant.
 - **Parse at the boundary.** Network input, connector events, rules and config are validated into typed values at the edge. Unknown fields are rejected.
+  - Exception: upstream Polymarket API responses (Data API, Gamma) ignore unknown fields, but count and log them by name, and recorded fixtures stay strict in CI. Everything users and connectors send stays deny-unknown.
 - **Every network call has a timeout.** Outbound webhooks go through the SSRF guard.
 - **Contracts are frozen.** Trait and function signatures fixed by the scaffold units change only with owner approval.
 - **Deliberate traps:**

@@ -14,12 +14,13 @@ use polyzing_core::seams::{GammaOrder, TradeFeed};
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
 use polyzing_net::http::{ClientKind, HttpClient, HttpError};
 use polyzing_sources::data_api::client::{
-    ApiError, BatchError, ConditionBatch, DataApiClient, InvalidOrigin, MAX_THROTTLE_RETRIES,
-    PageLimit, PositionsQuery, TokenBatch, TradesQuery,
+    ApiError, BatchError, ConditionBatch, DataApiClient, InvalidOrigin, MAX_SEEN_FIELDS,
+    MAX_THROTTLE_RETRIES, PageLimit, PositionsQuery, TokenBatch, TradesQuery,
 };
 use polyzing_sources::data_api::types::{
-    DataCursor, Lenient, ParseError, ResolutionStatus, RowError, TokenModule, parse_positions,
-    parse_trades,
+    DataCursor, DecimalText, Lenient, MAX_UNKNOWN_PER_RESPONSE, OTHER_FIELD, ParseError,
+    ParseNotes, ResolutionStatus, RowError, TokenModule, parse_positions, parse_resolutions,
+    parse_status, parse_tokens, parse_trades,
 };
 use polyzing_sources::gamma::client::{GammaClient, GammaLimit, GammaListing};
 use polyzing_sources::gamma::types::{parse_gamma_time, parse_markets};
@@ -119,7 +120,10 @@ fn gamma_client(clock: Arc<dyn Clock>, origin: &str) -> GammaClient {
 
 #[cfg(test)]
 fn cursor_of(page: &[u8]) -> DataCursor {
-    parse_trades(page).unwrap().next.unwrap()
+    parse_trades(page, &mut ParseNotes::default())
+        .unwrap()
+        .next
+        .unwrap()
 }
 
 const fn lenient<T>(value: T, rounded: Rounded) -> Lenient<T> {
@@ -269,7 +273,7 @@ async fn both_trade_feeds_parse_and_walk_by_cursor_with_a_cache_buster() {
 
 #[test]
 fn a_fixture_trade_row_reads_exactly() {
-    let page = parse_trades(TRADES_FULL_P1).unwrap();
+    let page = parse_trades(TRADES_FULL_P1, &mut ParseNotes::default()).unwrap();
     let row = &page.rows.parsed[0];
     assert_eq!(
         row.wallet,
@@ -389,17 +393,24 @@ fn trade_page(rows: &[&str]) -> Vec<u8> {
             )
         })
         .collect();
-    format!(r#"{{"data":[{}]}}"#, rows.join(",")).into_bytes()
+    format!(
+        r#"{{"data":[{}],"pagination":{{"has_more":false,"next_cursor":null}}}}"#,
+        rows.join(",")
+    )
+    .into_bytes()
 }
 
 #[test]
 fn lenient_numbers_round_half_even_and_say_so() {
-    let page = parse_trades(&trade_page(&[
-        r#""size":10,"price":0.9599999999"#,
-        r#""size":1e-7,"price":0.5"#,
-        r#""size":2.0000005,"price":0.0000025"#,
-        r#""size":16.0,"price":1"#,
-    ]))
+    let page = parse_trades(
+        &trade_page(&[
+            r#""size":10,"price":0.9599999999"#,
+            r#""size":1e-7,"price":0.5"#,
+            r#""size":2.0000005,"price":0.0000025"#,
+            r#""size":16.0,"price":1"#,
+        ]),
+        &mut ParseNotes::default(),
+    )
     .unwrap();
     assert!(page.rows.rejected.is_empty(), "{:?}", page.rows.rejected);
     let read: Vec<_> = page
@@ -433,15 +444,18 @@ fn lenient_numbers_round_half_even_and_say_so() {
 
 #[test]
 fn a_bad_row_is_rejected_with_its_reason_and_the_others_are_kept() {
-    let page = parse_trades(&trade_page(&[
-        r#""size":1,"price":0.5"#,
-        r#""size":1,"price":1.5"#,
-        r#""size":null,"price":0.5"#,
-        r#""size":-1,"price":0.5"#,
-        r#""size":"1","price":0.5"#,
-        r#""price":0.5"#,
-        r#""size":1,"price":0.25,"outcome_index":0"#,
-    ]))
+    let page = parse_trades(
+        &trade_page(&[
+            r#""size":1,"price":0.5"#,
+            r#""size":1,"price":1.5"#,
+            r#""size":null,"price":0.5"#,
+            r#""size":-1,"price":0.5"#,
+            r#""size":"1","price":0.5"#,
+            r#""price":0.5"#,
+            r#""size":1,"price":0.25,"outcome_index":0"#,
+        ]),
+        &mut ParseNotes::default(),
+    )
     .unwrap();
     assert_eq!(page.rows.parsed.len(), 2);
     assert_eq!(page.rows.parsed[1].outcome_index, Some(0));
@@ -470,15 +484,10 @@ fn a_bad_row_is_rejected_with_its_reason_and_the_others_are_kept() {
     ));
     assert!(matches!(rejected[4], (5, RowError::Shape(_))));
 
-    let side = format!(
-        r#"{{"data":[{}]}}"#,
-        String::from_utf8(trade_page(&[r#""size":1,"price":0.5"#]))
-            .unwrap()
-            .replace(r#""BUY""#, r#""MERGE""#)
-            .trim_start_matches(r#"{"data":["#)
-            .trim_end_matches("]}")
-    );
-    let page = parse_trades(side.as_bytes()).unwrap();
+    let side = String::from_utf8(trade_page(&[r#""size":1,"price":0.5"#]))
+        .unwrap()
+        .replace(r#""BUY""#, r#""MERGE""#);
+    let page = parse_trades(side.as_bytes(), &mut ParseNotes::default()).unwrap();
     assert!(matches!(
         page.rows.rejected[0].error,
         RowError::Invalid { field: "side", .. }
@@ -487,12 +496,15 @@ fn a_bad_row_is_rejected_with_its_reason_and_the_others_are_kept() {
 
 #[test]
 fn missing_and_empty_fields_are_missing_never_zero() {
-    let page = parse_trades(&trade_page(&[
-        r#""size":1,"price":0.5,"outcome":"","outcome_index":999,"slug":"","title":"""#,
-        r#""size":1,"price":0.5"#,
-        r#""size":1,"price":0.5,"outcome":null,"outcome_index":null,"slug":null"#,
-        r#""size":1,"price":0.5,"slug":"Not A Slug""#,
-    ]))
+    let page = parse_trades(
+        &trade_page(&[
+            r#""size":1,"price":0.5,"outcome":"","outcome_index":999,"slug":"","title":"""#,
+            r#""size":1,"price":0.5"#,
+            r#""size":1,"price":0.5,"outcome":null,"outcome_index":null,"slug":null"#,
+            r#""size":1,"price":0.5,"slug":"Not A Slug""#,
+        ]),
+        &mut ParseNotes::default(),
+    )
     .unwrap();
     assert!(page.rows.rejected.is_empty(), "{:?}", page.rows.rejected);
     for row in &page.rows.parsed {
@@ -503,7 +515,7 @@ fn missing_and_empty_fields_are_missing_never_zero() {
     }
 
     let positions = br#"{"data":[{"proxy_wallet":"0x3ffda9af081465ed3820681c015cb12e4dd860f1","token_id":"5","condition_id":"0x0000000000000000000000000000000000000000000000000000000000000001","current_size":0,"last_event_at":null,"outcome_index":999,"slug":""}],"pagination":{"limit":1000,"offset":0,"has_more":false,"next_cursor":null}}"#;
-    let page = parse_positions(positions).unwrap();
+    let page = parse_positions(positions, &mut ParseNotes::default()).unwrap();
     let row = &page.rows.parsed[0];
     assert_eq!(row.size.value, Shares::ZERO, "a reported zero stays zero");
     assert_eq!(row.last_event_at, None);
@@ -514,33 +526,51 @@ fn missing_and_empty_fields_are_missing_never_zero() {
 #[test]
 fn malformed_envelopes_fail_the_whole_page() {
     assert!(matches!(
-        parse_trades(b"not json"),
+        parse_trades(b"not json", &mut ParseNotes::default()),
         Err(ParseError::Envelope(_))
     ));
-    assert!(matches!(parse_trades(b"{}"), Err(ParseError::Envelope(_))));
     assert!(matches!(
-        parse_trades(&[0xff, 0xfe]),
+        parse_trades(b"{}", &mut ParseNotes::default()),
+        Err(ParseError::Envelope(_))
+    ));
+    assert!(matches!(
+        parse_trades(&[0xff, 0xfe], &mut ParseNotes::default()),
         Err(ParseError::NotUtf8)
     ));
     assert_eq!(
-        parse_trades(br#"{"data":[],"pagination":{"has_more":true,"next_cursor":null}}"#),
+        parse_trades(
+            br#"{"data":[],"pagination":{"has_more":true,"next_cursor":null}}"#,
+            &mut ParseNotes::default()
+        ),
         Err(ParseError::MissingCursor)
     );
     assert_eq!(
-        parse_trades(br#"{"data":[],"pagination":{"has_more":true,"next_cursor":""}}"#),
+        parse_trades(
+            br#"{"data":[],"pagination":{"has_more":true,"next_cursor":""}}"#,
+            &mut ParseNotes::default()
+        ),
         Err(ParseError::MissingCursor)
     );
     // has_more is exact: a cursor beside has_more false leads nowhere.
-    let last =
-        parse_trades(br#"{"data":[],"pagination":{"has_more":false,"next_cursor":"x"}}"#).unwrap();
+    let last = parse_trades(
+        br#"{"data":[],"pagination":{"has_more":false,"next_cursor":"x"}}"#,
+        &mut ParseNotes::default(),
+    )
+    .unwrap();
     assert_eq!(last.next, None);
     assert!(last.rows.parsed.is_empty());
 }
 
 #[tokio::test]
 async fn a_wallet_over_1000_open_rows_stops_at_the_page_cap_with_a_resumable_cursor() {
-    let p1_next = parse_positions(POSITIONS_P1).unwrap().next.unwrap();
-    let p2_next = parse_positions(POSITIONS_P2).unwrap().next.unwrap();
+    let p1_next = parse_positions(POSITIONS_P1, &mut ParseNotes::default())
+        .unwrap()
+        .next
+        .unwrap();
+    let p2_next = parse_positions(POSITIONS_P2, &mut ParseNotes::default())
+        .unwrap()
+        .next
+        .unwrap();
     let last = br#"{"data":[],"pagination":{"limit":1000,"offset":2000,"has_more":false,"next_cursor":null}}"#;
     let fake = FakeDataApi::spawn().await.unwrap();
     let (first, second) = (p1_next.clone(), p2_next.clone());
@@ -751,12 +781,26 @@ async fn tokens_resolutions_and_status_parse() {
     let rows = client.resolutions(&conditions).await.unwrap();
     assert_eq!(rows.parsed.len(), 3);
     assert_eq!(rows.parsed[0].status, ResolutionStatus::Posed);
-    assert_eq!(rows.parsed[0].price.as_deref(), Some("69"));
+    assert_eq!(
+        rows.parsed[0].price.as_ref().map(DecimalText::as_str),
+        Some("69")
+    );
     assert_eq!(rows.parsed[0].was_disputed, None);
     assert_eq!(rows.parsed[1].status, ResolutionStatus::Resolved);
     assert_eq!(rows.parsed[1].was_disputed, Some(true));
-    assert_eq!(rows.parsed[1].proposed_price.as_deref(), Some("1"));
-    assert_eq!(rows.parsed[1].payouts, ["1", "0"]);
+    assert_eq!(
+        rows.parsed[1]
+            .proposed_price
+            .as_ref()
+            .map(DecimalText::as_str),
+        Some("1")
+    );
+    let payouts: Vec<_> = rows.parsed[1]
+        .payouts
+        .iter()
+        .map(DecimalText::as_str)
+        .collect();
+    assert_eq!(payouts, ["1", "0"]);
     assert_eq!(
         rows.parsed[2].status,
         ResolutionStatus::Unrecognized("settling".to_owned())
@@ -801,7 +845,7 @@ async fn throttled_pages_wait_out_retry_after_then_succeed() {
         let client = data_client(shared, &fake.origin(), Arc::clone(&budget));
         let task = tokio::spawn(async move { client.status().await });
 
-        let wait = clock.throttle_waits(1).await[0];
+        let wait = bounded(clock.throttle_waits(1)).await[0];
         assert!(
             (Duration::from_secs(2)..=Duration::from_secs(3)).contains(&wait),
             "{status}: Retry-After 2 plus at most 1 s of jitter, not {wait:?}"
@@ -811,7 +855,7 @@ async fn throttled_pages_wait_out_retry_after_then_succeed() {
         assert_eq!(fake.requests().len(), 1, "{status}: asked again too early");
         clock.inner.advance(Duration::from_millis(1));
 
-        let read = task.await.unwrap().unwrap();
+        let read = bounded(task).await.unwrap().unwrap();
         assert_eq!(read.age, Duration::from_secs(1));
         assert_eq!(fake.requests().len(), 2);
         assert_eq!(budget.spent(&DATA_API).unwrap(), 2, "each send is a page");
@@ -848,7 +892,7 @@ async fn throttling_that_persists_or_asks_too_long_comes_back_as_an_error() {
     let task = tokio::spawn(async move { client.status().await });
     let retries = usize::try_from(MAX_THROTTLE_RETRIES).unwrap();
     for count in 1..=retries {
-        let waits = clock.throttle_waits(count).await;
+        let waits = bounded(clock.throttle_waits(count)).await;
         let wait = waits[count - 1];
         assert!(
             (Duration::from_secs(1)..=Duration::from_secs(2)).contains(&wait),
@@ -856,7 +900,7 @@ async fn throttling_that_persists_or_asks_too_long_comes_back_as_an_error() {
         );
         clock.inner.advance(wait);
     }
-    let failed = task.await.unwrap().unwrap_err();
+    let failed = bounded(task).await.unwrap().unwrap_err();
     assert!(
         matches!(
             failed,
@@ -959,7 +1003,10 @@ async fn a_reset_before_the_response_is_retried() {
 #[tokio::test]
 async fn gamma_pages_of_both_versions_parse_through_connection_resets() {
     let fake = FakeGamma::spawn().await.unwrap();
-    let next = parse_markets(GAMMA_P1).unwrap().next.unwrap();
+    let next = parse_markets(GAMMA_P1, &mut ParseNotes::default())
+        .unwrap()
+        .next
+        .unwrap();
     let expected = next.clone();
     fake.on("/markets/keyset", move |request| {
         match param(request, "after_cursor") {
@@ -1125,7 +1172,7 @@ fn gamma_markets_read_both_timestamp_forms_and_reject_what_cannot_map() {
     };
     let page = parse_markets(&gamma_page(&base(
         r#""slug":"","closedTime":"2026-11-30 07:45:57.452947+00","createdAt":"2026-11-30T07:00:00Z","endDate":"","tags":[{"id":"1","label":"Sports","slug":"sports"},{"slug":""},{"label":"no slug"}],"unknownField":[1,2]"#,
-    )))
+    )), &mut ParseNotes::default())
     .unwrap();
     assert!(
         page.markets.rejected.is_empty(),
@@ -1175,7 +1222,7 @@ fn gamma_markets_read_both_timestamp_forms_and_reject_what_cannot_map() {
         ),
     ] {
         let fields = fields.trim_end_matches(',');
-        let page = parse_markets(&gamma_page(fields)).unwrap();
+        let page = parse_markets(&gamma_page(fields), &mut ParseNotes::default()).unwrap();
         assert!(page.markets.parsed.is_empty(), "{fields}");
         assert!(
             matches!(&page.markets.rejected[0].error, RowError::Invalid { field: got, .. } if *got == field),
@@ -1183,7 +1230,7 @@ fn gamma_markets_read_both_timestamp_forms_and_reject_what_cannot_map() {
             page.markets.rejected
         );
     }
-    let page = parse_markets(&gamma_page(r#""version":"v2""#)).unwrap();
+    let page = parse_markets(&gamma_page(r#""version":"v2""#), &mut ParseNotes::default()).unwrap();
     assert!(matches!(page.markets.rejected[0].error, RowError::Shape(_)));
 }
 
@@ -1240,4 +1287,731 @@ async fn the_fake_gamma_resets_one_new_connection_in_two() {
     }
     assert_eq!(fake.requests().len(), 4);
     fake.shutdown().await.unwrap();
+}
+
+// Review round 1: pagination, decimals, logs, per-page counting, the cap, Retry-After dates.
+
+/// A positions row of token `token` with `extra` fields after the required ones.
+fn position_json(token: u32, extra: &str) -> String {
+    format!(
+        r#"{{"proxy_wallet":"{MAKER_WALLET}","token_id":"{token}","condition_id":"0x{c}","current_size":{token}.5{extra}}}"#,
+        c = "0c".repeat(32)
+    )
+}
+
+/// A positions page of `rows`, continued by `next` when given.
+fn positions_page(rows: &[String], next: Option<&str>) -> Vec<u8> {
+    let pagination = next.map_or_else(
+        || r#"{"limit":1000,"offset":0,"has_more":false,"next_cursor":null}"#.to_owned(),
+        |next| format!(r#"{{"limit":1000,"offset":0,"has_more":true,"next_cursor":"{next}"}}"#),
+    );
+    format!(
+        r#"{{"data":[{}],"pagination":{pagination}}}"#,
+        rows.join(",")
+    )
+    .into_bytes()
+}
+
+#[test]
+fn paged_listings_without_pagination_are_errors_not_finished_walks() {
+    for body in [
+        br#"{"data":[]}"#.as_slice(),
+        br#"{"data":[],"pagination":null}"#.as_slice(),
+    ] {
+        assert!(
+            parse_trades(body, &mut ParseNotes::default()).is_err(),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+        assert!(
+            parse_positions(body, &mut ParseNotes::default()).is_err(),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+#[test]
+fn a_null_data_is_an_empty_miss() {
+    let tokens = parse_tokens(br#"{"data":null}"#, &mut ParseNotes::default()).unwrap();
+    assert!(tokens.parsed.is_empty() && tokens.rejected.is_empty());
+    let resolutions = parse_resolutions(br#"{"data":null}"#, &mut ParseNotes::default()).unwrap();
+    assert!(resolutions.parsed.is_empty());
+    let trades = parse_trades(
+        br#"{"data":null,"pagination":{"has_more":false,"next_cursor":null}}"#,
+        &mut ParseNotes::default(),
+    )
+    .unwrap();
+    assert!(trades.rows.parsed.is_empty());
+}
+
+#[test]
+fn resolution_prices_and_payouts_must_be_decimals() {
+    let row = |fields: &str| {
+        format!(
+            r#"{{"condition_id":"0x{c}","status":"proposed",{fields}}}"#,
+            c = "5e".repeat(32)
+        )
+    };
+    let kept = [
+        row(r#""price":"69""#),
+        row(r#""price":"0.5","proposed_price":1"#),
+        row(r#""payouts":[1,"0","0.25",-0.5]"#),
+        row(r#""price":"1e18""#),
+    ];
+    let refused = [
+        row(r#""price":"pending""#),
+        row(r#""payouts":["unknown"]"#),
+        row(r#""proposed_price":"""#),
+        row(r#""price":"-""#),
+        row(r#""price":"1.""#),
+        row(r#""price":".5""#),
+        row(r#""price":" 1""#),
+        row(r#""price":true"#),
+    ];
+    let body = format!(r#"{{"data":[{},{}]}}"#, kept.join(","), refused.join(","));
+    let rows = parse_resolutions(body.as_bytes(), &mut ParseNotes::default()).unwrap();
+    assert_eq!(rows.parsed.len(), kept.len(), "{:?}", rows.rejected);
+    let indices: Vec<_> = rows
+        .rejected
+        .iter()
+        .map(|rejected| rejected.index)
+        .collect();
+    assert_eq!(
+        indices,
+        (kept.len()..kept.len() + refused.len()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rows.parsed[0].price.as_ref().map(|p| p.as_str()),
+        Some("69")
+    );
+}
+
+#[tokio::test]
+async fn rejected_rows_are_numbered_across_the_pages_of_a_walk() {
+    let bad = r#","outcome_index":"x""#;
+    let first = positions_page(&[position_json(1, ""), position_json(2, bad)], Some("c1"));
+    let second = positions_page(&[position_json(3, bad), position_json(4, "")], None);
+    let fake = FakeDataApi::spawn().await.unwrap();
+    fake.on("/v2/positions", move |request| {
+        match param(request, "cursor") {
+            None => ok(&first),
+            Some(_) => ok(&second),
+        }
+    });
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+    let client = data_client(Arc::clone(&clock), &fake.origin(), budget(clock));
+
+    let walk = client
+        .positions(
+            &PositionsQuery::Open(MAKER_WALLET.parse().unwrap()),
+            None,
+            NonZeroU32::new(5).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let tokens: Vec<_> = walk
+        .rows
+        .parsed
+        .iter()
+        .map(|row| row.token.to_string())
+        .collect();
+    assert_eq!(tokens, ["1", "4"]);
+    let indices: Vec<_> = walk
+        .rows
+        .rejected
+        .iter()
+        .map(|rejected| rejected.index)
+        .collect();
+    assert_eq!(indices, [1, 2]);
+    assert_eq!(walk.next, None);
+    fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_cap_returns_exactly_the_rows_of_its_pages_and_resume_continues() {
+    let page = |from: u32, count: u32, next: Option<&str>| {
+        let rows: Vec<_> = (from..from + count)
+            .map(|token| position_json(token, ""))
+            .collect();
+        positions_page(&rows, next)
+    };
+    let (first, second, third) = (
+        page(0, 1_000, Some("c1")),
+        page(1_000, 1_000, Some("c2")),
+        page(2_000, 7, None),
+    );
+    let fake = FakeDataApi::spawn().await.unwrap();
+    fake.on("/v2/positions", move |request| {
+        match param(request, "cursor") {
+            None => ok(&first),
+            Some("c1") => ok(&second),
+            Some("c2") => ok(&third),
+            Some(_) => throttled(400, None),
+        }
+    });
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+    let client = data_client(Arc::clone(&clock), &fake.origin(), budget(clock));
+    let query = PositionsQuery::Open(MAKER_WALLET.parse().unwrap());
+    let tokens = |rows: &[polyzing_sources::data_api::types::PositionRow]| -> Vec<String> {
+        rows.iter().map(|row| row.token.to_string()).collect()
+    };
+    let expected =
+        |from: u32, to: u32| -> Vec<String> { (from..to).map(|t| t.to_string()).collect() };
+
+    let capped = client
+        .positions(&query, None, NonZeroU32::new(2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(tokens(&capped.rows.parsed), expected(0, 2_000));
+    assert_eq!(capped.next.as_ref().map(DataCursor::as_str), Some("c2"));
+    assert_eq!(capped.rows.parsed[1_999].size.value, shares(1_999_500_000));
+
+    let rest = client
+        .positions(&query, capped.next.as_ref(), NonZeroU32::new(2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(tokens(&rest.rows.parsed), expected(2_000, 2_007));
+    assert_eq!(rest.next, None);
+    assert_eq!(fake.requests().len(), 3);
+    fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retry_after_date_is_waited_until() {
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    fake.on("/v2/status", move |_| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            // START is 2026-12-02T03:18:19.946Z: this is 4.054 s later.
+            throttled(429, Some("Wed, 02 Dec 2026 03:18:24 GMT"))
+        } else {
+            ok(br#"{"data":{"age_seconds":1,"serving":{"lag_seconds":0}}}"#)
+        }
+    });
+    let clock = RecordingClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let client = data_client(Arc::clone(&shared), &fake.origin(), budget(shared));
+    let task = tokio::spawn(async move { client.status().await });
+
+    let wait = bounded(clock.throttle_waits(1)).await[0];
+    assert!(
+        (Duration::from_millis(4_054)..=Duration::from_millis(5_054)).contains(&wait),
+        "{wait:?}"
+    );
+    clock.inner.advance(wait);
+    bounded(task).await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    fake.shutdown().await.unwrap();
+}
+
+/// Fails the test after 10 real seconds instead of hanging until the harness gives up.
+#[cfg(test)]
+async fn bounded<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), work)
+        .await
+        .expect("the client never reached the expected wait")
+}
+
+/// Counters and log lines recorded on this thread while `work` runs on a current-thread runtime.
+#[cfg(test)]
+fn observed<T>(work: impl Future<Output = T>) -> (T, capture::Seen) {
+    capture::keep_callsites_open();
+    let seen = capture::Seen::default();
+    let recorder = capture::Recorder(seen.clone());
+    let subscriber = capture::Logs(seen.clone());
+    let done = tracing::subscriber::with_default(subscriber, || {
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(work)
+        })
+    });
+    (done, seen)
+}
+
+#[test]
+fn rejections_are_counted_per_page_and_logged_without_values() {
+    let secret = r#","outcome_index":"SECRET-VALUE""#;
+    let first = positions_page(
+        &[position_json(1, ""), position_json(2, secret)],
+        Some("c1"),
+    );
+    let (result, seen) = observed(async move {
+        let fake = FakeDataApi::spawn().await.unwrap();
+        fake.on("/v2/positions", move |request| {
+            match param(request, "cursor") {
+                None => ok(&first),
+                Some(_) => throttled(500, None),
+            }
+        });
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+        let client = data_client(Arc::clone(&clock), &fake.origin(), budget(clock));
+        let walk = client
+            .positions(
+                &PositionsQuery::Open(MAKER_WALLET.parse().unwrap()),
+                None,
+                NonZeroU32::new(3).unwrap(),
+            )
+            .await;
+        fake.shutdown().await.unwrap();
+        walk
+    });
+
+    assert!(
+        matches!(result, Err(ApiError::Status { status: 500, .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        seen.counter("api_rows_rejected_total", &[("route", "positions")]),
+        1,
+        "page 1's rejection counts though page 2 failed"
+    );
+    let logs = seen.logs();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("route=\"positions\"") && line.contains("index=1")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().all(|line| !line.contains("SECRET-VALUE")),
+        "{logs:?}"
+    );
+}
+
+#[cfg(test)]
+mod capture {
+    //! A metrics recorder and a tracing subscriber that keep what one thread records.
+
+    use std::collections::BTreeMap;
+    use std::fmt::{self, Write as _};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use metrics::{
+        Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, SharedString, Unit,
+    };
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::{Interest, NoSubscriber};
+    use tracing::{Dispatch, Event, Subscriber};
+
+    /// Tracing caches each callsite's interest from the dispatchers alive when it registers. Tests
+    /// run on many threads: a callsite first reached on a thread without a subscriber, while
+    /// another thread installs one, can cache "never" and hide its events from every later
+    /// subscriber. A dispatcher that lives for the whole run and answers "sometimes" keeps every
+    /// callsite asking the current thread's subscriber.
+    pub(super) fn keep_callsites_open() {
+        static OPEN: OnceLock<Dispatch> = OnceLock::new();
+        OPEN.get_or_init(|| Dispatch::new(Sometimes));
+        tracing::callsite::rebuild_interest_cache();
+    }
+
+    struct Sometimes;
+
+    impl Subscriber for Sometimes {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            NoSubscriber::new().enabled(metadata)
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, _: &Event<'_>) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct Seen {
+        counters: Arc<Mutex<BTreeMap<String, u64>>>,
+        logs: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Seen {
+        /// The counter `name` with exactly `labels`, zero when never incremented.
+        pub(super) fn counter(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
+            let key = render(
+                name,
+                labels.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+            );
+            self.counters
+                .lock()
+                .unwrap()
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        pub(super) fn logs(&self) -> Vec<String> {
+            self.logs.lock().unwrap().clone()
+        }
+    }
+
+    fn render(name: &str, labels: impl Iterator<Item = (String, String)>) -> String {
+        let mut labels: Vec<_> = labels.collect();
+        labels.sort();
+        format!("{name}{labels:?}")
+    }
+
+    pub(super) struct Recorder(pub(super) Seen);
+
+    struct Cell {
+        key: String,
+        seen: Seen,
+    }
+
+    impl CounterFn for Cell {
+        fn increment(&self, value: u64) {
+            *self
+                .seen
+                .counters
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_default() += value;
+        }
+
+        fn absolute(&self, value: u64) {
+            self.seen
+                .counters
+                .lock()
+                .unwrap()
+                .insert(self.key.clone(), value);
+        }
+    }
+
+    impl metrics::Recorder for Recorder {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            let labels = key
+                .labels()
+                .map(|label| (label.key().to_owned(), label.value().to_owned()));
+            Counter::from_arc(Arc::new(Cell {
+                key: render(key.name(), labels),
+                seen: self.0.clone(),
+            }))
+        }
+
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
+
+    pub(super) struct Logs(pub(super) Seen);
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+    }
+
+    impl Subscriber for Logs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.logs.lock().unwrap().push(line.0);
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+}
+
+#[tokio::test]
+async fn throttled_waits_carry_up_to_a_second_of_jitter() {
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let retries = usize::try_from(MAX_THROTTLE_RETRIES).unwrap();
+    fake.on("/v2/status", move |_| {
+        if counted.fetch_add(1, Ordering::SeqCst) < retries {
+            throttled(429, Some("2"))
+        } else {
+            ok(br#"{"data":{"age_seconds":1,"serving":{"lag_seconds":0}}}"#)
+        }
+    });
+    let clock = RecordingClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let client = data_client(Arc::clone(&shared), &fake.origin(), budget(shared));
+    let task = tokio::spawn(async move { client.status().await });
+
+    let mut jitters = Vec::new();
+    for count in 1..=retries {
+        let wait = bounded(clock.throttle_waits(count)).await[count - 1];
+        let jitter = wait.checked_sub(Duration::from_secs(2)).unwrap();
+        assert!(jitter <= Duration::from_secs(1), "{wait:?}");
+        jitters.push(jitter);
+        clock.inner.advance(wait);
+    }
+    bounded(task).await.unwrap().unwrap();
+    // Each jitter is drawn from 1,001 whole milliseconds: all zero is a one-in-a-billion draw.
+    assert!(
+        jitters.iter().any(|jitter| !jitter.is_zero()),
+        "{jitters:?}"
+    );
+    fake.shutdown().await.unwrap();
+}
+
+#[test]
+fn every_recorded_fixture_parses_without_unknown_fields() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../polyzing-testkit/fixtures");
+    let mut checked = Vec::new();
+    let mut unclassified = Vec::new();
+    for dir in ["data_api", "gamma"] {
+        let mut paths: Vec<_> = std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let body = std::fs::read(&path).unwrap();
+            let mut notes = ParseNotes::default();
+            match name.as_str() {
+                // `/v2/positions/combos` is not a route of this client.
+                "v2_positions_combos_combo_holder.json" => continue,
+                name if name.starts_with("v2_trades_") => {
+                    parse_trades(&body, &mut notes).unwrap();
+                }
+                name if name.starts_with("v2_positions_open_") => {
+                    parse_positions(&body, &mut notes).unwrap();
+                }
+                name if name.starts_with("v2_tokens_") => {
+                    parse_tokens(&body, &mut notes).unwrap();
+                }
+                name if name.starts_with("v2_resolutions_") => {
+                    parse_resolutions(&body, &mut notes).unwrap();
+                }
+                name if name.starts_with("v2_status") => {
+                    parse_status(&body, &mut notes).unwrap();
+                }
+                name if name.starts_with("markets_keyset_") => {
+                    parse_markets(&body, &mut notes).unwrap();
+                }
+                other => {
+                    unclassified.push(format!("{dir}/{other}"));
+                    continue;
+                }
+            }
+            let unknown: Vec<_> = notes.unknown_fields().collect();
+            assert!(
+                unknown.is_empty(),
+                "{dir}/{name} has fields no parser knows: {unknown:?}"
+            );
+            checked.push(name);
+        }
+    }
+    assert!(
+        unclassified.is_empty(),
+        "no parser is named for {unclassified:?}"
+    );
+    assert_eq!(checked.len(), 10, "{checked:?}");
+}
+
+#[test]
+fn unknown_fields_are_noted_by_name_at_every_level() {
+    let mut notes = ParseNotes::default();
+    let body = format!(
+        r#"{{"data":[{}],"pagination":{{"has_more":false,"total":3}},"meta":{{}}}}"#,
+        position_json(1, r#","brand_new":"SECRET","x y":1"#)
+    );
+    let page = parse_positions(body.as_bytes(), &mut notes).unwrap();
+    assert_eq!(page.rows.parsed.len(), 1);
+    assert_eq!(
+        notes.unknown_fields().collect::<Vec<_>>(),
+        [
+            OTHER_FIELD,
+            "brand_new",
+            "envelope.meta",
+            "pagination.total"
+        ]
+    );
+
+    let mut notes = ParseNotes::default();
+    parse_status(
+        br#"{"data":{"age_seconds":1,"serving":{"lag_seconds":0,"block":7},"node":"a"},"v":1}"#,
+        &mut notes,
+    )
+    .unwrap();
+    assert_eq!(
+        notes.unknown_fields().collect::<Vec<_>>(),
+        ["data.node", "data.serving.block", "envelope.v"]
+    );
+
+    let mut notes = ParseNotes::default();
+    let market = format!(
+        r#""conditionId":"0x{c}","version":"v1","closed":false,"updatedAt":"2026-11-30T07:45:27Z","outcomes":"[\"Yes\", \"No\"]","clobTokenIds":"[\"10\", \"11\"]","shinyNewField":true"#,
+        c = "01".repeat(32)
+    );
+    let page = parse_markets(&gamma_page(&market), &mut notes).unwrap();
+    assert_eq!(page.markets.parsed.len(), 1, "{:?}", page.markets.rejected);
+    assert_eq!(
+        notes.unknown_fields().collect::<Vec<_>>(),
+        ["shinyNewField"]
+    );
+}
+
+#[test]
+fn one_response_notes_a_bounded_number_of_unknown_names() {
+    let extra: String = (0..MAX_UNKNOWN_PER_RESPONSE + 10)
+        .map(|n| format!(r#","new_{n:03}":1"#))
+        .collect();
+    let rows = [position_json(1, &extra), position_json(2, &extra)];
+    let mut notes = ParseNotes::default();
+    parse_positions(&positions_page(&rows, None), &mut notes).unwrap();
+    let noted: Vec<_> = notes.unknown_fields().collect();
+    assert_eq!(noted.len(), MAX_UNKNOWN_PER_RESPONSE + 1, "{noted:?}");
+    assert_eq!(noted[0], OTHER_FIELD);
+    assert_eq!(noted[1], "new_000");
+}
+
+#[test]
+fn unknown_fields_are_counted_and_logged_once_by_name_within_a_bound() {
+    let names_per_call = 30;
+    let calls = MAX_SEEN_FIELDS.div_ceil(names_per_call) + 1;
+    let ((), seen) = observed(async move {
+        let fake = FakeDataApi::spawn().await.unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        fake.on("/v2/tokens", move |_| {
+            let call = served.fetch_add(1, Ordering::SeqCst) % calls;
+            let fields: String = (call * names_per_call..(call + 1) * names_per_call)
+                .map(|n| format!(r#","f{n:03}":"SECRET""#))
+                .collect();
+            ok(format!(
+                r#"{{"data":[{{"token_id":"1","condition_id":"0x{c}","module":"binary"{fields}}}]}}"#,
+                c = "0c".repeat(32)
+            )
+            .as_bytes())
+        });
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+        let client = data_client(Arc::clone(&clock), &fake.origin(), budget(clock));
+        let batch = TokenBatch::new([TokenId::from_be_bytes([1; 32])]).unwrap();
+        // Every response once, then the first again.
+        for _ in 0..=calls {
+            let rows = client.tokens(&batch).await.unwrap();
+            assert_eq!(rows.parsed.len(), 1);
+        }
+        fake.shutdown().await.unwrap();
+    });
+
+    let count = |field: &str| {
+        seen.counter(
+            "api_unknown_fields_total",
+            &[("endpoint", "tokens"), ("field", field)],
+        )
+    };
+    assert_eq!(count("f000"), 2, "seen again on the repeat");
+    assert_eq!(count(&format!("f{:03}", MAX_SEEN_FIELDS - 1)), 1);
+    assert_eq!(
+        count(&format!("f{MAX_SEEN_FIELDS:03}")),
+        0,
+        "past the bound"
+    );
+    let past_the_bound = calls * names_per_call - MAX_SEEN_FIELDS;
+    assert_eq!(count(OTHER_FIELD), u64::try_from(past_the_bound).unwrap());
+    let logs = seen.logs();
+    let first_sightings = logs
+        .iter()
+        .filter(|line| line.contains("does not know"))
+        .count();
+    assert_eq!(
+        first_sightings,
+        MAX_SEEN_FIELDS + 1,
+        "each name once, and the overflow once: {logs:?}"
+    );
+    assert!(logs.iter().all(|line| !line.contains("SECRET")), "{logs:?}");
+}
+
+#[test]
+fn invalid_slugs_and_tags_are_counted_as_dropped() {
+    let bad_slug = format!(
+        r#"{{"data":[{}],"pagination":{{"has_more":false}}}}"#,
+        position_json(1, r#","slug":"Not A Slug!""#)
+    );
+    let ((), seen) = observed(async move {
+        let fake = FakeDataApi::spawn().await.unwrap();
+        fake.on("/v2/positions", move |_| ok(bad_slug.as_bytes()));
+        let gamma = FakeGamma::spawn().await.unwrap();
+        gamma.set_resets(false);
+        let tagged = gamma_page(&format!(
+            r#""conditionId":"0x{c}","version":"v1","closed":false,"updatedAt":"2026-11-30T07:45:27Z","outcomes":"[\"Yes\", \"No\"]","clobTokenIds":"[\"10\", \"11\"]","slug":"","tags":[{{"slug":"crypto"}},{{"slug":""}},{{"id":"7"}}]"#,
+            c = "01".repeat(32)
+        ));
+        gamma.on("/markets/keyset", move |_| ok(&tagged));
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+        let data = data_client(
+            Arc::clone(&clock),
+            &fake.origin(),
+            budget(Arc::clone(&clock)),
+        );
+        let walk = data
+            .positions(
+                &PositionsQuery::Open(MAKER_WALLET.parse().unwrap()),
+                None,
+                NonZeroU32::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(walk.rows.parsed[0].slug, None);
+        let markets = gamma_client(clock, &gamma.origin())
+            .markets(GammaListing::Open, GammaLimit::MAX, None)
+            .await
+            .unwrap();
+        assert_eq!(markets.markets.parsed[0].tags.len(), 1);
+        assert_eq!(markets.markets.parsed[0].slug, None);
+        fake.shutdown().await.unwrap();
+        gamma.shutdown().await.unwrap();
+    });
+
+    let dropped = |endpoint: &str, field: &str| {
+        seen.counter(
+            "api_values_dropped_total",
+            &[("endpoint", endpoint), ("field", field)],
+        )
+    };
+    assert_eq!(dropped("positions", "slug"), 1);
+    assert_eq!(dropped("gamma_markets", "tags.slug"), 2);
+    assert_eq!(
+        dropped("gamma_markets", "slug"),
+        0,
+        "an empty slug is missing, not invalid"
+    );
 }

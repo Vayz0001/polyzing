@@ -6,8 +6,10 @@
 //! about a hundred fields, many of them missing from Gamma's own OpenAPI file, and new ones appear
 //! without notice. A market is rejected when its condition, question, version, outcomes or token
 //! ids cannot be read, or when it has a different number of outcomes and ids, since its tokens
-//! could not be mapped. A tag whose slug is not a valid [`Tag`] is left out: no rule can name
-//! it.
+//! could not be mapped. A tag whose slug is not a valid [`Tag`] is left out, since no rule can name
+//! it, and counted as dropped in [`ParseNotes`], as are invalid slugs. Market and envelope field
+//! names that Gamma is not known to send are noted there too; a tag's own fields are not read
+//! beyond its slug and are not checked.
 
 use std::fmt;
 
@@ -22,7 +24,9 @@ use time::OffsetDateTime;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
 
-use crate::data_api::types::{ParseError, RejectedRow, RowError, Rows, condition_id};
+use crate::data_api::types::{
+    ParseError, ParseNotes, RejectedRow, RowError, Rows, condition_id, object, slug,
+};
 
 /// An opaque `/markets/keyset` cursor (`next_cursor`), sent back as `after_cursor=`.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -121,6 +125,121 @@ pub fn parse_gamma_time(text: &str) -> Result<UtcMillis, TimeError> {
         .map_err(|_| TimeError::OutOfRange)
 }
 
+// The fields of the envelope and of a market that Gamma is known to send: those of the recorded
+// fixtures and `tags`. Sorted, for a binary search.
+const ENVELOPE_FIELDS: &[&str] = &["markets", "next_cursor"];
+const MARKET_FIELDS: &[&str] = &[
+    "acceptingOrders",
+    "acceptingOrdersTimestamp",
+    "active",
+    "approved",
+    "archived",
+    "automaticallyActive",
+    "bestAsk",
+    "bestBid",
+    "clearBookOnStart",
+    "clobTokenIds",
+    "closed",
+    "comboStatus",
+    "competitive",
+    "conditionId",
+    "createdAt",
+    "cryptoMarketConfig",
+    "cryptoMarketConfigId",
+    "customLiveness",
+    "cyom",
+    "deploying",
+    "deployingTimestamp",
+    "description",
+    "enableOrderBook",
+    "endDate",
+    "endDateIso",
+    "eventStartTime",
+    "events",
+    "fallbackResolutionType",
+    "featured",
+    "feeSchedule",
+    "feeType",
+    "feesEnabled",
+    "funded",
+    "gameStartTime",
+    "groupItemThreshold",
+    "groupItemTitle",
+    "hasReviewedDates",
+    "holdingRewardsEnabled",
+    "icon",
+    "id",
+    "image",
+    "lastTradePrice",
+    "line",
+    "liquidity",
+    "liquidityAmm",
+    "liquidityClob",
+    "liquidityNum",
+    "makerBaseFee",
+    "makerRebatesFeeShareBps",
+    "manualActivation",
+    "negRisk",
+    "negRiskOther",
+    "new",
+    "onchainEventId",
+    "oneDayPriceChange",
+    "oneHourPriceChange",
+    "oneMonthPriceChange",
+    "oneWeekPriceChange",
+    "oneYearPriceChange",
+    "orderMinSize",
+    "orderPriceMinTickSize",
+    "outcomePrices",
+    "outcomes",
+    "pendingDeployment",
+    "positionIds",
+    "question",
+    "questionID",
+    "ready",
+    "requestId",
+    "resolutionMechanism",
+    "resolutionSource",
+    "resolutionStatus",
+    "resolvedBy",
+    "restricted",
+    "rewardsMaxSpread",
+    "rewardsMinSize",
+    "rfqEnabled",
+    "secondsDelay",
+    "slug",
+    "sportsMarketType",
+    "spread",
+    "startDate",
+    "startDateIso",
+    "submitted_by",
+    "tags",
+    "takerBaseFee",
+    "tradingEligible",
+    "umaBond",
+    "umaResolutionStatus",
+    "umaResolutionStatuses",
+    "umaReward",
+    "updatedAt",
+    "version",
+    "volume",
+    "volume1mo",
+    "volume1moAmm",
+    "volume1moClob",
+    "volume1wk",
+    "volume1wkAmm",
+    "volume1wkClob",
+    "volume1yr",
+    "volume1yrAmm",
+    "volume1yrClob",
+    "volume24hr",
+    "volume24hrAmm",
+    "volume24hrClob",
+    "volumeAmm",
+    "volumeClob",
+    "volumeNum",
+];
+
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(borrow)]
@@ -167,13 +286,13 @@ struct TagWire {
 /// # Errors
 ///
 /// [`ParseError`] when the body is not a `{markets, next_cursor}` envelope.
-pub fn parse_markets(body: &[u8]) -> Result<GammaPage, ParseError> {
+pub fn parse_markets(body: &[u8], notes: &mut ParseNotes) -> Result<GammaPage, ParseError> {
     let text = std::str::from_utf8(body).map_err(|_| ParseError::NotUtf8)?;
-    let envelope: Envelope<'_> =
-        serde_json::from_str(text).map_err(|err| ParseError::Envelope(err.to_string()))?;
+    let envelope: Envelope<'_> = object(text, ENVELOPE_FIELDS, "envelope.", notes)
+        .map_err(|err| ParseError::Envelope(err.to_string()))?;
     let mut markets = Rows::new();
     for (index, raw) in envelope.markets.into_iter().enumerate() {
-        match market(raw.get()) {
+        match market(raw.get(), notes) {
             Ok(parsed) => markets.parsed.push(parsed),
             Err(error) => markets.rejected.push(RejectedRow { index, error }),
         }
@@ -182,9 +301,9 @@ pub fn parse_markets(body: &[u8]) -> Result<GammaPage, ParseError> {
     Ok(GammaPage { markets, next })
 }
 
-fn market(raw: &str) -> Result<GammaMarket, RowError> {
+fn market(raw: &str, notes: &mut ParseNotes) -> Result<GammaMarket, RowError> {
     let wire: MarketWire<'_> =
-        serde_json::from_str(raw).map_err(|err| RowError::Shape(err.to_string()))?;
+        object(raw, MARKET_FIELDS, "", notes).map_err(|err| RowError::Shape(err.to_string()))?;
     let (protocol, ids) = match wire.version {
         "v1" => (
             ProtocolVersion::CtfV1,
@@ -217,15 +336,10 @@ fn market(raw: &str) -> Result<GammaMarket, RowError> {
         id: wire.id,
         condition: condition_id(wire.condition_id)?,
         question: wire.question,
-        slug: wire.slug.and_then(|slug| MarketSlug::new(&slug).ok()),
+        slug: slug(wire.slug, notes),
         protocol,
         outcomes,
-        tags: wire
-            .tags
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|tag| tag.slug?.parse().ok())
-            .collect(),
+        tags: tags(wire.tags.unwrap_or_default(), notes),
         end_date: optional_time("endDate", wire.end_date)?,
         closed: wire.closed,
         created_at: optional_time("createdAt", wire.created_at)?,
@@ -235,10 +349,20 @@ fn market(raw: &str) -> Result<GammaMarket, RowError> {
 }
 
 fn invalid(field: &'static str, reason: impl fmt::Display) -> RowError {
-    RowError::Invalid {
-        field,
-        reason: reason.to_string(),
-    }
+    RowError::invalid(field, reason)
+}
+
+/// The tags whose slugs are valid; the others are noted as dropped.
+fn tags(wire: Vec<TagWire>, notes: &mut ParseNotes) -> Vec<Tag> {
+    wire.into_iter()
+        .filter_map(|tag| {
+            let parsed = tag.slug.and_then(|slug| slug.parse().ok());
+            if parsed.is_none() {
+                notes.note_dropped("tags.slug");
+            }
+            parsed
+        })
+        .collect()
 }
 
 /// A JSON array of strings encoded inside a JSON string, as Gamma writes `outcomes` and
@@ -257,4 +381,16 @@ fn optional_time(field: &'static str, text: Option<&str>) -> Result<Option<UtcMi
     text.filter(|text| !text.is_empty())
         .map(|text| time_field(field, text))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENVELOPE_FIELDS, MARKET_FIELDS};
+
+    #[test]
+    fn known_field_lists_are_sorted_for_their_binary_search() {
+        for list in [ENVELOPE_FIELDS, MARKET_FIELDS] {
+            assert!(list.is_sorted_by(|a, b| a < b), "{list:?}");
+        }
+    }
 }

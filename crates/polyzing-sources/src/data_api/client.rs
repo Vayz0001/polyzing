@@ -7,19 +7,29 @@
 //! send and which retries connection resets itself (A §3.11). Before each send the page is taken
 //! from the shared [`Budget`]: the all-`/v2` family and, for trades and positions, the route's
 //! own. A 429 or 503 is sent again after its `Retry-After` plus up to 1 s of jitter, waited on
-//! the caller's `Clock` (A §3.10), at most [`MAX_THROTTLE_RETRIES`] times. A `Retry-After`
-//! longer than [`LONGEST_RETRY_AFTER`] is not waited out here: it comes back as
-//! [`ApiError::Throttled`] so the caller's own schedule decides when to ask again.
+//! the caller's `Clock` (A §3.10), at most [`MAX_THROTTLE_RETRIES`] times. `Retry-After` is read
+//! as seconds or as an HTTP date. One longer than [`LONGEST_RETRY_AFTER`] is not waited out
+//! here: it comes back as [`ApiError::Throttled`] so the caller's own schedule decides when to
+//! ask again.
+//!
+//! Field names a response carries that the parsers do not know are counted in
+//! `api_unknown_fields_total{endpoint,field}` and logged the first time each is seen (names only,
+//! never values). At most [`MAX_SEEN_FIELDS`] names per client get their own label; later ones
+//! are counted as [`OTHER_FIELD`], so a hostile upstream cannot grow memory or the metric's
+//! cardinality. Values dropped as invalid (slugs, tags) are counted in
+//! `api_values_dropped_total{endpoint,field}`, and rejected rows in
+//! `api_rows_rejected_total{route}`.
 //!
 //! Sizes that the API bounds are typed: [`PageLimit`] never exceeds 1,000, [`TokenBatch`] holds
 //! at most 50 tokens and [`ConditionBatch`] at most 20 conditions, so an over-long request is
 //! unrepresentable rather than a 400. The shared [`Fetcher`] also serves the Gamma client.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use polyzing_core::clock::Clock;
+use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::ids::{ConditionId, TokenId, Wallet};
 use polyzing_core::seams::TradeFeed;
 use polyzing_net::backoff::{Backoff, BackoffPolicy};
@@ -28,11 +38,15 @@ use polyzing_net::budget::{
 };
 use polyzing_net::http::{HttpClient, HttpError, Request};
 use serde::Deserialize;
+use time::PrimitiveDateTime;
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
 use url::Url;
 
 use super::types::{
-    DataApiStatus, DataCursor, Page, ParseError, PositionRow, ResolutionRow, Rows, TokenRow,
-    TradeRow, parse_positions, parse_resolutions, parse_status, parse_tokens, parse_trades,
+    DataApiStatus, DataCursor, OTHER_FIELD, Page, ParseError, ParseNotes, PositionRow,
+    ResolutionRow, Rows, TokenRow, TradeRow, parse_positions, parse_resolutions, parse_status,
+    parse_tokens, parse_trades,
 };
 
 /// How many times one page is sent again after a 429 or 503.
@@ -43,6 +57,16 @@ pub const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The wait after a 429 or 503 that names none.
 const MISSING_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// The most unknown field names, over all endpoints, one client counts under their own label.
+pub const MAX_SEEN_FIELDS: usize = 64;
+
+/// `Retry-After` as an HTTP date (RFC 9110 IMF-fixdate): `Wed, 02 Dec 2026 03:18:24 GMT`.
+const HTTP_DATE: &[BorrowedFormatItem<'_>] = format_description!(
+    "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+);
+
+const NANOS_PER_MILLI: i128 = 1_000_000;
 
 /// Jitter added to each throttled wait: uniform from zero to 1 s.
 const THROTTLE_JITTER: BackoffPolicy = BackoffPolicy {
@@ -271,7 +295,9 @@ impl DataApiClient {
         params.push(self.fetch.cache_buster());
         let url = self.fetch.url("/v2/trades", &params);
         let body = self.fetch.get(url, &[DATA_API, DATA_API_TRADES]).await?;
-        let page = parse_trades(&body)?;
+        let mut notes = ParseNotes::default();
+        let page = parse_trades(&body, &mut notes)?;
+        self.fetch.report("trades", &notes);
         count_rejected("trades", &page.rows);
         Ok(page)
     }
@@ -285,7 +311,9 @@ impl DataApiClient {
         let ids = join(batch.tokens());
         let url = self.fetch.url("/v2/tokens", &[("token_id", ids)]);
         let body = self.fetch.get(url, &[DATA_API]).await?;
-        let rows = parse_tokens(&body)?;
+        let mut notes = ParseNotes::default();
+        let rows = parse_tokens(&body, &mut notes)?;
+        self.fetch.report("tokens", &notes);
         count_rejected("tokens", &rows);
         Ok(rows)
     }
@@ -297,7 +325,8 @@ impl DataApiClient {
     ///
     /// # Errors
     ///
-    /// [`ApiError`] when a page could not be read; the pages before it are not returned.
+    /// [`ApiError`] when a page could not be read; the pages before it are not returned, though
+    /// their rejected rows and unknown fields are already counted.
     pub async fn positions(
         &self,
         query: &PositionsQuery,
@@ -326,15 +355,20 @@ impl DataApiClient {
             }
             let url = self.fetch.url("/v2/positions", &params);
             let body = self.fetch.get(url, &[DATA_API, DATA_API_POSITIONS]).await?;
-            let page = parse_positions(&body)?;
+            let mut notes = ParseNotes::default();
+            let page = parse_positions(&body, &mut notes)?;
+            self.fetch.report("positions", &notes);
             let read = rows.parsed.len().saturating_add(rows.rejected.len());
-            rows.extend(page.rows, read);
+            let mut page_rows = Rows::new();
+            page_rows.extend(page.rows, read);
+            // Counted now: a later page's error must not lose this page's rejections.
+            count_rejected("positions", &page_rows);
+            rows.extend(page_rows, 0);
             cursor = page.next;
             if cursor.is_none() {
                 break;
             }
         }
-        count_rejected("positions", &rows);
         Ok(Page { rows, next: cursor })
     }
 
@@ -350,7 +384,9 @@ impl DataApiClient {
         let ids = join(conditions.conditions());
         let url = self.fetch.url("/v2/resolutions", &[("condition", ids)]);
         let body = self.fetch.get(url, &[DATA_API]).await?;
-        let rows = parse_resolutions(&body)?;
+        let mut notes = ParseNotes::default();
+        let rows = parse_resolutions(&body, &mut notes)?;
+        self.fetch.report("resolutions", &notes);
         count_rejected("resolutions", &rows);
         Ok(rows)
     }
@@ -363,7 +399,10 @@ impl DataApiClient {
     pub async fn status(&self) -> Result<DataApiStatus, ApiError> {
         let url = self.fetch.url("/v2/status", &[]);
         let body = self.fetch.get(url, &[DATA_API]).await?;
-        Ok(parse_status(&body)?)
+        let mut notes = ParseNotes::default();
+        let status = parse_status(&body, &mut notes)?;
+        self.fetch.report("status", &notes);
+        Ok(status)
     }
 }
 
@@ -376,14 +415,21 @@ fn join<T: ToString>(values: &[T]) -> String {
         .join(",")
 }
 
-/// Counts and logs the rows of a response that did not parse.
+/// Counts and logs the rows of a response that did not parse: the route, the count, and the
+/// first one's index and field, never its reason, which can quote upstream values.
 pub(crate) fn count_rejected<T>(route: &'static str, rows: &Rows<T>) {
     let Some(first) = rows.rejected.first() else {
         return;
     };
     let count = u64::try_from(rows.rejected.len()).unwrap_or(u64::MAX);
     metrics::counter!("api_rows_rejected_total", "route" => route).increment(count);
-    tracing::warn!(route, count, first = %first.error, "rows that did not parse were skipped");
+    tracing::warn!(
+        route,
+        count,
+        index = first.index,
+        field = first.error.field(),
+        "rows that did not parse were skipped"
+    );
 }
 
 /// GETs pages of a Polymarket API within the budgets, honouring `Retry-After`; shared by the
@@ -394,6 +440,9 @@ pub(crate) struct Fetcher {
     origin: Url,
     budget: Arc<Budget>,
     clock: Arc<dyn Clock>,
+    /// The unknown field names with their own label, by endpoint; at most [`MAX_SEEN_FIELDS`]
+    /// besides one [`OTHER_FIELD`] per endpoint.
+    seen_fields: Arc<Mutex<BTreeSet<(&'static str, String)>>>,
 }
 
 impl Fetcher {
@@ -418,7 +467,51 @@ impl Fetcher {
             origin,
             budget,
             clock,
+            seen_fields: Arc::default(),
         })
+    }
+
+    /// Counts what parsing a response of `endpoint` noted, and logs each unknown field name the
+    /// first time this client sees it.
+    pub(crate) fn report(&self, endpoint: &'static str, notes: &ParseNotes) {
+        for (field, count) in notes.dropped() {
+            metrics::counter!("api_values_dropped_total", "endpoint" => endpoint, "field" => field)
+                .increment(count);
+        }
+        for name in notes.unknown_fields() {
+            let (label, first) = self.label_of(endpoint, name);
+            if first {
+                tracing::warn!(
+                    endpoint,
+                    field = label,
+                    "the API sent a field this client does not know"
+                );
+            }
+            metrics::counter!("api_unknown_fields_total", "endpoint" => endpoint, "field" => label.to_owned())
+                .increment(1);
+        }
+    }
+
+    /// The label `name` is counted under, and whether this is its first sighting.
+    fn label_of<'n>(&self, endpoint: &'static str, name: &'n str) -> (&'n str, bool) {
+        // A poisoned set is still a set of names: a panic elsewhere cannot leave it half-written.
+        let mut seen = self
+            .seen_fields
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (endpoint, name.to_owned());
+        if seen.contains(&key) {
+            return (name, false);
+        }
+        let others = seen
+            .iter()
+            .filter(|(_, field)| field == OTHER_FIELD)
+            .count();
+        if name != OTHER_FIELD && seen.len().saturating_sub(others) < MAX_SEEN_FIELDS {
+            seen.insert(key);
+            return (name, true);
+        }
+        (OTHER_FIELD, seen.insert((endpoint, OTHER_FIELD.to_owned())))
     }
 
     /// `_cb=<now in ms>`: the CDNs in front of both APIs cache listings for up to 300 s, and a
@@ -463,8 +556,8 @@ impl Fetcher {
                 .headers
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map_or(MISSING_RETRY_AFTER, Duration::from_secs);
+                .and_then(|value| parse_retry_after(value, self.clock.now()))
+                .unwrap_or(MISSING_RETRY_AFTER);
             if retries >= MAX_THROTTLE_RETRIES || retry_after > LONGEST_RETRY_AFTER {
                 return Err(ApiError::Throttled {
                     status,
@@ -482,6 +575,21 @@ impl Fetcher {
                 .await;
         }
     }
+}
+
+/// A `Retry-After` of delta seconds or an HTTP date, as the wait from `now`; a date already past
+/// is no wait. `None` for any other text.
+fn parse_retry_after(value: &str, now: UtcMillis) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = PrimitiveDateTime::parse(value, HTTP_DATE)
+        .ok()?
+        .assume_utc();
+    let at = i64::try_from(date.unix_timestamp_nanos().div_euclid(NANOS_PER_MILLI)).ok()?;
+    let wait = u64::try_from(at.saturating_sub(now.as_millis())).unwrap_or(0);
+    Some(Duration::from_millis(wait))
 }
 
 /// The part of the Data API's JSON error body the client keeps.

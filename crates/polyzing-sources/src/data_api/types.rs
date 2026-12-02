@@ -9,7 +9,9 @@
 //! Fields the client does not use are ignored rather than rejected: the Data API adds fields to
 //! its rows over time (its OpenAPI is version 0.1.0 and its changelog adds fields), and refusing a
 //! new field would stop the reconciler and the failover poller. Every field a row keeps is
-//! validated into its typed value here.
+//! validated into its typed value here. Ignored is not unseen: each parser lists the fields the
+//! API is known to send, and notes any other field's name in [`ParseNotes`], which the clients
+//! count and log and the recorded-fixture test requires to be empty.
 //!
 //! The fields that identify a row and its amounts (wallet, side, token, condition, size, price,
 //! time, transaction) are required: a row without one is rejected. Descriptive fields (title,
@@ -17,6 +19,7 @@
 //! [`MarketSlug`], since nothing could look a market up by it. `outcome_index` 999 is the API's
 //! "unlabelled" sentinel and reads as missing, never as an index.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -25,7 +28,8 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::{ConditionId, IdError, ProtocolVersion, TokenId, TxHash, Wallet};
 use polyzing_core::money::{FixedPoint, Price, Rounded, Shares, Side, parse_lenient_round};
 use polyzing_core::seams::MarketSlug;
-use serde::Deserialize;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 /// A number read from its JSON text into fixed point, rounded half-even to the type's scale.
@@ -116,7 +120,8 @@ pub struct RejectedRow {
     pub error: RowError,
 }
 
-/// Why a row did not parse.
+/// Why a row did not parse. The reasons can quote upstream values: log [`RowError::field`], not
+/// the error itself.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
     /// Not an object with the fields the row needs, as the JSON parser reported it.
@@ -133,7 +138,17 @@ pub enum RowError {
 }
 
 impl RowError {
-    fn invalid(field: &'static str, reason: impl fmt::Display) -> Self {
+    /// The field the error is about, or `row` for a row of the wrong shape: a fixed name, safe
+    /// to log.
+    #[must_use]
+    pub const fn field(&self) -> &'static str {
+        match self {
+            Self::Shape(_) => "row",
+            Self::Invalid { field, .. } => field,
+        }
+    }
+
+    pub(crate) fn invalid(field: &'static str, reason: impl fmt::Display) -> Self {
         Self::Invalid {
             field,
             reason: reason.to_string(),
@@ -150,12 +165,90 @@ pub enum ParseError {
     /// The body is not the documented envelope, as the JSON parser reported it.
     #[error("unexpected response envelope: {0}")]
     Envelope(String),
+    /// A paged listing came without its `pagination`, so whether the walk is complete is
+    /// unknown.
+    #[error("a paged response without pagination")]
+    MissingPagination,
     /// `pagination.has_more` is true but there is no `next_cursor` to follow.
     #[error("has_more without a next_cursor")]
     MissingCursor,
     /// A value of a non-row response (such as `/v2/status`) is invalid.
     #[error(transparent)]
     Invalid(#[from] RowError),
+}
+
+/// The field name noted for a field past [`ParseNotes`]' bound, or one whose name is not a plain
+/// identifier of at most [`MAX_FIELD_NAME`] bytes.
+pub const OTHER_FIELD: &str = "_other";
+
+/// The most unknown field names one response notes; further ones are noted as [`OTHER_FIELD`].
+pub const MAX_UNKNOWN_PER_RESPONSE: usize = 32;
+
+/// The longest field name noted as itself.
+const MAX_FIELD_NAME: usize = 64;
+
+/// What parsing a response noticed without rejecting anything: the names of fields the parser
+/// does not know, and how many values of each field it dropped as invalid (such as a slug that
+/// is not a slug). Names only, never values. Unknown names are bounded per response so a hostile
+/// upstream cannot grow them: past [`MAX_UNKNOWN_PER_RESPONSE`] they are noted as
+/// [`OTHER_FIELD`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParseNotes {
+    unknown: BTreeSet<String>,
+    dropped: BTreeMap<&'static str, u64>,
+}
+
+impl ParseNotes {
+    /// The unknown field names, sorted; a nested one is prefixed with its object, as in
+    /// `pagination.total`, and an envelope's own with `envelope.`.
+    pub fn unknown_fields(&self) -> impl Iterator<Item = &str> {
+        self.unknown.iter().map(String::as_str)
+    }
+
+    /// Each field with dropped values, and how many.
+    pub fn dropped(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        self.dropped.iter().map(|(field, count)| (*field, *count))
+    }
+
+    fn note_unknown(&mut self, prefix: &str, name: &str) {
+        let plain = !name.is_empty()
+            && name.len() <= MAX_FIELD_NAME
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        let noted = if plain {
+            format!("{prefix}{name}")
+        } else {
+            OTHER_FIELD.to_owned()
+        };
+        if self.unknown.contains(&noted) {
+            return;
+        }
+        if self.unknown.len() < MAX_UNKNOWN_PER_RESPONSE {
+            self.unknown.insert(noted);
+        } else {
+            self.unknown.insert(OTHER_FIELD.to_owned());
+        }
+    }
+
+    pub(crate) fn note_dropped(&mut self, field: &'static str) {
+        let count = self.dropped.entry(field).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
+/// A decimal number as the API wrote it, from a JSON number or a string holding one, in JSON's
+/// number form: `69`, `0.5`, `-1`, `1e18`. Kept as text because its scale is not documented;
+/// no range is imposed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DecimalText(String);
+
+impl DecimalText {
+    /// The number's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// A `/v2/trades` row: one fill of one wallet, as the Data API aggregates it.
@@ -313,12 +406,12 @@ pub struct ResolutionRow {
     pub status: ResolutionStatus,
     /// Whether a proposal was disputed, when the API says.
     pub was_disputed: Option<bool>,
-    /// The proposed price, as the API writes it (a number or a decimal string).
-    pub proposed_price: Option<String>,
-    /// The settled price, as the API writes it.
-    pub price: Option<String>,
-    /// The payout of each outcome, as the API writes them; empty when it gives none.
-    pub payouts: Vec<String>,
+    /// The proposed price (the API writes a number or a decimal string).
+    pub proposed_price: Option<DecimalText>,
+    /// The settled price.
+    pub price: Option<DecimalText>,
+    /// The payout of each outcome; empty when the API gives none.
+    pub payouts: Vec<DecimalText>,
 }
 
 /// `/v2/status`: how far the Data API's serving lags the chain.
@@ -333,12 +426,111 @@ pub struct DataApiStatus {
 /// The outcome index the API writes for an unlabelled outcome.
 const UNLABELLED_OUTCOME: u32 = 999;
 
+// The fields each object is known to have: those of the recorded fixtures and those the parsers
+// read. Sorted, for a binary search.
+const ENVELOPE_FIELDS: &[&str] = &["data", "pagination"];
+const PAGINATION_FIELDS: &[&str] = &["has_more", "limit", "next_cursor", "offset"];
+const TRADE_FIELDS: &[&str] = &[
+    "bio",
+    "condition_id",
+    "event_slug",
+    "icon",
+    "name",
+    "outcome",
+    "outcome_index",
+    "price",
+    "profile_image",
+    "profile_image_optimized",
+    "proxy_wallet",
+    "pseudonym",
+    "side",
+    "size",
+    "slug",
+    "timestamp",
+    "title",
+    "token_id",
+    "transaction_hash",
+];
+const POSITION_FIELDS: &[&str] = &[
+    "archived",
+    "avg_price",
+    "condition_id",
+    "current_price",
+    "current_size",
+    "current_value",
+    "end_date",
+    "entry_cost_usdc",
+    "entry_fees_usdc",
+    "event_id",
+    "event_slug",
+    "event_title",
+    "first_entry_at",
+    "group_item_title",
+    "icon",
+    "last_event_at",
+    "mergeable",
+    "name",
+    "negative_risk",
+    "opposite_outcome",
+    "opposite_token_id",
+    "outcome",
+    "outcome_index",
+    "percent_pnl",
+    "percent_realized_pnl",
+    "profile_image",
+    "proxy_wallet",
+    "realized_pnl",
+    "redeemable",
+    "slug",
+    "status",
+    "title",
+    "token_id",
+    "total_cost_usdc",
+    "total_pnl",
+    "total_size",
+    "unrealized_pnl",
+    "verified",
+];
+const TOKEN_FIELDS: &[&str] = &[
+    "condition_id",
+    "market_slug",
+    "module",
+    "outcome",
+    "outcome_index",
+    "title",
+    "token_id",
+];
+const RESOLUTION_FIELDS: &[&str] = &[
+    "condition_id",
+    "payouts",
+    "price",
+    "proposed_price",
+    "status",
+    "was_disputed",
+];
+const STATUS_ENVELOPE_FIELDS: &[&str] = &["data"];
+const STATUS_FIELDS: &[&str] = &["age_seconds", "serving"];
+const SERVING_FIELDS: &[&str] = &["lag_seconds"];
+
+#[derive(Clone, Copy)]
+enum Paging {
+    /// A listing walked by cursor: `pagination` is required.
+    Paged,
+    /// One response: `pagination`, if any, is not read.
+    Unpaged,
+}
+
 #[derive(Deserialize)]
 struct Envelope<'a> {
-    #[serde(borrow)]
+    // `data: null` is how the API answers a lookup that matched nothing ([dg] §1).
+    #[serde(borrow, deserialize_with = "nullable_rows")]
     data: Vec<&'a RawValue>,
-    #[serde(default)]
-    pagination: Option<Pagination>,
+    #[serde(default, borrow)]
+    pagination: Option<&'a RawValue>,
+}
+
+fn nullable_rows<'de, D: Deserializer<'de>>(rows: D) -> Result<Vec<&'de RawValue>, D::Error> {
+    Option::<Vec<&'de RawValue>>::deserialize(rows).map(Option::unwrap_or_default)
 }
 
 #[derive(Deserialize)]
@@ -421,7 +613,7 @@ struct ResolutionWire<'a> {
 #[derive(Deserialize)]
 struct StatusEnvelope<'a> {
     #[serde(borrow)]
-    data: StatusWire<'a>,
+    data: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -429,7 +621,7 @@ struct StatusWire<'a> {
     #[serde(borrow)]
     age_seconds: &'a RawValue,
     #[serde(borrow)]
-    serving: ServingWire<'a>,
+    serving: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -442,36 +634,49 @@ struct ServingWire<'a> {
 ///
 /// # Errors
 ///
-/// [`ParseError`] when the body is not a paged envelope.
-pub fn parse_trades(body: &[u8]) -> Result<Page<TradeRow>, ParseError> {
-    parse_page(body, trade_row)
+/// [`ParseError`] when the body is not a paged envelope with its pagination.
+pub fn parse_trades(body: &[u8], notes: &mut ParseNotes) -> Result<Page<TradeRow>, ParseError> {
+    parse_page(body, Paging::Paged, TRADE_FIELDS, notes, trade_row)
 }
 
 /// Parses a `/v2/positions` page.
 ///
 /// # Errors
 ///
-/// [`ParseError`] when the body is not a paged envelope.
-pub fn parse_positions(body: &[u8]) -> Result<Page<PositionRow>, ParseError> {
-    parse_page(body, position_row)
+/// [`ParseError`] when the body is not a paged envelope with its pagination.
+pub fn parse_positions(
+    body: &[u8],
+    notes: &mut ParseNotes,
+) -> Result<Page<PositionRow>, ParseError> {
+    parse_page(body, Paging::Paged, POSITION_FIELDS, notes, position_row)
 }
 
-/// Parses a `/v2/tokens` response. Unknown tokens are absent from it.
+/// Parses a `/v2/tokens` response. Unknown tokens are absent from it; `data: null` is none.
 ///
 /// # Errors
 ///
 /// [`ParseError`] when the body is not a `{data}` envelope.
-pub fn parse_tokens(body: &[u8]) -> Result<Rows<TokenRow>, ParseError> {
-    parse_page(body, token_row).map(|page| page.rows)
+pub fn parse_tokens(body: &[u8], notes: &mut ParseNotes) -> Result<Rows<TokenRow>, ParseError> {
+    parse_page(body, Paging::Unpaged, TOKEN_FIELDS, notes, token_row).map(|page| page.rows)
 }
 
-/// Parses a `/v2/resolutions` response.
+/// Parses a `/v2/resolutions` response; `data: null` is none.
 ///
 /// # Errors
 ///
 /// [`ParseError`] when the body is not a `{data}` envelope.
-pub fn parse_resolutions(body: &[u8]) -> Result<Rows<ResolutionRow>, ParseError> {
-    parse_page(body, resolution_row).map(|page| page.rows)
+pub fn parse_resolutions(
+    body: &[u8],
+    notes: &mut ParseNotes,
+) -> Result<Rows<ResolutionRow>, ParseError> {
+    parse_page(
+        body,
+        Paging::Unpaged,
+        RESOLUTION_FIELDS,
+        notes,
+        resolution_row,
+    )
+    .map(|page| page.rows)
 }
 
 /// Parses a `/v2/status` response.
@@ -479,43 +684,56 @@ pub fn parse_resolutions(body: &[u8]) -> Result<Rows<ResolutionRow>, ParseError>
 /// # Errors
 ///
 /// [`ParseError`] when the body is not the status envelope or its seconds are not numbers.
-pub fn parse_status(body: &[u8]) -> Result<DataApiStatus, ParseError> {
+pub fn parse_status(body: &[u8], notes: &mut ParseNotes) -> Result<DataApiStatus, ParseError> {
     let text = std::str::from_utf8(body).map_err(|_| ParseError::NotUtf8)?;
-    let status: StatusEnvelope<'_> =
-        serde_json::from_str(text).map_err(|err| ParseError::Envelope(err.to_string()))?;
+    let envelope: StatusEnvelope<'_> =
+        object(text, STATUS_ENVELOPE_FIELDS, "envelope.", notes).map_err(envelope_error)?;
+    let status: StatusWire<'_> =
+        object(envelope.data.get(), STATUS_FIELDS, "data.", notes).map_err(envelope_error)?;
+    let serving: ServingWire<'_> =
+        object(status.serving.get(), SERVING_FIELDS, "data.serving.", notes)
+            .map_err(envelope_error)?;
     Ok(DataApiStatus {
-        age: seconds(status.data.age_seconds, "age_seconds")?,
-        lag: seconds(status.data.serving.lag_seconds, "serving.lag_seconds")?,
+        age: seconds(status.age_seconds, "age_seconds")?,
+        lag: seconds(serving.lag_seconds, "serving.lag_seconds")?,
     })
 }
 
-/// Parses a `{data, pagination}` envelope, each row with `row`.
+/// Parses a `{data, pagination}` envelope, each row with `row`, whose fields are `known`.
 fn parse_page<T>(
     body: &[u8],
-    row: impl Fn(&str) -> Result<T, RowError>,
+    paging: Paging,
+    known: &'static [&'static str],
+    notes: &mut ParseNotes,
+    row: impl Fn(&str, &'static [&'static str], &mut ParseNotes) -> Result<T, RowError>,
 ) -> Result<Page<T>, ParseError> {
     let text = std::str::from_utf8(body).map_err(|_| ParseError::NotUtf8)?;
     let envelope: Envelope<'_> =
-        serde_json::from_str(text).map_err(|err| ParseError::Envelope(err.to_string()))?;
-    let next = match envelope.pagination {
-        Some(Pagination {
-            has_more: true,
-            next_cursor,
-        }) => Some(
-            next_cursor
-                .as_deref()
-                .and_then(DataCursor::new)
-                .ok_or(ParseError::MissingCursor)?,
-        ),
-        // `has_more` is exact: a cursor beside `has_more: false` leads nowhere.
-        Some(Pagination {
-            has_more: false, ..
-        })
-        | None => None,
+        object(text, ENVELOPE_FIELDS, "envelope.", notes).map_err(envelope_error)?;
+    let next = match paging {
+        Paging::Unpaged => None,
+        Paging::Paged => {
+            // Without pagination a truncated response would read as the end of the walk.
+            let raw = envelope.pagination.ok_or(ParseError::MissingPagination)?;
+            let pagination: Pagination = object(raw.get(), PAGINATION_FIELDS, "pagination.", notes)
+                .map_err(envelope_error)?;
+            // `has_more` is exact: a cursor beside `has_more: false` leads nowhere.
+            if pagination.has_more {
+                Some(
+                    pagination
+                        .next_cursor
+                        .as_deref()
+                        .and_then(DataCursor::new)
+                        .ok_or(ParseError::MissingCursor)?,
+                )
+            } else {
+                None
+            }
+        }
     };
     let mut rows = Rows::new();
     for (index, raw) in envelope.data.into_iter().enumerate() {
-        match row(raw.get()) {
+        match row(raw.get(), known, notes) {
             Ok(parsed) => rows.parsed.push(parsed),
             Err(error) => rows.rejected.push(RejectedRow { index, error }),
         }
@@ -523,12 +741,108 @@ fn parse_page<T>(
     Ok(Page { rows, next })
 }
 
-fn wire<'a, W: Deserialize<'a>>(raw: &'a str) -> Result<W, RowError> {
-    serde_json::from_str(raw).map_err(|err| RowError::Shape(err.to_string()))
+fn envelope_error(err: serde_json::Error) -> ParseError {
+    ParseError::Envelope(err.to_string())
 }
 
-fn trade_row(raw: &str) -> Result<TradeRow, RowError> {
-    let wire: TradeWire<'_> = wire(raw)?;
+fn wire<'a, W: Deserialize<'a>>(
+    raw: &'a str,
+    known: &'static [&'static str],
+    notes: &mut ParseNotes,
+) -> Result<W, RowError> {
+    object(raw, known, "", notes).map_err(|err| RowError::Shape(err.to_string()))
+}
+
+/// Parses the JSON object `raw` as `W`, then notes the names of its fields that `known` (sorted)
+/// does not list, each prefixed with `prefix`. Serde's `flatten` would collect them in one pass,
+/// but it cannot hold the borrowed raw values these wires use.
+pub(crate) fn object<'a, W: Deserialize<'a>>(
+    raw: &'a str,
+    known: &'static [&'static str],
+    prefix: &'static str,
+    notes: &mut ParseNotes,
+) -> Result<W, serde_json::Error> {
+    let parsed = serde_json::from_str(raw)?;
+    let mut fields = serde_json::Deserializer::from_str(raw);
+    fields.deserialize_map(FieldScan {
+        known,
+        prefix,
+        notes,
+    })?;
+    fields.end()?;
+    Ok(parsed)
+}
+
+/// Visits an object's field names, skipping their values.
+struct FieldScan<'n> {
+    known: &'static [&'static str],
+    prefix: &'static str,
+    notes: &'n mut ParseNotes,
+}
+
+impl<'de> Visitor<'de> for FieldScan<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Self {
+            known,
+            prefix,
+            notes,
+        } = self;
+        while map
+            .next_key_seed(FieldName {
+                known,
+                prefix,
+                notes: &mut *notes,
+            })?
+            .is_some()
+        {
+            map.next_value::<IgnoredAny>()?;
+        }
+        Ok(())
+    }
+}
+
+/// Notes one field name when it is not known.
+struct FieldName<'n> {
+    known: &'static [&'static str],
+    prefix: &'static str,
+    notes: &'n mut ParseNotes,
+}
+
+impl<'de> DeserializeSeed<'de> for FieldName<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, name: D) -> Result<(), D::Error> {
+        name.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for FieldName<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a field name")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<(), E> {
+        if self.known.binary_search(&name).is_err() {
+            self.notes.note_unknown(self.prefix, name);
+        }
+        Ok(())
+    }
+}
+
+fn trade_row(
+    raw: &str,
+    known: &'static [&'static str],
+    notes: &mut ParseNotes,
+) -> Result<TradeRow, RowError> {
+    let wire: TradeWire<'_> = wire(raw, known, notes)?;
     Ok(TradeRow {
         wallet: id("proxy_wallet", wire.proxy_wallet)?,
         side: side(wire.side)?,
@@ -540,13 +854,17 @@ fn trade_row(raw: &str) -> Result<TradeRow, RowError> {
         tx: id("transaction_hash", wire.transaction_hash)?,
         outcome: non_empty(wire.outcome),
         outcome_index: outcome_index(wire.outcome_index),
-        slug: slug(wire.slug),
+        slug: slug(wire.slug, notes),
         title: non_empty(wire.title),
     })
 }
 
-fn position_row(raw: &str) -> Result<PositionRow, RowError> {
-    let wire: PositionWire<'_> = wire(raw)?;
+fn position_row(
+    raw: &str,
+    known: &'static [&'static str],
+    notes: &mut ParseNotes,
+) -> Result<PositionRow, RowError> {
+    let wire: PositionWire<'_> = wire(raw, known, notes)?;
     Ok(PositionRow {
         wallet: id("proxy_wallet", wire.proxy_wallet)?,
         token: id("token_id", wire.token_id)?,
@@ -558,13 +876,17 @@ fn position_row(raw: &str) -> Result<PositionRow, RowError> {
             .transpose()?,
         outcome: non_empty(wire.outcome),
         outcome_index: outcome_index(wire.outcome_index),
-        slug: slug(wire.slug),
+        slug: slug(wire.slug, notes),
         title: non_empty(wire.title),
     })
 }
 
-fn token_row(raw: &str) -> Result<TokenRow, RowError> {
-    let wire: TokenWire<'_> = wire(raw)?;
+fn token_row(
+    raw: &str,
+    known: &'static [&'static str],
+    notes: &mut ParseNotes,
+) -> Result<TokenRow, RowError> {
+    let wire: TokenWire<'_> = wire(raw, known, notes)?;
     Ok(TokenRow {
         token: id("token_id", wire.token_id)?,
         condition: condition_id(wire.condition_id)?,
@@ -572,29 +894,30 @@ fn token_row(raw: &str) -> Result<TokenRow, RowError> {
         outcome: non_empty(wire.outcome),
         outcome_index: outcome_index(wire.outcome_index),
         title: non_empty(wire.title),
-        slug: slug(wire.market_slug),
+        slug: slug(wire.market_slug, notes),
     })
 }
 
-fn resolution_row(raw: &str) -> Result<ResolutionRow, RowError> {
-    let wire: ResolutionWire<'_> = wire(raw)?;
+fn resolution_row(
+    raw: &str,
+    known: &'static [&'static str],
+    notes: &mut ParseNotes,
+) -> Result<ResolutionRow, RowError> {
+    let wire: ResolutionWire<'_> = wire(raw, known, notes)?;
     Ok(ResolutionRow {
         condition: condition_id(wire.condition_id)?,
         status: ResolutionStatus::parse(&wire.status),
         was_disputed: wire.was_disputed,
         proposed_price: wire
             .proposed_price
-            .map(|raw| number_text("proposed_price", raw))
+            .map(|raw| decimal("proposed_price", raw))
             .transpose()?,
-        price: wire
-            .price
-            .map(|raw| number_text("price", raw))
-            .transpose()?,
+        price: wire.price.map(|raw| decimal("price", raw)).transpose()?,
         payouts: wire
             .payouts
             .unwrap_or_default()
             .into_iter()
-            .map(|raw| number_text("payouts", raw))
+            .map(|raw| decimal("payouts", raw))
             .collect::<Result<_, _>>()?,
     })
 }
@@ -644,8 +967,15 @@ fn outcome_index(index: Option<u32>) -> Option<u32> {
     index.filter(|index| *index != UNLABELLED_OUTCOME)
 }
 
-fn slug(text: Option<String>) -> Option<MarketSlug> {
-    text.and_then(|text| MarketSlug::new(&text).ok())
+/// The slug of `text`; an empty one is missing, and one that is not a slug is missing and noted
+/// as dropped.
+pub(crate) fn slug(text: Option<String>, notes: &mut ParseNotes) -> Option<MarketSlug> {
+    let text = text.filter(|text| !text.is_empty())?;
+    let slug = MarketSlug::new(&text).ok();
+    if slug.is_none() {
+        notes.note_dropped("slug");
+    }
+    slug
 }
 
 /// Non-negative decimal seconds such as `2` or `0.25` as a duration, to the millisecond
@@ -669,12 +999,61 @@ fn seconds(raw: &RawValue, field: &'static str) -> Result<Duration, RowError> {
     Ok(Duration::from_secs(whole).saturating_add(Duration::from_millis(millis)))
 }
 
-/// A JSON number's text, or the content of a JSON string; the API writes prices both ways.
-fn number_text(field: &'static str, raw: &RawValue) -> Result<String, RowError> {
+/// A JSON number, or a JSON string holding one; the API writes prices both ways.
+fn decimal(field: &'static str, raw: &RawValue) -> Result<DecimalText, RowError> {
     let text = raw.get();
-    match text.bytes().next() {
-        Some(b'"') => serde_json::from_str(text).map_err(|err| RowError::invalid(field, err)),
-        Some(b'-' | b'0'..=b'9') => Ok(text.to_owned()),
-        _ => Err(RowError::invalid(field, "not a number or a string")),
+    let text = if text.starts_with('"') {
+        serde_json::from_str::<String>(text).map_err(|err| RowError::invalid(field, err))?
+    } else {
+        text.to_owned()
+    };
+    if is_json_number(&text) {
+        Ok(DecimalText(text))
+    } else {
+        Err(RowError::invalid(field, "not a decimal number"))
+    }
+}
+
+/// Whether `text` is a number in JSON's grammar: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+fn is_json_number(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (mantissa, None),
+    };
+    digits(whole)
+        && (whole == "0" || !whole.starts_with('0'))
+        && fraction.is_none_or(digits)
+        && exponent
+            .is_none_or(|exponent| digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ENVELOPE_FIELDS, PAGINATION_FIELDS, POSITION_FIELDS, RESOLUTION_FIELDS, SERVING_FIELDS,
+        STATUS_ENVELOPE_FIELDS, STATUS_FIELDS, TOKEN_FIELDS, TRADE_FIELDS,
+    };
+
+    #[test]
+    fn known_field_lists_are_sorted_for_their_binary_search() {
+        for list in [
+            ENVELOPE_FIELDS,
+            PAGINATION_FIELDS,
+            TRADE_FIELDS,
+            POSITION_FIELDS,
+            TOKEN_FIELDS,
+            RESOLUTION_FIELDS,
+            STATUS_ENVELOPE_FIELDS,
+            STATUS_FIELDS,
+            SERVING_FIELDS,
+        ] {
+            assert!(list.is_sorted_by(|a, b| a < b), "{list:?}");
+        }
     }
 }
