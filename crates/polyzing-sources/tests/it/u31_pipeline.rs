@@ -10,10 +10,19 @@
 //! confirmations; a fake ledger sums transfers into positions committed with each step. Each
 //! step advances the clock a second and waits until the chain task has read what the fakes sent
 //! and finished its jobs.
+//!
+//! A stop, a kill or an engine that stops ends the run: the store and its writer are dropped and
+//! the next start opens SQLite again from disk, so the cursor and seen facts it resumes from are
+//! the durable ones. The book is the engine's record of what it delivered (alerts, retractions,
+//! final confirmations), which a real engine commits with its outbox. Its `positions` stand for
+//! the position rows each `FinalityCommit` carries: until U33 fills `write_finalized`, the fake
+//! engine commits its steps with no positions, so the ledger restarts from the rows the steps
+//! carried. Proving non-empty positions durable across a crash is U33's gate.
 #![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -660,6 +669,7 @@ pub(crate) struct Rig {
     run: Option<Run>,
     /// Log notifications the fakes delivered in this run.
     sent: u64,
+    path: PathBuf,
     _dir: TempDir,
 }
 
@@ -703,11 +713,8 @@ impl Rig {
             fake.on("eth_getLogs", move |params| lock(&logs).logs(params));
         }
         let dir = TempDir::new().unwrap();
-        let store = Arc::new(
-            SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared))
-                .await
-                .unwrap(),
-        );
+        let path = dir.path().join("polyzing.db");
+        let store = Arc::new(SqliteStore::open(&path, Arc::clone(&shared)).await.unwrap());
         Self {
             clock,
             model,
@@ -718,8 +725,18 @@ impl Rig {
             interest: watch::Sender::new(Arc::new(interest)),
             run: None,
             sent: 0,
+            path,
             _dir: dir,
         }
+    }
+
+    /// Drops the store, its writer with it, and opens SQLite again from disk, as a new process
+    /// would; the cursor the rig shows is the one SQLite kept.
+    async fn reopen(&mut self) {
+        let shared: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        self.store = Arc::new(SqliteStore::open(&self.path, shared).await.unwrap());
+        let cursor = self.store.chain_cursor().await.unwrap();
+        lock(&self.book).cursor = cursor;
     }
 
     pub(crate) fn model(&self) -> MutexGuard<'_, Model> {
@@ -787,9 +804,11 @@ impl Rig {
             "the chain task did not stop cleanly"
         );
         self.drop_sockets().await;
+        self.reopen().await;
     }
 
-    /// Kills the chain task where it stands, as kill -9 would: nothing more reaches the store.
+    /// Kills the chain task where it stands, as kill -9 would: nothing more reaches the store,
+    /// whose writer goes with it, and the next start reads SQLite from disk.
     pub(crate) async fn kill(&mut self) {
         if let Some(run) = self.run.take() {
             run.task.task.abort();
@@ -797,6 +816,7 @@ impl Rig {
             drop(run.stop);
         }
         self.drop_sockets().await;
+        self.reopen().await;
     }
 
     /// Waits for the chain task to end by itself, such as after its engine stopped.
@@ -805,6 +825,7 @@ impl Rig {
         let ended = tokio::time::timeout(PATIENCE, run.task.task).await;
         assert!(ended.is_ok(), "the chain task did not end");
         self.drop_sockets().await;
+        self.reopen().await;
     }
 
     async fn drop_sockets(&mut self) {

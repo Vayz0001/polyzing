@@ -1,5 +1,9 @@
 //! U31 (milestone 2): restarts and crashes: replay from the cursor, kill -9 during a backfill, a
 //! reorg while down, a long outage, and a wallet added while a sweep is out.
+//!
+//! Every restart opens SQLite again from disk (see the rig's docs); the positions the ledger
+//! restarts from are the rows the finality steps carried, as the durability of non-empty
+//! position rows is U33's gate.
 #![cfg(test)]
 
 use polyzing_core::clock::Clock as _;
