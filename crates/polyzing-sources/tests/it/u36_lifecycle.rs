@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,8 +28,8 @@ use polyzing_core::rules::index::{CompiledSet, RuleMode, Scratch, SetRule};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::rules::policy::PolicySnapshot;
 use polyzing_core::seams::{
-    ChainBlock, CursorKey, EngineStopped, FactSink, FactsItem, GammaOrder, OutcomeHit,
-    SourceCursor, StopTrigger, stop_signal,
+    ChainBlock, ChainFilter, CursorKey, EngineStopped, FactSink, FactsItem, GammaOrder, MarketHit,
+    MarketQuery, MarketSlug, OutcomeHit, SourceCursor, StopTrigger, stop_signal,
 };
 use polyzing_core::severity::Severity;
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
@@ -41,9 +42,10 @@ use polyzing_sources::data_api::tokens::TokenResolver;
 use polyzing_sources::data_api::types::{ParseNotes, parse_resolutions};
 use polyzing_sources::gamma::catalogue::{Catalogue, POLL_EVERY as CATALOGUE_EVERY};
 use polyzing_sources::gamma::client::GammaClient;
-use polyzing_sources::lifecycle::{Lifecycle, LifecycleDeps};
+use polyzing_sources::lifecycle::{Lifecycle, LifecycleDeps, UNTAGGED_HOLD};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
-use polyzing_store::markets::{CatalogueMarket, MarketStore, SourceCursors};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::markets::{CatalogueMarket, MarketStore, SourceCursors, TokenEntry};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
@@ -396,21 +398,25 @@ impl World {
 
     /// A lifecycle with its catalogue and poller, its hint and chain tasks running.
     fn start(&self, watched: &[ConditionId]) -> Running {
-        self.start_with(watched, |lane| Arc::clone(lane) as Arc<dyn FactSink>)
+        self.start_with(
+            watched,
+            Arc::clone(&self.store),
+            |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+            Sinks::Lifecycle,
+        )
     }
 
-    /// [`World::start`], with lifecycle sending on `sink` over the lane.
-    fn start_with(
+    /// [`World::start`] over `store`, with `sinks` sending on `sink` over the lane.
+    fn start_with<S: MarketStore + SourceCursors + 'static>(
         &self,
         watched: &[ConditionId],
+        store: Arc<S>,
         sink: impl FnOnce(&Arc<Lane>) -> Arc<dyn FactSink>,
+        sinks: Sinks,
     ) -> Running {
         let lane = Lane::new(Arc::clone(&self.store));
-        let tokens = TokenResolver::new(
-            self.api(),
-            Arc::clone(&self.store),
-            Arc::clone(&self.shared),
-        );
+        let sink = sink(&lane);
+        let tokens = TokenResolver::new(self.api(), store, Arc::clone(&self.shared));
         let gamma = GammaClient::new(
             self.http(),
             Url::parse(&self.gamma.origin()).unwrap(),
@@ -418,17 +424,21 @@ impl World {
             Arc::clone(&self.shared),
         )
         .unwrap();
+        let catalogue_sink = match sinks {
+            Sinks::Lifecycle => Arc::clone(&lane) as Arc<dyn FactSink>,
+            Sinks::Both => Arc::clone(&sink),
+        };
         let catalogue = Catalogue::new(
             gamma,
             tokens.clone(),
-            Arc::clone(&lane) as Arc<dyn FactSink>,
+            catalogue_sink,
             Arc::clone(&self.shared),
         );
         let (interest, interest_rx) = watch::channel(interest(watched));
         let lifecycle = Lifecycle::new(LifecycleDeps {
             catalogue: catalogue.clone(),
             tokens,
-            facts: sink(&lane),
+            facts: sink,
             clock: Arc::clone(&self.shared),
             interest: interest_rx,
         });
@@ -469,6 +479,122 @@ impl World {
         within_a_while(self.clock.wait_for_sleepers(1)).await;
         self.clock.advance(CATALOGUE_EVERY);
         running.round_ends(rounds).await;
+    }
+}
+
+/// Which components send on a test's own sink.
+#[derive(Clone, Copy, Debug)]
+enum Sinks {
+    /// Lifecycle only; the catalogue sends on the lane.
+    Lifecycle,
+    /// Lifecycle and the catalogue.
+    Both,
+}
+
+/// The store, with `markets` reads that can be held or failed.
+struct GatedStore {
+    store: Arc<SqliteStore>,
+    /// The condition whose next lone `markets` read is held after it reads, until opened.
+    hold: Mutex<Option<ConditionId>>,
+    reached: Notify,
+    opened: Semaphore,
+    failing: AtomicBool,
+    reads: AtomicUsize,
+}
+
+#[cfg(test)]
+impl GatedStore {
+    fn new(store: &Arc<SqliteStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store: Arc::clone(store),
+            hold: Mutex::new(None),
+            reached: Notify::new(),
+            opened: Semaphore::new(0),
+            failing: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn hold_next(&self, n: u8) {
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(condition(n));
+    }
+
+    fn open(&self) {
+        self.opened.add_permits(1);
+    }
+
+    fn fail(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl MarketStore for GatedStore {
+    async fn upsert_markets(
+        &self,
+        markets: Vec<CatalogueMarket>,
+        now: UtcMillis,
+    ) -> StoreResult<()> {
+        MarketStore::upsert_markets(self.store.as_ref(), markets, now).await
+    }
+
+    async fn markets(&self, conditions: &[ConditionId]) -> StoreResult<Vec<CatalogueMarket>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.failing.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+            return Err(StoreError::TimedOut);
+        }
+        let read = MarketStore::markets(self.store.as_ref(), conditions).await;
+        let held = {
+            let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = hold.is_some_and(|held| conditions == [held]);
+            if held {
+                *hold = None;
+            }
+            held
+        };
+        if held {
+            self.reached.notify_one();
+            let _opened = self.opened.acquire().await;
+        }
+        read
+    }
+
+    async fn put_tokens(&self, entries: Vec<TokenEntry>) -> StoreResult<()> {
+        MarketStore::put_tokens(self.store.as_ref(), entries).await
+    }
+
+    async fn tokens(&self, tokens: &[TokenId]) -> StoreResult<Vec<TokenEntry>> {
+        MarketStore::tokens(self.store.as_ref(), tokens).await
+    }
+
+    async fn search_markets(
+        &self,
+        query: &MarketQuery,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<MarketHit>> {
+        MarketStore::search_markets(self.store.as_ref(), query, limit).await
+    }
+
+    async fn market_by_slug(&self, slug: &MarketSlug) -> StoreResult<Option<MarketHit>> {
+        MarketStore::market_by_slug(self.store.as_ref(), slug).await
+    }
+}
+
+impl SourceCursors for GatedStore {
+    async fn source_cursors(&self, keys: &[CursorKey]) -> StoreResult<Vec<SourceCursor>> {
+        SourceCursors::source_cursors(self.store.as_ref(), keys).await
+    }
+
+    async fn set_coverage(&self, coverage: Vec<(ChainFilter, BlockNumber)>) -> StoreResult<()> {
+        SourceCursors::set_coverage(self.store.as_ref(), coverage).await
+    }
+
+    async fn delete_source_cursors(&self, keys: Vec<CursorKey>) -> StoreResult<u64> {
+        SourceCursors::delete_source_cursors(self.store.as_ref(), keys).await
     }
 }
 
@@ -919,10 +1045,11 @@ async fn the_poller_asks_every_30_s_of_the_clock() {
     running.stop().await;
 }
 
-/// A facts sink over a lane that holds the first resolution stage cursor sent until it is
-/// opened, as a slow engine would.
+/// A facts sink over a lane that holds the first item `holds` picks until it is opened, as a
+/// slow engine would.
 struct HeldLane {
     lane: Arc<Lane>,
+    holds: fn(&FactsItem) -> bool,
     held: AtomicBool,
     reached: Notify,
     opened: Semaphore,
@@ -930,9 +1057,20 @@ struct HeldLane {
 
 #[cfg(test)]
 impl HeldLane {
+    /// Holding the first resolution stage cursor.
     fn new(lane: &Arc<Lane>) -> Arc<Self> {
+        Self::holding(lane, |item| {
+            matches!(
+                item,
+                FactsItem::Cursor(SourceCursor::ResolutionStage { .. })
+            )
+        })
+    }
+
+    fn holding(lane: &Arc<Lane>, holds: fn(&FactsItem) -> bool) -> Arc<Self> {
         Arc::new(Self {
             lane: Arc::clone(lane),
+            holds,
             held: AtomicBool::new(false),
             reached: Notify::new(),
             opened: Semaphore::new(0),
@@ -947,11 +1085,7 @@ impl HeldLane {
 impl FactSink for HeldLane {
     fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
         Box::pin(async move {
-            let stage = matches!(
-                item,
-                FactsItem::Cursor(SourceCursor::ResolutionStage { .. })
-            );
-            if stage && !self.held.swap(true, Ordering::SeqCst) {
+            if (self.holds)(&item) && !self.held.swap(true, Ordering::SeqCst) {
                 self.reached.notify_one();
                 let _opened = self.opened.acquire().await.map_err(|_| EngineStopped)?;
             }
@@ -1309,11 +1443,16 @@ async fn a_proposal_held_before_its_cursor_never_lands_after_a_later_resolution(
     world.catalogue(&[1]).await;
     world.resolutions_serve(Arc::new(Mutex::new(vec![resolution(1, "proposed")])));
     let mut held = None;
-    let running = world.start_with(&[condition(1)], |lane| {
-        let sink = HeldLane::new(lane);
-        held = Some(Arc::clone(&sink));
-        sink
-    });
+    let running = world.start_with(
+        &[condition(1)],
+        Arc::clone(&world.store),
+        |lane| {
+            let sink = HeldLane::new(lane);
+            held = Some(Arc::clone(&sink));
+            sink
+        },
+        Sinks::Lifecycle,
+    );
     let held = held.unwrap();
     let poller = running.poller.clone();
     let poll = tokio::spawn(async move { poller.poll().await });
@@ -1402,5 +1541,198 @@ async fn markets_stored_before_a_crash_that_beat_their_watermark_are_reported_af
         [listed(4), stage(6, MarketStageKind::Closed, 0)]
     );
     catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_hint_whose_lookup_misses_while_gamma_stores_the_market_is_still_listed() {
+    let world = World::new().await;
+    // Synced, but `createdAt` was never read: its first read is a baseline.
+    world
+        .commit_cursor(SourceCursor::GammaWatermark {
+            order: GammaOrder::UpdatedAt,
+            newest: at(0),
+        })
+        .await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(7, at(12))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let gated = GatedStore::new(&world.store);
+    gated.hold_next(7);
+    let running = world.start_with(
+        &[],
+        Arc::clone(&gated),
+        |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+        Sinks::Lifecycle,
+    );
+    running.hints.send(hint(7)).unwrap();
+    // The hint's lookup has read "missing" and is held there.
+    within_a_while(gated.reached.notified()).await;
+
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    // Gamma stores the market and hands it to the listener meanwhile, or waits for the hint.
+    let _round = tokio::time::timeout(Duration::from_secs(2), running.round_ends(0)).await;
+    gated.open();
+    running.round_ends(0).await;
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    assert_eq!(running.fact_keys(), [listed(7)]);
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_hint_repeated_after_a_restart_does_not_list_a_stored_market_again() {
+    let mut world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(8, at(3))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    world.first_round(&running).await.stop().await;
+    assert_eq!(running.fact_keys(), [listed(8)]);
+    running.stop().await;
+
+    world.restart().await;
+    world.clock.advance(Duration::from_secs(2 * 3_600 + 60));
+    world.catalogue(&[9]).await;
+    let running = world.start(&[]);
+    // The socket sends the market's hint again on reconnect.
+    running.hints.send(hint(8)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    assert_eq!(
+        running.fact_keys(),
+        [],
+        "Gamma's createdAt read already covered it"
+    );
+
+    // A stored market hinted after the watermark is news.
+    let mut newer = hint(9);
+    if let MarketHint::Listed { at: hinted, .. } = &mut newer {
+        *hinted = at(20);
+    }
+    running.hints.send(newer).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
+    assert_eq!(running.fact_keys(), [listed(9)]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_failing_catalogue_lookup_backs_off_and_still_ends_the_hold() {
+    let world = World::new().await;
+    world.resolutions_serve(Arc::new(Mutex::new(vec![json!({
+        "condition_id": condition(3).to_string(),
+        "status": "resolved",
+        "payouts": ["1", "0"],
+    })])));
+    let gated = GatedStore::new(&world.store);
+    gated.fail(true);
+    let running = world.start_with(
+        &[condition(3)],
+        Arc::clone(&gated),
+        |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+        Sinks::Lifecycle,
+    );
+    // The poller's first lookup fails while lifecycle's own task is idle.
+    assert!(running.poller.poll().await.is_err());
+    let armed =
+        tokio::time::timeout(Duration::from_secs(5), world.clock.wait_for_sleepers(1)).await;
+    assert!(
+        armed.is_ok(),
+        "the hold's timer runs although the lookup failed"
+    );
+
+    let reads = gated.reads();
+    world.clock.advance(UNTAGGED_HOLD);
+    for _ in 0..500 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        gated.reads() <= reads + 1,
+        "one try at the hold's end, then a wait: {} reads",
+        gated.reads() - reads
+    );
+    assert_eq!(running.fact_keys(), []);
+
+    gated.fail(false);
+    world.clock.advance(UNTAGGED_HOLD);
+    eventually(|| async { !running.lane.stage_cursors().is_empty() }).await;
+    assert_eq!(
+        running.fact_keys(),
+        [stage(3, MarketStageKind::Resolved, 0)]
+    );
+    assert_eq!(running.lifecycle.stats().untagged, 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_stage_cancelled_on_a_held_lane_is_sent_by_the_next_observation() {
+    let world = World::new().await;
+    world.catalogue(&[1]).await;
+    world.resolutions_serve(Arc::new(Mutex::new(vec![resolution(1, "proposed")])));
+    let mut held = None;
+    let running = world.start_with(
+        &[condition(1)],
+        Arc::clone(&world.store),
+        |lane| {
+            let sink = HeldLane::new(lane);
+            held = Some(Arc::clone(&sink));
+            sink
+        },
+        Sinks::Lifecycle,
+    );
+    let held = held.unwrap();
+    let poller = running.poller.clone();
+    let poll = tokio::spawn(async move { poller.poll().await });
+    within_a_while(held.reached.notified()).await;
+    poll.abort();
+    assert!(within_a_while(poll).await.unwrap_err().is_cancelled());
+    held.open();
+
+    running.poller.poll().await.unwrap();
+    let proposed = stage_cursor(1, MarketStageKind::ResolutionProposed, 0);
+    assert_eq!(running.lane.stage_cursors(), [proposed]);
+    assert_eq!(world.stored_stage(1).await, [proposed]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_listing_cancelled_with_its_catalogue_run_is_sent_by_the_next_run() {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(4, at(8))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let mut held = None;
+    let running = world.start_with(
+        &[],
+        Arc::clone(&world.store),
+        |lane| {
+            let sink = HeldLane::holding(lane, |item| {
+                matches!(item, FactsItem::Fact(fact) if matches!(fact.kind, EventKind::MarketListed(_)))
+            });
+            held = Some(Arc::clone(&sink));
+            sink
+        },
+        Sinks::Both,
+    );
+    let held = held.unwrap();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(held.reached.notified()).await;
+    // Demand ends: the catalogue stops with the listing on a full lane.
+    CatalogueRun { stop, task }.stop().await;
+    held.open();
+
+    world.first_round(&running).await.stop().await;
+    assert_eq!(running.fact_keys(), [listed(4)]);
     running.stop().await;
 }

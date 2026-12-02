@@ -12,8 +12,10 @@
 //! from, or one no read had stored before. A market in the overlap, at or before that watermark
 //! and stored already, was found by an earlier read, before a restart too, and is not listed
 //! again; a baseline market is stored by the baseline. A market that an `updatedAt` read of the
-//! same run stored first still counts as new. Listed conditions and waiting hints are remembered
-//! for [`LISTING_MEMORY`].
+//! same run stored first still counts as new. A hint for a market the store holds follows the
+//! same rule, by its time against the `createdAt` watermark, so a hint the socket repeats after a
+//! restart lists nothing. A listing or closure is recorded only once sent. Listed conditions and
+//! waiting hints are remembered for [`LISTING_MEMORY`].
 //!
 //! **Closures** come from Gamma's `closedTime` read, keyed `mkt:<condition>:closed:0`, by the
 //! same rule: closed after the read's starting watermark, or stored open or not at all before.
@@ -37,8 +39,8 @@
 //! `lifecycle_untagged_total`. Nothing is emitted while no rule needs lifecycle events
 //! (A §3.12).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +77,9 @@ pub const LISTING_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 /// without tags: about one catalogue cycle and its retry.
 pub const UNTAGGED_HOLD: Duration = Duration::from_secs(60);
 
+/// How long the catalogue lookup of due stages waits after it failed: one catalogue cycle.
+const LOOKUP_RETRY: Duration = Duration::from_secs(10);
+
 /// The most conditions whose last stage is kept in memory; past it the memory starts again from
 /// the store, which holds every stage emitted.
 const STAGE_MEMORY: usize = 100_000;
@@ -89,7 +94,8 @@ pub struct LifecycleDeps {
     pub catalogue: Catalogue,
     /// The token resolver, pre-warmed from new-market hints.
     pub tokens: TokenResolver,
-    /// The facts lane.
+    /// The facts lane: the one the catalogue sends on, so the listings and closures lifecycle
+    /// sends while the catalogue hands it a read go before that read's watermark.
     pub facts: Arc<dyn FactSink>,
     /// The clock.
     pub clock: Arc<dyn Clock>,
@@ -203,6 +209,19 @@ impl Listings {
         self.closing.retain(|_, at| *at >= floor);
     }
 
+    /// Records `reported` as sent at `now`.
+    fn record(&mut self, reported: Reported, now: UtcMillis) {
+        match reported {
+            Reported::Listed(condition) => {
+                self.claim(condition, now);
+                self.entered.remove(&condition);
+            }
+            Reported::Closed(condition) => {
+                self.closing.remove(&condition);
+            }
+        }
+    }
+
     /// Takes `condition` as listed now, unless it already is: returns the time of its waiting
     /// hint, if any, or `None` when it was listed already.
     fn claim(&mut self, condition: ConditionId, now: UtcMillis) -> Option<Option<UtcMillis>> {
@@ -216,12 +235,21 @@ impl Listings {
     }
 }
 
+/// A listing or closure, recorded in [`Listings`] only once it is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reported {
+    Listed(ConditionId),
+    Closed(ConditionId),
+}
+
 /// The last stage of conditions and the stages waiting for the catalogue.
 #[derive(Debug, Default)]
 struct Stages {
     last: HashMap<ConditionId, Remembered>,
     /// Stages of markets the catalogue did not hold, by condition, in the order seen.
     pending: HashMap<ConditionId, Pending>,
+    /// When to try again after the catalogue lookup of due stages failed.
+    retry_at: Option<UtcMillis>,
 }
 
 /// A condition's last stage, once read from the store: `None` when none was emitted.
@@ -243,11 +271,11 @@ impl Remembered {
 #[derive(Debug)]
 struct Pending {
     since: UtcMillis,
-    seen: Vec<Seen>,
+    seen: VecDeque<Seen>,
 }
 
 /// A stage as a source observed it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Seen {
     observed: Observed,
     source: SourceRef,
@@ -291,17 +319,12 @@ impl CatalogueListener for Listener {
         markets: &'a [ReadMarket],
     ) -> BoxFuture<'a, Vec<FactsItem>> {
         Box::pin(async move {
-            let Some(inner) = self.0.upgrade() else {
-                return Vec::new();
-            };
-            let conditions: Vec<ConditionId> = markets
-                .iter()
-                .map(|read| read.market.condition_id)
-                .collect();
-            if stopped(inner.release(&conditions).await) {
-                return Vec::new();
+            if let Some(inner) = self.0.upgrade() {
+                // A failure is logged; the catalogue finds out about a stopped engine itself.
+                let _stopped = stopped(inner.report(read, markets).await);
             }
-            inner.catalogued(read, markets)
+            // Lifecycle sends its facts itself (see `Inner::report`).
+            Vec::new()
         })
     }
 }
@@ -538,13 +561,14 @@ fn stage_items(
 
 /// What an incremental read of `order` from watermark `mark` reports of `row`: a listing
 /// from `createdAt`, a closure from `closedTime`, each only when new (see the module docs).
+/// Nothing is recorded as reported until it is sent.
 fn news(
     listings: &mut Listings,
     order: GammaOrder,
     mark: UtcMillis,
     row: &ReadMarket,
     now: UtcMillis,
-) -> Option<FactsItem> {
+) -> Option<(FactsItem, Reported)> {
     let market = &row.market;
     let condition = market.condition_id;
     if row.stored == Stored::Absent {
@@ -556,18 +580,20 @@ fn news(
     match order {
         GammaOrder::CreatedAt => {
             let created_at = row.created_at?;
-            let entered = listings.entered.remove(&condition).is_some();
-            if !(entered || created_at > mark) {
-                return None;
-            }
-            listings.claim(condition, now)?;
-            Some(listing(market, SourceRef::Gamma, created_at, now))
+            let entered = listings.entered.contains_key(&condition);
+            let new = (entered || created_at > mark) && !listings.listed.contains_key(&condition);
+            new.then(|| {
+                (
+                    listing(market, SourceRef::Gamma, created_at, now),
+                    Reported::Listed(condition),
+                )
+            })
         }
         GammaOrder::ClosedTime => {
             let closed_at = row.closed_time?;
-            let closing = listings.closing.remove(&condition).is_some();
+            let closing = listings.closing.contains_key(&condition);
             (market.closed && (closing || closed_at > mark))
-                .then(|| closure(market, closed_at, now))
+                .then(|| (closure(market, closed_at, now), Reported::Closed(condition)))
         }
         GammaOrder::UpdatedAt => None,
     }
@@ -648,19 +674,16 @@ impl Inner {
     /// Waits until a pending stage has waited [`UNTAGGED_HOLD`]. Cancel-safe: it only waits.
     async fn until_due(&self) {
         loop {
-            let oldest = self
-                .stages
-                .lock()
-                .await
-                .pending
-                .values()
-                .map(|pending| pending.since)
-                .min();
+            let (oldest, retry_at) = {
+                let stages = self.stages.lock().await;
+                let oldest = stages.pending.values().map(|pending| pending.since).min();
+                (oldest, stages.retry_at)
+            };
             match oldest {
                 Some(since) => {
-                    self.clock
-                        .sleep_until(since.saturating_add(UNTAGGED_HOLD))
-                        .await;
+                    let due = since.saturating_add(UNTAGGED_HOLD);
+                    let deadline = retry_at.map_or(due, |retry_at| retry_at.max(due));
+                    self.clock.sleep_until(deadline).await;
                     return;
                 }
                 None => self.waiting.notified().await,
@@ -668,7 +691,8 @@ impl Inner {
         }
     }
 
-    /// Emits the pending stages that have waited [`UNTAGGED_HOLD`].
+    /// Emits the pending stages that have waited [`UNTAGGED_HOLD`]; after a failure, the next
+    /// try waits [`LOOKUP_RETRY`].
     async fn settle_due(&self) -> Result<(), LifecycleError> {
         let mut stages = self.stages.lock().await;
         let now = self.clock.now();
@@ -678,7 +702,9 @@ impl Inner {
             .filter(|(_, pending)| pending.since.saturating_add(UNTAGGED_HOLD) <= now)
             .map(|(condition, _)| *condition)
             .collect();
-        self.settle(&mut stages, &due, now).await
+        let settled = self.settle(&mut stages, &due, now).await;
+        stages.retry_at = settled.is_err().then(|| now.saturating_add(LOOKUP_RETRY));
+        settled
     }
 
     async fn hint(&self, hint: MarketHint) -> Result<(), LifecycleError> {
@@ -687,8 +713,9 @@ impl Inner {
         step
     }
 
-    /// Lists the market of a `Listed` hint when the catalogue holds it, or keeps the hint until
-    /// Gamma shows the market. `Resolved` hints add nothing to the chain and `/v2/resolutions`.
+    /// Lists the market of a `Listed` hint when the catalogue holds it and it is news, or keeps
+    /// the hint until Gamma shows the market. `Resolved` hints add nothing to the chain and
+    /// `/v2/resolutions`.
     async fn listed_hint(&self, hint: &MarketHint) -> Result<(), LifecycleError> {
         let MarketHint::Listed {
             condition_id, at, ..
@@ -697,63 +724,125 @@ impl Inner {
             return Ok(());
         };
         self.tokens.prewarm(hint);
-        if !self.wanted() || self.listings().listed.contains_key(condition_id) {
+        if !self.wanted() {
             return Ok(());
         }
-        let markets = self.catalogue.markets(&[*condition_id]).await;
+        // The catalogue's listener takes this lock too, so a hint either waits before a read
+        // stores its market, and that read lists it, or finds the stored market here.
+        let _reads = self.stages.lock().await;
+        if self.listings().listed.contains_key(condition_id) {
+            return Ok(());
+        }
+        let found = self.catalogue.markets(&[*condition_id]).await;
         let now = self.clock.now();
-        let market = match markets {
+        let market = match found {
             Ok(markets) => markets.into_iter().next(),
             Err(error) => {
-                // Kept waiting: Gamma lists it later.
-                self.listings().waiting.insert(*condition_id, (*at, now));
+                self.wait_for_gamma(*condition_id, *at, now);
                 return Err(error.into());
             }
         };
-        let item = {
-            let mut listings = self.listings();
-            listings.forget_before(now.saturating_sub(LISTING_MEMORY));
-            match market {
-                Some(market) => listings
-                    .claim(*condition_id, now)
-                    .map(|_| listing(&market, SourceRef::Clob, *at, now)),
-                None => {
-                    listings.waiting.insert(*condition_id, (*at, now));
-                    None
-                }
-            }
+        let Some(market) = market else {
+            self.wait_for_gamma(*condition_id, *at, now);
+            return Ok(());
         };
-        match item {
-            Some(item) => Ok(self.facts.send(item).await?),
-            None => Ok(()),
+        if !self.hinted_news(*condition_id, *at).await? {
+            return Ok(());
         }
+        self.facts
+            .send(listing(&market, SourceRef::Clob, *at, now))
+            .await?;
+        self.listings().record(Reported::Listed(*condition_id), now);
+        Ok(())
     }
 
-    /// The facts of markets a catalogue read found: listings for waiting hints from any read,
-    /// and from incremental reads the new listings of `createdAt` and closures of
-    /// `closedTime`.
-    fn catalogued(&self, read: CatalogueRead, markets: &[ReadMarket]) -> Vec<FactsItem> {
+    /// Keeps a hint at `at` for a market the catalogue does not hold until Gamma shows it.
+    fn wait_for_gamma(&self, condition: ConditionId, at: UtcMillis, now: UtcMillis) {
+        let mut listings = self.listings();
+        listings.forget_before(now.saturating_sub(LISTING_MEMORY));
+        listings.waiting.insert(condition, (at, now));
+    }
+
+    /// Whether a hint at `at` for a market the store holds is news, by the rule Gamma's reads
+    /// follow: an incremental read of this run stored it first, or it is newer than the
+    /// `createdAt` watermark, which no read has set yet on a first start. A hint the socket
+    /// sends again after a restart is neither.
+    async fn hinted_news(&self, condition: ConditionId, at: UtcMillis) -> Result<bool, StoreError> {
+        if self.listings().entered.contains_key(&condition) {
+            return Ok(true);
+        }
+        let key = [CursorKey::GammaWatermark(GammaOrder::CreatedAt)];
+        let mark =
+            self.store
+                .source_cursors(&key)
+                .await?
+                .into_iter()
+                .find_map(|cursor| match cursor {
+                    SourceCursor::GammaWatermark { newest, .. } => Some(newest),
+                    _ => None,
+                });
+        Ok(mark.is_none_or(|mark| at > mark))
+    }
+
+    /// The listings and closures of markets a catalogue read found: a waiting hint's market from
+    /// any read, and from incremental reads the new listings of `createdAt` and closures of
+    /// `closedTime`. None is recorded as reported yet.
+    fn catalogued(
+        &self,
+        read: CatalogueRead,
+        markets: &[ReadMarket],
+    ) -> Vec<(FactsItem, Reported)> {
         if markets.is_empty() || !self.wanted() {
             return Vec::new();
         }
         let now = self.clock.now();
         let mut listings = self.listings();
         listings.forget_before(now.saturating_sub(LISTING_MEMORY));
+        let mut listed_here = HashSet::new();
         let mut items = Vec::new();
         for row in markets {
             let condition = row.market.condition_id;
-            if listings.waiting.contains_key(&condition)
-                && let Some(Some(hinted_at)) = listings.claim(condition, now)
+            if let Some((hinted_at, _)) = listings.waiting.get(&condition).copied()
+                && !listings.listed.contains_key(&condition)
+                && listed_here.insert(condition)
             {
-                items.push(listing(&row.market, SourceRef::Clob, hinted_at, now));
+                let item = listing(&row.market, SourceRef::Clob, hinted_at, now);
+                items.push((item, Reported::Listed(condition)));
             }
             if let CatalogueRead::Since { order, mark } = read
-                && let Some(item) = news(&mut listings, order, mark, row, now)
+                && let Some((item, reported)) = news(&mut listings, order, mark, row, now)
+                && (reported != Reported::Listed(condition) || listed_here.insert(condition))
             {
-                items.push(item);
+                items.push((item, reported));
             }
         }
         items
+    }
+
+    /// Handles a catalogue read: emits the pending stages of its markets, now catalogued, then
+    /// sends its listings and closures, recording each once sent. Lifecycle sends them on the
+    /// catalogue's lane rather than handing them back, because the catalogue's run is cancelled
+    /// when demand for it ends: what was not sent then comes again with the next run's overlap.
+    async fn report(
+        &self,
+        read: CatalogueRead,
+        markets: &[ReadMarket],
+    ) -> Result<(), LifecycleError> {
+        let mut stages = self.stages.lock().await;
+        let conditions: Vec<ConditionId> = markets
+            .iter()
+            .map(|read| read.market.condition_id)
+            .collect();
+        let now = self.clock.now();
+        // A failed release keeps its stages pending; this read's own facts still go out.
+        if stopped(self.settle(&mut stages, &conditions, now).await) {
+            return Err(EngineStopped.into());
+        }
+        for (item, reported) in self.catalogued(read, markets) {
+            self.facts.send(item).await?;
+            self.listings().record(reported, now);
+        }
+        Ok(())
     }
 
     async fn chain_resolution(&self, resolution: ChainResolution) -> Result<(), LifecycleError> {
@@ -839,29 +928,18 @@ impl Inner {
                 .entry(seen.condition)
                 .or_insert_with(|| Pending {
                     since: now,
-                    seen: Vec::new(),
+                    seen: VecDeque::new(),
                 })
                 .seen
-                .push(Seen {
+                .push_back(Seen {
                     observed: seen,
                     source: source.clone(),
                     finality,
                 });
+            // Before the lookup, so the hold's timer runs even when the lookup fails.
+            self.waiting.notify_one();
         }
         self.settle(&mut stages, &conditions, now).await
-    }
-
-    /// Emits the pending stages among `conditions` once the catalogue holds their market.
-    async fn release(&self, conditions: &[ConditionId]) -> Result<(), LifecycleError> {
-        let mut stages = self.stages.lock().await;
-        if !conditions
-            .iter()
-            .any(|condition| stages.pending.contains_key(condition))
-        {
-            return Ok(());
-        }
-        let now = self.clock.now();
-        self.settle(&mut stages, conditions, now).await
     }
 
     /// Emits the pending stages of `conditions` whose market the catalogue holds or that have
@@ -884,7 +962,6 @@ impl Inner {
             return Ok(());
         }
         let markets = self.catalogue.markets(&pending).await?;
-        let mut items = Vec::new();
         for condition in pending {
             let market = markets
                 .iter()
@@ -896,30 +973,38 @@ impl Inner {
             if market.is_none() && held {
                 continue;
             }
-            let Some(waiting) = stages.pending.remove(&condition) else {
-                continue;
-            };
+            // Each stage is marked emitted, and taken off the queue, only once its fact and
+            // cursor are sent: if this is cancelled meanwhile (the catalogue's run ends with
+            // demand), the stage stays pending and goes out with the next release. A fact sent
+            // without its cursor goes again, and seen facts drop the repeat.
+            while let Some(seen) = stages
+                .pending
+                .get(&condition)
+                .and_then(|waiting| waiting.seen.front())
+                .cloned()
+            {
+                let last = stages.last.get(&condition).and_then(|last| last.reached);
+                if let Some(reached) = next_stage(last, seen.observed.stage) {
+                    for item in stage_items(seen, reached, market, now) {
+                        self.facts.send(item).await?;
+                    }
+                    stages.last.insert(
+                        condition,
+                        Remembered {
+                            reached: Some(reached),
+                            emitted: Some(now),
+                        },
+                    );
+                }
+                if let Some(waiting) = stages.pending.get_mut(&condition) {
+                    waiting.seen.pop_front();
+                }
+            }
+            stages.pending.remove(&condition);
             if market.is_none() {
                 self.untagged.fetch_add(1, Ordering::Relaxed);
                 metrics::counter!("lifecycle_untagged_total").increment(1);
             }
-            let last = stages.last.entry(condition).or_insert(Remembered::NONE);
-            for seen in waiting.seen {
-                let Some(reached) = next_stage(last.reached, seen.observed.stage) else {
-                    continue;
-                };
-                *last = Remembered {
-                    reached: Some(reached),
-                    emitted: Some(now),
-                };
-                items.extend(stage_items(seen, reached, market, now));
-            }
-        }
-        if !stages.pending.is_empty() {
-            self.waiting.notify_one();
-        }
-        for item in items {
-            self.facts.send(item).await?;
         }
         Ok(())
     }
@@ -1022,7 +1107,7 @@ mod tests {
             condition(5),
             Pending {
                 since: floor,
-                seen: Vec::new(),
+                seen: VecDeque::new(),
             },
         );
         stages.evict(&[condition(1)], 1, floor, 6);
@@ -1065,7 +1150,7 @@ mod tests {
             condition,
             Pending {
                 since: UtcMillis::from_millis(0),
-                seen: vec![seen(ResolutionDisputed), seen(ResolutionDisputed)],
+                seen: VecDeque::from([seen(ResolutionDisputed), seen(ResolutionDisputed)]),
             },
         );
         assert_eq!(stages.latest(condition), Some((ResolutionDisputed, 0)));
@@ -1074,10 +1159,10 @@ mod tests {
             .entry(condition)
             .or_insert_with(|| Pending {
                 since: UtcMillis::from_millis(0),
-                seen: Vec::new(),
+                seen: VecDeque::new(),
             })
             .seen
-            .push(seen(ResolutionProposed));
+            .push_back(seen(ResolutionProposed));
         assert_eq!(stages.latest(condition), Some((ResolutionProposed, 1)));
     }
 
