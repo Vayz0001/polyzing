@@ -725,6 +725,42 @@ fn a_size_only_change_at_a_desynced_best_keeps_its_clear_timer() {
 }
 
 #[test]
+fn a_rule_registered_while_its_side_is_unknown_waits() {
+    let mut shard = Shard::new(tick(10));
+    shard.register(rule(1), bid_move(MoveDirection::Down, 50, 10));
+    ladder(&mut shard);
+    assert!(
+        shard
+            .bids(5, &[(500, 0), (470, 0), (440, 0), (380, 0)])
+            .is_empty()
+    );
+    shard.register(rule(2), bid_move(MoveDirection::Down, 50, 10));
+    // The bids come back 0.10 under the window's high: the armed rule fires, the new one waits.
+    assert_eq!(
+        summary(&shard.bids(7, &[(400, 100)])),
+        [(rule(1), Edge::Crossed, 1)]
+    );
+}
+
+#[test]
+fn a_depth_rule_registered_after_a_tick_change_arms_by_the_new_tick() {
+    let mut shard = Shard::new(tick(10));
+    shard.register(rule(1), bid_wall(100));
+    wall_book(&mut shard);
+    shard.book.tick_size_change(tick(1), at(1));
+    assert!(shard.observe(1).is_empty());
+    // The best bid moves 0.002: two ticks now, so Unknown, though within the old 0.01 tick.
+    assert!(shard.bids(2, &[(502, 10)]).is_empty());
+    shard.register(rule(2), bid_wall(100));
+    // Once the old best leaves the window the reading is known again, and already crossed: only
+    // the rule armed before the move fires.
+    assert_eq!(
+        summary(&shard.bids(13, &[(490, 1_300)])),
+        [(rule(1), Edge::Crossed, 1)]
+    );
+}
+
+#[test]
 fn incident_numbers_increase_per_open() {
     let mut shard = Shard::new(tick(10));
     let falls = rule(1);
