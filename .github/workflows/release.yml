@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - '**'
+      - 'v*'
 
 permissions:
   contents: read
@@ -60,6 +60,7 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
+      # The Ubuntu 24.04 builds require glibc 2.39+.
       - name: Build the release binary
         run: cargo build --release --locked -p polyzing --bin polyzing
       - name: Package the binary
@@ -90,6 +91,7 @@ jobs:
       - name: Generate release checksums
         working-directory: dist
         run: sha256sum polyzing-linux-{aarch64,x86_64}.tar.gz > SHA256SUMS
+      # Attestation requires a public repo (planned by U44) or GitHub Enterprise Cloud.
       - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
           subject-checksums: dist/SHA256SUMS
@@ -98,5 +100,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          timeout 120s gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- \
-            "$GITHUB_REF_NAME" SHA256SUMS polyzing-linux-{aarch64,x86_64}.tar.gz
+          release_flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+
+          refs=$(GIT_TERMINAL_PROMPT=0 timeout 30s git \
+            -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            "$GITHUB_REF" "$GITHUB_REF^{}")
+          tag_sha=$(awk -v ref="$GITHUB_REF" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : direct) }
+          ' <<< "$refs")
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "Remote tag $GITHUB_REF no longer points to $GITHUB_SHA; refusing to publish." >&2
+            exit 1
+          fi
+          timeout 120s gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "${release_flags[@]}" -- "$GITHUB_REF_NAME" SHA256SUMS polyzing-linux-{aarch64,x86_64}.tar.gz
