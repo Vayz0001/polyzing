@@ -12,9 +12,9 @@
 //! when the deadline passes while received frames still wait in the reader's buffer, the shard
 //! reads on, and gives up once the buffer is drained, or a frame received after the deadline is
 //! read, without a `PONG` received in time. A burst of frames therefore never trips it, and a
-//! silent socket does, however much other traffic it carries. A `PING`'s window opens when the
-//! writer starts writing it, so messages queued ahead of it never shorten it, and a `PONG`
-//! received earlier answers an earlier `PING`. A close (1006, 1013 or any other),
+//! silent socket does, however much other traffic it carries. A `PING`'s window opens when its
+//! write completes, so a slow write never shortens it, and a `PONG` received earlier answers an
+//! earlier `PING`. A close (1006, 1013 or any other),
 //! a read error, a failed send and a lost frame ([`ReaderEvent::Overflow`]) all end the socket;
 //! the shard reconnects after a full-jitter backoff, and every book starts a new epoch, which
 //! clears its windows (A §3.6, §3.11).
@@ -478,6 +478,9 @@ struct Watchdog {
     probes: VecDeque<Probe>,
     /// The oldest probe's deadline passed while frames received before it waited to be read.
     draining: bool,
+    /// When the latest `PONG` no open probe took was received: the shard can read a `PONG`
+    /// before the writer's report that its `PING` was written.
+    unmatched: Option<UtcMillis>,
 }
 
 /// One `PING`: when it was sent and by when its `PONG` must be received.
@@ -496,7 +499,8 @@ enum Pong {
     ReadLate,
     /// Received after its deadline: it does not count.
     Late,
-    /// No `PING` waiting when it was received: it answers one already settled.
+    /// No `PING` known to be waiting when it was received: it answers one already settled, or
+    /// one whose write is reported later ([`Watchdog::sent`]).
     Unasked,
 }
 
@@ -506,6 +510,7 @@ impl Watchdog {
             next_ping: now.saturating_add(PING_EVERY),
             probes: VecDeque::new(),
             draining: false,
+            unmatched: None,
         }
     }
 
@@ -527,12 +532,17 @@ impl Watchdog {
         true
     }
 
-    /// A `PING` was written at `at`: its `PONG` must be received within [`PONG_WITHIN`].
-    fn sent(&mut self, at: UtcMillis) {
+    /// A `PING` finished its write at `at`: its `PONG` must be received within [`PONG_WITHIN`].
+    /// A `PONG` already read but received since then answers it at once.
+    fn sent(&mut self, at: UtcMillis) -> Option<Pong> {
+        if self.unmatched.take().is_some_and(|received| received >= at) {
+            return Some(Pong::Timely);
+        }
         self.probes.push_back(Probe {
             sent: at,
             due: at.saturating_add(PONG_WITHIN),
         });
+        None
     }
 
     /// Looks at the oldest deadline at `now`, with `waiting` received frames not read yet; says
@@ -542,6 +552,7 @@ impl Watchdog {
         if self.draining || !self.probes.front().is_some_and(|probe| now >= probe.due) {
             return false;
         }
+        self.unmatched = None;
         if waiting == 0 {
             return true;
         }
@@ -552,9 +563,11 @@ impl Watchdog {
     /// Takes a `PONG` the reader received at `received_at`.
     fn pong(&mut self, received_at: UtcMillis) -> Pong {
         let Some(probe) = self.probes.front() else {
+            self.unmatched = Some(received_at);
             return Pong::Unasked;
         };
         if received_at < probe.sent {
+            self.unmatched = Some(received_at);
             return Pong::Unasked;
         }
         if received_at > probe.due {
@@ -808,8 +821,12 @@ impl Shard {
                     None => return Ended::Stopped,
                 },
                 _ = writer.join_next() => return Ended::Broken,
-                // Ahead of the reader: a PING's window is open before its PONG can be read.
-                Some(at) = pinged.recv() => watchdog.sent(at),
+                // Ahead of the reader, though a PONG can still be read first: the watchdog keeps it.
+                Some(at) = pinged.recv() => {
+                    if let Some(pong) = watchdog.sent(at) {
+                        self.on_pong(pong, breaks);
+                    }
+                }
                 ready = self.deps.edges.ready(), if self.edges.has_kept() => self.on_ready(ready),
                 Some(done) = self.rest.join_next(), if !self.rest.is_empty() => self.on_rest(done),
                 event = reader.recv() => match event {
@@ -1114,13 +1131,14 @@ impl Shard {
 enum Outgoing {
     /// A subscription message.
     Message(WsMessage),
-    /// A `PING`, whose window opens when it is written.
+    /// A `PING`, whose window opens when its write completes.
     Ping,
 }
 
 /// Sends what the shard queues, in order, each within [`SEND_TIMEOUT`], and reports on `pings`
-/// the time each `PING` starts its write: a `PONG` received earlier cannot answer it, however
-/// long the messages ahead of it took. Ends at the first failure or once the shard drops its end.
+/// the time each `PING`'s write completed, where its window opens: however long its write and the
+/// messages ahead of it took, the reply gets its full window. Ends at the first failure or once
+/// the shard drops its end.
 async fn write<S: Sink<WsMessage> + Unpin>(
     mut sink: S,
     mut queued: mpsc::UnboundedReceiver<Outgoing>,
@@ -1128,13 +1146,9 @@ async fn write<S: Sink<WsMessage> + Unpin>(
     pings: mpsc::UnboundedSender<UtcMillis>,
 ) {
     while let Some(outgoing) = queued.recv().await {
-        let message = match outgoing {
-            Outgoing::Message(message) => message,
-            Outgoing::Ping => {
-                // The shard gone, there is nobody to tell.
-                let _ = pings.send(clock.now());
-                WsMessage::text(PING)
-            }
+        let (message, ping) = match outgoing {
+            Outgoing::Message(message) => (message, false),
+            Outgoing::Ping => (WsMessage::text(PING), true),
         };
         let sent = tokio::select! {
             biased;
@@ -1143,6 +1157,10 @@ async fn write<S: Sink<WsMessage> + Unpin>(
         };
         if !sent {
             return;
+        }
+        if ping {
+            // The shard gone, there is nobody to tell.
+            let _ = pings.send(clock.now());
         }
     }
 }
@@ -1179,7 +1197,7 @@ mod tests {
         assert_eq!(watchdog.wake_at(), at(10));
         assert!(!watchdog.ping(at(9)));
         assert!(watchdog.ping(at(10)));
-        watchdog.sent(at(10));
+        assert_eq!(watchdog.sent(at(10)), None);
         assert_eq!(watchdog.wake_at(), at(15));
         watchdog
     }
@@ -1239,7 +1257,7 @@ mod tests {
         let mut watchdog = Watchdog::new(at(0));
         // The PONG of an earlier PING, received at 9 s, is read only after the PING of 10 s.
         assert!(watchdog.ping(at(10)));
-        watchdog.sent(at(10));
+        assert_eq!(watchdog.sent(at(10)), None);
         assert_eq!(watchdog.pong(at(9)), Pong::Unasked);
         assert!(watchdog.expired(at(15), 0));
     }
@@ -1250,7 +1268,7 @@ mod tests {
         assert!(!watchdog.expired(at(15), 3));
         // The next PING goes at 20 s while frames received before 15 s are still being read.
         assert!(watchdog.ping(at(20)));
-        watchdog.sent(at(20));
+        assert_eq!(watchdog.sent(at(20)), None);
         assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
         assert_eq!(watchdog.wake_at(), at(25));
         assert!(!watchdog.expired(at(24), 0));
@@ -1262,7 +1280,7 @@ mod tests {
         let mut watchdog = pinged();
         assert!(!watchdog.expired(at(15), 3));
         assert!(watchdog.ping(at(20)));
-        watchdog.sent(at(20));
+        assert_eq!(watchdog.sent(at(20)), None);
         assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
         assert_eq!(watchdog.pong(at(21)), Pong::Timely);
         assert!(!watchdog.expired(at(25), 0));
@@ -1300,7 +1318,7 @@ mod tests {
         gate.notify_one();
         let written = pinged.recv().await.unwrap();
         assert_eq!(written, at(13));
-        watchdog.sent(written);
+        assert_eq!(watchdog.sent(written), None);
         // A PONG received while the PING still waited answers an earlier one.
         assert_eq!(watchdog.pong(at(12)), Pong::Unasked);
         assert_eq!(watchdog.wake_at(), at(18));
@@ -1308,6 +1326,61 @@ mod tests {
         assert!(watchdog.expired(at(18), 0));
         drop(queue);
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ping_whose_own_write_stalls_opens_its_window_when_the_write_completes() {
+        let clock = ManualClock::new(at(10));
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let gate = Arc::new(Notify::new());
+        let opened = Arc::clone(&gate);
+        let socket = Box::pin(sink::unfold((), move |(), _: WsMessage| {
+            let gate = Arc::clone(&opened);
+            async move {
+                gate.notified().await;
+                Ok::<(), ()>(())
+            }
+        }));
+        let (queue, queued) = mpsc::unbounded_channel();
+        let (pings, mut pinged) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write(socket, queued, Arc::clone(&shared), pings));
+        queue.send(Outgoing::Ping).unwrap();
+        // The PING's own write takes 3 s, within its send timeout.
+        clock.wait_for_sleepers(1).await;
+        clock.advance(Duration::from_secs(3));
+        gate.notify_one();
+        assert_eq!(pinged.recv().await, Some(at(13)));
+        drop(queue);
+        writer.await.unwrap();
+    }
+
+    #[test]
+    fn a_pong_read_before_its_write_was_reported_answers_the_ping() {
+        let mut watchdog = Watchdog::new(at(0));
+        assert!(watchdog.ping(at(10)));
+        // The PONG reaches the shard ahead of the report that the PING was written at 10 s.
+        assert_eq!(watchdog.pong(at(11)), Pong::Unasked);
+        assert_eq!(watchdog.sent(at(10)), Some(Pong::Timely));
+        assert!(!watchdog.expired(at(15), 0));
+        assert_eq!(watchdog.wake_at(), at(20));
+    }
+
+    #[test]
+    fn a_pong_received_before_the_write_does_not_answer_it() {
+        let mut watchdog = Watchdog::new(at(0));
+        assert!(watchdog.ping(at(10)));
+        assert_eq!(watchdog.pong(at(9)), Pong::Unasked);
+        assert_eq!(watchdog.sent(at(10)), None);
+        assert!(watchdog.expired(at(15), 0));
+    }
+
+    #[test]
+    fn a_kept_pong_is_forgotten_once_a_window_closes() {
+        let mut watchdog = pinged();
+        assert_eq!(watchdog.pong(at(9)), Pong::Unasked);
+        assert_eq!(watchdog.unmatched, Some(at(9)));
+        assert!(watchdog.expired(at(15), 0));
+        assert_eq!(watchdog.unmatched, None);
     }
 
     #[test]
