@@ -3080,13 +3080,93 @@ components:
       description: Defined by U37 when it builds the endpoint.
     DiscordBotStatus:
       type: object
-      description: Defined by U17b when it builds the endpoint.
+      description: |-
+        Whether this instance has a Discord bot, a token in the file `POLYZING_DISCORD_TOKEN_FILE`
+        names, and the URL that adds it to a guild (U17b). The token itself is never shown.
+      oneOf:
+        - additionalProperties: false
+          required: [status]
+          properties:
+            status:
+              type: string
+              const: not_configured
+        - additionalProperties: false
+          required: [status, invite_url]
+          properties:
+            status:
+              type: string
+              const: ready
+            invite_url:
+              type: string
+              format: uri
+              description: |-
+                Discord's authorize URL for the bot, asking for View Channel, Send Messages and
+                Embed Links only (permissions 19456).
     DiscordGuildList:
       type: object
-      description: Defined by U17b when it builds the endpoint.
+      description: |-
+        The guilds the bot is in that the tenant owns, ascending by id. Listing them claims, on a
+        self-hosted instance, the guilds the bot joined since startup (U17b).
+      additionalProperties: false
+      required: [guilds]
+      properties:
+        guilds:
+          type: array
+          items:
+            type: object
+            description: A guild, by id and name.
+            additionalProperties: false
+            required: [id, name]
+            properties:
+              id:
+                type: string
+                pattern: '^[1-9][0-9]*$'
+                description: The Discord id, a decimal string.
+              name:
+                type: string
+                description: Discord's name for it, untrusted text.
     DiscordChannelList:
       type: object
-      description: Defined by U17b when it builds the endpoint.
+      description: |-
+        The text and announcement channels of the guild where the bot may post (View Channel, Send
+        Messages and Embed Links after the channel's permission overwrites), in Discord's order
+        (U17b).
+      additionalProperties: false
+      required: [channels]
+      properties:
+        channels:
+          type: array
+          items:
+            type: object
+            description: A channel, by id and name.
+            additionalProperties: false
+            required: [id, name]
+            properties:
+              id:
+                type: string
+                pattern: '^[1-9][0-9]*$'
+                description: The Discord id, a decimal string.
+              name:
+                type: string
+                description: Discord's name for it, untrusted text.
     DiscordRoleList:
       type: object
-      description: Defined by U17b when it builds the endpoint.
+      description: The guild's mentionable roles, @everyone excluded, highest first (U17b).
+      additionalProperties: false
+      required: [roles]
+      properties:
+        roles:
+          type: array
+          items:
+            type: object
+            description: A role, by id and name.
+            additionalProperties: false
+            required: [id, name]
+            properties:
+              id:
+                type: string
+                pattern: '^[1-9][0-9]*$'
+                description: The Discord id, a decimal string.
+              name:
+                type: string
+                description: Discord's name for it, untrusted text.
