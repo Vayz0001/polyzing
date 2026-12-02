@@ -533,15 +533,19 @@ impl Watchdog {
     }
 
     /// A `PING` finished its write at `at`: its `PONG` must be received within [`PONG_WITHIN`].
-    /// A `PONG` already read but received since then answers it at once.
+    /// A `PONG` already read but received within that window answers it at once.
     fn sent(&mut self, at: UtcMillis) -> Option<Pong> {
-        if self.unmatched.take().is_some_and(|received| received >= at) {
+        let due = at.saturating_add(PONG_WITHIN);
+        // Clock::now is wall time, not monotonic: a host clock stepping back can let a kept PONG
+        // settle one probe, delaying a dead socket's detection by at most one probe interval.
+        if self
+            .unmatched
+            .take()
+            .is_some_and(|received| at <= received && received <= due)
+        {
             return Some(Pong::Timely);
         }
-        self.probes.push_back(Probe {
-            sent: at,
-            due: at.saturating_add(PONG_WITHIN),
-        });
+        self.probes.push_back(Probe { sent: at, due });
         None
     }
 
@@ -1371,6 +1375,17 @@ mod tests {
         assert!(watchdog.ping(at(10)));
         assert_eq!(watchdog.pong(at(9)), Pong::Unasked);
         assert_eq!(watchdog.sent(at(10)), None);
+        assert!(watchdog.expired(at(15), 0));
+    }
+
+    #[test]
+    fn a_kept_pong_received_after_the_window_does_not_answer_it() {
+        let mut watchdog = Watchdog::new(at(0));
+        assert!(watchdog.ping(at(10)));
+        // The write is reported at 10 s; the PONG read before it was received at 16 s.
+        assert_eq!(watchdog.pong(at(16)), Pong::Unasked);
+        assert_eq!(watchdog.sent(at(10)), None);
+        assert_eq!(watchdog.unmatched, None);
         assert!(watchdog.expired(at(15), 0));
     }
 
