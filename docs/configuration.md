@@ -1,0 +1,39 @@
+# Configuration
+
+Set environment variables before starting PolyZing. `polyzing config check` validates the active sections and prints effective values with secrets redacted; it does not start the server. The defaults below are for the binary. Compose sets the data directory and bind address for the container; see [self-hosting](self-hosting.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `POLYZING_DATA_DIR` | `./data` | Directory for SQLite, the master key and backups. |
+| `POLYZING_BIND` | `127.0.0.1:18080` | Listen address and port. Keep it private behind the TLS proxy. |
+| `POLYZING_PUBLIC_URL` | Unset | External URL for links and origin checks. Use the HTTPS origin for remote access. |
+| `POLYZING_ROLES` | `all` | Run all roles in one process. Partial role sets are not supported. |
+| `POLYZING_ADMIN_PASSWORD_FILE` | Unset | Path to a file holding the first Owner password. |
+| `POLYZING_LOG` | `info` | Tracing filter. |
+| `POLYZING_BACKUP_AT` | `03:30` | Daily backup time, UTC `HH:MM`. |
+| `POLYZING_BACKUP_KEEP` | `7` | Number of newest snapshots kept by the daily job; minimum 1. |
+| `POLYZING_WEBHOOK_ALLOWED_CIDRS` | Empty | Comma-separated CIDRs exempted from normal webhook egress restrictions. Leave unset outside controlled tests. |
+| `POLYZING_DISCORD_PROXY` | Unset | Replacement Discord HTTP(S) origin for tests. Not a forward proxy. |
+| `POLYZING_LIMIT_RULES` | `unlimited` | Rules per tenant. |
+| `POLYZING_LIMIT_ANY_RULES` | `200` | Rules with unrestricted subjects per tenant. |
+| `POLYZING_LIMIT_WALLETS` | `unlimited` | Followed wallets. |
+| `POLYZING_LIMIT_MARKETS` | `unlimited` | Followed markets. |
+| `POLYZING_LIMIT_BOOK_TOKENS` | `unlimited` | Book tokens; built-in market feeds are not yet available. |
+| `POLYZING_LIMIT_DETECTORS_PER_TOKEN` | `16` | Distinct book detectors per token; built-in market feeds are not yet available. |
+| `POLYZING_LIMIT_DESTINATIONS` | `unlimited` | Destinations per tenant. |
+| `POLYZING_LIMIT_DESTINATION_KINDS` | `all` | Allowed kinds. To restrict the current kinds, use `webhook`, `discord_webhook`, or both separated by a comma. |
+| `POLYZING_LIMIT_SOURCES` | `unlimited` | Connector sources per tenant. |
+| `POLYZING_LIMIT_MEMBERS` | `unlimited` | Members per tenant. |
+| `POLYZING_LIMIT_DELIVERIES_PER_DAY` | `unlimited` | Daily deliveries per tenant. |
+| `POLYZING_LIMIT_API_RATE` | `50` | Ingest requests per second per key; minimum 1. |
+| `POLYZING_LIMIT_API_BURST` | `100` | Ingest burst per key; minimum 1. |
+| `POLYZING_RETENTION_ALERTS_DAYS` | `90` | Alerts and transitions. |
+| `POLYZING_RETENTION_EVENTS_DAYS` | `30` | Connector and system events. |
+| `POLYZING_RETENTION_DELIVERIES_DAYS` | `30` | Delivery history and digest windows. |
+| `POLYZING_RETENTION_AUDIT_LOG_DAYS` | `365` | Audit log. |
+| `POLYZING_RETENTION_SUPPRESSIONS_DAYS` | `7` | Recorded suppressions. |
+| `POLYZING_RETENTION_RULE_COUNTERS_DAYS` | `400` | Daily rule counters. |
+| `POLYZING_RETENTION_USAGE_DAYS` | `400` | Daily usage totals. |
+| `POLYZING_RETENTION_PUBLIC_EVENTS_DAYS` | `90` | Unreferenced public events; built-in market feeds are not yet available. |
+
+Resource counts accept `unlimited` or a whole number, including zero. Retention accepts 1 to 36,500 whole days. Delivery retention cannot exceed alert retention. Blank limit, retention and backup values use their defaults. Retention does not delete backups; set an off-host backup policy separately.
