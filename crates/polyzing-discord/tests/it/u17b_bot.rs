@@ -1534,3 +1534,95 @@ async fn a_postable_channel_without_its_overwrites_is_unavailable_never_open() {
         Ok(1)
     );
 }
+
+/// As [`by_path`], but each request is answered only once the test lets it through: the
+/// receiver yields each request's path as it arrives, and the semaphore's permits let answers go.
+#[cfg(test)]
+async fn gated(
+    routes: Vec<(String, String)>,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let permits = Arc::clone(&gate);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut read = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !String::from_utf8_lossy(&read).contains("\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&read).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            if arrived.send(path.clone()).is_err() {
+                return;
+            }
+            let Ok(permit) = permits.acquire().await else {
+                return;
+            };
+            permit.forget();
+            let body = routes
+                .iter()
+                .find(|(route, _)| *route == path)
+                .map_or("{}", |(_, body)| body.as_str());
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if socket.write_all(answer.as_bytes()).await.is_ok() {
+                socket.shutdown().await.ok();
+            }
+        }
+    });
+    (origin, arrivals, gate)
+}
+
+#[tokio::test]
+async fn a_channel_check_gives_up_at_one_deadline_across_its_reads() {
+    let h = harness().await;
+    h.store
+        .claim_guilds(h.a, &[guild(GUILD_A)], T0)
+        .await
+        .unwrap();
+    let channel = json!({"id": CHANNEL_A.to_string(), "type": 0, "guild_id": GUILD_A.to_string(), "permission_overwrites": []});
+    let (origin, mut arrivals, gate) = gated(vec![
+        (
+            format!("/api/v10/channels/{CHANNEL_A}"),
+            channel.to_string(),
+        ),
+        (
+            "/api/v10/users/@me".to_owned(),
+            json!({"id": BOT_USER.to_string()}).to_string(),
+        ),
+    ])
+    .await;
+    let (kind, _) = on_origin(&h, &origin);
+    let id = DestinationId::new(h.clock.now());
+    let config = config(GUILD_A, CHANNEL_A);
+    let prepare = kind.prepare(h.a, id, &config, None);
+    // Each read answers inside the client's 10 s; together they pass 15 s.
+    let slow_discord = async {
+        within(arrivals.recv()).await;
+        h.clock.advance(Duration::from_secs(9));
+        gate.add_permits(1);
+        within(arrivals.recv()).await;
+        h.clock.advance(Duration::from_secs(6));
+    };
+    let (refused, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(prepare, slow_discord)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&refused, Err(PrepareError::Unavailable(detail)) if detail.contains("15 s")),
+        "{refused:?}"
+    );
+}

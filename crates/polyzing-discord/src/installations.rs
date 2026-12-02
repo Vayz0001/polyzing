@@ -19,12 +19,14 @@
 //! channels through a guild of its own, and a read-only channel is refused when it is saved rather
 //! than failing at its first alert. A guild the tenant does not own and one nobody owns are refused
 //! alike, and so are a channel of another guild and one the bot cannot post in, so a refusal never
-//! tells who owns what.
+//! tells who owns what. The channel check gives up after 15 s on the `Clock` as Unavailable, so a
+//! slow Discord cannot hold the destination's lock for the sum of its reads' timeouts.
 //!
 //! **Verify.** `verify` posts a test message, which pings nobody, and reports Discord's answer.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::Clock;
@@ -47,6 +49,11 @@ use crate::errors::rate_limit_wait;
 use crate::sender::{Attempt, BotReadError, DiscordBot, snowflake};
 use crate::setup::{Overwrite, bot_guilds, is_postable, postable};
 use crate::webhook::TEST_MESSAGE;
+
+/// How long a channel check may take in all. Its reads run one after another, each with the HTTP
+/// client's own timeout, and prepare holds the destination's lock meanwhile, so the whole check
+/// gets one deadline on the [`Clock`] rather than the sum of its reads' timeouts.
+const CHANNEL_CHECK_DEADLINE: Duration = Duration::from_secs(15);
 
 /// A bot channel destination's config: a channel of a guild.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +305,8 @@ impl<S: DiscordInstallationStore + Send + Sync> DiscordBotChannelKind<S> {
         Ok(allowed == [true])
     }
 
-    /// Asks Discord whether the bot may post in `channel`.
+    /// Asks Discord whether the bot may post in `channel`, giving up at
+    /// [`CHANNEL_CHECK_DEADLINE`].
     async fn check_channel(&self, channel: BotChannel) -> Result<(), PrepareError> {
         let refused = || {
             invalid(
@@ -306,7 +314,16 @@ impl<S: DiscordInstallationStore + Send + Sync> DiscordBotChannelKind<S> {
                 "the bot cannot post in this channel of this guild; pick a text channel where it has View Channel, Send Messages and Embed Links",
             )
         };
-        match self.postable(channel).await {
+        let checked = tokio::select! {
+            checked = self.postable(channel) => checked,
+            () = self.installs.clock.sleep(CHANNEL_CHECK_DEADLINE) => {
+                return Err(PrepareError::Unavailable(format!(
+                    "Discord did not finish the channel check within {} s; try again",
+                    CHANNEL_CHECK_DEADLINE.as_secs()
+                )));
+            }
+        };
+        match checked {
             Ok(true) => Ok(()),
             Ok(false) | Err(BotReadError::Status(403 | 404)) => Err(refused()),
             Err(BotReadError::Status(401)) => Err(PrepareError::Unavailable(
