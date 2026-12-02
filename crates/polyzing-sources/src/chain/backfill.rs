@@ -10,6 +10,16 @@
 //! failing is given up: the sweep still delivers its blocks once they are final, delayed, and the
 //! wallet stays paused until it has. S1's one-hour cap is a coverage cap the pipeline applies
 //! before each sweep, recorded as a gap.
+//!
+//! A held log the sequencer lets lapse, its block [`RETAINED_BLOCKS`] below the head while its
+//! wallet waited ([`Release::Lapsed`]), leaves the wallet's position exact, not
+//! `Unknown(finality_stalled)`: it was never released, so nothing of it reached the ledger, and
+//! finality stayed below its block while it was held. Its key forgotten, the sweep finality waits
+//! for takes it as a late log, once and in block order with the other late logs, as any log below
+//! the floor. Pending state the cap drops is different: those logs were released, so a late copy
+//! could not be told from them, and their wallets are stalled.
+//!
+//! [`Release::Lapsed`]: crate::chain::sequencer::Release::Lapsed
 
 use std::future::Future;
 use std::sync::Arc;

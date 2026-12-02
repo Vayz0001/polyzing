@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use polyzing_core::clock::Clock as _;
 use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
-use polyzing_core::seams::{ChainFilter, PositionState, UnknownReason};
+use polyzing_core::seams::{ChainFilter, PositionState};
 use polyzing_store::chain::{Fill, FillState, GapReason};
 
 use crate::u31_pipeline::{
@@ -1518,7 +1518,7 @@ async fn a_final_logs_removal_replayed_after_the_chain_went_idle_arrives_late() 
 }
 
 #[tokio::test]
-async fn a_wallet_whose_only_held_logs_lapse_is_unknown_finality_stalled() {
+async fn a_wallet_whose_held_log_lapses_stays_exact_as_the_sweep_hands_the_log_late() {
     let followed = wallet(86);
     let outside = wallet(87);
     let mut rig = Rig::new(following(&[followed])).await;
@@ -1559,12 +1559,20 @@ async fn a_wallet_whose_only_held_logs_lapse_is_unknown_finality_stalled() {
         rig.cursor() >= n
     })
     .await;
+    // The sweep that finality waited for handed the lapsed log to the ledger as a late one, once
+    // and in order: the position is exact, not `Unknown(finality_stalled)`.
+    assert_eq!(size(&rig, followed, 18), 600_000);
     let book = rig.book();
-    assert!(book.stalled.contains(&followed), "{:?}", book.stalled);
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
     assert_eq!(
         book.positions
             .get(&(followed, token(18)))
             .map(|position| &position.state),
-        Some(&PositionState::Unknown(UnknownReason::FinalityStalled))
+        Some(&PositionState::Known)
     );
+    assert_eq!(
+        book.pair_trace.get(&(followed, token(18))),
+        Some(&vec![(m, 0, 1_000_000), (n, 0, 600_000)])
+    );
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
 }
