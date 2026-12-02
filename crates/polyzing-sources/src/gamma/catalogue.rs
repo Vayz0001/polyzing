@@ -12,10 +12,11 @@
 //! back to its watermark minus 30 s, Gamma's own server time and never local time. The markets
 //! read are stored and handed to the token resolver, the listener's facts for them go on the
 //! facts lane, and the new watermark follows them, so it never commits before them (A §6.7). An
-//! ordering with no watermark yet starts from its newest page without facts, so a first start
-//! is not a burst of listings. Within one run a market the listener already had in the overlap
-//! is not handed to it again; after a restart the overlap is, and seen facts make the repeat a
-//! no-op.
+//! ordering with no watermark yet starts from its newest page, a baseline, so a first start is
+//! not a burst of listings. Within one run a market the listener already had in the overlap is
+//! not handed to it again. After a restart the overlap is, with what the store held of each
+//! market before the read and the watermark the read started from, so the listener can tell a
+//! market it already reported from a new one at any downtime.
 //!
 //! Frozen by U2C: the name [`Catalogue`].
 
@@ -57,17 +58,81 @@ const ORDERS: [GammaOrder; 3] = [
     GammaOrder::ClosedTime,
 ];
 
-/// Turns the markets an incremental read found into facts: lifecycle (U36) emits listings from
-/// `createdAt` and closures from `closedTime`.
+/// Turns the markets a read found into facts: lifecycle (U36) emits listings from `createdAt`
+/// and closures from `closedTime`.
 pub trait CatalogueListener: Send + Sync {
-    /// The items to send for `markets`, read by `order`, before the watermark that covers
-    /// them. After a restart the markets of the 30 s overlap come again, so a fact must be keyed
-    /// by what it reports (A §3.7) for seen facts to make the repeat a no-op.
+    /// The items to send for `markets`, read by `order` in an incremental read, before the
+    /// watermark that covers them. After a restart the markets of the 30 s overlap come again,
+    /// so a fact must be keyed by what it reports (A §3.7) for seen facts to make the repeat a
+    /// no-op. The catalogue calls [`CatalogueListener::read`], whose default calls this.
     fn facts<'a>(
         &'a self,
+        _order: GammaOrder,
+        _markets: &'a [CatalogueMarket],
+    ) -> BoxFuture<'a, Vec<FactsItem>> {
+        Box::pin(future::ready(Vec::new()))
+    }
+
+    /// The items to send for `markets`, found by `read`, before the watermark that covers
+    /// them. Each market comes after the store holds it, with what the store held before the
+    /// read. The default hands incremental reads to [`CatalogueListener::facts`] and nothing
+    /// else.
+    fn read<'a>(
+        &'a self,
+        read: CatalogueRead,
+        markets: &'a [ReadMarket],
+    ) -> BoxFuture<'a, Vec<FactsItem>> {
+        match read {
+            CatalogueRead::Since { order, .. } => Box::pin(async move {
+                let markets: Vec<CatalogueMarket> =
+                    markets.iter().map(|read| read.market.clone()).collect();
+                self.facts(order, &markets).await
+            }),
+            CatalogueRead::Sync | CatalogueRead::First(_) => Box::pin(future::ready(Vec::new())),
+        }
+    }
+}
+
+/// Which read found some markets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogueRead {
+    /// The first sync's walk of every open market: a baseline.
+    Sync,
+    /// An ordering's first read, its newest page: a baseline.
+    First(GammaOrder),
+    /// An incremental read of `order` back to `mark`, its watermark before the read, minus
+    /// [`OVERLAP`]. A market at or before `mark` may be one an earlier read, in this run or
+    /// before a restart, already found.
+    Since {
+        /// The ordering.
         order: GammaOrder,
-        markets: &'a [CatalogueMarket],
-    ) -> BoxFuture<'a, Vec<FactsItem>>;
+        /// The ordering's watermark before the read.
+        mark: UtcMillis,
+    },
+}
+
+/// What the store held of a market before a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// Nothing: the read is the first to find it.
+    Absent,
+    /// The market, open.
+    Open,
+    /// The market, closed.
+    Closed,
+}
+
+/// A market a read found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadMarket {
+    /// The market, as now stored.
+    pub market: CatalogueMarket,
+    /// Gamma's `createdAt`, when it gave one.
+    pub created_at: Option<UtcMillis>,
+    /// Gamma's `closedTime`, when it gave one.
+    pub closed_time: Option<UtcMillis>,
+    /// What the store held of it before the read.
+    pub stored: Stored,
 }
 
 /// The process's one market catalogue; clones share it.
@@ -143,7 +208,7 @@ impl Catalogue {
         }
     }
 
-    /// Sets the listener that turns incremental reads into facts, replacing any before it.
+    /// Sets the listener that turns reads into facts, replacing any before it.
     pub fn set_listener(&self, listener: Arc<dyn CatalogueListener>) {
         *self
             .inner
@@ -321,6 +386,50 @@ impl Inner {
         Ok(())
     }
 
+    /// Stores and warms `found`, markets `read` found, and sends the listener's facts for
+    /// them, each with what the store held before.
+    async fn take(&self, read: CatalogueRead, found: Vec<GammaMarket>) -> Result<(), RoundError> {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(listener) = listener else {
+            let markets: Vec<CatalogueMarket> = found.into_iter().map(catalogue_market).collect();
+            return self.keep(&markets).await;
+        };
+        let conditions: Vec<ConditionId> = found.iter().map(|market| market.condition).collect();
+        let before: BTreeMap<ConditionId, bool> = if conditions.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.store
+                .markets(&conditions)
+                .await?
+                .into_iter()
+                .map(|market| (market.condition_id, market.closed))
+                .collect()
+        };
+        let rows: Vec<ReadMarket> = found
+            .into_iter()
+            .map(|market| ReadMarket {
+                stored: match before.get(&market.condition) {
+                    None => Stored::Absent,
+                    Some(false) => Stored::Open,
+                    Some(true) => Stored::Closed,
+                },
+                created_at: market.created_at,
+                closed_time: market.closed_time,
+                market: catalogue_market(market),
+            })
+            .collect();
+        let markets: Vec<CatalogueMarket> = rows.iter().map(|row| row.market.clone()).collect();
+        self.keep(&markets).await?;
+        for item in listener.read(read, &rows).await {
+            self.facts.send(item).await?;
+        }
+        Ok(())
+    }
+
     /// One page of `listing`, its markets converted.
     async fn page(
         &self,
@@ -343,9 +452,8 @@ impl Inner {
         let mut synced = 0_usize;
         loop {
             let (markets, next) = self.page(GammaListing::Open, cursor.as_ref()).await?;
-            let markets: Vec<CatalogueMarket> = markets.into_iter().map(catalogue_market).collect();
             synced = synced.saturating_add(markets.len());
-            self.keep(&markets).await?;
+            self.take(CatalogueRead::Sync, markets).await?;
             match next {
                 Some(next) => cursor = Some(next),
                 None => break,
@@ -372,11 +480,10 @@ impl Inner {
         let mark = marks.get(&order).copied();
         let since = mark.map(|mark| mark.saturating_sub(OVERLAP));
         let handed = polls.handed.entry(order).or_default();
-        let listener = self
-            .listener
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let read = match mark {
+            Some(mark) => CatalogueRead::Since { order, mark },
+            None => CatalogueRead::First(order),
+        };
         let mut newest = mark;
         let mut cursor = None;
         loop {
@@ -384,7 +491,7 @@ impl Inner {
                 .page(GammaListing::Newest(order), cursor.as_ref())
                 .await?;
             let mut reached = next.is_none() || since.is_none();
-            let mut fresh: Vec<CatalogueMarket> = Vec::new();
+            let mut fresh: Vec<GammaMarket> = Vec::new();
             for market in page {
                 let Some(at) = time_in(order, &market) else {
                     continue;
@@ -395,15 +502,10 @@ impl Inner {
                 }
                 newest = newest.max(Some(at));
                 if handed.insert((at, market.condition)) {
-                    fresh.push(catalogue_market(market));
+                    fresh.push(market);
                 }
             }
-            self.keep(&fresh).await?;
-            if let (Some(listener), Some(_)) = (&listener, since) {
-                for item in listener.facts(order, &fresh).await {
-                    self.facts.send(item).await?;
-                }
-            }
+            self.take(read, fresh).await?;
             match next {
                 Some(next) if !reached => cursor = Some(next),
                 _ => break,

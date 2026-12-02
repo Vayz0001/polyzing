@@ -32,6 +32,8 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
+use crate::gamma::types::parse_gamma_time;
+
 /// A number read from its JSON text into fixed point, rounded half-even to the type's scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lenient<T> {
@@ -412,6 +414,11 @@ pub struct ResolutionRow {
     pub price: Option<DecimalText>,
     /// The payout of each outcome; empty when the API gives none.
     pub payouts: Vec<DecimalText>,
+    /// When it resolved (`resolved_at`); missing when the API gives none or one that reads as
+    /// no time.
+    pub resolved_at: Option<UtcMillis>,
+    /// When the row last changed (`last_update_timestamp`), likewise.
+    pub updated_at: Option<UtcMillis>,
 }
 
 /// `/v2/status`: how far the Data API's serving lags the chain.
@@ -502,9 +509,11 @@ const TOKEN_FIELDS: &[&str] = &[
 ];
 const RESOLUTION_FIELDS: &[&str] = &[
     "condition_id",
+    "last_update_timestamp",
     "payouts",
     "price",
     "proposed_price",
+    "resolved_at",
     "status",
     "was_disputed",
 ];
@@ -608,6 +617,10 @@ struct ResolutionWire<'a> {
     price: Option<&'a RawValue>,
     #[serde(default, borrow)]
     payouts: Option<Vec<&'a RawValue>>,
+    #[serde(default, borrow)]
+    resolved_at: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    last_update_timestamp: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -919,7 +932,46 @@ fn resolution_row(
             .into_iter()
             .map(|raw| decimal("payouts", raw))
             .collect::<Result<_, _>>()?,
+        resolved_at: wire
+            .resolved_at
+            .and_then(|raw| api_time("resolved_at", raw, notes)),
+        updated_at: wire
+            .last_update_timestamp
+            .and_then(|raw| api_time("last_update_timestamp", raw, notes)),
     })
+}
+
+/// The latest time an epoch-seconds value may name: the end of year 9999. A larger one is
+/// more likely milliseconds or garbage than a time.
+const MAX_EPOCH_SECONDS: i64 = 253_402_300_799;
+
+/// A time the API documents no form for: epoch seconds as a number or digits, or text as Gamma
+/// writes times. Null and empty text are no time. Anything else is noted as dropped and read as
+/// no time, since a row's stage matters more than its time.
+fn api_time(field: &'static str, raw: &RawValue, notes: &mut ParseNotes) -> Option<UtcMillis> {
+    let seconds = |digits: &str| {
+        digits
+            .parse::<i64>()
+            .ok()
+            .filter(|seconds| (0..=MAX_EPOCH_SECONDS).contains(seconds))
+            .and_then(|seconds| seconds.checked_mul(1_000))
+            .map(UtcMillis::from_millis)
+    };
+    let text = raw.get();
+    let read = if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        seconds(text)
+    } else {
+        match serde_json::from_str::<Option<&str>>(text) {
+            Ok(None | Some("")) => return None,
+            Ok(Some(digits)) if digits.bytes().all(|byte| byte.is_ascii_digit()) => seconds(digits),
+            Ok(Some(text)) => parse_gamma_time(text).ok(),
+            Err(_) => None,
+        }
+    };
+    if read.is_none() {
+        notes.note_dropped(field);
+    }
+    read
 }
 
 fn id<T: FromStr<Err = IdError>>(field: &'static str, text: &str) -> Result<T, RowError> {

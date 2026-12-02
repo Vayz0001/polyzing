@@ -104,7 +104,9 @@ impl ResolutionsPoller {
     }
 
     /// The stage `row` reports, read at `now`, with the outcome slot it names; `None` for no
-    /// stage, and an unknown status is counted.
+    /// stage, and an unknown status is counted. It happened when the row says: when it
+    /// resolved, else when the row last changed. A row with neither is stamped `now`, the
+    /// earliest time this process knew of the stage.
     fn observed(&self, row: &ResolutionRow, now: UtcMillis) -> Option<Observed> {
         let (stage, slot) = match &row.status {
             ResolutionStatus::Initialized | ResolutionStatus::Posed => return None,
@@ -133,11 +135,14 @@ impl ResolutionsPoller {
                 return None;
             }
         };
+        let resolved_at = (stage == MarketStageKind::Resolved)
+            .then_some(row.resolved_at)
+            .flatten();
         Some(Observed {
             condition: row.condition,
             stage,
             slot,
-            occurred_at: now,
+            occurred_at: resolved_at.or(row.updated_at).unwrap_or(now),
         })
     }
 }
