@@ -240,6 +240,10 @@ pub(crate) struct Model {
     pub(crate) shift: Option<(u64, u64)>,
     /// Log subscriptions are refused while set.
     pub(crate) refuse_logs: bool,
+    /// The hot provider leaves `eth_getLogs` by range unanswered while set.
+    pub(crate) hot_hangs_ranges: bool,
+    /// The standby still serves the fork of this salt from this block on: a stale node.
+    stale_standby: Option<(u64, u64)>,
 }
 
 /// A provider on another fork: blocks from `from` on have other hashes there, and it counts
@@ -262,7 +266,10 @@ impl Model {
     /// Block `n`'s hash as the hot provider (`hot`) or the standby sees it.
     fn hash_on(&self, n: u64, hot: bool) -> Option<String> {
         let forked = !hot && self.standby_fork.is_some_and(|fork| n >= fork.from);
-        let salt = |mined: &Mined| mined.salt + if forked { 1_000 } else { 0 };
+        let salt = |mined: &Mined| match self.stale_standby {
+            Some((from, salt)) if !hot && n >= from => salt,
+            _ => mined.salt + if forked { 1_000 } else { 0 },
+        };
         self.blocks
             .get(&n)
             .map(|mined| format!("0x{:016x}{n:048x}", salt(mined)))
@@ -318,6 +325,16 @@ impl Model {
         self.head
     }
 
+    /// The standby goes on serving blocks from `from` as they are now, whatever reorgs come, until
+    /// it catches up.
+    pub(crate) fn stale_standby_from(&mut self, from: u64) {
+        self.stale_standby = Some((from, self.salt));
+    }
+
+    pub(crate) fn standby_catches_up(&mut self) {
+        self.stale_standby = None;
+    }
+
     /// Rehashes block `from` and every later block, leaving out the transactions `dropped`.
     pub(crate) fn reorg(&mut self, from: u64, dropped: &[u64]) {
         self.salt += 1;
@@ -355,6 +372,9 @@ impl Model {
 
     fn logs(&self, params: &Value, hot: bool) -> RpcReply {
         let filter = &params[0];
+        if hot && self.hot_hangs_ranges && filter.get("blockHash").is_none() {
+            return RpcReply::Hang;
+        }
         if self.fail_logs || self.down {
             return RpcReply::Error {
                 code: -32_000,
@@ -1982,6 +2002,102 @@ async fn finality_far_behind_sweeps_on_the_standby_first() {
     };
     assert!(swept_from(&rig.standby.calls()[standby_before..]));
     assert!(!swept_from(&rig.hot.calls()[hot_before..]));
+}
+
+/// Calls on `fake` from the `from`th on that asked `eth_getLogs` for a range.
+fn range_calls(fake: &FakeRpc, from: usize) -> usize {
+    fake.calls()
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|call| call.method == "eth_getLogs" && call.params[0].get("blockHash").is_none())
+        .count()
+}
+
+#[tokio::test]
+async fn a_reorg_while_a_sweep_is_out_on_a_stale_provider_ends_with_the_leg_at_its_new_hash() {
+    let followed = wallet(69);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(69, followed, Some(wallet(70)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let old = rig.model().hash_of(n);
+
+    // The next sweep asks the hot provider and gets no answer.
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().hot_hangs_ranges = true;
+    for _ in 0..30 {
+        if range_calls(&rig.hot, hot_from) > 0 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(range_calls(&rig.hot, hot_from) > 0, "a sweep is out");
+    // Meanwhile a reorg moves the fill to another hash of the same block, and the hot provider
+    // says so; the standby still serves the old fork.
+    {
+        let mut model = rig.model();
+        model.stale_standby_from(n);
+        model.reorg(n, &[]);
+    }
+    let removal = rig.model().log_json(n, 0, &fill, true, &old);
+    // The fills subscription may have moved to the standby while the hot provider hangs.
+    let carries = |fake: &FakeRpc| {
+        fake.subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], &fill))
+    };
+    eventually("a provider carries the fills subscription", || {
+        carries(&rig.hot) || carries(&rig.standby)
+    })
+    .await;
+    let sent = [&rig.hot, &rig.standby]
+        .iter()
+        .map(|fake| {
+            fake.notify(
+                |params| is_logs(params) && matches(&params[1], &fill),
+                removal.clone(),
+            )
+        })
+        .sum::<usize>();
+    assert_eq!(sent, 1);
+    eventually("the removal retracts the leg", || {
+        rig.retractions(&fill.leg()) == 1
+    })
+    .await;
+    // The hot request times out, and the sweep gets the old fork from the standby.
+    for _ in 0..120 {
+        if range_calls(&rig.standby, standby_from) > 0 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(
+        range_calls(&rig.standby, standby_from) > 0,
+        "the standby answered"
+    );
+    {
+        let mut model = rig.model();
+        model.hot_hangs_ranges = false;
+        model.standby_catches_up();
+    }
+    let new = rig.model().hash_of(n);
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        2,
+        "reinstated once, at its new hash"
+    );
+    let stored = rig.stored_fills(followed).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(format!("{}", stored[0].block_hash), new, "{stored:?}");
 }
 
 /// The finality states, by name.
