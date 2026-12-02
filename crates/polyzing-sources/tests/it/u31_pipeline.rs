@@ -998,6 +998,19 @@ impl Rig {
         lock(&self.faults)
     }
 
+    /// The fills of `wallet` SQLite reads as current.
+    pub(crate) async fn stored_fills(&self, wallet: Wallet) -> Vec<Fill> {
+        self.store
+            .fills_between(
+                &[wallet],
+                UtcMillis::from_millis(0),
+                UtcMillis::from_millis(i64::MAX),
+                NonZeroU32::new(1_000).unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
     /// The `covered_from` SQLite holds for `filter`.
     pub(crate) async fn covered_from(&self, filter: ChainFilter) -> Option<BlockNumber> {
         self.store
@@ -1788,6 +1801,54 @@ async fn a_lifecycle_that_takes_no_resolutions_never_holds_the_chain_back() {
     assert_eq!(second.block.number, BlockNumber::new(resolved));
     let own = i64::try_from(Model::time(resolved)).unwrap() * 1_000;
     assert_eq!(second.block.time, UtcMillis::from_millis(own));
+}
+
+#[tokio::test]
+async fn a_followed_wallets_leg_a_reorg_removed_is_no_stored_fill() {
+    let followed = wallet(60);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(60, followed, Some(wallet(61)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await.len(), 1);
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[60]);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_fill_the_store_refuses_holds_finality_back_until_it_is_stored() {
+    let followed = wallet(62);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_fills = true;
+    let fill = Spec::fill(62, followed, Some(wallet(63)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1, "facts still go out");
+    for _ in 0..20 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "finality waits below the fill");
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert!(rig.stats().store_errors > 0);
+    rig.faults().record_fills = false;
+    rig.until("finality passes the fill once it is stored", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    let stored = rig.stored_fills(followed).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].block.get(), n);
 }
 
 /// The finality states, by name.

@@ -61,9 +61,33 @@ impl GapReason {
     }
 }
 
+/// Whether a stored leg stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FillState {
+    /// The leg as last seen on the chain.
+    Current,
+    /// Retracted by a reorg of its block. The row stays, for audit, until it is pruned; reads
+    /// of fills leave it out.
+    Retracted,
+}
+
+impl FillState {
+    /// Every state.
+    pub const ALL: [Self; 2] = [Self::Current, Self::Retracted];
+
+    /// The state's name, as stores write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Retracted => "retracted",
+        }
+    }
+}
+
 /// A stored trade leg of a followed wallet, kept 90 days for dry runs and the wallet page
 /// (A §6.8, §10.4). One row per leg (`tx`, `wallet`, `token`, `side`, `role`); a newer
-/// revision replaces it.
+/// revision replaces it, and a retraction marks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fill {
     /// The transaction.
@@ -98,6 +122,8 @@ pub struct Fill {
     pub fill_count: u16,
     /// The market's condition, when the token was resolved (or a combo's own condition).
     pub condition_id: Option<ConditionId>,
+    /// Current, or retracted by a reorg of `block_hash`.
+    pub state: FillState,
 }
 
 /// The chain cursor, gaps and fills (U31).
@@ -117,11 +143,13 @@ pub trait ChainStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Gap>>> + Send;
 
     /// Stores legs of followed wallets as the chain task releases them, in one writer job; a
-    /// leg stored before is replaced by its newer revision.
+    /// leg stored before is replaced by its newer revision. A retracted fill marks the stored
+    /// row of its leg retracted only while that row is at the same block hash and not a newer
+    /// revision, so a retraction of a block the leg has left changes nothing.
     fn record_fills(&self, fills: Vec<Fill>) -> impl Future<Output = StoreResult<()>> + Send;
 
-    /// The stored fills of `wallets` that occurred in `[from, to)`, oldest first, at most
-    /// `limit`.
+    /// The current stored fills of `wallets` that occurred in `[from, to)`, oldest first, at
+    /// most `limit`. A retracted leg is left out: it is not a trade the wallet made.
     fn fills_between(
         &self,
         wallets: &[Wallet],

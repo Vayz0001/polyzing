@@ -9,7 +9,7 @@ async fn the_chain_suite_passes() {
     let report = contract::run_chain(&SqliteBackend::default()).await;
     let expected = SuiteReport {
         suite: "chain",
-        cases: 9,
+        cases: 10,
     };
     assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
 }

@@ -27,7 +27,7 @@
 //!   two sweeps in a row found logs it missed after it went live, and one a provider refused.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ use polyzing_core::seams::{
     StopSignal,
 };
 use polyzing_core::severity::Scope;
-use polyzing_store::chain::{ChainStore, Fill as StoredFill, Gap, GapReason};
+use polyzing_store::chain::{ChainStore, Fill as StoredFill, FillState, Gap, GapReason};
 use polyzing_store::error::StoreError;
 use polyzing_store::markets::SourceCursors;
 use polyzing_store::seen::{SeenFact, SeenFacts};
@@ -89,6 +89,18 @@ pub const LIVE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a failed probe of the head waits before it is tried again.
 pub const PROBE_RETRY: Duration = Duration::from_secs(5);
+
+/// How far either side of the canonical block's time a retracted leg's stored row is looked
+/// for: it was stored at the time of the block a reorg replaced at the same height, which is
+/// seconds away on Polygon, never ten minutes.
+const RETRACTED_ROW_WINDOW: Duration = Duration::from_secs(600);
+
+/// The most fills of one wallet read back to find a retracted leg's row: far more than a
+/// wallet trades in twenty minutes.
+const RETRACTED_ROW_LIMIT: NonZeroU32 = match NonZeroU32::new(10_000) {
+    Some(limit) => limit,
+    None => NonZeroU32::MAX,
+};
 
 /// Fetched logs by block, each with the subscription it goes in under.
 type FetchedBlocks = BTreeMap<(BlockNumber, BlockHash), Vec<(Subscription, DecodedLog)>>;
@@ -326,6 +338,32 @@ impl Unsent {
     }
 }
 
+/// A fill row the store has not taken yet. Finality stays below its block until it has, so a
+/// crash replays the leg and writes the row again.
+#[derive(Debug)]
+enum OwedFill {
+    /// A row to store, current or retracted.
+    Row(StoredFill),
+    /// A leg recorded before a restart that a reorg of `hash` retracted: its stored row is read
+    /// back, around its block's time, to be marked.
+    Retract {
+        key: FactKey,
+        wallet: Wallet,
+        block: BlockNumber,
+        hash: BlockHash,
+        around: UtcMillis,
+    },
+}
+
+impl OwedFill {
+    const fn block(&self) -> BlockNumber {
+        match self {
+            Self::Row(row) => row.block,
+            Self::Retract { block, .. } => *block,
+        }
+    }
+}
+
 /// A started filter waiting for its subscriptions' live marks before its backfill.
 #[derive(Debug)]
 struct Awaiting {
@@ -441,6 +479,8 @@ struct Chain<S> {
     sweep: SweepPhase,
     /// Facts waiting for their block times, in the order they were made.
     unsent: VecDeque<Unsent>,
+    /// Fill rows waiting for the store, in the order they were made.
+    fills_owed: Vec<OwedFill>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
@@ -513,6 +553,7 @@ where
             last_trade_log_at: None,
             sweep: SweepPhase::Idle { next_at: now },
             unsent: VecDeque::new(),
+            fills_owed: Vec::new(),
             final_through: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
@@ -1344,6 +1385,7 @@ where
         }
         self.delete_coverage().await;
         self.send_unsent().await?;
+        self.store_fills().await;
         self.spawn_probe();
         self.watchdogs(now);
         if matches!(self.sweep, SweepPhase::Idle { next_at } if now >= next_at) {
@@ -1857,6 +1899,7 @@ where
                     .iter()
                     .filter_map(|batch| batch.leg_blocks().first().copied()),
             )
+            .chain(self.fills_owed.iter().map(OwedFill::block))
             .chain(
                 self.coverage
                     .filters()
@@ -1917,10 +1960,10 @@ where
                         missing = missing.saturating_add(1);
                     }
                 }
-                Lacking::Seen { key, hash, .. } => {
+                Lacking::Seen { key, block, hash } => {
                     if reorged {
                         if !round.evidence.leg_keys.contains(key) {
-                            retracted.push(key.clone());
+                            retracted.push((key.clone(), *block, *hash));
                         }
                     } else if !found.legs.contains(&(key.clone(), *hash)) {
                         missing = missing.saturating_add(1);
@@ -2044,17 +2087,30 @@ where
     async fn settle(
         &mut self,
         round: &Round,
-        retracted: Vec<FactKey>,
+        retracted: Vec<(FactKey, BlockNumber, BlockHash)>,
         canonical: &BTreeMap<BlockNumber, BlockHash>,
         headers: &BTreeMap<BlockNumber, ChainBlock>,
         now: UtcMillis,
     ) -> Result<(), ChainError> {
         self.release().await?;
-        for key in retracted {
+        for (key, block, hash) in retracted {
             self.pending.forget_leg(&key);
+            if let Some((wallet, _)) = leg_parts(&key)
+                && self.coverage.get(ChainFilter::Wallet(wallet)).is_some()
+                && let Some(header) = headers.get(&block)
+            {
+                self.fills_owed.push(OwedFill::Retract {
+                    key: key.clone(),
+                    wallet,
+                    block,
+                    hash,
+                    around: header.time,
+                });
+            }
             let envelope = retraction(now, &round.provider, key, Finality::Final);
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
+        self.store_fills().await;
         let through = self.through(round, canonical);
         let through_block = through.and_then(|through| {
             if through == round.to.number {
@@ -2300,7 +2356,7 @@ where
                         Finality::Pending
                     };
                     if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
-                        fills.extend(fill_row(&leg, revision, occurred_at));
+                        fills.extend(fill_row(&leg, revision, occurred_at, FillState::Current));
                     }
                     let block = leg.block;
                     let envelope = Envelope {
@@ -2323,7 +2379,17 @@ where
                 }
                 LegUpdate::Retracted { id, provider } => {
                     let key = id.fact_key(ChainId::POLYGON);
-                    self.pending.forget_leg(&key);
+                    if let Some(envelope) = self.pending.forget_leg(&key)
+                        && let EventKind::TradeLeg(leg) = &envelope.kind
+                        && self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some()
+                    {
+                        fills.extend(fill_row(
+                            leg,
+                            envelope.revision,
+                            envelope.occurred_at,
+                            FillState::Retracted,
+                        ));
+                    }
                     let finality = if in_sweep {
                         Finality::Final
                     } else {
@@ -2337,15 +2403,84 @@ where
             }
         }
         envelopes.extend(positions);
-        if !fills.is_empty()
-            && let Err(error) = self.store.record_fills(fills).await
-        {
-            warn!(%error, "followed wallets' fills could not be stored");
-        }
+        self.fills_owed.extend(fills.into_iter().map(OwedFill::Row));
+        self.store_fills().await;
         for envelope in envelopes {
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         Ok(())
+    }
+
+    /// Stores the fill rows owed, first reading back the rows of legs retracted after a restart.
+    /// What fails stays owed, holding finality below it, and is tried again at the next tick.
+    async fn store_fills(&mut self) {
+        if self.fills_owed.is_empty() {
+            return;
+        }
+        let mut rows = Vec::new();
+        let mut still = Vec::new();
+        for owed in std::mem::take(&mut self.fills_owed) {
+            match owed {
+                OwedFill::Row(row) => rows.push(row),
+                OwedFill::Retract {
+                    ref key,
+                    wallet,
+                    hash,
+                    around,
+                    ..
+                } => match self.stored_leg(key, wallet, hash, around).await {
+                    Ok(Some(row)) => rows.push(StoredFill {
+                        state: FillState::Retracted,
+                        ..row
+                    }),
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(%error, "a retracted leg's stored fill could not be read");
+                        self.store_failed();
+                        still.push(owed);
+                    }
+                },
+            }
+        }
+        if !rows.is_empty()
+            && let Err(error) = self.store.record_fills(rows.clone()).await
+        {
+            warn!(%error, "followed wallets' fills could not be stored; finality waits for them");
+            self.store_failed();
+            still.extend(rows.into_iter().map(OwedFill::Row));
+        }
+        self.fills_owed = still;
+    }
+
+    /// The current stored row of the leg `key` of `wallet` at block hash `hash`, found among
+    /// the wallet's fills around `around`.
+    async fn stored_leg(
+        &mut self,
+        key: &FactKey,
+        wallet: Wallet,
+        hash: BlockHash,
+        around: UtcMillis,
+    ) -> Result<Option<StoredFill>, StoreError> {
+        let rows = self
+            .store
+            .fills_between(
+                &[wallet],
+                around.saturating_sub(RETRACTED_ROW_WINDOW),
+                around.saturating_add(RETRACTED_ROW_WINDOW),
+                RETRACTED_ROW_LIMIT,
+            )
+            .await?;
+        Ok(rows.into_iter().find(|row| {
+            row.block_hash == hash
+                && FactKey::trade_leg(
+                    ChainId::POLYGON,
+                    row.tx,
+                    row.wallet,
+                    row.token,
+                    row.side,
+                    row.role,
+                ) == *key
+        }))
     }
 
     /// Reads the revision the engine recorded of each leg `updates` builds for the first time
@@ -2534,7 +2669,12 @@ fn retraction(
 }
 
 /// The stored row of a followed wallet's leg.
-fn fill_row(leg: &TradeLeg, revision: u16, occurred_at: UtcMillis) -> Option<StoredFill> {
+fn fill_row(
+    leg: &TradeLeg,
+    revision: u16,
+    occurred_at: UtcMillis,
+    state: FillState,
+) -> Option<StoredFill> {
     Some(StoredFill {
         tx: leg.tx,
         wallet: leg.wallet,
@@ -2556,5 +2696,6 @@ fn fill_row(leg: &TradeLeg, revision: u16, occurred_at: UtcMillis) -> Option<Sto
             MarketLink::Combo { condition_id } => Some(*condition_id),
             MarketLink::Unknown => None,
         },
+        state,
     })
 }

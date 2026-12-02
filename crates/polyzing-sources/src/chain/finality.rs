@@ -161,17 +161,15 @@ impl Pending {
         }
     }
 
-    /// Forgets the leg `key`, retracted or final.
-    pub fn forget_leg(&mut self, key: &FactKey) {
-        let Some(block) = self.leg_blocks.remove(key) else {
-            return;
-        };
-        if let Some(legs) = self.legs.get_mut(&block) {
-            legs.remove(key);
-            if legs.is_empty() {
-                self.legs.remove(&block);
-            }
+    /// Forgets the leg `key`, retracted or final, and returns its newest pending envelope.
+    pub fn forget_leg(&mut self, key: &FactKey) -> Option<Envelope> {
+        let block = self.leg_blocks.remove(key)?;
+        let legs = self.legs.get_mut(&block)?;
+        let envelope = legs.remove(key);
+        if legs.is_empty() {
+            self.legs.remove(&block);
         }
+        envelope
     }
 
     /// The released logs of blocks `from` to `to`.

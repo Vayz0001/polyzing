@@ -45,6 +45,8 @@ CREATE TABLE fills (
     price INTEGER NOT NULL CHECK (price BETWEEN 0 AND 1000000),
     fill_count INTEGER NOT NULL CHECK (fill_count BETWEEN 0 AND 65535),
     condition_id BLOB CHECK (condition_id IS NULL OR length(condition_id) = 32),
+    -- 'retracted' after a reorg of block_hash: kept for audit, never read as a fill.
+    state TEXT NOT NULL CHECK (state IN ('current', 'retracted')),
     PRIMARY KEY (tx, wallet, token, side, role)
 ) STRICT, WITHOUT ROWID;
 

@@ -16,7 +16,7 @@ use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::seams::{ChainBlock, ChainFilter};
 
 use crate::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
-use crate::chain::{ChainStore, Fill, Gap, GapReason};
+use crate::chain::{ChainStore, Fill, FillState, Gap, GapReason};
 use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
 use crate::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
 
@@ -108,6 +108,7 @@ fn fill(wallet_n: u8, tx: u8, seconds: u64, revision: u16) -> Option<Fill> {
         price: Price::from_micros(500_000)?,
         fill_count: revision.checked_add(1)?,
         condition_id: (!tx.is_multiple_of(3)).then(|| ConditionId::from_bytes([tx; 32])),
+        state: FillState::Current,
     })
 }
 
@@ -139,7 +140,8 @@ async fn commit<S: BatchCommitter>(store: &S, items: Vec<BatchItem>) -> Result<(
 /// a commit at or below the stored cursor leaves it; a batch whose other item conflicts leaves
 /// the cursor where it was; seen facts recorded with blocks are found by `in_blocks`; gaps and
 /// fills round-trip, newest gaps first and fills oldest first within their limits, a fill's newer
-/// revision replaces it, and fills are read only for the wallets asked. The rows are global, so
+/// revision replaces it, fills are read only for the wallets asked, and a retracted leg is not
+/// read while a retraction of a block the leg has left changes nothing. The rows are global, so
 /// there is no tenant to isolate.
 pub async fn run_chain<B>(backend: &B) -> Result<SuiteReport, ContractFailure>
 where
@@ -326,6 +328,62 @@ where
             .await,
     )?;
     suite.eq("an unknown wallet's fills", &Vec::<Fill>::new(), &stranger)?;
+
+    suite.case("a retracted leg is not read; a retraction of a block it left changes nothing");
+    let wallet_3 = |tx| fill(3, tx, 40, 0).ok_or_else(|| suite.failure("a valid fill", tx));
+    let (gone, moved) = (wallet_3(41)?, wallet_3(42)?);
+    let moved_on = Fill {
+        revision: 1,
+        block_hash: hash(20, 1),
+        ..moved
+    };
+    // Its old block's retraction, at the revision the leg has now.
+    let stale = Fill {
+        block_hash: hash(20, 0),
+        state: FillState::Retracted,
+        ..moved_on.clone()
+    };
+    let retracted = Fill {
+        state: FillState::Retracted,
+        ..gone.clone()
+    };
+    suite.ok(
+        "record_fills",
+        store
+            .record_fills(vec![gone.clone(), moved_on.clone()])
+            .await,
+    )?;
+    suite.ok(
+        "record_fills",
+        store.record_fills(vec![retracted, stale]).await,
+    )?;
+    let read = suite.ok(
+        "fills_between",
+        store
+            .fills_between(&[wallet(3)], at(0), at(100), limit(10))
+            .await,
+    )?;
+    suite.eq(
+        "only the leg that moved, at its new block",
+        &vec![moved_on.clone()],
+        &read,
+    )?;
+    let back = Fill {
+        revision: 1,
+        ..gone
+    };
+    suite.ok("record_fills", store.record_fills(vec![back.clone()]).await)?;
+    let read = suite.ok(
+        "fills_between",
+        store
+            .fills_between(&[wallet(3)], at(0), at(100), limit(10))
+            .await,
+    )?;
+    suite.eq(
+        "a retracted leg back at a newer revision",
+        &vec![back, moved_on],
+        &read,
+    )?;
 
     Ok(suite.passed())
 }

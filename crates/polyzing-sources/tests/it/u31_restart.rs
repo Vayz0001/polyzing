@@ -313,6 +313,33 @@ async fn a_reorg_while_down_without_a_removed_notification_retracts_after_restar
 }
 
 #[tokio::test]
+async fn a_followed_leg_reorged_while_down_is_no_stored_fill_after_restart() {
+    let followed = wallet(41);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(501, followed, Some(wallet(42)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await.len(), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    rig.model().reorg(n, &[501]);
+    rig.down(vec![Vec::new(); 3]);
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+#[tokio::test]
 async fn a_three_hour_outage_backfills_s1_for_an_hour_and_records_a_gap_while_s2_is_complete() {
     let followed = wallet(41);
     let mut rig = Rig::new(interest(

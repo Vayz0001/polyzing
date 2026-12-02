@@ -14,7 +14,7 @@ use polyzing_core::ids::{
 };
 use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::seams::{ChainBlock, ChainFilter};
-use polyzing_store::chain::{ChainStore, Fill, Gap, GapReason};
+use polyzing_store::chain::{ChainStore, Fill, FillState, Gap, GapReason};
 use polyzing_store::error::StoreResult;
 use rusqlite::{Row, Transaction, params};
 
@@ -25,7 +25,7 @@ use crate::writer::WriteLane;
 
 const GAP_COLUMNS: &str = "filter, from_block, through_block, reason, recorded_at";
 const FILL_COLUMNS: &str = "tx, wallet, token, side, role, revision, protocol, exchange, block, \
-     block_hash, occurred_at, shares, notional, price, fill_count, condition_id";
+     block_hash, occurred_at, shares, notional, price, fill_count, condition_id, state";
 
 /// Advances `chain_cursor` to `through_block` with its hash and time, for a batch's
 /// `BatchItem::FinalityCommit` after its positions. The cursor never moves back: a block at or
@@ -128,6 +128,7 @@ fn fill(row: &Row<'_>) -> rusqlite::Result<Fill> {
         condition_id: row
             .get::<_, Option<[u8; 32]>>(15)?
             .map(ConditionId::from_bytes),
+        state: col::name_of(row, 16, &FillState::ALL, FillState::as_str)?,
     })
 }
 
@@ -145,17 +146,20 @@ fn insert_gap(tx: &Transaction<'_>, gap: &Gap) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Inserts `fill`, or replaces the stored row of its leg when `fill` is not an older revision.
+/// Inserts `fill`, or replaces the stored row of its leg when `fill` is not an older revision;
+/// a retraction replaces it only at the block hash it retracts.
 fn upsert_fill(tx: &Transaction<'_>, fill: &Fill) -> rusqlite::Result<()> {
     tx.prepare_cached(&format!(
         "INSERT INTO fills ({FILL_COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT (tx, wallet, token, side, role) DO UPDATE SET revision = excluded.revision,
              protocol = excluded.protocol, exchange = excluded.exchange, block = excluded.block,
              block_hash = excluded.block_hash, occurred_at = excluded.occurred_at,
              shares = excluded.shares, notional = excluded.notional, price = excluded.price,
-             fill_count = excluded.fill_count, condition_id = excluded.condition_id
-         WHERE excluded.revision >= fills.revision"
+             fill_count = excluded.fill_count, condition_id = excluded.condition_id,
+             state = excluded.state
+         WHERE excluded.revision >= fills.revision
+             AND (excluded.state = 'current' OR excluded.block_hash = fills.block_hash)"
     ))?
     .execute(params![
         fill.tx.as_bytes(),
@@ -174,6 +178,7 @@ fn upsert_fill(tx: &Transaction<'_>, fill: &Fill) -> rusqlite::Result<()> {
         fill.price.as_micros(),
         fill.fill_count,
         fill.condition_id.as_ref().map(ConditionId::as_bytes),
+        fill.state.as_str(),
     ])?;
     Ok(())
 }
@@ -249,7 +254,7 @@ impl ChainStore for SqliteStore {
                 let mut found = Vec::new();
                 for chunk in wallets.chunks(CHUNK) {
                     let mut query = Query::new(&format!(
-                        "SELECT {FILL_COLUMNS} FROM fills WHERE occurred_at >= "
+                        "SELECT {FILL_COLUMNS} FROM fills WHERE state = 'current' AND occurred_at >= "
                     ));
                     query
                         .bind(from.as_millis())
