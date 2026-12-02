@@ -1376,3 +1376,112 @@ async fn a_timed_out_bot_posts_nowhere_until_its_timeout_ends() {
     h.fake.reply(timed_out());
     assert!(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await.is_ok());
 }
+
+// --- A global rate limit -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_global_rate_limit_holds_every_channel_and_every_read_of_the_bot() {
+    let h = harness().await;
+    let first = h.destination().await;
+    let other = h.destination_on(CHANNEL_B).await;
+    h.fake.reply([Reply::Status {
+        status: 429,
+        headers: vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("retry-after".to_owned(), "5".to_owned()),
+            ("x-ratelimit-global".to_owned(), "true".to_owned()),
+            ("x-ratelimit-scope".to_owned(), "global".to_owned()),
+        ],
+        body: json!({"message": "You are being rate limited.", "retry_after": 5.0, "global": true})
+            .to_string(),
+    }]);
+    let held = SendOutcome::Retry {
+        after: Some(Duration::from_secs(5)),
+        error: DeliveryError::Http(429),
+    };
+    assert_eq!(h.send(&first, &h.routed(&first, Value::Null)).await, held);
+    let before = h.fake.received().len();
+
+    assert_eq!(
+        h.send(&other, &h.routed(&other, Value::Null)).await,
+        held,
+        "another channel of the same bot waits too"
+    );
+    assert_eq!(
+        within(h.setup.channels(h.a, guild(GUILD_A))).await,
+        Err(DiscordSetupError::Unavailable),
+        "and so does a setup read"
+    );
+    assert!(matches!(
+        within(h.kind.verify(h.a, &other)).await,
+        VerifyOutcome::Failed { .. }
+    ));
+    assert_eq!(
+        h.fake.received().len(),
+        before,
+        "nothing reaches Discord before the limit ends"
+    );
+
+    h.clock.advance(Duration::from_secs(5));
+    h.fake
+        .reply([reply(200, &json!({"id": MESSAGE.to_string()}))]);
+    assert!(matches!(
+        h.send(&other, &h.routed(&other, Value::Null)).await,
+        SendOutcome::Sent(_)
+    ));
+    assert_eq!(h.fake.received().len(), before + 1);
+}
+
+#[tokio::test]
+async fn a_global_limit_met_on_a_read_holds_sends_and_a_route_limit_does_not() {
+    let limited = |headers: &[(&str, &str)], body: &Value| Reply::Status {
+        status: 429,
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .chain([("retry-after".to_owned(), "5".to_owned())])
+            .collect(),
+        body: body.to_string(),
+    };
+    let none = json!({});
+    for (answer, global) in [
+        (limited(&[("x-ratelimit-global", "true")], &none), true),
+        (limited(&[("x-ratelimit-scope", "global")], &none), true),
+        (
+            limited(&[], &json!({"retry_after": 5, "global": true})),
+            true,
+        ),
+        (
+            limited(
+                &[("x-ratelimit-scope", "user")],
+                &json!({"retry_after": 5, "global": false}),
+            ),
+            false,
+        ),
+    ] {
+        let h = harness().await;
+        let destination = h.destination().await;
+        let row = h.routed(&destination, Value::Null);
+        h.fake.reply([answer]);
+        assert_eq!(
+            within(h.setup.channels(h.a, guild(GUILD_A))).await,
+            Err(DiscordSetupError::Unavailable)
+        );
+        let before = h.fake.received().len();
+        h.fake
+            .reply([reply(200, &json!({"id": MESSAGE.to_string()}))]);
+        let sent = h.send(&destination, &row).await;
+        if global {
+            assert_eq!(
+                sent,
+                SendOutcome::Retry {
+                    after: Some(Duration::from_secs(5)),
+                    error: DeliveryError::Http(429),
+                }
+            );
+            assert_eq!(h.fake.received().len(), before, "held without a request");
+        } else {
+            assert!(matches!(sent, SendOutcome::Sent(_)), "{sent:?}");
+        }
+    }
+}

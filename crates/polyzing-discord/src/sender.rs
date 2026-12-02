@@ -31,7 +31,9 @@
 //! **Bot channels.** [`DiscordBot`] is the same client with the bot's token (A §7.4): it posts
 //! each alert to a `discord_bot_channel` destination's channel as `POST /channels/{id}/messages`,
 //! rendered as above with the same allowed mentions, one request at a time per channel and with
-//! the same holds, and reads the guild, channel and role listings for the setup helpers
+//! the same holds, plus one hold for the whole bot: a global 429 (`X-RateLimit-Global`,
+//! `X-RateLimit-Scope: global` or the body's `global`), met on a post or a read, holds every
+//! channel and every read of the token until it ends, without a request, and reads the guild, channel and role listings for the setup helpers
 //! (`crate::setup`). The token goes only in an `Authorization: Bot` header marked sensitive, so
 //! `Debug` of a request shows no token; it is never in a path, a log, an error or a `Debug`.
 //! The token's own buffers are wiped when dropped, but not every copy: the header value and the
@@ -72,7 +74,7 @@ use twilight_http::request::Method;
 use twilight_http::routing::Route;
 use url::Url;
 
-use crate::errors::{bucket_wait, outcome};
+use crate::errors::{bucket_wait, outcome, rate_limit_wait};
 use crate::installations::open_channel;
 use crate::webhook::{DiscordWebhook, open};
 use polyzing_delivery::webhook::MIN_RETRY_AFTER;
@@ -654,6 +656,31 @@ fn empty_like<M: Default>(_map: Option<&M>) -> M {
     M::default()
 }
 
+/// Whether `response` is a global 429: a limit on everything the token sends, every channel and
+/// every read, not one route's bucket. Discord says so in `X-RateLimit-Global`, in
+/// `X-RateLimit-Scope: global` or in the body's `global`.
+fn global_limit(response: &Response) -> bool {
+    /// Only the flag is read; Discord's error body has more members.
+    #[derive(serde::Deserialize)]
+    struct Limited {
+        global: bool,
+    }
+    if response.status.as_u16() != 429 {
+        return false;
+    }
+    let header = |name: &str, global: &str| {
+        response
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case(global))
+    };
+    header("x-ratelimit-global", "true")
+        || header("x-ratelimit-scope", "global")
+        || (!response.truncated
+            && serde_json::from_slice::<Limited>(&response.body).is_ok_and(|body| body.global))
+}
+
 /// Why a bot read gave no answer. Never names the token.
 #[derive(Debug, thiserror::Error)]
 pub enum BotReadError {
@@ -669,6 +696,9 @@ pub enum BotReadError {
     /// The answer was cut or not what Discord documents.
     #[error("Discord's answer could not be read")]
     Unreadable,
+    /// A global rate limit holds every request of the bot for this long; none was sent.
+    #[error("Discord is rate limiting the bot for {} s more", .0.as_secs().max(1))]
+    RateLimited(Duration),
     /// Discord lists more than one listing reads, this many at most; the part read is not used.
     #[error("Discord lists more than {0} entries, the most one listing reads")]
     TooMany(usize),
@@ -679,6 +709,8 @@ pub enum BotReadError {
 pub struct DiscordBot {
     sender: Arc<DiscordSender>,
     token: BotToken,
+    /// When a global rate limit on the token ends: until then no request of the bot is sent.
+    global: Mutex<Option<UtcMillis>>,
 }
 
 impl fmt::Debug for DiscordBot {
@@ -694,7 +726,35 @@ impl DiscordBot {
     /// The bot with `token`, sending and reading through `sender`'s client, cipher and rules.
     #[must_use]
     pub const fn new(sender: Arc<DiscordSender>, token: BotToken) -> Self {
-        Self { sender, token }
+        Self {
+            sender,
+            token,
+            global: Mutex::new(None),
+        }
+    }
+
+    /// How long a global rate limit still holds the bot, forgetting one that has ended.
+    fn global_wait(&self) -> Option<Duration> {
+        let now = self.now();
+        let mut global = self.global.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = (*global).filter(|until| *until > now);
+        *global = until;
+        until.map(|until| until.saturating_duration_since(now))
+    }
+
+    /// Holds every request of the bot when `response` is a global 429, for the wait it asks.
+    fn note_global(&self, response: &Response) {
+        if !global_limit(response) {
+            return;
+        }
+        let wait = rate_limit_wait(response).unwrap_or(MIN_RETRY_AFTER);
+        let until = self.now().saturating_add(wait);
+        tracing::warn!(
+            ?wait,
+            "Discord answered a global rate limit: every request of the bot waits"
+        );
+        let mut global = self.global.lock().unwrap_or_else(PoisonError::into_inner);
+        *global = Some((*global).map_or(until, |held| held.max(until)));
     }
 
     /// The bot's application id.
@@ -718,8 +778,12 @@ impl DiscordBot {
         &self,
         route: &Route<'_>,
     ) -> Result<T, BotReadError> {
+        if let Some(wait) = self.global_wait() {
+            return Err(BotReadError::RateLimited(wait));
+        }
         let request = self.sender.bot_request(&self.token, route, None::<&()>)?;
         let response = self.sender.client.send(request).await?;
+        self.note_global(&response);
         let status = response.status.as_u16();
         if !(200..=299).contains(&status) {
             return Err(BotReadError::Status(status));
@@ -740,8 +804,15 @@ impl DiscordBot {
         let route = Route::CreateMessage {
             channel_id: channel.get(),
         };
+        if let Some(wait) = self.global_wait() {
+            return Ok(Attempt::Held(wait));
+        }
         let request = self.sender.bot_request(&self.token, &route, Some(body))?;
-        Ok(self.sender.attempt(channel, request).await)
+        let attempt = self.sender.attempt(channel, request).await;
+        if let Attempt::Answered(Ok(response)) = &attempt {
+            self.note_global(response);
+        }
+        Ok(attempt)
     }
 }
 
@@ -758,7 +829,8 @@ impl Sender for DiscordBot {
                 return RENDER_FAILURE;
             };
             let channel = channel.channel_key();
-            if let Some(wait) = self.sender.held_for(channel, self.sender.clock.now()) {
+            let held = self.sender.held_for(channel, self.sender.clock.now());
+            if let Some(wait) = held.into_iter().chain(self.global_wait()).max() {
                 return SendOutcome::Retry {
                     after: Some(wait),
                     error: DeliveryError::Http(429),
