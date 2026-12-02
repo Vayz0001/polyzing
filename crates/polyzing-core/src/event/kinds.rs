@@ -270,6 +270,9 @@ pub struct MarketStage {
     pub revision: u16,
     /// The proposed or winning outcome, for the resolution stages.
     pub outcome: Option<String>,
+    /// The market's tags from the Gamma catalogue, so rules that select by tag see the stage;
+    /// empty when the catalogue does not hold the market.
+    pub tags: Vec<Tag>,
 }
 
 impl MarketStage {

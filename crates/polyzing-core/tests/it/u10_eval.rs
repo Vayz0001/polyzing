@@ -532,6 +532,7 @@ impl Gen {
                     ]),
                     revision: 0,
                     outcome: None,
+                    tags: Vec::new(),
                 }),
                 Scope::Public,
                 SourceRef::DataApi,

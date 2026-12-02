@@ -1,2 +1,924 @@
 //! U36 (milestone 2): market lifecycle: no re-emission after restart or startup sync, one listing
 //! per market, disputes, unknown statuses.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
+use polyzing_core::event::fact::FactKey;
+use polyzing_core::event::kinds::{EventKind, MarketRef, MarketStage, MarketStageKind, Tag};
+use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, TxHash};
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
+use polyzing_core::seams::{
+    ChainBlock, EngineStopped, FactSink, FactsItem, GammaOrder, SourceCursor, StopTrigger,
+    stop_signal,
+};
+use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
+use polyzing_net::http::{ClientKind, HttpClient};
+use polyzing_sources::chain::{ChainResolution, PayoutNumerator};
+use polyzing_sources::clob::MarketHint;
+use polyzing_sources::data_api::client::DataApiClient;
+use polyzing_sources::data_api::resolutions::{POLL_EVERY, ResolutionsPoller};
+use polyzing_sources::data_api::tokens::TokenResolver;
+use polyzing_sources::gamma::catalogue::{Catalogue, POLL_EVERY as CATALOGUE_EVERY};
+use polyzing_sources::gamma::client::GammaClient;
+use polyzing_sources::lifecycle::{Lifecycle, LifecycleDeps};
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_testkit::clock::ManualClock;
+use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
+use polyzing_testkit::fake_gamma::FakeGamma;
+use polyzing_testkit::tempdir::TempDir;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use url::Url;
+
+const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
+const EMPTY_PAGE: &[u8] = br#"{"markets":[],"next_cursor":null}"#;
+
+fn ok(body: &[u8]) -> Reply {
+    Reply::Body {
+        status: 200,
+        headers: Vec::new(),
+        body: body.to_vec(),
+    }
+}
+
+fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .query
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn condition(n: u8) -> ConditionId {
+    ConditionId::from_bytes([n; 32])
+}
+
+fn token(n: u8) -> TokenId {
+    let mut bytes = [0_u8; 32];
+    bytes[0] = 0x9a;
+    bytes[31] = n;
+    TokenId::from_be_bytes(bytes)
+}
+
+fn at(seconds: i64) -> UtcMillis {
+    UtcMillis::from_millis(START.as_millis() + seconds * 1_000)
+}
+
+#[cfg(test)]
+fn iso(at: UtcMillis) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(at.as_millis()) * 1_000_000)
+        .unwrap()
+        .format(&Rfc3339)
+        .unwrap()
+}
+
+/// A v1 Gamma market `n`, tagged politics, created and updated at `created`.
+#[cfg(test)]
+fn gamma_market(n: u8, created: UtcMillis) -> Value {
+    let tokens = [
+        token(n.wrapping_mul(2)),
+        token(n.wrapping_mul(2).wrapping_add(1)),
+    ]
+    .map(|token| token.to_string());
+    json!({
+        "id": n.to_string(),
+        "question": format!("Gamma market {n}?"),
+        "conditionId": condition(n).to_string(),
+        "version": "v1",
+        "closed": false,
+        "createdAt": iso(created),
+        "updatedAt": iso(created),
+        "slug": format!("gamma-market-{n}"),
+        "outcomes": "[\"Yes\",\"No\"]",
+        "clobTokenIds": serde_json::to_string(&tokens).unwrap(),
+        "tags": [{"id": "2", "slug": "politics", "label": "Politics"}],
+    })
+}
+
+/// `market` closed at `closed`.
+fn closed_market(n: u8, closed: UtcMillis) -> Value {
+    let mut market = gamma_market(n, closed);
+    market["closed"] = json!(true);
+    market["closedTime"] = json!(iso(closed));
+    market
+}
+
+#[cfg(test)]
+fn page(markets: &[Value]) -> Vec<u8> {
+    serde_json::to_vec(&json!({"markets": markets, "next_cursor": null})).unwrap()
+}
+
+/// The market every `closedTime` read starts with, closed a second after the read, so each
+/// round moves that ordering's watermark: the last item a round sends.
+const PACER: u8 = 0xee;
+
+/// A `/v2/resolutions` row.
+fn resolution(n: u8, status: &str) -> Value {
+    json!({
+        "condition_id": condition(n).to_string(),
+        "status": status,
+        "was_disputed": status == "disputed",
+        "proposed_price": 1,
+    })
+}
+
+#[cfg(test)]
+fn politics() -> Vec<Tag> {
+    vec!["politics".parse().unwrap()]
+}
+
+/// A facts lane that commits each cursor as the engine would once the facts before it are
+/// committed, and keeps every item, in order.
+#[derive(Debug)]
+struct Lane {
+    store: Arc<SqliteStore>,
+    items: watch::Sender<Vec<FactsItem>>,
+}
+
+#[cfg(test)]
+impl Lane {
+    fn new(store: Arc<SqliteStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            items: watch::channel(Vec::new()).0,
+        })
+    }
+
+    /// The facts sent, but the [`PACER`]'s.
+    fn facts(&self) -> Vec<Envelope> {
+        let pacer = FactKey::market_stage(condition(PACER), MarketStageKind::Closed, 0);
+        self.items
+            .borrow()
+            .iter()
+            .filter_map(|item| match item {
+                FactsItem::Fact(envelope) if envelope.fact_key != pacer => {
+                    Some((**envelope).clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many catalogue rounds have ended: each ends with a `closedTime` watermark.
+    fn rounds(&self) -> usize {
+        self.items
+            .borrow()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    FactsItem::Cursor(SourceCursor::GammaWatermark {
+                        order: GammaOrder::ClosedTime,
+                        ..
+                    })
+                )
+            })
+            .count()
+    }
+
+    /// Waits for the round after the `rounds` that had ended.
+    async fn round_ends(&self, rounds: usize) {
+        let mut items = self.items.subscribe();
+        within_a_while(items.wait_for(|_| self.rounds() > rounds))
+            .await
+            .unwrap();
+    }
+
+    fn fact_keys(&self) -> Vec<FactKey> {
+        self.facts()
+            .into_iter()
+            .map(|envelope| envelope.fact_key)
+            .collect()
+    }
+
+    fn stage_cursors(&self) -> Vec<SourceCursor> {
+        self.items
+            .borrow()
+            .iter()
+            .filter_map(|item| match item {
+                FactsItem::Cursor(cursor @ SourceCursor::ResolutionStage { .. }) => Some(*cursor),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl FactSink for Lane {
+    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
+        Box::pin(async move {
+            if let FactsItem::Cursor(cursor) = &item {
+                let batch = Batch {
+                    items: vec![BatchItem::SourceCursor(*cursor)],
+                    lane: BatchLane::Facts,
+                };
+                self.store
+                    .commit_batch(batch)
+                    .await
+                    .map_err(|_| EngineStopped)?;
+            }
+            self.items.send_modify(|items| items.push(item));
+            Ok(())
+        })
+    }
+}
+
+/// What rules need: lifecycle rules, and resolution rules on `watched`.
+fn interest(watched: &[ConditionId]) -> Arc<SourceInterest> {
+    Arc::new(SourceInterest {
+        parts: BTreeSet::from([
+            SourcePart::Lifecycle,
+            SourcePart::Resolutions,
+            SourcePart::Catalogue,
+        ]),
+        markets: watched.iter().map(|condition| (*condition, 1)).collect(),
+        ..SourceInterest::default()
+    })
+}
+
+/// A store, fakes of both APIs and a clock that moves only when told.
+struct World {
+    clock: ManualClock,
+    shared: Arc<dyn Clock>,
+    _dir: TempDir,
+    path: PathBuf,
+    store: Arc<SqliteStore>,
+    data: FakeDataApi,
+    gamma: FakeGamma,
+    budget: Arc<Budget>,
+}
+
+/// One running lifecycle with its catalogue, poller and channels.
+struct Running {
+    lane: Arc<Lane>,
+    lifecycle: Lifecycle,
+    catalogue: Catalogue,
+    poller: ResolutionsPoller,
+    hints: broadcast::Sender<MarketHint>,
+    chain: broadcast::Sender<ChainResolution>,
+    interest: watch::Sender<Arc<SourceInterest>>,
+    stop: StopTrigger,
+    task: JoinHandle<()>,
+}
+
+#[cfg(test)]
+impl Running {
+    async fn stop(self) {
+        self.stop.stop();
+        within_a_while(self.task).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+impl World {
+    async fn new() -> Self {
+        let clock = ManualClock::new(START);
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("polyzing.db");
+        let store = Arc::new(SqliteStore::open(&path, Arc::clone(&shared)).await.unwrap());
+        let gamma = FakeGamma::spawn().await.unwrap();
+        gamma.set_resets(false);
+        gamma.on("/markets/keyset", |_| ok(EMPTY_PAGE));
+        let families = [DATA_API, DATA_API_TRADES, DATA_API_POSITIONS, GAMMA_MARKETS];
+        let budget = Arc::new(Budget::new(Arc::clone(&shared), families).unwrap());
+        Self {
+            clock,
+            shared,
+            _dir: dir,
+            path,
+            store,
+            data: FakeDataApi::spawn().await.unwrap(),
+            gamma,
+            budget,
+        }
+    }
+
+    /// Closes the store and opens it again, as a restart would.
+    async fn restart(&mut self) {
+        self.store.close().await.unwrap();
+        self.store = Arc::new(
+            SqliteStore::open(&self.path, Arc::clone(&self.shared))
+                .await
+                .unwrap(),
+        );
+    }
+
+    fn http(&self) -> HttpClient {
+        HttpClient::new(ClientKind::Polymarket, Arc::clone(&self.shared)).unwrap()
+    }
+
+    fn api(&self) -> DataApiClient {
+        DataApiClient::new(
+            self.http(),
+            Url::parse(&self.data.origin()).unwrap(),
+            Arc::clone(&self.budget),
+            Arc::clone(&self.shared),
+        )
+        .unwrap()
+    }
+
+    /// Commits `cursor` as the engine would.
+    async fn commit_cursor(&self, cursor: SourceCursor) {
+        let batch = Batch {
+            items: vec![BatchItem::SourceCursor(cursor)],
+            lane: BatchLane::Facts,
+        };
+        self.store.commit_batch(batch).await.unwrap();
+    }
+
+    /// Marks the catalogue as synced, with every ordering's watermark at `mark`, as an
+    /// earlier run left it.
+    async fn synced_at(&self, mark: UtcMillis) {
+        for order in [
+            GammaOrder::UpdatedAt,
+            GammaOrder::CreatedAt,
+            GammaOrder::ClosedTime,
+        ] {
+            self.commit_cursor(SourceCursor::GammaWatermark {
+                order,
+                newest: mark,
+            })
+            .await;
+        }
+    }
+
+    /// Answers each Gamma ordering with its markets in `pages` (`open` for the sync walk), none
+    /// otherwise, and every `closedTime` read with the [`PACER`] last.
+    fn gamma_serves(&self, pages: Arc<Mutex<BTreeMap<&'static str, Vec<Value>>>>) {
+        let clock = self.clock.clone();
+        self.gamma.on("/markets/keyset", move |request| {
+            let listing = param(request, "order").unwrap_or("open");
+            let pages = pages.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut markets = pages.get(listing).cloned().unwrap_or_default();
+            if listing == "closedTime" {
+                let paced = clock.now().saturating_add(Duration::from_secs(1));
+                markets.insert(0, closed_market(PACER, paced));
+            }
+            ok(&page(&markets))
+        });
+    }
+
+    /// Answers `/v2/resolutions` with each of `rows`' rows whose condition was asked for.
+    fn resolutions_serve(&self, rows: Arc<Mutex<Vec<Value>>>) {
+        self.data.on("/v2/resolutions", move |request| {
+            let asked = param(request, "condition").unwrap_or_default().to_owned();
+            let rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+            let rows: Vec<&Value> = rows
+                .iter()
+                .filter(|row| {
+                    let id = row["condition_id"].as_str().unwrap_or_default();
+                    asked.split(',').any(|asked| asked == id)
+                })
+                .collect();
+            ok(&serde_json::to_vec(&json!({"data": rows})).unwrap())
+        });
+    }
+
+    fn resolution_calls(&self) -> Vec<Vec<String>> {
+        self.data
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v2/resolutions")
+            .map(|request| {
+                param(request, "condition")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A lifecycle with its catalogue and poller, its hint and chain tasks running.
+    fn start(&self, watched: &[ConditionId]) -> Running {
+        let lane = Lane::new(Arc::clone(&self.store));
+        let tokens = TokenResolver::new(
+            self.api(),
+            Arc::clone(&self.store),
+            Arc::clone(&self.shared),
+        );
+        let gamma = GammaClient::new(
+            self.http(),
+            Url::parse(&self.gamma.origin()).unwrap(),
+            Arc::clone(&self.budget),
+            Arc::clone(&self.shared),
+        )
+        .unwrap();
+        let catalogue = Catalogue::new(
+            gamma,
+            tokens.clone(),
+            Arc::clone(&lane) as Arc<dyn FactSink>,
+            Arc::clone(&self.shared),
+        );
+        let (interest, interest_rx) = watch::channel(interest(watched));
+        let lifecycle = Lifecycle::new(LifecycleDeps {
+            catalogue: catalogue.clone(),
+            tokens,
+            facts: Arc::clone(&lane) as Arc<dyn FactSink>,
+            clock: Arc::clone(&self.shared),
+            interest: interest_rx,
+        });
+        let poller = ResolutionsPoller::new(self.api(), lifecycle.clone());
+        let (hints, _) = broadcast::channel(16);
+        let (chain, _) = broadcast::channel(16);
+        let (stop, signal) = stop_signal();
+        let running = lifecycle.clone();
+        let (hint_rx, chain_rx) = (hints.subscribe(), chain.subscribe());
+        let task = tokio::spawn(async move { running.run(signal, hint_rx, chain_rx).await });
+        Running {
+            lane,
+            lifecycle,
+            catalogue,
+            poller,
+            hints,
+            chain,
+            interest,
+            stop,
+            task,
+        }
+    }
+
+    /// Starts the catalogue and runs its first round (a sync when the store has none, then the
+    /// three orderings) to its end.
+    async fn first_round(&self, running: &Running) -> CatalogueRun {
+        let (stop, signal) = stop_signal();
+        let catalogue = running.catalogue.clone();
+        let rounds = running.lane.rounds();
+        let task = tokio::spawn(async move { catalogue.run(signal).await });
+        running.lane.round_ends(rounds).await;
+        CatalogueRun { stop, task }
+    }
+
+    /// Moves the clock to the catalogue's next round and waits for its end.
+    async fn next_round(&self, running: &Running) {
+        let rounds = running.lane.rounds();
+        within_a_while(self.clock.wait_for_sleepers(1)).await;
+        self.clock.advance(CATALOGUE_EVERY);
+        running.lane.round_ends(rounds).await;
+    }
+}
+
+/// A running catalogue.
+struct CatalogueRun {
+    stop: StopTrigger,
+    task: JoinHandle<()>,
+}
+
+#[cfg(test)]
+impl CatalogueRun {
+    async fn stop(self) {
+        self.stop.stop();
+        within_a_while(self.task).await.unwrap();
+    }
+}
+
+/// `work`, failing the test when it takes more than 30 s of real time.
+#[cfg(test)]
+async fn within_a_while<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .expect("finished within 30 s")
+}
+
+/// Waits, in real time, until `check` holds.
+async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) {
+    within_a_while(async {
+        while !check().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+fn listed(n: u8) -> FactKey {
+    FactKey::market_listed(condition(n))
+}
+
+fn stage(n: u8, stage: MarketStageKind, revision: u16) -> FactKey {
+    FactKey::market_stage(condition(n), stage, revision)
+}
+
+fn hint(n: u8) -> MarketHint {
+    MarketHint::Listed {
+        condition_id: condition(n),
+        tokens: vec![
+            token(n.wrapping_mul(2)),
+            token(n.wrapping_mul(2).wrapping_add(1)),
+        ],
+        at: at(1),
+    }
+}
+
+fn chain_resolution(n: u8, winner: usize) -> ChainResolution {
+    let mut one = [0_u8; 32];
+    one[31] = 1;
+    let payouts = (0..2)
+        .map(|slot| PayoutNumerator::from_be_bytes(if slot == winner { one } else { [0; 32] }))
+        .collect();
+    ChainResolution {
+        condition_id: condition(n),
+        protocol: ProtocolVersion::CtfV1,
+        payouts,
+        tx: TxHash::from_bytes([0xaa; 32]),
+        block: ChainBlock {
+            number: BlockNumber::new(98_000_000),
+            hash: BlockHash::from_bytes([0xbb; 32]),
+            time: at(5),
+        },
+    }
+}
+
+fn market_stage(envelope: &Envelope) -> Option<&MarketStage> {
+    match &envelope.kind {
+        EventKind::MarketLifecycle(stage) => Some(stage),
+        _ => None,
+    }
+}
+
+fn listing_of(envelope: &Envelope) -> Option<&MarketRef> {
+    match &envelope.kind {
+        EventKind::MarketListed(market) => Some(market),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn the_startup_sync_and_first_polls_emit_no_listing() {
+    let world = World::new().await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        (
+            "open",
+            vec![gamma_market(1, at(-60)), gamma_market(2, at(-5))],
+        ),
+        (
+            "updatedAt",
+            vec![gamma_market(2, at(-5)), gamma_market(1, at(-60))],
+        ),
+        (
+            "createdAt",
+            vec![gamma_market(2, at(-5)), gamma_market(1, at(-60))],
+        ),
+        ("closedTime", vec![closed_market(3, at(-10))]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.lane.fact_keys(), [], "a first start is not a burst");
+
+    pages.lock().unwrap_or_else(PoisonError::into_inner).insert(
+        "createdAt",
+        vec![gamma_market(4, at(8)), gamma_market(2, at(-5))],
+    );
+    world.next_round(&running).await;
+    assert_eq!(running.lane.fact_keys(), [listed(4)]);
+    let facts = running.lane.facts();
+    let market = listing_of(&facts[0]).unwrap();
+    assert_eq!(market.tags, politics());
+    assert_eq!(market.question, "Gamma market 4?");
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_market_hinted_first_is_listed_once_when_gamma_confirms_it() {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::new()));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.lane.fact_keys(), [], "not confirmed by Gamma yet");
+
+    // Gamma shows it in both orderings of one round.
+    pages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend([
+            ("updatedAt", vec![gamma_market(7, at(12))]),
+            ("createdAt", vec![gamma_market(7, at(12))]),
+        ]);
+    world.next_round(&running).await;
+    assert_eq!(running.lane.fact_keys(), [listed(7)]);
+    assert_eq!(running.lane.facts()[0].source, SourceRef::Clob);
+
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
+    world.next_round(&running).await;
+    assert_eq!(running.lane.fact_keys(), [listed(7)], "exactly one listing");
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_market_gamma_lists_first_is_not_listed_again_by_its_hint() {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(8, at(3))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.lane.fact_keys(), [listed(8)]);
+    assert_eq!(running.lane.facts()[0].source, SourceRef::Gamma);
+
+    running.hints.send(hint(8)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    assert_eq!(running.lane.fact_keys(), [listed(8)], "exactly one listing");
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_hint_for_a_market_the_catalogue_holds_is_listed_at_once_from_the_clob() {
+    let world = World::new().await;
+    // A first start: the sync stores market 9 without listing it.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![gamma_market(9, at(-2))]),
+        ("updatedAt", vec![gamma_market(9, at(-2))]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    let catalogue = world.first_round(&running).await;
+    catalogue.stop().await;
+    assert_eq!(running.lane.fact_keys(), []);
+
+    running.hints.send(hint(9)).unwrap();
+    eventually(|| async { running.lane.fact_keys() == [listed(9)] }).await;
+    let fact = &running.lane.facts()[0];
+    assert_eq!(fact.source, SourceRef::Clob);
+    assert_eq!(fact.occurred_at, at(1), "the frame's server time");
+    let market = listing_of(fact).unwrap();
+    assert_eq!(market.tags, politics());
+
+    running.hints.send(hint(9)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
+    assert_eq!(running.lane.fact_keys(), [listed(9)], "exactly one listing");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn no_listing_or_stage_while_no_lifecycle_rule_needs_them() {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("createdAt", vec![gamma_market(5, at(3))]),
+        ("closedTime", vec![closed_market(6, at(4))]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    running.interest.send_replace(Arc::new(SourceInterest {
+        parts: BTreeSet::from([SourcePart::TakerTrades, SourcePart::Catalogue]),
+        ..SourceInterest::default()
+    }));
+    let catalogue = world.first_round(&running).await;
+    running.chain.send(chain_resolution(5, 0)).unwrap();
+    eventually(|| async { running.lifecycle.stats().chain_resolutions == 1 }).await;
+    assert_eq!(running.lane.fact_keys(), []);
+    assert_eq!(running.lane.stage_cursors(), []);
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_closure_from_gamma_is_a_closed_stage_with_the_markets_tags() {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "closedTime",
+        vec![closed_market(6, at(4))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(
+        running.lane.fact_keys(),
+        [stage(6, MarketStageKind::Closed, 0)]
+    );
+    let facts = running.lane.facts();
+    assert_eq!(market_stage(&facts[0]).unwrap().tags, politics());
+    assert_eq!(facts[0].source, SourceRef::Gamma);
+    assert_eq!(
+        running.lane.stage_cursors(),
+        [],
+        "closures keep no stage cursor"
+    );
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_after_2_h_with_a_watched_resolved_market_emits_nothing() {
+    let mut world = World::new().await;
+    let rows = Arc::new(Mutex::new(vec![json!({
+        "condition_id": condition(1).to_string(),
+        "status": "resolved",
+        "was_disputed": false,
+        "price": "1",
+        "payouts": ["1", "0"],
+    })]));
+    world.resolutions_serve(Arc::clone(&rows));
+    let running = world.start(&[condition(1)]);
+    running.poller.poll().await.unwrap();
+    assert_eq!(
+        running.lane.fact_keys(),
+        [stage(1, MarketStageKind::Resolved, 0)]
+    );
+    assert_eq!(
+        running.lane.stage_cursors(),
+        [SourceCursor::ResolutionStage {
+            condition: condition(1),
+            stage: MarketStageKind::Resolved,
+            revision: 0,
+        }]
+    );
+    running.poller.poll().await.unwrap();
+    assert_eq!(
+        running.lane.fact_keys().len(),
+        1,
+        "only changes are emitted"
+    );
+    running.stop().await;
+
+    world.restart().await;
+    world.clock.advance(Duration::from_secs(2 * 3_600));
+    let running = world.start(&[condition(1)]);
+    let calls = world.resolution_calls().len();
+    running.poller.poll().await.unwrap();
+    assert_eq!(world.resolution_calls().len(), calls + 1);
+    running.chain.send(chain_resolution(1, 0)).unwrap();
+    eventually(|| async { running.lifecycle.stats().chain_resolutions == 1 }).await;
+    assert_eq!(running.lane.fact_keys(), [], "nothing after the restart");
+    assert_eq!(running.lane.stage_cursors(), []);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_dispute_is_emitted_once_and_a_second_proposal_is_revision_1() {
+    let mut world = World::new().await;
+    let rows = Arc::new(Mutex::new(vec![resolution(2, "initialized")]));
+    world.resolutions_serve(Arc::clone(&rows));
+    let set = |status: &str| {
+        *rows.lock().unwrap_or_else(PoisonError::into_inner) = vec![resolution(2, status)];
+    };
+    let running = world.start(&[condition(2)]);
+    running.poller.poll().await.unwrap();
+    assert_eq!(running.lane.fact_keys(), [], "nothing proposed yet");
+    set("proposed");
+    running.poller.poll().await.unwrap();
+    set("disputed");
+    running.poller.poll().await.unwrap();
+    running.poller.poll().await.unwrap();
+    let first = running.lane.fact_keys();
+    running.stop().await;
+
+    world.restart().await;
+    let running = world.start(&[condition(2)]);
+    running.poller.poll().await.unwrap();
+    assert_eq!(
+        running.lane.fact_keys(),
+        [],
+        "the dispute is not emitted again"
+    );
+    set("proposed");
+    running.poller.poll().await.unwrap();
+    set("resolved");
+    running.poller.poll().await.unwrap();
+    running.poller.poll().await.unwrap();
+    assert_eq!(
+        first,
+        [
+            stage(2, MarketStageKind::ResolutionProposed, 0),
+            stage(2, MarketStageKind::ResolutionDisputed, 0),
+        ]
+    );
+    assert_eq!(
+        running.lane.fact_keys(),
+        [
+            stage(2, MarketStageKind::ResolutionProposed, 1),
+            stage(2, MarketStageKind::Resolved, 0),
+        ]
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_status_strings_are_counted_and_ignored() {
+    let world = World::new().await;
+    let rows = Arc::new(Mutex::new(vec![
+        resolution(3, "settling_somehow"),
+        resolution(4, "proposed"),
+        resolution(5, ""),
+    ]));
+    world.resolutions_serve(Arc::clone(&rows));
+    let running = world.start(&[condition(3), condition(4), condition(5)]);
+    running.poller.poll().await.unwrap();
+    assert_eq!(
+        running.lane.fact_keys(),
+        [stage(4, MarketStageKind::ResolutionProposed, 0)]
+    );
+    assert_eq!(running.lifecycle.stats().unknown_statuses, 2);
+    assert_eq!(
+        running.lane.stage_cursors().len(),
+        1,
+        "no cursor for an unknown status"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_resolution_and_the_api_give_one_resolved_stage_with_outcome_and_tags() {
+    let world = World::new().await;
+    // The catalogue holds market 1 from a first sync.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![gamma_market(1, at(-30))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let rows = Arc::new(Mutex::new(vec![json!({
+        "condition_id": condition(1).to_string(),
+        "status": "resolved",
+        "payouts": ["0", "1"],
+    })]));
+    world.resolutions_serve(Arc::clone(&rows));
+    let running = world.start(&[condition(1)]);
+    world.first_round(&running).await.stop().await;
+
+    running.chain.send(chain_resolution(1, 1)).unwrap();
+    eventually(|| async { running.lane.fact_keys().len() == 1 }).await;
+    running.poller.poll().await.unwrap();
+    assert_eq!(
+        running.lane.fact_keys(),
+        [stage(1, MarketStageKind::Resolved, 0)]
+    );
+    let facts = running.lane.facts();
+    let resolved = market_stage(&facts[0]).unwrap();
+    assert_eq!(resolved.outcome.as_deref(), Some("No"));
+    assert_eq!(resolved.tags, politics());
+    assert_eq!(facts[0].occurred_at, at(5), "the block time");
+    assert_eq!(facts[0].finality, Finality::Final);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn watched_markets_are_asked_20_at_a_time_and_none_means_no_call() {
+    let world = World::new().await;
+    world.resolutions_serve(Arc::new(Mutex::new(Vec::new())));
+    let running = world.start(&[]);
+    running.poller.poll().await.unwrap();
+    assert_eq!(world.resolution_calls(), Vec::<Vec<String>>::new());
+
+    let watched: Vec<ConditionId> = (1..=21).map(condition).collect();
+    running.interest.send_replace(interest(&watched));
+    running.poller.poll().await.unwrap();
+    let mut calls = world.resolution_calls();
+    calls.sort_by_key(Vec::len);
+    assert_eq!(calls.iter().map(Vec::len).collect::<Vec<_>>(), [1, 20]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn the_poller_asks_every_30_s_of_the_clock() {
+    let world = World::new().await;
+    world.resolutions_serve(Arc::new(Mutex::new(vec![resolution(1, "proposed")])));
+    let running = world.start(&[condition(1)]);
+    let (stop, signal) = stop_signal();
+    let poller = running.poller.clone();
+    let task = tokio::spawn(async move { poller.run(signal).await });
+    eventually(|| async { !running.lane.fact_keys().is_empty() }).await;
+    assert_eq!(
+        world.resolution_calls().len(),
+        1,
+        "the first poll is at once"
+    );
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
+    world.clock.advance(POLL_EVERY - Duration::from_secs(1));
+    tokio::task::yield_now().await;
+    assert_eq!(world.resolution_calls().len(), 1, "not before 30 s");
+    world.clock.advance(Duration::from_secs(1));
+    eventually(|| async { world.resolution_calls().len() == 2 }).await;
+    stop.stop();
+    within_a_while(task).await.unwrap();
+    assert_eq!(
+        running.lane.fact_keys(),
+        [stage(1, MarketStageKind::ResolutionProposed, 0)]
+    );
+    running.stop().await;
+}
