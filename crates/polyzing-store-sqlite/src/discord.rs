@@ -199,11 +199,41 @@ mod tests {
                 ..*migration
             })
             .collect();
+        let later: Vec<u32> = MIGRATIONS
+            .iter()
+            .map(|migration| migration.version)
+            .filter(|version| *version > 8)
+            .collect();
+        assert!(!later.is_empty(), "this build has migrations after 0008");
+        // Zero-byte stubs of other units are skipped until written, as 0008 was.
+        let written = |migrations: &[Migration]| -> Vec<u32> {
+            migrations
+                .iter()
+                .filter(|migration| !migration.sql.is_empty())
+                .map(|migration| migration.version)
+                .collect()
+        };
         let mut conn = Connection::open_in_memory().unwrap();
         let first = migrate(&mut conn, &stubbed, T0).unwrap();
+        // Every written migration but 0008 is applied, the last of this build included.
+        assert_eq!(first, written(&stubbed));
         assert!(!first.contains(&8));
-        assert!(first.iter().any(|version| *version > 8));
+        let recorded = |conn: &Connection| -> Vec<u32> {
+            conn.prepare("SELECT version FROM schema_migrations ORDER BY version")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let mut before = recorded(&conn);
+        before.retain(|version| *version > 8);
+        assert_eq!(before, later, "every later migration is recorded first");
+
+        // The upgrade applies exactly 0008, after them, and nothing else.
         assert_eq!(migrate(&mut conn, MIGRATIONS, T0).unwrap(), [8]);
+        assert_eq!(recorded(&conn), written(MIGRATIONS));
+        assert!(migrate(&mut conn, MIGRATIONS, T0).unwrap().is_empty());
         let table: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'discord_installations')",
