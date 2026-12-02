@@ -30,7 +30,7 @@ use crate::chain::decode::{ChainEvent, DecodedLog};
 use crate::chain::legs::LegId;
 use crate::chain::provider::Provider;
 use crate::chain::rpc::{BlockTag, LogFilter};
-use crate::chain::sequencer::{LogKey, Release, SequencedLog, Stream};
+use crate::chain::sequencer::{LogKey, Release, SequencedLog, Stream, Subscription};
 use crate::chain::subscriptions::Carried;
 use crate::chain::{ProviderName, RawLog};
 
@@ -412,9 +412,9 @@ pub async fn sweep<S: SeenFacts>(
 pub struct Checks {
     /// The blocks whose canonical header to read.
     pub headers: BTreeSet<BlockNumber>,
-    /// Blocks to ask another provider for, with the filter of what is missing, when their hash
-    /// turns out canonical.
-    pub retries: Vec<(BlockNumber, BlockHash, LogFilter)>,
+    /// Blocks to ask another provider for, with the subscription its logs go in under and the
+    /// filter of what is missing, when their hash turns out canonical.
+    pub retries: Vec<(BlockNumber, BlockHash, Subscription, LogFilter)>,
 }
 
 /// What the second phase found.
@@ -422,8 +422,9 @@ pub struct Checks {
 pub struct Checked {
     /// The canonical headers read.
     pub headers: BTreeMap<BlockNumber, ChainBlock>,
-    /// What the other providers returned for the retried blocks.
-    pub refetched: Vec<RawLog>,
+    /// What the other providers returned for the retried blocks: by whom, and the subscription
+    /// it goes in under.
+    pub refetched: Vec<(ProviderName, Subscription, RawLog)>,
 }
 
 /// The second phase: canonical headers from the first provider that is final through every one
@@ -475,7 +476,7 @@ pub async fn check(
         &others
     };
     let mut refetched = Vec::new();
-    for (block, hash, filter) in &checks.retries {
+    for (block, hash, subscription, filter) in &checks.retries {
         let canonical = headers.get(block).map(|header: &ChainBlock| header.hash);
         if canonical != Some(*hash) {
             continue;
@@ -485,7 +486,10 @@ pub async fn check(
         })
         .await
         {
-            Ok((_, logs)) => refetched.extend(logs),
+            Ok((provider, logs)) => refetched.extend(
+                logs.into_iter()
+                    .map(|raw| (provider.clone(), *subscription, raw)),
+            ),
             Err(error) => {
                 warn!(%error, block = block.get(), "a missing log's block could not be asked again")
             }

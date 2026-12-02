@@ -45,6 +45,7 @@ use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::abi;
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::{ChainEvent, DecodedLog};
+use polyzing_sources::chain::finality::leg_key;
 use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainStats, ChainTask, WalletLedger};
 use polyzing_sources::chain::provider::{Provider, ProviderConfig, ProviderRole};
 use polyzing_sources::chain::sequencer::{LogKey, Release};
@@ -421,6 +422,8 @@ pub(crate) struct Book {
     pub(crate) stale: Vec<FactKey>,
     /// The newest revision the engine took of each fact.
     pub(crate) revisions: BTreeMap<FactKey, u16>,
+    /// The legs whose fills reached the ledger.
+    pub(crate) ledger_legs: BTreeSet<FactKey>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -588,6 +591,9 @@ impl Positions {
     }
 
     fn add(&mut self, log: &DecodedLog) {
+        if let Some(leg) = leg_key(log) {
+            lock(&self.book).ledger_legs.insert(leg);
+        }
         let ChainEvent::Transfer(transfer) = &log.event else {
             return;
         };

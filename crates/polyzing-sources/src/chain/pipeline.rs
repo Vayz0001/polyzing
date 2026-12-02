@@ -66,7 +66,7 @@ use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
 use crate::chain::rpc::{BlockTag, LogFilter};
 use crate::chain::sequencer::{
-    LogState, Refetch, Release, SequencedLog, Sequencer, Stream, Subscription,
+    Fetched, LogState, Refetch, Release, SequencedLog, Sequencer, Stream, Subscription,
 };
 use crate::chain::subscriptions::{
     Carried, ChainParts, Filters, REFUSED_RETRY, SilenceWatch, UnseenWatch, WalletChunks,
@@ -1484,12 +1484,12 @@ where
         let mut retries = HashSet::new();
         for lacking in &round.lacking {
             checks.headers.insert(lacking.block());
-            if let Some(filter) = self.retry_filter(lacking)
+            if let Some((subscription, filter)) = self.retry_filter(lacking)
                 && retries.insert((lacking.hash(), filter.clone()))
             {
                 checks
                     .retries
-                    .push((lacking.block(), lacking.hash(), filter));
+                    .push((lacking.block(), lacking.hash(), subscription, filter));
             }
         }
         if let Some(through) = self.through(&round, &round.evidence.canonical)
@@ -1642,8 +1642,8 @@ where
         lacking
     }
 
-    /// The filter to ask another provider for a lacking fact with.
-    fn retry_filter(&self, lacking: &Lacking) -> Option<LogFilter> {
+    /// The subscription and filter to ask another provider for a lacking fact with.
+    fn retry_filter(&self, lacking: &Lacking) -> Option<(Subscription, LogFilter)> {
         let trades = self.coverage.get(ChainFilter::Trades).is_some();
         match lacking {
             Lacking::Held(log) => match &log.log.event {
@@ -1663,13 +1663,15 @@ where
                     }
                 }
                 ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => None,
-            },
+            }
+            .map(|filter| (log.subscription, filter)),
             Lacking::Seen { key, .. } => {
                 let (wallet, role) = leg_parts(key)?;
                 if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
-                    self.filters.fills(&[wallet])
+                    let fills = fetch_subscription(Stream::WalletFills);
+                    self.filters.fills(&[wallet]).map(|filter| (fills, filter))
                 } else if trades && role == Role::Taker {
-                    self.filters.trades()
+                    self.filters.trades().map(|filter| (TRADES, filter))
                 } else {
                     None
                 }
@@ -1745,14 +1747,18 @@ where
             .collect();
         let mut canonical = round.evidence.canonical.clone();
         canonical.extend(headers.iter().map(|(number, hash)| (*number, *hash)));
-        let found = Evidence::of(
-            checked
-                .refetched
-                .iter()
-                .filter_map(|raw| self.decoder.decode(raw).ok())
-                .collect::<Vec<_>>()
-                .iter(),
-        );
+        let refetched: Vec<(ProviderName, Subscription, DecodedLog)> = checked
+            .refetched
+            .iter()
+            .filter_map(|(provider, subscription, raw)| {
+                Some((
+                    provider.clone(),
+                    *subscription,
+                    self.decoder.decode(raw).ok()?,
+                ))
+            })
+            .collect();
+        let found = Evidence::of(refetched.iter().map(|(_, _, log)| log));
         let mut missing = 0_u64;
         let mut retracted = Vec::new();
         for lacking in &round.lacking {
@@ -1796,11 +1802,74 @@ where
             metrics::counter!("sweep_missing_total").increment(missing);
         }
         self.final_through = Some(round.to.number);
-        let settled = self
-            .settle(&round, retracted, &canonical, &checked.headers, now)
-            .await;
+        let mut settled = self.redeliver(&round, refetched).await;
+        if settled.is_ok() {
+            settled = self
+                .settle(&round, retracted, &canonical, &checked.headers, now)
+                .await;
+        }
         self.final_through = None;
         settled
+    }
+
+    /// Hands what another provider returned for a lacking block to the sequencer like the
+    /// sweep's own logs: a log the swept provider left out is present, so a recorded fact only
+    /// the other provider had is confirmed, and reaches the ledger, before the step.
+    async fn redeliver(
+        &mut self,
+        round: &Round,
+        refetched: Vec<(ProviderName, Subscription, DecodedLog)>,
+    ) -> Result<(), ChainError> {
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut keys = HashSet::new();
+        let mut blocks: BTreeMap<
+            (BlockNumber, BlockHash, Subscription),
+            (ProviderName, Vec<DecodedLog>),
+        > = BTreeMap::new();
+        for (provider, subscription, log) in refetched {
+            let behind = cursor.is_some_and(|cursor| log.block <= cursor);
+            if log.removed
+                || behind
+                || log.block > round.to.number
+                || !self.coverage.covers(&log)
+                || !keys.insert((subscription, log.key))
+            {
+                continue;
+            }
+            blocks
+                .entry((log.block, log.key.block_hash, subscription))
+                .or_insert_with(|| (provider, Vec::new()))
+                .1
+                .push(log);
+        }
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let mut late = Vec::new();
+        for ((_, hash, subscription), (provider, logs)) in blocks {
+            late.extend(self.fetched_block(&provider, subscription, hash, logs).late);
+        }
+        self.release().await?;
+        self.apply_late(late, &round.provider, round.to.number)
+            .await
+    }
+
+    /// Hands one block's fetched logs of `subscription` to the sequencer; one it holds as
+    /// removed is included again first.
+    fn fetched_block(
+        &mut self,
+        provider: &ProviderName,
+        subscription: Subscription,
+        hash: BlockHash,
+        logs: Vec<DecodedLog>,
+    ) -> Fetched {
+        for log in &logs {
+            if self.sequencer.state(&log.key) == Some(LogState::Removed) {
+                let _arrival = self.sequencer.on_log(provider, subscription, log.clone());
+            }
+        }
+        self.sequencer
+            .on_fetched(provider, subscription, hash, logs)
     }
 
     async fn settle(

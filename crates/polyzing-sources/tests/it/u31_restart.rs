@@ -116,6 +116,36 @@ async fn a_restart_replays_a_revised_leg_at_a_revision_the_engine_takes() {
 }
 
 #[tokio::test]
+async fn a_recorded_fill_only_another_provider_returns_is_confirmed_and_reaches_the_ledger() {
+    let followed = wallet(71);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let fill = Spec::fill(710, followed, Some(wallet(72)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The wallet's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the fill is still pending");
+
+    // After the restart the hot provider's backfill and sweep leave the fill out; the standby,
+    // asked for its block again, has it.
+    rig.model().hot_omit.insert(710);
+    rig.book().ledger_legs.clear();
+    rig.start_live().await;
+    rig.until("finality passes the fill", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert!(rig.book().finals.contains(&fill.leg()), "confirmed final");
+    assert!(
+        rig.book().ledger_legs.contains(&fill.leg()),
+        "the ledger gets it before the step"
+    );
+    assert_eq!(rig.stats().sweep_missing_total, 0);
+    assert_eq!(rig.retractions(&fill.leg()), 0);
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+}
+
+#[tokio::test]
 async fn a_crash_between_two_batches_of_a_range_leaves_cursor_and_positions_consistent() {
     let followed = wallet(23);
     let mut rig = Rig::new(following(&[followed])).await;
