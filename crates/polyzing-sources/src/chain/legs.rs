@@ -3,14 +3,19 @@
 //!
 //! The aggregator takes what the sequencer releases, in batches: every fill of one batch joins its
 //! leg before the leg is emitted, so one closed group's fills make one leg, not a revision. A
-//! leg's amounts are summed over its live fills and its price rounded once from the sums; a
-//! removed fill leaves the leg, and a leg left with no fill is retracted.
+//! leg's amounts are summed over its live fills of one fork and its price rounded once from the
+//! sums; a removed fill leaves the leg, and a leg left with no fill is retracted.
+//!
+//! A reorg can deliver the replacement fork's copy of a fill (another block hash, so another
+//! log) before the old fork's removal. The leg is built from the fills of the fork seen most
+//! recently; the other forks' fills wait aside until a removal or a re-inclusion decides them,
+//! so the two copies are never summed.
 
 use std::collections::{BTreeMap, HashMap};
 
 use polyzing_core::event::fact::{ChainId, FactKey};
 use polyzing_core::event::kinds::{MarketLink, Role, TradeLeg};
-use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId, TxHash, Wallet};
+use polyzing_core::ids::{BlockHash, BlockNumber, ProtocolVersion, TokenId, TxHash, Wallet};
 use polyzing_core::money::{FillAmounts, FillError, Price, Shares, Side, Usdc, notional_and_price};
 
 use crate::chain::ProviderName;
@@ -114,12 +119,17 @@ pub struct LegAggregator {
     fills: HashMap<LogKey, LegId>,
     newest: Option<BlockNumber>,
     windowed_at: Option<BlockNumber>,
+    /// Counts added fills, so a leg knows which of its forks it saw last.
+    added: u64,
 }
 
 #[derive(Debug)]
 struct LegEntry {
+    /// The newest block of any of its fills, for pruning.
     block: BlockNumber,
     fills: BTreeMap<LogKey, Part>,
+    /// The block hash the leg is built from; `None` once no fill is left.
+    fork: Option<BlockHash>,
     revision: Option<u16>,
     live: bool,
 }
@@ -130,6 +140,8 @@ struct Part {
     exchange: Wallet,
     protocol: ProtocolVersion,
     amounts: FillAmounts,
+    /// When it was added, by [`LegAggregator::added`].
+    added: u64,
 }
 
 /// The batch's earliest release of one leg, for output order and attribution.
@@ -197,13 +209,16 @@ impl LegAggregator {
         }
         let block = entry.log.block;
         self.fills.insert(key, id);
+        self.added = self.added.saturating_add(1);
         let leg = self.legs.entry(id).or_insert_with(|| LegEntry {
             block,
             fills: BTreeMap::new(),
+            fork: None,
             revision: None,
             live: false,
         });
-        leg.block = block;
+        leg.block = leg.block.max(block);
+        leg.fork = Some(key.block_hash);
         leg.fills.insert(
             key,
             Part {
@@ -211,24 +226,41 @@ impl LegAggregator {
                 exchange: fill.exchange,
                 protocol: fill.protocol,
                 amounts: fill.amounts,
+                added: self.added,
             },
         );
         self.newest = self.newest.max(Some(block));
         true
     }
 
+    /// Removes a fill; whether the leg as built changed, which a fill of a fork set aside does not.
     fn remove_fill(&mut self, key: &LogKey) -> bool {
         let Some(id) = self.fills.remove(key) else {
             return false;
         };
-        self.legs
-            .get_mut(&id)
-            .is_some_and(|leg| leg.fills.remove(key).is_some())
+        let Some(leg) = self.legs.get_mut(&id) else {
+            return false;
+        };
+        if leg.fills.remove(key).is_none() || leg.fork != Some(key.block_hash) {
+            return false;
+        }
+        if !leg
+            .fills
+            .keys()
+            .any(|kept| kept.block_hash == key.block_hash)
+        {
+            leg.fork = leg
+                .fills
+                .iter()
+                .max_by_key(|(_, part)| part.added)
+                .map(|(kept, _)| kept.block_hash);
+        }
+        true
     }
 
     fn update(&mut self, id: LegId, touch: Touch) -> Option<LegUpdate> {
         let entry = self.legs.get_mut(&id)?;
-        if entry.fills.is_empty() {
+        let Some(fork) = entry.fork else {
             if !entry.live {
                 return None;
             }
@@ -237,8 +269,8 @@ impl LegAggregator {
                 id,
                 provider: touch.provider,
             });
-        }
-        match leg_of(&id, &entry.fills) {
+        };
+        match leg_of(&id, fork, &entry.fills) {
             Ok(leg) => {
                 let revision = entry.revision.map_or(0, |last| last.saturating_add(1));
                 entry.revision = Some(revision);
@@ -288,11 +320,16 @@ fn touch(touched: &mut HashMap<LegId, Touch>, id: LegId, entry: &SequencedLog) {
     touch.delayed |= entry.delayed;
 }
 
-/// The leg of `fills`, which is not empty.
-fn leg_of(id: &LegId, fills: &BTreeMap<LogKey, Part>) -> Result<TradeLeg, LegError> {
+/// The leg of the fills of `fork`, of which there is at least one.
+fn leg_of(
+    id: &LegId,
+    fork: BlockHash,
+    fills: &BTreeMap<LogKey, Part>,
+) -> Result<TradeLeg, LegError> {
+    let forked = || fills.iter().filter(|(key, _)| key.block_hash == fork);
     let mut shares = Shares::ZERO;
     let mut notional = Usdc::ZERO;
-    for part in fills.values() {
+    for (_, part) in forked() {
         shares = shares
             .checked_add(part.amounts.shares)
             .ok_or(LegError::AmountOverflow)?;
@@ -300,9 +337,9 @@ fn leg_of(id: &LegId, fills: &BTreeMap<LogKey, Part>) -> Result<TradeLeg, LegErr
             .checked_add(part.amounts.notional)
             .ok_or(LegError::AmountOverflow)?;
     }
-    let count = u16::try_from(fills.len()).map_err(|_| LegError::TooManyFills)?;
-    // Every fill of one transaction is in one block; the first fill speaks for the leg.
-    let Some((key, first)) = fills.iter().next() else {
+    let count = u16::try_from(forked().count()).map_err(|_| LegError::TooManyFills)?;
+    // Every fill of one transaction on one fork is in one block; the first speaks for the leg.
+    let Some((key, first)) = forked().next() else {
         return Err(LegError::Price(FillError::ZeroShares));
     };
     Ok(TradeLeg {

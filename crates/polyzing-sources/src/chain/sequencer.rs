@@ -7,10 +7,11 @@
 //! The sequencer is a state machine without I/O: the chain task feeds it logs, heads and
 //! fetched blocks, drives its fallback timer through the [`Clock`], and drains what it releases.
 //! An S2/S3 log waits in its group until the group closes, then until no group of an earlier
-//! block is open anywhere (so a log of one wallet and token never overtakes an earlier block's on
-//! another provider) and no earlier held log or paused backfill shares its wallet and token. A
-//! released log keeps only its key, until finality prunes it or it falls [`RETAINED_BLOCKS`]
-//! behind the newest head.
+//! block is open anywhere and no refetch of an earlier block is outstanding (so a log of one
+//! wallet and token never overtakes an earlier block's on another provider), and no earlier held
+//! log or paused backfill shares its wallet and token. A released log keeps only its key, until
+//! finality prunes it or it falls [`RETAINED_BLOCKS`] behind the newest head; a log arriving
+//! below either bound is late, so a forgotten log is never released twice.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use polyzing_core::clock::{Clock, Sleep, UtcMillis};
 use polyzing_core::ids::{BlockHash, BlockNumber, TokenId, TxHash, Wallet};
 
+use crate::chain::contracts::ContractRegistry;
 use crate::chain::decode::{ChainEvent, DecodedLog};
 use crate::chain::{ProviderName, RawLog};
 
@@ -95,7 +97,8 @@ pub enum Arrival {
     Duplicate,
     /// A removal: retracted if it had been released, dropped if it was waiting.
     Removed,
-    /// At or below the block finality pruned through: the caller handles it as a late log.
+    /// Below the retained keys (finality pruned them, or they fell [`RETAINED_BLOCKS`] behind the
+    /// newest head): the caller handles it as a late log.
     Late,
 }
 
@@ -122,7 +125,8 @@ pub enum Release {
 }
 
 /// A group the fallback timer closed: its provider may have died mid-block, so the chain task
-/// refetches the block by hash and hands the logs to [`Sequencer::on_fetched`].
+/// refetches the block by hash and hands the logs to [`Sequencer::on_fetched`], or calls
+/// [`Sequencer::give_up`]. Until one of them answers it, later blocks are held back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refetch {
     /// The provider whose group it was.
@@ -169,29 +173,46 @@ struct Tracked {
 #[derive(Debug)]
 pub struct Sequencer {
     clock: Arc<dyn Clock>,
+    /// The zero address and the registry's contracts. They move every wallet's tokens (mints,
+    /// burns, matches), so a log held for one wallet never holds back another through them.
+    shared: HashSet<Wallet>,
     tracked: HashMap<LogKey, Tracked>,
     /// Keys of released and removed logs by block, for pruning.
     settled: BTreeMap<BlockNumber, Vec<LogKey>>,
     groups: HashMap<GroupId, Group>,
     ready: BTreeMap<ReadyKey, SequencedLog>,
     paused: HashMap<Wallet, u32>,
+    /// Refetches the fallback asked for and nothing has answered, with their block.
+    refetching: HashMap<(Subscription, BlockHash), BlockNumber>,
+    /// Block hashes a removal named, with their block, until a live log of the block arrives.
+    orphaned: HashMap<BlockHash, BlockNumber>,
     outbox: Vec<Release>,
-    pruned_through: Option<BlockNumber>,
+    /// Keys below this block are forgotten, and a log arriving there is late.
+    forgotten_below: BlockNumber,
 }
 
 impl Sequencer {
-    /// An empty sequencer timing its groups on `clock`.
+    /// An empty sequencer timing its groups on `clock`, for the contracts of `registry`.
     #[must_use]
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    pub fn new(clock: Arc<dyn Clock>, registry: &ContractRegistry) -> Self {
+        let shared = registry
+            .contracts()
+            .iter()
+            .map(|contract| contract.address)
+            .chain([Wallet::from_bytes([0; 20])])
+            .collect();
         Self {
             clock,
+            shared,
             tracked: HashMap::new(),
             settled: BTreeMap::new(),
             groups: HashMap::new(),
             ready: BTreeMap::new(),
             paused: HashMap::new(),
+            refetching: HashMap::new(),
+            orphaned: HashMap::new(),
             outbox: Vec::new(),
-            pruned_through: None,
+            forgotten_below: BlockNumber::new(0),
         }
     }
 
@@ -213,7 +234,7 @@ impl Sequencer {
     }
 
     /// `provider`'s new head: its groups of earlier blocks are complete. Keys more than
-    /// [`RETAINED_BLOCKS`] below it are forgotten.
+    /// [`RETAINED_BLOCKS`] below it are forgotten, and a log there is [`Arrival::Late`].
     pub fn on_head(&mut self, provider: &ProviderName, head: BlockNumber) {
         let complete: Vec<GroupId> = self
             .groups
@@ -229,8 +250,10 @@ impl Sequencer {
     }
 
     /// The complete logs of `subscription` in the block `block_hash`, from `eth_getLogs`: every
-    /// group of that subscription and block closes, and the logs not seen yet are released as
-    /// delayed, so a late fill becomes a leg revision. Returns how many were new.
+    /// group of that subscription and block closes, its refetch is answered, and the logs not
+    /// seen yet are released as delayed, so a late fill becomes a leg revision. A fetch never
+    /// re-includes: logs of a block a removal orphaned are dropped, since a node can still serve
+    /// that block by hash. Returns how many were new.
     pub fn on_fetched(
         &mut self,
         provider: &ProviderName,
@@ -247,8 +270,12 @@ impl Sequencer {
         for id in &complete {
             self.close(id);
         }
+        self.refetching.remove(&(subscription, block_hash));
         let mut new = 0usize;
         for log in logs {
+            if self.is_orphaned(&log.key) {
+                continue;
+            }
             let entry = SequencedLog {
                 provider: provider.clone(),
                 subscription,
@@ -264,7 +291,7 @@ impl Sequencer {
     }
 
     /// Closes the groups open for [`FALLBACK_CLOSE`] or longer and returns them, by block, for
-    /// a refetch.
+    /// a refetch. Their logs go out; later blocks wait until each refetch is answered.
     pub fn close_expired(&mut self) -> Vec<Refetch> {
         let now = self.clock.now();
         let mut due: Vec<(BlockNumber, GroupId)> = self
@@ -281,8 +308,10 @@ impl Sequencer {
                 b.block_hash,
             ))
         });
-        for (_, id) in &due {
+        for (block, id) in &due {
             self.close(id);
+            self.refetching
+                .insert((id.subscription, id.block_hash), *block);
         }
         self.release_ready();
         due.into_iter()
@@ -293,6 +322,19 @@ impl Sequencer {
                 block_hash: id.block_hash,
             })
             .collect()
+    }
+
+    /// Gives up on `refetch`: what its group missed stays missing, and the later blocks it held
+    /// back go out. Returns whether it was outstanding.
+    pub fn give_up(&mut self, refetch: &Refetch) -> bool {
+        let outstanding = self
+            .refetching
+            .remove(&(refetch.subscription, refetch.block_hash))
+            .is_some();
+        if outstanding {
+            self.release_ready();
+        }
+        outstanding
     }
 
     /// When the next group's fallback timer is due.
@@ -336,10 +378,6 @@ impl Sequencer {
     /// Forgets every released log at or below `block`, which finality has swept; a log arriving
     /// there later is [`Arrival::Late`].
     pub fn prune_through(&mut self, block: BlockNumber) {
-        if self.pruned_through.is_some_and(|pruned| pruned >= block) {
-            return;
-        }
-        self.pruned_through = Some(block);
         self.forget_below(BlockNumber::new(block.get().saturating_add(1)));
     }
 
@@ -354,12 +392,14 @@ impl Sequencer {
         self.tracked.get(key).map(|tracked| tracked.state)
     }
 
-    /// The lowest block of a log still held: no finality step may pass it.
+    /// The lowest block of a log still held or of an outstanding refetch: no finality step may
+    /// pass it.
     #[must_use]
     pub fn lowest_held_block(&self) -> Option<BlockNumber> {
         let grouped = self.groups.values().map(|group| group.block).min();
         let ready = self.ready.keys().next().map(|(block, _, _)| *block);
-        grouped.into_iter().chain(ready).min()
+        let refetching = self.refetching.values().min().copied();
+        grouped.into_iter().chain(ready).chain(refetching).min()
     }
 
     /// How long the oldest open group has been open.
@@ -380,16 +420,16 @@ impl Sequencer {
     }
 
     fn arrive(&mut self, entry: SequencedLog) -> Arrival {
-        if self
-            .pruned_through
-            .is_some_and(|pruned| entry.log.block <= pruned)
-        {
+        if entry.log.block < self.forgotten_below {
             return Arrival::Late;
         }
         if entry.log.removed {
             return self.remove(entry);
         }
         let key = entry.log.key;
+        if !entry.delayed {
+            self.orphaned.remove(&key.block_hash);
+        }
         let known = self
             .tracked
             .get(&key)
@@ -437,6 +477,7 @@ impl Sequencer {
             }
             None => self.index_settled(block, key),
         }
+        self.orphaned.insert(key.block_hash, block);
         self.tracked.insert(
             key,
             Tracked {
@@ -505,6 +546,15 @@ impl Sequencer {
         self.outbox.push(Release::Log(entry));
     }
 
+    /// Whether a fetched copy of `key` must be dropped: the log was removed, or its block was.
+    fn is_orphaned(&self, key: &LogKey) -> bool {
+        self.orphaned.contains_key(&key.block_hash)
+            || self
+                .tracked
+                .get(key)
+                .is_some_and(|tracked| tracked.state == LogState::Removed)
+    }
+
     fn index_settled(&mut self, block: BlockNumber, key: LogKey) {
         self.settled.entry(block).or_default().push(key);
     }
@@ -543,17 +593,24 @@ impl Sequencer {
         }
     }
 
-    /// Releases closed logs in block order while no earlier group is open, skipping (and then
-    /// blocking) wallet-token pairs that an earlier held log or a paused wallet holds back.
+    /// Releases closed logs in block order while no group of their block or an earlier one is
+    /// open and no refetch of an earlier block is outstanding, skipping (and then blocking)
+    /// wallet-token pairs that an earlier held log or a paused wallet holds back.
     fn release_ready(&mut self) {
         let open_floor = self.groups.values().map(|group| group.block).min();
+        // A refetch may still bring logs of its own block, which may follow that block's released
+        // logs but no later block's.
+        let refetch_floor = self.refetching.values().min().copied();
         let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
         let mut going: Vec<ReadyKey> = Vec::new();
         for (ready_key, entry) in &self.ready {
-            if open_floor.is_some_and(|floor| ready_key.0 >= floor) {
+            let block = ready_key.0;
+            if open_floor.is_some_and(|floor| block >= floor)
+                || refetch_floor.is_some_and(|floor| block > floor)
+            {
                 break;
             }
-            let pairs = pairs(&entry.log.event);
+            let pairs = self.pairs(&entry.log.event);
             let held = pairs
                 .iter()
                 .any(|pair| blocked.contains(pair) || self.paused.contains_key(&pair.0));
@@ -574,8 +631,14 @@ impl Sequencer {
         }
     }
 
-    /// Forgets released and removed logs below `block`; held logs stay.
+    /// Forgets released and removed logs below `block` (held logs stay), and makes a log arriving
+    /// there late. Never moves back.
     fn forget_below(&mut self, block: BlockNumber) {
+        if block <= self.forgotten_below {
+            return;
+        }
+        self.forgotten_below = block;
+        self.orphaned.retain(|_, orphan| *orphan >= block);
         let kept = self.settled.split_off(&block);
         let old = std::mem::replace(&mut self.settled, kept);
         for key in old.into_values().flatten() {
@@ -588,17 +651,20 @@ impl Sequencer {
             }
         }
     }
-}
 
-/// The (wallet, token) pairs a log moves, which S2/S3 release keeps in block order.
-fn pairs(event: &ChainEvent) -> Vec<(Wallet, TokenId)> {
-    match event {
-        ChainEvent::Fill(fill) => vec![(fill.maker, fill.token)],
-        ChainEvent::Transfer(transfer) => transfer
-            .items
-            .iter()
-            .flat_map(|item| [(transfer.from, item.token), (transfer.to, item.token)])
-            .collect(),
-        ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => Vec::new(),
+    /// The (wallet, token) pairs a log moves, which S2/S3 release keeps in block order; the
+    /// shared addresses are left out.
+    fn pairs(&self, event: &ChainEvent) -> Vec<(Wallet, TokenId)> {
+        let own = |(wallet, _): &(Wallet, TokenId)| !self.shared.contains(wallet);
+        match event {
+            ChainEvent::Fill(fill) => [(fill.maker, fill.token)].into_iter().filter(own).collect(),
+            ChainEvent::Transfer(transfer) => transfer
+                .items
+                .iter()
+                .flat_map(|item| [(transfer.from, item.token), (transfer.to, item.token)])
+                .filter(own)
+                .collect(),
+            ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => Vec::new(),
+        }
     }
 }
