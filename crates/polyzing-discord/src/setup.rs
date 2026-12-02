@@ -10,7 +10,8 @@
 //! to Discord, as an unknown guild does. Names are Discord's, untrusted text that pages escape.
 //!
 //! A listing's answer is read up to the Discord client's body limit (64 KiB); a guild with so many
-//! channels or roles that the answer is cut answers `Unavailable`.
+//! channels or roles that the answer is cut answers `Unavailable`. Guilds are read 50 a page, at
+//! most 1,000 in all: a bot in more answers `Unavailable` and claims nothing, never a part of them.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -33,11 +34,15 @@ use crate::sender::{BotReadError, DiscordBot};
 /// (1 << 14).
 pub const INVITE_PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 14);
 
-/// The most guilds Discord lists in one page.
-const GUILD_PAGE: u16 = 200;
+/// Guilds asked for per page: a page of 50 stays well under the client's 64 KiB answer limit,
+/// where Discord's most (200) might not.
+const GUILD_PAGE: u16 = 50;
 
 /// The most guild pages read in one listing: a self-hosted bot is in a few guilds.
-const MAX_GUILD_PAGES: usize = 10;
+const MAX_GUILD_PAGES: usize = 20;
+
+/// The most guilds one listing reads.
+const MAX_GUILDS: usize = GUILD_PAGE as usize * MAX_GUILD_PAGES;
 
 /// Discord's `GUILD_TEXT` and `GUILD_ANNOUNCEMENT` channel types, the ones a bot channel
 /// destination posts in.
@@ -85,18 +90,32 @@ struct ListedRole {
     position: i64,
 }
 
+/// The page of the bot's guilds after the guild `after`.
+async fn guild_page(
+    bot: &DiscordBot,
+    after: Option<u64>,
+) -> Result<Vec<ListedGuild>, BotReadError> {
+    let route = Route::GetGuilds {
+        after,
+        before: None,
+        limit: Some(GUILD_PAGE),
+        shard: None,
+    };
+    bot.read(&route).await
+}
+
 /// Every guild the bot is in, ascending by id.
+///
+/// # Errors
+///
+/// [`BotReadError::TooMany`] when the bot is in more than [`MAX_GUILDS`]: a cut list would leave
+/// the rest unclaimed and unlisted, as if the bot were not in them.
 pub(crate) async fn bot_guilds(bot: &DiscordBot) -> Result<Vec<DiscordGuild>, BotReadError> {
     let mut guilds = Vec::new();
     let mut after = None;
+    let mut complete = false;
     for _ in 0..MAX_GUILD_PAGES {
-        let route = Route::GetGuilds {
-            after,
-            before: None,
-            limit: Some(GUILD_PAGE),
-            shard: None,
-        };
-        let page: Vec<ListedGuild> = bot.read(&route).await?;
+        let page = guild_page(bot, after).await?;
         let full = page.len() >= usize::from(GUILD_PAGE);
         after = page.iter().map(|guild| guild.id.get()).max();
         guilds.extend(page.into_iter().map(|guild| DiscordGuild {
@@ -104,8 +123,13 @@ pub(crate) async fn bot_guilds(bot: &DiscordBot) -> Result<Vec<DiscordGuild>, Bo
             name: guild.name,
         }));
         if !full || after.is_none() {
+            complete = true;
             break;
         }
+    }
+    // Every page read was full: one more tells a complete list from a cut one.
+    if !complete && !guild_page(bot, after).await?.is_empty() {
+        return Err(BotReadError::TooMany(MAX_GUILDS));
     }
     guilds.sort_unstable_by_key(|guild| guild.id);
     guilds.dedup_by_key(|guild| guild.id);

@@ -669,6 +669,9 @@ pub enum BotReadError {
     /// The answer was cut or not what Discord documents.
     #[error("Discord's answer could not be read")]
     Unreadable,
+    /// Discord lists more than one listing reads, this many at most; the part read is not used.
+    #[error("Discord lists more than {0} entries, the most one listing reads")]
+    TooMany(usize),
 }
 
 /// The Discord bot: the Discord client with the bot's token. It sends `discord_bot_channel`

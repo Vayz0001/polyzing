@@ -607,8 +607,8 @@ async fn opening_the_setup_listing_claims_guilds_the_bot_joined_since_startup() 
     assert_eq!(
         paths(&received),
         [
-            "GET /api/v10/users/@me/guilds?limit=200",
-            "GET /api/v10/users/@me/guilds?limit=200"
+            "GET /api/v10/users/@me/guilds?limit=50",
+            "GET /api/v10/users/@me/guilds?limit=50"
         ]
     );
 }
@@ -783,7 +783,7 @@ async fn the_token_goes_only_in_a_bot_authorization_header() {
     let head = within(request).await.unwrap();
     let lower = head.to_ascii_lowercase();
     assert!(
-        lower.starts_with("get /api/v10/users/@me/guilds?limit=200 http/1.1\r\n"),
+        lower.starts_with("get /api/v10/users/@me/guilds?limit=50 http/1.1\r\n"),
         "{head}"
     );
     assert!(
@@ -845,4 +845,72 @@ impl polyzing_store::discord::DiscordInstallationStore for NoInstalls {
     async fn owns_guild(&self, _tenant: TenantId, _guild: DiscordGuildId) -> StoreResult<bool> {
         Ok(false)
     }
+}
+
+// --- Guild inventory --------------------------------------------------------------------------
+
+/// The guilds of one page of the guild listing: `count` of them, ids from `first` up.
+fn guild_page(first: u64, count: u64) -> Reply {
+    let guilds: Vec<Value> = (first..first + count)
+        .map(|id| json!({"id": id.to_string(), "name": format!("Guild {id}")}))
+        .collect();
+    reply(200, &Value::from(guilds))
+}
+
+/// Guilds per page and pages per listing: 50 guilds' JSON stays well under the client's 64 KiB.
+const GUILD_PAGE: u64 = 50;
+const GUILD_PAGES: u64 = 20;
+
+#[tokio::test]
+async fn a_bot_in_more_guilds_than_one_listing_reads_is_never_listed_in_part() {
+    let h = harness().await;
+    // Every page full, and one more guild past the last page read.
+    h.fake.reply(
+        (0..GUILD_PAGES)
+            .map(|page| guild_page(GUILD_A + page * GUILD_PAGE, GUILD_PAGE))
+            .chain([guild_page(GUILD_A + GUILD_PAGES * GUILD_PAGE, 1)]),
+    );
+    let claimed = within(h.installs.claim_all()).await;
+    assert!(claimed.is_err(), "{claimed:?}");
+    assert!(
+        h.store.installed_guilds(h.a).await.unwrap().is_empty(),
+        "nothing is claimed from a partial list"
+    );
+    let asked = paths(&h.fake.received());
+    assert_eq!(asked.len(), usize::try_from(GUILD_PAGES + 1).unwrap());
+    assert!(
+        asked[0].ends_with(&format!("limit={GUILD_PAGE}")),
+        "{asked:?}"
+    );
+    assert!(
+        asked[1].contains(&format!("after={}", GUILD_A + GUILD_PAGE - 1)),
+        "{asked:?}"
+    );
+
+    h.fake.reply(
+        (0..GUILD_PAGES)
+            .map(|page| guild_page(GUILD_A + page * GUILD_PAGE, GUILD_PAGE))
+            .chain([guild_page(GUILD_A + GUILD_PAGES * GUILD_PAGE, 1)]),
+    );
+    assert_eq!(
+        within(h.setup.guilds(h.a)).await.unwrap_err(),
+        DiscordSetupError::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn a_bot_in_as_many_guilds_as_one_listing_reads_lists_them_all() {
+    let h = harness().await;
+    // Every page full, then an empty one: the list is complete.
+    h.fake.reply(
+        (0..GUILD_PAGES)
+            .map(|page| guild_page(GUILD_A + page * GUILD_PAGE, GUILD_PAGE))
+            .chain([guild_page(0, 0)]),
+    );
+    let owned = within(h.installs.claim_all()).await.unwrap();
+    assert_eq!(owned, usize::try_from(GUILD_PAGES * GUILD_PAGE).unwrap());
+    assert_eq!(
+        h.fake.received().len(),
+        usize::try_from(GUILD_PAGES + 1).unwrap()
+    );
 }
