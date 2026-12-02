@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use polyzing_core::event::alert::TransitionKind;
-use polyzing_core::ids::{DestinationId, RuleId, TenantId};
+use polyzing_core::ids::{DestinationId, RuleId, SourceId, TenantId};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::AlertOrigin;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
@@ -15,6 +15,7 @@ use polyzing_store::contract::Backend;
 use polyzing_store::contract::alerts::{
     PUSH, T0, at, deliveries, fact, new_alert, nth, transition,
 };
+use polyzing_store::contract::events::connector;
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::export::{
     EXPORT_FORMAT, EraseError, ExportSection, TenantDataStore, erase_tenant,
@@ -822,4 +823,70 @@ async fn a_deleted_tenants_claimed_delivery_is_never_authorized_to_send() {
         again.is_empty(),
         "nothing of the deleted tenant is claimed again"
     );
+}
+
+/// Commits connector events `keys` of `tenant`.
+async fn events(store: &SqliteStore, tenant: TenantId, keys: &[&str]) -> TestResult<()> {
+    let mut items = Vec::new();
+    for key in keys {
+        let event = connector(tenant, SourceId::new(T0), key.parse()?, "app.deploy", T0);
+        items.push(BatchItem::Event(event));
+    }
+    store
+        .commit_batch(Batch {
+            items,
+            lane: BatchLane::Facts,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The tenant's highest event `seq`.
+async fn max_seq(store: &SqliteStore, tenant: TenantId) -> StoreResult<i64> {
+    let sql = format!(
+        "SELECT coalesce(max(seq), 0) FROM events WHERE tenant_id = {}",
+        key(tenant)
+    );
+    count(store, sql).await
+}
+
+async fn seq_floor(store: &SqliteStore) -> StoreResult<i64> {
+    count(store, "SELECT seq_floor FROM instance".to_owned()).await
+}
+
+#[tokio::test]
+async fn a_seq_never_goes_back_after_a_deleted_tenant_and_a_restart() {
+    let (backend, store, a, b) = tenants().await.unwrap();
+    events(&store, b, &["b-1", "b-2"]).await.unwrap();
+    events(&store, a, &["a-1", "a-2", "a-3"]).await.unwrap();
+    let theirs = max_seq(&store, b).await.unwrap();
+    let ours = max_seq(&store, a).await.unwrap();
+    assert!(theirs < ours);
+    erase_tenant(&store, a, PRUNE_BATCH).await.unwrap();
+    let store = backend.reopen(store).await.unwrap();
+    events(&store, b, &["b-3"]).await.unwrap();
+    let next = max_seq(&store, b).await.unwrap();
+    assert!(
+        next > ours,
+        "a cursor past {ours} would never see seq {next} of the surviving tenant"
+    );
+    assert_eq!(seq_floor(&store).await.unwrap(), ours);
+}
+
+#[tokio::test]
+async fn a_refused_or_unknown_deletion_leaves_the_seq_floor_alone() {
+    let (_backend, store, a, _b) = tenants().await.unwrap();
+    events(&store, a, &["a-1", "a-2"]).await.unwrap();
+    assert_eq!(seq_floor(&store).await.unwrap(), 0);
+    let default = store.ensure_default_tenant(T0).await.unwrap();
+    assert!(matches!(
+        store.delete_tenant(default).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.delete_tenant(TenantId::new(T0)).await,
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(seq_floor(&store).await.unwrap(), 0);
 }

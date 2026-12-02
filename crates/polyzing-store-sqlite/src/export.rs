@@ -10,7 +10,9 @@
 //! Deletion is one writer job: deleting the tenant's row cascades to every row it owns, as every
 //! tenant table references `tenants` ON DELETE CASCADE, directly or through its parent. Its
 //! queued delivery rows go in the same transaction, so `mark_sent`, which authorizes every
-//! request in the writer, finds nothing to authorize afterwards.
+//! request in the writer, finds nothing to authorize afterwards. The same transaction raises the
+//! instance's seq floor to the highest seq committed, so the deleted tenant's seqs are never
+//! handed out again after a restart.
 
 use std::path::Path;
 
@@ -25,7 +27,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::pragmas::{self, PragmaError};
-use crate::store::{SqliteStore, store_error};
+use crate::store::{SqliteStore, highest_seq, store_error};
 use crate::tenancy::tenant_key;
 use crate::writer::WriteLane;
 
@@ -415,6 +417,20 @@ fn delete(tx: &Transaction<'_>, tenant: TenantId) -> StoreResult<()> {
         .map_err(store_error)?;
     if default {
         return Err(StoreError::Conflict);
+    }
+    // The tenant may hold the highest seqs; the floor keeps a restart from handing them out
+    // again (migration 0015). A refused deletion rolls it back with the job.
+    let highest = highest_seq(tx).map_err(store_error)?;
+    let raised = tx
+        .execute(
+            "UPDATE instance SET seq_floor = max(seq_floor, ?1)",
+            [highest.get()],
+        )
+        .map_err(store_error)?;
+    if raised != 1 {
+        return Err(StoreError::Backend(
+            format!("the instance row is missing: {raised} rows updated").into(),
+        ));
     }
     match tx
         .execute("DELETE FROM tenants WHERE id = ?1", [key])
