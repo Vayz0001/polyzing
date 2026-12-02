@@ -52,8 +52,8 @@ use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tracing::{error, warn};
 
 use crate::chain::backfill::{
-    BACKFILL_RETRY, BACKFILL_TRIES, BACKFILL_WINDOW, Backfill, BackfillLogs, FetchError, Owing,
-    fetch, on_first,
+    self, BACKFILL_RETRY, BACKFILL_TRIES, BACKFILL_WINDOW, Backfill, BackfillLogs, FetchError,
+    Owing, fetch, on_first,
 };
 use crate::chain::blocktime::BlockTimes;
 use crate::chain::contracts::ContractRegistry;
@@ -344,23 +344,27 @@ struct Unsent {
     final_through: Option<BlockNumber>,
     /// Made by a sweep, whose retractions are final.
     in_sweep: bool,
-    /// Block times already known for it, such as the headers its sweep read.
-    times: BTreeMap<BlockNumber, UtcMillis>,
+    /// Block times already known for it, by block and hash, such as the headers its sweep read.
+    times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
 }
 
 impl Unsent {
-    fn has_leg_at(&self, block: BlockNumber) -> bool {
+    fn has_leg_at(&self, header: &ChainBlock) -> bool {
         self.updates.iter().any(|update| match update {
-            LegUpdate::Revised { leg, .. } => leg.block == block,
+            LegUpdate::Revised { leg, .. } => {
+                leg.block == header.number && leg.block_hash == Some(header.hash)
+            }
             LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => false,
         })
     }
 
-    fn leg_blocks(&self) -> BTreeSet<BlockNumber> {
+    /// The blocks of its legs, each with the hash the leg is at: a block's time is its own
+    /// fork's.
+    fn leg_blocks(&self) -> BTreeSet<(BlockNumber, BlockHash)> {
         self.updates
             .iter()
             .filter_map(|update| match update {
-                LegUpdate::Revised { leg, .. } => Some(leg.block),
+                LegUpdate::Revised { leg, .. } => Some((leg.block, leg.block_hash?)),
                 LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
             })
             .collect()
@@ -1814,7 +1818,7 @@ where
         &mut self,
         mut late: Vec<DecodedLog>,
         provider: &ProviderName,
-        times: BTreeMap<BlockNumber, UtcMillis>,
+        times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
     ) -> Result<(), ChainError> {
         late.retain(|log| !log.removed && !self.late_handed.contains_key(&log.key));
         late.sort_by_key(|log| (log.block, log.key.log_index));
@@ -1981,7 +1985,7 @@ where
             .chain(
                 self.unsent
                     .iter()
-                    .filter_map(|batch| batch.leg_blocks().first().copied()),
+                    .filter_map(|batch| batch.leg_blocks().first().map(|(block, _)| *block)),
             )
             .chain(self.fills_owed.iter().map(OwedFill::block))
             .chain(
@@ -2074,7 +2078,7 @@ where
                 let times = checked
                     .headers
                     .iter()
-                    .map(|(number, header)| (*number, header.time))
+                    .map(|(number, header)| ((*number, header.hash), header.time))
                     .collect();
                 self.apply_late(late, &round.provider, times).await
             }
@@ -2343,7 +2347,7 @@ where
         &mut self,
         updates: Vec<LegUpdate>,
         positions: Vec<Envelope>,
-        times: BTreeMap<BlockNumber, UtcMillis>,
+        times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
     ) -> Result<(), ChainError> {
         if updates.is_empty() && positions.is_empty() {
             return Ok(());
@@ -2366,16 +2370,16 @@ where
     async fn send_unsent(&mut self) -> Result<(), ChainError> {
         while let Some(front) = self.unsent.front_mut() {
             let mut missing = BTreeSet::new();
-            for block in front.leg_blocks() {
-                if front.times.contains_key(&block) {
+            for (block, hash) in front.leg_blocks() {
+                if front.times.contains_key(&(block, hash)) {
                     continue;
                 }
-                match self.times.get(block) {
+                match self.times.get(block).filter(|header| header.hash == hash) {
                     Some(header) => {
-                        front.times.insert(block, header.time);
+                        front.times.insert((block, hash), header.time);
                     }
                     None => {
-                        missing.insert(block);
+                        missing.insert(hash);
                     }
                 }
             }
@@ -2391,9 +2395,10 @@ where
         Ok(())
     }
 
-    /// Reads the headers of `missing` blocks, first from the provider that served the last
-    /// ones, unless a read is already out.
-    fn spawn_headers(&mut self, missing: BTreeSet<BlockNumber>) {
+    /// Reads the headers of the `missing` block hashes, first from the provider that served the
+    /// last ones, unless a read is already out. A header is read by hash, since the block at a
+    /// leg's height may since be another fork's, with another time.
+    fn spawn_headers(&mut self, missing: BTreeSet<BlockHash>) {
         if self.header_job.is_some() {
             return;
         }
@@ -2406,9 +2411,8 @@ where
                 let missing = &missing;
                 async move {
                     let mut headers = Vec::with_capacity(missing.len());
-                    for number in missing {
-                        let tag = BlockTag::Number(*number);
-                        headers.push(provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?);
+                    for hash in missing {
+                        headers.push(backfill::header(&provider, *hash).await?);
                     }
                     Ok(headers)
                 }
@@ -2431,8 +2435,11 @@ where
                 // A batch keeps its headers itself: one far below the head is not remembered.
                 for header in headers {
                     for batch in &mut self.unsent {
-                        if batch.has_leg_at(header.number) {
-                            batch.times.entry(header.number).or_insert(header.time);
+                        if batch.has_leg_at(&header) {
+                            batch
+                                .times
+                                .entry((header.number, header.hash))
+                                .or_insert(header.time);
                         }
                     }
                     self.times.record(header);
@@ -2489,7 +2496,8 @@ where
                     delayed,
                 } => {
                     let mut leg = *leg;
-                    let Some(occurred_at) = times.get(&leg.block).copied() else {
+                    let at = leg.block_hash.map(|hash| (leg.block, hash));
+                    let Some(occurred_at) = at.and_then(|at| times.get(&at).copied()) else {
                         // send_unsent reads every leg's header before it sends a batch.
                         error!(
                             block = leg.block.get(),

@@ -246,6 +246,8 @@ pub(crate) struct Model {
     /// The hot provider answers a block header asked for by number or hash with 429 and
     /// `Retry-After: 120` while set.
     pub(crate) hot_limits_headers: bool,
+    /// Blocks of the forks with these salts are this many seconds later than the others.
+    pub(crate) late_forks: BTreeMap<u64, u64>,
     /// The blocks from the first number on as the standby still serves them: a stale node.
     stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
@@ -304,18 +306,51 @@ impl Model {
         Self::time(n) + shift
     }
 
+    /// Block `n`'s timestamp on the fork salted `salt`, in seconds.
+    fn time_at(&self, n: u64, salt: u64) -> u64 {
+        self.time_of(n) + self.late_forks.get(&salt).copied().unwrap_or(0)
+    }
+
+    /// The header with `hash`, on whichever fork it is, as the hot provider (`hot`) or the
+    /// standby has it: `null` for a block not mined.
+    fn block_json_by_hash(&self, hash: &str, hot: bool) -> Value {
+        let digits = hash.trim_start_matches("0x");
+        let (Some(salt), Some(n)) = (
+            digits
+                .get(..16)
+                .and_then(|salt| u64::from_str_radix(salt, 16).ok()),
+            digits
+                .get(48..)
+                .and_then(|n| u64::from_str_radix(n, 16).ok()),
+        ) else {
+            return Value::Null;
+        };
+        let forked = !hot && self.standby_fork.is_some_and(|fork| n >= fork.from);
+        let salt = if forked { salt - 1_000 } else { salt };
+        if n > self.head || salt > self.salt {
+            return Value::Null;
+        }
+        json!({
+            "number": quantity(n),
+            "hash": hash,
+            "parentHash": self.hash_on(n - 1, hot).unwrap_or_else(|| format!("0x{:064x}", 0)),
+            "timestamp": quantity(self.time_at(n, salt)),
+        })
+    }
+
     fn block_json(&self, n: u64) -> Value {
         self.block_json_on(n, true)
     }
 
     fn block_json_on(&self, n: u64, hot: bool) -> Value {
+        let salt = self.mined_on(n, hot).map_or(0, |mined| mined.salt);
         match self.hash_on(n, hot) {
             None => Value::Null,
             Some(hash) => json!({
                 "number": quantity(n),
                 "hash": hash,
                 "parentHash": self.hash_on(n - 1, hot).unwrap_or_else(|| format!("0x{:064x}", 0)),
-                "timestamp": quantity(self.time_of(n)),
+                "timestamp": quantity(self.time_at(n, salt)),
             }),
         }
     }
@@ -993,6 +1028,32 @@ impl Rig {
                     };
                 }
                 RpcReply::Result(model.block_json_on(n, on_hot))
+            });
+            let by_hash = Arc::clone(&model);
+            fake.on("eth_getBlockByHash", move |params| {
+                let model = lock(&by_hash);
+                if model.down {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "down".to_owned(),
+                    };
+                }
+                if on_hot && model.hot_limits_headers {
+                    return RpcReply::Status {
+                        status: 429,
+                        retry_after: Some(120),
+                    };
+                }
+                let block =
+                    model.block_json_by_hash(params[0].as_str().unwrap_or_default(), on_hot);
+                let n = block.get("number").map(number);
+                if on_hot && n.is_some_and(|n| model.hot_hides.contains(&n)) {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
+                    };
+                }
+                RpcReply::Result(block)
             });
             let logs = Arc::clone(&model);
             fake.on("eth_getLogs", move |params| {
@@ -2419,6 +2480,41 @@ async fn a_rate_limited_header_read_never_holds_the_chain_task_back() {
     for _ in 0..5 {
         rig.tick().await;
     }
+}
+
+#[tokio::test]
+async fn a_leg_takes_its_own_forks_block_time_across_an_activation() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Block n is read at its head; a reorg replaces it with a block holding the fill that came
+    // five seconds later. The rules were activated in between.
+    let n = rig.block(Vec::new()).await;
+    let first = i64::try_from(Model::time(n)).unwrap();
+    rig.book().activated_at = Some(UtcMillis::from_millis((first + 3) * 1_000));
+    let fill = Spec::fill(97, wallet(97), None, 7, 2_000_000);
+    let hash = {
+        let mut model = rig.model();
+        model.reorg(n, &[]);
+        let salt = model.salt;
+        model.late_forks.insert(salt, 5);
+        model.blocks.get_mut(&n).unwrap().logs.push(fill.clone());
+        model.hash_of(n)
+    };
+    let note = rig.model().log_json(n, 0, &fill, false, &hash);
+    let sent = rig
+        .hot
+        .notify(|params| is_logs(params) && matches(&params[1], &fill), note);
+    assert_eq!(sent, 1);
+    rig.sent += 1;
+    rig.second().await;
+    assert_eq!(
+        rig.book().before_activation,
+        BTreeSet::new(),
+        "after the activation on its own fork"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let own = UtcMillis::from_millis((first + 5) * 1_000);
+    assert_eq!(rig.book().occurred.get(&fill.leg()), Some(&own));
 }
 
 /// The finality states, by name.

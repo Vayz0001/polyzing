@@ -13,15 +13,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use polyzing_core::ids::{BlockNumber, Wallet};
-use polyzing_core::seams::ChainFilter;
+use polyzing_core::ids::{BlockHash, BlockNumber, Wallet};
+use polyzing_core::seams::{ChainBlock, ChainFilter};
 use polyzing_store::error::StoreError;
 use tracing::warn;
 
 use crate::chain::ProviderName;
 use crate::chain::RawLog;
 use crate::chain::provider::Provider;
-use crate::chain::rpc::{BlockTag, LogFilter, RpcError};
+use crate::chain::rpc::{BlockTag, LogFilter, RpcError, parse_block};
 use crate::chain::sequencer::{RETAINED_BLOCKS, Subscription};
 use crate::chain::subscriptions::Carried;
 
@@ -46,6 +46,9 @@ pub enum FetchError {
     /// The provider does not have the block.
     #[error("the provider has no block {0:?}")]
     NoBlock(BlockTag),
+    /// The provider does not have the block with this hash.
+    #[error("the provider has no block {0}")]
+    NoHeader(BlockHash),
     /// The provider does not count the block as final yet.
     #[error("the provider is final only through block {}, not {}", finalized.get(), block.get())]
     NotFinal {
@@ -113,6 +116,28 @@ where
         }
     }
     Err(last)
+}
+
+/// The header of the block `hash` from `provider`, on whichever fork the block is.
+///
+/// # Errors
+///
+/// [`FetchError`] when the call fails, or the provider does not have the block.
+pub async fn header(provider: &Provider, hash: BlockHash) -> Result<ChainBlock, FetchError> {
+    let result = provider
+        .call(
+            "eth_getBlockByHash",
+            serde_json::json!([hash.to_string(), false]),
+        )
+        .await?;
+    if result.is_null() {
+        return Err(FetchError::NoHeader(hash));
+    }
+    let block = parse_block(&result)?;
+    if block.hash != hash {
+        return Err(RpcError::Malformed("a block by hash with another hash").into());
+    }
+    Ok(block)
 }
 
 /// Fetches `backfill`'s filters over its range from the first provider that serves them all.
