@@ -9,10 +9,11 @@
 //! feed ([`crate::chain::failover::Feed`]) starts and steers: no socket while it only probes the
 //! head over HTTPS, a socket with `newHeads` while it is watched, and `newHeads` plus the log
 //! subscriptions while it carries them. The session drains its reader as frames arrive and never
-//! waits for the consumer, so head times are receipt times whatever the engine is doing; what
-//! does not fit the feed's buffer, or the reader's, becomes a gap of that subscription, which is
-//! resubscribed. Its subscribes and unsubscribes wait for the request budget while reading goes
-//! on, and are billed once sent.
+//! waits for the consumer, so head times are receipt times whatever the engine is doing. A log
+//! that does not fit the feed's buffer becomes a gap of its subscription, closed by a live mark
+//! once its logs fit again; frames that do not fit the reader's are lost on the socket, so every
+//! log subscription gets a gap and is resubscribed. Its subscribes and unsubscribes wait for the
+//! request budget while reading goes on, and are billed once sent.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -773,7 +774,12 @@ impl Session {
     /// Connects, serves the socket until it ends, and opens a gap for every log subscription it
     /// carried that is still wanted.
     async fn socket(&mut self, connects: &mut Backoff, breaks: &mut Backoff) -> Ended {
-        self.set(|status| status.link = Link::Connecting);
+        // A provider counted down stays shown down while it waits for its next attempt.
+        self.set(|status| {
+            if status.link != Link::Down {
+                status.link = Link::Connecting;
+            }
+        });
         // Only a switch to polling cancels a connect: a cancelled one still used its host's turn.
         let connected = tokio::select! {
             biased;
@@ -1088,7 +1094,7 @@ impl Socket {
         if value.get("method").and_then(Value::as_str) == Some("eth_subscription")
             && let Some(params) = value.get("params")
         {
-            return Ok(self.on_notification(session, params, frame.received_at, breaks));
+            return Ok(self.on_notification(session, mode, params, frame.received_at, breaks));
         }
         Ok(false)
     }
@@ -1196,10 +1202,12 @@ impl Socket {
         }
     }
 
-    /// Takes one notification; says whether a gap opened, so its subscription is renewed.
+    /// Takes one notification; says whether a malformed log opened a gap, so its subscription
+    /// is renewed.
     fn on_notification(
         &mut self,
         session: &Session,
+        mode: &Mode,
         params: &Value,
         received_at: UtcMillis,
         breaks: &mut Backoff,
@@ -1229,11 +1237,14 @@ impl Socket {
             },
             Key::Logs(id) => match parse_log(result) {
                 Ok(log) => {
-                    let opened = session.queue.push_log(session.name(), id, log, received_at);
-                    if opened {
-                        self.forced.insert(id);
-                    }
-                    opened
+                    let current = self
+                        .live
+                        .get(&key)
+                        .is_some_and(|live| mode.generation(key) == Some(live.generation));
+                    session
+                        .queue
+                        .push_log(session.name(), id, log, received_at, current);
+                    false
                 }
                 Err(err) => {
                     // The log is lost: a gap from here, and the subscription is renewed.

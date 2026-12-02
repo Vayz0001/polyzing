@@ -671,7 +671,16 @@ async fn a_full_buffer_gives_a_lossy_mark_and_a_backfill_of_that_range() {
         stored.lock().unwrap().push(log.clone());
         assert_eq!(rig.hot.notify(logs_on(EXCHANGE), log), 1);
     }
-    // The gap renews the subscription; its live mark ends the gap.
+    // A head sent after them shows every one was read.
+    rig.second().await;
+    let n = rig.head.fetch_add(1, Ordering::SeqCst) + 1;
+    let heard = rig
+        .fakes()
+        .map(|fake| fake.notify(is_heads, head_json(n)) > 0);
+    rig.until_heard(heard).await;
+    // The consumer makes room, and the next decision gives the gap its live mark.
+    rig.take_queued();
+    rig.second().await;
     rig.take_until(before, live_on("hot", S1)).await;
     let taken = rig.events[before..].to_vec();
     let blocks_of = |events: &[FeedEvent]| -> Vec<u64> {
@@ -694,25 +703,22 @@ async fn a_full_buffer_gives_a_lossy_mark_and_a_backfill_of_that_range() {
             from: Some(BlockNumber::new(105))
         }
     );
-    // A log read after the consumer made room may pass before the live mark; the backfill
-    // covers it as well.
+    // Whatever comes between the gap and its live mark, the backfill covers.
     assert!(
         blocks_of(&taken[gap..live])
             .iter()
             .all(|block| (106..=110).contains(block)),
         "{taken:?}"
     );
+    // The socket lost nothing, so S1 was not subscribed again.
     let resubscribed = rig
         .hot
         .calls()
         .iter()
         .filter(|call| call.method == "eth_subscribe" && logs_on(EXCHANGE)(&call.params))
         .count();
-    assert_eq!(resubscribed, 2);
-    eventually("the old subscription ends", || {
-        rig.hot.subscriptions().len() == 2
-    })
-    .await;
+    assert_eq!(resubscribed, 1);
+    assert_eq!(rig.hot.subscriptions().len(), 2);
     let status = rig.status.borrow().clone();
     assert!(
         !status.providers[STANDBY].health.carrying,
@@ -1325,12 +1331,17 @@ async fn the_hot_provider_is_asked_for_logs_again_after_sixty_seconds_of_fresh_h
         .unwrap();
     rig.run_until(80, 1, |status| status.providers[HOT].health.carrying)
         .await;
-    rig.run(2, 1).await;
+    // The clock stays at the second of the decision until the subscribe is out, so the fake
+    // stamps it with that second.
+    eventually("the hot provider is asked for logs", || {
+        !log_subscribes(&rig.hot, taken_at).is_empty()
+    })
+    .await;
     let asked = log_subscribes(&rig.hot, taken_at);
-    assert!(!asked.is_empty());
     let after = asked[0].saturating_duration_since(fresh_since);
-    assert!(
-        after >= Duration::from_secs(60) && after <= Duration::from_secs(61),
+    assert_eq!(
+        after,
+        Duration::from_secs(60),
         "asked {after:?} into the run"
     );
 }
@@ -1651,4 +1662,164 @@ async fn a_refused_filter_is_reported_and_the_rest_keep_running() {
         status.providers[HOT].live == [S1, S4].into() && status.providers[HOT].refused.is_empty()
     })
     .await;
+}
+
+/// A feed over one hot provider configured by `config`, on `clock`.
+fn solo(clock: &ManualClock, config: ProviderConfig) -> (Arc<Provider>, Feed) {
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
+    let provider = Arc::new(Provider::new(config, Arc::clone(&shared), sockets).unwrap());
+    let feed = Feed::spawn(
+        shared,
+        vec![Arc::clone(&provider)],
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    (provider, feed)
+}
+
+/// One virtual second on `clock`, and the feed's decision at it.
+async fn tick(clock: &ManualClock, status: &mut watch::Receiver<FeedStatus>) -> FeedStatus {
+    clock.advance(SECOND);
+    let now = clock.now();
+    until(status, |status| status.checked_at >= now).await
+}
+
+#[tokio::test]
+async fn a_stalled_consumer_costs_one_gap_one_live_mark_and_no_resubscribe() {
+    let mut rig = Rig::start(None, 16).await;
+    rig.feed.subscribe(S1, s1_filter());
+    until(&mut rig.status, |status| {
+        status.providers[HOT].live.contains(&S1)
+    })
+    .await;
+    // The consumer reads nothing for 30 s while 165 logs come, 11 a block.
+    let mut sent = Vec::new();
+    for _ in 0..30 {
+        if rig.second().await.checked_at.as_millis() / 1000 % 2 == 0 {
+            let n = rig.head.fetch_add(1, Ordering::SeqCst) + 1;
+            let heard = rig
+                .fakes()
+                .map(|fake| fake.notify(is_heads, head_json(n)) > 0);
+            rig.until_heard(heard).await;
+            for index in 0..11 {
+                let to = rig
+                    .hot
+                    .notify(logs_on(EXCHANGE), log_json(EXCHANGE, n, index, false));
+                assert_eq!(to, 1);
+                sent.push((n, key_of(n, index)));
+            }
+        }
+    }
+    assert_eq!(sent.len(), 165);
+    // A later head shows every log before it was read.
+    rig.second().await;
+    let n = rig.head.fetch_add(1, Ordering::SeqCst) + 1;
+    let heard = rig
+        .fakes()
+        .map(|fake| fake.notify(is_heads, head_json(n)) > 0);
+    rig.until_heard(heard).await;
+    // The socket lost nothing: S1 was never subscribed again.
+    let since = START.saturating_sub(SECOND);
+    assert_eq!(log_subscribes(&rig.hot, since).len(), 1);
+    // The consumer catches up: one gap, and once logs fit again, one live mark after it.
+    rig.take_queued();
+    rig.run(4, 1).await;
+    rig.take_queued();
+    let gaps: Vec<usize> = (0..rig.events.len())
+        .filter(|at| gap_of(S1)(&rig.events[*at]))
+        .collect();
+    assert_eq!(gaps.len(), 1, "{:?}", rig.gaps());
+    let marks = rig.events[gaps[0]..]
+        .iter()
+        .filter(|event| live_on("hot", S1)(event))
+        .count();
+    assert_eq!(marks, 1);
+    // Every log the queue had no room for is in the gap's backfill.
+    let from = match rig.events[gaps[0]] {
+        FeedEvent::Gap { from, .. } => from,
+        _ => None,
+    }
+    .unwrap();
+    let read: HashSet<LogKey> = rig.events.iter().filter_map(log_key).collect();
+    let dropped: Vec<u64> = sent
+        .iter()
+        .filter(|(_, key)| !read.contains(key))
+        .map(|(block, _)| *block)
+        .collect();
+    assert!(!dropped.is_empty());
+    assert!(dropped.iter().all(|block| *block >= from.get()), "{from:?}");
+}
+
+#[tokio::test]
+async fn a_socket_without_heads_is_replaced_thirty_seconds_after_the_last() {
+    let clock = ManualClock::new(START);
+    let fake = FakeRpc::spawn(Arc::new(clock.clone())).await.unwrap();
+    let (_provider, feed) = solo(&clock, config("quiet", ProviderRole::Hot, &fake));
+    let mut status = feed.status();
+    feed.subscribe(S1, s1_filter());
+    until(&mut status, |status| status.providers[0].live.contains(&S1)).await;
+    assert_eq!(fake.notify(is_heads, head_json(FIRST_BLOCK + 1)), 1);
+    until(&mut status, |status| {
+        status.providers[0].health.last_head_at == Some(START)
+    })
+    .await;
+    for _ in 1..30 {
+        let now = tick(&clock, &mut status).await;
+        assert_ne!(
+            now.providers[0].health.state,
+            ProviderState::Connecting,
+            "{now:#?}"
+        );
+    }
+    // Twenty-nine seconds on, it is stale on the socket it had; at thirty that socket goes.
+    assert_eq!(
+        status.borrow().providers[0].health.state,
+        ProviderState::Stale
+    );
+    assert_eq!(head_subscribes(&fake), 1);
+    clock.advance(SECOND);
+    until(&mut status, |status| {
+        status.providers[0].health.state == ProviderState::Connecting
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_provider_out_of_reach_shows_down_while_it_waits_to_try_again() {
+    let clock = ManualClock::new(START);
+    // Never accepts: each connect waits out its timeout on the virtual clock.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ProviderConfig::new(
+        ProviderName::new("gone").unwrap(),
+        ProviderRole::Hot,
+        Url::parse(&format!("ws://{address}")).unwrap(),
+        Url::parse(&format!("http://{address}")).unwrap(),
+    )
+    .unwrap();
+    let (_provider, feed) = solo(&clock, config);
+    let mut status = feed.status();
+    feed.subscribe(S1, s1_filter());
+    // Twenty connects of up to ten seconds each, with backoff between them, count it down.
+    let mut seconds = 0;
+    while status.borrow().providers[0].health.state != ProviderState::Down {
+        assert!(seconds < 1_500, "never down: {:#?}", *status.borrow());
+        parked_tick(&clock, &mut status).await;
+        seconds += 1;
+    }
+    // It waits thirty seconds before the next attempt, and shows down all along.
+    for _ in 0..29 {
+        let now = parked_tick(&clock, &mut status).await;
+        assert_eq!(now.providers[0].health.state, ProviderState::Down);
+    }
+    drop(listener);
+}
+
+/// One virtual second on `clock` once the feed's driver and its one session both wait on it,
+/// and the feed's decision at it.
+async fn parked_tick(clock: &ManualClock, status: &mut watch::Receiver<FeedStatus>) -> FeedStatus {
+    let parked = tokio::time::timeout(PATIENCE, clock.wait_for_sleepers(2)).await;
+    assert!(parked.is_ok(), "the session never waited on the clock");
+    tick(clock, status).await
 }
