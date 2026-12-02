@@ -18,7 +18,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::TenantId;
 use serde_json::{Map, Value};
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::retention::{PruneBatch, PruneCursor, PruneTarget, RetentionStore};
 use crate::tenancy::Tenant;
 
@@ -174,20 +174,55 @@ pub trait TenantDataStore: Send + Sync {
     fn delete_tenant(&self, tenant: TenantId) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
-/// Deletes the tenant ([`TenantDataStore::delete_tenant`]), then removes the public facts no
-/// alert references any more, whatever their age, in pruner batches of at most `limit` rows:
-/// the pruner's last-reference rule without its grace period, so a fact only the deleted
+/// Why [`erase_tenant`] failed, and whether the tenant is gone.
+#[derive(Debug, thiserror::Error)]
+pub enum EraseError {
+    /// The deletion failed and changed nothing: the tenant and all its rows are still there.
+    #[error("the tenant was not deleted: {0}")]
+    NotDeleted(#[source] StoreError),
+    /// The tenant and every row it owned are deleted, but pruning the public facts it left
+    /// unreferenced failed. [`prune_unreferenced_public_facts`] retries it; otherwise the regular
+    /// pruner removes them once they pass the public-facts retention period.
+    #[error("the tenant was deleted, but pruning the public facts only it kept failed: {0}")]
+    Cleanup(#[source] StoreError),
+}
+
+/// Deletes the tenant ([`TenantDataStore::delete_tenant`]), then prunes the public facts no
+/// alert references any more ([`prune_unreferenced_public_facts`]), so a fact only the deleted
 /// tenant's alerts referenced goes now. Returns the public facts removed.
 ///
 /// # Errors
 ///
-/// The deletion's error, which leaves everything in place, or the first pruner error, after
-/// which the tenant is deleted and the next prune pass removes what is left.
-pub async fn erase_tenant<S>(store: &S, tenant: TenantId, limit: NonZeroU32) -> StoreResult<u64>
+/// [`EraseError::NotDeleted`] when the deletion failed, which leaves everything in place, and
+/// [`EraseError::Cleanup`] for the first pruner error after the deletion committed.
+pub async fn erase_tenant<S>(
+    store: &S,
+    tenant: TenantId,
+    limit: NonZeroU32,
+) -> Result<u64, EraseError>
 where
     S: TenantDataStore + RetentionStore,
 {
-    store.delete_tenant(tenant).await?;
+    store
+        .delete_tenant(tenant)
+        .await
+        .map_err(EraseError::NotDeleted)?;
+    prune_unreferenced_public_facts(store, limit)
+        .await
+        .map_err(EraseError::Cleanup)
+}
+
+/// Removes the public facts no alert references any more, whatever their age, in pruner batches
+/// of at most `limit` rows: the pruner's last-reference rule without its grace period. Returns
+/// the public facts removed. Running it again is harmless.
+///
+/// # Errors
+///
+/// The first pruner error; the batches before it stay committed.
+pub async fn prune_unreferenced_public_facts<S>(store: &S, limit: NonZeroU32) -> StoreResult<u64>
+where
+    S: RetentionStore,
+{
     let mut from = PruneCursor::START;
     let mut removed = 0_u64;
     loop {
@@ -269,5 +304,69 @@ mod tests {
         assert_eq!(ns, [0, 1, 2]);
         assert!(export.rows(ExportSection::Rules).is_empty());
         assert_eq!(export.to_json()["lists"].as_array().map(Vec::len), Some(3));
+    }
+
+    /// A store whose deletion answers `delete` and whose every prune batch fails.
+    struct FailingPrune {
+        delete: fn() -> StoreResult<()>,
+        deleted: std::sync::atomic::AtomicBool,
+        prunes: std::sync::atomic::AtomicU32,
+    }
+
+    impl FailingPrune {
+        fn new(delete: fn() -> StoreResult<()>) -> Self {
+            Self {
+                delete,
+                deleted: false.into(),
+                prunes: 0.into(),
+            }
+        }
+    }
+
+    impl TenantDataStore for FailingPrune {
+        async fn export_tenant(&self, _tenant: TenantId) -> StoreResult<Option<ExportedTenant>> {
+            Ok(None)
+        }
+
+        async fn delete_tenant(&self, _tenant: TenantId) -> StoreResult<()> {
+            (self.delete)()?;
+            self.deleted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl RetentionStore for FailingPrune {
+        async fn prune(&self, _batch: PruneBatch) -> StoreResult<crate::retention::Pruned> {
+            self.prunes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(StoreError::Saturated)
+        }
+
+        async fn sample_gauges(&self, _tenant: TenantId, _at: UtcMillis) -> StoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_failure_after_the_deletion_says_the_tenant_is_gone() {
+        let store = FailingPrune::new(|| Ok(()));
+        let erased = erase_tenant(&store, tenant().id, NonZeroU32::MIN).await;
+        assert!(
+            matches!(erased, Err(EraseError::Cleanup(StoreError::Saturated))),
+            "{erased:?}"
+        );
+        assert!(store.deleted.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_refused_deletion_prunes_nothing() {
+        let store = FailingPrune::new(|| Err(StoreError::Conflict));
+        let erased = erase_tenant(&store, tenant().id, NonZeroU32::MIN).await;
+        assert!(
+            matches!(erased, Err(EraseError::NotDeleted(StoreError::Conflict))),
+            "{erased:?}"
+        );
+        assert_eq!(store.prunes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

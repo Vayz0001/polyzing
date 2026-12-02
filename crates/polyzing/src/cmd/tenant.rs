@@ -20,7 +20,7 @@ use polyzing_app::start::backups::{exists, pending_locked};
 use polyzing_core::clock::SystemClock;
 use polyzing_core::ids::TenantId;
 use polyzing_store::error::StoreError;
-use polyzing_store::export::{TenantDataStore as _, erase_tenant};
+use polyzing_store::export::{EraseError, TenantDataStore as _, erase_tenant};
 use polyzing_store::retention::PRUNE_BATCH;
 use polyzing_store::tenancy::{TenantSlug, TenantStore as _};
 use polyzing_store_sqlite::store::SqliteStore;
@@ -175,10 +175,20 @@ async fn delete(store: &SqliteStore, slug: &TenantSlug) -> Result<String, String
             "Deleted tenant {slug} and every row it owned; {pruned} public fact(s) only it kept \
              were pruned. Backups written before now still hold it until they are rotated out."
         )),
-        Err(StoreError::Conflict) => Err(format!(
+        Err(EraseError::NotDeleted(StoreError::Conflict)) => Err(format!(
             "tenant {slug} is the default tenant, which this instance serves; it cannot be deleted"
         )),
-        Err(StoreError::NotFound) => Err(format!("there is no tenant {slug}")),
-        Err(error) => Err(format!("deleting tenant {slug}: {error}")),
+        Err(EraseError::NotDeleted(StoreError::NotFound)) => {
+            Err(format!("there is no tenant {slug}"))
+        }
+        Err(EraseError::NotDeleted(error)) => {
+            Err(format!("tenant {slug} was not deleted: {error}"))
+        }
+        // The deletion committed: say so, so nobody takes the tenant for still present.
+        Err(EraseError::Cleanup(error)) => Err(format!(
+            "tenant {slug} was deleted, every row it owned with it; cleanup of public facts \
+             failed: {error}. The regular pruner removes them once they pass the public-facts \
+             retention period."
+        )),
     }
 }

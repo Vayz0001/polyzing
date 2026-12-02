@@ -16,7 +16,9 @@ use polyzing_store::contract::alerts::{
     PUSH, T0, at, deliveries, fact, new_alert, nth, transition,
 };
 use polyzing_store::error::{StoreError, StoreResult};
-use polyzing_store::export::{EXPORT_FORMAT, ExportSection, TenantDataStore, erase_tenant};
+use polyzing_store::export::{
+    EXPORT_FORMAT, EraseError, ExportSection, TenantDataStore, erase_tenant,
+};
 use polyzing_store::outbox::{ClaimToken, DeliveryQueue, LeaseOutcome};
 use polyzing_store::retention::PRUNE_BATCH;
 use polyzing_store::tenancy::{TenantSlug, TenantStore};
@@ -225,7 +227,14 @@ fn seed(tenant: TenantId, t: u8) -> String {
          INSERT INTO flood_assignments (delivery_id, tenant_id, destination_id, at)
          VALUES ({delivery}, {tk}, {destination}, {ts});
          INSERT INTO delivery_failure_streaks (tenant_id, destination_id, generation, failures)
-         VALUES ({tk}, {destination}, 7, 0);",
+         VALUES ({tk}, {destination}, 7, 0);
+         INSERT INTO digests (tenant_id, id, destination_id, closes_at)
+         VALUES ({tk}, {digest}, {destination}, {ts} + 3600000);
+         INSERT INTO deleted_destinations (tenant_id, destination_id, deleted_at)
+         VALUES ({tk}, {gone}, {ts});
+         INSERT INTO system_notices (tenant_id, event_id, destination_id, destination_kind, kind,
+             due_at, error)
+         VALUES ({tk}, {notice}, {gone}, 'webhook', 'destination_disabled', {ts}, 'gone');",
         session = blob(session, 32),
         csrf = blob(csrf, 32),
         hmac = blob(hmac, 32),
@@ -234,6 +243,9 @@ fn seed(tenant: TenantId, t: u8) -> String {
         target = blob(target, 32),
         claim = blob(claim, 16),
         shared = id(0, 1),
+        digest = id(t, 18),
+        gone = id(t, 19),
+        notice = id(t, 20),
     )
 }
 
@@ -575,6 +587,23 @@ async fn rows_of(store: &SqliteStore, tenant: TenantId) -> StoreResult<BTreeMap<
 }
 
 #[tokio::test]
+async fn the_export_header_is_the_tenant_as_the_snapshot_holds_it() {
+    let (_backend, store, a, _b) = tenants().await.unwrap();
+    let sql = format!(
+        "UPDATE tenants SET config_revision = 5, status = 'suspended' WHERE id = {}",
+        key(a)
+    );
+    exec(&store, sql).await.unwrap();
+    let exported = store.export_tenant(a).await.unwrap().unwrap();
+    assert_eq!(
+        Some(exported.tenant.clone()),
+        store.tenant(a).await.unwrap()
+    );
+    assert_eq!(exported.tenant.config_revision.get(), 5);
+    assert_eq!(exported.to_json()["tenant"]["status"], "suspended");
+}
+
+#[tokio::test]
 async fn every_tenant_table_is_exported_or_left_out_on_purpose() {
     let (_backend, store, _a, _b) = tenants().await.unwrap();
     let exported = [
@@ -624,8 +653,8 @@ async fn deleting_one_of_two_tenants_following_one_wallet_keeps_the_other_whole(
     let their_export = export_json(&store, b).await.unwrap();
     let ours = rows_of(&store, a).await.unwrap();
     assert!(
-        ours.values().sum::<i64>() >= 25,
-        "every kind of row is seeded: {ours:?}"
+        ours.values().all(|rows| *rows > 0),
+        "every tenant table is seeded: {ours:?}"
     );
     let pruned = erase_tenant(&store, a, PRUNE_BATCH).await.unwrap();
     assert_eq!(pruned, 1, "the fill only a's alert reflected");
@@ -690,7 +719,7 @@ async fn deleting_an_unknown_tenant_twice_or_the_default_one_changes_nothing() {
     ));
     assert!(matches!(
         erase_tenant(&store, default, PRUNE_BATCH).await,
-        Err(StoreError::Conflict)
+        Err(EraseError::NotDeleted(StoreError::Conflict))
     ));
     assert_eq!(
         store.tenant(default).await.unwrap().map(|t| t.id),

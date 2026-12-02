@@ -1,10 +1,11 @@
 //! Tenant export and deletion on SQLite (A §10.7).
 //!
-//! The export reads every section in one read transaction on a read-only connection of its own,
-//! so it sees one snapshot, has no time limit and never holds a pooled reader. Each section is an
-//! allowlist of columns, each with the one kind of value it may hold: an id must be a 16-byte
-//! blob, so a hash, token or sealed blob can never pass as one, and any value of another type
-//! fails the export instead of appearing in it.
+//! The export reads the tenant and every section in one read transaction on a read-only
+//! connection of its own, so it sees one snapshot, has no time limit and never holds a pooled
+//! reader. Each section is an allowlist of columns: a column not named there is never read, and
+//! that is what keeps hashes, sessions, tokens and sealed blobs out. Each named column also has
+//! the one kind of value it may hold, and a value of another type (a 32-byte hash where a 16-byte
+//! id was expected, a float, text that is not JSON) fails the export instead of appearing in it.
 //!
 //! Deletion is one writer job: deleting the tenant's row cascades to every row it owns, as every
 //! tenant table references `tenants` ON DELETE CASCADE, directly or through its parent. Its
@@ -13,12 +14,13 @@
 
 use std::path::Path;
 
-use polyzing_core::ids::TenantId;
+use polyzing_core::clock::UtcMillis;
+use polyzing_core::ids::{ConfigRevision, TenantId};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::export::{ExportRow, ExportSection, ExportedTenant, TenantDataStore};
-use polyzing_store::tenancy::{Tenant, TenantStore as _};
+use polyzing_store::tenancy::{Tenant, TenantSlug, UnknownTenantStatus};
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, OpenFlags, Row, Transaction};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -281,11 +283,8 @@ const SECTIONS: [Section; 12] = [
 
 impl TenantDataStore for SqliteStore {
     async fn export_tenant(&self, tenant: TenantId) -> StoreResult<Option<ExportedTenant>> {
-        let Some(found) = self.tenant(tenant).await? else {
-            return Ok(None);
-        };
         let path = self.path().to_owned();
-        tokio::task::spawn_blocking(move || export(&path, found))
+        tokio::task::spawn_blocking(move || export(&path, tenant))
             .await
             .map_err(|error| StoreError::Backend(error.into()))?
     }
@@ -297,9 +296,8 @@ impl TenantDataStore for SqliteStore {
     }
 }
 
-/// Reads `tenant`'s export from the database at `path`; `None` when the tenant is gone by the
-/// time the snapshot starts.
-fn export(path: &Path, tenant: Tenant) -> StoreResult<Option<ExportedTenant>> {
+/// Reads `tenant`'s export from the database at `path`; `None` for an unknown tenant.
+fn export(path: &Path, tenant: TenantId) -> StoreResult<Option<ExportedTenant>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(path, flags).map_err(store_error)?;
     pragmas::configure_reader(&conn, pragmas::BUSY_TIMEOUT).map_err(|error| match error {
@@ -307,24 +305,46 @@ fn export(path: &Path, tenant: Tenant) -> StoreResult<Option<ExportedTenant>> {
         error @ PragmaError::NotWal(_) => StoreError::Backend(error.into()),
     })?;
     let tx = conn.transaction().map_err(store_error)?;
-    let key = tenant_key(tenant.id);
-    let exists: bool = tx
+    let key = tenant_key(tenant);
+    let found = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM tenants WHERE id = ?1)",
+            "SELECT slug, status, config_revision, created_at FROM tenants WHERE id = ?1",
             [key],
-            |row| row.get(0),
+            |row| header(row, tenant),
         )
+        .optional()
         .map_err(store_error)?;
-    if !exists {
+    let Some(found) = found else {
         return Ok(None);
-    }
-    let mut exported = ExportedTenant::new(tenant);
+    };
+    let mut exported = ExportedTenant::new(found);
     for section in &SECTIONS {
         for row in rows(&tx, key, section).map_err(store_error)? {
             exported.push(section.section, row);
         }
     }
     Ok(Some(exported))
+}
+
+/// The tenant row of `id`: slug, status, config revision and creation time.
+fn header(row: &Row<'_>, id: TenantId) -> rusqlite::Result<Tenant> {
+    let invalid = |idx, error: Box<dyn std::error::Error + Send + Sync>| {
+        rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, error)
+    };
+    let slug: String = row.get(0)?;
+    let status: String = row.get(1)?;
+    let revision: i64 = row.get(2)?;
+    Ok(Tenant {
+        id,
+        slug: TenantSlug::new(&slug).map_err(|error| invalid(0, error.into()))?,
+        status: status
+            .parse()
+            .map_err(|error: UnknownTenantStatus| invalid(1, error.into()))?,
+        config_revision: u64::try_from(revision)
+            .map(ConfigRevision::new)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, revision))?,
+        created_at: UtcMillis::from_millis(row.get(3)?),
+    })
 }
 
 /// The tenant's rows of `section`, each with its allowlisted fields only.
