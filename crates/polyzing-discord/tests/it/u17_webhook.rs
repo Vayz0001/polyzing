@@ -871,10 +871,7 @@ async fn the_public_config_and_target_show_the_webhook_id_and_never_the_token() 
         .await
         .unwrap();
     assert_eq!(prepared.public, json!({"webhook_id": WEBHOOK.to_string()}));
-    assert_eq!(
-        prepared.target.clone().for_class(DestinationClass::Human),
-        WEBHOOK.to_string()
-    );
+    assert_eq!(prepared.target, WEBHOOK.to_string());
     assert!(prepared.reveal.is_none());
     let destination = h.create().await;
     assert_eq!(
@@ -903,10 +900,7 @@ async fn a_change_without_a_url_keeps_the_webhook_and_a_new_url_replaces_it() {
     let h = harness().await;
     let destination = h.create().await;
     let kept = h.prepare(&json!({}), Some(&destination)).await.unwrap();
-    assert_eq!(
-        kept.target.for_class(destination.class),
-        WEBHOOK.to_string()
-    );
+    assert_eq!(kept.target, WEBHOOK.to_string());
     let other = 987_654_321_u64;
     let replaced = h
         .prepare(
@@ -915,10 +909,7 @@ async fn a_change_without_a_url_keeps_the_webhook_and_a_new_url_replaces_it() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        replaced.target.for_class(destination.class),
-        other.to_string()
-    );
+    assert_eq!(replaced.target, other.to_string());
 
     let other_id = DestinationId::new(T0.saturating_add(Duration::from_secs(5)));
     let mismatched = h

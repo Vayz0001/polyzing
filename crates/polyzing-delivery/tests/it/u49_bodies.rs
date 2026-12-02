@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::crypto::MasterKey;
 use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
@@ -44,6 +45,7 @@ use polyzing_store::rules::{
     SealedConfig, StoredDestination,
 };
 use polyzing_store::tenancy::TenantStore;
+use polyzing_store_sqlite::read_pool::READ_CONNECTIONS;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
@@ -51,6 +53,7 @@ use polyzing_testkit::fake_webhook::{FakeWebhook, Verdict};
 use polyzing_testkit::tempdir::TempDir;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
+use tokio::sync::{Notify as PollSignal, mpsc, oneshot};
 
 use super::u15b_actor::FakeEngine;
 
@@ -67,8 +70,28 @@ struct World {
     _dir: TempDir,
 }
 
+struct ObservedSender {
+    inner: Arc<WebhookSender>,
+    polled: Arc<PollSignal>,
+}
+
+impl Sender for ObservedSender {
+    fn send<'a>(&'a self, request: SendRequest<'a>) -> BoxFuture<'a, SendOutcome> {
+        let mut send = self.inner.send(request);
+        Box::pin(std::future::poll_fn(move |cx| {
+            let result = send.as_mut().poll(cx);
+            self.polled.notify_one();
+            result
+        }))
+    }
+}
+
 impl World {
     async fn open() -> Self {
+        Self::with_lookup_store(None).await
+    }
+
+    async fn with_lookup_store(lookup: Option<SqliteStore>) -> Self {
         let dir = TempDir::new().unwrap();
         let clock = Arc::new(ManualClock::new(NOW));
         let store = SqliteStore::open(&dir.path().join("presets.db"), clock.clone())
@@ -95,7 +118,8 @@ impl World {
             clock.clone(),
         )
         .unwrap();
-        let sender = Arc::new(sender.with_render_context(store.clone(), None));
+        let sender =
+            Arc::new(sender.with_render_context(lookup.unwrap_or_else(|| store.clone()), None));
         Self {
             sender,
             receiver,
@@ -126,7 +150,7 @@ impl World {
             auto_route: false,
             config: SealedConfig {
                 sealed: prepared.sealed,
-                target: prepared.target.for_class(class),
+                target: prepared.target,
             },
             mentions: Default::default(),
             default_format: None,
@@ -261,16 +285,12 @@ async fn changing_a_preset_keeps_the_url_target_and_rerenders_the_same_delivery(
     let to = w.destination("canonical", DestinationClass::Machine).await;
     let url = w.receiver.url("/hook");
     let legacy = ContentHash::of_json(&Value::from(url.as_str())).to_string();
-    let human = ContentHash::of_json(&json!([url, "human"])).to_string();
     let unchanged = w
         .sender
         .prepare(w.tenant, to.id, &json!({}), Some(&to))
         .await
         .unwrap();
-    assert_eq!(
-        unchanged.target.for_class(DestinationClass::Machine),
-        legacy
-    );
+    assert_eq!(unchanged.target, legacy);
     let to = w.destination("ntfy", DestinationClass::Human).await;
 
     let (row, _) = w.rows(&to).await;
@@ -281,17 +301,11 @@ async fn changing_a_preset_keeps_the_url_target_and_rerenders_the_same_delivery(
             .prepare(w.tenant, to.id, &json!({"body": preset}), Some(&current))
             .await
             .unwrap();
-        assert_eq!(
-            prepared.target.clone().for_class(DestinationClass::Machine),
-            legacy,
-            "{preset}"
-        );
-        let target = prepared.target.for_class(DestinationClass::Human);
-        assert_eq!(target, human, "{preset}");
+        assert_eq!(prepared.target, legacy, "{preset}");
         let patch = DestinationPatch {
             config: Some(SealedConfig {
                 sealed: prepared.sealed,
-                target,
+                target: prepared.target,
             }),
             ..DestinationPatch::default()
         };
@@ -361,7 +375,29 @@ async fn a_failed_version_lookup_retries_but_an_absent_version_fails_to_render()
 
 #[tokio::test]
 async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() {
-    let w = World::open().await;
+    exercise_lookup_retries(false).await;
+}
+
+#[tokio::test]
+async fn a_pending_lookup_at_the_actor_deadline_is_not_a_transport_timeout() {
+    exercise_lookup_retries(true).await;
+}
+
+async fn exercise_lookup_retries(stalled: bool) {
+    let lookup_dir = TempDir::new().unwrap();
+    let lookup = if stalled {
+        Some(
+            SqliteStore::open(
+                &lookup_dir.path().join("lookup.db"),
+                Arc::new(ManualClock::new(NOW)),
+            )
+            .await
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    let w = World::with_lookup_store(lookup.clone()).await;
     let to = w.destination("text", DestinationClass::Human).await;
     let (one, digest) = w.rows(&to).await;
     let DeliveryContent::Digest { mut members, .. } = digest.content else {
@@ -411,8 +447,42 @@ async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() 
             .await
             .unwrap();
     };
-    sql("ALTER TABLE rule_versions RENAME COLUMN body_json TO body_unavailable").await;
-    let sender: Arc<dyn Sender> = w.sender.clone();
+    let patience = Duration::from_secs(10);
+    let mut held = Vec::new();
+    let mut readers = Vec::new();
+    if let Some(lookup) = &lookup {
+        // Block every renderer read permit without blocking the actor's store.
+        let (ready, mut held_count) = mpsc::channel(READ_CONNECTIONS);
+        for _ in 0..READ_CONNECTIONS {
+            let pool = lookup.reads().clone();
+            let (release, wait) = oneshot::channel::<()>();
+            held.push(release);
+            let ready = ready.clone();
+            readers.push(tokio::spawn(async move {
+                pool.with(move |_| {
+                    let _ = ready.blocking_send(());
+                    let _ = wait.blocking_recv();
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for _ in 0..READ_CONNECTIONS {
+            assert_eq!(
+                tokio::time::timeout(patience, held_count.recv())
+                    .await
+                    .unwrap(),
+                Some(())
+            );
+        }
+    } else {
+        sql("ALTER TABLE rule_versions RENAME COLUMN body_json TO body_unavailable").await;
+    }
+    let polled = Arc::new(PollSignal::new());
+    let sender: Arc<dyn Sender> = Arc::new(ObservedSender {
+        inner: w.sender.clone(),
+        polled: polled.clone(),
+    });
     let (stop, signal) = stop_signal();
     let worker = tokio::spawn(run_actors(
         ActorDeps {
@@ -428,18 +498,23 @@ async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() 
         },
         signal,
     ));
-    let patience = Duration::from_secs(10);
+    if stalled {
+        tokio::time::timeout(patience, polled.notified())
+            .await
+            .unwrap();
+        w.clock.advance(Duration::from_secs(45));
+    }
     let retry_due = async |id: DeliveryId| {
         tokio::time::timeout(patience, async {
             loop {
-                let (status, due): (String, Option<i64>) = w
+                let (status, due, reason, attempts): (String, Option<i64>, Option<String>, u32) = w
                     .store
                     .reads()
                     .with(move |tx| {
                         tx.query_row(
-                            "SELECT status, next_attempt_at FROM deliveries WHERE id = ?1",
+                            "SELECT status, next_attempt_at, reason, attempts FROM deliveries WHERE id = ?1",
                             [id.as_uuid().as_bytes()],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                         )
                     })
                     .await
@@ -452,6 +527,8 @@ async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() 
                     && status == "retrying"
                     && due > w.clock.now().as_millis()
                 {
+                    assert_eq!(reason.as_deref(), Some("lookup"));
+                    assert_eq!(attempts, 0);
                     break UtcMillis::from_millis(due);
                 }
                 tokio::task::yield_now().await;
@@ -461,10 +538,20 @@ async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() 
         .unwrap()
     };
     let mut next = NOW;
-    for _ in 0..WEBHOOK_FAILURE_LIMIT.failures {
+    let failures = if stalled {
+        1
+    } else {
+        WEBHOOK_FAILURE_LIMIT.failures
+    };
+    for _ in 0..failures {
         w.clock
             .advance(next.saturating_duration_since(w.clock.now()));
         next = retry_due(one.id).await;
+        // Lookup uses the actor's local retry delay, not the receiver's five-second first retry.
+        assert_eq!(
+            next.saturating_duration_since(w.clock.now()),
+            Duration::from_secs(30)
+        );
         let streak: i64 = w
             .store
             .reads()
@@ -488,6 +575,21 @@ async fn repeated_local_lookup_errors_leave_the_delivery_and_receiver_healthy() 
         assert!(next <= NOW.saturating_add(Duration::from_secs(600)));
     }
     assert!(w.receiver.received().is_empty());
+    if let Some(lookup) = lookup {
+        stop.stop();
+        tokio::time::timeout(patience, worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(held);
+        for reader in readers {
+            reader.await.unwrap().unwrap();
+        }
+        lookup.close().await.unwrap();
+        w.store.close().await.unwrap();
+        return;
+    }
     sql("ALTER TABLE rule_versions RENAME COLUMN body_unavailable TO body_json").await;
     w.clock
         .advance(next.saturating_duration_since(w.clock.now()));

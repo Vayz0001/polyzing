@@ -36,6 +36,7 @@
 //! as it stands, so an edit or a disable committed before it stops the request. One committed
 //! after it cannot recall the request.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -76,6 +77,19 @@ const RECHECK: Duration = Duration::from_secs(300);
 
 /// The longest wait between tries of a failing store call.
 const STORE_RETRY_CAP: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    static LOOKING_UP: Cell<bool>;
+}
+
+/// Marks the part of a send that can wait on local storage. The actor's deadline must not
+/// charge the receiver while this future is pending.
+pub(crate) async fn during_lookup<T>(lookup: impl Future<Output = T>) -> T {
+    let _ = LOOKING_UP.try_with(|phase| phase.set(true));
+    let result = lookup.await;
+    let _ = LOOKING_UP.try_with(|phase| phase.set(false));
+    result
+}
 
 /// What wakes an idle actor besides its own due times.
 #[derive(Clone, Debug)]
@@ -799,14 +813,22 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
             delivery: &self.row,
             now: started,
         };
-        let sent = tokio::select! {
-            biased;
-            outcome = self.sender.send(request) => outcome,
-            () = self.clock.sleep_until(deadline) => SendOutcome::Retry {
-                after: None,
-                error: DeliveryError::Timeout,
-            },
-        };
+        let sent = LOOKING_UP
+            .scope(Cell::new(false), async {
+                tokio::select! {
+                    biased;
+                    outcome = self.sender.send(request) => outcome,
+                    () = self.clock.sleep_until(deadline) => SendOutcome::Retry {
+                        after: None,
+                        error: if LOOKING_UP.with(Cell::get) {
+                            DeliveryError::Lookup
+                        } else {
+                            DeliveryError::Timeout
+                        },
+                    },
+                }
+            })
+            .await;
         Requested::Answered(sent)
     }
 

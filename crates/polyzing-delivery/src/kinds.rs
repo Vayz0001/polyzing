@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use polyzing_core::destination::{DestinationClass, DestinationKind};
+use polyzing_core::destination::DestinationKind;
 use polyzing_core::ids::{DestinationId, TenantId};
 use polyzing_store::error::StoreError;
 use polyzing_store::rules::StoredDestination;
@@ -31,47 +31,14 @@ pub struct PreparedConfig {
     /// The whole kind config, secrets included, sealed with the instance's `SecretCipher` (A §13):
     /// stored as `config_enc`.
     pub sealed: Vec<u8>,
-    /// The secret-free target to store for the selected class.
-    pub target: ConfigTarget,
+    /// What the destination sends to, without secrets: a webhook's URL hash, a Discord webhook's
+    /// id, or a bot channel's guild and channel.
+    pub target: String,
     /// The config as the API and pages show it, secrets masked.
     pub public: serde_json::Value,
     /// A secret to show once, in the create or rotate response only: a webhook's `whsec_`
     /// signing secret. `None` for kinds whose secret the user supplied.
     pub reveal: Option<SecretString>,
-}
-
-/// The target key whose changes invalidate queued deliveries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfigTarget {
-    /// All classes use the same target key.
-    Endpoint(String),
-    /// The target depends on the selected class, which determines which rows can be sent.
-    ByClass {
-        /// A Machine-class destination's target.
-        machine: String,
-        /// A Human-class destination's target.
-        human: String,
-    },
-}
-
-impl ConfigTarget {
-    /// Select the target for the class being saved.
-    #[must_use]
-    pub fn for_class(self, class: DestinationClass) -> String {
-        match self {
-            Self::Endpoint(target) => target,
-            Self::ByClass { machine, human } => match class {
-                DestinationClass::Machine => machine,
-                DestinationClass::Human => human,
-            },
-        }
-    }
-}
-
-impl From<String> for ConfigTarget {
-    fn from(target: String) -> Self {
-        Self::Endpoint(target)
-    }
 }
 
 /// Why a destination config was refused.

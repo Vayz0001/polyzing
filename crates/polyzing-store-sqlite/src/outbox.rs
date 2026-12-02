@@ -1089,11 +1089,11 @@ pub(crate) fn finalize_deleted_destination(
 
 /// Closes the tenant's window `digest` as the closer decided (`DeliveryQueue::close_digest`).
 ///
-/// In order: the closer's exclusions apply; members that joined after the read, of alerts the
-/// read did not hold, move to `decision.next`; read members committed for another destination
-/// generation than `decision.destination_generation` are skipped as `destination_changed`; the
-/// rest go into the window's one delivery row. `StoreError::Conflict`, writing nothing, when a
-/// member joined after the read for an alert the read held: the read state is stale.
+/// Members that joined after the read, of alerts the read did not hold, move to `decision.next`.
+/// Read members committed for a different destination generation are skipped as
+/// `destination_changed`, even if excluded by the closer. Then the remaining exclusions apply
+/// and the rest go into the window's one delivery row. `StoreError::Conflict`, writing nothing,
+/// when a member joined after the read for an alert the read held: the read state is stale.
 fn close_digest(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1149,9 +1149,6 @@ fn close_digest(
         }
         late.push(member.delivery);
     }
-    for (delivery, outcome) in &decision.excluded {
-        exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
-    }
     if !late.is_empty() {
         let next = join_window(tx, tenant, destination, next).map_err(tx_error)?;
         for delivery in &late {
@@ -1183,6 +1180,9 @@ fn close_digest(
         ])
     })
     .map_err(store_error)?;
+    for (delivery, outcome) in &decision.excluded {
+        exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
+    }
     let kept = members(tx, tenant, digest).map_err(store_error)?;
     let id = if kept.is_empty() {
         None

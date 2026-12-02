@@ -276,6 +276,85 @@ async fn a_crash_between_window_close_and_send_still_delivers_the_digest_once() 
     world.chat_stays_at(1).await;
     app.stop().await.unwrap().unwrap();
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_class_before_digest_close_skips_and_replays_the_member() {
+    let world = World::new().await;
+    let app = world.start().await;
+    let (client, session, configured) = world.set_up(&app).await;
+    let list = client
+        .send(
+            Method::GET,
+            "/v1/destinations",
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap()
+        .json();
+    let hook = list["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "webhook")
+        .unwrap();
+    let hook = format!("/v1/destinations/{}", hook["id"].as_str().unwrap());
+    let patch = async |body: Value| {
+        expect(&client, &session, (Method::PATCH, &hook), &body, 200)
+            .await
+            .unwrap()
+    };
+    let human = patch(json!({"class": "human", "config": {"body": "slack"}})).await;
+    world.advance_to("2026-01-05T23:30:00Z");
+    post_event(&client, &configured.key, "queued-before-close")
+        .await
+        .unwrap();
+    let text = patch(json!({"config": {"body": "text"}})).await;
+    assert_eq!(text["config_generation"], human["config_generation"]);
+    let machine = patch(json!({"class": "machine"})).await;
+    assert_eq!(machine["config"]["body"], "text");
+    assert_eq!(
+        machine["config_generation"].as_u64().unwrap(),
+        human["config_generation"].as_u64().unwrap() + 1
+    );
+    app.stop().await.unwrap().unwrap();
+
+    world.advance_to("2026-01-06T07:00:00Z");
+    let clock: Arc<dyn Clock> = Arc::new(world.clock.clone());
+    let path = world.data().join(DATABASE_FILE);
+    close_due_windows(&path, clock.clone()).await.unwrap();
+    let pool = ReadPool::open(&path, clock, PATIENCE).unwrap();
+    let row: (String, String, u32) = pool
+        .with(|tx| {
+            tx.query_row(
+        "SELECT status, reason, attempts FROM deliveries WHERE destination_kind = 'webhook'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.0.as_str(), row.1.as_str(), row.2),
+        ("skipped", "destination_changed", 0)
+    );
+    drop(pool);
+
+    let app = world.start().await;
+    let client = fresh(&app);
+    let session = client.login(PASSWORD).await.unwrap();
+    let reply = client
+        .send(
+            Method::POST,
+            &format!("{hook}/replay"),
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["requeued"], 1);
+    world.hooked(1).await;
+    app.stop().await.unwrap().unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_a_webhook_to_canonical_skips_its_queued_human_digest() {

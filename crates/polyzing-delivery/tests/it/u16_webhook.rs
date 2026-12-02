@@ -714,10 +714,7 @@ async fn private_literal_and_plain_http_targets_are_refused_at_validation() {
             .webhooks
             .prepare(h.tenant, id, &json!({"url": url}), None)
             .await;
-        let target = prepared
-            .unwrap()
-            .target
-            .for_class(DestinationClass::Machine);
+        let target = prepared.unwrap().target;
         assert!(
             !target.contains("hook"),
             "{url}: the target is no URL: {target}"
@@ -1259,11 +1256,15 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
         h.webhooks.public_config(h.tenant, &destination).unwrap(),
         prepared.public
     );
+    let prepared_debug = format!("{prepared:?}");
+    let sender_debug = format!("{:?}", h.webhooks);
+    let public = prepared.public.to_string();
     for shown in [
-        format!("{prepared:?}"),
-        format!("{:?}", h.webhooks),
-        format!("{:?}", prepared.target),
-        prepared.public.to_string(),
+        prepared_debug.as_str(),
+        sender_debug.as_str(),
+        prepared.target.as_str(),
+        sealed_for.target.as_str(),
+        public.as_str(),
     ] {
         for hidden in [token, "a8Qk4Vn2", "services", "s3cr3t-in-query", "fragment"] {
             assert!(!shown.contains(hidden), "{hidden} in {shown}");

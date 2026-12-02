@@ -2799,7 +2799,10 @@ components:
         config_generation:
           type: integer
           minimum: 1
-          description: Bumped when the URL, channel, or webhook class changes; queued rows are then skipped.
+          description: >-
+            Bumped when the URL, channel, or webhook class changes. Pending work for the old
+            target, including members of open digests, is skipped. Changing only a webhook body
+            preset does not bump the generation.
         mentions:
           type: object
           required: [roles, users]

@@ -31,6 +31,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
+use polyzing_core::event::fact::ContentHash;
 use polyzing_core::ids::{ConfigRevision, DestinationId, ScheduleId, TenantId};
 use polyzing_core::rules::ast::{MentionId, RouteFormat, RuleDuration};
 use polyzing_core::rules::compile::parse_json;
@@ -59,6 +60,20 @@ use crate::ctx::{AppCtx, WebStore};
 use crate::not_implemented;
 use crate::principal::Principal;
 use crate::problem::{FieldError, Problem};
+
+/// Human webhook digests cannot be carried over to Machine, but a preset change can.
+/// Derive the key from the full URL hash: the public config's masked URL cannot identify a target.
+pub(super) fn stored_target(
+    kind: DestinationKind,
+    class: DestinationClass,
+    target: String,
+) -> String {
+    if kind == DestinationKind::Webhook && class == DestinationClass::Human {
+        ContentHash::of_json(&json!([target, "human"])).to_string()
+    } else {
+        target
+    }
+}
 
 /// The shortest digest cadence (A §7.7).
 const MIN_DIGEST_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -178,7 +193,7 @@ async fn create<S: WebStore>(
         auto_route: auto_route.unwrap_or(false),
         config: SealedConfig {
             sealed: prepared.sealed,
-            target: prepared.target.for_class(class),
+            target: stored_target(kind, class, prepared.target),
         },
         mentions: mentions.unwrap_or_default(),
         digest_every,
@@ -407,7 +422,7 @@ async fn changed<S: WebStore>(
         Some(prepared) => (
             Some(SealedConfig {
                 sealed: prepared.sealed,
-                target: prepared.target.for_class(class),
+                target: stored_target(current.kind, class, prepared.target),
             }),
             Some(prepared.public),
             prepared.reveal,

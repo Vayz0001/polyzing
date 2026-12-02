@@ -301,7 +301,7 @@ impl DiscordWebhookKind {
             })?;
         Ok(PreparedConfig {
             sealed: sealed.as_bytes().to_vec(),
-            target: webhook.id.to_string().into(),
+            target: webhook.id.to_string(),
             public: webhook.public(),
             reveal: None,
         })

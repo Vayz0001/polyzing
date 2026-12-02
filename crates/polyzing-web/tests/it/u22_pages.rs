@@ -82,7 +82,7 @@ impl DestinationKindOps for FakeDiscord {
             };
             Ok(PreparedConfig {
                 sealed,
-                target: "1".to_owned().into(),
+                target: "1".to_owned(),
                 public: json!({"webhook_id": "1"}),
                 reveal: None,
             })
@@ -146,7 +146,7 @@ impl DestinationKindOps for FakeWebhook {
             Ok(PreparedConfig {
                 sealed: serde_json::to_vec(&public)
                     .map_err(|error| PrepareError::Unavailable(error.to_string()))?,
-                target: "https://hooks.example/in".to_owned().into(),
+                target: "https://hooks.example/in".to_owned(),
                 public,
                 reveal,
             })

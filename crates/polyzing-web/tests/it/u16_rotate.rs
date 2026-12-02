@@ -151,7 +151,7 @@ impl DestinationKindOps for FakeKind {
             match answer {
                 Answer::Rotated => Ok(PreparedConfig {
                     sealed: sealed(n),
-                    target: TARGET.to_owned().into(),
+                    target: TARGET.to_owned(),
                     public: rotated_public(),
                     reveal: Some(SecretString::from(revealed(n))),
                 }),

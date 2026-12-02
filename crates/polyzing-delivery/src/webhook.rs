@@ -66,8 +66,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::kinds::{
-    ConfigProblem, ConfigTarget, ConfigUnreadable, DestinationKindOps, PrepareError,
-    PreparedConfig, VerifyOutcome,
+    ConfigProblem, ConfigUnreadable, DestinationKindOps, PrepareError, PreparedConfig,
+    VerifyOutcome,
 };
 use crate::registry::{FailureScope, SendOutcome, SendRequest, Sender};
 use crate::webhook_bodies::{Body, BodyError, HumanRenderer, WebhookBody};
@@ -561,13 +561,9 @@ fn rotation_in_progress(until: UtcMillis) -> PrepareError {
     }
 }
 
-/// Keep the legacy Machine target. Human work is fenced separately because it can be digested.
-fn target(url: &Url) -> ConfigTarget {
-    let url = url.as_str();
-    ConfigTarget::ByClass {
-        machine: ContentHash::of_json(&Value::from(url)).to_string(),
-        human: ContentHash::of_json(&serde_json::json!([url, "human"])).to_string(),
-    }
+/// Keep the legacy Machine target. The API derives the Human target from this hash.
+fn target(url: &Url) -> String {
+    ContentHash::of_json(&Value::from(url.as_str())).to_string()
 }
 
 fn problem(pointer: &str, detail: impl Into<String>) -> ConfigProblem {

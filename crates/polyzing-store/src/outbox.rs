@@ -359,8 +359,8 @@ impl FromStr for DeliveryError {
 pub enum SkipReason {
     /// The destination was disabled, suspended or deleted.
     DestinationOff,
-    /// The destination's `config_generation` changed since the row was committed (a new URL or
-    /// channel); `/replay` can resend it.
+    /// The destination's `config_generation` changed since the row was committed (a new URL
+    /// or channel, or a webhook class change); `/replay` can resend it.
     DestinationChanged {
         /// The destination's generation when the row was skipped. A replay pins the
         /// destination's generation as it stands then, so an edit after the replay skips the row
@@ -727,13 +727,12 @@ pub trait DeliveryQueue: Send + Sync {
     /// Closes a digest window in one transaction (A §7.7).
     ///
     /// `decision` lists the members the closer read and the outcome of each one its re-check
-    /// excluded. The close freezes exactly those members: excluded ones keep their outcome, read
-    /// members committed for another destination generation than `decision`'s are skipped as
-    /// `destination_changed` (which `requeue_skipped` can replay), and the rest go into the
-    /// window's one delivery row, which gets a stable id. Members that joined after the read
-    /// carry over to `decision.next`, which the close records for rows committed later for this
-    /// window. Returns `None`, sending nothing, when the window was already closed or the
-    /// re-check left no member.
+    /// excluded. Read members committed for another destination generation are skipped as
+    /// `destination_changed` (which `requeue_skipped` can replay), even if excluded. Other
+    /// excluded members keep their outcome and the rest go into the window's one delivery row,
+    /// which gets a stable id. Members that joined after the read carry over to `decision.next`,
+    /// which the close records for rows committed later for this window. Returns `None`, sending
+    /// nothing, when the window was already closed or the re-check left no member.
     ///
     /// `StoreError::Conflict`, changing nothing, when a member joined after the read for an
     /// alert the read holds: its newer state was not re-checked, so the closer reads again.

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::actor::during_lookup;
 use crate::registry::SendRequest;
 
 /// A webhook's configured wire format, independent of its routing class.
@@ -191,8 +192,7 @@ impl HumanRenderer {
         rule: RuleId,
         version: RuleVersion,
     ) -> Result<StoredRuleVersion, BodyError> {
-        self.rules
-            .get(tenant, rule, version)
+        during_lookup(self.rules.get(tenant, rule, version))
             .await?
             .ok_or(BodyError::MissingRuleVersion)
     }
