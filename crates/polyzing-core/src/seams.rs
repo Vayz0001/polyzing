@@ -16,15 +16,15 @@
 //!   and none exposes the instance-wide interest, so a tenant never learns what others follow
 //!   (A §6.8, §13).
 //! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
-//! - Chain finality: a [`FinalityCommit`] (the chain cursor as a [`ChainBlock`] and the range's
-//!   [`FinalizedPosition`]s) goes from the chain task (U31, U33) to `commit_batch` as
-//!   `BatchItem::FinalityCommit`, in the commit of the facts sent before it or a later one
-//!   (A §3.3, §6.7). The facts-lane item that carries it to the engine is planned as
-//!   `FactsItem::Finality(FinalityCommit)`.
+//! - Durable progress: [`FactsItem::Finality`] carries a [`FinalityCommit`] (the chain cursor as
+//!   a [`ChainBlock`] and the range's [`FinalizedPosition`]s) from the chain task (U31, U33), and
+//!   [`FactsItem::Cursor`] a [`SourceCursor`] advance from any source, through the engine into
+//!   the commit of the facts sent before them, or a later one (A §3.3, §6.7).
 //!
-//! Frozen by U00b3, changed only with owner approval: every item here. U2C added the finality
-//! payload types and the fields of [`WalletStatus`] and [`PublicReplayPage`] for milestone 2;
-//! those are frozen by U2C the same way.
+//! Frozen by U00b3, changed only with owner approval: every item here. U2C, with owner approval,
+//! boxed [`FactsItem::Fact`]'s envelope and added [`FactsItem::Finality`] and
+//! [`FactsItem::Cursor`] with their payload types, and filled the fields of [`WalletStatus`] and
+//! [`PublicReplayPage`] for milestone 2; those are frozen the same way.
 
 use std::fmt;
 use std::future::{Future, ready};
@@ -43,7 +43,7 @@ use crate::clock::UtcMillis;
 use crate::enrich::EnrichHook;
 use crate::event::connector::{ConnectorEvent, ItemOutcome};
 use crate::event::envelope::Envelope;
-use crate::event::kinds::{MarketLink, SignalEdge, Tag};
+use crate::event::kinds::{MarketLink, MarketStageKind, SignalEdge, Tag};
 use crate::ids::{
     AlertId, BlockHash, BlockNumber, ConditionId, ConfigRevision, EventId, ProtocolVersion, RuleId,
     SourceId, TenantId, TokenId, Wallet,
@@ -255,13 +255,25 @@ pub trait EngineControl: Send + Sync {
     ) -> BoxFuture<'_, Result<(), EngineUnavailable>>;
 }
 
-/// One item of the facts lane. Items commit in the order they were sent (A §2, §6.7).
+/// One item of the facts lane. Items commit in the order they were sent (A §2, §6.7): a
+/// [`FactsItem::Finality`] or [`FactsItem::Cursor`] commits in the same transaction as every
+/// fact sent before it, or a later one, never an earlier one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FactsItem {
     /// An enriched fact: a public fact from a Polymarket source, or a system event raised by
     /// delivery or a source. Its markets are resolved, or `Unknown`, before it is sent, so the
-    /// engine never waits on the network.
-    Fact(Envelope),
+    /// engine never waits on the network. Boxed: an envelope is several times larger than the
+    /// other items.
+    Fact(Box<Envelope>),
+    /// The chain's finality step, sent after the facts of the swept range and never past the
+    /// lowest block the chain task still holds, so the cursor never passes a fact that is not
+    /// durable (A §3.3, §6.7).
+    Finality(FinalityCommit),
+    /// A source cursor advance, sent after the facts it covers, so a crash never leaves a
+    /// watermark past facts that were not committed. `reconciled_through`, the Gamma
+    /// watermarks and the resolution stages advance only this way; `covered_from` is set
+    /// directly, before its backfill starts.
+    Cursor(SourceCursor),
 }
 
 /// A Polygon block as the chain task knows it: number, hash and timestamp. The chain cursor, a
@@ -369,6 +381,106 @@ impl UnknownReason {
             Self::Gap => "gap",
         }
     }
+}
+
+/// One persisted source cursor (A §10.2 `source_cursors`): which cursor ([`CursorKey`]) and
+/// its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceCursor {
+    /// `covered_from` of a chain filter: its logs are covered from this block on. A runtime
+    /// filter persists it before its backfill starts, and a filter is swept and backfilled from
+    /// `max(chain_cursor + 1, covered_from)` (A §3.3).
+    CoveredFrom {
+        /// The filter.
+        filter: ChainFilter,
+        /// The first covered block.
+        from: BlockNumber,
+    },
+    /// `reconciled_through` of a Data API trade feed: every eligible row up to this time was
+    /// compared with the chain. It advances only over fully read pages (A §3.8).
+    ReconciledThrough {
+        /// The feed.
+        feed: TradeFeed,
+        /// The newest compared row time.
+        through: UtcMillis,
+    },
+    /// The newest Gamma server timestamp an incremental read reached for one ordering; the next
+    /// read goes back to it minus 30 s, never to local time (A §3.5).
+    GammaWatermark {
+        /// The ordering.
+        order: GammaOrder,
+        /// The newest server timestamp read.
+        newest: UtcMillis,
+    },
+    /// The last resolution stage emitted for a watched condition, so only changes are emitted
+    /// (A §3.4).
+    ResolutionStage {
+        /// The market's condition.
+        condition: ConditionId,
+        /// The stage emitted last.
+        stage: MarketStageKind,
+        /// Its revision (a second proposal after a dispute is revision 1).
+        revision: u16,
+    },
+}
+
+impl SourceCursor {
+    /// Which cursor this is.
+    #[must_use]
+    pub const fn key(&self) -> CursorKey {
+        match *self {
+            Self::CoveredFrom { filter, .. } => CursorKey::CoveredFrom(filter),
+            Self::ReconciledThrough { feed, .. } => CursorKey::ReconciledThrough(feed),
+            Self::GammaWatermark { order, .. } => CursorKey::GammaWatermark(order),
+            Self::ResolutionStage { condition, .. } => CursorKey::ResolutionStage(condition),
+        }
+    }
+}
+
+/// Which source cursor: a [`SourceCursor`] without its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CursorKey {
+    /// A chain filter's `covered_from`.
+    CoveredFrom(ChainFilter),
+    /// A trade feed's `reconciled_through`.
+    ReconciledThrough(TradeFeed),
+    /// A Gamma ordering's watermark.
+    GammaWatermark(GammaOrder),
+    /// A watched condition's last emitted resolution stage.
+    ResolutionStage(ConditionId),
+}
+
+/// A chain log filter whose coverage is tracked (A §3.3). Followed wallets are tracked one by
+/// one, whatever chunk of 100 their subscription is in, so adding a wallet never moves another's
+/// coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChainFilter {
+    /// S1: taker `OrderFilled` logs of the three exchanges.
+    Trades,
+    /// S4: condition resolution events.
+    Resolutions,
+    /// S2 and S3 of one followed wallet: its fills as maker and its ERC-1155 transfers.
+    Wallet(Wallet),
+}
+
+/// A Data API `/v2/trades` feed (A §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TradeFeed {
+    /// `taker_only=true`: one row per taker leg.
+    Taker,
+    /// `taker_only=false`: maker and taker rows, read for followed wallets.
+    Full,
+}
+
+/// A Gamma incremental read's ordering (A §3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GammaOrder {
+    /// `order=updatedAt`: changed markets.
+    UpdatedAt,
+    /// `order=createdAt`: new markets.
+    CreatedAt,
+    /// `closed=true&order=closedTime`: closures.
+    ClosedTime,
 }
 
 /// The facts lane, for sources and for components that raise system events.
@@ -1293,6 +1405,83 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn each_cursor_has_the_key_of_its_kind_and_subject() {
+        let wallet: Wallet = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let condition: ConditionId =
+            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                .parse()
+                .unwrap();
+        let at = UtcMillis::from_millis(1_764_504_000_000);
+        let cursors = [
+            SourceCursor::CoveredFrom {
+                filter: ChainFilter::Trades,
+                from: BlockNumber::new(5),
+            },
+            SourceCursor::CoveredFrom {
+                filter: ChainFilter::Resolutions,
+                from: BlockNumber::new(5),
+            },
+            SourceCursor::CoveredFrom {
+                filter: ChainFilter::Wallet(wallet),
+                from: BlockNumber::new(9),
+            },
+            SourceCursor::ReconciledThrough {
+                feed: TradeFeed::Taker,
+                through: at,
+            },
+            SourceCursor::ReconciledThrough {
+                feed: TradeFeed::Full,
+                through: at,
+            },
+            SourceCursor::GammaWatermark {
+                order: GammaOrder::UpdatedAt,
+                newest: at,
+            },
+            SourceCursor::GammaWatermark {
+                order: GammaOrder::CreatedAt,
+                newest: at,
+            },
+            SourceCursor::GammaWatermark {
+                order: GammaOrder::ClosedTime,
+                newest: at,
+            },
+            SourceCursor::ResolutionStage {
+                condition,
+                stage: MarketStageKind::ResolutionDisputed,
+                revision: 1,
+            },
+        ];
+        let keys: Vec<CursorKey> = cursors.iter().map(SourceCursor::key).collect();
+        assert_eq!(
+            keys,
+            [
+                CursorKey::CoveredFrom(ChainFilter::Trades),
+                CursorKey::CoveredFrom(ChainFilter::Resolutions),
+                CursorKey::CoveredFrom(ChainFilter::Wallet(wallet)),
+                CursorKey::ReconciledThrough(TradeFeed::Taker),
+                CursorKey::ReconciledThrough(TradeFeed::Full),
+                CursorKey::GammaWatermark(GammaOrder::UpdatedAt),
+                CursorKey::GammaWatermark(GammaOrder::CreatedAt),
+                CursorKey::GammaWatermark(GammaOrder::ClosedTime),
+                CursorKey::ResolutionStage(condition),
+            ]
+        );
+        // Every cursor names its own row, so a set of them never overwrites itself.
+        assert_eq!(
+            keys.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            keys.len()
+        );
+        // A new value keeps the key: setting it replaces the row.
+        let later = SourceCursor::CoveredFrom {
+            filter: ChainFilter::Wallet(wallet),
+            from: BlockNumber::new(90),
+        };
+        assert_eq!(later.key(), keys[2]);
     }
 
     #[test]

@@ -3,12 +3,13 @@
 //! The SQLite implementation runs one writer job calling the transaction function of each item's
 //! module in order. Frozen by U00b2: the names, `commit_batch`'s signature, `CommitError::Conflict`
 //! and `BatchItem`'s variants (BUILD-PLAN 0.1). U2C added
-//! `BatchItem::FinalityCommit { through_block, positions }` for milestone 2.
+//! `BatchItem::FinalityCommit { through_block, positions }` and, with owner approval,
+//! `BatchItem::SourceCursor` for milestone 2.
 
 use std::future::Future;
 
 use polyzing_core::ids::Seq;
-use polyzing_core::seams::{ChainBlock, FinalizedPosition};
+use polyzing_core::seams::{ChainBlock, FinalizedPosition, SourceCursor};
 
 use crate::alerts::{AlertFinalityChange, NewAlert, NewTransition};
 use crate::error::StoreError;
@@ -74,6 +75,10 @@ pub enum BatchItem {
         /// `positions::write_finalized`).
         positions: Vec<FinalizedPosition>,
     },
+    /// A source cursor advance (`polyzing_core::seams::FactsItem::Cursor`), after the facts it
+    /// covers, so the watermark and those facts commit together. Replaces the stored value of its
+    /// key (U30's `markets::write_source_cursor`); never conflicts.
+    SourceCursor(SourceCursor),
 }
 
 /// What a committed batch reports back to the engine.

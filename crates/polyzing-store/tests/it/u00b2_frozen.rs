@@ -1,5 +1,6 @@
 //! U00b2: pins `BatchItem`'s variants (BUILD-PLAN 0.1). Adding, removing or renaming one stops
-//! this file compiling; U2C extended the pin with `FinalityCommit` and its fields.
+//! this file compiling; U2C extended the pin with `FinalityCommit` and its fields and with
+//! `SourceCursor`.
 
 use polyzing_store::batch::BatchItem;
 
@@ -18,6 +19,7 @@ fn batch_item(item: &BatchItem) -> &'static str {
             through_block: _,
             positions: _,
         } => "finality_commit",
+        BatchItem::SourceCursor(_) => "source_cursor",
     }
 }
 

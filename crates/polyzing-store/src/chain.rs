@@ -6,7 +6,7 @@
 //!
 //! The cursor is written only by `commit_batch` (`BatchItem::FinalityCommit`), in the commit
 //! that follows the facts of its range. A filter's `covered_from` is a source cursor
-//! (`crate::markets::SourceCursor::CoveredFrom`), persisted before its backfill starts.
+//! (`polyzing_core::seams::SourceCursor::CoveredFrom`), persisted before its backfill starts.
 
 use std::future::Future;
 use std::num::NonZeroU32;

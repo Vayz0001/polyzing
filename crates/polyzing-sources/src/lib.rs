@@ -23,8 +23,9 @@
 //! one here. A module whose doc comment says "Stub" is waiting for the unit it names. Frozen by
 //! U2C: every type name, trait item and function signature declared in these modules, and the
 //! fields and variants U2C wrote, which other units share; other fields and variants belong to
-//! the unit that owns the file. Source cursors are polyzing-store's
-//! `polyzing_store::markets::SourceCursor`, re-exported here.
+//! the unit that owns the file. Source cursors are `polyzing_core::seams::SourceCursor`,
+//! re-exported here: `covered_from` is set through the store before a backfill, and every cursor
+//! that covers facts goes on the facts lane after them as `FactsItem::Cursor`.
 
 pub mod chain;
 pub mod clob;
@@ -34,4 +35,4 @@ pub mod health;
 pub mod lifecycle;
 pub mod positions;
 
-pub use polyzing_store::markets::{ChainFilter, CursorKey, GammaOrder, SourceCursor, TradeFeed};
+pub use polyzing_core::seams::{ChainFilter, CursorKey, GammaOrder, SourceCursor, TradeFeed};

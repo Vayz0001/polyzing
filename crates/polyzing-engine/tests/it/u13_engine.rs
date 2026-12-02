@@ -317,7 +317,10 @@ impl World {
         let marker = self.system(SystemKind::FeedDegraded, Severity::Info);
         let id = marker.id;
         let mut high_water = self.store.writer().high_water();
-        handle.send(FactsItem::Fact(marker)).await.unwrap();
+        handle
+            .send(FactsItem::Fact(Box::new(marker)))
+            .await
+            .unwrap();
         timeout(PATIENCE, async {
             while self.store.event(self.tenant, id).await.unwrap().is_none() {
                 high_water.changed().await.unwrap();
@@ -542,10 +545,14 @@ async fn a_cooldown_suppressed_fact_replayed_after_the_cooldown_and_a_restart_do
 
     let fired = world.leg(1, 60_000, 0);
     let suppressed = world.leg(2, 70_000, 0);
-    running.handle.send(FactsItem::Fact(fired)).await.unwrap();
     running
         .handle
-        .send(FactsItem::Fact(suppressed.clone()))
+        .send(FactsItem::Fact(Box::new(fired)))
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(suppressed.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -581,7 +588,7 @@ async fn a_cooldown_suppressed_fact_replayed_after_the_cooldown_and_a_restart_do
     let running = world.start();
     running
         .handle
-        .send(FactsItem::Fact(suppressed))
+        .send(FactsItem::Fact(Box::new(suppressed)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -610,7 +617,7 @@ async fn replaying_committed_facts_after_two_hours_of_downtime_creates_nothing()
     for leg in &legs {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -628,7 +635,7 @@ async fn replaying_committed_facts_after_two_hours_of_downtime_creates_nothing()
     for leg in &legs {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -644,7 +651,7 @@ async fn replaying_committed_facts_after_two_hours_of_downtime_creates_nothing()
     for leg in &legs {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -673,17 +680,25 @@ async fn a_late_fill_gives_one_updated_and_consumes_no_frequency_state() {
 
     let leg = world.leg(1, 60_000, 0);
     let key = leg.fact_key.clone();
-    running.handle.send(FactsItem::Fact(leg)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(leg)))
+        .await
+        .unwrap();
     world.flush(&running.handle).await;
     world.clock.advance(Duration::from_secs(10));
     let late = world.leg(1, 75_000, 1);
     running
         .handle
-        .send(FactsItem::Fact(late.clone()))
+        .send(FactsItem::Fact(Box::new(late.clone())))
         .await
         .unwrap();
     // The same revision again changes nothing.
-    running.handle.send(FactsItem::Fact(late)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(late)))
+        .await
+        .unwrap();
     world.flush(&running.handle).await;
 
     let alert = world
@@ -718,10 +733,14 @@ async fn a_revision_below_every_threshold_updates_its_alert_with_matches_false()
     running.activate(world.tenant, revision).await;
     let leg = world.leg(1, 60_000, 0);
     let key = leg.fact_key.clone();
-    running.handle.send(FactsItem::Fact(leg)).await.unwrap();
     running
         .handle
-        .send(FactsItem::Fact(world.leg(1, 40_000, 1)))
+        .send(FactsItem::Fact(Box::new(leg)))
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(world.leg(1, 40_000, 1))))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -754,7 +773,7 @@ async fn a_retracted_fact_seen_again_gives_one_reinstated_transition() {
     let key = leg.fact_key.clone();
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     let mut retraction = world.leg(9, 1, 0);
@@ -764,7 +783,7 @@ async fn a_retracted_fact_seen_again_gives_one_reinstated_transition() {
     };
     running
         .handle
-        .send(FactsItem::Fact(retraction))
+        .send(FactsItem::Fact(Box::new(retraction)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -781,7 +800,7 @@ async fn a_retracted_fact_seen_again_gives_one_reinstated_transition() {
     for _ in 0..2 {
         running
             .handle
-            .send(FactsItem::Fact(leg.clone()))
+            .send(FactsItem::Fact(Box::new(leg.clone())))
             .await
             .unwrap();
     }
@@ -1319,10 +1338,14 @@ async fn a_destination_disabled_event_creates_a_system_alert_routed_to_the_ops_d
     let (disabled_id, quiet_id) = (disabled.id, quiet.id);
     running
         .handle
-        .send(FactsItem::Fact(disabled))
+        .send(FactsItem::Fact(Box::new(disabled)))
         .await
         .unwrap();
-    running.handle.send(FactsItem::Fact(quiet)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(quiet)))
+        .await
+        .unwrap();
     world.flush(&running.handle).await;
 
     let alert = world
@@ -2030,7 +2053,11 @@ async fn stopping_commits_what_the_lanes_hold_then_refuses_new_work() {
     running.activate(world.tenant, revision).await;
     let leg = world.leg(1, 60_000, 0);
     let key = leg.fact_key.clone();
-    running.handle.send(FactsItem::Fact(leg)).await.unwrap();
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(leg)))
+        .await
+        .unwrap();
     let handle = running.handle.clone();
     running.stop().await;
     assert!(
@@ -2047,7 +2074,7 @@ async fn stopping_commits_what_the_lanes_hold_then_refuses_new_work() {
     );
     assert!(
         handle
-            .send(FactsItem::Fact(world.leg(2, 60_000, 0)))
+            .send(FactsItem::Fact(Box::new(world.leg(2, 60_000, 0))))
             .await
             .is_err()
     );
@@ -2671,11 +2698,11 @@ async fn a_conflict_then_a_full_writer_queue_leave_out_only_the_conflicting_fact
     let mut request = handle.submit(world.batch(vec![event]));
     poll_once(&mut request);
     handle
-        .send(FactsItem::Fact(conflicting.clone()))
+        .send(FactsItem::Fact(Box::new(conflicting.clone())))
         .await
         .unwrap();
     handle
-        .send(FactsItem::Fact(unrelated.clone()))
+        .send(FactsItem::Fact(Box::new(unrelated.clone())))
         .await
         .unwrap();
     let running = world.run(engine, handle.clone(), store);
@@ -2750,7 +2777,7 @@ async fn a_retraction_after_a_pause_still_goes_to_the_firing_destinations() {
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -2768,7 +2795,7 @@ async fn a_retraction_after_a_pause_still_goes_to_the_firing_destinations() {
     let retraction = world.retraction(&leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(retraction))
+        .send(FactsItem::Fact(Box::new(retraction)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -2848,7 +2875,7 @@ async fn a_retraction_meets_mutes_on_the_alerts_own_wallet() {
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -2873,7 +2900,7 @@ async fn a_retraction_meets_mutes_on_the_alerts_own_wallet() {
     let retraction = world.retraction(&leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(retraction))
+        .send(FactsItem::Fact(Box::new(retraction)))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -3125,7 +3152,7 @@ async fn a_replayed_older_finality_never_downgrades_an_alert() {
     ] {
         running
             .handle
-            .send(FactsItem::Fact(sighting(finality)))
+            .send(FactsItem::Fact(Box::new(sighting(finality))))
             .await
             .unwrap();
         world.flush(&running.handle).await;
@@ -3339,7 +3366,7 @@ async fn with_every_web_read_connection_busy_a_retraction_still_completes() {
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -3348,7 +3375,7 @@ async fn with_every_web_read_connection_busy_a_retraction_still_completes() {
     let mut high_water = world.store.writer().high_water();
     running
         .handle
-        .send(FactsItem::Fact(world.retraction(&leg.fact_key)))
+        .send(FactsItem::Fact(Box::new(world.retraction(&leg.fact_key))))
         .await
         .unwrap();
     // Read on the writer: every web read connection is held.
@@ -3393,7 +3420,7 @@ async fn a_retraction_after_a_revision_in_the_same_batch_keeps_the_revisions_fac
     let alert = alert_id(world.tenant, rule, &leg.fact_key);
     running
         .handle
-        .send(FactsItem::Fact(leg.clone()))
+        .send(FactsItem::Fact(Box::new(leg.clone())))
         .await
         .unwrap();
     world.flush(&running.handle).await;
@@ -3403,9 +3430,12 @@ async fn a_retraction_after_a_revision_in_the_same_batch_keeps_the_revisions_fac
     let (engine, handle) = Engine::new();
     let revised = world.leg(1, 70_000, 1);
     assert_eq!(revised.fact_key, leg.fact_key);
-    handle.send(FactsItem::Fact(revised)).await.unwrap();
     handle
-        .send(FactsItem::Fact(world.retraction(&leg.fact_key)))
+        .send(FactsItem::Fact(Box::new(revised)))
+        .await
+        .unwrap();
+    handle
+        .send(FactsItem::Fact(Box::new(world.retraction(&leg.fact_key))))
         .await
         .unwrap();
     let store = world.faulty();

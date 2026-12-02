@@ -9,7 +9,7 @@ use rusqlite::Transaction;
 
 use crate::store::{SqliteStore, store_error};
 use crate::writer::{SeqAlloc, WriteLane};
-use crate::{alerts, chain, events, positions, rules, seen, usage};
+use crate::{alerts, chain, events, markets, positions, rules, seen, usage};
 
 /// Why a transaction function failed on one item.
 #[derive(Debug, thiserror::Error)]
@@ -26,8 +26,9 @@ pub enum TxError {
 /// Applies every item of `batch` in order inside `tx`, each through its module's transaction
 /// function: `events::insert_event`, `alerts::insert_alert`, `alerts::insert_transition`,
 /// `alerts::set_alert_finality`, `seen::write_seen_fact`, `rules::write_rule_state`,
-/// `rules::insert_suppression`, `rules::add_rule_counters`, `usage::incr`, and for a
-/// `FinalityCommit` `positions::write_finalized` then `chain::write_chain_cursor`. The first
+/// `rules::insert_suppression`, `rules::add_rule_counters`, `usage::incr`,
+/// `markets::write_source_cursor`, and for a `FinalityCommit` `positions::write_finalized` then
+/// `chain::write_chain_cursor`. The first
 /// `TxError::Conflict` at item `i` is `CommitError::Conflict(i)`, and the job's savepoint rolls
 /// back whole.
 ///
@@ -74,6 +75,7 @@ fn apply_item(tx: &Transaction<'_>, seq: &mut SeqAlloc, item: &BatchItem) -> Res
             }
             chain::write_chain_cursor(tx, through_block)
         }
+        BatchItem::SourceCursor(cursor) => markets::write_source_cursor(tx, cursor),
     }
 }
 
