@@ -250,6 +250,8 @@ pub(crate) struct Model {
     pub(crate) hang_headers: HashSet<u64>,
     /// The standby fails to serve a block header asked for by hash while set.
     pub(crate) standby_hides_headers: bool,
+    /// The standby fails `eth_getLogs` by block hash while set.
+    pub(crate) standby_fails_logs_at: bool,
     /// Blocks of the forks with these salts are this many seconds later than the others.
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
@@ -443,6 +445,12 @@ impl Model {
             return RpcReply::Error {
                 code: -32_000,
                 message: "logs unavailable".to_owned(),
+            };
+        }
+        if !hot && self.standby_fails_logs_at && filter.get("blockHash").is_some() {
+            return RpcReply::Error {
+                code: -32_000,
+                message: "logs by hash unavailable".to_owned(),
             };
         }
         let range: Vec<u64> = match filter.get("blockHash") {

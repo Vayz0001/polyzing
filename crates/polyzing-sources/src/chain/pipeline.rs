@@ -400,11 +400,15 @@ const DOUBT_PARTS_UP_TO: usize = 10;
 /// A replayed leg whose content differs from what the engine recorded of it at the same block
 /// hash: a provider may have left one of its fills out. It is held, and finality below it,
 /// until the providers were asked for the leg's logs in that block, so an incomplete replay
-/// never replaces the complete leg.
+/// never replaces the complete leg. It is given up, keeping the recorded leg, once no filter
+/// carries the leg or the head is [`PENDING_CAP_BLOCKS`] past where it was when the leg went in
+/// doubt: a provider staying down never holds finality longer than the pending cap does.
 #[derive(Debug)]
 struct Doubt {
     block: BlockNumber,
     hash: BlockHash,
+    /// The head when the leg went in doubt.
+    since: BlockNumber,
     /// The newest envelope of the leg, not sent yet.
     envelope: Envelope,
     recorded: Recorded,
@@ -2791,6 +2795,7 @@ where
             Doubt {
                 block,
                 hash,
+                since: self.head.map_or(block, |head| head.number),
                 envelope,
                 recorded,
                 checking: false,
@@ -2816,6 +2821,8 @@ where
                 hash,
             };
             let Some((subscription, filter)) = self.retry_filter(&lacking) else {
+                self.doubtful.remove(&key);
+                warn!(leg = %key, "no filter carries a replayed leg in doubt any more; the recorded leg is kept");
                 continue;
             };
             let providers = self.providers.clone();
@@ -2837,7 +2844,7 @@ where
     /// Settles a leg in doubt with every fill of it the providers returned in its block (see
     /// [`Doubt::resolve`]), late ones included; they also go to the sequencer, so the live legs
     /// stay whole. Unless every provider, or at least two, answered, the leg stays in doubt for
-    /// the next tick.
+    /// the next tick, up to the cap (see [`Doubt`]).
     async fn cross_checked(
         &mut self,
         key: FactKey,
@@ -3039,7 +3046,8 @@ where
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
     /// `Unknown(finality_stalled)`. Facts not sent that released logs made go with it: those logs
     /// were pending too, so their wallets are among these, and the sweep hands their blocks again
-    /// as late logs. Fill rows owed stay (`fills_owed`).
+    /// as late logs. Fill rows owed stay (`fills_owed`). A leg in doubt that long is given up (see
+    /// [`Doubt`]).
     fn cap_pending(&mut self) {
         let Some(head) = self.head else {
             return;
@@ -3054,6 +3062,13 @@ where
         }
         self.unsent.retain(|batch| {
             batch.made == Made::Swept || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
+        });
+        self.doubtful.retain(|key, doubt| {
+            let held = doubt.since.get().saturating_add(PENDING_CAP_BLOCKS) >= head.number.get();
+            if !held {
+                warn!(leg = %key, "a replayed leg stayed in doubt past the cap; the recorded leg is kept");
+            }
+            held
         });
     }
 

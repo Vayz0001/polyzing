@@ -1408,3 +1408,68 @@ async fn a_retried_gap_backfill_keeps_the_start_it_owes_so_the_sweeps_deliver_fi
     assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
     assert_eq!(size(&rig, followed, 19), 0);
 }
+
+/// Records a followed wallet's two-fill leg and replays it 450 blocks later, below the floor,
+/// with every sweep lacking its second fill and the standby failing every read by block hash:
+/// the leg is in doubt, and only one provider can check it. Returns the leg's block and key.
+async fn a_leg_in_doubt_one_provider_cannot_check(
+    rig: &mut Rig,
+    followed: polyzing_core::ids::Wallet,
+) -> (u64, polyzing_core::event::fact::FactKey) {
+    rig.start_live().await;
+    let first = Spec::fill(974, followed, Some(wallet(71)), 7, 2_000_000);
+    let second = Spec::fill(974, followed, Some(wallet(71)), 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    rig.block(Vec::new()).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        model.range_omit_logs.insert((n, 1));
+        model.standby_fails_logs_at = true;
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "finality waits below the leg in doubt");
+    (n, leg)
+}
+
+#[tokio::test]
+async fn a_leg_in_doubt_one_provider_cannot_check_holds_finality_only_up_to_the_cap() {
+    let followed = wallet(74);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let (n, leg) = a_leg_in_doubt_one_provider_cannot_check(&mut rig, followed).await;
+    // 400 blocks of the head after the leg went in doubt, at the restart, it is given up.
+    let from = rig.model().head;
+    rig.until("finality passes the leg", 420, |rig| rig.cursor() >= n)
+        .await;
+    let held = rig.model().head - from;
+    assert!((340..=400).contains(&held), "held {held} more blocks");
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_leg_in_doubt_whose_wallet_is_no_longer_followed_stops_holding_finality() {
+    let followed = wallet(75);
+    let kept = wallet(76);
+    let mut rig = Rig::new(following(&[followed, kept])).await;
+    let (n, leg) = a_leg_in_doubt_one_provider_cannot_check(&mut rig, followed).await;
+    rig.set_interest(following(&[kept]));
+    rig.until("finality passes the leg", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
