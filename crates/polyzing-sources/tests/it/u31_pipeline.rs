@@ -210,6 +210,7 @@ fn tx_hash(tx: u64) -> String {
     format!("0x{tx:064x}")
 }
 
+#[derive(Clone)]
 struct Mined {
     salt: u64,
     logs: Vec<Spec>,
@@ -242,8 +243,8 @@ pub(crate) struct Model {
     pub(crate) refuse_logs: bool,
     /// The hot provider leaves `eth_getLogs` by range unanswered while set.
     pub(crate) hot_hangs_ranges: bool,
-    /// The standby still serves the fork of this salt from this block on: a stale node.
-    stale_standby: Option<(u64, u64)>,
+    /// The blocks from the first number on as the standby still serves them: a stale node.
+    stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
 
 /// A provider on another fork: blocks from `from` on have other hashes there, and it counts
@@ -266,13 +267,17 @@ impl Model {
     /// Block `n`'s hash as the hot provider (`hot`) or the standby sees it.
     fn hash_on(&self, n: u64, hot: bool) -> Option<String> {
         let forked = !hot && self.standby_fork.is_some_and(|fork| n >= fork.from);
-        let salt = |mined: &Mined| match self.stale_standby {
-            Some((from, salt)) if !hot && n >= from => salt,
-            _ => mined.salt + if forked { 1_000 } else { 0 },
-        };
-        self.blocks
-            .get(&n)
+        let salt = |mined: &Mined| mined.salt + if forked { 1_000 } else { 0 };
+        self.mined_on(n, hot)
             .map(|mined| format!("0x{:016x}{n:048x}", salt(mined)))
+    }
+
+    /// Block `n` as the hot provider (`hot`) or the standby has it.
+    fn mined_on(&self, n: u64, hot: bool) -> Option<&Mined> {
+        match &self.stale_standby {
+            Some((from, blocks)) if !hot && n >= *from => blocks.get(&n),
+            _ => self.blocks.get(&n),
+        }
     }
 
     /// The `finalized` block of the hot provider (`hot`) or the standby.
@@ -328,7 +333,12 @@ impl Model {
     /// The standby goes on serving blocks from `from` as they are now, whatever reorgs come, until
     /// it catches up.
     pub(crate) fn stale_standby_from(&mut self, from: u64) {
-        self.stale_standby = Some((from, self.salt));
+        let blocks = self
+            .blocks
+            .range(from..)
+            .map(|(n, mined)| (*n, mined.clone()))
+            .collect();
+        self.stale_standby = Some((from, blocks));
     }
 
     pub(crate) fn standby_catches_up(&mut self) {
@@ -409,7 +419,7 @@ impl Model {
         };
         let mut found = Vec::new();
         for n in range {
-            let Some(mined) = self.blocks.get(&n) else {
+            let Some(mined) = self.mined_on(n, hot) else {
                 continue;
             };
             let Some(hash) = self.hash_on(n, hot) else {
@@ -2098,6 +2108,99 @@ async fn a_reorg_while_a_sweep_is_out_on_a_stale_provider_ends_with_the_leg_at_i
     let stored = rig.stored_fills(followed).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(format!("{}", stored[0].block_hash), new, "{stored:?}");
+}
+
+/// A followed wallet's alerted fill at block `n`, then a reorg at `n` that `moves` the fill to
+/// a new hash of the block or drops it, announced by a removal while the hot provider leaves
+/// every range request unanswered and the standby still serves the old fork. Returns the old
+/// hash and the call counts of both fakes before the hot provider stopped answering.
+async fn reorg_behind_a_stale_standby(
+    rig: &mut Rig,
+    fill: &Spec,
+    n: u64,
+    moves: bool,
+) -> (String, usize, usize) {
+    let old = rig.model().hash_of(n);
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().hot_hangs_ranges = true;
+    for _ in 0..30 {
+        if range_calls(&rig.hot, hot_from) > 0 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(
+        range_calls(&rig.hot, hot_from) > 0,
+        "a range request is out"
+    );
+    {
+        let mut model = rig.model();
+        model.stale_standby_from(n);
+        let dropped = if moves { Vec::new() } else { vec![fill.tx] };
+        model.reorg(n, &dropped);
+    }
+    let removal = rig.model().log_json(n, 0, fill, true, &old);
+    // The fills subscription may move to the standby while the hot provider hangs.
+    let carries = |fake: &FakeRpc| {
+        fake.subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], fill))
+    };
+    eventually("a provider carries the fills subscription", || {
+        carries(&rig.hot) || carries(&rig.standby)
+    })
+    .await;
+    let sent = [&rig.hot, &rig.standby]
+        .iter()
+        .map(|fake| {
+            fake.notify(
+                |params| is_logs(params) && matches(&params[1], fill),
+                removal.clone(),
+            )
+        })
+        .sum::<usize>();
+    assert_eq!(sent, 1);
+    eventually("the removal retracts the leg", || {
+        rig.retractions(&fill.leg()) == 1
+    })
+    .await;
+    (old, hot_from, standby_from)
+}
+
+#[tokio::test]
+async fn a_backfill_from_a_lagging_provider_never_brings_back_a_removed_fill() {
+    let followed = wallet(71);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(71, followed, Some(wallet(72)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let (_, _, standby_from) = reorg_behind_a_stale_standby(&mut rig, &fill, n, false).await;
+    // No block is mined, so no sweep reaches block n: only backfills ask the standby for it.
+    for _ in 0..150 {
+        rig.tick().await;
+    }
+    assert!(
+        range_calls(&rig.standby, standby_from) > 0,
+        "the standby answered"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1, "the removed fill is not back");
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    {
+        let mut model = rig.model();
+        model.hot_hangs_ranges = false;
+        model.standby_catches_up();
+    }
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
 }
 
 /// The finality states, by name.

@@ -103,6 +103,17 @@ const RETRACTED_ROW_LIMIT: NonZeroU32 = match NonZeroU32::new(10_000) {
     None => NonZeroU32::MAX,
 };
 
+/// Where fetched logs come from, which decides whether they may include a removed log again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fetch {
+    /// A backfill near the head: a lagging provider can still serve a block a reorg removed, so
+    /// it never includes a removed log again (U28: a fetch never re-includes).
+    Backfill,
+    /// A sweep of final blocks, or another provider's answer for a block whose final header was
+    /// checked: a removed log it returns was removed spuriously and is included again.
+    Final,
+}
+
 /// Fetched logs by block, each with the subscription it goes in under.
 type FetchedBlocks = BTreeMap<(BlockNumber, BlockHash), Vec<(Subscription, DecodedLog)>>;
 
@@ -1266,7 +1277,7 @@ where
                 }
                 // A log the sequencer finds late is below its floor, in a block the sweep
                 // delivers once final.
-                let _fetched = self.deliver_blocks(&provider, blocks);
+                let _fetched = self.deliver_blocks(&provider, blocks, Fetch::Backfill);
                 self.resume(&backfill.wallets);
             }
             Err(error) => {
@@ -1725,7 +1736,7 @@ where
                     .push((subscription, log));
             }
         }
-        let late = self.deliver_blocks(provider, fetched).late;
+        let late = self.deliver_blocks(provider, fetched, Fetch::Final).late;
         // A log the sequencer had forgotten was not missed live: its block is past its floor.
         let forgotten: HashSet<LogKey> = late.iter().map(|log| log.key).collect();
         let unseen: BTreeSet<Carried> = missed
@@ -2058,7 +2069,7 @@ where
             return Ok(late);
         }
         for (provider, blocks) in blocks {
-            late.extend(self.deliver_blocks(&provider, blocks).late);
+            late.extend(self.deliver_blocks(&provider, blocks, Fetch::Final).late);
         }
         self.release().await?;
         Ok(late)
@@ -2067,7 +2078,12 @@ where
     /// Hands fetched logs to the sequencer block by block and, within a block, in log index
     /// order across subscriptions, so a wallet's fills and transfers go in as they happened:
     /// the sequencer releases what is ready as it arrives.
-    fn deliver_blocks(&mut self, provider: &ProviderName, blocks: FetchedBlocks) -> Fetched {
+    fn deliver_blocks(
+        &mut self,
+        provider: &ProviderName,
+        blocks: FetchedBlocks,
+        fetch: Fetch,
+    ) -> Fetched {
         let mut all = Fetched::default();
         for ((_, hash), mut logs) in blocks {
             logs.sort_by_key(|(_, log)| log.key.log_index);
@@ -2079,7 +2095,7 @@ where
                 }
             }
             for (subscription, run) in runs {
-                let fetched = self.fetched_block(provider, subscription, hash, run);
+                let fetched = self.fetched_block(provider, subscription, hash, run, fetch);
                 all.new = all.new.saturating_add(fetched.new);
                 all.late.extend(fetched.late);
             }
@@ -2087,18 +2103,21 @@ where
         all
     }
 
-    /// Hands one block's fetched logs of `subscription` to the sequencer; one it holds as
-    /// removed is included again first.
+    /// Hands one block's fetched logs of `subscription` to the sequencer. A final fetch includes
+    /// a log the sequencer holds as removed again first; a backfill never does.
     fn fetched_block(
         &mut self,
         provider: &ProviderName,
         subscription: Subscription,
         hash: BlockHash,
         logs: Vec<DecodedLog>,
+        fetch: Fetch,
     ) -> Fetched {
-        for log in &logs {
-            if self.sequencer.state(&log.key) == Some(LogState::Removed) {
-                let _arrival = self.sequencer.on_log(provider, subscription, log.clone());
+        if fetch == Fetch::Final {
+            for log in &logs {
+                if self.sequencer.state(&log.key) == Some(LogState::Removed) {
+                    let _arrival = self.sequencer.on_log(provider, subscription, log.clone());
+                }
             }
         }
         self.sequencer
