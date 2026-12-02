@@ -1,8 +1,8 @@
 //! The market catalogue, the token map and source cursors (A §3.5, §5, §10.2: `markets`, `tokens`,
 //! `source_cursors`). Global rows: no tenant owns them, and no read here filters by one.
 //!
-//! Stub: U30 fills the placeholder types and the SQLite implementation (milestone 2). Frozen by
-//! U2C: the names and the trait items and signatures. The cursor types,
+//! U30 filled the placeholder types and the SQLite implementation. Frozen by U2C: the names and
+//! the trait items and signatures. The cursor types,
 //! `polyzing_core::seams::SourceCursor` and `CursorKey`, live in core because they travel the
 //! facts lane.
 //!
@@ -16,23 +16,93 @@ use std::future::Future;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::ids::{BlockNumber, ConditionId, TokenId};
+use polyzing_core::event::kinds::Tag;
+use polyzing_core::ids::{BlockNumber, ConditionId, ProtocolVersion, TokenId};
 use polyzing_core::seams::{
-    ChainFilter, CursorKey, MarketHit, MarketQuery, MarketSlug, SourceCursor,
+    ChainFilter, CursorKey, MarketHit, MarketQuery, MarketSlug, OutcomeHit, SourceCursor,
 };
 
 use crate::error::StoreResult;
 
 /// A market of the Gamma catalogue: condition, question, slug, outcomes with their tokens, tags,
-/// end date, protocol version, closed flag and Gamma's `updatedAt` (A §3.5). Fields: U30.
+/// end date, protocol version, closed flag and Gamma's `updatedAt` (A §3.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CatalogueMarket {}
+pub struct CatalogueMarket {
+    /// The market's condition.
+    pub condition_id: ConditionId,
+    /// Its question, as Gamma writes it. Untrusted text: pages escape it.
+    pub question: String,
+    /// Its slug, when Gamma gives a valid one.
+    pub slug: Option<MarketSlug>,
+    /// Its outcomes in index order, each with its token.
+    pub outcomes: Vec<OutcomeHit>,
+    /// Its tags.
+    pub tags: Vec<Tag>,
+    /// Its scheduled end, when Gamma has one.
+    pub end_date: Option<UtcMillis>,
+    /// The exchange generation it trades on.
+    pub protocol: ProtocolVersion,
+    /// Whether trading has closed.
+    pub closed: bool,
+    /// When Gamma last changed it.
+    pub updated_at: UtcMillis,
+}
+
+impl CatalogueMarket {
+    /// The market as search shows it.
+    #[must_use]
+    pub fn hit(&self) -> MarketHit {
+        MarketHit {
+            condition_id: self.condition_id,
+            question: self.question.clone(),
+            slug: self.slug.clone(),
+            outcomes: self.outcomes.clone(),
+            tags: self.tags.clone(),
+            closed: self.closed,
+            end_date: self.end_date,
+        }
+    }
+
+    /// The token entries of its outcomes, in index order.
+    #[must_use]
+    pub fn token_entries(&self) -> Vec<TokenEntry> {
+        self.outcomes
+            .iter()
+            .zip(0_u32..)
+            .map(|(outcome, index)| TokenEntry {
+                token: outcome.token,
+                condition_id: self.condition_id,
+                outcome: Some(outcome.label.clone()),
+                outcome_index: Some(index),
+                protocol: self.protocol,
+                question: Some(self.question.clone()),
+                slug: self.slug.clone(),
+            })
+            .collect()
+    }
+}
 
 /// What the token map knows of one outcome token: its condition, outcome label and index and
 /// protocol version, from `/v2/tokens` or the catalogue. Tokens are immutable, so an entry is
-/// kept forever (A §5). Fields: U30.
+/// kept forever (A §5).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TokenEntry {}
+pub struct TokenEntry {
+    /// The token.
+    pub token: TokenId,
+    /// Its market's condition.
+    pub condition_id: ConditionId,
+    /// Its outcome's label, such as `Yes`, when known.
+    pub outcome: Option<String>,
+    /// Its outcome's index, when known.
+    pub outcome_index: Option<u32>,
+    /// The exchange generation it trades on.
+    pub protocol: ProtocolVersion,
+    /// Its market's question (`/v2/tokens` `title`), when known: the question of a market the
+    /// catalogue does not hold.
+    pub question: Option<String>,
+    /// Its market's slug, when known.
+    pub slug: Option<MarketSlug>,
+}
 
 /// The market catalogue and the token map (U30).
 pub trait MarketStore: Send + Sync {
