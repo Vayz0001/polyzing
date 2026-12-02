@@ -64,7 +64,7 @@ pub(crate) const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
 pub(crate) const FIRST_BLOCK: u64 = 98_000_000;
 /// `finalized` is this many blocks behind the head.
 pub(crate) const DEPTH: u64 = 4;
-const PATIENCE: Duration = Duration::from_secs(30);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 const SECOND: Duration = Duration::from_secs(1);
 
 pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
@@ -203,6 +203,20 @@ pub(crate) struct Model {
     pub(crate) omit: HashSet<u64>,
     /// Every call fails and every subscription is refused while set: both providers are down.
     pub(crate) down: bool,
+    /// Transactions only the hot provider's `eth_getLogs` leaves out.
+    pub(crate) hot_omit: HashSet<u64>,
+    /// Blocks whose header the hot provider fails to serve by number.
+    pub(crate) hot_hides: HashSet<u64>,
+    /// The standby's own view, when it is on another fork.
+    pub(crate) standby_fork: Option<Fork>,
+}
+
+/// A provider on another fork: blocks from `from` on have other hashes there, and it counts
+/// blocks only up to `finalized` as final.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fork {
+    pub(crate) from: u64,
+    pub(crate) finalized: u64,
 }
 
 impl Model {
@@ -211,9 +225,24 @@ impl Model {
     }
 
     fn hash(&self, n: u64) -> Option<String> {
+        self.hash_on(n, true)
+    }
+
+    /// Block `n`'s hash as the hot provider (`hot`) or the standby sees it.
+    fn hash_on(&self, n: u64, hot: bool) -> Option<String> {
+        let forked = !hot && self.standby_fork.is_some_and(|fork| n >= fork.from);
+        let salt = |mined: &Mined| mined.salt + if forked { 1_000 } else { 0 };
         self.blocks
             .get(&n)
-            .map(|mined| format!("0x{:016x}{n:048x}", mined.salt))
+            .map(|mined| format!("0x{:016x}{n:048x}", salt(mined)))
+    }
+
+    /// The `finalized` block of the hot provider (`hot`) or the standby.
+    fn finalized_on(&self, hot: bool) -> u64 {
+        match self.standby_fork {
+            Some(fork) if !hot => fork.finalized,
+            _ => self.finalized(),
+        }
     }
 
     pub(crate) fn time(n: u64) -> u64 {
@@ -221,12 +250,16 @@ impl Model {
     }
 
     fn block_json(&self, n: u64) -> Value {
-        match self.hash(n) {
+        self.block_json_on(n, true)
+    }
+
+    fn block_json_on(&self, n: u64, hot: bool) -> Value {
+        match self.hash_on(n, hot) {
             None => Value::Null,
             Some(hash) => json!({
                 "number": quantity(n),
                 "hash": hash,
-                "parentHash": self.hash(n - 1).unwrap_or_else(|| format!("0x{:064x}", 0)),
+                "parentHash": self.hash_on(n - 1, hot).unwrap_or_else(|| format!("0x{:064x}", 0)),
                 "timestamp": quantity(Self::time(n)),
             }),
         }
@@ -280,7 +313,7 @@ impl Model {
         })
     }
 
-    fn logs(&self, params: &Value) -> RpcReply {
+    fn logs(&self, params: &Value, hot: bool) -> RpcReply {
         let filter = &params[0];
         if self.fail_logs || self.down {
             return RpcReply::Error {
@@ -293,7 +326,7 @@ impl Model {
                 .blocks
                 .keys()
                 .copied()
-                .filter(|n| self.hash(*n).as_deref() == hash.as_str())
+                .filter(|n| self.hash_on(*n, hot).as_deref() == hash.as_str())
                 .collect(),
             None => {
                 let to = number(&filter["toBlock"]);
@@ -319,9 +352,13 @@ impl Model {
             let Some(mined) = self.blocks.get(&n) else {
                 continue;
             };
-            let hash = self.hash_of(n);
+            let Some(hash) = self.hash_on(n, hot) else {
+                continue;
+            };
             for (index, spec) in mined.logs.iter().enumerate() {
-                if !self.omit.contains(&spec.tx) && matches(filter, spec) {
+                let omitted =
+                    self.omit.contains(&spec.tx) || (hot && self.hot_omit.contains(&spec.tx));
+                if !omitted && matches(filter, spec) {
                     found.push(self.log_json(n, index, spec, false, &hash));
                 }
             }
@@ -712,7 +749,7 @@ impl Rig {
         }
         let hot = FakeRpc::spawn(Arc::clone(&shared)).await.unwrap();
         let standby = FakeRpc::spawn(Arc::clone(&shared)).await.unwrap();
-        for fake in [&hot, &standby] {
+        for (fake, on_hot) in [(&hot, true), (&standby, false)] {
             let blocks = Arc::clone(&model);
             fake.on("eth_getBlockByNumber", move |params| {
                 let model = lock(&blocks);
@@ -724,13 +761,21 @@ impl Rig {
                 }
                 let n = match params[0].as_str() {
                     Some("latest") => model.head,
-                    Some("finalized") => model.finalized(),
+                    Some("finalized") => model.finalized_on(on_hot),
                     _ => number(&params[0]),
                 };
-                RpcReply::Result(model.block_json(n))
+                if on_hot && model.hot_hides.contains(&n) && params[0].as_str() != Some("latest") {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
+                    };
+                }
+                RpcReply::Result(model.block_json_on(n, on_hot))
             });
             let logs = Arc::clone(&model);
-            fake.on("eth_getLogs", move |params| lock(&logs).logs(params));
+            fake.on("eth_getLogs", move |params| {
+                lock(&logs).logs(params, on_hot)
+            });
             let subscribe = Arc::clone(&model);
             fake.on("eth_subscribe", move |_| {
                 if lock(&subscribe).down {
@@ -1323,6 +1368,41 @@ async fn get_logs_failing_keeps_memory_bounded_marks_the_wallet_stalled_and_reco
         position.state,
         PositionState::Unknown(UnknownReason::FinalityStalled)
     );
+}
+
+#[tokio::test]
+async fn a_header_from_a_provider_not_final_through_the_block_retracts_nothing() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let fill = Spec::fill(8, wallet(8), None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    // The hot provider's sweep lacks the log and it cannot serve the block's header, so the
+    // check falls to the standby, which is on another fork and not final through the block.
+    {
+        let mut model = rig.model();
+        model.hot_omit.insert(8);
+        model.hot_hides.insert(n);
+        model.standby_fork = Some(Fork {
+            from: n,
+            finalized: n - 1,
+        });
+    }
+    for _ in 0..12 {
+        rig.block(Vec::new()).await;
+    }
+    assert_eq!(
+        rig.retractions(&fill.leg()),
+        0,
+        "no retraction on an unfinal fork"
+    );
+    assert!(rig.cursor() < n, "finality waits for a final header");
+
+    rig.model().hot_hides.clear();
+    rig.until("the sweep passes the block", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.retractions(&fill.leg()), 0);
+    assert_eq!(rig.stats().sweep_missing_total, 1, "{:?}", rig.stats());
 }
 
 /// The finality states, by name.

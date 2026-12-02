@@ -13,7 +13,7 @@ use polyzing_core::seams::{ChainFilter, CursorKey, SourceCursor};
 use polyzing_store::chain::GapReason;
 use polyzing_store::markets::SourceCursors;
 
-use crate::u31_pipeline::{DEPTH, Rig, Spec, following, interest, trades, wallet};
+use crate::u31_pipeline::{DEPTH, PATIENCE, Rig, Spec, following, interest, trades, wallet};
 
 fn token(n: u64) -> TokenId {
     let mut word = [0; 32];
@@ -381,18 +381,16 @@ async fn a_wallet_added_during_a_sweep_and_restarted_before_resubscription_alert
     for fake in [&rig.hot, &rig.standby] {
         fake.thaw();
     }
-    for _ in 0..200 {
-        if covered_from(&rig, ChainFilter::Wallet(added))
-            .await
-            .is_some()
-        {
-            break;
+    let seeded = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(from) = covered_from(&rig, ChainFilter::Wallet(added)).await {
+                return from;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
-    let seeded = covered_from(&rig, ChainFilter::Wallet(added))
-        .await
-        .unwrap();
+    })
+    .await
+    .expect("the added wallet's coverage is stored");
     rig.kill().await;
     assert!(rig.cursor() < seeded.get());
 

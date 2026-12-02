@@ -1472,15 +1472,12 @@ where
             resolutions,
             dropped,
         };
-        let mut checks = Checks {
-            known: round.evidence.canonical.clone(),
-            ..Checks::default()
-        };
+        // Every lacking block gets its numbered header: a hash a log showed is no evidence of
+        // which fork is final.
+        let mut checks = Checks::default();
         let mut retries = HashSet::new();
         for lacking in &round.lacking {
-            if !checks.known.contains_key(&lacking.block()) {
-                checks.headers.insert(lacking.block());
-            }
+            checks.headers.insert(lacking.block());
             if let Some(filter) = self.retry_filter(lacking)
                 && retries.insert((lacking.hash(), filter.clone()))
             {
@@ -1735,13 +1732,13 @@ where
         for header in checked.headers.values() {
             self.times.record(*header);
         }
+        let headers: BTreeMap<BlockNumber, BlockHash> = checked
+            .headers
+            .iter()
+            .map(|(number, header)| (*number, header.hash))
+            .collect();
         let mut canonical = round.evidence.canonical.clone();
-        canonical.extend(
-            checked
-                .headers
-                .iter()
-                .map(|(number, header)| (*number, header.hash)),
-        );
+        canonical.extend(headers.iter().map(|(number, hash)| (*number, *hash)));
         let found = Evidence::of(
             checked
                 .refetched
@@ -1753,7 +1750,7 @@ where
         let mut missing = 0_u64;
         let mut retracted = Vec::new();
         for lacking in &round.lacking {
-            let Some(canonical_hash) = canonical.get(&lacking.block()) else {
+            let Some(canonical_hash) = headers.get(&lacking.block()) else {
                 continue;
             };
             let reorged = *canonical_hash != lacking.hash();

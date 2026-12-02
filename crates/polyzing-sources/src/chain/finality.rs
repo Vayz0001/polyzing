@@ -412,8 +412,6 @@ pub async fn sweep<S: SeenFacts>(
 pub struct Checks {
     /// The blocks whose canonical header to read.
     pub headers: BTreeSet<BlockNumber>,
-    /// The canonical hashes the sweep already showed.
-    pub known: BTreeMap<BlockNumber, BlockHash>,
     /// Blocks to ask another provider for, with the filter of what is missing, when their hash
     /// turns out canonical.
     pub retries: Vec<(BlockNumber, BlockHash, LogFilter)>,
@@ -428,20 +426,36 @@ pub struct Checked {
     pub refetched: Vec<RawLog>,
 }
 
-/// The second phase: canonical headers from the first provider that serves them all, then each
-/// retry whose hash is canonical on the providers other than `swept_by`. A retry that fails
-/// counts its logs as missing, which only a counter shows, so it never holds finality back.
+/// The second phase: canonical headers from the first provider that is final through every one
+/// of them and serves them all, then each retry whose hash is canonical on the providers other
+/// than `swept_by`. A header is the only evidence a retraction rests on, so it never comes from
+/// a provider that does not count its block as final: one on another fork shows another hash. A
+/// retry that fails counts its logs as missing, which only a counter shows, so it never holds
+/// finality back.
 ///
 /// # Errors
 ///
-/// [`FetchError`] when no provider served the headers.
+/// [`FetchError`] when no provider final through the blocks served the headers.
 pub async fn check(
     providers: &[Arc<Provider>],
     swept_by: &ProviderName,
     checks: &Checks,
 ) -> Result<Checked, FetchError> {
+    let last = checks.headers.last().copied();
     let (_, headers) = on_first(providers, |provider| async move {
         let mut headers = BTreeMap::new();
+        if let Some(last) = last {
+            let finalized = provider
+                .block(BlockTag::Finalized)
+                .await?
+                .ok_or(FetchError::NoBlock(BlockTag::Finalized))?;
+            if finalized.number < last {
+                return Err(FetchError::NotFinal {
+                    block: last,
+                    finalized: finalized.number,
+                });
+            }
+        }
         for number in &checks.headers {
             let tag = BlockTag::Number(*number);
             let header = provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?;
@@ -462,10 +476,7 @@ pub async fn check(
     };
     let mut refetched = Vec::new();
     for (block, hash, filter) in &checks.retries {
-        let canonical = headers
-            .get(block)
-            .map(|header: &ChainBlock| header.hash)
-            .or_else(|| checks.known.get(block).copied());
+        let canonical = headers.get(block).map(|header: &ChainBlock| header.hash);
         if canonical != Some(*hash) {
             continue;
         }

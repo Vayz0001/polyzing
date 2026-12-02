@@ -46,6 +46,14 @@ pub enum FetchError {
     /// The provider does not have the block.
     #[error("the provider has no block {0:?}")]
     NoBlock(BlockTag),
+    /// The provider does not count the block as final yet.
+    #[error("the provider is final only through block {}, not {}", finalized.get(), block.get())]
+    NotFinal {
+        /// The block asked for.
+        block: BlockNumber,
+        /// The provider's `finalized` block.
+        finalized: BlockNumber,
+    },
     /// The store failed.
     #[error(transparent)]
     Store(#[from] StoreError),
