@@ -726,13 +726,14 @@ pub trait DeliveryQueue: Send + Sync {
 
     /// Closes a digest window in one transaction (A §7.7).
     ///
-    /// `decision` lists the members the closer read and the outcome of each one its re-check
-    /// excluded. Read members committed for another destination generation are skipped as
-    /// `destination_changed` (which `requeue_skipped` can replay), even if excluded. Other
-    /// excluded members keep their outcome and the rest go into the window's one delivery row,
-    /// which gets a stable id. Members that joined after the read carry over to `decision.next`,
-    /// which the close records for rows committed later for this window. Returns `None`, sending
-    /// nothing, when the window was already closed or the re-check left no member.
+    /// `decision` lists the members the closer read and the outcomes its re-check excluded.
+    /// Non-destination exclusions keep their outcomes. Of the remaining members committed for
+    /// an older generation, those from stopped or deleted rules are filtered; the others are
+    /// skipped as `destination_changed` (which `requeue_skipped` can replay). Destination
+    /// exclusions then apply and eligible members go into one delivery row with a stable id.
+    /// Members that joined after the read carry over to `decision.next`, which the close records
+    /// for later arrivals. Returns `None` if the window was already closed or no eligible member
+    /// remains.
     ///
     /// `StoreError::Conflict`, changing nothing, when a member joined after the read for an
     /// alert the read holds: its newer state was not re-checked, so the closer reads again.

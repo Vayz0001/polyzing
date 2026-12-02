@@ -32,7 +32,9 @@ pub struct PreparedConfig {
     /// stored as `config_enc`.
     pub sealed: Vec<u8>,
     /// What the destination sends to, without secrets: a webhook's URL hash, a Discord webhook's
-    /// id, or a bot channel's guild and channel.
+    /// id, or a bot channel's guild and channel. The store bumps `config_generation` only when the
+    /// stored target changes; the API incorporates a webhook's class into that target. A rename or
+    /// a secret rotation keeps queued rows sendable (A §7.1).
     pub target: String,
     /// The config as the API and pages show it, secrets masked.
     pub public: serde_json::Value,

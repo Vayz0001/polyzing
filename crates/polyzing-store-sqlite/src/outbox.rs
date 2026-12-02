@@ -1089,11 +1089,11 @@ pub(crate) fn finalize_deleted_destination(
 
 /// Closes the tenant's window `digest` as the closer decided (`DeliveryQueue::close_digest`).
 ///
-/// Members that joined after the read, of alerts the read did not hold, move to `decision.next`.
-/// Read members committed for a different destination generation are skipped as
-/// `destination_changed`, even if excluded by the closer. Then the remaining exclusions apply
-/// and the rest go into the window's one delivery row. `StoreError::Conflict`, writing nothing,
-/// when a member joined after the read for an alert the read held: the read state is stale.
+/// Carry late members over, then apply exclusions unrelated to the destination. Skip the
+/// remaining stale members as `destination_changed`, unless their rule has stopped or been
+/// deleted. Apply the remaining destination exclusions; eligible members go into one delivery.
+/// `StoreError::Conflict`, writing nothing, when a member joined after the read for an alert the
+/// read held: the read state is stale.
 fn close_digest(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1165,7 +1165,32 @@ fn close_digest(
             .map_err(store_error)?;
         }
     }
+    for (delivery, outcome) in &decision.excluded {
+        if *outcome != RouteOutcome::Skipped {
+            exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
+        }
+    }
     let generation = col::signed(decision.destination_generation).map_err(store_error)?;
+    // Stopped rules retain their committed deliveries, but a stale digest must not make them
+    // eligible to send to a new target. Preserve any more specific exclusion already recorded.
+    tx.prepare_cached(
+        "UPDATE deliveries SET status = 'filtered', reason = NULL, digest_id = NULL
+         WHERE tenant_id = ?2 AND digest_id = ?3 AND status = 'digested'
+           AND destination_generation <> ?1
+           AND EXISTS (
+               SELECT 1 FROM alerts a JOIN rules r ON r.tenant_id = a.tenant_id AND r.id = a.rule_id
+               WHERE a.tenant_id = ?2 AND a.id = deliveries.alert_id
+                 AND (r.deleted_at IS NOT NULL OR r.status <> 'active')
+           )",
+    )
+    .and_then(|mut statement| {
+        statement.execute(params![
+            generation,
+            tenant_key(tenant),
+            digest.as_uuid().as_bytes()
+        ])
+    })
+    .map_err(store_error)?;
     tx.prepare_cached(
         "UPDATE deliveries SET status = 'skipped', reason = 'destination_changed',
              skipped_generation = ?1, digest_id = NULL
@@ -1181,7 +1206,9 @@ fn close_digest(
     })
     .map_err(store_error)?;
     for (delivery, outcome) in &decision.excluded {
-        exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
+        if *outcome == RouteOutcome::Skipped {
+            exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
+        }
     }
     let kept = members(tx, tenant, digest).map_err(store_error)?;
     let id = if kept.is_empty() {

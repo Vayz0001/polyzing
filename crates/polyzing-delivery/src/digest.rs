@@ -36,11 +36,10 @@
 //!
 //! **Destinations.** A deleted destination's open windows are gone (its deletion skipped their
 //! members as `destination_off`), so a close finds `NotFound` and moves on. A Machine destination
-//! cannot render a digest: a window left open when a destination became Machine closes with
-//! every member excluded as `Skipped`, so nothing it absorbed is sent late or fails to render.
-//! Members committed for an older destination generation are skipped as
-//! `destination_changed` by the close, and a replay can send them later, possibly after a newer
-//! transition of their alert.
+//! cannot render a digest: a window left open when a destination became Machine closes without
+//! a delivery. Mutes and quiet skips still apply to the queued Human work. The close records
+//! `destination_changed` for stale members that were not independently excluded, so only those
+//! can be replayed.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -339,9 +338,6 @@ pub fn recheck(ctx: &FlushCtx<'_>, members: &[(&DigestMember, MemberRoute<'_>)])
 
 /// What happens to an alert whose latest member in the window is \`member\`.
 fn fate(ctx: &FlushCtx<'_>, member: &DigestMember, route: &MemberRoute<'_>) -> AlertFate {
-    if ctx.class == DestinationClass::Machine {
-        return AlertFate::Excluded(RouteOutcome::Skipped);
-    }
     let transition = &member.transition;
     let facts = FactSubjects::of(&transition.facts);
     let source_kind = source_kind_of(member, &facts);
@@ -349,7 +345,7 @@ fn fate(ctx: &FlushCtx<'_>, member: &DigestMember, route: &MemberRoute<'_>) -> A
     if let Some(mute) = ctx.mutes.covering(
         &subjects,
         ctx.destination,
-        ctx.class,
+        DestinationClass::Human,
         transition.severity,
         ctx.now,
     ) {
@@ -357,6 +353,7 @@ fn fate(ctx: &FlushCtx<'_>, member: &DigestMember, route: &MemberRoute<'_>) -> A
     }
     match quiet_behaviour(ctx.quiet, route.quiet, transition.severity) {
         Some((QuietBehaviour::Skip, _)) => AlertFate::Excluded(RouteOutcome::QuietSkipped),
+        _ if ctx.class == DestinationClass::Machine => AlertFate::Excluded(RouteOutcome::Skipped),
         Some((QuietBehaviour::Digest, ends_at)) => AlertFate::Held(ends_at),
         Some((QuietBehaviour::Silent, _)) => AlertFate::Sent { silent: true },
         None => AlertFate::Sent { silent: false },
@@ -411,18 +408,13 @@ fn source_kind_of(member: &DigestMember, facts: &FactSubjects) -> SourceKind {
     }
 }
 
-/// The `quiet` setting of the route `version` sends an alert of `severity` to `destination` by:
-/// the first route to it whose `min_severity` the alert meets, else the first route to it, as
-/// route policy picks it; the class default without one.
+/// The `quiet` setting for the queued Human work: the first route to this destination whose
+/// `min_severity` the alert meets, else the first route to it, with the Human default if absent.
 fn route_quiet(
     version: Option<&StoredRuleVersion>,
     destination: &StoredDestination,
     severity: Severity,
 ) -> RouteQuiet {
-    let default = match destination.class {
-        DestinationClass::Human => RouteQuiet::Inherit,
-        DestinationClass::Machine => RouteQuiet::Ignore,
-    };
     let routes = version.and_then(|version| version.body.routes.as_deref());
     let mut to = routes
         .unwrap_or_default()
@@ -432,7 +424,7 @@ fn route_quiet(
     to.find(|route| severity >= route.min_severity.unwrap_or(Severity::Info))
         .or(first)
         .and_then(|route| route.quiet)
-        .unwrap_or(default)
+        .unwrap_or(RouteQuiet::Inherit)
 }
 
 /// What the closer decided for a due window from the members it read.
