@@ -108,6 +108,9 @@ impl MarketState {
     /// Registers a rule version's detector on a token of `market` (when known, so a market's
     /// tokens share a socket), under its tenant's `limits`. Waits only for the shard's answer.
     ///
+    /// Cancel-safe: the token is held from before the wait, so a registration dropped while it
+    /// waits is released by [`MarketState::unregister`] like one that completed.
+    ///
     /// # Errors
     ///
     /// [`WatchError`] when the shard refused it or has stopped; nothing was kept then.
@@ -123,6 +126,7 @@ impl MarketState {
             Acquired::New(shard) | Acquired::Shared(shard) => shard,
             Acquired::Duplicate(_) => return Err(RegisterError::Duplicate.into()),
         };
+        self.held.entry(holder).or_default().insert(token);
         let deps = &self.deps;
         let handle = self
             .shards
@@ -141,20 +145,16 @@ impl MarketState {
             },
             Err(_) => Err(WatchError::Stopped),
         };
-        match registered {
-            Ok(()) => {
-                self.held.entry(holder).or_default().insert(token);
-                Ok(())
+        if let Err(err) = registered {
+            self.forget(holder, &token);
+            if let Released::Unsubscribed { shard, empty: true } =
+                self.subscriptions.release(&token, &holder)
+            {
+                self.shards.remove(&shard);
             }
-            Err(err) => {
-                if let Released::Unsubscribed { shard, empty: true } =
-                    self.subscriptions.release(&token, &holder)
-                {
-                    self.shards.remove(&shard);
-                }
-                Err(err)
-            }
+            return Err(err);
         }
+        Ok(())
     }
 
     /// Removes a rule version from every token it watches; a token no rule version holds any
@@ -186,6 +186,16 @@ impl MarketState {
                 if handle.send(command).is_err() {
                     tracing::warn!("a stopped market-state shard missed an unregistration");
                 }
+            }
+        }
+    }
+
+    /// Drops `token` from what `holder` holds.
+    fn forget(&mut self, holder: Holder, token: &TokenId) {
+        if let Some(tokens) = self.held.get_mut(&holder) {
+            tokens.remove(token);
+            if tokens.is_empty() {
+                self.held.remove(&holder);
             }
         }
     }

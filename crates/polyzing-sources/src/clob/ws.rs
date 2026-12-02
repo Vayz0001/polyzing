@@ -11,7 +11,8 @@
 //! [`ParseNotes`], which the shards count and log under the process-wide label bound the Data API
 //! client keeps (A §3.4); the recorded fixtures parse with no unknown field. Every field used is
 //! strictly typed: prices and sizes are exact fixed point, timestamps whole milliseconds, ids
-//! canonical. An empty `best_bid` or `best_ask` is an empty side.
+//! canonical. An empty or null `best_bid` or `best_ask` is an empty side; a change that omits
+//! either reports no best levels.
 
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::{ConditionId, TokenId};
 use polyzing_core::money::{FixedPoint, Price, Shares, parse_strict};
 use polyzing_core::rules::compile::BookSide;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use serde_json::value::RawValue;
 
@@ -262,10 +263,19 @@ struct ChangeWire<'a> {
     price: &'a str,
     size: &'a str,
     side: &'a str,
-    #[serde(default)]
-    best_bid: Option<&'a str>,
-    #[serde(default)]
-    best_ask: Option<&'a str>,
+    /// Absent: no report; null or empty: an empty side.
+    #[serde(default, deserialize_with = "present")]
+    best_bid: Option<Option<&'a str>>,
+    #[serde(default, deserialize_with = "present")]
+    best_ask: Option<Option<&'a str>>,
+}
+
+/// Wraps a field that is present, null or not, in `Some`, so that an absent one (left to
+/// `default`) is told apart from null.
+fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<&'de str>>, D::Error> {
+    Option::<&'de str>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -281,7 +291,7 @@ struct MarketWire<'a> {
     #[serde(borrow)]
     market: &'a str,
     #[serde(borrow, default)]
-    assets_ids: Vec<&'a str>,
+    assets_ids: Option<Vec<&'a str>>,
     timestamp: &'a str,
     #[serde(default)]
     winning_asset_id: Option<&'a str>,
@@ -320,6 +330,7 @@ fn event(raw: &str, events: &mut Vec<MarketEvent>, notes: &mut ParseNotes) -> Re
                     condition_id,
                     tokens: wire
                         .assets_ids
+                        .ok_or_else(|| RowError::invalid("assets_ids", "missing"))?
                         .iter()
                         .map(|id| token("assets_ids", id))
                         .collect::<Result<_, _>>()?,
@@ -470,12 +481,11 @@ fn amount<T: FixedPoint>(field: &'static str, text: &str) -> Result<T, RowError>
     parse_strict(text).map_err(|err| RowError::invalid(field, err))
 }
 
-/// A reported best price; empty is an empty side.
-fn best(field: &'static str, text: &str) -> Result<Option<Price>, RowError> {
-    if text.is_empty() {
-        Ok(None)
-    } else {
-        amount(field, text).map(Some)
+/// A reported best price; null or empty is an empty side.
+fn best(field: &'static str, text: Option<&str>) -> Result<Option<Price>, RowError> {
+    match text {
+        None | Some("") => Ok(None),
+        Some(text) => amount(field, text).map(Some),
     }
 }
 

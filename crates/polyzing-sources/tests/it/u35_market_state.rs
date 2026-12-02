@@ -9,10 +9,11 @@ use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use polyzing_core::book::PriceChange;
+use polyzing_core::book::{Best, PriceChange};
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::detect::price_move::PriceMove;
 use polyzing_core::detect::registry::{Detector, DetectorSpec, RegisterError, Registration};
@@ -32,7 +33,9 @@ use polyzing_sources::clob::market_state::{MarketState, MarketStateDeps, WatchEr
 use polyzing_sources::clob::resnapshot::{Resnapshots, parse_books};
 use polyzing_sources::clob::shards::ShardStats;
 use polyzing_sources::clob::subscriptions::MAX_TOKENS_PER_SHARD;
-use polyzing_sources::clob::ws::{FrameError, MarketEvent, Parsed, parse_frame};
+use polyzing_sources::clob::ws::{
+    FrameError, MarketEvent, PING_EVERY, PONG_WITHIN, Parsed, parse_frame,
+};
 use polyzing_sources::data_api::types::{ParseNotes, RowError};
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
@@ -46,6 +49,9 @@ const START: UtcMillis = UtcMillis::from_millis(1_796_181_685_000);
 const PATIENCE: Duration = Duration::from_secs(30);
 const SECOND: Duration = Duration::from_secs(1);
 const MARKET: &str = "0xabababababababababababababababababababababababababababababababab";
+/// How many bursts the watchdog test tries before the shard is still behind the reader when the
+/// `PONG` arrives; the first nearly always is.
+const MAX_BURST_ROUNDS: u64 = 5;
 
 fn fixture(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -327,6 +333,12 @@ impl Rig {
         assert!(check(self), "never, however long the clock ran: {what}");
     }
 
+    /// Advances one second and waits until the shard has handled it and sleeps again.
+    async fn step(&self) {
+        self.clock.advance(SECOND);
+        within("the shard sleeps again", self.clock.wait_for_sleepers(1)).await;
+    }
+
     /// Advances one second and gives the tasks a moment at it.
     async fn tick(&self) {
         self.clock.advance(SECOND);
@@ -547,29 +559,51 @@ async fn a_burst_of_5000_frames_neither_delays_a_chain_fact_nor_trips_the_watchd
     rig.register(bid_rises(1, token(a))).await;
     rig.subscribed(a).await;
     rig.send_to(a, &book_frame(a, rig.now(), "0.50", "0.60"));
+    rig.until("the book is read", |rig| rig.stats().frames == 1)
+        .await;
     let at = rig.now().saturating_add(Duration::from_millis(1));
-    for size in 1..=5_000 {
-        let frame = change_frame(a, at, ("SELL", "0.99", &size.to_string()), ("0.5", "0.6"));
-        rig.send_to(a, &frame);
+    let mut sent: u64 = 1;
+    // Each round queues a burst, then sends a PING, whose PONG the fake queues behind the burst.
+    // Once the reader has received that PONG and the shard has not read it yet, the deadline is
+    // crossed: the PONG still counts. A round whose PONG the shard read too soon tries again.
+    for round in 1..=MAX_BURST_ROUNDS {
+        for size in 1..=5_000 {
+            let frame = change_frame(a, at, ("SELL", "0.99", &size.to_string()), ("0.5", "0.6"));
+            rig.send_to(a, &frame);
+        }
+        if round == 1 {
+            // The chain task sends a fact while the shard works through the burst.
+            let (facts, mut lane) = mpsc::channel(1);
+            let chain = tokio::spawn(async move { facts.send("leg").await.is_ok() });
+            assert_eq!(within("the chain fact", lane.recv()).await, Some("leg"));
+            assert!(
+                rig.stats().frames < sent + 5_000,
+                "the chain fact waited for the burst: {:?}",
+                rig.stats()
+            );
+            assert!(within("the chain task", chain).await.unwrap());
+        }
+        let pong = sent + 5_001;
+        sent = pong;
+        rig.clock.advance(PING_EVERY);
+        rig.until("the reader receives the PONG", |rig| {
+            rig.stats().received >= pong
+        })
+        .await;
+        let queued = rig.stats().frames < pong;
+        rig.clock.advance(PONG_WITHIN);
+        rig.until("the PONG is read", |rig| rig.stats().frames >= pong)
+            .await;
+        let stats = rig.stats();
+        assert_eq!((stats.connects, stats.silent, stats.lost), (1, 0, 0));
+        assert_eq!(stats.pongs, round);
+        if queued {
+            assert_eq!(stats.pongs_after_deadline, 1);
+            break;
+        }
     }
-    // The chain task sends a fact while the shard works through the burst.
-    let (facts, mut lane) = mpsc::channel(1);
-    let chain = tokio::spawn(async move { facts.send("leg").await.is_ok() });
-    assert_eq!(within("the chain fact", lane.recv()).await, Some("leg"));
-    assert!(within("the chain task", chain).await.unwrap());
-    // A PING goes out while the burst is being read; its PONG arrives behind queued frames, and
-    // its deadline passes before the shard has read them all.
-    rig.until("the burst flows", |rig| rig.stats().frames >= 2)
-        .await;
-    rig.clock.advance(Duration::from_secs(10));
-    settle().await;
-    rig.clock.advance(Duration::from_secs(5));
-    rig.until("the burst is read", |rig| rig.stats().frames >= 5_001)
-        .await;
-    rig.advance_until("a PONG is read", SECOND, |rig| rig.stats().pongs >= 1)
-        .await;
     let stats = rig.stats();
-    assert_eq!((stats.connects, stats.silent, stats.lost), (1, 0, 0));
+    assert_eq!(stats.pongs_after_deadline, 1, "{stats:?}");
     assert_eq!((stats.rejected, stats.mismatches), (0, 0));
     assert_eq!(rig.open_sockets(), 1);
     rig.state.shutdown().await;
@@ -951,4 +985,290 @@ async fn lifecycle_hints_are_coalesced_per_condition() {
         .await;
     rig.state.shutdown().await;
     rig.fake.shutdown().await.unwrap();
+}
+
+#[test]
+fn a_null_best_level_is_an_empty_side_and_an_omitted_one_no_report() {
+    let frame = json!({
+        "event_type": "price_change", "market": MARKET, "timestamp": "1796181689745",
+        "price_changes": [
+            { "asset_id": "7", "price": "0.4", "size": "5", "side": "BUY", "hash": "0", "best_bid": null, "best_ask": "0.6" },
+            { "asset_id": "8", "price": "0.4", "size": "5", "side": "BUY", "hash": "0", "best_ask": "0.6" },
+        ],
+    });
+    let mut notes = ParseNotes::default();
+    let (events, rejected) = events_of(parse_frame(&frame.to_string(), &mut notes)).unwrap();
+    assert!(rejected.is_empty(), "{rejected:?}");
+    let reported: Vec<Option<Best>> = events
+        .iter()
+        .filter_map(change_of)
+        .map(|change| change.reported)
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            Some(Best {
+                bid: None,
+                ask: Some(price("0.6")),
+            }),
+            None,
+        ]
+    );
+}
+
+#[test]
+fn a_new_market_without_its_tokens_is_rejected() {
+    let listed = json!({
+        "event_type": "new_market", "id": "1", "question": "q", "market": MARKET, "slug": "s",
+        "description": "d", "outcomes": ["Yes", "No"], "event_message": {},
+        "timestamp": START.as_millis().to_string(),
+    });
+    let mut notes = ParseNotes::default();
+    let (events, rejected) = events_of(parse_frame(&listed.to_string(), &mut notes)).unwrap();
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].field(), "assets_ids");
+}
+
+#[tokio::test]
+async fn kept_edges_reach_the_lane_while_the_socket_is_down() {
+    let mut rig = Rig::start(0).await;
+    let a = "1001";
+    rig.register(bid_rises(1, token(a))).await;
+    rig.subscribed(a).await;
+    rig.send_to(a, &book_frame(a, rig.now(), "0.50", "0.60"));
+    rig.until("the first book", |rig| rig.stats().frames == 1)
+        .await;
+    rig.clock.advance(SECOND);
+    rig.send_to(a, &book_frame(a, rig.now(), "0.56", "0.60"));
+    rig.until("the crossing book", |rig| rig.stats().frames == 2)
+        .await;
+    assert!(rig.edges.all().is_empty());
+    // The fake goes away: the socket closes and every reconnect fails.
+    let Rig {
+        fake, state, edges, ..
+    } = rig;
+    fake.shutdown().await.unwrap();
+    within("the socket ends", async {
+        while state.stats().disconnects == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    edges.lane().capacity = 1;
+    edges.room.notify_waiters();
+    within("the kept edge goes", async {
+        while edges.all().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(edges_of(&edges.all()), [(Edge::Crossed, 1)]);
+    let stats = state.stats();
+    assert_eq!((stats.connects, stats.edges_sent), (1, 1));
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_registration_cancelled_while_waiting_is_released_and_can_be_retried() {
+    let mut rig = Rig::start(64).await;
+    let a = "1001";
+    // Polled once, so the shard has the command, then dropped before its answer.
+    {
+        let limits = Limits::default();
+        let mut registering = pin!(rig.state.register(bid_rises(1, token(a)), &limits, None));
+        let polled = std::future::poll_fn(|cx| Poll::Ready(registering.as_mut().poll(cx))).await;
+        assert!(polled.is_pending());
+    }
+    assert_eq!(rig.state.token_count(), 1);
+    rig.state.unregister(rule(1), RuleVersion::new(1).unwrap());
+    assert_eq!((rig.state.shard_count(), rig.state.token_count()), (0, 0));
+    rig.register(bid_rises(1, token(a))).await;
+    rig.subscribed(a).await;
+    assert_eq!((rig.state.shard_count(), rig.state.token_count()), (1, 1));
+    rig.state.shutdown().await;
+    rig.fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_token_whose_first_book_never_came_gets_a_rest_snapshot_at_five_minutes() {
+    let mut rig = Rig::start(64).await;
+    rig.fake.on_books(|_| Reply::Body {
+        status: 200,
+        headers: Vec::new(),
+        body: b"[]".to_vec(),
+    });
+    let a = "1001";
+    rig.register(bid_rises(1, token(a))).await;
+    rig.subscribed(a).await;
+    // No book comes; every PING is answered.
+    for pongs in 1..=29 {
+        rig.clock.advance(PING_EVERY);
+        rig.until("the PONG", |rig| rig.stats().pongs >= pongs)
+            .await;
+    }
+    for _ in 0..9 {
+        rig.step().await;
+    }
+    assert_eq!(rig.now(), START.saturating_add(Duration::from_secs(299)));
+    assert_eq!(rig.stats().rest_requests, 0);
+    assert!(rig.fake.requests().is_empty());
+    rig.step().await;
+    rig.until("the REST snapshot at five minutes", |rig| {
+        rig.fake.requests().len() == 1
+    })
+    .await;
+    let stats = rig.stats();
+    assert_eq!(
+        (stats.rest_requests, stats.mismatches, stats.connects),
+        (1, 0, 1)
+    );
+    rig.state.shutdown().await;
+    rig.fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_socket_starts_every_book_afresh() {
+    let mut rig = Rig::start(64).await;
+    let a = "1001";
+    rig.register(bid_rises(1, token(a))).await;
+    rig.subscribed(a).await;
+    rig.send_to(a, &book_frame(a, rig.now(), "0.50", "0.60"));
+    rig.until("the first book", |rig| rig.stats().frames == 1)
+        .await;
+    rig.fake.close_all(1013);
+    rig.advance_until("a second socket subscribes", SECOND, |rig| {
+        rig.sockets()
+            .get(1)
+            .is_some_and(|socket| socket.contains(a))
+    })
+    .await;
+    // 0.06 above the first socket's 0.50; but the windows start over with the new socket.
+    rig.send_to(a, &book_frame(a, rig.now(), "0.56", "0.70"));
+    rig.until("the new socket's book", |rig| rig.stats().frames == 2)
+        .await;
+    rig.clock.advance(SECOND);
+    rig.send_to(a, &book_frame(a, rig.now(), "0.62", "0.70"));
+    rig.until("the crossing", |rig| !rig.edges.all().is_empty())
+        .await;
+    let edges = rig.edges.all();
+    assert_eq!(edges_of(&edges), [(Edge::Crossed, 1)]);
+    assert_eq!(edges[0].facts["reference_price"], json!("0.560000"));
+    rig.state.shutdown().await;
+    rig.fake.shutdown().await.unwrap();
+}
+
+#[test]
+fn unknown_socket_fields_are_counted() {
+    let counted = counters::Counted::default();
+    metrics::with_local_recorder(&counted, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut rig = Rig::start(64).await;
+                let a = "1001";
+                rig.register(bid_rises(1, token(a))).await;
+                rig.subscribed(a).await;
+                let mut book: Value =
+                    serde_json::from_str(&book_frame(a, rig.now(), "0.50", "0.60")).unwrap();
+                book["surprise"] = json!(1);
+                rig.send_to(a, &book.to_string());
+                rig.until("the book", |rig| rig.stats().frames == 1).await;
+                rig.state.shutdown().await;
+                rig.fake.shutdown().await.unwrap();
+            });
+    });
+    // The name is the label unless the process-wide label bound is already full.
+    assert_eq!(
+        counted.sum("api_unknown_fields_total", ("endpoint", "clob_ws")),
+        1
+    );
+}
+
+mod counters {
+    //! A metrics recorder that keeps the counters one thread increments.
+
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use metrics::{
+        Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, SharedString, Unit,
+    };
+
+    /// A counter's name and labels.
+    type CounterKey = (String, Vec<(String, String)>);
+
+    /// Counter totals by name and labels.
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct Counted(Arc<Mutex<BTreeMap<CounterKey, u64>>>);
+
+    impl Counted {
+        /// The sum of the counters `name` that carry `label`.
+        pub(super) fn sum(&self, name: &str, label: (&str, &str)) -> u64 {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((counter, labels), _)| {
+                    counter == name
+                        && labels
+                            .iter()
+                            .any(|(key, value)| key == label.0 && value == label.1)
+                })
+                .map(|(_, count)| count)
+                .sum()
+        }
+    }
+
+    struct Cell {
+        key: CounterKey,
+        counted: Counted,
+    }
+
+    impl CounterFn for Cell {
+        fn increment(&self, value: u64) {
+            *self
+                .counted
+                .0
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_default() += value;
+        }
+
+        fn absolute(&self, value: u64) {
+            self.counted
+                .0
+                .lock()
+                .unwrap()
+                .insert(self.key.clone(), value);
+        }
+    }
+
+    impl metrics::Recorder for Counted {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            let labels = key
+                .labels()
+                .map(|label| (label.key().to_owned(), label.value().to_owned()))
+                .collect();
+            Counter::from_arc(Arc::new(Cell {
+                key: (key.name().to_owned(), labels),
+                counted: self.clone(),
+            }))
+        }
+
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
 }

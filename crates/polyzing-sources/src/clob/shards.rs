@@ -9,17 +9,19 @@
 //!
 //! Liveness: every [`PING_EVERY`] the shard sends `PING`, and a `PONG` must follow within
 //! [`PONG_WITHIN`]. A `PONG` counts by the time the reader received it, not when the shard got to it:
-//! when the watchdog fires while received frames still wait in the reader's buffer, the shard
-//! reads on and gives up only once the buffer is drained without a `PONG`. A burst of frames
-//! therefore never trips it, and a silent socket does. A close (1006, 1013 or any other), a read
-//! error, a failed send and a lost frame ([`ReaderEvent::Overflow`]) all end the socket; the shard
-//! reconnects after a full-jitter backoff, and every book starts a new epoch, which clears its
-//! windows (A §3.6, §3.11).
+//! when the deadline passes while received frames still wait in the reader's buffer, the shard
+//! reads on, and gives up once the buffer is drained, or a frame received after the deadline is
+//! read, without a `PONG` received in time. A burst of frames therefore never trips it, and a
+//! silent socket does, however much other traffic it carries. A close (1006, 1013 or any other),
+//! a read error, a failed send and a lost frame ([`ReaderEvent::Overflow`]) all end the socket;
+//! the shard reconnects after a full-jitter backoff, and every book starts a new epoch, which
+//! clears its windows (A §3.6, §3.11).
 //!
 //! Edges go to the edges lane with [`EdgeSink::try_send`]. While it is full the shard keeps the
 //! latest edge per `(rule, rule_version, group)` in first-refused order, counts the ones it replaced,
-//! and offers the kept ones when [`EdgeSink::ready`] completes. Each edge carries its incident number,
-//! so an open, clear, open coalesced to its last open still clears the first alert (A §3.6).
+//! and offers the kept ones when [`EdgeSink::ready`] completes, connected or not. Each edge carries
+//! its incident number, so an open, clear, open coalesced to its last open still clears the first
+//! alert (A §3.6).
 //!
 //! Each applied frame is observed at its server time, or local time when that is more than 5 s
 //! off ([`observation_time`]). Every [`SWEEP_EVERY`] the shard observes again, at local time, the synced
@@ -35,14 +37,14 @@ use std::time::Duration;
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, Stream, StreamExt as _};
-use polyzing_core::book::{Book, ChangeOutcome, Origin, Snapshot, SnapshotOutcome};
+use polyzing_core::book::{Book, ChangeOutcome, Origin, PriceChange, Snapshot, SnapshotOutcome};
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::detect::registry::{RegisterError, Registration, Registry};
 use polyzing_core::detect::window::observation_time;
 use polyzing_core::entitlements::Limits;
 use polyzing_core::event::kinds::{GroupKey, SignalEdge};
 use polyzing_core::ids::{ConditionId, RuleId, RuleVersion, TokenId};
-use polyzing_core::seams::{EdgeRefused, EdgeSink};
+use polyzing_core::seams::{EdgeRefused, EdgeSink, EngineStopped};
 use polyzing_net::backoff::{Backoff, CONNECT};
 use polyzing_net::ws::{
     Frame, Reader, ReaderEvent, ReaderLimits, WsConnector, WsError, WsStream, connect_with_retry,
@@ -78,10 +80,16 @@ const READER_FRAMES: NonZeroUsize = NonZeroUsize::MIN.saturating_add((1 << 14) -
 pub struct ShardStats {
     /// Sockets connected.
     pub connects: u64,
+    /// Sockets that ended: closed, failed, lost frames or went silent.
+    pub disconnects: u64,
     /// Sockets given up because no `PONG` came.
     pub silent: u64,
-    /// `PONG`s read.
+    /// Frames the reader received, read or not yet.
+    pub received: u64,
+    /// `PONG`s received in time.
     pub pongs: u64,
+    /// `PONG`s received in time but read after their deadline had passed, behind other frames.
+    pub pongs_after_deadline: u64,
     /// Text frames read.
     pub frames: u64,
     /// Frames and events that did not parse.
@@ -110,8 +118,13 @@ impl ShardStats {
     pub const fn plus(self, other: Self) -> Self {
         Self {
             connects: self.connects.saturating_add(other.connects),
+            disconnects: self.disconnects.saturating_add(other.disconnects),
             silent: self.silent.saturating_add(other.silent),
+            received: self.received.saturating_add(other.received),
             pongs: self.pongs.saturating_add(other.pongs),
+            pongs_after_deadline: self
+                .pongs_after_deadline
+                .saturating_add(other.pongs_after_deadline),
             frames: self.frames.saturating_add(other.frames),
             rejected: self.rejected.saturating_add(other.rejected),
             lost: self.lost.saturating_add(other.lost),
@@ -129,8 +142,11 @@ impl ShardStats {
 #[derive(Debug, Default)]
 struct Counters {
     connects: AtomicU64,
+    disconnects: AtomicU64,
     silent: AtomicU64,
+    received: AtomicU64,
     pongs: AtomicU64,
+    pongs_after_deadline: AtomicU64,
     frames: AtomicU64,
     rejected: AtomicU64,
     lost: AtomicU64,
@@ -152,8 +168,11 @@ impl Counters {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         ShardStats {
             connects: read(&self.connects),
+            disconnects: read(&self.disconnects),
             silent: read(&self.silent),
+            received: read(&self.received),
             pongs: read(&self.pongs),
+            pongs_after_deadline: read(&self.pongs_after_deadline),
             frames: read(&self.frames),
             rejected: read(&self.rejected),
             lost: read(&self.lost),
@@ -362,6 +381,8 @@ struct TokenState {
     last_book: Option<UtcMillis>,
     /// When the last REST request for it started.
     last_rest: Option<UtcMillis>,
+    /// A best-level mismatch left the book desynced and no snapshot has repaired it yet.
+    repair: bool,
     /// When it was last observed, in local time.
     observed: UtcMillis,
 }
@@ -373,21 +394,46 @@ impl TokenState {
             since: now,
             last_book: None,
             last_rest: None,
+            repair: false,
             observed: now,
         }
     }
 
-    /// Applies `snapshot`, creating the book with its tick if there is none yet.
+    /// Applies `snapshot`, creating the book with its tick if there is none yet; an applied one
+    /// repairs a mismatch.
     fn apply(&mut self, snapshot: &Snapshot, origin: Origin) -> Option<SnapshotOutcome> {
-        match &mut self.book {
-            Some(book) => Some(book.apply_snapshot(snapshot, origin)),
+        let outcome = match &mut self.book {
+            Some(book) => book.apply_snapshot(snapshot, origin),
             None => {
                 let mut book = Book::new(snapshot.tick?);
                 let outcome = book.apply_snapshot(snapshot, origin);
                 self.book = Some(book);
-                Some(outcome)
+                outcome
             }
+        };
+        if outcome == SnapshotOutcome::Applied {
+            self.repair = false;
         }
+        Some(outcome)
+    }
+
+    /// Applies `change` to the book, if there is one yet; a mismatch leaves a repair outstanding.
+    fn change(&mut self, change: &PriceChange) -> Option<ChangeOutcome> {
+        let outcome = self.book.as_mut()?.apply_price_change(change);
+        if outcome == ChangeOutcome::Mismatch {
+            self.repair = true;
+        }
+        Some(outcome)
+    }
+
+    /// Whether the token is due a REST snapshot at `now`: no socket `book` and no REST attempt for
+    /// [`QUIET_AFTER`] (a quiet token, or one whose first book never came), or a mismatch repair
+    /// outstanding and no REST attempt for [`RETRY_AFTER`].
+    fn wants_rest(&self, now: UtcMillis) -> bool {
+        let since = |at: UtcMillis| now.saturating_duration_since(at);
+        let tried = self.last_rest.unwrap_or(self.since).max(self.since);
+        let fresh = self.last_book.unwrap_or(self.since).max(tried);
+        since(fresh) >= QUIET_AFTER || (self.repair && since(tried) >= RETRY_AFTER)
     }
 
     fn needs_snapshot(&self) -> bool {
@@ -395,38 +441,104 @@ impl TokenState {
     }
 }
 
-/// When the next `PING` goes and by when its `PONG` must come.
-struct Liveness {
+/// The liveness probe of one socket: when the next `PING` goes, and whether the socket answers.
+///
+/// A `PONG` counts when the reader received it by its deadline, however late the shard reads it.
+/// When the deadline passes while received frames wait to be read, the shard reads on: a `PONG`
+/// received in time among them keeps the socket, and an empty buffer or a frame received after the
+/// deadline shows that none came. So a burst never trips the watchdog, and steady traffic without
+/// a `PONG` cannot hold it off.
+#[derive(Debug)]
+struct Watchdog {
     next_ping: UtcMillis,
+    /// The deadline of the `PING` waiting for its `PONG`.
     pong_due: Option<UtcMillis>,
-    /// The `PONG` is overdue, but frames received before the deadline wait to be read.
-    overdue: bool,
+    /// The deadline passed while frames received before it waited to be read.
+    draining: bool,
 }
 
-impl Liveness {
+/// What a `PONG` counted as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pong {
+    /// Received and read by its deadline.
+    Timely,
+    /// Received by its deadline, read after it had passed.
+    ReadLate,
+    /// Received after its deadline: it does not count.
+    Late,
+    /// No `PING` was waiting for it.
+    Unasked,
+}
+
+impl Watchdog {
     fn new(now: UtcMillis) -> Self {
         Self {
             next_ping: now.saturating_add(PING_EVERY),
             pong_due: None,
-            overdue: false,
+            draining: false,
         }
     }
 
-    fn deadline(&self) -> UtcMillis {
-        self.pong_due
-            .map_or(self.next_ping, |due| due.min(self.next_ping))
+    /// When the shard must next look: the next `PING`, or the deadline unless it has passed.
+    fn wake_at(&self) -> UtcMillis {
+        match self.pong_due {
+            Some(due) if !self.draining => due.min(self.next_ping),
+            _ => self.next_ping,
+        }
     }
 
-    fn pinged(&mut self, now: UtcMillis) {
+    /// Whether a `PING` is due at `now`; one that is counts as sent.
+    fn ping(&mut self, now: UtcMillis) -> bool {
+        if now < self.next_ping {
+            return false;
+        }
         self.next_ping = now.saturating_add(PING_EVERY);
         if self.pong_due.is_none() {
             self.pong_due = Some(now.saturating_add(PONG_WITHIN));
         }
+        true
     }
 
-    fn ponged(&mut self) {
-        self.pong_due = None;
-        self.overdue = false;
+    /// Looks at the deadline at `now`, with `waiting` received frames not read yet; says whether
+    /// the socket is silent: the deadline has passed and no frame waits that could be its `PONG`.
+    fn expired(&mut self, now: UtcMillis, waiting: u64) -> bool {
+        if self.draining || !self.pong_due.is_some_and(|due| now >= due) {
+            return false;
+        }
+        if waiting == 0 {
+            return true;
+        }
+        self.draining = true;
+        false
+    }
+
+    /// Takes a `PONG` the reader received at `received_at`.
+    fn pong(&mut self, received_at: UtcMillis) -> Pong {
+        match self.pong_due {
+            Some(due) if received_at <= due => {
+                let read_late = self.draining;
+                self.pong_due = None;
+                self.draining = false;
+                if read_late {
+                    Pong::ReadLate
+                } else {
+                    Pong::Timely
+                }
+            }
+            Some(_) => Pong::Late,
+            None => Pong::Unasked,
+        }
+    }
+
+    /// Whether, past the deadline, the frame just read shows that no `PONG` came in time: it was
+    /// received after the deadline, so every frame received before it has been read.
+    fn read_after_deadline(&self, received_at: UtcMillis) -> bool {
+        self.draining && self.pong_due.is_some_and(|due| received_at > due)
+    }
+
+    /// Whether, past the deadline, every frame received has been read without a `PONG`.
+    const fn drained(&self, waiting: u64) -> bool {
+        self.draining && waiting == 0
     }
 }
 
@@ -537,6 +649,9 @@ impl Shard {
                             Some(command) => self.command(command),
                             None => return,
                         },
+                        ready = self.deps.edges.ready(), if self.edges.has_kept() => {
+                            self.on_ready(ready);
+                        }
                         connected = &mut connecting => break connected,
                     }
                 }
@@ -557,6 +672,7 @@ impl Shard {
             match self.serve(stream, &mut breaks).await {
                 Ended::Stopped => return,
                 Ended::Broken => {
+                    bump(&self.counters.disconnects, 1);
                     let delay = breaks.next_delay();
                     if !self.idle(delay).await {
                         return;
@@ -566,7 +682,7 @@ impl Shard {
         }
     }
 
-    /// Takes commands for `duration`; false once the handle is dropped.
+    /// Takes commands and offers kept edges for `duration`; false once the handle is dropped.
     async fn idle(&mut self, duration: Duration) -> bool {
         let wait = self.deps.clock.sleep(duration);
         tokio::pin!(wait);
@@ -577,6 +693,7 @@ impl Shard {
                     Some(command) => self.command(command),
                     None => return false,
                 },
+                ready = self.deps.edges.ready(), if self.edges.has_kept() => self.on_ready(ready),
                 () = &mut wait => return true,
             }
         }
@@ -586,6 +703,8 @@ impl Shard {
     async fn serve(&mut self, stream: WsStream, breaks: &mut Backoff) -> Ended {
         let clock = Arc::clone(&self.deps.clock);
         let (sink, stream) = stream.split();
+        let counters = Arc::clone(&self.counters);
+        let stream = stream.inspect(move |_| bump(&counters.received, 1));
         let mut reader =
             Reader::spawn(stream, Arc::clone(&clock), ReaderLimits::new(READER_FRAMES));
         let (outgoing, queued) = mpsc::unbounded_channel();
@@ -608,7 +727,7 @@ impl Shard {
             &tokens,
             self.role.custom_features(),
         )));
-        let mut live = Liveness::new(now);
+        let mut watchdog = Watchdog::new(now);
         let mut next_sweep = now.saturating_add(SWEEP_EVERY);
         // Frames taken from the reader, lost ones included, to tell whether any still wait.
         let mut taken: u64 = 0;
@@ -616,25 +735,21 @@ impl Shard {
             self.flush_subscriptions(&outgoing);
             self.start_rest();
             let waiting = reader.stats().received.saturating_sub(taken);
-            if live.overdue && waiting == 0 {
+            if watchdog.drained(waiting) {
                 bump(&self.counters.silent, 1);
                 return Ended::Broken;
             }
-            let deadline = live.deadline().min(next_sweep);
             tokio::select! {
                 biased;
-                () = clock.sleep_until(deadline), if !live.overdue => {
+                () = clock.sleep_until(watchdog.wake_at().min(next_sweep)) => {
                     let now = clock.now();
-                    if live.pong_due.is_some_and(|due| now >= due) {
-                        if waiting == 0 {
-                            bump(&self.counters.silent, 1);
-                            return Ended::Broken;
-                        }
-                        live.overdue = true;
+                    let waiting = reader.stats().received.saturating_sub(taken);
+                    if watchdog.expired(now, waiting) {
+                        bump(&self.counters.silent, 1);
+                        return Ended::Broken;
                     }
-                    if now >= live.next_ping {
+                    if watchdog.ping(now) {
                         let _ = outgoing.send(WsMessage::text(PING));
-                        live.pinged(now);
                     }
                     if now >= next_sweep {
                         self.sweep(now);
@@ -646,18 +761,17 @@ impl Shard {
                     None => return Ended::Stopped,
                 },
                 _ = writer.join_next() => return Ended::Broken,
-                ready = self.deps.edges.ready(), if self.edges.has_kept() => match ready {
-                    Ok(()) => self.edges.flush(self.deps.edges.as_ref(), &self.counters),
-                    Err(_) => self.edges.drop_all(&self.counters),
-                },
+                ready = self.deps.edges.ready(), if self.edges.has_kept() => self.on_ready(ready),
                 Some(done) = self.rest.join_next(), if !self.rest.is_empty() => self.on_rest(done),
                 event = reader.recv() => match event {
                     Some(ReaderEvent::Frame(frame)) => {
                         taken = taken.saturating_add(1);
                         if self.on_frame(&frame) {
-                            bump(&self.counters.pongs, 1);
-                            live.ponged();
-                            breaks.reset();
+                            self.on_pong(watchdog.pong(frame.received_at), breaks);
+                        }
+                        if watchdog.read_after_deadline(frame.received_at) {
+                            bump(&self.counters.silent, 1);
+                            return Ended::Broken;
                         }
                     }
                     Some(ReaderEvent::Overflow { dropped }) => {
@@ -668,6 +782,30 @@ impl Shard {
                     Some(ReaderEvent::Closed | ReaderEvent::Failed(_)) | None => return Ended::Broken,
                 },
             }
+        }
+    }
+
+    fn on_pong(&self, pong: Pong, breaks: &mut Backoff) {
+        match pong {
+            Pong::Timely => {}
+            Pong::ReadLate => bump(&self.counters.pongs_after_deadline, 1),
+            Pong::Late | Pong::Unasked => {
+                tracing::debug!(
+                    ?pong,
+                    "a PONG that answers no waiting PING in time does not count"
+                );
+                return;
+            }
+        }
+        bump(&self.counters.pongs, 1);
+        breaks.reset();
+    }
+
+    /// Offers the kept edges once the lane has room, or drops them once the engine has stopped.
+    fn on_ready(&mut self, ready: Result<(), EngineStopped>) {
+        match ready {
+            Ok(()) => self.edges.flush(self.deps.edges.as_ref(), &self.counters),
+            Err(EngineStopped) => self.edges.drop_all(&self.counters),
         }
     }
 
@@ -781,20 +919,16 @@ impl Shard {
                 }
             }
             MarketEvent::PriceChange { token, change } => {
-                let Some(book) = self
-                    .tokens
-                    .get_mut(&token)
-                    .and_then(|state| state.book.as_mut())
-                else {
+                let Some(state) = self.tokens.get_mut(&token) else {
                     return;
                 };
-                match book.apply_price_change(&change) {
-                    ChangeOutcome::Applied => {}
-                    ChangeOutcome::Mismatch => {
+                match state.change(&change) {
+                    Some(ChangeOutcome::Applied) => {}
+                    Some(ChangeOutcome::Mismatch) => {
                         bump(&self.counters.mismatches, 1);
                         self.queue.push(token);
                     }
-                    ChangeOutcome::Stale | ChangeOutcome::NoSnapshot => return,
+                    Some(ChangeOutcome::Stale | ChangeOutcome::NoSnapshot) | None => return,
                 }
                 self.observe(
                     &token,
@@ -858,18 +992,12 @@ impl Shard {
     fn sweep(&mut self, now: UtcMillis) {
         let mut quiet = Vec::new();
         for (token, state) in &self.tokens {
-            let since = |at: UtcMillis| now.saturating_duration_since(at);
-            if !state.needs_snapshot() && since(state.observed) >= SWEEP_EVERY {
+            if !state.needs_snapshot()
+                && now.saturating_duration_since(state.observed) >= SWEEP_EVERY
+            {
                 quiet.push(*token);
             }
-            let fresh = state
-                .last_book
-                .unwrap_or(state.since)
-                .max(state.last_rest.unwrap_or(state.since));
-            let tried = state.last_rest.unwrap_or(state.since).max(state.since);
-            if since(fresh) >= QUIET_AFTER
-                || (state.needs_snapshot() && since(tried) >= RETRY_AFTER)
-            {
+            if state.wants_rest(now) {
                 self.queue.push(*token);
             }
         }
@@ -941,5 +1069,158 @@ async fn write(
         if !sent {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use polyzing_core::book::{
+        Best, ChangeOutcome, Level, LevelChange, PriceChange, Snapshot, Tick,
+    };
+    use polyzing_core::clock::UtcMillis;
+    use polyzing_core::money::parse_strict;
+    use polyzing_core::rules::compile::BookSide;
+
+    use super::{Pong, TokenState, Watchdog};
+
+    const T0: UtcMillis = UtcMillis::from_millis(1_796_181_685_000);
+
+    fn at(seconds: u64) -> UtcMillis {
+        T0.saturating_add(Duration::from_secs(seconds))
+    }
+
+    /// A watchdog whose socket opened at 0 s and sent its `PING` at 10 s, due back by 15 s.
+    fn pinged() -> Watchdog {
+        let mut watchdog = Watchdog::new(at(0));
+        assert_eq!(watchdog.wake_at(), at(10));
+        assert!(!watchdog.ping(at(9)));
+        assert!(watchdog.ping(at(10)));
+        assert_eq!(watchdog.wake_at(), at(15));
+        watchdog
+    }
+
+    #[test]
+    fn a_pong_read_by_its_deadline_keeps_the_socket() {
+        let mut watchdog = pinged();
+        assert_eq!(watchdog.pong(at(12)), Pong::Timely);
+        assert!(!watchdog.expired(at(15), 0));
+        assert_eq!(watchdog.wake_at(), at(20));
+    }
+
+    #[test]
+    fn a_silent_socket_ends_at_its_deadline() {
+        let mut watchdog = pinged();
+        assert!(!watchdog.expired(at(14), 0));
+        assert!(watchdog.expired(at(15), 0));
+    }
+
+    #[test]
+    fn a_pong_received_in_time_counts_though_read_after_the_deadline() {
+        let mut watchdog = pinged();
+        // Three frames wait in the reader when the deadline passes.
+        assert!(!watchdog.expired(at(15), 3));
+        assert_eq!(watchdog.wake_at(), at(20));
+        assert!(!watchdog.drained(2));
+        assert!(!watchdog.read_after_deadline(at(14)));
+        assert_eq!(watchdog.pong(at(14)), Pong::ReadLate);
+        assert!(!watchdog.drained(0));
+        assert!(!watchdog.expired(at(16), 0));
+    }
+
+    #[test]
+    fn a_pong_received_after_its_deadline_does_not_count() {
+        let mut watchdog = pinged();
+        // The shard reaches the deadline late, with the late PONG already in the reader.
+        assert!(!watchdog.expired(at(16), 1));
+        assert_eq!(watchdog.pong(at(16)), Pong::Late);
+        assert!(watchdog.read_after_deadline(at(16)));
+        assert!(watchdog.drained(0));
+    }
+
+    #[test]
+    fn steady_traffic_without_a_pong_ends_at_the_first_frame_received_after_the_deadline() {
+        let mut watchdog = pinged();
+        assert!(!watchdog.expired(at(15), 2));
+        // Frames received by the deadline might be followed by its PONG; however many more keep
+        // coming, the first one received after it shows none came.
+        assert!(!watchdog.read_after_deadline(at(14)));
+        assert!(!watchdog.read_after_deadline(at(15)));
+        assert!(!watchdog.drained(5));
+        assert!(watchdog.read_after_deadline(at(15).saturating_add(Duration::from_millis(1))));
+    }
+
+    #[test]
+    fn a_pong_nobody_asked_for_changes_nothing() {
+        let mut watchdog = Watchdog::new(at(0));
+        assert_eq!(watchdog.pong(at(3)), Pong::Unasked);
+        assert!(!watchdog.expired(at(9), 0));
+        assert_eq!(watchdog.wake_at(), at(10));
+    }
+
+    fn snapshot(seconds: u64) -> Snapshot {
+        Snapshot {
+            timestamp: at(seconds),
+            bids: vec![Level {
+                price: parse_strict("0.5").unwrap(),
+                size: parse_strict("10").unwrap(),
+            }],
+            asks: Vec::new(),
+            tick: Tick::new(parse_strict("0.01").unwrap()),
+        }
+    }
+
+    /// The seconds after `from`, up to an hour, at which `state` first wants a REST snapshot.
+    fn first_rest(state: &TokenState, from: u64) -> Option<u64> {
+        (from..from + 3_600).find(|second| state.wants_rest(at(*second)))
+    }
+
+    #[test]
+    fn a_token_whose_first_book_never_came_waits_five_minutes_for_rest() {
+        let state = TokenState::new(at(0));
+        assert!(state.needs_snapshot());
+        assert_eq!(first_rest(&state, 0), Some(300));
+    }
+
+    #[test]
+    fn an_empty_book_after_a_reconnect_waits_five_minutes_for_rest() {
+        let mut state = TokenState::new(at(0));
+        state.apply(&snapshot(1), super::Origin::Socket);
+        state.last_book = Some(at(1));
+        // The socket reconnects at 100 s; the server's book has not come yet.
+        if let Some(book) = &mut state.book {
+            book.reconnect();
+        }
+        state.since = at(100);
+        state.last_book = None;
+        assert!(state.needs_snapshot());
+        assert_eq!(first_rest(&state, 100), Some(400));
+    }
+
+    #[test]
+    fn a_mismatch_repair_is_retried_every_30_seconds_until_a_snapshot_applies() {
+        let mut state = TokenState::new(at(0));
+        state.apply(&snapshot(1), super::Origin::Socket);
+        state.last_book = Some(at(1));
+        // The frame reports a best bid of 0.55 that the book never saw.
+        let missed = PriceChange {
+            timestamp: at(2),
+            changes: vec![LevelChange {
+                side: BookSide::Bid,
+                price: parse_strict("0.4").unwrap(),
+                size: parse_strict("5").unwrap(),
+            }],
+            reported: Some(Best {
+                bid: Some(parse_strict("0.55").unwrap()),
+                ask: None,
+            }),
+        };
+        assert_eq!(state.change(&missed), Some(ChangeOutcome::Mismatch));
+        state.last_rest = Some(at(2));
+        assert_eq!(first_rest(&state, 2), Some(32));
+        state.apply(&snapshot(40), super::Origin::Rest);
+        assert!(!state.repair);
+        assert_eq!(first_rest(&state, 32), Some(302));
     }
 }
