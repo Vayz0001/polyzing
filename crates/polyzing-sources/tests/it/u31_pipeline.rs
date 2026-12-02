@@ -2825,9 +2825,10 @@ async fn a_held_preferred_provider_delays_a_leg_but_never_the_chain_task() {
         (n, model.log_json(n, 0, &second, false, &hash))
     };
     let calls = rig.hot.calls().len();
-    let sent = rig
-        .hot
-        .notify(|params| is_logs(params) && matches(&params[1], &second), note);
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &second),
+        note,
+    );
     assert_eq!(sent, 1);
     let limited = |rig: &Rig| {
         rig.hot.calls()[calls..]
@@ -2853,7 +2854,11 @@ async fn a_held_preferred_provider_delays_a_leg_but_never_the_chain_task() {
         }
         rig.tick().await;
     }
-    assert_eq!(rig.alerts(&second.leg()), 1, "the leg alerts after the hold");
+    assert_eq!(
+        rig.alerts(&second.leg()),
+        1,
+        "the leg alerts after the hold"
+    );
     let own = UtcMillis::from_millis(i64::try_from(Model::time(n)).unwrap() * 1_000);
     assert_eq!(rig.book().occurred.get(&second.leg()), Some(&own));
 }
