@@ -299,16 +299,16 @@ impl DiscordSender {
 
     /// The bot request of `route`, built by twilight-http with `body` as JSON when there is one,
     /// on this sender's origin, with `token` in a sensitive `Authorization` header.
+    ///
+    /// Twilight builds the method, path and body only: its request is `Debug` with every header
+    /// shown, so the token goes on the final request alone, marked sensitive as it is attached.
     fn bot_request(
         &self,
         token: &BotToken,
         route: &Route<'_>,
         body: Option<&impl Serialize>,
     ) -> Result<polyzing_net::http::Request, BuildError> {
-        let authorization = token.authorization();
-        let header = header_pair("authorization", &authorization).ok_or(BuildError::Header)?;
-        let mut builder =
-            twilight_http::request::Request::builder(route).headers(std::iter::once(header));
+        let mut builder = twilight_http::request::Request::builder(route);
         if let Some(body) = body {
             builder = builder.json(body);
         }
@@ -327,10 +327,19 @@ impl DiscordSender {
             }
             _ => return Err(BuildError::Twilight),
         };
-        for (name, value) in built.headers().into_iter().flatten() {
-            let mut value = value.clone();
+        // The header types are named through twilight's map, as this crate depends on neither
+        // http nor reqwest.
+        let mut headers = empty_like(built.headers());
+        let authorization = token.authorization();
+        headers.insert(
+            "authorization",
+            header_value(&authorization).ok_or(BuildError::Header)?,
+        );
+        for value in headers.values_mut() {
             value.set_sensitive(true);
-            request = request.header(name.clone(), value);
+        }
+        for (name, value) in &headers {
+            request = request.header(name.clone(), value.clone());
         }
         Ok(request)
     }
@@ -632,14 +641,17 @@ pub(crate) fn snowflake(text: &str) -> Option<NonZeroU64> {
         .filter(|id| id.to_string() == text)
 }
 
-/// `(name, value)` as the header types twilight-http and polyzing-net take: this crate reaches
-/// them only through their signatures.
-fn header_pair<N, V>(name: &'static str, value: &str) -> Option<(N, V)>
+/// The header value `text`, of the type the caller names; `None` for one a header cannot hold.
+fn header_value<V>(text: &str) -> Option<V>
 where
-    N: TryFrom<&'static str>,
     V: for<'v> TryFrom<&'v str>,
 {
-    Some((N::try_from(name).ok()?, V::try_from(value).ok()?))
+    V::try_from(text).ok()
+}
+
+/// An empty map of the type `map` would be.
+fn empty_like<M: Default>(_map: Option<&M>) -> M {
+    M::default()
 }
 
 /// Why a bot read gave no answer. Never names the token.
@@ -891,5 +903,37 @@ mod tests {
             "https://discord.com/api/v10/webhooks/42/t0k-En_?wait=true"
         );
         assert!(!format!("{request:?}").contains("t0k-En_"));
+    }
+
+    #[test]
+    fn a_bot_request_holds_the_token_only_in_a_sensitive_header() {
+        let sender = DiscordSender::new(
+            MasterKey::generate().unwrap().secret_cipher().unwrap(),
+            DiscordOrigin::discord(),
+            Arc::new(ManualClock::new(UtcMillis::UNIX_EPOCH)),
+            Arc::new(NoRules),
+            None,
+        )
+        .unwrap();
+        let token = BotToken::parse("MTIzNDU2Nzg5MDEyMzQ1Njc4.Zz9fake.sentinel-signature").unwrap();
+        let read = Route::GetGuilds {
+            after: None,
+            before: None,
+            limit: None,
+            shard: None,
+        };
+        let post = Route::CreateMessage { channel_id: 42 };
+        let requests = [
+            sender.bot_request(&token, &read, None::<&()>).unwrap(),
+            sender
+                .bot_request(&token, &post, Some(&serde_json::json!({"content": "hi"})))
+                .unwrap(),
+        ];
+        for request in requests {
+            let shown = format!("{request:?}");
+            assert!(!shown.contains("sentinel-signature"), "{shown}");
+            assert!(!shown.contains("MTIzNDU2Nzg5MDEyMzQ1Njc4"), "{shown}");
+            assert!(shown.contains("\"authorization\": Sensitive"), "{shown}");
+        }
     }
 }

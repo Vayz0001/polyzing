@@ -106,23 +106,29 @@ fn failed(error: impl std::error::Error + Send + Sync + 'static) -> StartError {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::net::SocketAddr;
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
     use polyzing_core::clock::UtcMillis;
+    use polyzing_core::crypto::PasswordHash;
     use polyzing_core::entitlements::{ConfigEntitlements, Limits};
     use polyzing_core::seams::BotStatus;
+    use polyzing_delivery::kinds::KindOpsRegistry;
     use polyzing_engine::engine::Engine;
     use polyzing_net::http::DiscordOrigin;
+    use polyzing_store::auth::{AuditActor, UserStore as _};
     use polyzing_store_sqlite::store::SqliteStore;
     use polyzing_testkit::clock::ManualClock;
     use polyzing_testkit::fake_discord::{FakeDiscord, Reply};
     use polyzing_testkit::tempdir::TempDir;
     use secrecy::SecretBox;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
     use crate::config::Env;
+    use crate::config::core::{BIND, CoreConfig, DATA_DIR};
     use crate::config::discord_bot::TOKEN_FILE;
     use crate::start::SubKeys;
 
@@ -256,5 +262,103 @@ mod tests {
         ] {
             assert!(!shown.contains(TOKEN_PART), "{shown}");
         }
+    }
+
+    /// `request` sent to `addr` on a connection of its own, and the whole answer.
+    async fn http(addr: SocketAddr, request: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[tokio::test]
+    async fn the_bot_page_of_a_real_configuration_never_shows_the_token() {
+        const PASSWORD: &str = "correct horse battery staple";
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("discord_token");
+        std::fs::write(&file, format!("{TOKEN}\n")).unwrap();
+        let bot = DiscordBotConfig::from_env(&Env::from_pairs([(
+            TOKEN_FILE,
+            file.display().to_string(),
+        )]))
+        .unwrap();
+        let fake = FakeDiscord::spawn().await.unwrap();
+        let guilds = || Reply::Status {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: json!([{"id": "1100000000000000001", "name": "Trading desk"}]).to_string(),
+        };
+        // The startup claim, then the page's listing.
+        fake.reply([guilds(), guilds()]);
+        let discord = DiscordConfig {
+            origin: DiscordOrigin::replacement(&fake.origin()).unwrap(),
+        };
+        let ctx = ctx(&dir).await;
+        let tenant = ctx.store.ensure_default_tenant(T0).await.unwrap();
+        let password = PasswordHash::hash(&PASSWORD.to_owned().into()).unwrap();
+        ctx.store
+            .create_owner(tenant, &password, AuditActor::System, T0)
+            .await
+            .unwrap();
+        let mut component = start(&ctx, &discord, &bot).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), fake.wait_for(1))
+            .await
+            .unwrap();
+        let core = CoreConfig::from_env(&Env::from_pairs([
+            (DATA_DIR, dir.path().display().to_string()),
+            (BIND, "127.0.0.1:0".to_owned()),
+        ]))
+        .unwrap();
+        let kinds =
+            KindOpsRegistry::from_contributions(std::mem::take(&mut component.kind_ops)).unwrap();
+        let web = crate::start::web::start(
+            &ctx,
+            &core,
+            std::mem::take(&mut component.web).complete(),
+            kinds,
+            crate::telemetry::metrics(),
+        )
+        .await
+        .unwrap();
+        let addr = web.local_addr;
+
+        let form = format!("password={}", PASSWORD.replace(' ', "+"));
+        let login = http(
+            addr,
+            &format!(
+                "POST /login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                form.len()
+            ),
+        )
+        .await;
+        let session = login
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .find_map(|(_, value)| value.trim().strip_prefix("__Host-pz_session="))
+            .and_then(|rest| rest.split(';').next())
+            .map(str::to_owned);
+        assert!(session.is_some(), "no session cookie: {login}");
+        let session = session.unwrap();
+        let page = http(
+            addr,
+            &format!(
+                "GET /discord HTTP/1.1\r\nHost: {addr}\r\nCookie: __Host-pz_session={session}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        web.component.stop.stop();
+        component.stop.stop();
+        for task in web.component.tasks.into_iter().chain(component.tasks) {
+            task.handle.await.unwrap().unwrap();
+        }
+
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(page.contains("Add the bot to a server"), "{page}");
+        assert!(page.contains("Trading desk"), "{page}");
+        assert!(!page.contains(TOKEN_PART), "{page}");
+        assert!(!page.contains("Zz9fake"), "{page}");
     }
 }

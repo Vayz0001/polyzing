@@ -225,6 +225,9 @@ mod tests {
         assert!(parsed.unwrap().token.is_some());
         let (_dir, parsed) = with_file(&padded(MAX_TOKEN_FILE_BYTES + 1));
         let error = parsed.unwrap_err();
-        assert!(error.to_string().contains("longer than 4096 bytes"), "{error}");
+        assert!(
+            error.to_string().contains("longer than 4096 bytes"),
+            "{error}"
+        );
     }
 }
