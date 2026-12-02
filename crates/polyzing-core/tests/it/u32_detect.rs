@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use polyzing_core::book::{
-    Best, Book, ChangeOutcome, Level, LevelChange, Origin, PriceChange, Snapshot, Tick,
+    Best, Book, ChangeOutcome, Level, LevelChange, Origin, PriceChange, Snapshot, SnapshotOutcome,
+    Tick,
 };
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::detect::depth::DepthChange;
@@ -644,6 +645,7 @@ fn a_waiting_rule_arms_below_its_threshold_not_only_below_its_clear_level() {
 fn an_older_rest_snapshot_does_not_roll_back_a_newer_tick() {
     let mut shard = Shard::new(tick(10));
     shard.register(rule(1), bid_wall(100));
+    wall_book(&mut shard);
     shard.book.tick_size_change(tick(1), at(1));
     let rest = Snapshot {
         timestamp: at(0),
@@ -651,11 +653,75 @@ fn an_older_rest_snapshot_does_not_roll_back_a_newer_tick() {
         asks: levels(&[(550, 1_000)]),
         tick: Some(tick(10)),
     };
-    shard.book.apply_snapshot(&rest, Origin::Rest);
+    assert_eq!(
+        shard.book.apply_snapshot(&rest, Origin::Rest),
+        SnapshotOutcome::Stale
+    );
     assert_eq!(shard.book.tick(), tick(1));
     assert!(shard.observe(1).is_empty());
     // The best bid moves two 0.001 ticks: Unknown, though the band gains $1,004.
     assert!(shard.bids(2, &[(502, 2_000)]).is_empty());
+}
+
+#[test]
+fn a_size_only_change_at_a_desynced_best_keeps_its_clear_timer() {
+    let run = |size: i64| {
+        let mut shard = Shard::new(tick(10));
+        let falls = rule(1);
+        shard.register(falls, bid_move(MoveDirection::Down, 50, 10));
+        ladder(&mut shard);
+        shard.bids(10, &[(500, 0)]);
+        assert_eq!(
+            summary(&shard.bids(20, &[(470, 0)])),
+            [(falls, Edge::Crossed, 1)]
+        );
+        // At 70 the move is 0.03, under the clear level: the 10 s start.
+        assert!(shard.observe(70).is_empty());
+        // A frame reports another best ask: the book desyncs, and the bid stays the reported 0.44.
+        let mismatch = PriceChange {
+            timestamp: at(71),
+            changes: vec![LevelChange {
+                side: BookSide::Ask,
+                price: p(600),
+                size: shares(50),
+            }],
+            reported: Some(Best {
+                bid: Some(p(440)),
+                ask: Some(p(590)),
+            }),
+        };
+        assert_eq!(
+            shard.book.apply_price_change(&mismatch),
+            ChangeOutcome::Mismatch
+        );
+        assert!(shard.observe(71).is_empty());
+        // A frame without a report changes the level at the reported best bid.
+        let at_best = PriceChange {
+            timestamp: at(75),
+            changes: vec![LevelChange {
+                side: BookSide::Bid,
+                price: p(440),
+                size: shares(size),
+            }],
+            reported: None,
+        };
+        assert_eq!(
+            shard.book.apply_price_change(&at_best),
+            ChangeOutcome::Applied
+        );
+        assert!(shard.observe(75).is_empty());
+        summary(&shard.observe(80))
+    };
+    assert_eq!(
+        run(50),
+        [(rule(1), Edge::Cleared, 1)],
+        "a new size keeps the best and the timer"
+    );
+    assert_eq!(
+        run(0),
+        [],
+        "a removal leaves the bid unknown and restarts the timer"
+    );
 }
 
 #[test]

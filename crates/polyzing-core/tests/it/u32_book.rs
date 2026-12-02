@@ -385,13 +385,14 @@ fn tick_size_change_sets_the_tick_and_re_epochs_depth_only_when_it_changes() {
 fn an_older_snapshot_never_rolls_back_a_newer_tick() {
     let mut book = Book::new(tick(10));
     book.tick_size_change(tick(1), at(1));
+    // The tick frame is the newest frame, so the older REST snapshot is stale.
     let rest = Snapshot {
         tick: Some(tick(10)),
         ..snapshot(0, &[(500, 100)], &[(520, 100)])
     };
     assert_eq!(
         book.apply_snapshot(&rest, Origin::Rest),
-        SnapshotOutcome::Applied
+        SnapshotOutcome::Stale
     );
     assert_eq!(book.tick(), tick(1));
     // Nor does an older tick frame; a snapshot at the tick's time or later sets it.
@@ -406,6 +407,71 @@ fn an_older_snapshot_never_rolls_back_a_newer_tick() {
         SnapshotOutcome::Applied
     );
     assert_eq!(book.tick(), tick(10));
+}
+
+#[test]
+fn a_rest_snapshot_older_than_a_tick_frame_is_stale() {
+    let mut book = synced_book();
+    let next = change(
+        10,
+        BookSide::Ask,
+        530,
+        150,
+        Some(best(Some(490), Some(520))),
+    );
+    assert_eq!(book.apply_price_change(&next), ChangeOutcome::Mismatch);
+    book.tick_size_change(tick(1), at(20));
+    assert_eq!(book.as_of(), Some(at(20)));
+    let before = format!("{book:?}");
+    let epochs = (
+        book.depth_epoch(BookSide::Bid),
+        book.depth_epoch(BookSide::Ask),
+    );
+    let between = snapshot(15, &[(480, 10)], &[(520, 10)]);
+    assert_eq!(
+        book.apply_snapshot(&between, Origin::Rest),
+        SnapshotOutcome::Stale
+    );
+    assert_eq!(
+        format!("{book:?}"),
+        before,
+        "a stale snapshot changes nothing"
+    );
+    assert_eq!(
+        (
+            book.depth_epoch(BookSide::Bid),
+            book.depth_epoch(BookSide::Ask)
+        ),
+        epochs
+    );
+    assert!(book.needs_snapshot());
+    assert_eq!(book.depth(BookSide::Bid, p(20)), None);
+}
+
+#[test]
+fn a_size_change_at_a_desynced_best_keeps_it() {
+    let mut book = synced_book();
+    let next = change(2, BookSide::Ask, 530, 150, Some(best(Some(490), Some(520))));
+    assert_eq!(book.apply_price_change(&next), ChangeOutcome::Mismatch);
+    // Frames without a report: a size at the best, or any change at a worse price, keeps it.
+    for (second, side, price, size) in [
+        (3, BookSide::Bid, 490, 50),
+        (4, BookSide::Bid, 480, 0),
+        (5, BookSide::Bid, 485, 10),
+        (6, BookSide::Ask, 520, 70),
+        (7, BookSide::Ask, 540, 0),
+    ] {
+        let frame = change(second, side, price, size, None);
+        assert_eq!(book.apply_price_change(&frame), ChangeOutcome::Applied);
+        assert_eq!(book.best(), best(Some(490), Some(520)), "second {second}");
+    }
+    // A new better price, or a removal at the best, leaves that side unknown.
+    let better = change(8, BookSide::Bid, 495, 10, None);
+    book.apply_price_change(&better);
+    assert_eq!(book.best(), best(None, Some(520)));
+    let removal = change(9, BookSide::Ask, 520, 0, None);
+    book.apply_price_change(&removal);
+    assert_eq!(book.best(), best(None, None));
 }
 
 #[test]

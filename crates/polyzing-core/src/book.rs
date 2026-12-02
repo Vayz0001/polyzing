@@ -8,8 +8,8 @@
 //!
 //! Every frame carries the server's timestamp, and the book remembers the newest one it applied:
 //! nothing older changes it, so a REST snapshot fetched before newer socket frames arrived never
-//! rolls the book back. The tick keeps its own timestamp the same way, so an older snapshot never
-//! rolls back a newer `tick_size_change`.
+//! rolls the book back. A `tick_size_change` frame counts too, and the tick keeps its own
+//! timestamp, so neither an older snapshot nor an older tick frame rolls back a newer tick.
 //!
 //! Epochs tell detectors when their observations stopped describing this book. The book epoch
 //! moves on a reconnect, which clears every window of the token. Each side's depth epoch also
@@ -17,7 +17,7 @@
 //! levels (a skipped frame), when the tick size changes, and when a REST snapshot finds that
 //! side different. After a mismatch the book is desynced until the next snapshot: its depth is
 //! unknown, and its best prices are the ones the frames report, or unknown once a frame without a
-//! report changed a level at or better than one of them.
+//! report adds a better level or removes the best one.
 
 use std::collections::BTreeMap;
 
@@ -274,12 +274,14 @@ impl Book {
 
     /// Sets the tick size as of `timestamp`, as a `tick_size_change` frame does, unless a newer
     /// tick was already applied; a new tick moves both depth epochs, since it changes what "more
-    /// than a tick" means.
+    /// than a tick" means. An applied tick frame is a frame like any other: a snapshot older than
+    /// it is stale.
     pub fn tick_size_change(&mut self, tick: Tick, timestamp: UtcMillis) {
         if self.tick_as_of.is_some_and(|as_of| timestamp < as_of) {
             return;
         }
         self.tick_as_of = Some(timestamp);
+        self.as_of = Some(self.as_of.map_or(timestamp, |as_of| as_of.max(timestamp)));
         if tick != self.tick {
             self.tick = tick;
             self.bid_depth_epoch = self.bid_depth_epoch.next();
@@ -386,19 +388,23 @@ fn levels(side: &[Level]) -> BTreeMap<Price, Shares> {
     levels
 }
 
-/// Forgets each reported best that a change without a report may have moved: one at that price
-/// or a better one. A change at a worse price cannot move it.
+/// Forgets each reported best that a change without a report may have moved: a change at a better
+/// price, or the removal of the best level. A new size at the best, or any change at a worse price,
+/// leaves it where it is.
 fn forget_moved_bests(reported: &mut Best, changes: &[LevelChange]) {
     for change in changes {
         let best = match change.side {
             BookSide::Bid => &mut reported.bid,
             BookSide::Ask => &mut reported.ask,
         };
-        let at_or_better = best.is_some_and(|best| match change.side {
-            BookSide::Bid => change.price >= best,
-            BookSide::Ask => change.price <= best,
+        let moved = best.is_some_and(|best| {
+            let better = match change.side {
+                BookSide::Bid => change.price > best,
+                BookSide::Ask => change.price < best,
+            };
+            better || (change.price == best && change.size == Shares::ZERO)
         });
-        if at_or_better {
+        if moved {
             *best = None;
         }
     }
