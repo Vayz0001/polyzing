@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
 use polyzing_core::event::fact::FactKey;
@@ -15,8 +14,7 @@ use polyzing_core::event::kinds::{EventKind, MarketRef, MarketStage, MarketStage
 use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, TxHash};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
-    ChainBlock, EngineStopped, FactSink, FactsItem, GammaOrder, SourceCursor, StopTrigger,
-    stop_signal,
+    ChainBlock, FactSink, GammaOrder, SourceCursor, StopTrigger, stop_signal,
 };
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
 use polyzing_net::http::{ClientKind, HttpClient};
@@ -40,6 +38,8 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use url::Url;
+
+use crate::common::Lane;
 
 const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
 const EMPTY_PAGE: &[u8] = br#"{"markets":[],"next_cursor":null}"#;
@@ -138,101 +138,6 @@ fn politics() -> Vec<Tag> {
     vec!["politics".parse().unwrap()]
 }
 
-/// A facts lane that commits each cursor as the engine would once the facts before it are
-/// committed, and keeps every item, in order.
-#[derive(Debug)]
-struct Lane {
-    store: Arc<SqliteStore>,
-    items: watch::Sender<Vec<FactsItem>>,
-}
-
-#[cfg(test)]
-impl Lane {
-    fn new(store: Arc<SqliteStore>) -> Arc<Self> {
-        Arc::new(Self {
-            store,
-            items: watch::channel(Vec::new()).0,
-        })
-    }
-
-    /// The facts sent, but the [`PACER`]'s.
-    fn facts(&self) -> Vec<Envelope> {
-        let pacer = FactKey::market_stage(condition(PACER), MarketStageKind::Closed, 0);
-        self.items
-            .borrow()
-            .iter()
-            .filter_map(|item| match item {
-                FactsItem::Fact(envelope) if envelope.fact_key != pacer => {
-                    Some((**envelope).clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// How many catalogue rounds have ended: each ends with a `closedTime` watermark.
-    fn rounds(&self) -> usize {
-        self.items
-            .borrow()
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    FactsItem::Cursor(SourceCursor::GammaWatermark {
-                        order: GammaOrder::ClosedTime,
-                        ..
-                    })
-                )
-            })
-            .count()
-    }
-
-    /// Waits for the round after the `rounds` that had ended.
-    async fn round_ends(&self, rounds: usize) {
-        let mut items = self.items.subscribe();
-        within_a_while(items.wait_for(|_| self.rounds() > rounds))
-            .await
-            .unwrap();
-    }
-
-    fn fact_keys(&self) -> Vec<FactKey> {
-        self.facts()
-            .into_iter()
-            .map(|envelope| envelope.fact_key)
-            .collect()
-    }
-
-    fn stage_cursors(&self) -> Vec<SourceCursor> {
-        self.items
-            .borrow()
-            .iter()
-            .filter_map(|item| match item {
-                FactsItem::Cursor(cursor @ SourceCursor::ResolutionStage { .. }) => Some(*cursor),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-impl FactSink for Lane {
-    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        Box::pin(async move {
-            if let FactsItem::Cursor(cursor) = &item {
-                let batch = Batch {
-                    items: vec![BatchItem::SourceCursor(*cursor)],
-                    lane: BatchLane::Facts,
-                };
-                self.store
-                    .commit_batch(batch)
-                    .await
-                    .map_err(|_| EngineStopped)?;
-            }
-            self.items.send_modify(|items| items.push(item));
-            Ok(())
-        })
-    }
-}
-
 /// What rules need: lifecycle rules, and resolution rules on `watched`.
 fn interest(watched: &[ConditionId]) -> Arc<SourceInterest> {
     Arc::new(SourceInterest {
@@ -273,6 +178,40 @@ struct Running {
 
 #[cfg(test)]
 impl Running {
+    /// The facts sent, but the [`PACER`]'s.
+    fn facts(&self) -> Vec<Envelope> {
+        let pacer = FactKey::market_stage(condition(PACER), MarketStageKind::Closed, 0);
+        self.lane
+            .facts()
+            .into_iter()
+            .filter(|envelope| envelope.fact_key != pacer)
+            .collect()
+    }
+
+    fn fact_keys(&self) -> Vec<FactKey> {
+        self.facts()
+            .into_iter()
+            .map(|envelope| envelope.fact_key)
+            .collect()
+    }
+
+    /// How many catalogue rounds have ended: each ends with a `closedTime` watermark.
+    fn rounds(&self) -> usize {
+        self.lane
+            .watermarks()
+            .iter()
+            .filter(|(order, _)| *order == GammaOrder::ClosedTime)
+            .count()
+    }
+
+    /// Waits for the round after the `rounds` that had ended.
+    async fn round_ends(&self, rounds: usize) {
+        let mut items = self.lane.items.subscribe();
+        within_a_while(items.wait_for(|_| self.rounds() > rounds))
+            .await
+            .unwrap();
+    }
+
     async fn stop(self) {
         self.stop.stop();
         within_a_while(self.task).await.unwrap();
@@ -454,18 +393,18 @@ impl World {
     async fn first_round(&self, running: &Running) -> CatalogueRun {
         let (stop, signal) = stop_signal();
         let catalogue = running.catalogue.clone();
-        let rounds = running.lane.rounds();
+        let rounds = running.rounds();
         let task = tokio::spawn(async move { catalogue.run(signal).await });
-        running.lane.round_ends(rounds).await;
+        running.round_ends(rounds).await;
         CatalogueRun { stop, task }
     }
 
     /// Moves the clock to the catalogue's next round and waits for its end.
     async fn next_round(&self, running: &Running) {
-        let rounds = running.lane.rounds();
+        let rounds = running.rounds();
         within_a_while(self.clock.wait_for_sleepers(1)).await;
         self.clock.advance(CATALOGUE_EVERY);
-        running.lane.round_ends(rounds).await;
+        running.round_ends(rounds).await;
     }
 }
 
@@ -575,15 +514,15 @@ async fn the_startup_sync_and_first_polls_emit_no_listing() {
     let running = world.start(&[]);
 
     let catalogue = world.first_round(&running).await;
-    assert_eq!(running.lane.fact_keys(), [], "a first start is not a burst");
+    assert_eq!(running.fact_keys(), [], "a first start is not a burst");
 
     pages.lock().unwrap_or_else(PoisonError::into_inner).insert(
         "createdAt",
         vec![gamma_market(4, at(8)), gamma_market(2, at(-5))],
     );
     world.next_round(&running).await;
-    assert_eq!(running.lane.fact_keys(), [listed(4)]);
-    let facts = running.lane.facts();
+    assert_eq!(running.fact_keys(), [listed(4)]);
+    let facts = running.facts();
     let market = listing_of(&facts[0]).unwrap();
     assert_eq!(market.tags, politics());
     assert_eq!(market.question, "Gamma market 4?");
@@ -602,7 +541,7 @@ async fn a_new_market_hinted_first_is_listed_once_when_gamma_confirms_it() {
     running.hints.send(hint(7)).unwrap();
     eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
     let catalogue = world.first_round(&running).await;
-    assert_eq!(running.lane.fact_keys(), [], "not confirmed by Gamma yet");
+    assert_eq!(running.fact_keys(), [], "not confirmed by Gamma yet");
 
     // Gamma shows it in both orderings of one round.
     pages
@@ -613,13 +552,13 @@ async fn a_new_market_hinted_first_is_listed_once_when_gamma_confirms_it() {
             ("createdAt", vec![gamma_market(7, at(12))]),
         ]);
     world.next_round(&running).await;
-    assert_eq!(running.lane.fact_keys(), [listed(7)]);
-    assert_eq!(running.lane.facts()[0].source, SourceRef::Clob);
+    assert_eq!(running.fact_keys(), [listed(7)]);
+    assert_eq!(running.facts()[0].source, SourceRef::Clob);
 
     running.hints.send(hint(7)).unwrap();
     eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
     world.next_round(&running).await;
-    assert_eq!(running.lane.fact_keys(), [listed(7)], "exactly one listing");
+    assert_eq!(running.fact_keys(), [listed(7)], "exactly one listing");
     catalogue.stop().await;
     running.stop().await;
 }
@@ -636,12 +575,12 @@ async fn a_new_market_gamma_lists_first_is_not_listed_again_by_its_hint() {
     let running = world.start(&[]);
 
     let catalogue = world.first_round(&running).await;
-    assert_eq!(running.lane.fact_keys(), [listed(8)]);
-    assert_eq!(running.lane.facts()[0].source, SourceRef::Gamma);
+    assert_eq!(running.fact_keys(), [listed(8)]);
+    assert_eq!(running.facts()[0].source, SourceRef::Gamma);
 
     running.hints.send(hint(8)).unwrap();
     eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
-    assert_eq!(running.lane.fact_keys(), [listed(8)], "exactly one listing");
+    assert_eq!(running.fact_keys(), [listed(8)], "exactly one listing");
     catalogue.stop().await;
     running.stop().await;
 }
@@ -658,11 +597,11 @@ async fn a_hint_for_a_market_the_catalogue_holds_is_listed_at_once_from_the_clob
     let running = world.start(&[]);
     let catalogue = world.first_round(&running).await;
     catalogue.stop().await;
-    assert_eq!(running.lane.fact_keys(), []);
+    assert_eq!(running.fact_keys(), []);
 
     running.hints.send(hint(9)).unwrap();
-    eventually(|| async { running.lane.fact_keys() == [listed(9)] }).await;
-    let fact = &running.lane.facts()[0];
+    eventually(|| async { running.fact_keys() == [listed(9)] }).await;
+    let fact = &running.facts()[0];
     assert_eq!(fact.source, SourceRef::Clob);
     assert_eq!(fact.occurred_at, at(1), "the frame's server time");
     let market = listing_of(fact).unwrap();
@@ -670,7 +609,7 @@ async fn a_hint_for_a_market_the_catalogue_holds_is_listed_at_once_from_the_clob
 
     running.hints.send(hint(9)).unwrap();
     eventually(|| async { running.lifecycle.stats().hints == 2 }).await;
-    assert_eq!(running.lane.fact_keys(), [listed(9)], "exactly one listing");
+    assert_eq!(running.fact_keys(), [listed(9)], "exactly one listing");
     running.stop().await;
 }
 
@@ -691,7 +630,7 @@ async fn no_listing_or_stage_while_no_lifecycle_rule_needs_them() {
     let catalogue = world.first_round(&running).await;
     running.chain.send(chain_resolution(5, 0)).unwrap();
     eventually(|| async { running.lifecycle.stats().chain_resolutions == 1 }).await;
-    assert_eq!(running.lane.fact_keys(), []);
+    assert_eq!(running.fact_keys(), []);
     assert_eq!(running.lane.stage_cursors(), []);
     catalogue.stop().await;
     running.stop().await;
@@ -708,11 +647,8 @@ async fn a_closure_from_gamma_is_a_closed_stage_with_the_markets_tags() {
     world.gamma_serves(Arc::clone(&pages));
     let running = world.start(&[]);
     let catalogue = world.first_round(&running).await;
-    assert_eq!(
-        running.lane.fact_keys(),
-        [stage(6, MarketStageKind::Closed, 0)]
-    );
-    let facts = running.lane.facts();
+    assert_eq!(running.fact_keys(), [stage(6, MarketStageKind::Closed, 0)]);
+    let facts = running.facts();
     assert_eq!(market_stage(&facts[0]).unwrap().tags, politics());
     assert_eq!(facts[0].source, SourceRef::Gamma);
     assert_eq!(
@@ -738,7 +674,7 @@ async fn a_restart_after_2_h_with_a_watched_resolved_market_emits_nothing() {
     let running = world.start(&[condition(1)]);
     running.poller.poll().await.unwrap();
     assert_eq!(
-        running.lane.fact_keys(),
+        running.fact_keys(),
         [stage(1, MarketStageKind::Resolved, 0)]
     );
     assert_eq!(
@@ -750,11 +686,7 @@ async fn a_restart_after_2_h_with_a_watched_resolved_market_emits_nothing() {
         }]
     );
     running.poller.poll().await.unwrap();
-    assert_eq!(
-        running.lane.fact_keys().len(),
-        1,
-        "only changes are emitted"
-    );
+    assert_eq!(running.fact_keys().len(), 1, "only changes are emitted");
     running.stop().await;
 
     world.restart().await;
@@ -765,7 +697,7 @@ async fn a_restart_after_2_h_with_a_watched_resolved_market_emits_nothing() {
     assert_eq!(world.resolution_calls().len(), calls + 1);
     running.chain.send(chain_resolution(1, 0)).unwrap();
     eventually(|| async { running.lifecycle.stats().chain_resolutions == 1 }).await;
-    assert_eq!(running.lane.fact_keys(), [], "nothing after the restart");
+    assert_eq!(running.fact_keys(), [], "nothing after the restart");
     assert_eq!(running.lane.stage_cursors(), []);
     running.stop().await;
 }
@@ -780,23 +712,19 @@ async fn a_dispute_is_emitted_once_and_a_second_proposal_is_revision_1() {
     };
     let running = world.start(&[condition(2)]);
     running.poller.poll().await.unwrap();
-    assert_eq!(running.lane.fact_keys(), [], "nothing proposed yet");
+    assert_eq!(running.fact_keys(), [], "nothing proposed yet");
     set("proposed");
     running.poller.poll().await.unwrap();
     set("disputed");
     running.poller.poll().await.unwrap();
     running.poller.poll().await.unwrap();
-    let first = running.lane.fact_keys();
+    let first = running.fact_keys();
     running.stop().await;
 
     world.restart().await;
     let running = world.start(&[condition(2)]);
     running.poller.poll().await.unwrap();
-    assert_eq!(
-        running.lane.fact_keys(),
-        [],
-        "the dispute is not emitted again"
-    );
+    assert_eq!(running.fact_keys(), [], "the dispute is not emitted again");
     set("proposed");
     running.poller.poll().await.unwrap();
     set("resolved");
@@ -810,7 +738,7 @@ async fn a_dispute_is_emitted_once_and_a_second_proposal_is_revision_1() {
         ]
     );
     assert_eq!(
-        running.lane.fact_keys(),
+        running.fact_keys(),
         [
             stage(2, MarketStageKind::ResolutionProposed, 1),
             stage(2, MarketStageKind::Resolved, 0),
@@ -831,7 +759,7 @@ async fn unknown_status_strings_are_counted_and_ignored() {
     let running = world.start(&[condition(3), condition(4), condition(5)]);
     running.poller.poll().await.unwrap();
     assert_eq!(
-        running.lane.fact_keys(),
+        running.fact_keys(),
         [stage(4, MarketStageKind::ResolutionProposed, 0)]
     );
     assert_eq!(running.lifecycle.stats().unknown_statuses, 2);
@@ -862,13 +790,13 @@ async fn a_chain_resolution_and_the_api_give_one_resolved_stage_with_outcome_and
     world.first_round(&running).await.stop().await;
 
     running.chain.send(chain_resolution(1, 1)).unwrap();
-    eventually(|| async { running.lane.fact_keys().len() == 1 }).await;
+    eventually(|| async { running.fact_keys().len() == 1 }).await;
     running.poller.poll().await.unwrap();
     assert_eq!(
-        running.lane.fact_keys(),
+        running.fact_keys(),
         [stage(1, MarketStageKind::Resolved, 0)]
     );
-    let facts = running.lane.facts();
+    let facts = running.facts();
     let resolved = market_stage(&facts[0]).unwrap();
     assert_eq!(resolved.outcome.as_deref(), Some("No"));
     assert_eq!(resolved.tags, politics());
@@ -902,7 +830,7 @@ async fn the_poller_asks_every_30_s_of_the_clock() {
     let (stop, signal) = stop_signal();
     let poller = running.poller.clone();
     let task = tokio::spawn(async move { poller.run(signal).await });
-    eventually(|| async { !running.lane.fact_keys().is_empty() }).await;
+    eventually(|| async { !running.fact_keys().is_empty() }).await;
     assert_eq!(
         world.resolution_calls().len(),
         1,
@@ -917,7 +845,7 @@ async fn the_poller_asks_every_30_s_of_the_clock() {
     stop.stop();
     within_a_while(task).await.unwrap();
     assert_eq!(
-        running.lane.fact_keys(),
+        running.fact_keys(),
         [stage(1, MarketStageKind::ResolutionProposed, 0)]
     );
     running.stop().await;

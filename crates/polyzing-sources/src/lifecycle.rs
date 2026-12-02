@@ -59,8 +59,8 @@ pub const LISTING_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 /// the store, which holds every stage emitted.
 const STAGE_MEMORY: usize = 100_000;
 
-/// The provider named on stages from chain resolutions, which do not say which provider carried
-/// them.
+/// The provider named on stages from chain resolutions. `ChainResolution` does not name the
+/// provider that carried it, so these stages name the chain itself until it does.
 const CHAIN_PROVIDER: &str = "polygon";
 
 /// What lifecycle needs.

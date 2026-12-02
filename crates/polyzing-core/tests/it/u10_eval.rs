@@ -713,6 +713,45 @@ fn trigger_subjects_are_anded_lists_expand_and_combos_never_match_markets() {
 }
 
 #[test]
+fn a_resolution_rule_selecting_tags_matches_only_stages_carrying_one() {
+    let by_tag = bare(
+        CompiledTrigger::MarketResolution {
+            markets: None,
+            tags: Some(Selector::Ids(vec![tag("politics")])),
+            stages: ResolutionStage::ALL.to_vec(),
+        },
+        None,
+    );
+    let set = CompiledSet::build(
+        ConfigRevision::new(1),
+        vec![set_rule(1, RuleMode::Active, by_tag)],
+        generated_lists(),
+        PolicySnapshot::default(),
+    )
+    .unwrap();
+    let resolved = |tags: &[&str]| {
+        envelope(
+            EventKind::MarketLifecycle(MarketStage {
+                condition_id: market(1),
+                stage: MarketStageKind::Resolved,
+                revision: 0,
+                outcome: None,
+                tags: tags.iter().map(|name| tag(name)).collect(),
+            }),
+            Scope::Public,
+            SourceRef::DataApi,
+            1,
+        )
+    };
+    let mut scratch = Scratch::new();
+    let mut candidates = |event: &Envelope| set.candidates(event, &mut scratch).to_vec();
+    assert_eq!(candidates(&resolved(&["politics"])), [0]);
+    assert_eq!(candidates(&resolved(&["sports", "politics"])), [0]);
+    assert_eq!(candidates(&resolved(&["sports"])), [] as [usize; 0]);
+    assert_eq!(candidates(&resolved(&[])), [] as [usize; 0]);
+}
+
+#[test]
 fn building_with_an_unknown_list_fails() {
     let rule = bare(
         CompiledTrigger::PositionChanged {
