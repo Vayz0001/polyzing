@@ -12,8 +12,16 @@
 //! log or paused backfill shares its wallet and token. A released log keeps only its key, until
 //! finality prunes it or it falls [`RETAINED_BLOCKS`] behind the newest head; a log arriving
 //! below either bound is late, so a forgotten log is never released twice.
+//!
+//! When the fallback timer closes a group, its block is refetched by hash, one request per
+//! subscription and block however many providers held part of it. An S2 group's fills go out at
+//! once and the refetch adds the rest as leg revisions; an S3 group's transfers stay held until
+//! the refetch answers or is given up, since a position delta must come out in order. A removal
+//! orphans its whole block: the block's held logs are dropped, and a fetch of it is ignored until
+//! a live log of the block arrives again. Held logs and refetches the late floor passes are
+//! discarded and reported, never released out of order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,7 +88,7 @@ pub struct Subscription {
 pub enum LogState {
     /// Seen, not removed.
     Live,
-    /// A provider said a reorg removed it.
+    /// A provider said a reorg removed it, or a removal orphaned its block while it waited.
     Removed,
     /// Seen again after a removal.
     Reincluded,
@@ -91,14 +99,16 @@ pub enum LogState {
 pub enum Arrival {
     /// New, and released at once (S1).
     Released,
-    /// New, and waiting for its group or an earlier block (S2/S3).
+    /// New, and waiting for its group, an earlier block or its block's refetch (S2/S3).
     Held,
     /// Already known in this state.
     Duplicate,
     /// A removal: retracted if it had been released, dropped if it was waiting.
     Removed,
-    /// Below the retained keys (finality pruned them, or they fell [`RETAINED_BLOCKS`] behind the
-    /// newest head): the caller handles it as a late log.
+    /// A log the sequencer cannot place, which the caller handles as a late log: it is below
+    /// the retained keys (finality pruned them, or they fell [`RETAINED_BLOCKS`] behind the
+    /// newest head), so it cannot be told from a replay; or it is a new S3 log of a block whose
+    /// refetch was given up, which would come out after later blocks.
     Late,
 }
 
@@ -113,6 +123,10 @@ pub struct SequencedLog {
     pub log: DecodedLog,
     /// It was never seen live: it came from `eth_getLogs` (a refetch, sweep or backfill).
     pub delayed: bool,
+    /// When the sequencer first saw a log of this log's block (or saw the block again after a
+    /// removal orphaned it), counting blocks across providers and subscriptions. A leg follows
+    /// the fork observed last, whatever the release order, which sorts by block and log index.
+    pub observed: u64,
 }
 
 /// What the sequencer releases, in order.
@@ -122,14 +136,32 @@ pub enum Release {
     Log(SequencedLog),
     /// A released log that a reorg removed, as the removal notification carried it.
     Removed(SequencedLog),
+    /// A held log's wallet and token, discarded unreleased because the late floor passed its
+    /// block: that position at that block is not known in order.
+    Lapsed(HeldPair),
+    /// An outstanding refetch the late floor passed, given up; what it would have found is
+    /// missing.
+    GaveUp(Refetch),
 }
 
-/// A group the fallback timer closed: its provider may have died mid-block, so the chain task
-/// refetches the block by hash and hands the logs to [`Sequencer::on_fetched`], or calls
-/// [`Sequencer::give_up`]. Until one of them answers it, later blocks are held back.
+/// A wallet and token a discarded held log moved, at its block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeldPair {
+    /// The log's block.
+    pub block: BlockNumber,
+    /// The wallet.
+    pub wallet: Wallet,
+    /// The token.
+    pub token: TokenId,
+}
+
+/// A block the fallback timer closed a group of: a provider may have died mid-block, so the chain
+/// task refetches it by hash and hands the logs to [`Sequencer::on_fetched`], or calls
+/// [`Sequencer::give_up`] once it stops trying. Until one of them answers it, later blocks are
+/// held back. There is one request per subscription and block at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refetch {
-    /// The provider whose group it was.
+    /// The provider of the first group that expired.
     pub provider: ProviderName,
     /// The subscription to refetch.
     pub subscription: Subscription,
@@ -137,6 +169,21 @@ pub struct Refetch {
     pub block: BlockNumber,
     /// The block's hash, for `eth_getLogs` by `blockHash`.
     pub block_hash: BlockHash,
+    /// Tells this request from an earlier one of the same block, so a stale handle gives up
+    /// nothing.
+    pub request: u64,
+}
+
+/// What a fetch did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Fetched {
+    /// Logs not seen before, released or held for their turn.
+    pub new: usize,
+    /// Logs the sequencer cannot place (see [`Arrival::Late`]), for the caller to handle as late
+    /// logs: a backfill reaching below the retained keys, or a new S3 log of a block whose
+    /// refetch was given up.
+    pub late: Vec<DecodedLog>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -156,10 +203,21 @@ struct Group {
 /// Release order of closed logs: block, then index, then the key for a reorged twin.
 type ReadyKey = (BlockNumber, u32, LogKey);
 
+/// One subscription's view of one block.
+type BlockRef = (Subscription, BlockHash);
+
+/// An outstanding refetch, with the S3 transfers it holds until it is answered.
+#[derive(Debug)]
+struct Request {
+    refetch: Refetch,
+    held: Vec<SequencedLog>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Place {
     Group(GroupId),
     Ready(ReadyKey),
+    Refetching(BlockRef),
     Settled,
 }
 
@@ -182,13 +240,20 @@ pub struct Sequencer {
     groups: HashMap<GroupId, Group>,
     ready: BTreeMap<ReadyKey, SequencedLog>,
     paused: HashMap<Wallet, u32>,
-    /// Refetches the fallback asked for and nothing has answered, with their block.
-    refetching: HashMap<(Subscription, BlockHash), BlockNumber>,
+    refetching: HashMap<BlockRef, Request>,
+    /// S3 blocks whose refetch was given up, with their block: a new log of one is late.
+    given_up: HashMap<BlockRef, BlockNumber>,
     /// Block hashes a removal named, with their block, until a live log of the block arrives.
     orphaned: HashMap<BlockHash, BlockNumber>,
+    /// Each block hash seen, with its block and its [`SequencedLog::observed`] stamp.
+    seen: HashMap<BlockHash, (BlockNumber, u64)>,
     outbox: Vec<Release>,
     /// Keys below this block are forgotten, and a log arriving there is late.
     forgotten_below: BlockNumber,
+    /// The last observation stamp handed out.
+    observed: u64,
+    /// The last refetch request number handed out.
+    requests: u64,
 }
 
 impl Sequencer {
@@ -210,14 +275,19 @@ impl Sequencer {
             ready: BTreeMap::new(),
             paused: HashMap::new(),
             refetching: HashMap::new(),
+            given_up: HashMap::new(),
             orphaned: HashMap::new(),
+            seen: HashMap::new(),
             outbox: Vec::new(),
             forgotten_below: BlockNumber::new(0),
+            observed: 0,
+            requests: 0,
         }
     }
 
     /// A log from a live subscription. An S1 log is released at once, also when a wallet
-    /// subscription's copy of it is still waiting; an S2/S3 log joins its group.
+    /// subscription's copy of it is still waiting; an S2/S3 log joins its group, or its block's
+    /// outstanding S3 refetch.
     pub fn on_log(
         &mut self,
         provider: &ProviderName,
@@ -229,6 +299,7 @@ impl Sequencer {
             subscription,
             log,
             delayed: false,
+            observed: 0,
         };
         self.arrive(entry)
     }
@@ -249,29 +320,37 @@ impl Sequencer {
         self.release_ready();
     }
 
-    /// The complete logs of `subscription` in the block `block_hash`, from `eth_getLogs`: every
-    /// group of that subscription and block closes, its refetch is answered, and the logs not
-    /// seen yet are released as delayed, so a late fill becomes a leg revision. A fetch never
-    /// re-includes: logs of a block a removal orphaned are dropped, since a node can still serve
-    /// that block by hash. Returns how many were new.
+    /// The complete logs of `subscription` in the block `block_hash`, from `eth_getLogs` (a
+    /// refetch, sweep or backfill): every group of that subscription and block closes, its
+    /// refetch is answered, and the logs not seen yet are released as delayed, so a late fill
+    /// becomes a leg revision.
+    ///
+    /// A fetch never re-includes: logs of a block a removal orphaned are dropped, since a node
+    /// can still serve that block by hash. Logs the sequencer cannot place come back in
+    /// [`Fetched::late`]. That includes a backfill below the retained keys: their keys are
+    /// forgotten, so such a log may be one already released, and only the caller, which keeps
+    /// facts by their key, can tell.
     pub fn on_fetched(
         &mut self,
         provider: &ProviderName,
         subscription: Subscription,
         block_hash: BlockHash,
         logs: Vec<DecodedLog>,
-    ) -> usize {
+    ) -> Fetched {
+        let block_ref = (subscription, block_hash);
         let complete: Vec<GroupId> = self
             .groups
             .keys()
-            .filter(|id| id.subscription == subscription && id.block_hash == block_hash)
+            .filter(|id| (id.subscription, id.block_hash) == block_ref)
             .cloned()
             .collect();
         for id in &complete {
             self.close(id);
         }
-        self.refetching.remove(&(subscription, block_hash));
-        let mut new = 0usize;
+        if let Some(request) = self.refetching.remove(&block_ref) {
+            self.unhold_request(request);
+        }
+        let mut fetched = Fetched::default();
         for log in logs {
             if self.is_orphaned(&log.key) {
                 continue;
@@ -281,17 +360,24 @@ impl Sequencer {
                 subscription,
                 log,
                 delayed: true,
+                observed: 0,
             };
+            if self.is_late(&entry) {
+                fetched.late.push(entry.log);
+                continue;
+            }
             if matches!(self.arrive(entry), Arrival::Released | Arrival::Held) {
-                new = new.saturating_add(1);
+                fetched.new = fetched.new.saturating_add(1);
             }
         }
         self.release_ready();
-        new
+        fetched
     }
 
-    /// Closes the groups open for [`FALLBACK_CLOSE`] or longer and returns them, by block, for
-    /// a refetch. Their logs go out; later blocks wait until each refetch is answered.
+    /// Closes the groups open for [`FALLBACK_CLOSE`] or longer and returns the refetches they
+    /// need, by block, one per subscription and block not already being refetched. An S2 group's
+    /// fills go out; an S3 group's transfers wait for their refetch. Later blocks wait until each
+    /// refetch is answered.
     pub fn close_expired(&mut self) -> Vec<Refetch> {
         let now = self.clock.now();
         let mut due: Vec<(BlockNumber, GroupId)> = self
@@ -308,33 +394,58 @@ impl Sequencer {
                 b.block_hash,
             ))
         });
-        for (block, id) in &due {
-            self.close(id);
-            self.refetching
-                .insert((id.subscription, id.block_hash), *block);
+        let mut refetches = Vec::new();
+        for (block, id) in due {
+            let block_ref = (id.subscription, id.block_hash);
+            if !self.refetching.contains_key(&block_ref) {
+                self.requests = self.requests.saturating_add(1);
+                let refetch = Refetch {
+                    provider: id.provider.clone(),
+                    subscription: id.subscription,
+                    block,
+                    block_hash: id.block_hash,
+                    request: self.requests,
+                };
+                refetches.push(refetch.clone());
+                self.refetching.insert(
+                    block_ref,
+                    Request {
+                        refetch,
+                        held: Vec::new(),
+                    },
+                );
+            }
+            if waits_for_refetch(id.subscription) {
+                self.hold_groups(block_ref);
+            } else {
+                self.close(&id);
+            }
         }
         self.release_ready();
-        due.into_iter()
-            .map(|(block, id)| Refetch {
-                provider: id.provider,
-                subscription: id.subscription,
-                block,
-                block_hash: id.block_hash,
-            })
-            .collect()
+        refetches
     }
 
-    /// Gives up on `refetch`: what its group missed stays missing, and the later blocks it held
-    /// back go out. Returns whether it was outstanding.
+    /// Gives up on `refetch`: what its block's groups missed stays missing, its held transfers
+    /// and the later blocks it held back go out, and a new S3 log of the block found later is
+    /// [`Arrival::Late`]. Returns whether it was outstanding; a stale handle gives up nothing.
     pub fn give_up(&mut self, refetch: &Refetch) -> bool {
-        let outstanding = self
+        let block_ref = (refetch.subscription, refetch.block_hash);
+        if self
             .refetching
-            .remove(&(refetch.subscription, refetch.block_hash))
-            .is_some();
-        if outstanding {
-            self.release_ready();
+            .get(&block_ref)
+            .is_none_or(|request| request.refetch.request != refetch.request)
+        {
+            return false;
         }
-        outstanding
+        let Some(request) = self.refetching.remove(&block_ref) else {
+            return false;
+        };
+        if waits_for_refetch(refetch.subscription) {
+            self.given_up.insert(block_ref, request.refetch.block);
+        }
+        self.unhold_request(request);
+        self.release_ready();
+        true
     }
 
     /// When the next group's fallback timer is due.
@@ -379,6 +490,7 @@ impl Sequencer {
     /// there later is [`Arrival::Late`].
     pub fn prune_through(&mut self, block: BlockNumber) {
         self.forget_below(BlockNumber::new(block.get().saturating_add(1)));
+        self.release_ready();
     }
 
     /// Everything released since the last call, in release order.
@@ -398,7 +510,7 @@ impl Sequencer {
     pub fn lowest_held_block(&self) -> Option<BlockNumber> {
         let grouped = self.groups.values().map(|group| group.block).min();
         let ready = self.ready.keys().next().map(|(block, _, _)| *block);
-        let refetching = self.refetching.values().min().copied();
+        let refetching = self.refetch_floor();
         grouped.into_iter().chain(ready).chain(refetching).min()
     }
 
@@ -419,8 +531,18 @@ impl Sequencer {
         self.tracked.len()
     }
 
-    fn arrive(&mut self, entry: SequencedLog) -> Arrival {
-        if entry.log.block < self.forgotten_below {
+    /// The number of blocks remembered as seen, orphaned or given up; the late floor prunes them
+    /// like keys.
+    #[must_use]
+    pub fn retained_markers(&self) -> usize {
+        self.seen
+            .len()
+            .saturating_add(self.orphaned.len())
+            .saturating_add(self.given_up.len())
+    }
+
+    fn arrive(&mut self, mut entry: SequencedLog) -> Arrival {
+        if self.is_late(&entry) {
             return Arrival::Late;
         }
         if entry.log.removed {
@@ -439,23 +561,54 @@ impl Sequencer {
             None => LogState::Live,
             Some((LogState::Removed, _)) => LogState::Reincluded,
             // S1 legs never wait: a wallet subscription's held copy goes out now as S1.
-            Some((state, Place::Group(_) | Place::Ready(_))) if trades => {
+            Some((state, Place::Group(_) | Place::Ready(_) | Place::Refetching(_))) if trades => {
                 self.unhold(&key);
                 state
             }
             Some(_) => return Arrival::Duplicate,
         };
+        entry.observed = self.observe(key.block_hash, entry.log.block);
         if trades {
             self.release(state, entry);
             self.release_ready();
             return Arrival::Released;
         }
+        let refetching = self
+            .refetching
+            .contains_key(&(entry.subscription, key.block_hash));
         if entry.delayed {
             self.make_ready(state, entry);
+        } else if refetching && waits_for_refetch(entry.subscription) {
+            self.hold_for_refetch(state, entry);
         } else {
             self.join_group(state, entry);
         }
         Arrival::Held
+    }
+
+    /// Whether `entry` is late (see [`Arrival::Late`]). A known key never is, so a removal
+    /// always reaches the log it names.
+    fn is_late(&self, entry: &SequencedLog) -> bool {
+        let key = entry.log.key;
+        if self.tracked.contains_key(&key) {
+            return false;
+        }
+        let given_up = !entry.log.removed
+            && waits_for_refetch(entry.subscription)
+            && self
+                .given_up
+                .contains_key(&(entry.subscription, key.block_hash));
+        entry.log.block < self.forgotten_below || given_up
+    }
+
+    /// The observation stamp of the block `hash`, handing out the next one at its first sight.
+    fn observe(&mut self, hash: BlockHash, block: BlockNumber) -> u64 {
+        if let Some((_, observed)) = self.seen.get(&hash) {
+            return *observed;
+        }
+        self.observed = self.observed.saturating_add(1);
+        self.seen.insert(hash, (block, self.observed));
+        self.observed
     }
 
     fn remove(&mut self, entry: SequencedLog) -> Arrival {
@@ -470,14 +623,24 @@ impl Sequencer {
             Some((_, Place::Settled)) => {
                 self.outbox.push(Release::Removed(entry));
             }
-            Some((_, Place::Group(_) | Place::Ready(_))) => {
+            Some((_, Place::Group(_) | Place::Ready(_) | Place::Refetching(_))) => {
                 // Never released, so nothing to retract.
                 self.unhold(&key);
                 self.index_settled(block, key);
             }
             None => self.index_settled(block, key),
         }
-        self.orphaned.insert(key.block_hash, block);
+        self.mark_removed(key);
+        if self.orphaned.insert(key.block_hash, block).is_none() {
+            // Seen again, the block is newer than any fork observed meanwhile.
+            self.seen.remove(&key.block_hash);
+            self.drop_orphaned(key.block_hash);
+        }
+        self.release_ready();
+        Arrival::Removed
+    }
+
+    fn mark_removed(&mut self, key: LogKey) {
         self.tracked.insert(
             key,
             Tracked {
@@ -485,8 +648,47 @@ impl Sequencer {
                 place: Place::Settled,
             },
         );
-        self.release_ready();
-        Arrival::Removed
+    }
+
+    /// Drops every held log of the orphaned block `hash`, and its refetches: the block is out of
+    /// the chain, so nothing of it is released or waited for. A live log of it re-includes it.
+    fn drop_orphaned(&mut self, hash: BlockHash) {
+        let mut dropped: Vec<SequencedLog> = Vec::new();
+        let groups: Vec<GroupId> = self
+            .groups
+            .keys()
+            .filter(|id| id.block_hash == hash)
+            .cloned()
+            .collect();
+        for id in groups {
+            if let Some(group) = self.groups.remove(&id) {
+                dropped.extend(group.logs);
+            }
+        }
+        let ready: Vec<ReadyKey> = self
+            .ready
+            .keys()
+            .filter(|(_, _, key)| key.block_hash == hash)
+            .copied()
+            .collect();
+        for ready_key in ready {
+            dropped.extend(self.ready.remove(&ready_key));
+        }
+        let requests: Vec<BlockRef> = self
+            .refetching
+            .keys()
+            .filter(|(_, block_hash)| *block_hash == hash)
+            .copied()
+            .collect();
+        for block_ref in requests {
+            if let Some(request) = self.refetching.remove(&block_ref) {
+                dropped.extend(request.held);
+            }
+        }
+        for entry in dropped {
+            self.index_settled(entry.log.block, entry.log.key);
+            self.mark_removed(entry.log.key);
+        }
     }
 
     fn join_group(&mut self, state: LogState, entry: SequencedLog) {
@@ -526,6 +728,56 @@ impl Sequencer {
         self.ready.insert(ready_key, entry);
     }
 
+    /// Holds `entry` with its block's outstanding refetch.
+    fn hold_for_refetch(&mut self, state: LogState, entry: SequencedLog) {
+        let block_ref = (entry.subscription, entry.log.key.block_hash);
+        match self.refetching.get_mut(&block_ref) {
+            Some(request) => {
+                self.tracked.insert(
+                    entry.log.key,
+                    Tracked {
+                        state,
+                        place: Place::Refetching(block_ref),
+                    },
+                );
+                request.held.push(entry);
+            }
+            None => self.make_ready(state, entry),
+        }
+    }
+
+    /// Moves every open group of `block_ref` to its outstanding refetch.
+    fn hold_groups(&mut self, block_ref: BlockRef) {
+        let ids: Vec<GroupId> = self
+            .groups
+            .keys()
+            .filter(|id| (id.subscription, id.block_hash) == block_ref)
+            .cloned()
+            .collect();
+        for id in ids {
+            if let Some(group) = self.groups.remove(&id) {
+                for entry in group.logs {
+                    let state = self.state_of(&entry.log.key);
+                    self.hold_for_refetch(state, entry);
+                }
+            }
+        }
+    }
+
+    /// A finished request's held transfers join the ready logs.
+    fn unhold_request(&mut self, request: Request) {
+        for entry in request.held {
+            let state = self.state_of(&entry.log.key);
+            self.make_ready(state, entry);
+        }
+    }
+
+    fn state_of(&self, key: &LogKey) -> LogState {
+        self.tracked
+            .get(key)
+            .map_or(LogState::Live, |tracked| tracked.state)
+    }
+
     fn release(&mut self, state: LogState, entry: SequencedLog) {
         let key = entry.log.key;
         let block = entry.log.block;
@@ -559,24 +811,29 @@ impl Sequencer {
         self.settled.entry(block).or_default().push(key);
     }
 
-    /// Takes a held log out of its group or the ready set.
-    fn unhold(&mut self, key: &LogKey) {
-        let Some(place) = self.tracked.get(key).map(|tracked| tracked.place.clone()) else {
-            return;
-        };
+    /// Takes a held log out of its group, the ready set or its refetch, and returns it.
+    fn unhold(&mut self, key: &LogKey) -> Option<SequencedLog> {
+        let place = self.tracked.get(key).map(|tracked| tracked.place.clone())?;
         match place {
             Place::Group(id) => {
-                if let Some(group) = self.groups.get_mut(&id) {
-                    group.logs.retain(|entry| entry.log.key != *key);
-                    if group.logs.is_empty() {
-                        self.groups.remove(&id);
-                    }
+                let group = self.groups.get_mut(&id)?;
+                let at = group.logs.iter().position(|entry| entry.log.key == *key)?;
+                let entry = group.logs.remove(at);
+                if group.logs.is_empty() {
+                    self.groups.remove(&id);
                 }
+                Some(entry)
             }
-            Place::Ready(ready_key) => {
-                self.ready.remove(&ready_key);
+            Place::Ready(ready_key) => self.ready.remove(&ready_key),
+            Place::Refetching(block_ref) => {
+                let request = self.refetching.get_mut(&block_ref)?;
+                let at = request
+                    .held
+                    .iter()
+                    .position(|entry| entry.log.key == *key)?;
+                Some(request.held.remove(at))
             }
-            Place::Settled => {}
+            Place::Settled => None,
         }
     }
 
@@ -585,22 +842,35 @@ impl Sequencer {
             return;
         };
         for entry in group.logs {
-            let state = self
-                .tracked
-                .get(&entry.log.key)
-                .map_or(LogState::Live, |tracked| tracked.state);
+            let state = self.state_of(&entry.log.key);
             self.make_ready(state, entry);
         }
     }
 
+    fn refetch_floor(&self) -> Option<BlockNumber> {
+        self.refetching
+            .values()
+            .map(|request| request.refetch.block)
+            .min()
+    }
+
     /// Releases closed logs in block order while no group of their block or an earlier one is
     /// open and no refetch of an earlier block is outstanding, skipping (and then blocking)
-    /// wallet-token pairs that an earlier held log or a paused wallet holds back.
+    /// wallet-token pairs that an earlier held log, a refetch's held transfer or a paused wallet
+    /// holds back.
     fn release_ready(&mut self) {
         let open_floor = self.groups.values().map(|group| group.block).min();
         // A refetch may still bring logs of its own block, which may follow that block's released
-        // logs but no later block's.
-        let refetch_floor = self.refetching.values().min().copied();
+        // logs but no later block's; its held transfers hold back their pairs in its block.
+        let refetch_floor = self.refetch_floor();
+        let mut floor_pairs: Option<Vec<(Wallet, TokenId)>> = refetch_floor.map(|floor| {
+            self.refetching
+                .values()
+                .filter(|request| request.refetch.block == floor)
+                .flat_map(|request| &request.held)
+                .flat_map(|entry| self.pairs(&entry.log.event))
+                .collect()
+        });
         let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
         let mut going: Vec<ReadyKey> = Vec::new();
         for (ready_key, entry) in &self.ready {
@@ -609,6 +879,9 @@ impl Sequencer {
                 || refetch_floor.is_some_and(|floor| block > floor)
             {
                 break;
+            }
+            if refetch_floor == Some(block) {
+                blocked.extend(floor_pairs.take().into_iter().flatten());
             }
             let pairs = self.pairs(&entry.log.event);
             let held = pairs
@@ -622,23 +895,24 @@ impl Sequencer {
         }
         for ready_key in going {
             if let Some(entry) = self.ready.remove(&ready_key) {
-                let state = self
-                    .tracked
-                    .get(&entry.log.key)
-                    .map_or(LogState::Live, |tracked| tracked.state);
+                let state = self.state_of(&entry.log.key);
                 self.release(state, entry);
             }
         }
     }
 
-    /// Forgets released and removed logs below `block` (held logs stay), and makes a log arriving
-    /// there late. Never moves back.
+    /// Raises the late floor to `block` (it never moves back): forgets released and removed logs
+    /// below it, and discards the held logs and refetches it passes, reporting them, since they
+    /// can no longer go out in order.
     fn forget_below(&mut self, block: BlockNumber) {
         if block <= self.forgotten_below {
             return;
         }
         self.forgotten_below = block;
         self.orphaned.retain(|_, orphan| *orphan >= block);
+        self.given_up.retain(|_, given_up| *given_up >= block);
+        self.seen.retain(|_, (seen, _)| *seen >= block);
+        self.discard_below(block);
         let kept = self.settled.split_off(&block);
         let old = std::mem::replace(&mut self.settled, kept);
         for key in old.into_values().flatten() {
@@ -650,6 +924,61 @@ impl Sequencer {
                 self.tracked.remove(&key);
             }
         }
+    }
+
+    fn discard_below(&mut self, block: BlockNumber) {
+        let mut discarded: Vec<SequencedLog> = Vec::new();
+        let groups: Vec<GroupId> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| group.block < block)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in groups {
+            if let Some(group) = self.groups.remove(&id) {
+                discarded.extend(group.logs);
+            }
+        }
+        let ready: Vec<ReadyKey> = self
+            .ready
+            .keys()
+            .take_while(|(ready_block, _, _)| *ready_block < block)
+            .copied()
+            .collect();
+        for ready_key in ready {
+            discarded.extend(self.ready.remove(&ready_key));
+        }
+        let requests: Vec<BlockRef> = self
+            .refetching
+            .iter()
+            .filter(|(_, request)| request.refetch.block < block)
+            .map(|(block_ref, _)| *block_ref)
+            .collect();
+        let mut gave_up: Vec<Refetch> = Vec::new();
+        for block_ref in requests {
+            if let Some(request) = self.refetching.remove(&block_ref) {
+                discarded.extend(request.held);
+                gave_up.push(request.refetch);
+            }
+        }
+        let mut lapsed: BTreeSet<HeldPair> = BTreeSet::new();
+        for entry in discarded {
+            self.tracked.remove(&entry.log.key);
+            lapsed.extend(
+                self.pairs(&entry.log.event)
+                    .into_iter()
+                    .map(|(wallet, token)| HeldPair {
+                        block: entry.log.block,
+                        wallet,
+                        token,
+                    }),
+            );
+        }
+        gave_up.sort_by(|a, b| {
+            (a.block, a.subscription, a.block_hash).cmp(&(b.block, b.subscription, b.block_hash))
+        });
+        self.outbox.extend(lapsed.into_iter().map(Release::Lapsed));
+        self.outbox.extend(gave_up.into_iter().map(Release::GaveUp));
     }
 
     /// The (wallet, token) pairs a log moves, which S2/S3 release keeps in block order; the
@@ -667,4 +996,10 @@ impl Sequencer {
             ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => Vec::new(),
         }
     }
+}
+
+/// Whether a timed-out group of `subscription` waits for its refetch: S3 transfers do, since a
+/// position delta must come out in order; S2 fills go out and the refetch revises their legs.
+fn waits_for_refetch(subscription: Subscription) -> bool {
+    subscription.stream == Stream::WalletTransfers
 }

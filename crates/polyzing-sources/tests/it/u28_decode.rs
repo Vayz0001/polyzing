@@ -164,7 +164,8 @@ fn legs_of(logs: Vec<DecodedLog>) -> Vec<LegUpdate> {
     let provider = ProviderName::new("publicnode").unwrap();
     let released: Vec<Release> = logs
         .into_iter()
-        .map(|log| {
+        .zip(1u64..)
+        .map(|(log, observed)| {
             Release::Log(SequencedLog {
                 provider: provider.clone(),
                 subscription: Subscription {
@@ -173,6 +174,7 @@ fn legs_of(logs: Vec<DecodedLog>) -> Vec<LegUpdate> {
                 },
                 log,
                 delayed: false,
+                observed,
             })
         })
         .collect();

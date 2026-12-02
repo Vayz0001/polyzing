@@ -7,8 +7,9 @@
 //! sums; a removed fill leaves the leg, and a leg left with no fill is retracted.
 //!
 //! A reorg can deliver the replacement fork's copy of a fill (another block hash, so another
-//! log) before the old fork's removal. The leg is built from the fills of the fork seen most
-//! recently; the other forks' fills wait aside until a removal or a re-inclusion decides them,
+//! log) before the old fork's removal. The leg is built from the fills of the fork the sequencer
+//! observed last, by when it first saw each fork's fills, not by release order (which sorts by
+//! log index); the other forks' fills wait aside until a removal or a re-inclusion decides them,
 //! so the two copies are never summed.
 
 use std::collections::{BTreeMap, HashMap};
@@ -119,8 +120,6 @@ pub struct LegAggregator {
     fills: HashMap<LogKey, LegId>,
     newest: Option<BlockNumber>,
     windowed_at: Option<BlockNumber>,
-    /// Counts added fills, so a leg knows which of its forks it saw last.
-    added: u64,
 }
 
 #[derive(Debug)]
@@ -128,10 +127,20 @@ struct LegEntry {
     /// The newest block of any of its fills, for pruning.
     block: BlockNumber,
     fills: BTreeMap<LogKey, Part>,
-    /// The block hash the leg is built from; `None` once no fill is left.
-    fork: Option<BlockHash>,
+    /// Each fork with fills, and when the sequencer first observed its block.
+    forks: Vec<(BlockHash, u64)>,
     revision: Option<u16>,
     live: bool,
+}
+
+impl LegEntry {
+    /// The fork the leg is built from: the one observed last; `None` once no fill is left.
+    fn fork(&self) -> Option<BlockHash> {
+        self.forks
+            .iter()
+            .max_by_key(|(_, observed)| *observed)
+            .map(|(hash, _)| *hash)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,8 +149,6 @@ struct Part {
     exchange: Wallet,
     protocol: ProtocolVersion,
     amounts: FillAmounts,
-    /// When it was added, by [`LegAggregator::added`].
-    added: u64,
 }
 
 /// The batch's earliest release of one leg, for output order and attribution.
@@ -167,6 +174,7 @@ impl LegAggregator {
             let (entry, removed) = match release {
                 Release::Log(entry) => (entry, false),
                 Release::Removed(entry) => (entry, true),
+                Release::Lapsed(_) | Release::GaveUp(_) => continue,
             };
             let ChainEvent::Fill(fill) = &entry.log.event else {
                 continue;
@@ -202,6 +210,7 @@ impl LegAggregator {
         self.legs.len()
     }
 
+    /// Adds a fill; whether the leg as built changed, which a fill of a fork set aside does not.
     fn add_fill(&mut self, id: LegId, entry: &SequencedLog, fill: &Fill) -> bool {
         let key = entry.log.key;
         if self.fills.contains_key(&key) {
@@ -209,16 +218,14 @@ impl LegAggregator {
         }
         let block = entry.log.block;
         self.fills.insert(key, id);
-        self.added = self.added.saturating_add(1);
         let leg = self.legs.entry(id).or_insert_with(|| LegEntry {
             block,
             fills: BTreeMap::new(),
-            fork: None,
+            forks: Vec::new(),
             revision: None,
             live: false,
         });
         leg.block = leg.block.max(block);
-        leg.fork = Some(key.block_hash);
         leg.fills.insert(
             key,
             Part {
@@ -226,11 +233,14 @@ impl LegAggregator {
                 exchange: fill.exchange,
                 protocol: fill.protocol,
                 amounts: fill.amounts,
-                added: self.added,
             },
         );
+        if !leg.forks.iter().any(|(hash, _)| *hash == key.block_hash) {
+            leg.forks.push((key.block_hash, entry.observed));
+        }
         self.newest = self.newest.max(Some(block));
-        true
+        // A fill changes the leg only when its fork is the one the leg is built from.
+        leg.fork() == Some(key.block_hash)
     }
 
     /// Removes a fill; whether the leg as built changed, which a fill of a fork set aside does not.
@@ -241,7 +251,8 @@ impl LegAggregator {
         let Some(leg) = self.legs.get_mut(&id) else {
             return false;
         };
-        if leg.fills.remove(key).is_none() || leg.fork != Some(key.block_hash) {
+        let built_from = leg.fork();
+        if leg.fills.remove(key).is_none() {
             return false;
         }
         if !leg
@@ -249,18 +260,14 @@ impl LegAggregator {
             .keys()
             .any(|kept| kept.block_hash == key.block_hash)
         {
-            leg.fork = leg
-                .fills
-                .iter()
-                .max_by_key(|(_, part)| part.added)
-                .map(|(kept, _)| kept.block_hash);
+            leg.forks.retain(|(hash, _)| *hash != key.block_hash);
         }
-        true
+        built_from == Some(key.block_hash)
     }
 
     fn update(&mut self, id: LegId, touch: Touch) -> Option<LegUpdate> {
         let entry = self.legs.get_mut(&id)?;
-        let Some(fork) = entry.fork else {
+        let Some(fork) = entry.fork() else {
             if !entry.live {
                 return None;
             }

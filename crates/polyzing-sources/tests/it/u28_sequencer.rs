@@ -16,8 +16,8 @@ use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::{ChainEvent, DecodedLog, Fill, Transfer, TransferItem};
 use polyzing_sources::chain::legs::{LegAggregator, LegError, LegId, LegUpdate};
 use polyzing_sources::chain::sequencer::{
-    Arrival, FALLBACK_CLOSE, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, Sequencer,
-    Stream, Subscription,
+    Arrival, FALLBACK_CLOSE, Fetched, HeldPair, LogKey, LogState, RETAINED_BLOCKS, Refetch,
+    Release, Sequencer, Stream, Subscription,
 };
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::prng::XorShift64;
@@ -178,7 +178,7 @@ fn released_keys(releases: &[Release]) -> Vec<(u64, u32)> {
         .iter()
         .map(|release| match release {
             Release::Log(entry) => Some((entry.log.block.get(), entry.log.key.log_index)),
-            Release::Removed(_) => None,
+            _ => None,
         })
         .collect::<Option<Vec<_>>>()
         .expect("only logs, no removals")
@@ -304,6 +304,7 @@ fn a_dead_providers_group_closes_after_one_second_and_a_refetch_revises_it() {
             subscription: S2,
             block: BlockNumber::new(N),
             block_hash: hash(N, 0),
+            request: 1,
         }]
     );
     assert_eq!(sequencer.oldest_open_group(), None);
@@ -318,7 +319,10 @@ fn a_dead_providers_group_closes_after_one_second_and_a_refetch_revises_it() {
         maker_fill(at(N, 2, 4), wallet(2), token(2), 500_000, 1_000_000),
         maker_fill(at(N, 3, 9), wallet(3), token(3), 900_000, 1_000_000),
     ];
-    assert_eq!(sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched), 2);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched).new,
+        2
+    );
     let updates = legs.apply(&sequencer.drain());
     assert_eq!(updates.len(), 2);
     let mut updates = updates
@@ -352,6 +356,14 @@ async fn the_fallback_timer_runs_on_the_clock() {
     clock.advance(Duration::from_millis(1));
     waiting.await.unwrap();
     assert_eq!(sequencer.close_expired().len(), 1);
+    // An S3 transfer waits for its block's refetch.
+    assert!(sequencer.drain().is_empty());
+    assert_eq!(
+        sequencer
+            .on_fetched(&beta(), S3, hash(N, 0), Vec::new())
+            .new,
+        0
+    );
     assert_eq!(released_keys(&sequencer.drain()), [(N, 3)]);
 }
 
@@ -409,12 +421,13 @@ fn a_paused_wallet_holds_its_logs_until_its_backfill_ends() {
     );
     sequencer.on_head(&alpha(), BlockNumber::new(N + 2));
     // The backfill finds an older transfer of the same pair.
-    sequencer.on_fetched(
+    let fetched = sequencer.on_fetched(
         &beta(),
         S3,
         hash(N - 1, 0),
         vec![transfer(at(N - 1, 4, 8), wallet(9), wallet(1), token(1))],
     );
+    assert_eq!(fetched.new, 1);
     assert_eq!(released_keys(&sequencer.drain()), [(N, 3)]);
     assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N - 1)));
     assert!(sequencer.resume_wallet(wallet(1)));
@@ -638,8 +651,11 @@ fn finality_prunes_keys_and_later_logs_there_are_late() {
     let below = taker_fill(at(N + 4, 4, 1), wallet(1), token(1), 1, 2);
     assert_eq!(sequencer.on_log(&alpha(), S1, below.clone()), Arrival::Late);
     assert_eq!(
-        sequencer.on_fetched(&alpha(), S1, below.key.block_hash, vec![below]),
-        0
+        sequencer.on_fetched(&alpha(), S1, below.key.block_hash, vec![below.clone()]),
+        Fetched {
+            new: 0,
+            late: vec![below]
+        }
     );
     let kept = taker_fill(at(N + 5, 5, 1), wallet(1), token(1), 1, 2);
     assert_eq!(sequencer.on_log(&alpha(), S1, kept), Arrival::Duplicate);
@@ -649,7 +665,9 @@ fn finality_prunes_keys_and_later_logs_there_are_late() {
     // A backfilled S1 log is released at once, marked delayed.
     let backfilled = taker_fill(at(N + 20, 20, 1), wallet(1), token(1), 1, 2);
     assert_eq!(
-        sequencer.on_fetched(&beta(), S1, hash(N + 20, 0), vec![backfilled]),
+        sequencer
+            .on_fetched(&beta(), S1, hash(N + 20, 0), vec![backfilled])
+            .new,
         1
     );
     let released = sequencer.drain();
@@ -809,8 +827,11 @@ fn a_log_replayed_after_its_key_is_forgotten_is_late() {
     assert_eq!(sequencer.on_log(&beta(), S1, fill), Arrival::Late);
     assert_eq!(sequencer.on_log(&beta(), S3, moved.clone()), Arrival::Late);
     assert_eq!(
-        sequencer.on_fetched(&beta(), S3, moved.key.block_hash, vec![moved]),
-        0
+        sequencer.on_fetched(&beta(), S3, moved.key.block_hash, vec![moved.clone()]),
+        Fetched {
+            new: 0,
+            late: vec![moved]
+        }
     );
     sequencer.on_head(&beta(), BlockNumber::new(N + RETAINED_BLOCKS + 1));
     assert!(sequencer.drain().is_empty());
@@ -839,16 +860,22 @@ fn an_outstanding_refetch_holds_later_blocks_until_it_answers() {
     assert!(sequencer.drain().is_empty());
     clock.advance(FALLBACK_CLOSE);
     assert_eq!(sequencer.close_expired().len(), 1);
-    // The held part of block N goes out; N + 1 waits for the refetch.
-    assert_eq!(released_keys(&sequencer.drain()), [(N, 2)]);
+    // The held part of block N waits for the refetch, and N + 1 behind it.
+    assert!(sequencer.drain().is_empty());
     assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N)));
 
     let fetched = vec![
         transfer(at(N, 1, 2), wallet(9), wallet(1), token(1)),
         transfer(at(N, 2, 5), wallet(1), wallet(8), token(1)),
     ];
-    assert_eq!(sequencer.on_fetched(&beta(), S3, hash(N, 0), fetched), 1);
-    assert_eq!(released_keys(&sequencer.drain()), [(N, 5), (N + 1, 1)]);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S3, hash(N, 0), fetched).new,
+        1
+    );
+    assert_eq!(
+        released_keys(&sequencer.drain()),
+        [(N, 2), (N, 5), (N + 1, 1)]
+    );
     assert_eq!(sequencer.lowest_held_block(), None);
 }
 
@@ -877,7 +904,10 @@ fn a_refetch_never_revives_an_orphaned_block() {
         seen.clone(),
         maker_fill(at(N, 1, 5), wallet(1), token(1), 100_000, 1_000_000),
     ];
-    assert_eq!(sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched), 0);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched),
+        Fetched::default()
+    );
     assert!(sequencer.drain().is_empty());
     assert_eq!(sequencer.state(&seen.key), Some(LogState::Removed));
     assert_eq!(sequencer.lowest_held_block(), None);
@@ -890,7 +920,9 @@ fn a_refetch_never_revives_an_orphaned_block() {
     // Once a live log shows the block again, a fetch of it is taken.
     let missed = maker_fill(at(N, 1, 8), wallet(1), token(1), 100_000, 1_000_000);
     assert_eq!(
-        sequencer.on_fetched(&beta(), S2, hash(N, 0), vec![missed]),
+        sequencer
+            .on_fetched(&beta(), S2, hash(N, 0), vec![missed])
+            .new,
         1
     );
     assert_eq!(released_keys(&sequencer.drain()), [(N, 8)]);
@@ -957,14 +989,17 @@ fn a_block_hash_refetch_closes_a_group_still_open() {
         maker_fill(at(N, 1, 3), wallet(1), token(1), 1, 2),
         maker_fill(at(N, 1, 6), wallet(1), token(1), 1, 2),
     ];
-    assert_eq!(sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched), 1);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S2, hash(N, 0), fetched).new,
+        1
+    );
     let released = sequencer.drain();
     assert_eq!(released_keys(&released), [(N, 3), (N, 6)]);
     let delayed: Vec<bool> = released
         .iter()
         .filter_map(|release| match release {
             Release::Log(entry) => Some(entry.delayed),
-            Release::Removed(_) => None,
+            _ => None,
         })
         .collect();
     assert_eq!(delayed, [false, true]);
@@ -990,7 +1025,7 @@ fn giving_up_on_a_refetch_releases_later_blocks() {
     clock.advance(FALLBACK_CLOSE);
     let refetches = sequencer.close_expired();
     assert_eq!(refetches.len(), 1);
-    assert_eq!(released_keys(&sequencer.drain()), [(N, 2)]);
+    assert!(sequencer.drain().is_empty());
     let elsewhere = Refetch {
         block_hash: hash(N, 7),
         ..refetches[0].clone()
@@ -999,7 +1034,7 @@ fn giving_up_on_a_refetch_releases_later_blocks() {
     assert!(sequencer.drain().is_empty());
     assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N)));
     assert!(sequencer.give_up(&refetches[0]));
-    assert_eq!(released_keys(&sequencer.drain()), [(N + 1, 1)]);
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 2), (N + 1, 1)]);
     assert_eq!(sequencer.lowest_held_block(), None);
     assert!(!sequencer.give_up(&refetches[0]));
 }
@@ -1027,5 +1062,481 @@ fn a_leg_falls_back_to_the_fork_seen_most_recently() {
     assert_eq!(
         (revision, leg.fills, leg.block_hash),
         (3, 1, Some(hash(N, 7)))
+    );
+}
+
+/// A backfill reaching below the retained keys gets its logs back as late, since they may have been
+/// released before; above the floor they go out as usual.
+#[test]
+fn a_backfill_below_the_window_comes_back_late() {
+    let (_clock, mut sequencer) = sequencer();
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 500));
+    let old = maker_fill(at(N + 50, 1, 3), wallet(1), token(1), 1, 2);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S2, hash(N + 50, 0), vec![old.clone()]),
+        Fetched {
+            new: 0,
+            late: vec![old]
+        }
+    );
+    assert!(sequencer.drain().is_empty());
+    let kept = maker_fill(at(N + 150, 2, 3), wallet(1), token(1), 1, 2);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S2, hash(N + 150, 0), vec![kept]),
+        Fetched {
+            new: 1,
+            late: Vec::new()
+        }
+    );
+    assert_eq!(released_keys(&sequencer.drain()), [(N + 150, 3)]);
+}
+
+/// A removal orphans its block: the block's other held logs are dropped, not released when a
+/// fetch of the block closes their group.
+#[test]
+fn a_removal_drops_the_held_logs_of_its_block() {
+    let (_clock, mut sequencer) = sequencer();
+    let x = transfer(at(N, 1, 2), wallet(9), wallet(1), token(1));
+    let y = transfer(at(N, 2, 5), wallet(9), wallet(2), token(2));
+    let later = transfer(at(N + 1, 3, 1), wallet(9), wallet(3), token(3));
+    sequencer.on_log(&alpha(), S3, x.clone());
+    sequencer.on_log(&alpha(), S3, y.clone());
+    sequencer.on_log(&alpha(), S3, later);
+    assert_eq!(
+        sequencer.on_log(&alpha(), S3, removed(x.clone())),
+        Arrival::Removed
+    );
+    assert_eq!(sequencer.state(&y.key), Some(LogState::Removed));
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S3, hash(N, 0), vec![x, y.clone()]),
+        Fetched::default()
+    );
+    assert!(sequencer.drain().is_empty());
+    assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N + 1)));
+    // Y's own removal changes nothing more.
+    assert_eq!(
+        sequencer.on_log(&alpha(), S3, removed(y)),
+        Arrival::Duplicate
+    );
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 2));
+    assert_eq!(released_keys(&sequencer.drain()), [(N + 1, 1)]);
+}
+
+/// A removed key stays removed under a fetch even after a live log of its block clears the
+/// block's orphan mark.
+#[test]
+fn a_fetch_never_reincludes_a_removed_key() {
+    let (_clock, mut sequencer) = sequencer();
+    let x = transfer(at(N, 1, 2), wallet(9), wallet(1), token(1));
+    let y = transfer(at(N, 2, 5), wallet(9), wallet(2), token(2));
+    sequencer.on_log(&alpha(), S3, removed(x.clone()));
+    assert_eq!(sequencer.on_log(&beta(), S3, y), Arrival::Held);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S3, hash(N, 0), vec![x.clone()]),
+        Fetched::default()
+    );
+    assert_eq!(sequencer.state(&x.key), Some(LogState::Removed));
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 5)]);
+}
+
+/// Two providers' groups of one block expire, and one refetch stands for both: a failed attempt
+/// is only retried, a stale handle gives up nothing, and the answer puts the block's transfers
+/// before the next block's.
+#[test]
+fn one_refetch_per_block_however_many_providers_held_it() {
+    let (clock, mut sequencer) = sequencer();
+    let gamma = ProviderName::new("gamma").unwrap();
+    let first = transfer(at(N, 1, 2), wallet(9), wallet(1), token(1));
+    let second = transfer(at(N, 2, 5), wallet(8), wallet(1), token(1));
+    sequencer.on_log(&alpha(), S3, first.clone());
+    sequencer.on_log(&beta(), S3, second.clone());
+    sequencer.on_log(
+        &gamma,
+        S3,
+        transfer(at(N + 1, 3, 1), wallet(1), wallet(9), token(1)),
+    );
+    sequencer.on_head(&gamma, BlockNumber::new(N + 2));
+    clock.advance(FALLBACK_CLOSE);
+    let refetches = sequencer.close_expired();
+    assert_eq!(refetches.len(), 1);
+    assert_eq!(refetches[0].provider, alpha());
+    assert!(sequencer.drain().is_empty());
+
+    // The first attempt fails and the chain task tries again; nothing reaches the sequencer.
+    let stale = Refetch {
+        request: refetches[0].request + 1,
+        ..refetches[0].clone()
+    };
+    assert!(!sequencer.give_up(&stale));
+    assert!(sequencer.drain().is_empty());
+    assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N)));
+
+    let missed = transfer(at(N, 4, 3), wallet(7), wallet(1), token(1));
+    assert_eq!(
+        sequencer
+            .on_fetched(&beta(), S3, hash(N, 0), vec![first, missed, second])
+            .new,
+        1
+    );
+    assert_eq!(
+        released_keys(&sequencer.drain()),
+        [(N, 2), (N, 3), (N, 5), (N + 1, 1)]
+    );
+    assert!(!sequencer.give_up(&refetches[0]));
+}
+
+/// A handle of an answered refetch gives up nothing of a later refetch of the same block.
+#[test]
+fn a_stale_refetch_handle_gives_up_nothing() {
+    let (clock, mut sequencer) = sequencer();
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 3), wallet(1), token(1), 1, 2),
+    );
+    clock.advance(FALLBACK_CLOSE);
+    let old = sequencer.close_expired();
+    assert_eq!(
+        sequencer
+            .on_fetched(&beta(), S2, hash(N, 0), Vec::new())
+            .new,
+        0
+    );
+    // A lagging provider brings another fill of the block, and its group times out too.
+    sequencer.on_log(
+        &gamma(),
+        S2,
+        maker_fill(at(N, 2, 7), wallet(2), token(2), 1, 2),
+    );
+    clock.advance(FALLBACK_CLOSE);
+    let new = sequencer.close_expired();
+    assert_eq!((old.len(), new.len()), (1, 1));
+    assert_ne!(old[0].request, new[0].request);
+    assert!(!sequencer.give_up(&old[0]));
+    assert_eq!(sequencer.lowest_held_block(), Some(BlockNumber::new(N)));
+    assert!(sequencer.give_up(&new[0]));
+    assert_eq!(sequencer.lowest_held_block(), None);
+}
+
+fn gamma() -> ProviderName {
+    ProviderName::new("gamma").unwrap()
+}
+
+/// A held log the late floor passes is discarded and reported by wallet, token and block, never
+/// released; its removal is late, and its wallet's resume releases nothing.
+#[test]
+fn held_logs_the_late_floor_passes_are_discarded_and_reported() {
+    let (_clock, mut sequencer) = sequencer();
+    let moved = transfer(at(N, 1, 2), wallet(9), wallet(1), token(1));
+    let pulled = transfer(at(N + 1, 2, 4), wallet(1), wallet(9), token(2));
+    sequencer.pause_wallet(wallet(1));
+    sequencer.on_log(&alpha(), S3, moved.clone());
+    sequencer.on_log(&alpha(), S3, pulled.clone());
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 2));
+    assert!(sequencer.drain().is_empty());
+    // A removal clears a held log whatever holds it.
+    assert_eq!(
+        sequencer.on_log(&alpha(), S3, removed(pulled.clone())),
+        Arrival::Removed
+    );
+    assert_eq!(sequencer.state(&pulled.key), Some(LogState::Removed));
+
+    sequencer.on_head(&alpha(), BlockNumber::new(N + RETAINED_BLOCKS + 1));
+    let block = BlockNumber::new(N);
+    assert_eq!(
+        sequencer.drain(),
+        [
+            Release::Lapsed(HeldPair {
+                block,
+                wallet: wallet(1),
+                token: token(1)
+            }),
+            Release::Lapsed(HeldPair {
+                block,
+                wallet: wallet(9),
+                token: token(1)
+            }),
+        ]
+    );
+    assert_eq!(sequencer.state(&moved.key), None);
+    assert_eq!(sequencer.lowest_held_block(), None);
+    assert_eq!(
+        sequencer.on_log(&alpha(), S3, removed(moved)),
+        Arrival::Late
+    );
+    assert!(sequencer.resume_wallet(wallet(1)));
+    assert!(sequencer.drain().is_empty());
+}
+
+/// An outstanding refetch the late floor passes is given up and reported, with its held
+/// transfers; its handle then gives up nothing.
+#[test]
+fn a_refetch_the_late_floor_passes_is_given_up_and_reported() {
+    let (clock, mut sequencer) = sequencer();
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 1, 2), wallet(9), wallet(1), token(1)),
+    );
+    clock.advance(FALLBACK_CLOSE);
+    let refetches = sequencer.close_expired();
+    assert_eq!(refetches.len(), 1);
+    sequencer.on_head(&beta(), BlockNumber::new(N + RETAINED_BLOCKS + 1));
+    let block = BlockNumber::new(N);
+    assert_eq!(
+        sequencer.drain(),
+        [
+            Release::Lapsed(HeldPair {
+                block,
+                wallet: wallet(1),
+                token: token(1)
+            }),
+            Release::Lapsed(HeldPair {
+                block,
+                wallet: wallet(9),
+                token: token(1)
+            }),
+            Release::GaveUp(refetches[0].clone()),
+        ]
+    );
+    assert_eq!(sequencer.lowest_held_block(), None);
+    assert!(!sequencer.give_up(&refetches[0]));
+}
+
+/// The fork a leg follows is the one observed last, also when its fill has the lower log index
+/// and so is released first, and whatever the order of one batch.
+#[test]
+fn the_fork_observed_last_wins_whatever_its_index() {
+    let (_clock, mut sequencer) = sequencer();
+    let old = maker_fill(at(N, 1, 9), wallet(1), token(1), 400_000, 1_000_000);
+    let new_fork = At {
+        block: N,
+        fork: 7,
+        tx: 1,
+        index: 3,
+    };
+    let new = maker_fill(new_fork, wallet(1), token(1), 400_000, 1_000_000);
+    sequencer.on_log(&alpha(), S2, old);
+    sequencer.on_log(&beta(), S2, new);
+    // Another old-fork fill seen after the new fork does not make the old fork newer.
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 2), wallet(1), token(1), 400_000, 1_000_000),
+    );
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    sequencer.on_head(&beta(), BlockNumber::new(N + 1));
+    let released = sequencer.drain();
+    assert_eq!(released_keys(&released), [(N, 2), (N, 3), (N, 9)]);
+    let (leg, revision, _) = only_leg(LegAggregator::new().apply(&released));
+    assert_eq!(
+        (revision, leg.fills, leg.block_hash),
+        (0, 1, Some(hash(N, 7)))
+    );
+    let mut reversed = released;
+    reversed.reverse();
+    let (again, _, _) = only_leg(LegAggregator::new().apply(&reversed));
+    assert_eq!(again, leg);
+}
+
+/// An S3 group the fallback closed is not released: its refetch's answer puts the missed
+/// transfer first, and after a give-up the transfer found later is late.
+#[test]
+fn an_expired_s3_group_waits_for_its_refetch_in_either_order() {
+    let held = || transfer(at(N, 1, 8), wallet(9), wallet(1), token(1));
+    let missed = || transfer(at(N, 2, 3), wallet(1), wallet(9), token(1));
+
+    {
+        let (clock, mut sequencer) = sequencer();
+        sequencer.on_log(&alpha(), S3, held());
+        clock.advance(FALLBACK_CLOSE);
+        assert_eq!(sequencer.close_expired().len(), 1);
+        assert!(sequencer.drain().is_empty());
+        // A live log of the block while its refetch is out waits with it.
+        let also = transfer(at(N, 3, 9), wallet(9), wallet(2), token(2));
+        assert_eq!(sequencer.on_log(&alpha(), S3, also), Arrival::Held);
+        assert_eq!(sequencer.next_fallback(), None);
+        assert_eq!(
+            sequencer
+                .on_fetched(&beta(), S3, hash(N, 0), vec![missed(), held()])
+                .new,
+            1
+        );
+        assert_eq!(released_keys(&sequencer.drain()), [(N, 3), (N, 8), (N, 9)]);
+    }
+
+    let (clock, mut sequencer) = sequencer();
+    sequencer.on_log(&alpha(), S3, held());
+    clock.advance(FALLBACK_CLOSE);
+    let refetches = sequencer.close_expired();
+    assert!(sequencer.give_up(&refetches[0]));
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 8)]);
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S3, hash(N, 0), vec![missed(), held()]),
+        Fetched {
+            new: 0,
+            late: vec![missed()]
+        }
+    );
+    assert_eq!(sequencer.on_log(&beta(), S3, missed()), Arrival::Late);
+    assert!(sequencer.drain().is_empty());
+    // A removal still names the block, though its new logs are late.
+    assert_eq!(
+        sequencer.on_log(&beta(), S3, removed(missed())),
+        Arrival::Removed
+    );
+}
+
+/// An S2 group keeps its partial release, and after a give-up a fill found later is still a
+/// revision, not late.
+#[test]
+fn an_s2_block_given_up_still_takes_later_fills() {
+    let (clock, mut sequencer) = sequencer();
+    sequencer.on_log(
+        &alpha(),
+        S2,
+        maker_fill(at(N, 1, 8), wallet(1), token(1), 1, 2),
+    );
+    clock.advance(FALLBACK_CLOSE);
+    let refetches = sequencer.close_expired();
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 8)]);
+    assert!(sequencer.give_up(&refetches[0]));
+    let later = maker_fill(at(N, 1, 3), wallet(1), token(1), 1, 2);
+    assert_eq!(
+        sequencer
+            .on_fetched(&beta(), S2, hash(N, 0), vec![later])
+            .new,
+        1
+    );
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 3)]);
+}
+
+/// Orphan and give-up marks fall away with the keys, by the head window and by finality.
+#[test]
+fn orphan_marks_are_pruned_with_the_keys() {
+    let (clock, mut sequencer) = sequencer();
+    for step in 0..2_000u64 {
+        let block = N + step;
+        let orphan = At {
+            block,
+            fork: 5,
+            tx: 1,
+            index: 1,
+        };
+        sequencer.on_head(&alpha(), BlockNumber::new(block));
+        sequencer.on_log(
+            &alpha(),
+            S3,
+            removed(transfer(orphan, wallet(9), wallet(1), token(1))),
+        );
+        sequencer.on_log(
+            &alpha(),
+            S3,
+            transfer(at(block, 2, 2), wallet(9), wallet(1), token(1)),
+        );
+        clock.advance(FALLBACK_CLOSE);
+        for refetch in sequencer.close_expired() {
+            assert!(sequencer.give_up(&refetch));
+        }
+    }
+    // Per block: the block seen, the orphaned fork and the given-up refetch.
+    let bound = usize::try_from(3 * (RETAINED_BLOCKS + 1)).unwrap();
+    assert!(
+        sequencer.retained_markers() <= bound,
+        "{}",
+        sequencer.retained_markers()
+    );
+    assert!(sequencer.retained_markers() >= bound - 3);
+    sequencer.prune_through(BlockNumber::new(N + 2_000));
+    assert_eq!(sequencer.retained_markers(), 0);
+    assert_eq!(sequencer.retained_keys(), 0);
+}
+
+/// An S3 refetch's held transfers hold back logs of their wallet and token in their block, so a
+/// later index cannot go first; other pairs in the block go out.
+#[test]
+fn a_refetchs_held_transfers_hold_back_their_pairs_in_their_block() {
+    let (clock, mut sequencer) = sequencer();
+    let other_chunk = Subscription {
+        stream: Stream::WalletTransfers,
+        chunk: 1,
+    };
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 1, 3), wallet(9), wallet(1), token(1)),
+    );
+    sequencer.on_log(
+        &beta(),
+        other_chunk,
+        transfer(at(N, 2, 5), wallet(1), wallet(2), token(1)),
+    );
+    sequencer.on_log(
+        &beta(),
+        other_chunk,
+        transfer(at(N, 3, 6), wallet(4), wallet(5), token(2)),
+    );
+    sequencer.on_head(&beta(), BlockNumber::new(N + 1));
+    assert!(sequencer.drain().is_empty());
+    clock.advance(FALLBACK_CLOSE);
+    assert_eq!(sequencer.close_expired().len(), 1);
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 6)]);
+    assert_eq!(
+        sequencer
+            .on_fetched(&beta(), S3, hash(N, 0), Vec::new())
+            .new,
+        0
+    );
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 3), (N, 5)]);
+}
+
+/// A fork's logs are stamped by when their block was first seen, so an old-fork log first seen
+/// after the new fork (a lagging S1 copy of a held fill) does not make the old fork newer.
+#[test]
+fn an_old_forks_lagging_copy_does_not_move_the_leg_back() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let old = taker_fill(at(N, 1, 5), wallet(1), token(1), 400_000, 1_000_000);
+    let new_fork = At {
+        block: N,
+        fork: 7,
+        tx: 1,
+        index: 6,
+    };
+    let new = taker_fill(new_fork, wallet(1), token(1), 400_000, 1_000_000);
+    assert_eq!(sequencer.on_log(&alpha(), S2, old.clone()), Arrival::Held);
+    assert_eq!(sequencer.on_log(&beta(), S1, new), Arrival::Released);
+    let (leg, _, _) = only_leg(legs.apply(&sequencer.drain()));
+    assert_eq!(leg.block_hash, Some(hash(N, 7)));
+    // The old fork's S1 copy releases its held copy, as old as its block.
+    assert_eq!(sequencer.on_log(&alpha(), S1, old), Arrival::Released);
+    assert!(legs.apply(&sequencer.drain()).is_empty());
+}
+
+/// A fork removed and then seen again live is the newest fork.
+#[test]
+fn a_fork_seen_again_after_its_removal_is_the_newest() {
+    let (_clock, mut sequencer) = sequencer();
+    let mut legs = LegAggregator::new();
+    let old = taker_fill(at(N, 1, 5), wallet(1), token(1), 400_000, 1_000_000);
+    let new_fork = At {
+        block: N,
+        fork: 7,
+        tx: 1,
+        index: 6,
+    };
+    let new = taker_fill(new_fork, wallet(1), token(1), 400_000, 1_000_000);
+    sequencer.on_log(&alpha(), S1, old.clone());
+    sequencer.on_log(&beta(), S1, new);
+    let (leg, _, _) = only_leg(legs.apply(&sequencer.drain()));
+    assert_eq!(leg.block_hash, Some(hash(N, 7)));
+    // The chain goes back to the old fork, which is seen again before the new one is removed.
+    sequencer.on_log(&alpha(), S1, removed(old.clone()));
+    assert!(legs.apply(&sequencer.drain()).is_empty());
+    assert_eq!(sequencer.on_log(&alpha(), S1, old), Arrival::Released);
+    let (leg, revision, _) = only_leg(legs.apply(&sequencer.drain()));
+    assert_eq!(
+        (revision, leg.fills, leg.block_hash),
+        (1, 1, Some(hash(N, 0)))
     );
 }
