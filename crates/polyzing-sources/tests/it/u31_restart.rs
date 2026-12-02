@@ -649,3 +649,31 @@ async fn a_fill_retraction_the_store_refused_before_a_crash_is_stored_after_rest
     assert_eq!(rig.stored_fills(followed).await, Vec::new());
     assert_eq!(rig.retractions(&fill.leg()), 1);
 }
+
+#[tokio::test]
+async fn a_replay_that_lacks_one_fill_of_a_recorded_leg_never_replaces_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Two fills of one taker leg: the engine records it with one fill, then with both.
+    let first = Spec::fill(940, wallet(94), None, 7, 2_000_000);
+    let second = Spec::fill(940, wallet(94), None, 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![1, 2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    // The hot provider, asked first, now leaves the second fill out.
+    rig.model().hot_omit_logs.insert((n, 1));
+    rig.start_live().await;
+    rig.until("finality passes the leg", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.book().leg_fills.get(&leg),
+        Some(&vec![1, 2]),
+        "the complete leg is never replaced"
+    );
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(rig.book().finals.contains(&leg));
+    assert_eq!(rig.alerts(&leg), 1);
+}

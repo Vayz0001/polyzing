@@ -34,7 +34,8 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use polyzing_core::clock::{Clock, Sleep, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
-use polyzing_core::event::fact::{ChainId, FactKey};
+use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
+use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
 use polyzing_core::ids::{BlockHash, BlockNumber, EventId, ProtocolVersion, TokenId, Wallet};
 use polyzing_core::money::{Price, Shares, Usdc};
@@ -67,7 +68,7 @@ use crate::chain::finality::{
 };
 use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
-use crate::chain::rpc::{BlockTag, LogFilter};
+use crate::chain::rpc::{BlockTag, LogFilter, RpcError};
 use crate::chain::sequencer::{
     Arrival, Fetched, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, SequencedLog, Sequencer,
     Stream, Subscription,
@@ -300,6 +301,11 @@ enum Done {
     Swept(Result<Option<Swept>, FetchError>),
     Checked(Result<Checked, FetchError>),
     Headers(Result<(ProviderName, Vec<ChainBlock>), FetchError>),
+    CrossChecked(
+        FactKey,
+        Subscription,
+        Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
+    ),
 }
 
 /// What woke the task.
@@ -358,6 +364,20 @@ impl Unsent {
             })
             .collect()
     }
+}
+
+/// A replayed leg whose content differs from what the engine recorded of it at the same block
+/// hash: a provider may have left one of its fills out. It is held, and finality below it,
+/// until the providers were asked for the leg's logs in that block, so an incomplete replay
+/// never replaces the complete leg.
+#[derive(Debug)]
+struct Doubt {
+    block: BlockNumber,
+    hash: BlockHash,
+    /// The newest envelope of the leg, not sent yet, and its stored row.
+    envelope: Envelope,
+    row: Option<StoredFill>,
+    checking: bool,
 }
 
 /// A started filter waiting for its subscriptions' live marks before its backfill.
@@ -485,6 +505,10 @@ struct Chain<S> {
     /// Fill rows, current or retracted, the store has not taken yet. Finality stays below their
     /// blocks until it has; a crash loses them, and the replay or the sweep makes them again.
     fills_owed: Vec<StoredFill>,
+    /// What the engine recorded of the legs first built here since their last batch: the
+    /// block hash and content hash of each.
+    recorded: HashMap<FactKey, (BlockHash, ContentHash)>,
+    doubtful: BTreeMap<FactKey, Doubt>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
@@ -560,6 +584,8 @@ where
             sweep: SweepPhase::Idle { next_at: now },
             unsent: VecDeque::new(),
             fills_owed: Vec::new(),
+            recorded: HashMap::new(),
+            doubtful: BTreeMap::new(),
             final_through: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
@@ -806,6 +832,8 @@ where
         self.pending.clear();
         self.sweep = SweepPhase::Idle { next_at: now };
         self.unsent.clear();
+        self.recorded.clear();
+        self.doubtful.clear();
         self.final_through = None;
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
@@ -1151,6 +1179,9 @@ where
                 }
                 self.headers_read(read).await?;
             }
+            Done::CrossChecked(key, subscription, answers) => {
+                self.cross_checked(key, subscription, answers).await?;
+            }
         }
         Ok(())
     }
@@ -1413,6 +1444,7 @@ where
         self.delete_coverage().await;
         self.send_unsent().await?;
         self.store_fills().await;
+        self.spawn_cross_checks();
         self.spawn_probe();
         self.watchdogs(now);
         if matches!(self.sweep, SweepPhase::Idle { next_at } if now >= next_at) {
@@ -1965,6 +1997,7 @@ where
                     .filter_map(|batch| batch.leg_blocks().first().map(|(block, _)| *block)),
             )
             .chain(self.fills_owed.iter().map(|row| row.block))
+            .chain(self.doubtful.values().map(|doubt| doubt.block))
             .chain(
                 self.coverage
                     .filters()
@@ -2496,10 +2529,13 @@ where
                     } else {
                         Finality::Pending
                     };
-                    if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
-                        fills.extend(fill_row(&leg, revision, occurred_at, FillState::Current));
-                    }
+                    let row = if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
+                        fill_row(&leg, revision, occurred_at, FillState::Current)
+                    } else {
+                        None
+                    };
                     let block = leg.block;
+                    let hash = leg.block_hash;
                     let envelope = Envelope {
                         schema: SchemaVersion::V1,
                         id: EventId::new(now),
@@ -2515,11 +2551,17 @@ where
                         delayed,
                         kind: EventKind::TradeLeg(leg),
                     };
+                    let Some(envelope) = self.doubt(envelope, row.clone(), block, hash) else {
+                        continue;
+                    };
+                    fills.extend(row);
                     self.pending.leg(&envelope, block);
                     envelopes.push(envelope);
                 }
                 LegUpdate::Retracted { id, provider } => {
                     let key = id.fact_key(ChainId::POLYGON);
+                    self.doubtful.remove(&key);
+                    self.recorded.remove(&key);
                     if let Some(envelope) = self.pending.forget_leg(&key)
                         && let EventKind::TradeLeg(leg) = &envelope.kind
                         && self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some()
@@ -2550,6 +2592,129 @@ where
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         Ok(())
+    }
+
+    /// Holds `envelope` while its leg is in doubt, or puts it in doubt when it is the first build
+    /// here of a leg the engine recorded at the same block hash with other content; hands it
+    /// back to be sent otherwise.
+    fn doubt(
+        &mut self,
+        envelope: Envelope,
+        row: Option<StoredFill>,
+        block: BlockNumber,
+        hash: Option<BlockHash>,
+    ) -> Option<Envelope> {
+        if let Some(doubt) = self.doubtful.get_mut(&envelope.fact_key) {
+            doubt.envelope = envelope;
+            doubt.row = row;
+            return None;
+        }
+        let Some((recorded_hash, content)) = self.recorded.remove(&envelope.fact_key) else {
+            return Some(envelope);
+        };
+        let Some(hash) = hash.filter(|hash| *hash == recorded_hash) else {
+            return Some(envelope);
+        };
+        if content_hash(&envelope) == Some(content) {
+            return Some(envelope);
+        }
+        self.doubtful.insert(
+            envelope.fact_key.clone(),
+            Doubt {
+                block,
+                hash,
+                envelope,
+                row,
+                checking: false,
+            },
+        );
+        self.spawn_cross_checks();
+        None
+    }
+
+    /// Asks every provider for the logs in its block of each leg in doubt that no job is
+    /// asking for yet.
+    fn spawn_cross_checks(&mut self) {
+        let due: Vec<(FactKey, BlockNumber, BlockHash)> = self
+            .doubtful
+            .iter()
+            .filter(|(_, doubt)| !doubt.checking)
+            .map(|(key, doubt)| (key.clone(), doubt.block, doubt.hash))
+            .collect();
+        for (key, block, hash) in due {
+            let lacking = Lacking::Seen {
+                key: key.clone(),
+                block,
+                hash,
+                revision: 0,
+            };
+            let Some((subscription, filter)) = self.retry_filter(&lacking) else {
+                continue;
+            };
+            let providers = self.providers.clone();
+            let asked = key.clone();
+            self.jobs.spawn(async move {
+                let mut answers = Vec::with_capacity(providers.len());
+                for provider in &providers {
+                    let logs = provider.get_logs_at(&filter, hash).await;
+                    answers.push((provider.config().name().clone(), logs));
+                }
+                Done::CrossChecked(asked, subscription, answers)
+            });
+            if let Some(doubt) = self.doubtful.get_mut(&key) {
+                doubt.checking = true;
+            }
+        }
+    }
+
+    /// Hands what the providers returned for a leg in doubt to the sequencer, so a fill the
+    /// replay left out joins the leg, then sends the leg's newest envelope. Unless every
+    /// provider, or at least two, answered, the leg stays in doubt for the next tick.
+    async fn cross_checked(
+        &mut self,
+        key: FactKey,
+        subscription: Subscription,
+        answers: Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
+    ) -> Result<(), ChainError> {
+        let Some(doubt) = self.doubtful.get_mut(&key) else {
+            return Ok(());
+        };
+        doubt.checking = false;
+        let (block, hash) = (doubt.block, doubt.hash);
+        let answered = answers.iter().filter(|(_, logs)| logs.is_ok()).count();
+        if answered < self.providers.len().min(2) {
+            warn!(leg = %key, "a replayed leg could not be checked with the providers; it waits");
+            return Ok(());
+        }
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        for (provider, logs) in answers {
+            let Ok(raws) = logs else {
+                continue;
+            };
+            let logs: Vec<(Subscription, DecodedLog)> = raws
+                .iter()
+                .filter_map(|raw| self.decoder.decode(raw).ok())
+                .filter(|log| {
+                    !log.removed
+                        && cursor.is_none_or(|cursor| log.block > cursor)
+                        && self.coverage.covers(log)
+                })
+                .map(|log| (subscription, log))
+                .collect();
+            if !logs.is_empty() {
+                let blocks = FetchedBlocks::from([((block, hash), logs)]);
+                let _late = self.deliver_blocks(&provider, blocks, Fetch::Unchecked);
+            }
+        }
+        // A fill the replay lacked now makes a newer envelope, which replaces the held one.
+        self.release().await?;
+        let Some(doubt) = self.doubtful.remove(&key) else {
+            return Ok(());
+        };
+        self.fills_owed.extend(doubt.row);
+        self.store_fills().await;
+        self.pending.leg(&doubt.envelope, doubt.block);
+        self.send(FactsItem::Fact(Box::new(doubt.envelope))).await
     }
 
     /// Stores the fill rows owed. What fails stays owed, holding finality below it, and is tried
@@ -2612,10 +2777,21 @@ where
         let recorded = self.store.lookup(&keys, now).await?;
         for key in &keys {
             self.bases.remove(key);
+            self.recorded.remove(key);
         }
         for fact in recorded {
             if let Some(block) = first.get(&fact.fact_key) {
                 let base = fact.state.revision.saturating_add(1);
+                if let (
+                    Some(SeenBlock {
+                        hash: Some(hash), ..
+                    }),
+                    false,
+                ) = (fact.state.block, fact.retracted)
+                {
+                    self.recorded
+                        .insert(fact.fact_key.clone(), (hash, fact.state.content_hash));
+                }
                 self.bases.insert(fact.fact_key, (*block, base));
             }
         }
@@ -2770,6 +2946,12 @@ fn retraction(
             reason: RetractReason::Reorg,
         },
     }
+}
+
+/// The content hash the engine keeps of `envelope`: its payload's, without the envelope.
+fn content_hash(envelope: &Envelope) -> Option<ContentHash> {
+    let event = event_v1(envelope).ok()?;
+    Some(ContentHash::of_json(event.get("payload")?))
 }
 
 /// The retraction of the stored row of the leg `key` at `hash`. `record_fills` marks that row

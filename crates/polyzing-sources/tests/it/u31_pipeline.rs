@@ -248,6 +248,8 @@ pub(crate) struct Model {
     pub(crate) hot_limits_headers: bool,
     /// Blocks of the forks with these salts are this many seconds later than the others.
     pub(crate) late_forks: BTreeMap<u64, u64>,
+    /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
+    pub(crate) hot_omit_logs: HashSet<(u64, usize)>,
     /// The blocks from the first number on as the standby still serves them: a stale node.
     stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
@@ -464,8 +466,10 @@ impl Model {
                 continue;
             };
             for (index, spec) in mined.logs.iter().enumerate() {
-                let omitted =
-                    self.omit.contains(&spec.tx) || (hot && self.hot_omit.contains(&spec.tx));
+                let omitted = self.omit.contains(&spec.tx)
+                    || (hot
+                        && (self.hot_omit.contains(&spec.tx)
+                            || self.hot_omit_logs.contains(&(n, index))));
                 if !omitted && matches(filter, spec) {
                     found.push(self.log_json(n, index, spec, false, &hash));
                 }
@@ -542,6 +546,8 @@ pub(crate) struct Book {
     pub(crate) late_arrivals: Vec<(u64, u64)>,
     /// Every log the ledger took, released or late, in the order it took them.
     pub(crate) ledger_trace: Vec<LogKey>,
+    /// The fill counts of the trade legs the engine recorded as new or revised, in order.
+    pub(crate) leg_fills: BTreeMap<FactKey, Vec<u16>>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -631,6 +637,13 @@ impl Engine {
             Some(_) => (Some(SeenChange::Update(state)), false),
         };
         if let Some(change) = change {
+            if let EventKind::TradeLeg(leg) = &envelope.kind {
+                lock(&self.book)
+                    .leg_fills
+                    .entry(key.clone())
+                    .or_default()
+                    .push(leg.fills);
+            }
             self.seen(key, change, now).await;
         }
         let mut book = lock(&self.book);
