@@ -2656,13 +2656,16 @@ components:
             type: string
         include_event:
           type: boolean
+    DestinationWebhookBody:
+      type: string
+      enum: [canonical, text, slack, ntfy]
     DestinationBody:
       type: object
       description: |-
-        A new destination (U21c). `config` is the kind's: a webhook takes `{"url": ...}` and
-        makes its signing secret. A kind this process does not build answers 501 naming the unit
-        that builds it. Webhooks are Machine-class until their Human body presets (U49), and
-        Discord webhooks are always Human-class; another class is a 422 at `/class`.
+        A new destination. A webhook config takes `url` and an optional `body` (`canonical`,
+        `text`, `slack` or `ntfy`) and makes its signing secret. A kind this process does not
+        build answers 501 naming the unit that builds it. Canonical webhooks are Machine-class;
+        Discord webhooks are Human-class. An incompatible class is a 422 at `/class`.
         A `quiet_schedule` must be one of the tenant's schedules. A member other than `kind`,
         `name` and `config` that is `null` takes its default. Unknown fields are rejected.
       additionalProperties: false
@@ -2678,7 +2681,7 @@ components:
         class:
           type: [string, 'null']
           enum: [human, machine, null]
-          description: Defaults to the kind's class (Machine for webhooks, Human for Discord).
+          description: Defaults to Machine for canonical webhooks and Human for other webhook bodies and Discord.
         auto_route:
           type: [boolean, 'null']
           default: false
@@ -2686,6 +2689,9 @@ components:
         config:
           type: object
           description: The kind's config; problems come back under `/config`.
+          properties:
+            body:
+              $ref: '#/components/schemas/DestinationWebhookBody'
         mentions:
           oneOf:
             - $ref: '#/components/schemas/DestinationMentions'
@@ -2752,13 +2758,17 @@ components:
           type: [string, 'null']
         config:
           type: [object, 'null']
+          description: Public kind config. An omitted webhook `body` means canonical.
+          properties:
+            body:
+              $ref: '#/components/schemas/DestinationWebhookBody'
         config_error:
           type: [string, 'null']
           enum: [kind_unavailable, unreadable, null]
         config_generation:
           type: integer
           minimum: 1
-          description: Bumped when the target (URL or channel) changes; queued rows are then skipped.
+          description: Bumped when the URL, channel or webhook body preset changes; queued rows are then skipped.
         mentions:
           type: object
           required: [roles, users]
@@ -2805,9 +2815,10 @@ components:
         on any other member it is the same as leaving the member out. A `rotate_secret` that is
         not a boolean is a 422.
         `status` changes alone, in a PATCH of its own; `suspended` is set by the plan. A
-        `config` goes to the kind with the stored one, so a webhook keeps a URL or secret left
-        out, and `{"rotate_secret": true}` rotates its secret (409 while the last rotation's
-        overlap lasts). Unknown fields, `kind` included, are rejected.
+        `config` goes to the kind with the stored one. A webhook keeps a URL or body preset
+        left out, and `{"rotate_secret": true}` rotates its secret (409 during overlap).
+        The class is kept unless explicitly changed; switching a Human webhook to `canonical`
+        requires `class` set to `machine`. Unknown fields, `kind` included, are rejected.
       additionalProperties: false
       minProperties: 1
       properties:
@@ -2822,6 +2833,9 @@ components:
           type: [boolean, 'null']
         config:
           type: [object, 'null']
+          properties:
+            body:
+              $ref: '#/components/schemas/DestinationWebhookBody'
         mentions:
           oneOf:
             - $ref: '#/components/schemas/DestinationMentions'

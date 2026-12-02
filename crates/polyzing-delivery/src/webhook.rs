@@ -6,26 +6,25 @@
 //! resolved again and every address checked, literal addresses are checked before connecting),
 //! never follows a redirect, reads at most 64 KiB of an answer and gives up after 15 s.
 //!
-//! **Config.** The API gives a webhook's config as `{"url": <URL>}`, unknown members refused. A
-//! change may leave `url` out to keep it, and `"rotate_secret": true` makes a new signing secret
-//! while the one it replaces keeps signing for [`ROTATION_OVERLAP`]; while it does, another
-//! rotation is refused, so no receiver loses the overlap it was promised. The signing secret is
-//! always made here, never supplied. The sealed config holds the URL, the `whsec_` secret and,
-//! during a rotation, the replaced secret and when it stops signing.
+//! **Config.** A webhook takes a `url` and an optional `body` preset; unknown members are refused.
+//! A change keeps omitted values. `"rotate_secret": true` makes a new signing secret while the
+//! prior one keeps signing for [`ROTATION_OVERLAP`]; another rotation is refused during overlap.
+//! The signing secret is never supplied by the user. The sealed config holds the URL, preset,
+//! signing secret, and any unexpired prior secret.
 //!
 //! A URL can hold the receiver's own credential in its path or query, so the URL appears only in
-//! the sealed config. The `target` is its SHA-256: a rotation keeps it, so queued rows stay
-//! sendable, and a new URL changes it, so they are skipped (A §7.1). The public config shows only
-//! the URL's origin, marking where a path or a query was (`polyzing_net::egress::masked_url`), a
-//! masked secret, and when the replaced secret stops signing.
+//! the sealed config. The `target` hashes the URL and preset. Changing either skips queued rows
+//! (A §7.1); a rotation keeps them sendable. The public config shows only the URL's origin,
+//! marking where a path or query was, the preset if noncanonical, a masked secret, and when
+//! the replaced secret stops signing.
 //!
 //! **Sealing.** A sealed config is bound to its tenant and destination (`SealContext`), so a blob
 //! copied to another row does not open: `prepare` seals for the destination id its caller minted
 //! (or the stored destination's own, for a change), and `public_config` opens with the tenant it
 //! is given.
 //!
-//! **Send.** The body is the canonical `polyzing.alert/v1` of the row's transition, with the
-//! event as committed when the row's format includes it: the same bytes on every retry (A §7.2).
+//! **Send.** The canonical body is `polyzing.alert/v1`, with the committed event when requested.
+//! The `text`, `slack` and `ntfy` presets render notifications and can send digests.
 //! `webhook-id` is the delivery id, so every retry of a row carries the id of its first try, and
 //! `webhook-timestamp` is the attempt's time. A 2xx is accepted; any other answer (a redirect
 //! included), a timeout, a network error or an egress refusal is a retry, and the actor's
@@ -34,8 +33,7 @@
 //! `Retry-After` date counts from when the answer came. A row that cannot be rendered, or a
 //! config that cannot be opened, is `failed(render)`.
 //!
-//! **Verify.** `verify` sends the signed [`PING_BODY`] with a fresh `webhook-id` and reports
-//! the answer.
+//! **Verify.** `verify` sends a signed ping in the destination's format with a fresh `webhook-id`.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -50,11 +48,13 @@ use polyzing_core::event::json::canonical;
 use polyzing_core::ids::{DestinationId, EventId, TenantId};
 use polyzing_core::render::format::{MachineFormat, RenderError, RenderSpec};
 use polyzing_core::render::json::alert_payload;
+use polyzing_core::rules::policy::Notify;
+use polyzing_core::severity::Severity;
 use polyzing_core::time::format_rfc3339;
 use polyzing_net::egress::{EgressError, EgressPolicy, masked_url};
 use polyzing_net::http::{ClientKind, HttpClient, HttpError, Request, Response, TransportError};
 use polyzing_store::outbox::{ClaimedDelivery, DeliveryContent, DeliveryError};
-use polyzing_store::rules::StoredDestination;
+use polyzing_store::rules::{RuleStore, StoredDestination};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, InvalidHeaderValue, RETRY_AFTER};
 use secrecy::zeroize::Zeroizing;
@@ -68,6 +68,7 @@ use crate::kinds::{
     VerifyOutcome,
 };
 use crate::registry::{FailureScope, SendOutcome, SendRequest, Sender};
+use crate::webhook_bodies::{Body, BodyError, HumanRenderer, WebhookBody};
 
 /// How long the replaced secret keeps signing after a rotation (A §7.5).
 pub const ROTATION_OVERLAP: Duration = Duration::from_secs(24 * 3_600);
@@ -94,7 +95,6 @@ const PREVIOUS_EXPIRES: &str = "previous_secret_expires_at";
 const WEBHOOK_ID: &str = "webhook-id";
 const WEBHOOK_TIMESTAMP: &str = "webhook-timestamp";
 const WEBHOOK_SIGNATURE: &str = "webhook-signature";
-const APPLICATION_JSON: &str = "application/json";
 
 /// Webhook destinations: their `Sender` and their `DestinationKindOps`, over the egress client
 /// and the instance's `SecretCipher`. `Debug` shows no secret.
@@ -104,11 +104,12 @@ pub struct WebhookSender {
     client: HttpClient,
     policy: EgressPolicy,
     clock: Arc<dyn Clock>,
+    human: Option<HumanRenderer>,
 }
 
 impl WebhookSender {
     /// Webhooks sealed with `cipher`, sent through an egress client of `policy`, timed by
-    /// `clock`.
+    /// `clock`. For human presets, also supply [`Self::with_render_context`].
     ///
     /// # Errors
     ///
@@ -124,7 +125,19 @@ impl WebhookSender {
             client,
             policy,
             clock,
+            human: None,
         })
+    }
+
+    /// Enable human presets using the rule version each alert was made with.
+    #[must_use]
+    pub fn with_render_context(
+        mut self,
+        rules: impl RuleStore + 'static,
+        public_url: Option<Url>,
+    ) -> Self {
+        self.human = Some(HumanRenderer::new(rules, public_url));
+        self
     }
 
     /// `DestinationKindOps::prepare`: parses, checks and seals `config` for `tenant`'s
@@ -163,6 +176,10 @@ impl WebhookSender {
             (None, Some(stored)) => stored.url.clone(),
             (None, None) => return Err(invalid("/url", "required")),
         };
+        let preset = request
+            .body
+            .or_else(|| stored.as_ref().map(|old| old.body))
+            .unwrap_or_default();
         let now = self.clock.now();
         let (secret, previous, reveal) = match stored {
             Some(stored) if !request.rotate_secret => {
@@ -187,6 +204,7 @@ impl WebhookSender {
         };
         let config = WebhookConfig {
             url,
+            body: preset,
             secret,
             previous,
         };
@@ -205,7 +223,7 @@ impl WebhookSender {
         })?;
         Ok(PreparedConfig {
             sealed: sealed.as_bytes().to_vec(),
-            target: target(&config.url),
+            target: target(&config.url, config.body),
             public,
             reveal,
         })
@@ -256,7 +274,7 @@ impl WebhookSender {
         config: &WebhookConfig,
         id: &WebhookId,
         now: UtcMillis,
-        body: Vec<u8>,
+        body: Body,
     ) -> Result<Result<Response, HttpError>, InvalidHeaderValue> {
         let request = config.signed(id, now, body)?;
         Ok(self.client.send(request).await)
@@ -276,7 +294,14 @@ impl Sender for WebhookSender {
                 );
                 return RENDER_FAILURE;
             };
-            let body = match body(request.delivery) {
+            let rendered = match config.body {
+                WebhookBody::Canonical => body(request.delivery).map(Body::json),
+                WebhookBody::Human(preset) => match &self.human {
+                    Some(renderer) => renderer.render(preset, request).await,
+                    None => Err(BodyError::NotConfigured),
+                },
+            };
+            let body = match rendered {
                 Ok(body) => body,
                 Err(error) => {
                     tracing::error!(
@@ -336,7 +361,19 @@ impl DestinationKindOps for WebhookSender {
             let Ok(id) = ping_id(now) else {
                 return failed("No ping id could be made.");
             };
-            match self.post(&config, &id, now, PING_BODY.to_vec()).await {
+            let body = match config.body {
+                WebhookBody::Canonical => Body::json(PING_BODY.to_vec()),
+                WebhookBody::Human(preset) => {
+                    let text = "PolyZing webhook test";
+                    let Ok(body) =
+                        preset.message(text.to_owned(), text, Severity::Info, Notify::Push)
+                    else {
+                        return failed("The ping could not be rendered.");
+                    };
+                    body
+                }
+            };
+            match self.post(&config, &id, now, body).await {
                 Ok(Ok(response)) if response.status.is_success() => VerifyOutcome::Verified,
                 Ok(Ok(response)) if response.status.is_redirection() => failed(&format!(
                     "The endpoint answered with a redirect (HTTP {}); redirects are not followed.",
@@ -426,23 +463,7 @@ fn retry_after(headers: &HeaderMap, now: UtcMillis) -> Option<Duration> {
     Some(wait.max(MIN_RETRY_AFTER))
 }
 
-/// Why a row has no webhook body.
-#[derive(Debug, thiserror::Error)]
-enum BodyError {
-    /// The stored format is not a `RenderSpec`.
-    #[error("the stored format is not a render spec")]
-    Spec,
-    /// v1 has no webhook payload for a digest; Machine routes never digest (A §7.7).
-    #[error("a webhook has no digest payload")]
-    Digest,
-    /// The renderer refused the transition.
-    #[error(transparent)]
-    Render(#[from] RenderError),
-}
-
-/// The canonical `polyzing.alert/v1` body of `delivery`, with the event as committed when its
-/// format includes it. A Human format, which needs the body presets of milestone 3, gets the
-/// same canonical body.
+/// The frozen `polyzing.alert/v1` body of `delivery`, with the committed event when requested.
 fn body(delivery: &ClaimedDelivery) -> Result<Vec<u8>, BodyError> {
     let DeliveryContent::Transition(transition) = &delivery.content else {
         return Err(BodyError::Digest);
@@ -468,6 +489,7 @@ fn body(delivery: &ClaimedDelivery) -> Result<Vec<u8>, BodyError> {
 /// A config change as the API gives it.
 struct ConfigRequest<'a> {
     url: Option<&'a str>,
+    body: Option<WebhookBody>,
     rotate_secret: bool,
 }
 
@@ -479,6 +501,7 @@ impl<'a> ConfigRequest<'a> {
         };
         let mut request = Self {
             url: None,
+            body: None,
             rotate_secret: false,
         };
         let mut problems = Vec::new();
@@ -486,6 +509,10 @@ impl<'a> ConfigRequest<'a> {
             match (name.as_str(), value) {
                 ("url", Value::String(url)) => request.url = Some(url),
                 ("url", _) => problems.push(problem("/url", "must be a string")),
+                ("body", value) => match WebhookBody::parse(value) {
+                    Some(body) => request.body = Some(body),
+                    None => problems.push(problem("/body", WebhookBody::EXPECTED)),
+                },
                 (ROTATE_SECRET, Value::Bool(rotate)) => request.rotate_secret = *rotate,
                 (ROTATE_SECRET, _) => {
                     problems.push(problem(&pointer(ROTATE_SECRET), "must be true or false"));
@@ -525,11 +552,14 @@ fn rotation_in_progress(until: UtcMillis) -> PrepareError {
     }
 }
 
-/// A destination's target: the SHA-256 of its URL as a canonical JSON string. The store compares
-/// targets only by digest, so a new URL still makes a new generation, and a credential in the URL
-/// stays out of `PreparedConfig` and `SealedConfig`, whose `Debug` prints the target.
-fn target(url: &Url) -> String {
-    ContentHash::of_json(&Value::from(url.as_str())).to_string()
+/// Fence a preset change just like a URL change: a queued delivery id must not send new bytes.
+/// Keep the legacy target for canonical webhooks so upgrading does not skip their queued rows.
+fn target(url: &Url, preset: WebhookBody) -> String {
+    let value = match preset {
+        WebhookBody::Canonical => Value::from(url.as_str()),
+        WebhookBody::Human(_) => serde_json::json!([url.as_str(), preset]),
+    };
+    ContentHash::of_json(&value).to_string()
 }
 
 fn problem(pointer: &str, detail: impl Into<String>) -> ConfigProblem {
@@ -551,6 +581,7 @@ fn pointer(name: &str) -> String {
 /// A webhook's config, opened.
 struct WebhookConfig {
     url: Url,
+    body: WebhookBody,
     secret: WebhookSecret,
     /// The secret a rotation replaced, while it still signs.
     previous: Option<Previous>,
@@ -575,6 +606,8 @@ impl Previous {
 struct Sealed<'a> {
     #[serde(borrow)]
     url: Cow<'a, str>,
+    #[serde(default, skip_serializing_if = "is_canonical")]
+    body: WebhookBody,
     secret: &'a str,
     #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
     previous: Option<SealedPrevious<'a>>,
@@ -586,6 +619,10 @@ struct SealedPrevious<'a> {
     secret: &'a str,
     /// Unix milliseconds.
     until: i64,
+}
+
+fn is_canonical(body: &WebhookBody) -> bool {
+    *body == WebhookBody::Canonical
 }
 
 impl WebhookConfig {
@@ -601,6 +638,7 @@ impl WebhookConfig {
         };
         Ok(Self {
             url: Url::parse(&sealed.url).map_err(|_| ConfigUnreadable)?,
+            body: sealed.body,
             secret: WebhookSecret::parse(sealed.secret).map_err(|_| ConfigUnreadable)?,
             previous,
         })
@@ -611,6 +649,7 @@ impl WebhookConfig {
     fn plaintext(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
         let sealed = Sealed {
             url: Cow::Borrowed(self.url.as_str()),
+            body: self.body,
             secret: self.secret.expose_secret(),
             previous: self.previous.as_ref().map(|previous| SealedPrevious {
                 secret: previous.secret.expose_secret(),
@@ -635,6 +674,9 @@ impl WebhookConfig {
         public.insert("url".to_owned(), masked_url(&self.url).into());
         public.insert("secret".to_owned(), MASKED_SECRET.into());
         public.insert(PREVIOUS_EXPIRES.to_owned(), previous);
+        if !is_canonical(&self.body) {
+            public.insert("body".to_owned(), serde_json::json!(self.body));
+        }
         Ok(Value::Object(public))
     }
 
@@ -644,7 +686,7 @@ impl WebhookConfig {
         &self,
         id: &WebhookId,
         now: UtcMillis,
-        body: Vec<u8>,
+        body: Body,
     ) -> Result<Request, InvalidHeaderValue> {
         let timestamp = WebhookTimestamp::at(now);
         let previous = self
@@ -652,20 +694,24 @@ impl WebhookConfig {
             .as_ref()
             .filter(|previous| previous.signs_at(now))
             .map(|previous| &previous.secret);
-        let signature = standard_webhooks::sign(&self.secret, previous, id, timestamp, &body);
+        let signature = standard_webhooks::sign(&self.secret, previous, id, timestamp, &body.bytes);
         let header = |name: &'static str, value: &str| {
             HeaderValue::from_str(value).map(|value| (HeaderName::from_static(name), value))
         };
         let (id_name, id_value) = header(WEBHOOK_ID, id.as_str())?;
         let (at_name, at_value) = header(WEBHOOK_TIMESTAMP, &timestamp.to_string())?;
         let (signature_name, signature_value) = header(WEBHOOK_SIGNATURE, &signature)?;
-        Ok(Request::post(
+        let mut request = Request::post(
             self.url.clone(),
-            HeaderValue::from_static(APPLICATION_JSON),
-            body,
+            HeaderValue::from_static(body.content_type),
+            body.bytes,
         )
         .header(id_name, id_value)
         .header(at_name, at_value)
-        .header(signature_name, signature_value))
+        .header(signature_name, signature_value);
+        for (name, value) in &body.headers {
+            request = request.header(name.clone(), value.clone());
+        }
+        Ok(request)
     }
 }

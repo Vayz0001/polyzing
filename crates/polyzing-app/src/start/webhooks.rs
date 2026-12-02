@@ -31,8 +31,11 @@ pub const BUILT: bool = true;
 pub async fn start(ctx: &StartCtx, cfg: &WebhooksConfig) -> Result<Component, StartError> {
     let cipher = SecretCipher::from_bytes(&ctx.keys.aead).map_err(failed)?;
     let policy = policy(cfg, Arc::clone(&ctx.clock))?;
-    let webhooks =
-        Arc::new(WebhookSender::new(cipher, policy, Arc::clone(&ctx.clock)).map_err(failed)?);
+    let webhooks = Arc::new(
+        WebhookSender::new(cipher, policy, Arc::clone(&ctx.clock))
+            .map_err(failed)?
+            .with_render_context(ctx.store.clone(), ctx.public_url.clone()),
+    );
     // No tasks, so nothing watches the stop signal.
     let (mut component, _stop) = Component::new(ComponentName::Webhooks);
     let sender: Arc<dyn Sender> = Arc::clone(&webhooks) as Arc<dyn Sender>;
