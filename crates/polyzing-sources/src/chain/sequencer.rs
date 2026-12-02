@@ -156,14 +156,18 @@ pub struct HeldPair {
 }
 
 /// A block the fallback timer closed a group of: a provider may have died mid-block, so the chain
-/// task refetches it by hash and hands the logs to [`Sequencer::on_fetched`], or calls
+/// task refetches it by hash and answers with [`Sequencer::on_refetched`], or calls
 /// [`Sequencer::give_up`] once it stops trying. Until one of them answers it, later blocks are
-/// held back. There is one request per subscription and block at a time.
+/// held back.
+///
+/// An S2 refetch covers its subscription. An S3 refetch covers the block across every S3 chunk:
+/// the chain task fetches each chunk's filter by `blockHash` and answers once with the union.
+/// There is one request per S2 subscription and block, and one per S3 block, at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refetch {
     /// The provider of the first group that expired.
     pub provider: ProviderName,
-    /// The subscription to refetch.
+    /// The subscription of the first group that expired; for S3, any chunk stands for all.
     pub subscription: Subscription,
     /// The block's number.
     pub block: BlockNumber,
@@ -203,8 +207,39 @@ struct Group {
 /// Release order of closed logs: block, then index, then the key for a reorged twin.
 type ReadyKey = (BlockNumber, u32, LogKey);
 
-/// One subscription's view of one block.
-type BlockRef = (Subscription, BlockHash);
+/// What a refetch, its held logs and a give-up mark cover: one S2 subscription's view of a block,
+/// or an S3 block across every chunk, since S3 spreads followed wallets over chunk subscriptions
+/// and one transfer can match several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scope {
+    Subscription(Subscription, BlockHash),
+    Transfers(BlockHash),
+}
+
+impl Scope {
+    fn of(subscription: Subscription, block_hash: BlockHash) -> Self {
+        if waits_for_refetch(subscription) {
+            Self::Transfers(block_hash)
+        } else {
+            Self::Subscription(subscription, block_hash)
+        }
+    }
+
+    fn block_hash(self) -> BlockHash {
+        match self {
+            Self::Subscription(_, block_hash) | Self::Transfers(block_hash) => block_hash,
+        }
+    }
+
+    /// Whether its logs wait for its refetch, which only S3 transfers do.
+    fn waits(self) -> bool {
+        matches!(self, Self::Transfers(_))
+    }
+
+    fn covers(self, id: &GroupId) -> bool {
+        Self::of(id.subscription, id.block_hash) == self
+    }
+}
 
 /// An outstanding refetch, with the S3 transfers it holds until it is answered.
 #[derive(Debug)]
@@ -217,7 +252,7 @@ struct Request {
 enum Place {
     Group(GroupId),
     Ready(ReadyKey),
-    Refetching(BlockRef),
+    Refetching(Scope),
     Settled,
 }
 
@@ -240,9 +275,10 @@ pub struct Sequencer {
     groups: HashMap<GroupId, Group>,
     ready: BTreeMap<ReadyKey, SequencedLog>,
     paused: HashMap<Wallet, u32>,
-    refetching: HashMap<BlockRef, Request>,
-    /// S3 blocks whose refetch was given up, with their block: a new log of one is late.
-    given_up: HashMap<BlockRef, BlockNumber>,
+    refetching: HashMap<Scope, Request>,
+    /// S3 blocks whose refetch was given up, with their block: a new log of one, on any chunk,
+    /// is late.
+    given_up: HashMap<Scope, BlockNumber>,
     /// Block hashes a removal named, with their block, until a live log of the block arrives.
     orphaned: HashMap<BlockHash, BlockNumber>,
     /// Each block hash seen, with its block and its [`SequencedLog::observed`] stamp.
@@ -304,8 +340,9 @@ impl Sequencer {
         self.arrive(entry)
     }
 
-    /// `provider`'s new head: its groups of earlier blocks are complete. Keys more than
-    /// [`RETAINED_BLOCKS`] below it are forgotten, and a log there is [`Arrival::Late`].
+    /// `provider`'s new head: its groups of earlier blocks are complete and go out first. Then
+    /// keys more than [`RETAINED_BLOCKS`] below it are forgotten, and a log there is
+    /// [`Arrival::Late`].
     pub fn on_head(&mut self, provider: &ProviderName, head: BlockNumber) {
         let complete: Vec<GroupId> = self
             .groups
@@ -316,14 +353,17 @@ impl Sequencer {
         for id in &complete {
             self.close(id);
         }
+        self.release_ready();
         self.forget_below(BlockNumber::new(head.get().saturating_sub(RETAINED_BLOCKS)));
         self.release_ready();
     }
 
-    /// The complete logs of `subscription` in the block `block_hash`, from `eth_getLogs` (a
-    /// refetch, sweep or backfill): every group of that subscription and block closes, its
-    /// refetch is answered, and the logs not seen yet are released as delayed, so a late fill
-    /// becomes a leg revision.
+    /// Logs of `subscription` in the block `block_hash`, from `eth_getLogs` (a sweep or a
+    /// backfill): the logs not seen yet are released as delayed, so a late fill becomes a leg
+    /// revision. An S1/S2 fetch by hash is complete for its subscription, so that
+    /// subscription's groups of the block close and its refetch is answered. An S3 fetch only
+    /// adds logs, since one chunk (or a backfill's few wallets) is not the whole S3 block; an S3
+    /// refetch is answered by [`Sequencer::on_refetched`] with every chunk's logs.
     ///
     /// A fetch never re-includes: logs of a block a removal orphaned are dropped, since a node
     /// can still serve that block by hash. Logs the sequencer cannot place come back in
@@ -337,47 +377,53 @@ impl Sequencer {
         block_hash: BlockHash,
         logs: Vec<DecodedLog>,
     ) -> Fetched {
-        let block_ref = (subscription, block_hash);
-        let complete: Vec<GroupId> = self
-            .groups
-            .keys()
-            .filter(|id| (id.subscription, id.block_hash) == block_ref)
-            .cloned()
-            .collect();
-        for id in &complete {
-            self.close(id);
-        }
-        if let Some(request) = self.refetching.remove(&block_ref) {
-            self.unhold_request(request);
+        let scope = Scope::of(subscription, block_hash);
+        if !scope.waits() {
+            self.close_scope(scope);
+            if let Some(request) = self.refetching.remove(&scope) {
+                self.unhold_request(request);
+            }
         }
         let mut fetched = Fetched::default();
         for log in logs {
-            if self.is_orphaned(&log.key) {
-                continue;
-            }
-            let entry = SequencedLog {
-                provider: provider.clone(),
-                subscription,
-                log,
-                delayed: true,
-                observed: 0,
-            };
-            if self.is_late(&entry) {
-                fetched.late.push(entry.log);
-                continue;
-            }
-            if matches!(self.arrive(entry), Arrival::Released | Arrival::Held) {
-                fetched.new = fetched.new.saturating_add(1);
-            }
+            self.take_fetched(provider, subscription, log, &mut fetched);
+        }
+        self.release_ready();
+        fetched
+    }
+
+    /// The answer to `refetch`: the block's logs from `eth_getLogs` by `blockHash`, each with the
+    /// subscription whose filter matched it. For an S3 refetch that is the union of every S3
+    /// chunk's filter. The block's groups in the refetch's scope close, the refetch is answered
+    /// (unless the handle is stale), and the logs go in as with [`Sequencer::on_fetched`].
+    pub fn on_refetched(
+        &mut self,
+        provider: &ProviderName,
+        refetch: &Refetch,
+        logs: Vec<(Subscription, DecodedLog)>,
+    ) -> Fetched {
+        let scope = Scope::of(refetch.subscription, refetch.block_hash);
+        self.close_scope(scope);
+        if self
+            .refetching
+            .get(&scope)
+            .is_some_and(|request| request.refetch.request == refetch.request)
+            && let Some(request) = self.refetching.remove(&scope)
+        {
+            self.unhold_request(request);
+        }
+        let mut fetched = Fetched::default();
+        for (subscription, log) in logs {
+            self.take_fetched(provider, subscription, log, &mut fetched);
         }
         self.release_ready();
         fetched
     }
 
     /// Closes the groups open for [`FALLBACK_CLOSE`] or longer and returns the refetches they
-    /// need, by block, one per subscription and block not already being refetched. An S2 group's
-    /// fills go out; an S3 group's transfers wait for their refetch. Later blocks wait until each
-    /// refetch is answered.
+    /// need, by block, one per S2 subscription and block and one per S3 block not already being
+    /// refetched. An S2 group's fills go out; an S3 group's transfers, and every other S3 group
+    /// of the block, wait for the refetch. Later blocks wait until each refetch is answered.
     pub fn close_expired(&mut self) -> Vec<Refetch> {
         let now = self.clock.now();
         let mut due: Vec<(BlockNumber, GroupId)> = self
@@ -396,8 +442,8 @@ impl Sequencer {
         });
         let mut refetches = Vec::new();
         for (block, id) in due {
-            let block_ref = (id.subscription, id.block_hash);
-            if !self.refetching.contains_key(&block_ref) {
+            let scope = Scope::of(id.subscription, id.block_hash);
+            if !self.refetching.contains_key(&scope) {
                 self.requests = self.requests.saturating_add(1);
                 let refetch = Refetch {
                     provider: id.provider.clone(),
@@ -408,15 +454,15 @@ impl Sequencer {
                 };
                 refetches.push(refetch.clone());
                 self.refetching.insert(
-                    block_ref,
+                    scope,
                     Request {
                         refetch,
                         held: Vec::new(),
                     },
                 );
             }
-            if waits_for_refetch(id.subscription) {
-                self.hold_groups(block_ref);
+            if scope.waits() {
+                self.hold_groups(scope);
             } else {
                 self.close(&id);
             }
@@ -426,22 +472,23 @@ impl Sequencer {
     }
 
     /// Gives up on `refetch`: what its block's groups missed stays missing, its held transfers
-    /// and the later blocks it held back go out, and a new S3 log of the block found later is
-    /// [`Arrival::Late`]. Returns whether it was outstanding; a stale handle gives up nothing.
+    /// and the later blocks it held back go out, and a new S3 log of the block found later, on
+    /// any chunk, is [`Arrival::Late`]. Returns whether it was outstanding; a stale handle gives
+    /// up nothing.
     pub fn give_up(&mut self, refetch: &Refetch) -> bool {
-        let block_ref = (refetch.subscription, refetch.block_hash);
+        let scope = Scope::of(refetch.subscription, refetch.block_hash);
         if self
             .refetching
-            .get(&block_ref)
+            .get(&scope)
             .is_none_or(|request| request.refetch.request != refetch.request)
         {
             return false;
         }
-        let Some(request) = self.refetching.remove(&block_ref) else {
+        let Some(request) = self.refetching.remove(&scope) else {
             return false;
         };
-        if waits_for_refetch(refetch.subscription) {
-            self.given_up.insert(block_ref, request.refetch.block);
+        if scope.waits() {
+            self.given_up.insert(scope, request.refetch.block);
         }
         self.unhold_request(request);
         self.release_ready();
@@ -549,9 +596,6 @@ impl Sequencer {
             return self.remove(entry);
         }
         let key = entry.log.key;
-        if !entry.delayed {
-            self.orphaned.remove(&key.block_hash);
-        }
         let known = self
             .tracked
             .get(&key)
@@ -567,18 +611,20 @@ impl Sequencer {
             }
             Some(_) => return Arrival::Duplicate,
         };
+        if !entry.delayed {
+            // A new live log shows the block is in the chain again; a duplicate shows nothing.
+            self.orphaned.remove(&key.block_hash);
+        }
         entry.observed = self.observe(key.block_hash, entry.log.block);
         if trades {
             self.release(state, entry);
             self.release_ready();
             return Arrival::Released;
         }
-        let refetching = self
-            .refetching
-            .contains_key(&(entry.subscription, key.block_hash));
+        let scope = Scope::of(entry.subscription, key.block_hash);
         if entry.delayed {
             self.make_ready(state, entry);
-        } else if refetching && waits_for_refetch(entry.subscription) {
+        } else if scope.waits() && self.refetching.contains_key(&scope) {
             self.hold_for_refetch(state, entry);
         } else {
             self.join_group(state, entry);
@@ -594,10 +640,9 @@ impl Sequencer {
             return false;
         }
         let given_up = !entry.log.removed
-            && waits_for_refetch(entry.subscription)
             && self
                 .given_up
-                .contains_key(&(entry.subscription, key.block_hash));
+                .contains_key(&Scope::of(entry.subscription, key.block_hash));
         entry.log.block < self.forgotten_below || given_up
     }
 
@@ -674,14 +719,14 @@ impl Sequencer {
         for ready_key in ready {
             dropped.extend(self.ready.remove(&ready_key));
         }
-        let requests: Vec<BlockRef> = self
+        let requests: Vec<Scope> = self
             .refetching
             .keys()
-            .filter(|(_, block_hash)| *block_hash == hash)
+            .filter(|scope| scope.block_hash() == hash)
             .copied()
             .collect();
-        for block_ref in requests {
-            if let Some(request) = self.refetching.remove(&block_ref) {
+        for scope in requests {
+            if let Some(request) = self.refetching.remove(&scope) {
                 dropped.extend(request.held);
             }
         }
@@ -730,14 +775,14 @@ impl Sequencer {
 
     /// Holds `entry` with its block's outstanding refetch.
     fn hold_for_refetch(&mut self, state: LogState, entry: SequencedLog) {
-        let block_ref = (entry.subscription, entry.log.key.block_hash);
-        match self.refetching.get_mut(&block_ref) {
+        let scope = Scope::of(entry.subscription, entry.log.key.block_hash);
+        match self.refetching.get_mut(&scope) {
             Some(request) => {
                 self.tracked.insert(
                     entry.log.key,
                     Tracked {
                         state,
-                        place: Place::Refetching(block_ref),
+                        place: Place::Refetching(scope),
                     },
                 );
                 request.held.push(entry);
@@ -746,12 +791,12 @@ impl Sequencer {
         }
     }
 
-    /// Moves every open group of `block_ref` to its outstanding refetch.
-    fn hold_groups(&mut self, block_ref: BlockRef) {
+    /// Moves every open group `scope` covers, of any provider, to its outstanding refetch.
+    fn hold_groups(&mut self, scope: Scope) {
         let ids: Vec<GroupId> = self
             .groups
             .keys()
-            .filter(|id| (id.subscription, id.block_hash) == block_ref)
+            .filter(|id| scope.covers(id))
             .cloned()
             .collect();
         for id in ids {
@@ -761,6 +806,47 @@ impl Sequencer {
                     self.hold_for_refetch(state, entry);
                 }
             }
+        }
+    }
+
+    /// Closes every open group `scope` covers, of any provider.
+    fn close_scope(&mut self, scope: Scope) {
+        let ids: Vec<GroupId> = self
+            .groups
+            .keys()
+            .filter(|id| scope.covers(id))
+            .cloned()
+            .collect();
+        for id in &ids {
+            self.close(id);
+        }
+    }
+
+    /// Takes one fetched log: dropped if it or its block was removed, reported if late, and
+    /// otherwise placed as delayed.
+    fn take_fetched(
+        &mut self,
+        provider: &ProviderName,
+        subscription: Subscription,
+        log: DecodedLog,
+        fetched: &mut Fetched,
+    ) {
+        if self.is_orphaned(&log.key) {
+            return;
+        }
+        let entry = SequencedLog {
+            provider: provider.clone(),
+            subscription,
+            log,
+            delayed: true,
+            observed: 0,
+        };
+        if self.is_late(&entry) {
+            fetched.late.push(entry.log);
+            return;
+        }
+        if matches!(self.arrive(entry), Arrival::Released | Arrival::Held) {
+            fetched.new = fetched.new.saturating_add(1);
         }
     }
 
@@ -825,8 +911,8 @@ impl Sequencer {
                 Some(entry)
             }
             Place::Ready(ready_key) => self.ready.remove(&ready_key),
-            Place::Refetching(block_ref) => {
-                let request = self.refetching.get_mut(&block_ref)?;
+            Place::Refetching(scope) => {
+                let request = self.refetching.get_mut(&scope)?;
                 let at = request
                     .held
                     .iter()
@@ -857,11 +943,13 @@ impl Sequencer {
     /// Releases closed logs in block order while no group of their block or an earlier one is
     /// open and no refetch of an earlier block is outstanding, skipping (and then blocking)
     /// wallet-token pairs that an earlier held log, a refetch's held transfer or a paused wallet
-    /// holds back.
+    /// holds back. While an S3 refetch of a block is out, every S3 transfer of the block waits.
     fn release_ready(&mut self) {
         let open_floor = self.groups.values().map(|group| group.block).min();
         // A refetch may still bring logs of its own block, which may follow that block's released
-        // logs but no later block's; its held transfers hold back their pairs in its block.
+        // logs but no later block's; its held transfers hold back their pairs in its block. An S3
+        // refetch may bring a transfer that comes before any S3 transfer of its block (a chunk
+        // can miss what another chunk delivered), so all of them wait for it.
         let refetch_floor = self.refetch_floor();
         let mut floor_pairs: Option<Vec<(Wallet, TokenId)>> = refetch_floor.map(|floor| {
             self.refetching
@@ -870,6 +958,11 @@ impl Sequencer {
                 .flat_map(|request| &request.held)
                 .flat_map(|entry| self.pairs(&entry.log.event))
                 .collect()
+        });
+        let transfers_wait = refetch_floor.is_some_and(|floor| {
+            self.refetching
+                .iter()
+                .any(|(scope, request)| scope.waits() && request.refetch.block == floor)
         });
         let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
         let mut going: Vec<ReadyKey> = Vec::new();
@@ -884,9 +977,13 @@ impl Sequencer {
                 blocked.extend(floor_pairs.take().into_iter().flatten());
             }
             let pairs = self.pairs(&entry.log.event);
-            let held = pairs
-                .iter()
-                .any(|pair| blocked.contains(pair) || self.paused.contains_key(&pair.0));
+            let waiting = transfers_wait
+                && refetch_floor == Some(block)
+                && waits_for_refetch(entry.subscription);
+            let held = waiting
+                || pairs
+                    .iter()
+                    .any(|pair| blocked.contains(pair) || self.paused.contains_key(&pair.0));
             if held {
                 blocked.extend(pairs);
             } else {
@@ -948,15 +1045,15 @@ impl Sequencer {
         for ready_key in ready {
             discarded.extend(self.ready.remove(&ready_key));
         }
-        let requests: Vec<BlockRef> = self
+        let requests: Vec<Scope> = self
             .refetching
             .iter()
             .filter(|(_, request)| request.refetch.block < block)
-            .map(|(block_ref, _)| *block_ref)
+            .map(|(scope, _)| *scope)
             .collect();
         let mut gave_up: Vec<Refetch> = Vec::new();
-        for block_ref in requests {
-            if let Some(request) = self.refetching.remove(&block_ref) {
+        for scope in requests {
+            if let Some(request) = self.refetching.remove(&scope) {
                 discarded.extend(request.held);
                 gave_up.push(request.refetch);
             }
