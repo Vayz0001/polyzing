@@ -182,6 +182,54 @@ fn channel_reply(channel: u64, guild: u64, kind: u8) -> Reply {
     )
 }
 
+/// The bot's user and its role in every guild, and a role that is not the bot's.
+const BOT_USER: u64 = APPLICATION;
+const BOT_ROLE: u64 = 1_200_000_000_000_000_001;
+const OTHER_ROLE: u64 = 1_200_000_000_000_000_002;
+/// View Channel, Send Messages and Embed Links, as Discord writes permissions.
+const POST: &str = "19456";
+
+fn channel_with(channel: u64, guild: u64, overwrites: &Value) -> Reply {
+    reply(
+        200,
+        &json!({
+            "id": channel.to_string(),
+            "type": 0,
+            "guild_id": guild.to_string(),
+            "name": "alerts",
+            "permission_overwrites": overwrites,
+        }),
+    )
+}
+
+/// What the bot reads of itself in `guild` to know where it may post: its user, the guild (its
+/// owner and roles, @everyone allowed to post) and its member, holding `BOT_ROLE`.
+fn membership(guild: u64) -> [Reply; 3] {
+    [
+        reply(
+            200,
+            &json!({"id": BOT_USER.to_string(), "username": "polyzing", "bot": true}),
+        ),
+        reply(
+            200,
+            &json!({
+                "id": guild.to_string(),
+                "name": "Alpha",
+                "owner_id": "1300000000000000099",
+                "roles": [
+                    {"id": guild.to_string(), "name": "@everyone", "permissions": POST},
+                    {"id": BOT_ROLE.to_string(), "name": "PolyZing", "permissions": "0"},
+                    {"id": OTHER_ROLE.to_string(), "name": "Readers", "permissions": "0"},
+                ],
+            }),
+        ),
+        reply(
+            200,
+            &json!({"roles": [BOT_ROLE.to_string()], "joined_at": "2025-11-24T16:00:00Z"}),
+        ),
+    ]
+}
+
 fn config(guild: u64, channel: u64) -> Value {
     json!({"guild_id": guild.to_string(), "channel_id": channel.to_string()})
 }
@@ -235,6 +283,7 @@ impl Harness {
     async fn destination(&self) -> StoredDestination {
         self.claim(&[(GUILD_A, "Alpha")]).await;
         self.fake.reply([channel_reply(CHANNEL_A, GUILD_A, 0)]);
+        self.fake.reply(membership(GUILD_A));
         let id = DestinationId::new(self.clock.now());
         let prepared = within(
             self.kind
@@ -589,6 +638,7 @@ async fn tenant_b_can_neither_target_nor_list_tenant_as_guild() {
 
     // B's own channel of its own guild is admitted.
     h.fake.reply([channel_reply(CHANNEL_B, GUILD_B, 5)]);
+    h.fake.reply(membership(GUILD_B));
     let prepared = h.prepare(h.b, &config(GUILD_B, CHANNEL_B)).await.unwrap();
     assert_eq!(prepared.target, format!("{GUILD_B}/{CHANNEL_B}"));
     assert_eq!(prepared.public, config(GUILD_B, CHANNEL_B));
@@ -659,6 +709,7 @@ async fn the_channel_picker_lists_text_and_announcement_channels_in_order() {
             {"id": "304", "type": 5, "name": "news", "position": 1},
         ]),
     )]);
+    h.fake.reply(membership(GUILD_A));
     let channels = within(h.setup.channels(h.a, guild(GUILD_A))).await.unwrap();
     assert_eq!(
         channels
@@ -913,4 +964,66 @@ async fn a_bot_in_as_many_guilds_as_one_listing_reads_lists_them_all() {
         h.fake.received().len(),
         usize::try_from(GUILD_PAGES + 1).unwrap()
     );
+}
+
+// --- Where the bot may post --------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_channel_the_bot_cannot_post_in_is_neither_listed_nor_admitted() {
+    let h = harness().await;
+    h.claim(&[(GUILD_A, "Alpha")]).await;
+    let everyone = GUILD_A.to_string();
+    let (role, member) = (0, 1);
+    h.fake.reply([reply(
+        200,
+        &json!([
+            {"id": "301", "type": 0, "name": "open", "position": 0},
+            {"id": "302", "type": 0, "name": "read-only", "position": 1, "permission_overwrites": [
+                {"id": everyone, "type": role, "allow": "0", "deny": "2048"},
+            ]},
+            {"id": "303", "type": 0, "name": "hidden-but-ours", "position": 2, "permission_overwrites": [
+                {"id": everyone, "type": role, "allow": "0", "deny": "1024"},
+                {"id": BOT_ROLE.to_string(), "type": role, "allow": "1024", "deny": "0"},
+            ]},
+            {"id": "304", "type": 0, "name": "no-embeds-for-the-bot", "position": 3, "permission_overwrites": [
+                {"id": BOT_ROLE.to_string(), "type": role, "allow": "16384", "deny": "0"},
+                {"id": BOT_USER.to_string(), "type": member, "allow": "0", "deny": "16384"},
+            ]},
+            {"id": "305", "type": 0, "name": "others-only", "position": 4, "permission_overwrites": [
+                {"id": everyone, "type": role, "allow": "0", "deny": "1024"},
+                {"id": OTHER_ROLE.to_string(), "type": role, "allow": "1024", "deny": "0"},
+            ]},
+        ]),
+    )]);
+    h.fake.reply(membership(GUILD_A));
+    let channels = within(h.setup.channels(h.a, guild(GUILD_A))).await.unwrap();
+    assert_eq!(
+        channels
+            .iter()
+            .map(|channel| channel.name.as_str())
+            .collect::<Vec<_>>(),
+        ["open", "hidden-but-ours"]
+    );
+
+    let read_only = json!([{"id": everyone, "type": role, "allow": "0", "deny": "2048"}]);
+    h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &read_only)]);
+    h.fake.reply(membership(GUILD_A));
+    assert_eq!(
+        pointers(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await),
+        ["/channel_id"],
+        "a read-only channel"
+    );
+    let asked = paths(&h.fake.received());
+    assert_eq!(
+        asked[asked.len() - 3..],
+        [
+            "GET /api/v10/users/@me".to_owned(),
+            format!("GET /api/v10/guilds/{GUILD_A}"),
+            format!("GET /api/v10/guilds/{GUILD_A}/members/{BOT_USER}"),
+        ]
+    );
+
+    h.fake.reply([channel_with(CHANNEL_A, GUILD_A, &json!([]))]);
+    h.fake.reply(membership(GUILD_A));
+    assert!(h.prepare(h.a, &config(GUILD_A, CHANNEL_A)).await.is_ok());
 }

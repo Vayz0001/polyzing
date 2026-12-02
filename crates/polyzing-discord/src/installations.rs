@@ -13,10 +13,13 @@
 //! destination cannot be opened as this one. The `target` is `<guild>/<channel>`.
 //!
 //! **Admission.** `prepare` admits a guild only if the tenant owns it, and a channel only if
-//! Discord says it is a text or announcement channel of that guild, so a tenant can neither name
-//! another tenant's guild nor reach one of its channels through a guild of its own. A guild the
-//! tenant does not own and one nobody owns are refused alike, and so are a channel of another guild
-//! and one the bot cannot see, so a refusal never tells who owns what.
+//! Discord says it is a text or announcement channel of that guild where the bot may post (View
+//! Channel, Send Messages and Embed Links after the channel's overwrites, as `crate::setup`
+//! computes them), so a tenant can neither name another tenant's guild nor reach one of its
+//! channels through a guild of its own, and a read-only channel is refused when it is saved rather
+//! than failing at its first alert. A guild the tenant does not own and one nobody owns are refused
+//! alike, and so are a channel of another guild and one the bot cannot post in, so a refusal never
+//! tells who owns what.
 //!
 //! **Verify.** `verify` posts a test message, which pings nobody, and reports Discord's answer.
 
@@ -42,7 +45,7 @@ use twilight_http::routing::Route;
 
 use crate::errors::rate_limit_wait;
 use crate::sender::{Attempt, BotReadError, DiscordBot, snowflake};
-use crate::setup::{bot_guilds, is_postable};
+use crate::setup::{Overwrite, bot_guilds, bot_member, is_postable};
 use crate::webhook::TEST_MESSAGE;
 
 /// A bot channel destination's config: a channel of a guild.
@@ -206,10 +209,12 @@ struct ChannelInfo {
     #[serde(rename = "type")]
     kind: u8,
     guild_id: Option<DiscordGuildId>,
+    #[serde(default)]
+    permission_overwrites: Vec<Overwrite>,
 }
 
-/// The `discord_bot_channel` destination kind: admits the tenant's own guilds and their text
-/// channels, seals configs, shows them and verifies them with a test message.
+/// The `discord_bot_channel` destination kind: admits the tenant's own guilds and their channels
+/// the bot may post in, seals configs, shows them and verifies them with a test message.
 #[derive(Debug)]
 pub struct DiscordBotChannelKind<S> {
     installs: Arc<Installations<S>>,
@@ -274,20 +279,32 @@ impl<S: DiscordInstallationStore + Send + Sync> DiscordBotChannelKind<S> {
         })
     }
 
-    /// Asks Discord whether `channel` is a text channel of its guild the bot can see.
-    async fn check_channel(&self, channel: BotChannel) -> Result<(), PrepareError> {
+    /// Whether `channel` is a text or announcement channel of its guild where the bot may post:
+    /// see it, send messages and embed links, after the channel's overwrites.
+    async fn postable(&self, channel: BotChannel) -> Result<bool, BotReadError> {
+        let bot = &self.installs.bot;
         let route = Route::GetChannel {
             channel_id: channel.channel.get(),
         };
+        let info: ChannelInfo = bot.read(&route).await?;
+        if info.guild_id != Some(channel.guild) || !is_postable(info.kind) {
+            return Ok(false);
+        }
+        let member = bot_member(bot, channel.guild).await?;
+        Ok(member.can_post(&info.permission_overwrites))
+    }
+
+    /// Asks Discord whether the bot may post in `channel`.
+    async fn check_channel(&self, channel: BotChannel) -> Result<(), PrepareError> {
         let refused = || {
             invalid(
                 "/channel_id",
-                "the bot cannot post in this channel of this guild; pick a text channel it can see",
+                "the bot cannot post in this channel of this guild; pick a text channel where it has View Channel, Send Messages and Embed Links",
             )
         };
-        match self.installs.bot.read::<ChannelInfo>(&route).await {
-            Ok(info) if info.guild_id == Some(channel.guild) && is_postable(info.kind) => Ok(()),
-            Ok(_) | Err(BotReadError::Status(403 | 404)) => Err(refused()),
+        match self.postable(channel).await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(BotReadError::Status(403 | 404)) => Err(refused()),
             Err(BotReadError::Status(401)) => Err(PrepareError::Unavailable(
                 "Discord refused the bot token (HTTP 401); check POLYZING_DISCORD_TOKEN_FILE"
                     .to_owned(),

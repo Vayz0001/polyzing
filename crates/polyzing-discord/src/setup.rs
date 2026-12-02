@@ -9,6 +9,12 @@
 //! self-host tenant, and a guild the tenant does not own answers `NotInstalled` without a request
 //! to Discord, as an unknown guild does. Names are Discord's, untrusted text that pages escape.
 //!
+//! The channel listing keeps the text and announcement channels where the bot may post: Discord's
+//! permission hierarchy, computed here from the guild's roles, the bot's member and each channel's
+//! overwrites (@everyone, then the bot's roles, then the bot itself), must leave it View Channel,
+//! Send Messages and Embed Links, as alerts are embeds. A destination's channel is checked alike
+//! when it is saved (`crate::installations`).
+//!
 //! A listing's answer is read up to the Discord client's body limit (64 KiB); a guild with so many
 //! channels or roles that the answer is cut answers `Unavailable`. Guilds are read 50 a page, at
 //! most 1,000 in all: a bot in more answers `Unavailable` and claims nothing, never a part of them.
@@ -25,6 +31,9 @@ use polyzing_core::seams::{
 use polyzing_store::discord::DiscordInstallationStore;
 use serde::Deserialize;
 use twilight_http::routing::Route;
+use twilight_model::guild::Permissions;
+use twilight_model::id::Id;
+use twilight_model::id::marker::{GenericMarker, RoleMarker, UserMarker};
 use url::Url;
 
 use crate::installations::Installations;
@@ -33,6 +42,13 @@ use crate::sender::{BotReadError, DiscordBot};
 /// The invite's permissions: View Channel (1 << 10), Send Messages (1 << 11) and Embed Links
 /// (1 << 14).
 pub const INVITE_PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 14);
+
+/// What the bot needs in a channel to post an alert, which is an embed: what the invite asks for.
+const POST: Permissions = Permissions::from_bits_truncate(INVITE_PERMISSIONS);
+
+/// A permission overwrite's `type`: of a role, or of one member.
+const ROLE_OVERWRITE: u8 = 0;
+const MEMBER_OVERWRITE: u8 = 1;
 
 /// Guilds asked for per page: a page of 50 stays well under the client's 64 KiB answer limit,
 /// where Discord's most (200) might not.
@@ -79,6 +95,147 @@ struct ListedChannel {
     kind: u8,
     name: Option<String>,
     position: Option<i64>,
+    #[serde(default)]
+    permission_overwrites: Vec<Overwrite>,
+}
+
+/// A channel's permission overwrite, of a role (the guild's id for @everyone) or of a member.
+#[derive(Clone, Copy, Deserialize)]
+pub(crate) struct Overwrite {
+    id: Id<GenericMarker>,
+    #[serde(rename = "type")]
+    kind: u8,
+    allow: Permissions,
+    deny: Permissions,
+}
+
+/// The bot's user, as `GET /users/@me` gives it.
+#[derive(Deserialize)]
+struct CurrentUser {
+    id: Id<UserMarker>,
+}
+
+/// A guild's owner and roles, as `GET /guilds/{id}` gives them.
+#[derive(Deserialize)]
+struct GuildRoles {
+    owner_id: Id<UserMarker>,
+    roles: Vec<RolePermissions>,
+}
+
+#[derive(Deserialize)]
+struct RolePermissions {
+    id: Id<RoleMarker>,
+    permissions: Permissions,
+}
+
+/// The bot's member in a guild: its roles.
+#[derive(Deserialize)]
+struct BotMemberRoles {
+    roles: Vec<Id<RoleMarker>>,
+}
+
+/// The bot in one guild: what it may do there before any channel's overwrites (Discord's
+/// "Permission Hierarchy"), and who it is for the overwrites.
+pub(crate) struct BotMember {
+    guild: u64,
+    user: u64,
+    roles: Vec<u64>,
+    base: Permissions,
+}
+
+impl BotMember {
+    /// The bot of `user`, holding `roles`, in `guild` of `owner` with `guild_roles`.
+    fn new(
+        guild: u64,
+        user: u64,
+        owner: u64,
+        guild_roles: &[RolePermissions],
+        roles: Vec<u64>,
+    ) -> Self {
+        let held = guild_roles
+            .iter()
+            .filter(|role| role.id.get() == guild || roles.contains(&role.id.get()))
+            .fold(Permissions::empty(), |base, role| base | role.permissions);
+        let base = if user == owner || held.contains(Permissions::ADMINISTRATOR) {
+            Permissions::all()
+        } else {
+            held
+        };
+        Self {
+            guild,
+            user,
+            roles,
+            base,
+        }
+    }
+
+    /// What the bot may do in a channel with `overwrites`: @everyone's overwrite, then its roles'
+    /// together, then its own, each denying before it allows.
+    fn in_channel(&self, overwrites: &[Overwrite]) -> Permissions {
+        if self.base.contains(Permissions::ADMINISTRATOR) {
+            return Permissions::all();
+        }
+        let apply = |permissions: Permissions, allow: Permissions, deny: Permissions| {
+            (permissions - deny) | allow
+        };
+        let of_role = |overwrite: &&Overwrite| overwrite.kind == ROLE_OVERWRITE;
+        let mut permissions = self.base;
+        if let Some(everyone) = overwrites
+            .iter()
+            .filter(of_role)
+            .find(|overwrite| overwrite.id.get() == self.guild)
+        {
+            permissions = apply(permissions, everyone.allow, everyone.deny);
+        }
+        let (allow, deny) = overwrites
+            .iter()
+            .filter(of_role)
+            .filter(|overwrite| self.roles.contains(&overwrite.id.get()))
+            .fold(
+                (Permissions::empty(), Permissions::empty()),
+                |(allow, deny), overwrite| (allow | overwrite.allow, deny | overwrite.deny),
+            );
+        permissions = apply(permissions, allow, deny);
+        if let Some(own) = overwrites
+            .iter()
+            .find(|overwrite| overwrite.kind == MEMBER_OVERWRITE && overwrite.id.get() == self.user)
+        {
+            permissions = apply(permissions, own.allow, own.deny);
+        }
+        permissions
+    }
+
+    /// Whether the bot may post an alert in a channel with `overwrites`.
+    pub(crate) fn can_post(&self, overwrites: &[Overwrite]) -> bool {
+        self.in_channel(overwrites).contains(POST)
+    }
+}
+
+/// The bot in `guild`, read from Discord: its user, the guild's owner and roles, and its member.
+pub(crate) async fn bot_member(
+    bot: &DiscordBot,
+    guild: DiscordGuildId,
+) -> Result<BotMember, BotReadError> {
+    let me: CurrentUser = bot.read(&Route::GetCurrentUser).await?;
+    let info: GuildRoles = bot
+        .read(&Route::GetGuild {
+            guild_id: guild.get(),
+            with_counts: false,
+        })
+        .await?;
+    let member: BotMemberRoles = bot
+        .read(&Route::GetMember {
+            guild_id: guild.get(),
+            user_id: me.id.get(),
+        })
+        .await?;
+    Ok(BotMember::new(
+        guild.get(),
+        me.id.get(),
+        info.owner_id.get(),
+        &info.roles,
+        member.roles.iter().map(|role| role.get()).collect(),
+    ))
 }
 
 /// A role as Discord lists it.
@@ -205,6 +362,10 @@ impl<S: DiscordInstallationStore + Send + Sync> BotSetup<S> {
             .await
             .map_err(unavailable)?;
         listed.retain(|channel| is_postable(channel.kind));
+        let member = bot_member(self.installs.bot(), guild)
+            .await
+            .map_err(unavailable)?;
+        listed.retain(|channel| member.can_post(&channel.permission_overwrites));
         listed.sort_unstable_by_key(|channel| (channel.position.unwrap_or(i64::MAX), channel.id));
         Ok(listed
             .into_iter()
@@ -291,5 +452,107 @@ mod tests {
             url.as_str(),
             "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot&permissions=19456"
         );
+    }
+
+    const GUILD: u64 = 10;
+    const BOT: u64 = 20;
+    const BOT_ROLE: u64 = 30;
+    const OTHER_ROLE: u64 = 31;
+
+    fn role(id: u64, permissions: Permissions) -> RolePermissions {
+        RolePermissions {
+            id: Id::new(id),
+            permissions,
+        }
+    }
+
+    fn overwrite(id: u64, kind: u8, allow: Permissions, deny: Permissions) -> Overwrite {
+        Overwrite {
+            id: Id::new(id),
+            kind,
+            allow,
+            deny,
+        }
+    }
+
+    /// The bot holding `BOT_ROLE` in a guild of another owner where @everyone has `everyone` and
+    /// the bot's role `own`.
+    fn bot(everyone: Permissions, own: Permissions) -> BotMember {
+        BotMember::new(
+            GUILD,
+            BOT,
+            99,
+            &[
+                role(GUILD, everyone),
+                role(BOT_ROLE, own),
+                role(OTHER_ROLE, Permissions::all()),
+            ],
+            vec![BOT_ROLE],
+        )
+    }
+
+    #[test]
+    fn posting_needs_what_the_invite_asks_for() {
+        assert_eq!(POST.bits(), INVITE_PERMISSIONS);
+        assert_eq!(
+            POST,
+            Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS
+        );
+    }
+
+    #[test]
+    fn guild_roles_add_up_and_the_owner_or_an_administrator_may_do_anything() {
+        let none = Permissions::empty();
+        assert!(bot(POST, none).can_post(&[]));
+        assert!(
+            bot(
+                Permissions::VIEW_CHANNEL,
+                Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS
+            )
+            .can_post(&[])
+        );
+        assert!(!bot(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES, none).can_post(&[]));
+        assert!(
+            !bot(none, none).can_post(&[]),
+            "another role's permissions are not the bot's"
+        );
+
+        let deny_all = [overwrite(GUILD, ROLE_OVERWRITE, none, Permissions::all())];
+        assert!(bot(none, Permissions::ADMINISTRATOR).can_post(&deny_all));
+        let owner = BotMember::new(GUILD, BOT, BOT, &[role(GUILD, none)], Vec::new());
+        assert!(owner.can_post(&deny_all));
+    }
+
+    #[test]
+    fn overwrites_apply_everyone_then_roles_then_the_member() {
+        let none = Permissions::empty();
+        let send = Permissions::SEND_MESSAGES;
+        let view = Permissions::VIEW_CHANNEL;
+        let everyone_denies_send = overwrite(GUILD, ROLE_OVERWRITE, none, send);
+        assert!(!bot(POST, none).can_post(&[everyone_denies_send]));
+        // A role's allow beats @everyone's deny; a role's deny beats a guild permission.
+        let role_allows_send = overwrite(BOT_ROLE, ROLE_OVERWRITE, send, none);
+        assert!(bot(POST, none).can_post(&[everyone_denies_send, role_allows_send]));
+        let role_denies_view = overwrite(BOT_ROLE, ROLE_OVERWRITE, none, view);
+        assert!(!bot(POST, none).can_post(&[role_denies_view]));
+        // Across the bot's roles an allow wins over a deny.
+        let second = BotMember::new(
+            GUILD,
+            BOT,
+            99,
+            &[role(GUILD, POST)],
+            vec![BOT_ROLE, OTHER_ROLE],
+        );
+        let other_allows_view = overwrite(OTHER_ROLE, ROLE_OVERWRITE, view, none);
+        assert!(second.can_post(&[role_denies_view, other_allows_view]));
+        // The member's own overwrite is last.
+        let member_denies_send = overwrite(BOT, MEMBER_OVERWRITE, none, send);
+        assert!(!bot(POST, none).can_post(&[role_allows_send, member_denies_send]));
+        let member_allows_send = overwrite(BOT, MEMBER_OVERWRITE, send, none);
+        assert!(bot(POST, none).can_post(&[everyone_denies_send, member_allows_send]));
+        // An overwrite of another role, or of a member overwrite naming a role id, is not the bot's.
+        let other_denies = overwrite(OTHER_ROLE, ROLE_OVERWRITE, none, POST);
+        let role_id_as_member = overwrite(BOT_ROLE, MEMBER_OVERWRITE, none, POST);
+        assert!(bot(POST, none).can_post(&[other_denies, role_id_as_member]));
     }
 }
