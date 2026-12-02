@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use polyzing_core::clock::Clock as _;
 use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
-use polyzing_core::seams::ChainFilter;
+use polyzing_core::seams::{ChainFilter, PositionState, UnknownReason};
 use polyzing_store::chain::{Fill, FillState, GapReason};
 
 use crate::u31_pipeline::{
@@ -1515,4 +1515,56 @@ async fn a_final_logs_removal_replayed_after_the_chain_went_idle_arrives_late() 
     .await;
     assert_eq!(rig.book().late_arrivals, vec![(m, 0)]);
     assert_eq!(size(&rig, followed, 19), 3_000_000);
+}
+
+#[tokio::test]
+async fn a_wallet_whose_only_held_logs_lapse_is_unknown_finality_stalled() {
+    let followed = wallet(86);
+    let outside = wallet(87);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let earlier = Spec::transfer(986, outside, followed, 18, 1_000_000);
+    let m = rig.block(vec![earlier]).await;
+    rig.until("finality passes the first transfer", 30, |rig| {
+        rig.cursor() >= m
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 18), 1_000_000);
+    rig.kill().await;
+    rig.down((0..100).map(|_| Vec::new()).collect());
+    // The wallet's backfill fails until it is given up, and the sweeps fail: the wallet waits
+    // for them, its live logs held and none released.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    rig.start_live().await;
+    for _ in 0..40 {
+        rig.second().await;
+    }
+    let held = Spec::transfer(987, followed, outside, 18, 400_000);
+    let n = rig.block(vec![held]).await;
+    // 400 blocks on, the sequencer lets the held log lapse.
+    for _ in 0..410 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "finality waited for the sweeps");
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = false;
+        model.fail_backfill_of = None;
+    }
+    rig.until("finality passes the held transfer", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    let book = rig.book();
+    assert!(book.stalled.contains(&followed), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(18)))
+            .map(|position| &position.state),
+        Some(&PositionState::Unknown(UnknownReason::FinalityStalled))
+    );
 }

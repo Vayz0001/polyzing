@@ -142,8 +142,9 @@ pub trait WalletLedger: Send {
     /// it to [`WalletLedger::late`] too, if it is new.
     fn arrived_late(&mut self, log: &DecodedLog);
 
-    /// `wallet`'s pending state fell below the 400-block cap and was dropped: its positions are
-    /// `Unknown(finality_stalled)` until they are re-baselined.
+    /// `wallet`'s pending state fell below the 400-block cap and was dropped, or a log of it the
+    /// sequencer held lapsed ([`Release::Lapsed`]): its positions are `Unknown(finality_stalled)`
+    /// until they are re-baselined.
     fn stalled(&mut self, wallet: Wallet);
 
     /// Finality reached `through`: the position rows to commit with the step.
@@ -2509,6 +2510,13 @@ where
         self.pending.track(&released);
         let updates = self.legs.apply(&released);
         let positions = self.ledger.released(&released);
+        // A held log the sequencer let lapse was never pending, so the cap cannot find its
+        // wallet; its position from that block on is not known in order all the same.
+        for release in &released {
+            if let Release::Lapsed(pair) = release {
+                self.stall(pair.wallet);
+            }
+        }
         let blocks = bounds(released.iter().map(|release| match release {
             Release::Log(log) | Release::Removed(log) => log.log.block,
             Release::Lapsed(pair) => pair.block,
@@ -3060,11 +3068,7 @@ where
         };
         let floor = BlockNumber::new(head.number.get().saturating_sub(PENDING_CAP_BLOCKS));
         for wallet in self.pending.drop_below(floor) {
-            if self.coverage.get(ChainFilter::Wallet(wallet)).is_some()
-                && self.stalled.insert(wallet)
-            {
-                self.ledger.stalled(wallet);
-            }
+            self.stall(wallet);
         }
         self.unsent.retain(|batch| {
             batch.made == Made::Swept || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
@@ -3076,6 +3080,13 @@ where
             }
             held
         });
+    }
+
+    /// Marks the followed `wallet` `Unknown(finality_stalled)`, once in this stall.
+    fn stall(&mut self, wallet: Wallet) {
+        if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() && self.stalled.insert(wallet) {
+            self.ledger.stalled(wallet);
+        }
     }
 
     fn publish(&self) {
