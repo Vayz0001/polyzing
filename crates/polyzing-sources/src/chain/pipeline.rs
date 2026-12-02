@@ -2390,6 +2390,12 @@ where
             let Some(batch) = self.unsent.pop_front() else {
                 break;
             };
+            if let Err(error) = self.seed_revisions(&batch.updates).await {
+                warn!(%error, "recorded revisions could not be read; the facts wait");
+                self.store_failed();
+                self.unsent.push_front(batch);
+                return Ok(());
+            }
             self.send_batch(batch).await?;
         }
         Ok(())
@@ -2484,7 +2490,6 @@ where
             let links = self.resolver.markets(&tokens).await;
             tokens.into_iter().zip(links).collect()
         };
-        self.seed_revisions(&updates, now).await?;
         let mut envelopes = Vec::with_capacity(updates.len() + positions.len());
         let mut fills = Vec::new();
         for update in updates {
@@ -2649,12 +2654,10 @@ where
     }
 
     /// Reads the revision the engine recorded of each leg `updates` builds for the first time
-    /// here, so its revisions go on from the one after it.
-    async fn seed_revisions(
-        &mut self,
-        updates: &[LegUpdate],
-        now: UtcMillis,
-    ) -> Result<(), ChainError> {
+    /// here, so its revisions go on from the one after it. A read that fails leaves the batch
+    /// waiting, and finality below it, for the next try.
+    async fn seed_revisions(&mut self, updates: &[LegUpdate]) -> Result<(), StoreError> {
+        let now = self.clock.now();
         let first: HashMap<FactKey, BlockNumber> = updates
             .iter()
             .filter_map(|update| match update {

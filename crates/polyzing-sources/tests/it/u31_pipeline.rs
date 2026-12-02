@@ -846,6 +846,7 @@ pub(crate) struct Faults {
     pub(crate) delete_coverage: bool,
     pub(crate) record_gap: bool,
     pub(crate) record_fills: bool,
+    pub(crate) lookup: bool,
 }
 
 /// The store the chain task runs on: SQLite, failing where the test says.
@@ -912,6 +913,7 @@ impl SourceCursors for Flaky {
 
 impl SeenFacts for Flaky {
     async fn lookup(&self, keys: &[FactKey], now: UtcMillis) -> StoreResult<Vec<SeenFact>> {
+        self.fails(|faults| faults.lookup)?;
         self.inner.lookup(keys, now).await
     }
 
@@ -2515,6 +2517,27 @@ async fn a_leg_takes_its_own_forks_block_time_across_an_activation() {
     assert_eq!(rig.alerts(&fill.leg()), 1);
     let own = UtcMillis::from_millis((first + 5) * 1_000);
     assert_eq!(rig.book().occurred.get(&fill.leg()), Some(&own));
+}
+
+#[tokio::test]
+async fn a_failed_read_of_recorded_revisions_holds_the_facts_and_never_ends_the_task() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(98, wallet(98), None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&fill.leg()), 0, "the fact waits");
+    assert!(rig.stats().store_errors > 0);
+    assert!(rig.cursor() < n, "finality stays below the waiting leg");
+    rig.faults().lookup = false;
+    rig.until("finality passes the leg", 20, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert!(rig.book().finals.contains(&fill.leg()));
 }
 
 /// The finality states, by name.
