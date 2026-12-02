@@ -10,9 +10,11 @@
 //! head over HTTPS, a socket with `newHeads` while it is watched, and `newHeads` plus the log
 //! subscriptions while it carries them. The session drains its reader as frames arrive and never
 //! waits for the consumer, so head times are receipt times whatever the engine is doing; what
-//! does not fit the feed's buffer becomes a gap of that subscription, which is resubscribed.
+//! does not fit the feed's buffer, or the reader's, becomes a gap of that subscription, which is
+//! resubscribed. Its subscribes and unsubscribes wait for the request budget while reading goes
+//! on, and are billed once sent.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,6 +91,8 @@ pub struct ProviderConfig {
     log_range: NonZeroU64,
     requests_per_second: NonZeroU32,
     compute_units: Option<CuPlan>,
+    /// The frames its socket reader holds.
+    reader_frames: NonZeroUsize,
 }
 
 /// Whether a provider is reached with a key of the admin's (A §3.3): a keyless standby is the
@@ -141,7 +145,16 @@ impl ProviderConfig {
             log_range: PUBLICNODE_LOG_RANGE,
             requests_per_second: DEFAULT_REQUESTS_PER_SECOND,
             compute_units: None,
+            reader_frames: READER_FRAMES,
         })
+    }
+
+    /// The configuration with a socket reader holding `frames` frames, small enough for a test
+    /// to overflow.
+    #[cfg(test)]
+    pub(crate) fn with_reader_frames(mut self, frames: NonZeroUsize) -> Self {
+        self.reader_frames = frames;
+        self
     }
 
     /// The configuration with `access`.
@@ -214,6 +227,7 @@ impl fmt::Debug for ProviderConfig {
             .field("log_range", &self.log_range)
             .field("requests_per_second", &self.requests_per_second)
             .field("compute_units", &self.compute_units)
+            .field("reader_frames", &self.reader_frames)
             .finish()
     }
 }
@@ -454,26 +468,24 @@ impl Provider {
         Ok(balances)
     }
 
-    /// Records a socket call, which never waits for the budget: the session must keep reading.
-    fn charge_socket_call(&self) {
-        let charged = self.budget.charge(&self.requests, 1);
-        let billed = self
-            .compute_units
-            .as_ref()
-            .map_or(Ok(()), |(family, plan)| {
-                self.budget.charge(family, plan.per_call)
-            });
-        if charged.and(billed).is_err() {
+    /// Records the compute units of a socket call that went out. Its request token was taken
+    /// before it was sent; its units never wait, since the session must keep reading.
+    fn bill_socket_call(&self) {
+        if let Some((family, plan)) = &self.compute_units
+            && self.budget.charge(family, plan.per_call).is_err()
+        {
             tracing::warn!(provider = %self.config.name, "a provider's budget lost a socket call");
         }
     }
 
-    /// Records the compute units of one subscription notification.
-    fn charge_notification(&self) {
-        if let Some((family, plan)) = &self.compute_units
-            && self.budget.charge(family, plan.per_notification).is_err()
-        {
-            tracing::warn!(provider = %self.config.name, "a provider's budget lost a notification");
+    /// Records the compute units of `count` subscription notifications.
+    pub(crate) fn charge_notifications(&self, count: u64) {
+        if let Some((family, plan)) = &self.compute_units {
+            let units = u64::from(plan.per_notification).saturating_mul(count);
+            let units = u32::try_from(units).unwrap_or(u32::MAX);
+            if self.budget.charge(family, units).is_err() {
+                tracing::warn!(provider = %self.config.name, "a provider's budget lost a notification");
+            }
         }
     }
 
@@ -543,11 +555,12 @@ pub enum SubscriptionId {
     Logs(u32),
 }
 
-/// One wanted log subscription: its filter, and a generation that a forced resubscribe bumps.
+/// One wanted log subscription: its filter, and a generation the feed gives every new filter
+/// and every forced resubscribe, never the same twice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Want {
     pub(crate) filter: LogFilter,
-    pub(crate) generation: u32,
+    pub(crate) generation: u64,
 }
 
 /// The wanted log subscriptions.
@@ -566,7 +579,7 @@ pub(crate) enum Mode {
 
 impl Mode {
     /// The generation of `key` this mode wants, if it wants it.
-    fn generation(&self, key: Key) -> Option<u32> {
+    fn generation(&self, key: Key) -> Option<u64> {
         match (self, key) {
             (Self::Poll, _) => None,
             (Self::Watch | Self::Carry(_), Key::Heads) => Some(0),
@@ -576,7 +589,7 @@ impl Mode {
     }
 
     /// Every subscription this mode wants, with its generation and `eth_subscribe` params.
-    fn subscriptions(&self) -> Vec<(Key, u32, Value)> {
+    fn subscriptions(&self) -> Vec<(Key, u64, Value)> {
         let heads = (Key::Heads, 0, json!(["newHeads"]));
         match self {
             Self::Poll => Vec::new(),
@@ -614,10 +627,17 @@ pub(crate) struct SessionStatus {
     /// The newest head, and when it arrived.
     pub(crate) head: Option<ChainBlock>,
     pub(crate) head_at: Option<UtcMillis>,
-    /// When the current run of heads at most [`FRESH_GAP`] apart began.
+    /// When the provider last showed it keeps up: its newest head arrived, or frames it sent
+    /// were dropped here for want of room. Freshness counts from this, since a loss on this side
+    /// is not the provider's silence.
+    pub(crate) alive_at: Option<UtcMillis>,
+    /// When the current run of signs of life at most [`FRESH_GAP`] apart began.
     pub(crate) fresh_since: Option<UtcMillis>,
-    /// The log subscriptions the provider confirmed on the open socket.
-    pub(crate) live: BTreeSet<SubscriptionId>,
+    /// The log subscriptions the provider confirmed on the open socket, with the generation
+    /// each runs in.
+    pub(crate) live: BTreeMap<SubscriptionId, u64>,
+    /// The log subscriptions the provider refused on the open socket, in the generation asked.
+    pub(crate) refused: BTreeMap<SubscriptionId, u64>,
 }
 
 impl SessionStatus {
@@ -626,9 +646,23 @@ impl SessionStatus {
             link: Link::Connecting,
             head: None,
             head_at: None,
+            alive_at: None,
             fresh_since: None,
-            live: BTreeSet::new(),
+            live: BTreeMap::new(),
+            refused: BTreeMap::new(),
         }
+    }
+
+    /// Records a sign of life at `at`; one more than [`FRESH_GAP`] after the last starts a new
+    /// run.
+    pub(crate) fn mark_alive(&mut self, at: UtcMillis) {
+        let run_broke = self
+            .alive_at
+            .is_none_or(|last| at.saturating_duration_since(last) > FRESH_GAP);
+        if run_broke {
+            self.fresh_since = Some(at);
+        }
+        self.alive_at = Some(self.alive_at.map_or(at, |last| last.max(at)));
     }
 
     /// Where a gap opened now starts: [`GAP_MARGIN_BLOCKS`] before the newest head, or `None`
@@ -712,6 +746,7 @@ impl Session {
         self.set(|status| {
             status.link = Link::Polling;
             status.live.clear();
+            status.refused.clear();
         });
         loop {
             let probe = tokio::select! {
@@ -722,8 +757,9 @@ impl Session {
             match probe {
                 Ok(Some(head)) => self.observe_head(head, self.provider.clock.now()),
                 Ok(None) => {}
+                // The error's text can quote the provider, and with it a key: never logged.
                 Err(err) => {
-                    tracing::debug!(provider = %self.name(), error = %err, "a head probe failed")
+                    tracing::debug!(provider = %self.name(), kind = err.kind(), code = err.code(), "a head probe failed")
                 }
             }
             tokio::select! {
@@ -752,7 +788,7 @@ impl Session {
                 return Ended::Released;
             }
             Err(err) => {
-                tracing::debug!(provider = %self.name(), error = %err, "a provider socket failed to connect");
+                tracing::debug!(provider = %self.name(), kind = connect_failure(&err), "a provider socket failed to connect");
                 return Ended::Broken;
             }
         };
@@ -761,13 +797,19 @@ impl Session {
         let clock = Arc::clone(&self.provider.clock);
         let mut socket = Socket {
             sink,
-            reader: Reader::spawn(stream, Arc::clone(&clock), ReaderLimits::new(READER_FRAMES)),
+            reader: Reader::spawn(
+                stream,
+                Arc::clone(&clock),
+                ReaderLimits::new(self.provider.config.reader_frames),
+            ),
             next_id: 0,
             pending: BTreeMap::new(),
             live: BTreeMap::new(),
             remote: HashMap::new(),
             retire: Vec::new(),
             forced: BTreeSet::new(),
+            refused: BTreeMap::new(),
+            outbox: VecDeque::new(),
             quiet_since: clock.now(),
         };
         let ended = socket.serve(self, breaks).await;
@@ -780,7 +822,10 @@ impl Session {
                 self.queue.push_gap(id, from);
             }
         }
-        self.set(|status| status.live.clear());
+        self.set(|status| {
+            status.live.clear();
+            status.refused.clear();
+        });
         ended
     }
 
@@ -790,12 +835,7 @@ impl Session {
             if status.head == Some(head) {
                 return;
             }
-            let run_broke = status
-                .head_at
-                .is_none_or(|last| received_at.saturating_duration_since(last) > FRESH_GAP);
-            if run_broke {
-                status.fresh_since = Some(received_at);
-            }
+            status.mark_alive(received_at);
             status.head = Some(head);
             status.head_at = Some(received_at);
         });
@@ -826,18 +866,38 @@ fn released(changed: Result<(), watch::error::RecvError>) -> Ended {
     }
 }
 
+/// What kind of failure a connect was, without its text: that can quote the URL, and a keyed
+/// provider's URL carries its key.
+const fn connect_failure(err: &WsError) -> &'static str {
+    match err {
+        WsError::Tls(_) | WsError::Connector(_) => "tls",
+        WsError::Scheme | WsError::InvalidUrl(_) => "url",
+        WsError::Connect(_) => "connect",
+        WsError::Timeout(_) => "timeout",
+        WsError::Down { .. } => "down",
+    }
+}
+
 /// A request on a socket awaiting its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
-    Subscribe { key: Key, generation: u32 },
+    Subscribe { key: Key, generation: u64 },
     Unsubscribe,
+}
+
+/// A request waiting for the provider's request budget.
+#[derive(Debug)]
+struct Outgoing {
+    method: &'static str,
+    params: Value,
+    asked: Asked,
 }
 
 /// A subscription the provider confirmed.
 #[derive(Debug)]
 struct Remote {
     id: String,
-    generation: u32,
+    generation: u64,
 }
 
 /// The socket is unusable.
@@ -857,7 +917,12 @@ struct Socket {
     retire: Vec<String>,
     /// Log subscriptions to subscribe again after a gap.
     forced: BTreeSet<SubscriptionId>,
-    /// Since when no head arrived: the socket's start or its last head.
+    /// Log subscriptions the provider refused, with the generation it refused: not asked again
+    /// on this socket until a new generation is wanted.
+    refused: BTreeMap<SubscriptionId, u64>,
+    /// Requests to send, oldest first, each when the request budget has a token for it.
+    outbox: VecDeque<Outgoing>,
+    /// Since when no head arrived: the socket's start, its last head or its last overflow.
     quiet_since: UtcMillis,
 }
 
@@ -865,14 +930,13 @@ impl Socket {
     async fn serve(&mut self, session: &mut Session, breaks: &mut Backoff) -> Ended {
         let mut mode = session.mode.borrow_and_update().clone();
         let mut dirty = true;
+        let provider = Arc::clone(&session.provider);
         loop {
             if mode == Mode::Poll {
                 return Ended::Released;
             }
             if dirty {
-                if self.sync(session, &mode).await.is_err() {
-                    return Ended::Broken;
-                }
+                self.sync(session, &mode);
                 dirty = false;
             }
             let deadline = self
@@ -882,6 +946,8 @@ impl Socket {
                 .fold(self.quiet_since.saturating_add(PROBE_EVERY), UtcMillis::min);
             tokio::select! {
                 biased;
+                // First, so frames that keep coming cannot hold an overdue socket open.
+                () = provider.clock.sleep_until(deadline) => return Ended::Broken,
                 changed = session.mode.changed() => {
                     if changed.is_err() {
                         return Ended::Stopped;
@@ -889,33 +955,44 @@ impl Socket {
                     mode = session.mode.borrow_and_update().clone();
                     dirty = true;
                 }
+                // Before the reader, which is never empty for long: waits only while the budget
+                // has no token, and reading goes on meanwhile.
+                paced = provider.budget.acquire(&provider.requests, 1), if !self.outbox.is_empty() => {
+                    if paced.is_err() {
+                        tracing::warn!(provider = %session.name(), "a provider's request budget refused a socket call");
+                    }
+                    if self.send_next(session).await.is_err() {
+                        return Ended::Broken;
+                    }
+                }
                 event = self.reader.recv() => match event {
                     Some(ReaderEvent::Frame(frame)) => match self.on_frame(session, &mode, &frame, breaks) {
                         Ok(changed) => dirty |= changed,
                         Err(Broken) => return Ended::Broken,
                     },
                     Some(ReaderEvent::Overflow { dropped }) => {
-                        tracing::warn!(provider = %session.name(), dropped, "a provider socket's reader overflowed");
-                        let from = session.status.borrow().gap_start();
-                        for key in self.live.keys() {
-                            if let Key::Logs(id) = *key
-                                && session.queue.push_gap(id, from)
-                            {
-                                self.forced.insert(id);
-                            }
-                        }
+                        self.on_overflow(session, dropped);
                         dirty = true;
                     }
                     Some(ReaderEvent::Closed | ReaderEvent::Failed(_)) | None => return Ended::Broken,
                 },
-                () = session.provider.clock.sleep_until(deadline) => return Ended::Broken,
             }
         }
     }
 
-    /// Cancels what is no longer wanted or was replaced, and asks for what is wanted and
-    /// neither live in its generation nor asked for.
-    async fn sync(&mut self, session: &Session, mode: &Mode) -> Result<(), Broken> {
+    /// Cancels what is no longer wanted or was replaced, and queues a subscribe for what is
+    /// wanted and neither live in its generation, refused in it, nor asked for.
+    fn sync(&mut self, session: &Session, mode: &Mode) {
+        self.outbox.retain(|queued| match queued.asked {
+            Asked::Subscribe { key, generation } => mode.generation(key) == Some(generation),
+            Asked::Unsubscribe => true,
+        });
+        let refused = self.refused.len();
+        self.refused
+            .retain(|id, generation| mode.generation(Key::Logs(*id)) == Some(*generation));
+        if self.refused.len() != refused {
+            session.set(|status| status.refused.clone_from(&self.refused));
+        }
         let unwanted: Vec<Key> = self
             .live
             .keys()
@@ -934,8 +1011,11 @@ impl Socket {
             }
         }
         for id in std::mem::take(&mut self.retire) {
-            self.send(session, "eth_unsubscribe", json!([id]), Asked::Unsubscribe)
-                .await?;
+            self.outbox.push_back(Outgoing {
+                method: "eth_unsubscribe",
+                params: json!([id]),
+                asked: Asked::Unsubscribe,
+            });
         }
         for (key, generation, params) in mode.subscriptions() {
             let forced = matches!(key, Key::Logs(id) if self.forced.remove(&id));
@@ -943,26 +1023,34 @@ impl Socket {
                 .live
                 .get(&key)
                 .is_some_and(|live| live.generation == generation);
+            let refused =
+                matches!(key, Key::Logs(id) if self.refused.get(&id) == Some(&generation));
             let asked = Asked::Subscribe { key, generation };
-            let waiting = self.pending.values().any(|(pending, _)| *pending == asked);
-            if waiting || (current && !forced) {
+            let waiting = self.pending.values().any(|(pending, _)| *pending == asked)
+                || self.outbox.iter().any(|queued| queued.asked == asked);
+            if waiting || refused || (current && !forced) {
                 continue;
             }
-            self.send(session, "eth_subscribe", params, asked).await?;
+            self.outbox.push_back(Outgoing {
+                method: "eth_subscribe",
+                params,
+                asked,
+            });
         }
-        Ok(())
     }
 
-    async fn send(
-        &mut self,
-        session: &Session,
-        method: &str,
-        params: Value,
-        asked: Asked,
-    ) -> Result<(), Broken> {
+    /// Sends the oldest queued request, and bills it once it is out.
+    async fn send_next(&mut self, session: &Session) -> Result<(), Broken> {
+        let Some(Outgoing {
+            method,
+            params,
+            asked,
+        }) = self.outbox.pop_front()
+        else {
+            return Ok(());
+        };
         self.next_id += 1;
         let id = self.next_id;
-        session.provider.charge_socket_call();
         let message = WsMessage::text(rpc::request(id, method, params));
         let clock = &session.provider.clock;
         let sent = tokio::select! {
@@ -973,6 +1061,7 @@ impl Socket {
         if !sent {
             return Err(Broken);
         }
+        session.provider.bill_socket_call();
         let deadline = clock.now().saturating_add(SOCKET_REQUEST_TIMEOUT);
         self.pending.insert(id, (asked, deadline));
         Ok(())
@@ -1014,15 +1103,20 @@ impl Socket {
         let Some((asked, _)) = self.pending.remove(&id) else {
             return Ok(false);
         };
+        let result = rpc::result_of(answer);
         let Asked::Subscribe { key, generation } = asked else {
-            return Ok(false);
-        };
-        let Some(remote) = rpc::result_of(answer)
-            .ok()
-            .and_then(|result| result.as_str().map(str::to_owned))
-        else {
-            tracing::warn!(provider = %session.name(), "a provider refused a subscription");
+            if matches!(result, Ok(Value::Bool(true))) {
+                return Ok(false);
+            }
+            // The provider may still run the subscription, and bill it: only closing the socket
+            // surely ends it.
+            tracing::warn!(provider = %session.name(), "a provider did not confirm an unsubscribe");
             return Err(Broken);
+        };
+        let remote = match result {
+            Ok(Value::String(remote)) => remote,
+            Ok(_) => return self.on_refused(session, mode, key, generation, None),
+            Err(err) => return self.on_refused(session, mode, key, generation, err.code()),
         };
         if mode.generation(key) != Some(generation) {
             self.retire.push(remote);
@@ -1043,10 +1137,63 @@ impl Socket {
         if let Key::Logs(subscription) = key {
             session.queue.push_live(session.name(), subscription);
             session.set(|status| {
-                status.live.insert(subscription);
+                status.live.insert(subscription, generation);
             });
         }
         Ok(!self.retire.is_empty())
+    }
+
+    /// A subscribe the provider refused, with its error code if it sent one. Without `newHeads`
+    /// the socket is of no use, so it is given up. A refused log filter is set aside until its
+    /// next generation, with a gap, and reported, while the others run on.
+    fn on_refused(
+        &mut self,
+        session: &Session,
+        mode: &Mode,
+        key: Key,
+        generation: u64,
+        code: Option<i64>,
+    ) -> Result<bool, Broken> {
+        let Key::Logs(id) = key else {
+            tracing::warn!(provider = %session.name(), code, "a provider refused newHeads");
+            return Err(Broken);
+        };
+        if mode.generation(key) != Some(generation) {
+            return Ok(false);
+        }
+        tracing::warn!(provider = %session.name(), subscription = ?id, code, "a provider refused a log subscription");
+        self.refused.insert(id, generation);
+        // What runs of it is an older filter, or a renewal that did not take: not what is wanted.
+        if let Some(old) = self.live.remove(&key) {
+            self.remote.remove(&old.id);
+            self.retire.push(old.id);
+        }
+        session
+            .queue
+            .push_gap(id, session.status.borrow().gap_start());
+        session.set(|status| {
+            status.live.remove(&id);
+            status.refused.insert(id, generation);
+        });
+        Ok(!self.retire.is_empty())
+    }
+
+    /// The reader had no room for `dropped` frames: lost on this side, while the provider kept
+    /// sending, so its socket is neither quiet nor stale. Each is billed as a notification, the
+    /// most it can have cost, and every log subscription gets a gap and is subscribed again.
+    fn on_overflow(&mut self, session: &Session, dropped: u64) {
+        tracing::warn!(provider = %session.name(), dropped, "a provider socket's reader overflowed");
+        let now = session.provider.clock.now();
+        self.quiet_since = now;
+        session.provider.charge_notifications(dropped);
+        session.set(|status| status.mark_alive(now));
+        let from = session.status.borrow().gap_start();
+        for key in self.live.keys() {
+            if let Key::Logs(id) = *key {
+                session.queue.push_gap(id, from);
+                self.forced.insert(id);
+            }
+        }
     }
 
     /// Takes one notification; says whether a gap opened, so its subscription is renewed.
@@ -1057,7 +1204,7 @@ impl Socket {
         received_at: UtcMillis,
         breaks: &mut Backoff,
     ) -> bool {
-        session.provider.charge_notification();
+        session.provider.charge_notifications(1);
         let key = params
             .get("subscription")
             .and_then(Value::as_str)
@@ -1164,5 +1311,181 @@ mod tests {
         assert!(shown.contains("lb.drpc.org"), "{shown}");
         assert_eq!(config.log_range().get(), 100);
         assert_eq!(config.access(), Access::Keyed);
+    }
+
+    mod overflow {
+        use polyzing_testkit::clock::ManualClock;
+        use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
+
+        use super::*;
+        use crate::chain::ProviderState;
+        use crate::chain::failover::{Feed, FeedEvent, FeedStatus};
+        use crate::chain::governor::DRPC_FREE;
+
+        const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
+        const FIRST: u64 = 98_000_000;
+        const EXCHANGE: &str = "0xe3333700ca9d93003f00f0f71f8515005f6c00aa";
+        const PATIENCE: Duration = Duration::from_secs(20);
+
+        fn hash(n: u64) -> String {
+            format!("0x{n:064x}")
+        }
+
+        fn head_json(n: u64) -> Value {
+            json!({
+                "number": format!("{n:#x}"),
+                "hash": hash(n),
+                "parentHash": hash(n - 1),
+                "timestamp": format!("{:#x}", 1_764_504_000 + 2 * (n - FIRST)),
+            })
+        }
+
+        fn log_json(n: u64, index: u64) -> Value {
+            json!({
+                "address": EXCHANGE,
+                "topics": [format!("0x{:064x}", n * 1000 + index)],
+                "data": "0x",
+                "blockNumber": format!("{n:#x}"),
+                "blockHash": hash(n),
+                "transactionHash": format!("0x{n:032x}{index:032x}"),
+                "transactionIndex": "0x0",
+                "logIndex": format!("{index:#x}"),
+                "removed": false,
+            })
+        }
+
+        fn is_heads(params: &Value) -> bool {
+            params[0] == "newHeads"
+        }
+
+        fn is_logs(params: &Value) -> bool {
+            params[0] == "logs"
+        }
+
+        async fn until(
+            status: &mut watch::Receiver<FeedStatus>,
+            what: impl Fn(&FeedStatus) -> bool,
+        ) -> FeedStatus {
+            tokio::time::timeout(PATIENCE, status.wait_for(|status| what(status)))
+                .await
+                .unwrap()
+                .unwrap()
+                .clone()
+        }
+
+        /// One virtual second, and the feed's decision at it.
+        async fn second(
+            clock: &ManualClock,
+            status: &mut watch::Receiver<FeedStatus>,
+        ) -> FeedStatus {
+            clock.advance(Duration::from_secs(1));
+            let now = clock.now();
+            until(status, |status| status.checked_at >= now).await
+        }
+
+        async fn next_event(feed: &Feed) -> FeedEvent {
+            tokio::time::timeout(PATIENCE, feed.next()).await.unwrap()
+        }
+
+        #[tokio::test]
+        async fn frames_the_reader_drops_are_billed_renewed_and_never_count_as_silence() {
+            let clock = ManualClock::new(START);
+            let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+            let fake = FakeRpc::spawn(Arc::clone(&shared)).await.unwrap();
+            fake.on("eth_getBlockByNumber", |_| {
+                RpcReply::Result(head_json(FIRST))
+            });
+            let config = ProviderConfig::new(
+                ProviderName::new("hot").unwrap(),
+                ProviderRole::Hot,
+                Url::parse(&fake.ws_url()).unwrap(),
+                Url::parse(&fake.http_url()).unwrap(),
+            )
+            .unwrap()
+            .with_compute_units(DRPC_FREE)
+            .with_reader_frames(NonZeroUsize::new(4).unwrap());
+            let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
+            let provider = Arc::new(Provider::new(config, Arc::clone(&shared), sockets).unwrap());
+            let feed = Feed::spawn(
+                shared,
+                vec![Arc::clone(&provider)],
+                NonZeroUsize::new(4_096).unwrap(),
+            )
+            .unwrap();
+            let mut status = feed.status();
+            let filter = LogFilter::new(vec![EXCHANGE.parse().unwrap()], Vec::new()).unwrap();
+            feed.subscribe(SubscriptionId::Trades, filter);
+            until(&mut status, |status| {
+                status.providers[0].live.contains(&SubscriptionId::Trades)
+            })
+            .await;
+            assert_eq!(fake.notify(is_heads, head_json(FIRST + 1)), 1);
+            let heard = until(&mut status, |status| {
+                status
+                    .head
+                    .is_some_and(|head| head.number.get() == FIRST + 1)
+            })
+            .await;
+            let last_head = heard.providers[0].health.last_head_at.unwrap();
+            for _ in 0..9 {
+                second(&clock, &mut status).await;
+            }
+            while feed.try_next().is_some() {}
+            let before = provider.compute_units_spent().unwrap();
+
+            // Four logs fill the reader's four frames, and most of the 36 frames behind them are
+            // dropped there. They repeat the last head, so the ones read are no news: only the
+            // ones dropped can show the provider is still sending.
+            for index in 0..4 {
+                assert_eq!(fake.notify(is_logs, log_json(FIRST + 2, index)), 1);
+            }
+            for _ in 0..36 {
+                assert_eq!(fake.notify(is_heads, head_json(FIRST + 1)), 1);
+            }
+            let mut events = Vec::new();
+            while !events
+                .iter()
+                .any(|event| matches!(event, FeedEvent::Live { .. }))
+            {
+                events.push(next_event(&feed).await);
+            }
+            let gap = events.iter().position(|event| {
+                matches!(
+                    event,
+                    FeedEvent::Gap {
+                        subscription: SubscriptionId::Trades,
+                        from: Some(_)
+                    }
+                )
+            });
+            assert!(gap.is_some_and(|gap| gap < events.len() - 1), "{events:?}");
+            let renewed = fake
+                .calls()
+                .iter()
+                .filter(|call| call.method == "eth_subscribe" && is_logs(&call.params))
+                .count();
+            assert_eq!(renewed, 2);
+
+            // The provider kept sending: twelve seconds after its last head that arrived, it is
+            // fresh still, on the socket it had.
+            let mut now = second(&clock, &mut status).await;
+            while now.checked_at.saturating_duration_since(last_head) < Duration::from_secs(12) {
+                now = second(&clock, &mut status).await;
+            }
+            assert_eq!(
+                now.providers[0].health.state,
+                ProviderState::Fresh,
+                "{now:#?}"
+            );
+            let sockets = fake
+                .calls()
+                .iter()
+                .filter(|call| call.method == "eth_subscribe" && is_heads(&call.params))
+                .count();
+            assert_eq!(sockets, 1);
+            // Billed for every frame the provider sent, read or dropped, and the renewal.
+            let spent = provider.compute_units_spent().unwrap();
+            assert!(spent >= before + 41 * 20, "{spent} after {before}");
+        }
     }
 }

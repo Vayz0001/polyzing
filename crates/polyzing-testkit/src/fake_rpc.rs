@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -21,6 +22,7 @@ use axum::extract::State;
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use polyzing_core::clock::{Clock, UtcMillis};
 use serde_json::{Value, json};
@@ -29,6 +31,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_websockets::{Message, WebSocketStream};
 
 use crate::loopback::{LoopbackError, LoopbackServer, spawn_loopback_http, spawn_loopback_ws};
+
+/// How long, on the fake's clock, a socket may take to accept a frame before the fake closes it:
+/// a client that stops reading cannot hold the fake's socket task forever.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the fake answers one JSON-RPC call with.
 #[derive(Clone, Debug, PartialEq)]
@@ -413,7 +419,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocketStream<TcpStream>) {
         tokio::select! {
             _ = &mut closed => break,
             Some(text) = outgoing.recv() => {
-                if sink.send(Message::text(text)).await.is_err() {
+                if !send(&shared, &mut sink, text).await {
                     break;
                 }
             }
@@ -421,7 +427,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocketStream<TcpStream>) {
                 Some(Ok(message)) => {
                     let answer = message.as_text().and_then(|text| shared.on_socket_text(id, text));
                     if let Some(answer) = answer
-                        && sink.send(Message::text(answer)).await.is_err()
+                        && !send(&shared, &mut sink, answer).await
                     {
                         break;
                     }
@@ -431,4 +437,17 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocketStream<TcpStream>) {
         }
     }
     shared.lock().sockets.remove(&id);
+}
+
+/// Sends `text` on `sink` within [`SEND_TIMEOUT`]; says whether it went.
+async fn send(
+    shared: &Shared,
+    sink: &mut SplitSink<WebSocketStream<TcpStream>, Message>,
+    text: String,
+) -> bool {
+    tokio::select! {
+        biased;
+        sent = sink.send(Message::text(text)) => sent.is_ok(),
+        () = shared.clock.sleep(SEND_TIMEOUT) => false,
+    }
 }

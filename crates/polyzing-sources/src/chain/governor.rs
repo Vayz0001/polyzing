@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
 
-/// S1 may stay on a keyless standby only while the quota is projected to last this many days.
+/// S1 may stay on a keyless standby only while the quota is projected to last more than this many
+/// whole days.
 pub const MIN_DAYS_LEFT: u32 = 10;
 
 /// How far back the spending rate is measured.
@@ -103,11 +104,12 @@ impl CuGovernor {
     }
 }
 
-/// Whether S1 may run on a keyless standby whose quota is projected to last `days_left`; an
-/// unknown projection allows it until a window has been measured.
+/// Whether S1 may run on a keyless standby whose quota is projected to last `days_left` whole
+/// days: only a measured projection over [`MIN_DAYS_LEFT`] admits it (A §3.3), so neither an
+/// unknown one nor exactly ten days does.
 #[must_use]
 pub fn allows_trades(days_left: Option<u32>) -> bool {
-    days_left.is_none_or(|days| days >= MIN_DAYS_LEFT)
+    days_left.is_some_and(|days| days > MIN_DAYS_LEFT)
 }
 
 #[cfg(test)]
@@ -186,7 +188,35 @@ mod tests {
         // Day 30 starts a new period with the whole quota.
         governor.observe(at(30 * day), 45_002_000);
         assert_eq!(governor.observe(at(30 * day + 60), 45_003_200), Some(28));
-        assert!(allows_trades(None));
+    }
+
+    #[test]
+    fn only_a_measured_projection_over_ten_days_admits_s1() {
+        assert!(!allows_trades(None));
+        assert!(!allows_trades(Some(0)));
+        assert!(!allows_trades(Some(9)));
+        assert!(!allows_trades(Some(10)));
+        assert!(allows_trades(Some(11)));
+        assert!(allows_trades(Some(u32::MAX)));
+    }
+
+    #[test]
+    fn a_quota_lasting_exactly_ten_days_projects_ten() {
+        let plan = CuPlan {
+            quota: 1_000,
+            ..DRPC_FREE
+        };
+        let mut nine = CuGovernor::new(plan);
+        nine.observe(at(0), 0);
+        // 100 units in a day leave 900: nine days at that rate.
+        assert_eq!(nine.observe(at(86_400), 100), Some(9));
+        let mut exact = CuGovernor::new(CuPlan {
+            quota: 1_100,
+            ..plan
+        });
+        exact.observe(at(0), 0);
+        assert_eq!(exact.observe(at(86_400), 100), Some(10));
+        assert!(!allows_trades(exact.observe(at(86_400), 100)));
     }
 
     #[test]

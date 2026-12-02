@@ -20,8 +20,9 @@
 //! subscription once it runs again, and that is where the consumer backfills from the gap's
 //! block to the head.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -77,7 +78,7 @@ pub enum FeedEvent {
     /// The subscription runs on the provider: confirmed after a subscribe, a reconnect, a
     /// takeover, a fail-back or a renewal after a gap. Logs from blocks after the provider's
     /// head arrive live. After a [`FeedEvent::Gap`] of the subscription, this is where to
-    /// backfill.
+    /// backfill, from the gap's block up to the feed's current status head.
     Live {
         /// The provider.
         provider: ProviderName,
@@ -85,10 +86,12 @@ pub enum FeedEvent {
         subscription: SubscriptionId,
     },
     /// Logs of the subscription may be missing from block `from` on: a full buffer, a closed
-    /// socket, a takeover from a stale provider, or S1 moved off the standby. `None` means from
-    /// the subscription's coverage start. The next [`FeedEvent::Live`] of the subscription says
-    /// it runs again; then backfill from `from` to the head. Gaps of one subscription that are
-    /// both still queued are merged.
+    /// socket, a takeover from a stale provider, a phase change that left it without a carrier,
+    /// or S1 moved off the standby. `None` means from the subscription's coverage start. The next
+    /// [`FeedEvent::Live`] of the subscription says it runs again; reading it, the consumer (U31)
+    /// backfills from `from` up to the feed's current status head. A gap still waiting for its
+    /// live mark absorbs later ones of its subscription; a loss after a queued live mark gets a
+    /// gap and a live mark of its own.
     Gap {
         /// The subscription.
         subscription: SubscriptionId,
@@ -104,6 +107,9 @@ pub struct ProviderStatus {
     pub health: ProviderHealth,
     /// The log subscriptions the provider has confirmed on its open socket.
     pub live: BTreeSet<SubscriptionId>,
+    /// The log subscriptions the provider refused on its open socket, such as a filter wider than
+    /// it serves: each has a gap open until a new filter or a resubscribe runs.
+    pub refused: BTreeSet<SubscriptionId>,
 }
 
 /// What the feed reports, republished on every decision and every change a session reports.
@@ -138,6 +144,10 @@ pub enum FeedError {
 pub struct Feed {
     queue: Arc<FeedQueue>,
     wanted: watch::Sender<Wanted>,
+    /// The next subscription generation. Unique for the feed's life, so a subscription dropped
+    /// and wanted again, even in one change the driver sees at once, never looks like the one it
+    /// replaced.
+    generations: AtomicU64,
     status: watch::Receiver<FeedStatus>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -226,6 +236,7 @@ impl Feed {
         Ok(Self {
             queue,
             wanted,
+            generations: AtomicU64::new(0),
             status,
             tasks,
         })
@@ -233,15 +244,14 @@ impl Feed {
 
     /// Wants the log subscription `id` with `filter`, replacing its filter if it had another.
     pub fn subscribe(&self, id: SubscriptionId, filter: LogFilter) {
-        self.wanted
-            .send_if_modified(|wanted| match wanted.get(&id) {
-                Some(want) if want.filter == filter => false,
-                known => {
-                    let generation = known.map_or(0, |want| want.generation.wrapping_add(1));
-                    wanted.insert(id, Want { filter, generation });
-                    true
-                }
-            });
+        self.wanted.send_if_modified(|wanted| {
+            if wanted.get(&id).is_some_and(|want| want.filter == filter) {
+                return false;
+            }
+            let generation = self.next_generation();
+            wanted.insert(id, Want { filter, generation });
+            true
+        });
     }
 
     /// Stops wanting the log subscription `id`.
@@ -255,10 +265,14 @@ impl Feed {
     pub fn resubscribe(&self, id: SubscriptionId) {
         self.wanted.send_if_modified(|wanted| {
             wanted.get_mut(&id).is_some_and(|want| {
-                want.generation = want.generation.wrapping_add(1);
+                want.generation = self.next_generation();
                 true
             })
         });
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generations.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The next event, waiting for one.
@@ -397,24 +411,21 @@ impl FeedQueue {
     }
 }
 
-/// Merges a gap of `subscription` into one still queued, keeping the earlier start, or queues a
-/// new one; says whether a new one was queued. A queued gap stays ahead of the live mark that
-/// ends it, and that mark is read after this change, so its backfill still covers `from`.
+/// Merges a gap of `subscription` into the last word queued about it when that is a gap still
+/// waiting for its live mark, keeping the earlier start, or queues a new one; says whether a new
+/// one was queued. A gap queued before a live mark is never widened: that mark's backfill may
+/// already be done by the time this loss happened, so the loss needs a gap and a mark of its own.
 fn open_gap(
     events: &mut VecDeque<FeedEvent>,
     subscription: SubscriptionId,
     from: Option<BlockNumber>,
 ) -> bool {
-    for event in events.iter_mut() {
-        if let FeedEvent::Gap {
-            subscription: id,
-            from: start,
-        } = event
-            && *id == subscription
-        {
-            *start = start.zip(from).map(|(queued, new)| queued.min(new));
-            return false;
-        }
+    let last_word = events.iter_mut().rev().find(|event| {
+        matches!(event, FeedEvent::Gap { subscription: id, .. } | FeedEvent::Live { subscription: id, .. } if *id == subscription)
+    });
+    if let Some(FeedEvent::Gap { from: start, .. }) = last_word {
+        *start = start.zip(from).map(|(queued, new)| queued.min(new));
+        return false;
     }
     events.push_back(FeedEvent::Gap { subscription, from });
     true
@@ -456,23 +467,25 @@ impl Member {
         self.provider.config().role()
     }
 
-    /// How long since the last head, counting from `since` before the first.
+    /// How long since the provider last showed life (see [`SessionStatus::alive_at`]), counting
+    /// from `since` before it first did.
     fn silent_for(&self, now: UtcMillis, since: UtcMillis) -> Duration {
-        now.saturating_duration_since(self.session.borrow().head_at.unwrap_or(since))
+        now.saturating_duration_since(self.session.borrow().alive_at.unwrap_or(since))
     }
 
     fn is_fresh(&self, now: UtcMillis) -> bool {
         self.session
             .borrow()
-            .head_at
+            .alive_at
             .is_some_and(|at| now.saturating_duration_since(at) < STALE_AFTER)
     }
 
-    /// Whether heads have come at most [`FRESH_GAP`] apart for [`FAIL_BACK_AFTER`].
+    /// Whether signs of life (see [`SessionStatus::alive_at`]) have come at most [`FRESH_GAP`]
+    /// apart for [`FAIL_BACK_AFTER`], the last of them just now.
     fn has_recovered(&self, now: UtcMillis) -> bool {
         let status = self.session.borrow();
         let recent = status
-            .head_at
+            .alive_at
             .is_some_and(|at| now.saturating_duration_since(at) <= FRESH_GAP);
         let long = status
             .fresh_since
@@ -492,24 +505,45 @@ impl Member {
         });
     }
 
-    fn state(&self, now: UtcMillis) -> ProviderState {
+    /// Whether it is fresh, connected and has confirmed every `wanted` subscription in its
+    /// generation; if so, its head.
+    fn confirmed_head(&self, now: UtcMillis, wanted: &Wanted) -> Option<BlockNumber> {
         let status = self.session.borrow();
-        match (status.link, status.head_at) {
-            (Link::Down, _) => ProviderState::Down,
-            (Link::Connecting, _) | (_, None) => ProviderState::Connecting,
-            (Link::Polling | Link::Connected, Some(at)) => {
-                if now.saturating_duration_since(at) < STALE_AFTER {
-                    ProviderState::Fresh
-                } else {
-                    ProviderState::Stale
-                }
-            }
-        }
+        let fresh = status
+            .alive_at
+            .is_some_and(|at| now.saturating_duration_since(at) < STALE_AFTER);
+        let confirmed = wanted
+            .iter()
+            .all(|(id, want)| status.live.get(id) == Some(&want.generation));
+        (fresh && confirmed && status.link == Link::Connected)
+            .then_some(status.head)
+            .flatten()
+            .map(|head| head.number)
     }
 
-    /// Whether S1 may run on this provider while it is the standby.
+    /// Whether S1 may run on this provider while it is the standby: always on a keyed provider
+    /// or one that bills no compute units, and on a keyless one that bills them only while the
+    /// CU governor projects its quota to last over [`crate::chain::governor::MIN_DAYS_LEFT`]
+    /// days.
     fn allows_trades(&self) -> bool {
-        self.provider.config().access() == Access::Keyed || allows_trades(self.days_left)
+        self.provider.config().access() == Access::Keyed
+            || self.governor.is_none()
+            || allows_trades(self.days_left)
+    }
+}
+
+/// How a provider whose session reports `status` is doing at `now`.
+fn state(status: &SessionStatus, now: UtcMillis) -> ProviderState {
+    match (status.link, status.alive_at) {
+        (Link::Down, _) => ProviderState::Down,
+        (Link::Connecting, _) | (_, None) => ProviderState::Connecting,
+        (Link::Polling | Link::Connected, Some(at)) => {
+            if now.saturating_duration_since(at) < STALE_AFTER {
+                ProviderState::Fresh
+            } else {
+                ProviderState::Stale
+            }
+        }
     }
 }
 
@@ -566,18 +600,19 @@ impl Driver {
         else {
             return;
         };
+        if self.phase != Phase::Normal
+            && self.trades() == Trades::Carried
+            && !self.member(standby).is_some_and(Member::allows_trades)
+        {
+            self.move_trades_off();
+        }
         match self.phase {
             Phase::Normal => {
                 if self.hots_stale(now) && self.member(standby).is_some_and(|m| m.is_fresh(now)) {
                     self.take_over(standby);
                 }
             }
-            Phase::TakenOver(trades) => {
-                if trades == Trades::Carried
-                    && !self.member(standby).is_some_and(Member::allows_trades)
-                {
-                    self.move_trades_off(standby);
-                }
+            Phase::TakenOver(_) => {
                 if self.hots().any(|hot| hot.has_recovered(now)) {
                     tracing::info!("a hot provider recovered: failing back");
                     self.phase = Phase::FailingBack(self.trades(), None);
@@ -588,16 +623,10 @@ impl Driver {
         }
     }
 
+    /// Hands the subscriptions to the standby; [`Driver::apply`] opens their gaps from the stale
+    /// hot providers' last heads.
     fn take_over(&mut self, standby: usize) {
-        let from = self
-            .hots()
-            .map(|hot| hot.session.borrow().gap_start())
-            .min()
-            .flatten();
         tracing::warn!("every hot provider is stale: the standby takes over");
-        for id in self.wanted.borrow().keys() {
-            self.queue.push_gap(*id, from);
-        }
         let trades = if self.member(standby).is_some_and(Member::allows_trades) {
             Trades::Carried
         } else {
@@ -607,14 +636,9 @@ impl Driver {
         self.apply();
     }
 
-    fn move_trades_off(&mut self, standby: usize) {
+    /// Takes S1 off the standby; [`Driver::apply`] opens its gap if nobody carries it then.
+    fn move_trades_off(&mut self) {
         tracing::warn!("the standby's compute units would not last: S1 moves off it");
-        if self.wanted.borrow().contains_key(&SubscriptionId::Trades) {
-            let from = self
-                .member(standby)
-                .and_then(|m| m.session.borrow().gap_start());
-            self.queue.push_gap(SubscriptionId::Trades, from);
-        }
         self.phase = match self.phase {
             Phase::FailingBack(_, handover) => Phase::FailingBack(Trades::MovedOff, handover),
             Phase::Normal | Phase::TakenOver(_) => Phase::TakenOver(Trades::MovedOff),
@@ -630,22 +654,25 @@ impl Driver {
         now: UtcMillis,
     ) {
         if self.hots_stale(now) {
-            // The hot providers failed again before the standby let go: it still carries all.
+            // The hot providers failed again before the standby let go: it carries what it
+            // carried, and apply opens a gap for whatever that leaves without a carrier.
             self.phase = Phase::TakenOver(trades);
             self.apply();
             return;
         }
+        let wanted = self.wanted.borrow().clone();
+        let carrier = self.hots().find_map(|hot| {
+            hot.confirmed_head(now, &wanted)
+                .map(|head| (hot.provider.config().name().clone(), head))
+        });
+        let Some((carrier, head)) = carrier else {
+            // Nobody confirms everything (yet, or any more): the handover block is taken again
+            // once a hot provider does.
+            self.phase = Phase::FailingBack(trades, None);
+            return;
+        };
         let Some(handover) = handover else {
-            let wanted: BTreeSet<SubscriptionId> = self.wanted.borrow().keys().copied().collect();
-            let carrying = self.hots().find_map(|hot| {
-                let status = hot.session.borrow();
-                (status.link == Link::Connected && status.live.is_superset(&wanted))
-                    .then_some(status.head.map(|head| head.number))
-                    .flatten()
-            });
-            if carrying.is_some() {
-                self.phase = Phase::FailingBack(trades, carrying);
-            }
+            self.phase = Phase::FailingBack(trades, Some(head));
             return;
         };
         let Some(member) = self.member(standby) else {
@@ -659,15 +686,9 @@ impl Driver {
         } else if !member.is_fresh(now) {
             // The standby died during the overlap: what it had not delivered may be missing.
             let from = member.session.borrow().gap_start();
-            let hot = self
-                .hots()
-                .find(|hot| hot.is_fresh(now))
-                .map(|hot| hot.provider.config().name().clone());
-            for id in self.wanted.borrow().keys() {
+            for id in wanted.keys() {
                 self.queue.push_gap(*id, from);
-                if let Some(hot) = &hot {
-                    self.queue.push_live(hot, *id);
-                }
+                self.queue.push_live(&carrier, *id);
             }
         } else {
             return;
@@ -676,9 +697,24 @@ impl Driver {
         self.apply();
     }
 
-    /// Gives every session the mode the phase and the wanted subscriptions call for.
+    /// Gives every session the mode the phase and the wanted subscriptions call for, and opens a
+    /// gap for every wanted subscription that was carried and is not now, from where its
+    /// carriers' coverage may end: a takeover, S1 moved off, or a hot provider failing again
+    /// during the fail-back.
     fn apply(&self) {
         let wanted = self.wanted.borrow().clone();
+        let mut carried_until: BTreeMap<SubscriptionId, Option<BlockNumber>> = BTreeMap::new();
+        for member in &self.members {
+            if let Mode::Carry(carried) = &*member.mode.borrow() {
+                let from = member.session.borrow().gap_start();
+                for id in carried.keys().filter(|id| wanted.contains_key(id)) {
+                    carried_until
+                        .entry(*id)
+                        .and_modify(|start| *start = (*start).min(from))
+                        .or_insert(from);
+                }
+            }
+        }
         let mut without_trades = wanted.clone();
         without_trades.remove(&SubscriptionId::Trades);
         for member in &self.members {
@@ -699,6 +735,19 @@ impl Driver {
             };
             member.set_mode(mode);
         }
+        // Still carried means asked for and confirmed: one only asked for may never confirm, and
+        // its live mark, with no gap before it, would hide the loss.
+        for member in &self.members {
+            if let Mode::Carry(carried) = &*member.mode.borrow() {
+                let session = member.session.borrow();
+                carried_until
+                    .retain(|id, _| !(carried.contains_key(id) && session.live.contains_key(id)));
+            }
+        }
+        for (id, from) in carried_until {
+            tracing::warn!(subscription = ?id, "a subscription lost its carrier");
+            self.queue.push_gap(id, from);
+        }
     }
 
     fn status(&self) -> FeedStatus {
@@ -707,6 +756,8 @@ impl Driver {
             .members
             .iter()
             .map(|member| {
+                // One read guard per session: a second one could wait behind a writer that
+                // waits for the first.
                 let session = member.session.borrow();
                 let config = member.provider.config();
                 ProviderStatus {
@@ -714,13 +765,14 @@ impl Driver {
                         name: config.name().clone(),
                         role: config.role(),
                         carrying: matches!(*member.mode.borrow(), Mode::Carry(_)),
-                        state: member.state(now),
+                        state: state(&session, now),
                         last_head_at: session.head_at,
                         cu_days_left: member.days_left,
                         trades_moved_off: member.role() == ProviderRole::Standby
                             && self.trades() == Trades::MovedOff,
                     },
-                    live: session.live.clone(),
+                    live: session.live.keys().copied().collect(),
+                    refused: session.refused.keys().copied().collect(),
                 }
             })
             .collect();
@@ -791,6 +843,400 @@ mod tests {
     const AT: UtcMillis = UtcMillis::from_millis(0);
     const S1: SubscriptionId = SubscriptionId::Trades;
     const S4: SubscriptionId = SubscriptionId::Logs(4);
+
+    const S1_FILTER_ADDRESS: [u8; 20] = [0xe3; 20];
+
+    fn filter(address: [u8; 20]) -> crate::chain::rpc::LogFilter {
+        crate::chain::rpc::LogFilter::new(
+            vec![polyzing_core::ids::Wallet::from_bytes(address)],
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    fn block(number: u64, time: UtcMillis) -> ChainBlock {
+        ChainBlock {
+            number: BlockNumber::new(number),
+            hash: polyzing_core::ids::BlockHash::from_bytes([0; 32]),
+            time,
+        }
+    }
+
+    const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
+    const HOT: usize = 0;
+    const STANDBY: usize = 1;
+
+    /// A driver over a hot provider and a standby whose sessions are plain status channels, so
+    /// a test sets what each session reports and calls the driver's decisions itself.
+    struct Harness {
+        clock: polyzing_testkit::clock::ManualClock,
+        driver: Driver,
+        sessions: Vec<watch::Sender<SessionStatus>>,
+        wanted: watch::Sender<Wanted>,
+        queue: Arc<FeedQueue>,
+    }
+
+    fn harness(standby_plan: Option<crate::chain::governor::CuPlan>) -> Harness {
+        let clock = polyzing_testkit::clock::ManualClock::new(START);
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let sockets = Arc::new(polyzing_net::ws::WsConnector::new(Arc::clone(&shared)).unwrap());
+        let queue = Arc::new(FeedQueue::new(NonZeroUsize::new(64).unwrap()));
+        let (wanted, wanted_rx) = watch::channel(Wanted::new());
+        let mut sessions = Vec::new();
+        let members = [
+            ("hot", ProviderRole::Hot, None),
+            ("standby", ProviderRole::Standby, standby_plan),
+        ]
+        .into_iter()
+        .map(|(text, role, plan)| {
+            let mut config = crate::chain::provider::ProviderConfig::new(
+                name(text),
+                role,
+                url::Url::parse("ws://127.0.0.1:9").unwrap(),
+                url::Url::parse("http://127.0.0.1:9").unwrap(),
+            )
+            .unwrap();
+            if let Some(plan) = plan {
+                config = config.with_compute_units(plan);
+            }
+            let provider =
+                Arc::new(Provider::new(config, Arc::clone(&shared), Arc::clone(&sockets)).unwrap());
+            let (session_tx, session) = watch::channel(SessionStatus::new());
+            sessions.push(session_tx);
+            let (mode, _) = watch::channel(Mode::Poll);
+            Member {
+                governor: provider.config().compute_units().map(CuGovernor::new),
+                provider,
+                mode,
+                session,
+                days_left: None,
+            }
+        })
+        .collect();
+        let driver = Driver {
+            clock: shared,
+            started_at: START,
+            checked_at: START,
+            queue: Arc::clone(&queue),
+            wanted: wanted_rx,
+            members,
+            phase: Phase::Normal,
+            nudge: Arc::new(Notify::new()),
+        };
+        Harness {
+            clock,
+            driver,
+            sessions,
+            wanted,
+            queue,
+        }
+    }
+
+    impl Harness {
+        /// Wants S1 and S4.
+        fn want_both(&mut self) {
+            let wanted = [S1, S4]
+                .into_iter()
+                .zip(1..)
+                .map(|(id, generation)| {
+                    (
+                        id,
+                        Want {
+                            filter: filter(S1_FILTER_ADDRESS),
+                            generation,
+                        },
+                    )
+                })
+                .collect();
+            self.wanted.send_replace(wanted);
+        }
+
+        fn enter(&mut self, phase: Phase) {
+            self.driver.phase = phase;
+            self.driver.apply();
+        }
+
+        /// Moves the clock on a second and lets the driver decide.
+        fn tick(&mut self) {
+            self.clock.advance(TICK);
+            let now = self.clock.now();
+            self.driver.tick(now);
+        }
+
+        /// Provider `index` received head `number` now on an open socket.
+        fn head(&self, index: usize, number: u64) {
+            let now = self.clock.now();
+            self.sessions[index].send_modify(|status| {
+                status.link = Link::Connected;
+                status.mark_alive(now);
+                status.head = Some(block(number, now));
+                status.head_at = Some(now);
+            });
+        }
+
+        /// Provider `index` confirmed every wanted subscription in its generation, and said so.
+        fn confirm_all(&self, index: usize) {
+            let ids: Vec<SubscriptionId> = self.wanted.borrow().keys().copied().collect();
+            self.confirm(index, &ids);
+        }
+
+        /// Provider `index` confirmed `ids` in their wanted generation, and said so.
+        fn confirm(&self, index: usize, ids: &[SubscriptionId]) {
+            let mut wanted = self.wanted.borrow().clone();
+            wanted.retain(|id, _| ids.contains(id));
+            let provider = self.driver.members[index].provider.config().name().clone();
+            self.sessions[index].send_modify(|status| {
+                status.link = Link::Connected;
+                status.live = wanted
+                    .iter()
+                    .map(|(id, want)| (*id, want.generation))
+                    .collect();
+            });
+            for id in wanted.keys() {
+                self.queue.push_live(&provider, *id);
+            }
+        }
+
+        /// Provider `index`'s socket broke.
+        fn break_socket(&self, index: usize) {
+            self.sessions[index].send_modify(|status| {
+                status.link = Link::Connecting;
+                status.live.clear();
+            });
+        }
+
+        fn carries(&self, index: usize) -> Option<BTreeSet<SubscriptionId>> {
+            match &*self.driver.members[index].mode.borrow() {
+                Mode::Carry(wanted) => Some(wanted.keys().copied().collect()),
+                Mode::Poll | Mode::Watch => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_queued_before_a_live_mark_is_never_widened_by_a_later_loss() {
+        let queue = FeedQueue::new(NonZeroUsize::MIN);
+        let hot = name("hot");
+        assert!(queue.push_gap(S1, Some(BlockNumber::new(10))));
+        queue.push_live(&hot, S1);
+        // The loss after the live mark needs a backfill of its own, ended by a live mark of its
+        // own: merged into the first gap, the consumer would backfill only up to the first mark.
+        assert!(queue.push_gap(S1, Some(BlockNumber::new(20))));
+        assert!(!queue.push_gap(S1, Some(BlockNumber::new(15))));
+        queue.push_live(&hot, S1);
+        assert_eq!(
+            drain(&queue),
+            [
+                FeedEvent::Gap {
+                    subscription: S1,
+                    from: Some(BlockNumber::new(10))
+                },
+                FeedEvent::Live {
+                    provider: hot.clone(),
+                    subscription: S1
+                },
+                FeedEvent::Gap {
+                    subscription: S1,
+                    from: Some(BlockNumber::new(15))
+                },
+                FeedEvent::Live {
+                    provider: hot,
+                    subscription: S1
+                },
+            ]
+        );
+        // A full queue after a live mark opens a new gap too, so the log's subscription is renewed.
+        let full = FeedQueue::new(NonZeroUsize::new(3).unwrap());
+        assert!(full.push_gap(S4, Some(BlockNumber::new(3))));
+        full.push_live(&name("hot"), S4);
+        assert!(!full.push_log(&name("hot"), S1, log(4), AT));
+        assert!(full.push_log(&name("hot"), S4, log(5), AT));
+    }
+
+    #[test]
+    fn a_hot_provider_failing_again_with_s1_moved_off_leaves_s1_a_gap() {
+        let mut h = harness(None);
+        h.want_both();
+        h.enter(Phase::TakenOver(Trades::MovedOff));
+        assert_eq!(h.carries(STANDBY), Some([S4].into()));
+        h.confirm(STANDBY, &[S4]);
+        drain(&h.queue);
+        // The hot provider recovered ten blocks ahead of a lagging standby, and confirmed both.
+        h.head(HOT, 110);
+        h.head(STANDBY, 100);
+        h.enter(Phase::FailingBack(Trades::MovedOff, None));
+        assert_eq!(h.carries(HOT), Some([S1, S4].into()));
+        h.confirm_all(HOT);
+        h.tick();
+        assert_eq!(
+            h.driver.phase,
+            Phase::FailingBack(Trades::MovedOff, Some(BlockNumber::new(110)))
+        );
+        // It goes silent before the standby passes block 110: nobody carries S1 any more.
+        for second in 1..=10 {
+            if second % 2 == 0 {
+                h.head(STANDBY, 100 + second / 2);
+            }
+            h.tick();
+        }
+        assert_eq!(h.driver.phase, Phase::TakenOver(Trades::MovedOff));
+        assert_eq!(h.carries(HOT), None);
+        assert_eq!(h.carries(STANDBY), Some([S4].into()));
+        // S1's gap starts before the hot provider's last head, and its next confirmation is news.
+        h.queue.push_live(&name("hot"), S1);
+        let events = drain(&h.queue);
+        let gap = events.iter().position(|event| {
+            *event
+                == FeedEvent::Gap {
+                    subscription: S1,
+                    from: Some(BlockNumber::new(108)),
+                }
+        });
+        let first_live = events.iter().position(
+            |event| matches!(event, FeedEvent::Live { subscription, .. } if *subscription == S1),
+        );
+        let last_live = events.iter().rposition(
+            |event| matches!(event, FeedEvent::Live { subscription, .. } if *subscription == S1),
+        );
+        assert!(gap.is_some(), "{events:?}");
+        assert!(first_live < gap && gap < last_live, "{events:?}");
+        // S4 never lost its carrier.
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, FeedEvent::Gap { subscription, .. } if *subscription == S4)
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn the_standby_lets_go_only_of_a_carrier_that_still_confirms_everything() {
+        let mut h = harness(None);
+        h.want_both();
+        h.enter(Phase::TakenOver(Trades::Carried));
+        h.head(HOT, 110);
+        h.head(STANDBY, 109);
+        h.enter(Phase::FailingBack(Trades::Carried, None));
+        h.confirm_all(HOT);
+        h.tick();
+        assert_eq!(
+            h.driver.phase,
+            Phase::FailingBack(Trades::Carried, Some(BlockNumber::new(110)))
+        );
+        // The hot provider's socket breaks just as the standby passes the handover block.
+        h.break_socket(HOT);
+        h.head(STANDBY, 111);
+        h.tick();
+        assert_eq!(
+            h.carries(STANDBY),
+            Some([S1, S4].into()),
+            "{:?}",
+            h.driver.phase
+        );
+        assert_eq!(h.driver.phase, Phase::FailingBack(Trades::Carried, None));
+        // Reconnected and confirmed again, at a new head: that head is the new handover block.
+        h.head(HOT, 113);
+        h.confirm_all(HOT);
+        h.tick();
+        assert_eq!(
+            h.driver.phase,
+            Phase::FailingBack(Trades::Carried, Some(BlockNumber::new(113)))
+        );
+        h.head(STANDBY, 113);
+        h.tick();
+        assert_eq!(h.carries(STANDBY), Some([S1, S4].into()));
+        h.head(STANDBY, 114);
+        h.head(HOT, 114);
+        h.tick();
+        assert_eq!(h.driver.phase, Phase::Normal);
+        assert_eq!(h.carries(STANDBY), None);
+        assert_eq!(h.carries(HOT), Some([S1, S4].into()));
+    }
+
+    #[test]
+    fn the_cu_gate_holds_during_the_fail_back_overlap() {
+        let mut h = harness(Some(crate::chain::governor::DRPC_FREE));
+        h.want_both();
+        let standby = Arc::clone(&h.driver.members[STANDBY].provider);
+        // A minute of probing measures a long projection.
+        for second in 0..61 {
+            if second % 2 == 0 {
+                h.head(HOT, 100 + second);
+                h.head(STANDBY, 100 + second);
+            }
+            standby.charge_notifications(1);
+            h.tick();
+        }
+        assert!(
+            h.driver.members[STANDBY]
+                .days_left
+                .is_some_and(|days| days > 10)
+        );
+        h.enter(Phase::TakenOver(Trades::Carried));
+        h.enter(Phase::FailingBack(Trades::Carried, None));
+        assert_eq!(h.carries(STANDBY), Some([S1, S4].into()));
+        // The hot provider never confirms, so the overlap lasts while S1 burns the quota.
+        for second in 61..200 {
+            if second % 2 == 0 {
+                h.head(HOT, 100 + second);
+                h.head(STANDBY, 100 + second);
+            }
+            for _ in 0..11 {
+                standby.charge_notifications(1);
+            }
+            h.tick();
+            if h.carries(STANDBY) == Some([S4].into()) {
+                break;
+            }
+        }
+        assert_eq!(
+            h.carries(STANDBY),
+            Some([S4].into()),
+            "{:?}",
+            h.driver.members[STANDBY].days_left
+        );
+        assert!(matches!(
+            h.driver.phase,
+            Phase::FailingBack(Trades::MovedOff, _)
+        ));
+        assert!(drain(&h.queue).iter().any(
+            |event| matches!(event, FeedEvent::Gap { subscription, .. } if *subscription == S1)
+        ));
+    }
+
+    #[test]
+    fn publishing_the_status_never_reads_a_session_twice_while_it_is_written() {
+        let h = harness(None);
+        let Harness {
+            driver, sessions, ..
+        } = h;
+        let driver = Arc::new(driver);
+        let session = sessions.into_iter().next().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&driver);
+        std::thread::spawn(move || {
+            for _ in 0..200_000 {
+                std::hint::black_box(reader.status());
+            }
+            let _ = done.send(());
+        });
+        let writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let writer = {
+            let writing = Arc::clone(&writing);
+            std::thread::spawn(move || {
+                while writing.load(std::sync::atomic::Ordering::Relaxed) {
+                    session.send_modify(|status| status.fresh_since = Some(START));
+                }
+            })
+        };
+        let result = finished.recv_timeout(Duration::from_secs(20));
+        writing.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            result.is_ok(),
+            "the status deadlocked against a session's writer"
+        );
+        writer.join().unwrap();
+    }
 
     #[test]
     fn a_full_queue_turns_logs_into_one_gap_per_subscription() {

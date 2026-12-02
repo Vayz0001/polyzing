@@ -9,7 +9,7 @@
 #![cfg(test)]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,8 +17,8 @@ use std::time::Duration;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::ids::{BlockHash, BlockNumber, TokenId, TxHash, Wallet};
 use polyzing_net::ws::WsConnector;
-use polyzing_sources::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus, STALE_AFTER};
-use polyzing_sources::chain::governor::{CuPlan, DRPC_FREE, MIN_DAYS_LEFT};
+use polyzing_sources::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
+use polyzing_sources::chain::governor::{CuPlan, DRPC_FREE};
 use polyzing_sources::chain::provider::{
     DRPC_FREE_LOG_RANGE, PUBLICNODE_LOG_RANGE, Provider, ProviderConfig, ProviderRole,
     SubscriptionId,
@@ -438,7 +438,10 @@ async fn a_frozen_hot_provider_is_replaced_within_ten_seconds() {
         .run_until(15, 1, |status| status.providers[STANDBY].health.carrying)
         .await;
     let waited = taken.checked_at.saturating_duration_since(frozen_at);
-    assert!(waited <= STALE_AFTER, "the takeover took {waited:?}");
+    assert!(
+        waited <= Duration::from_secs(10),
+        "the takeover took {waited:?}"
+    );
     assert!(!taken.providers[HOT].health.carrying);
     assert_eq!(taken.providers[HOT].health.state, ProviderState::Stale);
 
@@ -805,10 +808,7 @@ async fn the_governor_moves_s1_off_the_standby_when_the_projection_drops_under_t
     // Probes alone: 20 CU every 5 s, which lasts months.
     rig.run(70, 1).await;
     let probing = rig.status.borrow().providers[STANDBY].health.cu_days_left;
-    assert!(
-        probing.is_some_and(|days| days > MIN_DAYS_LEFT),
-        "{probing:?}"
-    );
+    assert!(probing.is_some_and(|days| days > 10), "{probing:?}");
 
     rig.hot.freeze();
     let both: BTreeSet<SubscriptionId> = [S1, S4].into();
@@ -826,9 +826,7 @@ async fn the_governor_moves_s1_off_the_standby_when_the_projection_drops_under_t
         .await;
     let standby = &moved.providers[STANDBY].health;
     assert!(
-        standby
-            .cu_days_left
-            .is_some_and(|days| days < MIN_DAYS_LEFT),
+        standby.cu_days_left.is_some_and(|days| days <= 10),
         "{standby:?}"
     );
     assert!(standby.carrying);
@@ -1190,4 +1188,467 @@ async fn a_feed_needs_one_hot_provider_and_at_most_one_standby() {
         ]),
         None
     );
+}
+
+/// Every event's fields, as text, for a test that reads what was logged.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Captured {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = String::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                line.push_str(&format!("{}={value:?} ", field.name()));
+            },
+        );
+        self.0.lock().unwrap().push(line);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The calls of `fake` that subscribe logs, after `since`.
+fn log_subscribes(fake: &FakeRpc, since: UtcMillis) -> Vec<UtcMillis> {
+    fake.calls()
+        .iter()
+        .filter(|call| {
+            call.method == "eth_subscribe" && call.params[0] == "logs" && call.at > since
+        })
+        .map(|call| call.at)
+        .collect()
+}
+
+/// How many sockets subscribed `newHeads` on `fake`: one per connection.
+fn head_subscribes(fake: &FakeRpc) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| call.method == "eth_subscribe" && is_heads(&call.params))
+        .count()
+}
+
+/// The fake's own `eth_subscribe` for everything but logs on `refused`, which gets `reply`.
+fn subscribe_except(refused: &'static str, reply: RpcReply) -> impl Fn(&Value) -> RpcReply {
+    move |params| {
+        if logs_on(refused)(params) {
+            reply.clone()
+        } else {
+            RpcReply::Error {
+                code: -32_601,
+                message: "built in".to_owned(),
+            }
+        }
+    }
+}
+
+/// A rig whose hot provider froze, was taken over, came back, and has just been given the
+/// subscriptions again: it is asked for them, and has confirmed them.
+async fn failing_back() -> Rig {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.subscribe_all().await;
+    rig.run(10, 1).await;
+    rig.hot.freeze();
+    let both: BTreeSet<SubscriptionId> = [S1, S4].into();
+    rig.run_until(20, 1, |status| status.providers[STANDBY].live == both)
+        .await;
+    rig.run(10, 1).await;
+    rig.hot.thaw();
+    rig.run_until(90, 1, |status| status.providers[HOT].health.carrying)
+        .await;
+    until(&mut rig.status, |status| status.providers[HOT].live == both).await;
+    rig
+}
+
+#[tokio::test]
+async fn the_takeover_comes_ten_seconds_after_the_last_hot_head_and_not_before() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.subscribe_all().await;
+    rig.run(10, 1).await;
+    let last_head = rig.status.borrow().providers[HOT]
+        .health
+        .last_head_at
+        .unwrap();
+    rig.hot.freeze();
+    let mut decisions = Vec::new();
+    for _ in 0..14 {
+        rig.run(1, 1).await;
+        let status = rig.status.borrow().clone();
+        decisions.push((
+            status.checked_at.saturating_duration_since(last_head),
+            status.providers[STANDBY].health.carrying,
+        ));
+    }
+    for (silent, carrying) in &decisions {
+        assert_eq!(
+            *carrying,
+            *silent >= Duration::from_secs(10),
+            "{decisions:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_hot_provider_is_asked_for_logs_again_after_sixty_seconds_of_fresh_heads() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.subscribe_all().await;
+    rig.run(10, 1).await;
+    rig.hot.freeze();
+    rig.run_until(20, 1, |status| status.providers[STANDBY].health.carrying)
+        .await;
+    let taken_at = rig.now();
+    rig.run(10, 1).await;
+    let thawed_at = rig.now();
+    rig.hot.thaw();
+    // The first head after the thaw starts the run of fresh heads.
+    let fresh_since = rig
+        .run_until(40, 1, |status| {
+            status.providers[HOT].health.last_head_at > Some(thawed_at)
+        })
+        .await
+        .providers[HOT]
+        .health
+        .last_head_at
+        .unwrap();
+    rig.run_until(80, 1, |status| status.providers[HOT].health.carrying)
+        .await;
+    rig.run(2, 1).await;
+    let asked = log_subscribes(&rig.hot, taken_at);
+    assert!(!asked.is_empty());
+    let after = asked[0].saturating_duration_since(fresh_since);
+    assert!(
+        after >= Duration::from_secs(60) && after <= Duration::from_secs(61),
+        "asked {after:?} into the run"
+    );
+}
+
+#[tokio::test]
+async fn the_standby_lets_go_only_after_passing_the_handover_block() {
+    let mut rig = failing_back().await;
+    // Block n reaches the hot provider at once and the standby late, so the hot provider's
+    // head, n, is the handover block, and n's logs come only from the standby.
+    let n = rig.head.fetch_add(1, Ordering::SeqCst) + 1;
+    assert_eq!(rig.hot.notify(is_heads, head_json(n)), 1);
+    rig.until_heard([true, false]).await;
+    // The first decision takes the handover block; the second must keep the standby.
+    rig.second().await;
+    rig.second().await;
+    assert!(rig.status.borrow().providers[STANDBY].health.carrying);
+    let heard = rig.standby.notify(is_heads, head_json(n)) > 0;
+    rig.until_heard([false, heard]).await;
+    for index in 0..3 {
+        rig.standby
+            .notify(logs_on(EXCHANGE), log_json(EXCHANGE, n, index, false));
+    }
+    for index in 0..3 {
+        rig.take_log(key_of(n, index)).await;
+    }
+    // Past block n, the standby lets go.
+    rig.run_until(6, 1, |status| !status.providers[STANDBY].health.carrying)
+        .await;
+}
+
+#[tokio::test]
+async fn a_standby_dying_during_the_overlap_leaves_gaps_and_the_hot_provider_carrying() {
+    let mut rig = failing_back().await;
+    rig.second().await;
+    // The standby goes silent with the handover block taken and not passed.
+    let standby_last = rig.head.load(Ordering::SeqCst);
+    rig.standby.freeze();
+    let released = rig
+        .run_until(15, 1, |status| !status.providers[STANDBY].health.carrying)
+        .await;
+    assert!(released.providers[HOT].health.carrying);
+    rig.take_queued();
+    for id in [S1, S4] {
+        let gap = rig.events.iter().rposition(gap_of(id)).unwrap();
+        assert_eq!(
+            rig.events[gap],
+            FeedEvent::Gap {
+                subscription: id,
+                from: Some(BlockNumber::new(standby_last - 2))
+            }
+        );
+        assert!(
+            rig.events[gap..].iter().any(live_on("hot", id)),
+            "{:?}",
+            &rig.events[gap..]
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_takeover_without_a_fresh_standby() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.subscribe_all().await;
+    rig.run(10, 1).await;
+    // The standby's head probes hang until they time out: it goes stale.
+    rig.standby.freeze();
+    rig.run(12, 1).await;
+    assert_eq!(
+        rig.status.borrow().providers[STANDBY].health.state,
+        ProviderState::Stale
+    );
+    rig.hot.freeze();
+    rig.run(15, 1).await;
+    let status = rig.status.borrow().clone();
+    assert_eq!(status.providers[HOT].health.state, ProviderState::Stale);
+    assert!(!status.providers[STANDBY].health.carrying, "{status:#?}");
+    assert!(rig.gaps().is_empty());
+    // Fresh again, it takes over.
+    rig.standby.thaw();
+    rig.run_until(12, 1, |status| status.providers[STANDBY].health.carrying)
+        .await;
+}
+
+#[tokio::test]
+async fn a_subscription_dropped_and_wanted_again_in_one_change_runs_its_new_filter() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.feed.subscribe(S4, filter_on(CTF));
+    until(&mut rig.status, |status| {
+        status.providers[HOT].live.contains(&S4)
+    })
+    .await;
+    // Dropped and wanted again before the driver looks: it sees one change.
+    rig.feed.unsubscribe(S4);
+    rig.feed.subscribe(S4, filter_on(WALLET));
+    eventually("the new filter runs alone", || {
+        let running = rig.hot.subscriptions();
+        running.iter().any(|params| logs_on(WALLET)(params))
+            && !running.iter().any(|params| logs_on(CTF)(params))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unsubscribe_the_provider_does_not_confirm_closes_the_socket() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.hot
+        .on("eth_unsubscribe", |_| RpcReply::Result(json!(false)));
+    rig.subscribe_all().await;
+    rig.feed.unsubscribe(S1);
+    // The provider still has S1 and bills it: only closing the socket ends it.
+    eventually("S1 ends on the provider", || {
+        !rig.hot
+            .subscriptions()
+            .iter()
+            .any(|params| logs_on(EXCHANGE)(params))
+    })
+    .await;
+    rig.run_until(10, 1, |status| status.providers[HOT].live == [S4].into())
+        .await;
+    assert_eq!(head_subscribes(&rig.hot), 2);
+    assert_eq!(rig.hot.subscriptions().len(), 2);
+}
+
+#[tokio::test]
+async fn socket_requests_wait_for_the_request_budget_while_reads_go_on() {
+    let clock = ManualClock::new(START);
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let fake = FakeRpc::spawn(Arc::clone(&shared)).await.unwrap();
+    let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
+    let plan = CuPlan {
+        per_call: 7,
+        per_notification: 3,
+        ..DRPC_FREE
+    };
+    // One request a second: ten at once, then one a second.
+    let provider = Arc::new(
+        Provider::new(
+            config("paced", ProviderRole::Hot, &fake)
+                .with_requests_per_second(NonZeroU32::MIN)
+                .with_compute_units(plan),
+            Arc::clone(&shared),
+            sockets,
+        )
+        .unwrap(),
+    );
+    let feed = Feed::spawn(
+        shared,
+        vec![Arc::clone(&provider)],
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let mut status = feed.status();
+    let ids: Vec<SubscriptionId> = (0..15).map(SubscriptionId::Logs).collect();
+    for (index, id) in ids.iter().enumerate() {
+        let address: Wallet = format!("0x{:040x}", 0x1000 + index).parse().unwrap();
+        feed.subscribe(*id, LogFilter::new(vec![address], Vec::new()).unwrap());
+    }
+    let subscribes = || {
+        fake.calls()
+            .iter()
+            .filter(|call| call.method == "eth_subscribe")
+            .count()
+    };
+    // newHeads and nine filters fit the burst of ten; the rest wait.
+    eventually("the burst is sent", || subscribes() >= 10).await;
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(subscribes(), 10);
+    // Billed for what was sent, not for what waits.
+    assert_eq!(provider.compute_units_spent(), Some(10 * 7));
+    // Reads go on while requests wait.
+    assert_eq!(fake.notify(is_heads, head_json(FIRST_BLOCK + 1)), 1);
+    until(&mut status, |status| {
+        status
+            .head
+            .is_some_and(|head| head.number.get() == FIRST_BLOCK + 1)
+    })
+    .await;
+    for second in 1..=6 {
+        clock.advance(SECOND);
+        eventually("the next request is sent", || subscribes() >= 10 + second).await;
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(subscribes(), 10 + second);
+    }
+    let all: BTreeSet<SubscriptionId> = ids.into_iter().collect();
+    until(&mut status, |status| status.providers[0].live == all).await;
+    // Sixteen calls and the one head.
+    assert_eq!(provider.compute_units_spent(), Some(16 * 7 + 3));
+}
+
+#[tokio::test]
+async fn an_unanswered_request_breaks_its_socket_at_its_deadline_however_busy_it_is() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.hot
+        .on("eth_subscribe", subscribe_except(CTF, RpcReply::Hang));
+    rig.feed.subscribe(S1, s1_filter());
+    until(&mut rig.status, |status| {
+        status.providers[HOT].live.contains(&S1)
+    })
+    .await;
+    // S4's answer never comes: its socket is due to break five seconds on.
+    rig.feed.subscribe(S4, filter_on(CTF));
+    eventually("S4 is asked", || {
+        rig.hot
+            .calls()
+            .iter()
+            .any(|call| logs_on(CTF)(&call.params))
+    })
+    .await;
+    rig.run(4, 0).await;
+    // A burst of heads keeps the socket busy as the deadline passes.
+    let first = rig.head.load(Ordering::SeqCst) + 1;
+    let last = first + 899;
+    for n in first..=last {
+        rig.hot.notify(is_heads, head_json(n));
+    }
+    rig.head.store(last, Ordering::SeqCst);
+    let mut seen = rig.status.clone();
+    until(&mut seen, |status| {
+        status
+            .head
+            .is_some_and(|head| head.number.get() >= first + 100)
+    })
+    .await;
+    // The session does not run while this test does: the queue holds exactly what it has read.
+    rig.take_queued();
+    let read = newest_head(&rig.events);
+    rig.clock.advance(SECOND);
+    until(&mut seen, |status| {
+        !status.providers[HOT].live.contains(&S1)
+    })
+    .await;
+    rig.take_queued();
+    assert!(read.is_some_and(|head| head < last));
+    assert_eq!(
+        newest_head(&rig.events),
+        read,
+        "frames were read past the deadline"
+    );
+}
+
+/// The newest head among `events`.
+fn newest_head(events: &[FeedEvent]) -> Option<u64> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            FeedEvent::Head { head, .. } => Some(head.number.get()),
+            _ => None,
+        })
+        .max()
+}
+
+#[tokio::test]
+async fn a_failed_head_probe_logs_no_provider_message() {
+    let captured = Captured::default();
+    let _logging = tracing::subscriber::set_default(captured.clone());
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.standby.on("eth_getBlockByNumber", |_| RpcReply::Error {
+        code: -32_000,
+        message: "upstream https://lb.drpc.org/ogrpc?dkey=SECRET-KEY failed".to_owned(),
+    });
+    rig.subscribe_all().await;
+    rig.run(12, 0).await;
+    let lines = captured.0.lock().unwrap().clone();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("head probe failed") && line.contains("standby")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("SECRET-KEY")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_filter_is_reported_and_the_rest_keep_running() {
+    let mut rig = Rig::start(None, 4_096).await;
+    rig.hot.on(
+        "eth_subscribe",
+        subscribe_except(
+            CTF,
+            RpcReply::Error {
+                code: LIMIT_EXCEEDED,
+                message: "too wide".to_owned(),
+            },
+        ),
+    );
+    rig.feed.subscribe(S1, s1_filter());
+    rig.feed.subscribe(S4, filter_on(CTF));
+    until(&mut rig.status, |status| {
+        status.providers[HOT].live.contains(&S1) && status.providers[HOT].refused.contains(&S4)
+    })
+    .await;
+    rig.run(10, 1).await;
+    // One socket all along, S1 live on it, and S4 asked once, with a gap open.
+    assert_eq!(head_subscribes(&rig.hot), 1);
+    let status = rig.status.borrow().clone();
+    assert_eq!(status.providers[HOT].live, [S1].into());
+    assert_eq!(status.providers[HOT].refused, [S4].into());
+    let asked = rig
+        .hot
+        .calls()
+        .iter()
+        .filter(|call| logs_on(CTF)(&call.params))
+        .count();
+    assert_eq!(asked, 1);
+    rig.take_queued();
+    assert!(position(&rig.events, gap_of(S4)).is_some());
+    assert!(rig.announced.iter().all(|(_, sent)| *sent));
+    // A new filter is asked again.
+    rig.feed.subscribe(S4, filter_on(WALLET));
+    until(&mut rig.status, |status| {
+        status.providers[HOT].live == [S1, S4].into() && status.providers[HOT].refused.is_empty()
+    })
+    .await;
 }

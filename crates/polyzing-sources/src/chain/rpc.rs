@@ -65,6 +65,31 @@ pub enum RpcError {
     Budget(#[from] BudgetError),
 }
 
+impl RpcError {
+    /// The kind of failure, in a word that is safe to log: unlike the error's text, never the
+    /// provider's own message, which may echo a keyed URL.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Http(_) => "http",
+            Self::Status { .. } => "status",
+            Self::Rpc { .. } => "rpc",
+            Self::Malformed(_) => "malformed",
+            Self::Budget(_) => "budget",
+        }
+    }
+
+    /// The HTTP status or the JSON-RPC error code, when the provider sent one.
+    #[must_use]
+    pub fn code(&self) -> Option<i64> {
+        match self {
+            Self::Status { status, .. } => Some(i64::from(*status)),
+            Self::Rpc { code, .. } => Some(*code),
+            Self::Http(_) | Self::Malformed(_) | Self::Budget(_) => None,
+        }
+    }
+}
+
 /// The block a call reads at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockTag {
