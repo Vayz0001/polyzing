@@ -242,6 +242,10 @@ pub struct ChainStats {
     pub pending_blocks: usize,
     /// Pending logs and legs.
     pub pending_facts: usize,
+    /// Leg updates and position facts waiting to be sent.
+    pub unsent_facts: usize,
+    /// Fill rows and retraction marks waiting to be stored.
+    pub owed_fills: usize,
     /// Block headers remembered.
     pub block_times: usize,
     /// Wallets marked `Unknown(finality_stalled)` in this stall.
@@ -326,11 +330,24 @@ struct Request {
     tries: u32,
 }
 
+/// What made a batch of facts or an owed fill row, which says whether the pending cap may drop
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    /// Logs the sequencer released: once it has forgotten their block, the sweep hands the block
+    /// again as late logs, so what the cap drops comes back.
+    Released,
+    /// Late logs, or a sweep's record of a retracted leg: nothing makes it again. It holds
+    /// finality below it, so the sweep range bounds it.
+    Swept,
+}
+
 /// Facts made but not sent yet. A batch waits for its legs' block headers, so a leg's
 /// `occurred_at` is its own block's time, never an estimate: the engine records, and does not
 /// deliver, a fact from before a rule version's activation, comparing the two exactly.
 #[derive(Debug)]
 struct Unsent {
+    made: Made,
     updates: Vec<LegUpdate>,
     positions: Vec<Envelope>,
     /// Legs at or below this block are final: the range a sweep applies, or the cursor.
@@ -506,7 +523,7 @@ struct Chain<S> {
     /// Fill rows waiting for the store, in the order they were made.
     /// Fill rows, current or retracted, the store has not taken yet. Finality stays below their
     /// blocks until it has; a crash loses them, and the replay or the sweep makes them again.
-    fills_owed: Vec<StoredFill>,
+    fills_owed: Vec<(StoredFill, Made)>,
     /// What the engine recorded of the legs first built here since their last batch: the
     /// block hash and content hash of each.
     recorded: HashMap<FactKey, (BlockHash, ContentHash)>,
@@ -1899,7 +1916,7 @@ where
             .collect();
         let updates = LegAggregator::new().apply(&fills);
         let positions = self.ledger.late(&late);
-        self.emit(updates, positions, times).await
+        self.emit(Made::Swept, updates, positions, times).await
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, and legs
@@ -2053,7 +2070,7 @@ where
                     .iter()
                     .filter_map(|batch| batch.leg_blocks().first().map(|(block, _)| *block)),
             )
-            .chain(self.fills_owed.iter().map(|row| row.block))
+            .chain(self.fills_owed.iter().map(|(row, _)| row.block))
             .chain(self.doubtful.values().map(|doubt| doubt.block))
             .chain(
                 self.coverage
@@ -2400,13 +2417,15 @@ where
         self.pending.track(&released);
         let updates = self.legs.apply(&released);
         let positions = self.ledger.released(&released);
-        self.emit(updates, positions, BTreeMap::new()).await
+        self.emit(Made::Released, updates, positions, BTreeMap::new())
+            .await
     }
 
     /// Queues leg updates and `positions` as one batch, with the block times already known for
     /// it, and sends what can go.
     async fn emit(
         &mut self,
+        made: Made,
         updates: Vec<LegUpdate>,
         positions: Vec<Envelope>,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
@@ -2415,6 +2434,7 @@ where
             return Ok(());
         }
         self.unsent.push_back(Unsent {
+            made,
             updates,
             positions,
             final_through: self
@@ -2526,6 +2546,7 @@ where
     /// `batch.times`.
     async fn send_batch(&mut self, batch: Unsent) -> Result<(), ChainError> {
         let Unsent {
+            made,
             updates,
             positions,
             final_through,
@@ -2644,7 +2665,8 @@ where
             }
         }
         envelopes.extend(positions);
-        self.fills_owed.extend(fills);
+        self.fills_owed
+            .extend(fills.into_iter().map(|row| (row, made)));
         self.store_fills().await;
         for envelope in envelopes {
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
@@ -2769,7 +2791,8 @@ where
         let Some(doubt) = self.doubtful.remove(&key) else {
             return Ok(());
         };
-        self.fills_owed.extend(doubt.row);
+        self.fills_owed
+            .extend(doubt.row.map(|row| (row, Made::Released)));
         self.store_fills().await;
         self.pending.leg(&doubt.envelope, doubt.block);
         self.send(FactsItem::Fact(Box::new(doubt.envelope))).await
@@ -2781,11 +2804,12 @@ where
         if self.fills_owed.is_empty() {
             return;
         }
-        let rows = std::mem::take(&mut self.fills_owed);
-        if let Err(error) = self.store.record_fills(rows.clone()).await {
+        let owed = std::mem::take(&mut self.fills_owed);
+        let rows = owed.iter().map(|(row, _)| row.clone()).collect();
+        if let Err(error) = self.store.record_fills(rows).await {
             warn!(%error, "followed wallets' fills could not be stored; finality waits for them");
             self.store_failed();
-            self.fills_owed = rows;
+            self.fills_owed = owed;
         }
     }
 
@@ -2806,9 +2830,9 @@ where
             .coverage
             .get(ChainFilter::Wallet(mark.wallet))
             .is_some()
-            && !self.fills_owed.contains(&mark)
+            && !self.fills_owed.iter().any(|(row, _)| *row == mark)
         {
-            self.fills_owed.push(mark);
+            self.fills_owed.push((mark, Made::Swept));
         }
     }
 
@@ -2875,7 +2899,9 @@ where
     }
 
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
-    /// `Unknown(finality_stalled)`.
+    /// `Unknown(finality_stalled)`. Facts not sent and fill rows not stored that released logs
+    /// made go with it: those logs were pending too, so their wallets are among these, and the
+    /// sweep hands their blocks again as late logs.
     fn cap_pending(&mut self) {
         let Some(head) = self.head else {
             return;
@@ -2888,6 +2914,15 @@ where
                 self.ledger.stalled(wallet);
             }
         }
+        self.unsent.retain(|batch| {
+            batch.made == Made::Swept
+                || batch
+                    .leg_blocks()
+                    .last()
+                    .is_none_or(|(block, _)| *block >= floor)
+        });
+        self.fills_owed
+            .retain(|(row, made)| *made == Made::Swept || row.block >= floor);
     }
 
     fn publish(&self) {
@@ -2952,6 +2987,12 @@ where
             retained_legs: self.legs.retained_legs(),
             pending_blocks: self.pending.blocks(),
             pending_facts: self.pending.facts(),
+            unsent_facts: self
+                .unsent
+                .iter()
+                .map(|batch| batch.updates.len().saturating_add(batch.positions.len()))
+                .sum(),
+            owed_fills: self.fills_owed.len(),
             block_times: self.times.len(),
             stalled_wallets: self.stalled.len(),
         };

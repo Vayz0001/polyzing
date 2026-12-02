@@ -1718,6 +1718,8 @@ async fn get_logs_failing_keeps_memory_bounded_marks_the_wallet_stalled_and_reco
         assert!(stats.retained_keys <= 2 * 402, "{stats:?}");
         assert!(stats.retained_legs <= 402, "{stats:?}");
         assert!(stats.block_times <= 2_100, "{stats:?}");
+        assert!(stats.unsent_facts <= 2 * 402, "{stats:?}");
+        assert!(stats.owed_fills <= 402, "{stats:?}");
         if block == 450 {
             at_15_minutes = Some(stats);
         }
@@ -1734,6 +1736,14 @@ async fn get_logs_failing_keeps_memory_bounded_marks_the_wallet_stalled_and_reco
     );
     assert!(
         stats.retained_keys.abs_diff(half.retained_keys) <= 8,
+        "flat: {half:?} then {stats:?}"
+    );
+    assert!(
+        stats.unsent_facts.abs_diff(half.unsent_facts) <= 8,
+        "flat: {half:?} then {stats:?}"
+    );
+    assert!(
+        stats.owed_fills.abs_diff(half.owed_fills) <= 8,
         "flat: {half:?} then {stats:?}"
     );
     assert!(rig.book().stalled.contains(&followed));
@@ -1773,6 +1783,78 @@ async fn get_logs_failing_keeps_memory_bounded_marks_the_wallet_stalled_and_reco
         0,
         "logs below the sequencer's floor were not missed live"
     );
+}
+
+/// 30 virtual minutes of a followed wallet's fills while the store fails one way: the gauge
+/// `measure` reads stays below the 400-block cap plus a sweep's range and is flat for the last
+/// minutes; once the store works again every fill is alerted once and stored.
+async fn store_failing_keeps_memory_bounded(
+    followed: Wallet,
+    fail: fn(&mut Faults, bool),
+    measure: fn(&ChainStats) -> usize,
+) {
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    fail(&mut rig.faults(), true);
+    let mut tx = 300;
+    let mut legs = Vec::new();
+    let mut at_27_minutes = None;
+    for block in 0..900_u64 {
+        tx += 1;
+        let fill = Spec::fill(tx, followed, Some(wallet(13)), 12, 1_000_000);
+        legs.push(fill.leg());
+        rig.block(vec![fill]).await;
+        let stats = rig.stats();
+        // What released logs made goes below the cap; what a sweep's late logs made stays, and
+        // holds finality below it, so it is within one sweep's range.
+        assert!(measure(&stats) <= 402 + 300, "{stats:?}");
+        if block == 800 {
+            at_27_minutes = Some(stats);
+        }
+    }
+    let stats = rig.stats();
+    let earlier = at_27_minutes.unwrap();
+    assert!(
+        measure(&stats).abs_diff(measure(&earlier)) <= 8,
+        "flat: {earlier:?} then {stats:?}"
+    );
+    assert!(rig.book().stalled.contains(&followed));
+
+    fail(&mut rig.faults(), false);
+    rig.until("finality catches up", 120, |rig| {
+        rig.stats().finality == pipeline_state::HEALTHY
+    })
+    .await;
+    assert_eq!(measure(&rig.stats()), 0);
+    let unalerted: Vec<_> = legs.iter().filter(|key| rig.alerts(key) != 1).collect();
+    assert!(
+        unalerted.is_empty(),
+        "{} fills not alerted once: {unalerted:?}",
+        unalerted.len()
+    );
+    assert_eq!(rig.stored_fills(followed).await.len(), legs.len());
+}
+
+#[tokio::test]
+async fn refused_fill_rows_keep_memory_bounded_and_are_all_stored_after() {
+    store_failing_keeps_memory_bounded(
+        wallet(12),
+        |faults, on| faults.record_fills = on,
+        |stats| stats.owed_fills,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn facts_waiting_for_recorded_revisions_keep_memory_bounded_and_all_go_out_after() {
+    store_failing_keeps_memory_bounded(
+        wallet(14),
+        |faults, on| faults.lookup = on,
+        |stats| stats.unsent_facts,
+    )
+    .await;
 }
 
 #[tokio::test]
