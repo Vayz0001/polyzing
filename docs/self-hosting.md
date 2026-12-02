@@ -20,7 +20,7 @@ docker compose exec -T polyzing polyzing admin setup-url
 The wait loop matters: first boot creates the master key and the setup token before the server
 answers, and `setup-url` needs the token. The last command prints a one-time setup link on your
 terminal only (never in the container logs). Open it in a browser on the same host, choose the
-Owner password (12 characters or more) and you are logged in at the login page.
+Owner password (12 characters or more), then sign in on the login page.
 
 The container binds `0.0.0.0:18080` inside and Compose publishes it on `127.0.0.1:18080` of the
 host, so nothing is reachable from the network until you add a reverse proxy.
@@ -29,17 +29,25 @@ The image is distroless (no shell), runs as UID 65532 and keeps all state in `/d
 `HEALTHCHECK` runs `polyzing healthcheck`. It ships `df` because the backup free-space check
 runs it; without a `df` on the PATH backups are refused.
 
-## Your first alert, through the API
+## Your first alert
+
+Open **Connector**, create a source and leave its “every event from this source” rule selected.
+Store the new API key somewhere private; it is shown only once. Choose **Send test event** beside
+the source, then follow the link to its alert. To send future alerts elsewhere, add a
+[destination](discord.md) and select it in the [rule editor](rules.md).
+
+### Using the API instead
 
 A rule needs a source to listen to. This block logs in, creates a source and a rule that sends
 every event from it to the inbox, posts the source's test event and lists the alerts. Set
-`PASSWORD` to the Owner password first. (The web pages for sources and rules are still being
-built; the API works today, and `/v1/openapi.yaml` describes it.)
+`PASSWORD` to the Owner password in a private shell before running the block. See the
+[connector API](connector-api.md) for app credentials.
 
 <!-- first-alert:start -->
 ```sh
 BASE=${BASE:-http://127.0.0.1:18080}
 JAR=$(mktemp)
+trap 'rm -f "$JAR"' EXIT
 curl -fsS --max-time 30 -c "$JAR" -H "Origin: $BASE" --data-urlencode "password=$PASSWORD" "$BASE/login" -o /dev/null
 CSRF=$(curl -fsS --max-time 30 -b "$JAR" "$BASE/" | sed -n 's/.*X-CSRF-Token": "\([^"]*\)".*/\1/p')
 api() { curl -fsS --max-time 30 -b "$JAR" -H "Origin: $BASE" -H "X-CSRF-Token: $CSRF" "$@"; }
@@ -72,10 +80,8 @@ Setup through the link is Linux-only: the token file's owner is checked through 
 
 ### Secret files
 
-Keep secret files (the password, the Discord token) and master-key backups outside the checkout, for
-example in `/srv/polyzing-secrets`, and never commit them: if they must sit in the checkout, add
-`secrets/` and `master.key.backup` to your `.gitignore`. The image build context already leaves
-everything but the sources out (see `.dockerignore`).
+Keep password files and master-key backups outside the checkout, for example in
+`/srv/polyzing-secrets`, and never commit them.
 
 A Compose `secrets: file:` is a bind mount: it keeps the host file's owner and mode. The container
 runs as UID 65532, so a 0600 file owned by you cannot be read there. Either
@@ -102,6 +108,12 @@ alerts.example.com {
 }
 ```
 
+Keep the published port on loopback. Point DNS at the proxy, expose HTTPS rather than port
+18080, and recreate the Compose service after changing its environment (`docker compose up -d`).
+Allow streaming responses through without buffering and keep the proxy's idle timeout above
+the stream's 15-second heartbeat.
+Do not record setup-link query strings, authorization headers or cookies in proxy logs.
+
 ## /metrics
 
 `GET /metrics` answers a loopback client or the logged-in Owner. "Loopback" means a connection
@@ -122,8 +134,8 @@ cannot expose metrics to the internet. Two consequences:
 with the same path. It exists for tests against a fake Discord. Do not set it to reach Discord
 through an HTTP proxy.
 
-The Discord bot is milestone 2 and not available yet. When it is, its token comes from
-`POLYZING_DISCORD_TOKEN_FILE` (a Compose secret), never from a plain variable.
+Use [Discord webhooks](discord.md) for channel notifications. A bot token is not needed;
+the Discord bot is not available in this version.
 
 ## Backups and the master key
 
@@ -139,6 +151,13 @@ for those.** Copy the key somewhere outside the checkout and keep it apart from 
 mkdir -p -m 0700 ~/polyzing-keys
 ( umask 077; docker compose cp polyzing:/data/keys/master.key ~/polyzing-keys/master.key )
 ```
+
+Copy completed database snapshots from `/data/backups` off the host too: a named volume is not
+protection against disk failure. To restore, stop PolyZing and use a **fresh** data directory or
+volume. Place the snapshot at `polyzing.db` and its matching key at `keys/master.key` before
+starting the service. Use the service UID, mode 0700 for `keys/` and 0600 for both files. Do not
+mix a snapshot with an old SQLite `-wal` or `-shm` file. Keep the original volume until recovery
+is verified. Test restores with outbound delivery blocked: restored pending rows can send again.
 
 ## Without Docker: systemd
 
