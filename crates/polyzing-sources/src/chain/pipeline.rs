@@ -26,7 +26,7 @@
 //! - **Watchdogs:** S1 silent for 5 s while heads advance is resubscribed, as is a subscription
 //!   two sweeps in a row found logs it missed after it went live, and one a provider refused.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +49,7 @@ use polyzing_store::markets::SourceCursors;
 use polyzing_store::seen::{SeenFact, SeenFacts};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::chain::backfill::{
     BACKFILL_RETRY, BACKFILL_TRIES, BACKFILL_WINDOW, Backfill, BackfillLogs, FetchError, Owing,
@@ -298,6 +298,33 @@ struct Request {
     tries: u32,
 }
 
+/// Facts made but not sent yet. A batch waits for its legs' block headers, so a leg's
+/// `occurred_at` is its own block's time, never an estimate: the engine records, and does not
+/// deliver, a fact from before a rule version's activation, comparing the two exactly.
+#[derive(Debug)]
+struct Unsent {
+    updates: Vec<LegUpdate>,
+    positions: Vec<Envelope>,
+    /// Legs at or below this block are final: the range a sweep applies, or the cursor.
+    final_through: Option<BlockNumber>,
+    /// Made by a sweep, whose retractions are final.
+    in_sweep: bool,
+    /// Block times already known for it, such as the headers its sweep read.
+    times: BTreeMap<BlockNumber, UtcMillis>,
+}
+
+impl Unsent {
+    fn leg_blocks(&self) -> BTreeSet<BlockNumber> {
+        self.updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } => Some(leg.block),
+                LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
+            })
+            .collect()
+    }
+}
+
 /// A started filter waiting for its subscriptions' live marks before its backfill.
 #[derive(Debug)]
 struct Awaiting {
@@ -333,6 +360,8 @@ struct Round {
     evidence: Evidence,
     lacking: Vec<Lacking>,
     resolutions: Vec<DecodedLog>,
+    /// Logs the sequencer had forgotten, handed on once the headers of their blocks are read.
+    late: Vec<DecodedLog>,
     /// The first block whose logs were dropped as removed during the first phase.
     dropped: Option<BlockNumber>,
 }
@@ -409,6 +438,8 @@ struct Chain<S> {
     finalized: Option<BlockNumber>,
     last_trade_log_at: Option<UtcMillis>,
     sweep: SweepPhase,
+    /// Facts waiting for their block times, in the order they were made.
+    unsent: VecDeque<Unsent>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
@@ -480,6 +511,7 @@ where
             finalized: None,
             last_trade_log_at: None,
             sweep: SweepPhase::Idle { next_at: now },
+            unsent: VecDeque::new(),
             final_through: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
@@ -719,6 +751,7 @@ where
         self.bases.clear();
         self.pending.clear();
         self.sweep = SweepPhase::Idle { next_at: now };
+        self.unsent.clear();
         self.final_through = None;
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
@@ -1306,6 +1339,7 @@ where
             self.started(resumed);
         }
         self.delete_coverage().await;
+        self.send_unsent().await?;
         self.spawn_probe();
         self.watchdogs(now);
         if matches!(self.sweep, SweepPhase::Idle { next_at } if now >= next_at) {
@@ -1541,7 +1575,7 @@ where
         self.final_through = Some(swept.to.number);
         let delivered = self.deliver_swept(&swept.provider, blocks).await;
         self.final_through = None;
-        delivered?;
+        let late = delivered?;
         let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
         let round = Round {
             provider: swept.provider,
@@ -1552,6 +1586,7 @@ where
             evidence,
             lacking,
             resolutions,
+            late,
             dropped,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
@@ -1573,6 +1608,15 @@ where
         {
             checks.headers.insert(through);
         }
+        // The headers of late fills and of resolutions carry the times they are sent with.
+        checks.headers.extend(
+            round
+                .late
+                .iter()
+                .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
+                .chain(&round.resolutions)
+                .map(|log| log.block),
+        );
         if checks.headers.is_empty() && checks.retries.is_empty() {
             return self.finish(round, Checked::default()).await;
         }
@@ -1588,12 +1632,13 @@ where
 
     /// Hands a sweep's logs to the sequencer: a log missed live goes out `delayed`, one the
     /// sequencer holds as removed is included again first, and one it had forgotten goes on as
-    /// late. Counts the subscriptions that missed a log after they went live.
+    /// late, in the second phase. Counts the subscriptions that missed a log after they went
+    /// live, and returns the late logs.
     async fn deliver_swept(
         &mut self,
         provider: &ProviderName,
         blocks: BTreeMap<(BlockNumber, BlockHash), Vec<(Carried, DecodedLog)>>,
-    ) -> Result<(), ChainError> {
+    ) -> Result<Vec<DecodedLog>, ChainError> {
         let mut missed: Vec<(Carried, LogKey)> = Vec::new();
         let mut fetched: FetchedBlocks = BTreeMap::new();
         for ((block, hash), logs) in blocks {
@@ -1622,7 +1667,6 @@ where
             .map(|(carried, _)| carried)
             .collect();
         self.release().await?;
-        self.apply_late(late, provider).await?;
         if !unseen.is_empty() {
             self.counters.sweep_found_unseen_total =
                 self.counters.sweep_found_unseen_total.saturating_add(1);
@@ -1638,16 +1682,18 @@ where
                 }
             }
         }
-        Ok(())
+        Ok(late)
     }
 
     /// Hands on final logs the sequencer had forgotten, each once by key whichever subscriptions
     /// matched it or however often its range is swept: their legs as delayed final facts, their
-    /// transfers to the ledger, in block and log index order.
+    /// transfers to the ledger, in block and log index order. `times` holds the headers the
+    /// sweep read for their blocks.
     async fn apply_late(
         &mut self,
         mut late: Vec<DecodedLog>,
         provider: &ProviderName,
+        times: BTreeMap<BlockNumber, UtcMillis>,
     ) -> Result<(), ChainError> {
         late.retain(|log| !log.removed && !self.late_handed.contains_key(&log.key));
         late.sort_by_key(|log| (log.block, log.key.log_index));
@@ -1673,7 +1719,7 @@ where
             .collect();
         let updates = LegAggregator::new().apply(&fills);
         let positions = self.ledger.late(&late);
-        self.emit(updates, positions).await
+        self.emit(updates, positions, times).await
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, and legs
@@ -1803,6 +1849,11 @@ where
             .chain(round.dropped)
             .chain(removed)
             .chain(
+                self.unsent
+                    .iter()
+                    .filter_map(|batch| batch.leg_blocks().first().copied()),
+            )
+            .chain(
                 self.coverage
                     .filters()
                     .filter(|filter| !round.flight.started.contains(filter))
@@ -1816,7 +1867,7 @@ where
 
     /// Settles a checked round: retracts what a reorg took, counts what a provider left out,
     /// confirms the range's pending legs, sends its resolutions and then its finality step.
-    async fn finish(&mut self, round: Round, checked: Checked) -> Result<(), ChainError> {
+    async fn finish(&mut self, mut round: Round, checked: Checked) -> Result<(), ChainError> {
         let now = self.clock.now();
         for header in checked.headers.values() {
             self.times.record(*header);
@@ -1883,7 +1934,19 @@ where
             metrics::counter!("sweep_missing_total").increment(missing);
         }
         self.final_through = Some(round.to.number);
-        let mut settled = self.redeliver(&round, refetched).await;
+        let mut settled = match self.redeliver(&round, refetched).await {
+            Ok(refetched_late) => {
+                let mut late = std::mem::take(&mut round.late);
+                late.extend(refetched_late);
+                let times = checked
+                    .headers
+                    .iter()
+                    .map(|(number, header)| (*number, header.time))
+                    .collect();
+                self.apply_late(late, &round.provider, times).await
+            }
+            Err(error) => Err(error),
+        };
         if settled.is_ok() {
             settled = self
                 .settle(&round, retracted, &canonical, &checked.headers, now)
@@ -1895,12 +1958,13 @@ where
 
     /// Hands what another provider returned for a lacking block to the sequencer like the
     /// sweep's own logs: a log the swept provider left out is present, so a recorded fact only
-    /// the other provider had is confirmed, and reaches the ledger, before the step.
+    /// the other provider had is confirmed, and reaches the ledger, before the step. Returns the
+    /// logs the sequencer had forgotten, which go on with the sweep's own late logs.
     async fn redeliver(
         &mut self,
         round: &Round,
         refetched: Vec<(ProviderName, Subscription, DecodedLog)>,
-    ) -> Result<(), ChainError> {
+    ) -> Result<Vec<DecodedLog>, ChainError> {
         let cursor = self.cursor.map(|cursor| cursor.number);
         let mut keys = HashSet::new();
         let mut blocks: BTreeMap<ProviderName, FetchedBlocks> = BTreeMap::new();
@@ -1921,15 +1985,15 @@ where
                 .or_default()
                 .push((subscription, log));
         }
-        if blocks.is_empty() {
-            return Ok(());
-        }
         let mut late = Vec::new();
+        if blocks.is_empty() {
+            return Ok(late);
+        }
         for (provider, blocks) in blocks {
             late.extend(self.deliver_blocks(&provider, blocks).late);
         }
         self.release().await?;
-        self.apply_late(late, &round.provider).await
+        Ok(late)
     }
 
     /// Hands fetched logs to the sequencer block by block and, within a block, in log index
@@ -2016,10 +2080,18 @@ where
         }
         for log in round.resolutions.iter().filter(|log| log.block <= through) {
             if let ChainEvent::Resolution(resolution) = &log.event {
+                // The sweep read the header of every resolution's block.
+                let Some(header) = headers.get(&log.block) else {
+                    error!(
+                        block = log.block.get(),
+                        "a resolution's block header is unknown; it is not sent"
+                    );
+                    continue;
+                };
                 let block = ChainBlock {
                     number: log.block,
                     hash: log.key.block_hash,
-                    time: self.times.time_of(log.block).unwrap_or(now),
+                    time: header.time,
                 };
                 self.resolve(resolution.clone().at(log.key.tx, block)).await;
             }
@@ -2073,19 +2145,99 @@ where
         self.pending.track(&released);
         let updates = self.legs.apply(&released);
         let positions = self.ledger.released(&released);
-        self.emit(updates, positions).await
+        self.emit(updates, positions, BTreeMap::new()).await
     }
 
-    /// Sends leg updates, enriched with their markets in one lookup, then `positions`; stores
-    /// the fills of followed wallets.
+    /// Queues leg updates and `positions` as one batch, with the block times already known for
+    /// it, and sends what can go.
     async fn emit(
         &mut self,
         updates: Vec<LegUpdate>,
         positions: Vec<Envelope>,
+        times: BTreeMap<BlockNumber, UtcMillis>,
     ) -> Result<(), ChainError> {
         if updates.is_empty() && positions.is_empty() {
             return Ok(());
         }
+        self.unsent.push_back(Unsent {
+            updates,
+            positions,
+            final_through: self
+                .final_through
+                .or(self.cursor.map(|cursor| cursor.number)),
+            in_sweep: self.final_through.is_some(),
+            times,
+        });
+        self.send_unsent().await
+    }
+
+    /// Sends the waiting batches in order, each once its legs' block headers are known: one
+    /// not remembered is read from the providers. A read that fails leaves the batch, and every
+    /// later one, waiting for the next tick.
+    async fn send_unsent(&mut self) -> Result<(), ChainError> {
+        while let Some(front) = self.unsent.front_mut() {
+            let mut missing = BTreeSet::new();
+            for block in front.leg_blocks() {
+                if front.times.contains_key(&block) {
+                    continue;
+                }
+                match self.times.get(block) {
+                    Some(header) => {
+                        front.times.insert(block, header.time);
+                    }
+                    None => {
+                        missing.insert(block);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let providers = self.providers.clone();
+                let read = on_first(&providers, |provider| {
+                    let missing = &missing;
+                    async move {
+                        let mut headers = Vec::with_capacity(missing.len());
+                        for number in missing {
+                            let tag = BlockTag::Number(*number);
+                            headers
+                                .push(provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?);
+                        }
+                        Ok(headers)
+                    }
+                })
+                .await;
+                let headers = match read {
+                    Ok((_, headers)) => headers,
+                    Err(error) => {
+                        warn!(%error, "block headers for facts could not be read; the facts wait");
+                        return Ok(());
+                    }
+                };
+                for header in headers {
+                    self.times.record(header);
+                    if let Some(front) = self.unsent.front_mut() {
+                        front.times.insert(header.number, header.time);
+                    }
+                }
+            }
+            let Some(batch) = self.unsent.pop_front() else {
+                break;
+            };
+            self.send_batch(batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends one batch's leg updates, enriched with their markets in one lookup, then its
+    /// position facts; stores the fills of followed wallets. Every leg's block time is in
+    /// `batch.times`.
+    async fn send_batch(&mut self, batch: Unsent) -> Result<(), ChainError> {
+        let Unsent {
+            updates,
+            positions,
+            final_through,
+            in_sweep,
+            times,
+        } = batch;
         let now = self.clock.now();
         let mut tokens: Vec<TokenId> = updates
             .iter()
@@ -2107,10 +2259,6 @@ where
             tokens.into_iter().zip(links).collect()
         };
         self.seed_revisions(&updates, now).await?;
-        let final_through = self
-            .final_through
-            .or(self.cursor.map(|cursor| cursor.number));
-        let in_sweep = self.final_through.is_some();
         let mut envelopes = Vec::with_capacity(updates.len() + positions.len());
         let mut fills = Vec::new();
         for update in updates {
@@ -2122,6 +2270,14 @@ where
                     delayed,
                 } => {
                     let mut leg = *leg;
+                    let Some(occurred_at) = times.get(&leg.block).copied() else {
+                        // send_unsent reads every leg's header before it sends a batch.
+                        error!(
+                            block = leg.block.get(),
+                            "a leg's block time is unknown; it is not sent"
+                        );
+                        continue;
+                    };
                     let fact_key = leg.fact_key(ChainId::POLYGON);
                     let revision = self
                         .bases
@@ -2137,7 +2293,6 @@ where
                     } else {
                         Finality::Pending
                     };
-                    let occurred_at = self.times.time_of(leg.block).unwrap_or(now);
                     if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
                         fills.extend(fill_row(&leg, revision, occurred_at));
                     }

@@ -213,6 +213,8 @@ pub(crate) struct Model {
     pub(crate) hot_hides: HashSet<u64>,
     /// The standby's own view, when it is on another fork.
     pub(crate) standby_fork: Option<Fork>,
+    /// Blocks from the first number on are this many seconds later than the two-second rhythm.
+    pub(crate) shift: Option<(u64, u64)>,
 }
 
 /// A provider on another fork: blocks from `from` on have other hashes there, and it counts
@@ -253,6 +255,15 @@ impl Model {
         1_764_504_000 + 2 * (n - FIRST_BLOCK)
     }
 
+    /// Block `n`'s timestamp, in seconds, shift included.
+    pub(crate) fn time_of(&self, n: u64) -> u64 {
+        let shift = match self.shift {
+            Some((from, seconds)) if n >= from => seconds,
+            _ => 0,
+        };
+        Self::time(n) + shift
+    }
+
     fn block_json(&self, n: u64) -> Value {
         self.block_json_on(n, true)
     }
@@ -264,7 +275,7 @@ impl Model {
                 "number": quantity(n),
                 "hash": hash,
                 "parentHash": self.hash_on(n - 1, hot).unwrap_or_else(|| format!("0x{:064x}", 0)),
-                "timestamp": quantity(Self::time(n)),
+                "timestamp": quantity(self.time_of(n)),
             }),
         }
     }
@@ -429,6 +440,11 @@ pub(crate) struct Book {
     pub(crate) ledger_legs: BTreeSet<FactKey>,
     /// Release batches the ledger got out of block and log index order.
     pub(crate) unordered: Vec<Vec<(u64, u64)>>,
+    /// When the rules were activated: the engine records a fact that occurred before, and does
+    /// not deliver it.
+    pub(crate) activated_at: Option<UtcMillis>,
+    /// Facts recorded, not delivered, as from before the activation.
+    pub(crate) before_activation: BTreeSet<FactKey>,
 }
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
@@ -523,6 +539,13 @@ impl Engine {
         let mut book = lock(&self.book);
         if stale {
             book.stale.push(key.clone());
+            return;
+        }
+        let before = book
+            .activated_at
+            .is_some_and(|activated| envelope.occurred_at < activated);
+        if alert && before {
+            book.before_activation.insert(key.clone());
             return;
         }
         let revision = book.revisions.entry(key.clone()).or_default();
@@ -1183,6 +1206,34 @@ impl Rig {
         self.block_with(logs, true).await
     }
 
+    /// Mines a block with `logs` and sends its logs before its head, as a provider may, then
+    /// lets two seconds pass.
+    pub(crate) async fn block_logs_first(&mut self, logs: Vec<Spec>) -> u64 {
+        let (n, head, notes) = {
+            let mut model = self.model();
+            let n = model.mine(logs.clone());
+            let hash = model.hash_of(n);
+            let notes: Vec<(Spec, Value)> = logs
+                .iter()
+                .enumerate()
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, false, &hash)))
+                .collect();
+            (n, model.block_json(n), notes)
+        };
+        for (spec, note) in notes {
+            self.sent += u64::try_from(
+                self.hot
+                    .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
+            )
+            .unwrap();
+        }
+        self.settle().await;
+        self.hot.notify(is_heads, head);
+        self.second().await;
+        self.second().await;
+        n
+    }
+
     /// Sends the logs of block `n` at its hash `hash` again, marked removed.
     pub(crate) async fn removed(&mut self, n: u64, hash: &str, logs: &[Spec]) {
         let notes: Vec<(Spec, Value)> = {
@@ -1653,6 +1704,25 @@ async fn an_idle_start_stores_its_coverage_only_after_its_gap_row() {
     assert_eq!(reason, GapReason::IdleStart);
     assert!(from <= through);
     assert_eq!(through + 1, covered.get());
+}
+
+#[tokio::test]
+async fn a_log_before_its_head_takes_its_own_block_time_across_an_activation() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // The next block comes five seconds late, and the rules were activated in between: two
+    // seconds after the last block would be before the activation, its own time is after it.
+    let next = rig.model().head + 1;
+    let previous = i64::try_from(Model::time(next - 1)).unwrap();
+    rig.model().shift = Some((next, 5));
+    rig.book().activated_at = Some(UtcMillis::from_millis((previous + 3) * 1_000));
+    let fill = Spec::fill(90, wallet(90), None, 7, 2_000_000);
+    let n = rig.block_logs_first(vec![fill.clone()]).await;
+    assert_eq!(n, next);
+    let own = UtcMillis::from_millis((previous + 7) * 1_000);
+    assert_eq!(rig.book().occurred.get(&fill.leg()), Some(&own));
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert!(rig.book().before_activation.is_empty());
 }
 
 /// The finality states, by name.
