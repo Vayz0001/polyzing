@@ -2,8 +2,428 @@
 //! watermark sent as `FactsItem::Cursor` after the facts it covers, market search (A §3.5,
 //! §3.12).
 //!
-//! Stub: U30 fills [`Catalogue`] (fields and methods) (milestone 2). Frozen by U2C: the name.
+//! [`Catalogue::run`] is the only thing that calls Gamma, and runs only while something needs
+//! the catalogue: a rule (A §3.12) or a market picker, which [`Catalogue::searches`] reports.
+//! The first run on an empty store syncs every open market, after reading the newest
+//! `updatedAt` as the starting watermark so changes during the walk are polled afterwards. Later
+//! starts never sync again: the store holds the catalogue and the watermarks.
+//!
+//! Every 10 s each ordering (`updatedAt`, `createdAt`, `closedTime`) is read newest first,
+//! back to its watermark minus 30 s, Gamma's own server time and never local time. The markets
+//! read are stored and handed to the token resolver, the listener's facts for them go on the
+//! facts lane, and the new watermark follows them, so it never commits before them (A §6.7). An
+//! ordering with no watermark yet starts from its newest page without facts, so a first start
+//! is not a burst of listings. Within one run a market the listener already had in the overlap
+//! is not handed to it again; after a restart the overlap is, and seen facts make the repeat a
+//! no-op.
+//!
+//! Frozen by U2C: the name [`Catalogue`].
 
-/// The process's one market catalogue; clones share it. Fields and methods: U30.
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::{self, BoxFuture};
+use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::ids::ConditionId;
+use polyzing_core::seams::{
+    CursorKey, EngineStopped, FactSink, FactsItem, GammaOrder, MarketHit, MarketQuery,
+    MarketSearchError, MarketSlug, OutcomeHit, SourceCursor, StopSignal,
+};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::markets::CatalogueMarket;
+use tokio::sync::watch;
+
+use super::client::{GammaClient, GammaLimit, GammaListing};
+use super::types::{GammaCursor, GammaMarket};
+use crate::data_api::client::ApiError;
+use crate::data_api::tokens::{DynStore, TokenResolver};
+
+/// How often each ordering is polled.
+pub const POLL_EVERY: Duration = Duration::from_secs(10);
+
+/// How far behind its watermark an incremental read goes back: Gamma can show a change late
+/// with an older timestamp.
+pub const OVERLAP: Duration = Duration::from_secs(30);
+
+const ORDERS: [GammaOrder; 3] = [
+    GammaOrder::UpdatedAt,
+    GammaOrder::CreatedAt,
+    GammaOrder::ClosedTime,
+];
+
+/// Turns the markets an incremental read found into facts: lifecycle (U36) emits listings from
+/// `createdAt` and closures from `closedTime`.
+pub trait CatalogueListener: Send + Sync {
+    /// The items to send for `markets`, read by `order`, before the watermark that covers
+    /// them. After a restart the markets of the 30 s overlap come again, so a fact must be keyed
+    /// by what it reports (A §3.7) for seen facts to make the repeat a no-op.
+    fn facts<'a>(
+        &'a self,
+        order: GammaOrder,
+        markets: &'a [CatalogueMarket],
+    ) -> BoxFuture<'a, Vec<FactsItem>>;
+}
+
+/// The process's one market catalogue; clones share it.
 #[derive(Clone, Debug)]
-pub struct Catalogue {}
+pub struct Catalogue {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    gamma: GammaClient,
+    store: Arc<dyn DynStore>,
+    tokens: TokenResolver,
+    facts: Arc<dyn FactSink>,
+    clock: Arc<dyn Clock>,
+    listener: Mutex<Option<Arc<dyn CatalogueListener>>>,
+    /// Set once the store is known to hold a synced catalogue.
+    synced: AtomicBool,
+    searches: watch::Sender<Option<UtcMillis>>,
+}
+
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Catalogue")
+            .field("synced", &self.synced)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a round of reads stopped early.
+#[derive(Debug, thiserror::Error)]
+enum RoundError {
+    #[error(transparent)]
+    Api(#[from] ApiError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Stopped(#[from] EngineStopped),
+}
+
+/// What one run knows of its orderings.
+#[derive(Debug, Default)]
+struct Polls {
+    /// The watermarks, once read from the store.
+    marks: Option<BTreeMap<GammaOrder, UtcMillis>>,
+    /// Per ordering, the markets of the overlap already handed to the listener in this run, by
+    /// their time in that ordering.
+    handed: BTreeMap<GammaOrder, BTreeSet<(UtcMillis, ConditionId)>>,
+}
+
+impl Catalogue {
+    /// A catalogue reading Gamma through `gamma`, keeping markets in the token resolver's store,
+    /// warming `tokens` with every market it stores, and sending facts and watermarks on
+    /// `facts`. It calls nothing until [`Catalogue::run`].
+    #[must_use]
+    pub fn new(
+        gamma: GammaClient,
+        tokens: TokenResolver,
+        facts: Arc<dyn FactSink>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let (searches, _) = watch::channel(None);
+        Self {
+            inner: Arc::new(Inner {
+                gamma,
+                store: tokens.store(),
+                tokens,
+                facts,
+                clock,
+                listener: Mutex::new(None),
+                synced: AtomicBool::new(false),
+                searches,
+            }),
+        }
+    }
+
+    /// Sets the listener that turns incremental reads into facts, replacing any before it.
+    pub fn set_listener(&self, listener: Arc<dyn CatalogueListener>) {
+        *self
+            .inner
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(listener);
+    }
+
+    /// The time of the latest search: an open market picker is demand for the catalogue
+    /// (A §3.12), which the sources controller reads here.
+    #[must_use]
+    pub fn searches(&self) -> watch::Receiver<Option<UtcMillis>> {
+        self.inner.searches.subscribe()
+    }
+
+    /// Syncs the catalogue if it never was, then polls every 10 s until `stop` or until the
+    /// engine stops. A failed round is logged and tried again at the next tick.
+    pub async fn run(&self, stop: StopSignal) {
+        let work = pin!(self.inner.work());
+        future::select(pin!(stop.stopped()), work).await;
+    }
+
+    /// Markets whose question or slug matches `query`, best match first, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// [`MarketSearchError::Unavailable`] before the first sync and when the store fails.
+    pub async fn search(
+        &self,
+        query: &MarketQuery,
+        limit: NonZeroU32,
+    ) -> Result<Vec<MarketHit>, MarketSearchError> {
+        self.inner.searched().await?;
+        self.inner
+            .store
+            .search_markets(query, limit)
+            .await
+            .map_err(unavailable)
+    }
+
+    /// The market with `slug`, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`MarketSearchError::Unavailable`] before the first sync and when the store fails.
+    pub async fn by_slug(&self, slug: &MarketSlug) -> Result<Option<MarketHit>, MarketSearchError> {
+        self.inner.searched().await?;
+        self.inner
+            .store
+            .market_by_slug(slug)
+            .await
+            .map_err(unavailable)
+    }
+
+    /// The stored markets among `conditions`, such as the tags of a market whose lifecycle
+    /// event is emitted.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    pub async fn markets(&self, conditions: &[ConditionId]) -> StoreResult<Vec<CatalogueMarket>> {
+        self.inner.store.markets(conditions).await
+    }
+}
+
+fn unavailable(error: StoreError) -> MarketSearchError {
+    tracing::warn!(%error, "market search failed");
+    MarketSearchError::Unavailable
+}
+
+/// The catalogue form of a Gamma market.
+fn catalogue_market(market: GammaMarket) -> CatalogueMarket {
+    CatalogueMarket {
+        condition_id: market.condition,
+        question: market.question,
+        slug: market.slug,
+        outcomes: market
+            .outcomes
+            .into_iter()
+            .map(|outcome| OutcomeHit {
+                label: outcome.label,
+                token: outcome.token,
+            })
+            .collect(),
+        tags: market.tags,
+        end_date: market.end_date,
+        protocol: market.protocol,
+        closed: market.closed,
+        updated_at: market.updated_at,
+    }
+}
+
+/// A market's time in `order`; `None` when Gamma gave none.
+const fn time_in(order: GammaOrder, market: &GammaMarket) -> Option<UtcMillis> {
+    match order {
+        GammaOrder::UpdatedAt => Some(market.updated_at),
+        GammaOrder::CreatedAt => market.created_at,
+        GammaOrder::ClosedTime => market.closed_time,
+    }
+}
+
+impl Inner {
+    /// Records a search as demand, and answers whether the store holds a synced catalogue.
+    async fn searched(&self) -> Result<(), MarketSearchError> {
+        self.searches.send_replace(Some(self.clock.now()));
+        if self.synced.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let key = [CursorKey::GammaWatermark(GammaOrder::UpdatedAt)];
+        let stored = self.store.source_cursors(&key).await.map_err(unavailable)?;
+        if stored.is_empty() {
+            return Err(MarketSearchError::Unavailable);
+        }
+        self.synced.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn work(&self) {
+        let mut polls = Polls::default();
+        let mut ticks = self.clock.interval(POLL_EVERY);
+        loop {
+            match self.round(&mut polls).await {
+                Ok(()) => {}
+                Err(RoundError::Stopped(_)) => return,
+                Err(error) => {
+                    metrics::counter!("gamma_catalogue_round_errors_total").increment(1);
+                    tracing::warn!(%error, "a catalogue round failed; trying again at the next tick");
+                }
+            }
+            ticks.tick().await;
+        }
+    }
+
+    async fn round(&self, polls: &mut Polls) -> Result<(), RoundError> {
+        let marks = match &mut polls.marks {
+            Some(marks) => marks,
+            slot @ None => slot.insert(self.watermarks().await?),
+        };
+        if let Entry::Vacant(unsynced) = marks.entry(GammaOrder::UpdatedAt)
+            && let Some(start) = self.sync().await?
+        {
+            unsynced.insert(start);
+        }
+        for order in ORDERS {
+            self.poll(order, polls).await?;
+        }
+        Ok(())
+    }
+
+    async fn watermarks(&self) -> Result<BTreeMap<GammaOrder, UtcMillis>, RoundError> {
+        let keys = ORDERS.map(CursorKey::GammaWatermark);
+        let stored = self.store.source_cursors(&keys).await?;
+        let marks: BTreeMap<GammaOrder, UtcMillis> = stored
+            .into_iter()
+            .filter_map(|cursor| match cursor {
+                SourceCursor::GammaWatermark { order, newest } => Some((order, newest)),
+                _ => None,
+            })
+            .collect();
+        if marks.contains_key(&GammaOrder::UpdatedAt) {
+            self.synced.store(true, Ordering::Release);
+        }
+        Ok(marks)
+    }
+
+    /// Stores and warms `markets`.
+    async fn keep(&self, markets: &[CatalogueMarket]) -> Result<(), RoundError> {
+        if markets.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .upsert_markets(markets.to_vec(), self.clock.now())
+            .await?;
+        self.tokens.catalogued(markets);
+        Ok(())
+    }
+
+    /// One page of `listing`, its markets converted.
+    async fn page(
+        &self,
+        listing: GammaListing,
+        cursor: Option<&GammaCursor>,
+    ) -> Result<(Vec<GammaMarket>, Option<GammaCursor>), RoundError> {
+        let page = self.gamma.markets(listing, GammaLimit::MAX, cursor).await?;
+        Ok((page.markets.parsed, page.next))
+    }
+
+    /// Walks every open market into the store, and sends the `updatedAt` watermark read before
+    /// the walk; returns it, or `None` when Gamma lists no market at all.
+    async fn sync(&self) -> Result<Option<UtcMillis>, RoundError> {
+        tracing::info!("syncing the market catalogue");
+        let (newest, _) = self
+            .page(GammaListing::Newest(GammaOrder::UpdatedAt), None)
+            .await?;
+        let start = newest.iter().map(|market| market.updated_at).max();
+        let mut cursor = None;
+        let mut synced = 0_usize;
+        loop {
+            let (markets, next) = self.page(GammaListing::Open, cursor.as_ref()).await?;
+            let markets: Vec<CatalogueMarket> = markets.into_iter().map(catalogue_market).collect();
+            synced = synced.saturating_add(markets.len());
+            self.keep(&markets).await?;
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        self.facts
+            .send(FactsItem::Cursor(SourceCursor::GammaWatermark {
+                order: GammaOrder::UpdatedAt,
+                newest: start,
+            }))
+            .await?;
+        self.synced.store(true, Ordering::Release);
+        tracing::info!(markets = synced, "the market catalogue is synced");
+        Ok(Some(start))
+    }
+
+    /// Reads `order` back to its watermark minus the overlap, or only its newest page when it
+    /// has none, and sends what it found before the new watermark.
+    async fn poll(&self, order: GammaOrder, polls: &mut Polls) -> Result<(), RoundError> {
+        let marks = polls.marks.get_or_insert_with(BTreeMap::new);
+        let mark = marks.get(&order).copied();
+        let since = mark.map(|mark| mark.saturating_sub(OVERLAP));
+        let handed = polls.handed.entry(order).or_default();
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut newest = mark;
+        let mut cursor = None;
+        loop {
+            let (page, next) = self
+                .page(GammaListing::Newest(order), cursor.as_ref())
+                .await?;
+            let mut reached = next.is_none() || since.is_none();
+            let mut fresh: Vec<CatalogueMarket> = Vec::new();
+            for market in page {
+                let Some(at) = time_in(order, &market) else {
+                    continue;
+                };
+                if since.is_some_and(|since| at < since) {
+                    reached = true;
+                    continue;
+                }
+                newest = newest.max(Some(at));
+                if handed.insert((at, market.condition)) {
+                    fresh.push(catalogue_market(market));
+                }
+            }
+            self.keep(&fresh).await?;
+            if let (Some(listener), Some(_)) = (&listener, since) {
+                for item in listener.facts(order, &fresh).await {
+                    self.facts.send(item).await?;
+                }
+            }
+            match next {
+                Some(next) if !reached => cursor = Some(next),
+                _ => break,
+            }
+        }
+        // Only the overlap can come again; older entries are dropped.
+        if let Some(floor) = newest.map(|newest| newest.saturating_sub(OVERLAP)) {
+            handed.retain(|(at, _)| *at >= floor);
+        }
+        if let Some(newest) = newest
+            && Some(newest) > mark
+        {
+            self.facts
+                .send(FactsItem::Cursor(SourceCursor::GammaWatermark {
+                    order,
+                    newest,
+                }))
+                .await?;
+            marks.insert(order, newest);
+        }
+        Ok(())
+    }
+}
