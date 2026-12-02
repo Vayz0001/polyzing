@@ -248,6 +248,8 @@ pub(crate) struct Model {
     pub(crate) hot_limits_headers: bool,
     /// Block headers, by number, both providers leave unanswered while listed.
     pub(crate) hang_headers: HashSet<u64>,
+    /// The standby fails to serve a block header asked for by hash while set.
+    pub(crate) standby_hides_headers: bool,
     /// Blocks of the forks with these salts are this many seconds later than the others.
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
@@ -1093,6 +1095,12 @@ impl Rig {
                     return RpcReply::Status {
                         status: 429,
                         retry_after: Some(120),
+                    };
+                }
+                if !on_hot && model.standby_hides_headers {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
                     };
                 }
                 let block =
@@ -2785,6 +2793,61 @@ async fn a_rate_limited_header_read_never_holds_the_chain_task_back() {
     for _ in 0..5 {
         rig.tick().await;
     }
+}
+
+#[tokio::test]
+async fn a_held_preferred_provider_delays_a_leg_but_never_the_chain_task() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // The hot provider serves the first header, so header reads go to it first.
+    let first = Spec::fill(93, wallet(93), None, 7, 2_000_000);
+    fill_before_its_head(&mut rig, &first).await;
+    // It answers the next one with 429 and Retry-After 120, and holds its later calls back; the
+    // standby cannot serve that header, so the next read waits on the held provider.
+    {
+        let mut model = rig.model();
+        model.hot_limits_headers = true;
+        model.standby_hides_headers = true;
+    }
+    let second = Spec::fill(94, wallet(94), None, 7, 2_000_000);
+    let (n, note) = {
+        let mut model = rig.model();
+        let n = model.mine(vec![second.clone()]);
+        let hash = model.hash_of(n);
+        (n, model.log_json(n, 0, &second, false, &hash))
+    };
+    let calls = rig.hot.calls().len();
+    let sent = rig
+        .hot
+        .notify(|params| is_logs(params) && matches(&params[1], &second), note);
+    assert_eq!(sent, 1);
+    let limited = |rig: &Rig| {
+        rig.hot.calls()[calls..]
+            .iter()
+            .any(|call| call.method == "eth_getBlockByHash")
+    };
+    for _ in 0..10 {
+        if limited(&rig) {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(limited(&rig), "the hot provider was asked for the header");
+    rig.model().hot_limits_headers = false;
+    // Every tick completes through the two-minute hold, while the leg waits for its header.
+    for _ in 0..110 {
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&second.leg()), 0, "the leg waits for its header");
+    for _ in 0..30 {
+        if rig.alerts(&second.leg()) == 1 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&second.leg()), 1, "the leg alerts after the hold");
+    let own = UtcMillis::from_millis(i64::try_from(Model::time(n)).unwrap() * 1_000);
+    assert_eq!(rig.book().occurred.get(&second.leg()), Some(&own));
 }
 
 #[tokio::test]
