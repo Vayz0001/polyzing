@@ -187,8 +187,20 @@ mod tests {
 
     #[test]
     fn migration_0008_applies_after_the_later_migrations_once_written() {
+        // This build, plus a reserved zero-byte stub after its last migration, as a later unit
+        // may add.
+        let last = MIGRATIONS.last().unwrap();
+        let build: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .chain([Migration {
+                version: last.version + 1,
+                name: "reserved",
+                sql: "",
+            }])
+            .collect();
         // A database migrated while 0008 was still a zero-byte stub, then by this build.
-        let stubbed: Vec<Migration> = MIGRATIONS
+        let stubbed: Vec<Migration> = build
             .iter()
             .map(|migration| Migration {
                 sql: if migration.version == 8 {
@@ -199,12 +211,6 @@ mod tests {
                 ..*migration
             })
             .collect();
-        let later: Vec<u32> = MIGRATIONS
-            .iter()
-            .map(|migration| migration.version)
-            .filter(|version| *version > 8)
-            .collect();
-        assert!(!later.is_empty(), "this build has migrations after 0008");
         // Zero-byte stubs of other units are skipped until written, as 0008 was.
         let written = |migrations: &[Migration]| -> Vec<u32> {
             migrations
@@ -213,6 +219,11 @@ mod tests {
                 .map(|migration| migration.version)
                 .collect()
         };
+        let later: Vec<u32> = written(&build)
+            .into_iter()
+            .filter(|version| *version > 8)
+            .collect();
+        assert!(!later.is_empty(), "this build has migrations after 0008");
         let mut conn = Connection::open_in_memory().unwrap();
         let first = migrate(&mut conn, &stubbed, T0).unwrap();
         // Every written migration but 0008 is applied, the last of this build included.
@@ -231,9 +242,9 @@ mod tests {
         assert_eq!(before, later, "every later migration is recorded first");
 
         // The upgrade applies exactly 0008, after them, and nothing else.
-        assert_eq!(migrate(&mut conn, MIGRATIONS, T0).unwrap(), [8]);
-        assert_eq!(recorded(&conn), written(MIGRATIONS));
-        assert!(migrate(&mut conn, MIGRATIONS, T0).unwrap().is_empty());
+        assert_eq!(migrate(&mut conn, &build, T0).unwrap(), [8]);
+        assert_eq!(recorded(&conn), written(&build));
+        assert!(migrate(&mut conn, &build, T0).unwrap().is_empty());
         let table: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'discord_installations')",
