@@ -13,6 +13,7 @@ use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{ChainFilter, PositionState};
 use polyzing_store::chain::{Fill, FillState, GapReason};
+use polyzing_testkit::fake_rpc::FakeRpc;
 
 use crate::u31_pipeline::{
     DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_logs, matches,
@@ -1258,6 +1259,16 @@ async fn a_removal_while_a_rounds_checks_are_out_keeps_its_late_logs_out_and_fin
     rig.model().reorg(b, &[]);
     let read = rig.stats().logs_read;
     let removal = rig.model().log_json(b, 0, &transfer, true, &old_b);
+    // The restart's subscriptions may not all be in place yet.
+    let carries = |fake: &FakeRpc| {
+        fake.subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], &transfer))
+    };
+    eventually("a provider carries the transfer subscription", || {
+        carries(&rig.hot) || carries(&rig.standby)
+    })
+    .await;
     let sent = [&rig.hot, &rig.standby]
         .iter()
         .map(|fake| {
