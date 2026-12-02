@@ -2,15 +2,33 @@
 //! method, `eth_subscription` notifications, freezes and dropped connections, and a record of
 //! every call, so provider, pipeline and positions tests run without network.
 //!
-//! Stub: U2C declared the signatures; U27 fills them (milestone 2).
+//! HTTP and the socket listen on two ports. `eth_subscribe` and `eth_unsubscribe` over the socket
+//! are built in: a subscription lives until it is cancelled or its socket closes, and
+//! [`FakeRpc::notify`] reaches it. A handler set with [`FakeRpc::on`] for `eth_subscribe` can refuse
+//! a subscription by answering anything but a result. A frozen fake keeps its sockets open,
+//! records what arrives and answers nothing: socket requests sent while frozen are never answered,
+//! and HTTP requests wait for [`FakeRpc::thaw`]. A request answered [`RpcReply::Hang`] waits until
+//! the fake shuts down and then gets a 503.
 
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use polyzing_core::clock::Clock;
-use serde_json::Value;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures_util::{SinkExt as _, StreamExt as _};
+use polyzing_core::clock::{Clock, UtcMillis};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_websockets::{Message, WebSocketStream};
 
-use crate::loopback::LoopbackError;
+use crate::loopback::{LoopbackError, LoopbackServer, spawn_loopback_http, spawn_loopback_ws};
 
 /// What the fake answers one JSON-RPC call with.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,11 +71,54 @@ pub struct RpcCall {
     pub method: String,
     /// The params.
     pub params: Value,
+    /// When it arrived, on the fake's clock.
+    pub at: UtcMillis,
 }
 
-/// A fake provider. Fields: U27.
-#[derive(Debug)]
-pub struct FakeRpc {}
+/// What the fake answers a method with, given its params.
+type Handler = Arc<dyn Fn(&Value) -> RpcReply + Send + Sync>;
+
+/// A fake provider.
+pub struct FakeRpc {
+    http: LoopbackServer,
+    ws: LoopbackServer,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for FakeRpc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeRpc")
+            .field("http", &self.http.addr())
+            .field("ws", &self.ws.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+struct Shared {
+    clock: Arc<dyn Clock>,
+    state: Mutex<Inner>,
+    /// False while frozen.
+    answering: watch::Sender<bool>,
+    /// True once the fake shuts down.
+    stopping: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Inner {
+    handlers: HashMap<String, Handler>,
+    calls: Vec<RpcCall>,
+    sockets: BTreeMap<u64, Socket>,
+    next_socket: u64,
+    next_subscription: u64,
+}
+
+/// One open socket: where its outgoing text goes, its live subscriptions by id, and how to
+/// close it.
+struct Socket {
+    outgoing: mpsc::UnboundedSender<String>,
+    subscriptions: BTreeMap<String, Value>,
+    close: Option<oneshot::Sender<()>>,
+}
 
 impl FakeRpc {
     /// Starts the fake on an ephemeral loopback port; `clock` stamps what it records.
@@ -65,69 +126,106 @@ impl FakeRpc {
     /// # Errors
     ///
     /// The I/O error when it cannot bind.
-    #[expect(clippy::todo, reason = "stub: U27")]
-    pub async fn spawn(_clock: Arc<dyn Clock>) -> io::Result<Self> {
-        todo!()
+    pub async fn spawn(clock: Arc<dyn Clock>) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            clock,
+            state: Mutex::new(Inner::default()),
+            answering: watch::Sender::new(true),
+            stopping: watch::Sender::new(false),
+        });
+        let router = Router::new()
+            .fallback(http_call)
+            .with_state(Arc::clone(&shared));
+        let http = spawn_loopback_http(router).await?;
+        let for_sockets = Arc::clone(&shared);
+        let ws = spawn_loopback_ws(move |_, socket| serve_socket(Arc::clone(&for_sockets), socket))
+            .await?;
+        Ok(Self { http, ws, shared })
     }
 
     /// `http://127.0.0.1:<port>`, for calls over HTTP.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn http_url(&self) -> String {
-        todo!()
+        self.http.http_url()
     }
 
     /// `ws://127.0.0.1:<port>`, for subscriptions and calls over a socket.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn ws_url(&self) -> String {
-        todo!()
+        self.ws.ws_url()
     }
 
     /// Answers every later call of `method` with what `reply` returns for its params. A method
     /// without an answer gets JSON-RPC error -32601.
-    #[expect(clippy::todo, reason = "stub: U27")]
-    pub fn on(&self, _method: &str, _reply: impl Fn(&Value) -> RpcReply + Send + Sync + 'static) {
-        todo!()
+    pub fn on(&self, method: &str, reply: impl Fn(&Value) -> RpcReply + Send + Sync + 'static) {
+        self.shared
+            .lock()
+            .handlers
+            .insert(method.to_owned(), Arc::new(reply));
     }
 
     /// Sends `result` as an `eth_subscription` notification to every live subscription whose
     /// `eth_subscribe` params `matches` accepts, and returns how many got it.
-    #[expect(clippy::todo, reason = "stub: U27")]
-    pub fn notify(&self, _matches: impl Fn(&Value) -> bool, _result: Value) -> usize {
-        todo!()
+    pub fn notify(&self, matches: impl Fn(&Value) -> bool, result: Value) -> usize {
+        if !*self.shared.answering.borrow() {
+            return 0;
+        }
+        let state = self.shared.lock();
+        let mut sent = 0;
+        for socket in state.sockets.values() {
+            for (id, params) in &socket.subscriptions {
+                if !matches(params) {
+                    continue;
+                }
+                let notification = json!({
+                    "jsonrpc": "2.0",
+                    "method": "eth_subscription",
+                    "params": { "subscription": id, "result": result },
+                });
+                if socket.outgoing.send(notification.to_string()).is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+        sent
     }
 
     /// Stops answering and notifying, keeping every connection open: a frozen provider.
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn freeze(&self) {
-        todo!()
+        self.shared.answering.send_replace(false);
     }
 
     /// Answers and notifies again after [`FakeRpc::freeze`].
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn thaw(&self) {
-        todo!()
+        self.shared.answering.send_replace(true);
     }
 
     /// Closes every open socket and drops every live subscription.
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn drop_connections(&self) {
-        todo!()
+        let sockets = std::mem::take(&mut self.shared.lock().sockets);
+        for (_, mut socket) in sockets {
+            if let Some(close) = socket.close.take() {
+                // A socket whose task already ended has nothing left to close.
+                let _ = close.send(());
+            }
+        }
     }
 
     /// Every call received so far, in arrival order.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn calls(&self) -> Vec<RpcCall> {
-        todo!()
+        self.shared.lock().calls.clone()
     }
 
     /// The `eth_subscribe` params of every live subscription.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub fn subscriptions(&self) -> Vec<Value> {
-        todo!()
+        let state = self.shared.lock();
+        state
+            .sockets
+            .values()
+            .flat_map(|socket| socket.subscriptions.values().cloned())
+            .collect()
     }
 
     /// Stops the fake once the calls in flight are answered.
@@ -135,8 +233,202 @@ impl FakeRpc {
     /// # Errors
     ///
     /// [`LoopbackError`] when the server task failed.
-    #[expect(clippy::todo, reason = "stub: U27")]
     pub async fn shutdown(self) -> Result<(), LoopbackError> {
-        todo!()
+        self.shared.stopping.send_replace(true);
+        self.shared.answering.send_replace(true);
+        self.http.shutdown().await?;
+        self.ws.shutdown().await
     }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // Every change is one insert, remove or push, so a poisoned state is still whole.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a call and returns the answer its handler gives.
+    fn record(&self, transport: Transport, method: &str, params: &Value) -> Option<Handler> {
+        let mut state = self.lock();
+        state.calls.push(RpcCall {
+            transport,
+            method: method.to_owned(),
+            params: params.clone(),
+            at: self.clock.now(),
+        });
+        state.handlers.get(method).cloned()
+    }
+
+    async fn until_answering(&self) {
+        let mut answering = self.answering.subscribe();
+        let mut stopping = self.stopping.subscribe();
+        tokio::select! {
+            // Both senders live as long as this.
+            _ = answering.wait_for(|answering| *answering) => {}
+            _ = stopping.wait_for(|stopping| *stopping) => {}
+        }
+    }
+
+    async fn until_stopping(&self) {
+        let mut stopping = self.stopping.subscribe();
+        // The sender lives as long as this.
+        let _ = stopping.wait_for(|stopping| *stopping).await;
+    }
+
+    /// Takes one socket message; returns the answer to send, if any.
+    fn on_socket_text(&self, socket: u64, text: &str) -> Option<String> {
+        let request: Value = serde_json::from_str(text).ok()?;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let method = request.get("method").and_then(Value::as_str)?.to_owned();
+        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        let handler = self.record(Transport::Ws, &method, &params);
+        if !*self.answering.borrow() {
+            return None;
+        }
+        let reply = handler.map_or_else(|| unknown_method(&method), |handler| handler(&params));
+        let reply = match (method.as_str(), reply) {
+            ("eth_subscribe", RpcReply::Result(_)) => self.subscribe(socket, params),
+            ("eth_subscribe", RpcReply::Error { code: -32601, .. }) => {
+                self.subscribe(socket, params)
+            }
+            ("eth_unsubscribe", RpcReply::Error { code: -32601, .. }) => {
+                self.unsubscribe(socket, &params)
+            }
+            (_, reply) => reply,
+        };
+        let answer = match reply {
+            RpcReply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            RpcReply::Error { code, message } => error_answer(&id, code, &message),
+            RpcReply::Status { status, .. } => error_answer(&id, -32603, &format!("HTTP {status}")),
+            RpcReply::Hang => return None,
+        };
+        Some(answer.to_string())
+    }
+
+    fn subscribe(&self, socket: u64, params: Value) -> RpcReply {
+        let mut state = self.lock();
+        state.next_subscription += 1;
+        let id = format!("{:#x}", state.next_subscription);
+        match state.sockets.get_mut(&socket) {
+            Some(open) => {
+                open.subscriptions.insert(id.clone(), params);
+                RpcReply::Result(Value::String(id))
+            }
+            None => RpcReply::Error {
+                code: -32000,
+                message: "the socket is closed".to_owned(),
+            },
+        }
+    }
+
+    fn unsubscribe(&self, socket: u64, params: &Value) -> RpcReply {
+        let id = params.get(0).and_then(Value::as_str).unwrap_or_default();
+        let mut state = self.lock();
+        let removed = state
+            .sockets
+            .get_mut(&socket)
+            .is_some_and(|open| open.subscriptions.remove(id).is_some());
+        RpcReply::Result(Value::Bool(removed))
+    }
+}
+
+fn unknown_method(method: &str) -> RpcReply {
+    RpcReply::Error {
+        code: -32601,
+        message: format!("the method {method} does not exist"),
+    }
+}
+
+fn error_answer(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// Answers one JSON-RPC call over HTTP.
+async fn http_call(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let handler = shared.record(Transport::Http, method, &params);
+    shared.until_answering().await;
+    let reply = handler.map_or_else(|| unknown_method(method), |handler| handler(&params));
+    let answer = match reply {
+        RpcReply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        RpcReply::Error { code, message } => error_answer(&id, code, &message),
+        RpcReply::Status {
+            status,
+            retry_after,
+        } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut response = status.into_response();
+            if let Some(seconds) = retry_after {
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from(seconds));
+            }
+            return response;
+        }
+        RpcReply::Hang => {
+            shared.until_stopping().await;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let mut response = Response::new(Body::from(answer.to_string()));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+/// Serves one socket until either side closes it or [`FakeRpc::drop_connections`] does.
+async fn serve_socket(shared: Arc<Shared>, socket: WebSocketStream<TcpStream>) {
+    // Nagle's algorithm would hold each notification until the client's delayed ACK, tens of
+    // real milliseconds in which a test's virtual clock runs on. A socket that cannot turn it off
+    // is closed, which the test sees as a dropped connection.
+    if socket.get_ref().set_nodelay(true).is_err() {
+        return;
+    }
+    let (outgoing_tx, mut outgoing) = mpsc::unbounded_channel();
+    let (close, mut closed) = oneshot::channel();
+    let id = {
+        let mut state = shared.lock();
+        state.next_socket += 1;
+        let id = state.next_socket;
+        state.sockets.insert(
+            id,
+            Socket {
+                outgoing: outgoing_tx,
+                subscriptions: BTreeMap::new(),
+                close: Some(close),
+            },
+        );
+        id
+    };
+    let (mut sink, mut stream) = socket.split();
+    loop {
+        tokio::select! {
+            _ = &mut closed => break,
+            Some(text) = outgoing.recv() => {
+                if sink.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+            }
+            frame = stream.next() => match frame {
+                Some(Ok(message)) => {
+                    let answer = message.as_text().and_then(|text| shared.on_socket_text(id, text));
+                    if let Some(answer) = answer
+                        && sink.send(Message::text(answer)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(Err(_)) | None => break,
+            },
+        }
+    }
+    shared.lock().sockets.remove(&id);
 }
