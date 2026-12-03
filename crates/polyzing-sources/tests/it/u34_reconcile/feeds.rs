@@ -1441,3 +1441,188 @@ fn a_caller_counts_a_new_legs_rounded_rows_once() {
         Some(&1)
     );
 }
+
+#[tokio::test]
+async fn blind_spans_reach_the_read_time_and_the_floor_and_include_their_ends() {
+    let clock = ManualClock::new(START);
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let now = secs(START);
+    let followed = wallet(0x0f);
+    let taker_row = |at: i64| {
+        row_json(&row(
+            wallet(0x01),
+            tx(u64::try_from(at).unwrap()),
+            at_secs(at),
+        ))
+    };
+    let garbled = taker_row(now - 1).replace(r#""side":"BUY""#, r#""side":"HOLD""#);
+    // Rejected rows first on the first page and last on the last one.
+    let taker_page = page(
+        &[
+            garbled.clone(),
+            taker_row(now - 2),
+            taker_row(now - 10),
+            garbled,
+        ],
+        None,
+    );
+    let full_at = |n: u64, at: i64| row(followed, tx(n), at_secs(at));
+    let at_read = full_at(200, now);
+    let tied_first = full_at(201, now - 2);
+    let between = full_at(202, now - 5);
+    let tied_last = full_at(203, now - 10);
+    let above_floor = full_at(204, now - 29);
+    let full_page = rows_page(
+        &[
+            at_read.clone(),
+            tied_first.clone(),
+            between.clone(),
+            tied_last.clone(),
+            above_floor.clone(),
+        ],
+        None,
+    );
+    fake.on("/v2/trades", move |request| {
+        if param(request, "taker_only") == Some("true") {
+            taker_page.clone()
+        } else {
+            full_page.clone()
+        }
+    });
+    let (client, _) = client(&clock, &fake.origin());
+    let floor = Some(at_secs(now - 30));
+    let both = bounded(read(
+        &client,
+        &clock,
+        limit(10),
+        Watermarks {
+            full: floor,
+            taker: floor,
+        },
+    ))
+    .await;
+    assert_eq!(
+        both.taker.blind,
+        [
+            Blind {
+                from: at_secs(now - 2),
+                through: START,
+            },
+            Blind {
+                from: at_secs(now - 30),
+                through: at_secs(now - 10),
+            },
+        ]
+    );
+    let groups = group(&both, &[followed].into_iter().collect());
+    let seen: Vec<(RowKey, Seen)> = groups
+        .iter()
+        .filter(|group| group.key.wallet == followed)
+        .map(|group| (group.key, group.seen))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (RowKey::of(&at_read), Seen::FullUnchecked),
+            (RowKey::of(&tied_first), Seen::FullUnchecked),
+            (RowKey::of(&between), Seen::FullOnly),
+            (RowKey::of(&tied_last), Seen::FullUnchecked),
+            (RowKey::of(&above_floor), Seen::FullUnchecked),
+        ]
+    );
+    let resolver = Recording::new(MarketLink::Unknown);
+    let built = builder(&resolver)
+        .build(&groups, Some(reference()), START)
+        .await
+        .unwrap();
+    let unknown: Vec<RowKey> = built
+        .refused
+        .iter()
+        .filter(|refused| refused.reason == LegError::RoleUnknown)
+        .map(|refused| refused.key)
+        .collect();
+    assert_eq!(
+        unknown,
+        [
+            RowKey::of(&at_read),
+            RowKey::of(&tied_first),
+            RowKey::of(&tied_last),
+            RowKey::of(&above_floor),
+        ]
+    );
+    let made = built
+        .legs
+        .iter()
+        .map(leg_of)
+        .find(|leg| leg.wallet == followed)
+        .expect("the maker leg between the spans");
+    assert_eq!((made.tx, made.role), (between.tx, Role::Maker));
+    fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_maker_row_whose_full_feed_continuation_failed_builds_no_leg() {
+    let now = secs(START);
+    let followed = wallet(0x0f);
+    let made = row(followed, tx(7), at_secs(now - 5));
+    let resolver = Recording::new(MarketLink::Unknown);
+    for (truncated_at, built_roles) in [(Some(at_secs(now - 5)), 0), (None, 1)] {
+        let mut full = walked(TradeFeed::Full, vec![made.clone()], None);
+        full.truncated_at = truncated_at;
+        let taker = walked(TradeFeed::Taker, Vec::new(), Some((now - 60, now)));
+        let groups = group(&Read { full, taker }, &[followed].into_iter().collect());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].seen, Seen::FullOnly);
+        let built = builder(&resolver)
+            .build(&groups, Some(reference()), START)
+            .await
+            .unwrap();
+        assert_eq!(built.legs.len(), built_roles, "{truncated_at:?}");
+        if truncated_at.is_some() {
+            assert_eq!(groups[0].full_fills, Fills::Partial);
+            assert_eq!(
+                built.refused,
+                [Refused {
+                    key: RowKey::of(&made),
+                    reason: LegError::Incomplete,
+                }]
+            );
+        } else {
+            assert_eq!(leg_of(&built.legs[0]).role, Role::Maker);
+        }
+    }
+}
+
+#[test]
+fn merged_repeats_are_counted_by_feed() {
+    let now = secs(START);
+    let rows = seconds_back(now, 3);
+    let ((), counters) = counted::observed(async {
+        let clock = ManualClock::new(START);
+        let fake = FakeDataApi::spawn().await.unwrap();
+        // Page 2 repeats page 1's last row.
+        script(
+            &fake,
+            vec![
+                (None, rows_page(&rows[0..2], Some("p2"))),
+                (Some("p2"), rows_page(&rows[1..3], None)),
+            ],
+        );
+        let (client, _) = client(&clock, &fake.origin());
+        let walked = bounded(walk(&client, &clock, TradeFeed::Full, limit(2), None)).await;
+        assert_eq!(walked.merged, 1);
+        assert_eq!(walked.rows.len(), 3);
+        fake.shutdown().await.unwrap();
+    });
+    assert_eq!(
+        counters.get("data_api_rows_merged_total{feed=full}"),
+        Some(&1)
+    );
+    assert_eq!(
+        counters
+            .get("data_api_rows_merged_total{feed=taker}")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+}
