@@ -2146,6 +2146,10 @@ async fn more_held_rows_than_one_read_asks_take_turns_so_an_answerable_tail_is_a
     let mut h = Harness::new(following(&[followed])).await;
     h.start().await;
     let n = h.block(Vec::new(), true).await;
+    // The cursor stands before the API publishes the rows, so the walk that first reads them asks
+    // a read's worth and receipts-only turns ask the rest.
+    h.cursor_past(block_time(n)).await;
+    let stalled = h.stall().await;
     // Twice a read's receipts at one time fail for good; one more, not on chain, answers.
     let failing: Vec<Spec> = (0..40)
         .map(|i| Spec::fill(7_301 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
@@ -2157,10 +2161,29 @@ async fn more_held_rows_than_one_read_asks_take_turns_so_an_answerable_tail_is_a
     }
     let row = row_of(&tail, n, 1_000_000);
     h.feeds.add(TradeFeed::Full, row.clone());
-    h.cursor_past(row.at).await;
-    h.past_the_lag(row.at).await;
-    let stalled = h.stall().await;
-    h.turns(4).await;
+    assert_eq!(h.stats().receipts, 0, "{:?}", h.stats());
+    h.turn().await;
+    assert_eq!(h.stats().receipts, 20, "{:?}", h.stats());
+    assert_eq!(
+        h.receipts_of(tail.tx),
+        0,
+        "the walk asked the rows it read first"
+    );
+    let (pages, reads) = (h.feeds.pages(), h.stats().reads);
+    for _ in 0..4 {
+        if h.receipts_of(tail.tx) > 0 {
+            break;
+        }
+        h.turn().await;
+    }
+    assert!(h.receipts_of(tail.tx) > 0, "{:?}", h.stats());
+    assert_eq!(
+        (h.feeds.pages(), h.stats().reads),
+        (pages, reads),
+        "the tail was first asked in a receipts-only turn: {:?}",
+        h.stats()
+    );
+    h.turns(2).await;
     assert_eq!(h.cursor_time(), Some(stalled), "finality stalled");
     let unasked: Vec<u64> = failing
         .iter()
