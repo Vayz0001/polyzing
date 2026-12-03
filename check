@@ -100,6 +100,11 @@ for path in sys.argv[1:]:
         bad = 1
 sys.exit(bad)'
 
+# CI's Examples workflow runs this too. Running it here keeps a new config variable or
+# endpoint without its reference-table row from passing locally and failing in CI.
+step "docs list every active config variable and endpoint"
+python3 -I examples/check_docs.py
+
 step "shell scripts (shellcheck)"
 git ls-files -z '*.sh' check | xargs -0 -r shellcheck
 
