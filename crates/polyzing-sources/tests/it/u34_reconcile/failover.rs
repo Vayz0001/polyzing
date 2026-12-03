@@ -1197,6 +1197,98 @@ async fn an_episode_under_two_hours_leaves_no_unreconciled_legs_and_no_warning()
     b.stop().await;
 }
 
+#[tokio::test]
+async fn a_rows_age_for_delayed_is_taken_as_its_leg_is_sent() {
+    let old_cursor = block(70_000_000, START.saturating_sub(seconds(600)));
+    let mut b = Bench::new(trades(), down(Some(old_cursor))).await;
+    // 59 s old when the turn starts at START + 3 s; 61 s old once the market lookup returned.
+    let turn_at = START.saturating_add(POLL);
+    let one = row(wallet(0x0c), 1, turn_at.saturating_sub(seconds(59)));
+    b.rows.taker(&one);
+    let gate = Arc::new(Gate {
+        entered: watch::Sender::new(false),
+        open: tokio::sync::Semaphore::new(0),
+    });
+    let mut entered = gate.entered.subscribe();
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&gate) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    let due = b.next_poll.unwrap();
+    b.clock.advance(POLL);
+    let held = tokio::time::timeout(PATIENCE, entered.wait_for(|entered| *entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the build never asked for markets");
+    b.clock.advance(seconds(2));
+    gate.open.add_permits(100);
+    let (poller, _) = b.poller.as_ref().unwrap();
+    let turned = waited(&poller.stats, PATIENCE, |stats| {
+        stats.checked_at >= Some(due)
+    })
+    .await;
+    assert!(turned);
+    assert_eq!(b.lane.api_legs(), [key(&one, Role::Taker)]);
+    assert!(
+        delayed(&b.lane, &key(&one, Role::Taker)),
+        "61 s old as it was sent"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn failed_lookups_on_complete_walks_count_toward_the_failure_streak() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let one = row(wallet(0x0c), 1, START);
+    b.rows.taker(&one);
+    *lock(&b.flaky.failing) = true;
+    b.start();
+    b.polls(4).await;
+    assert!(b.lane.api_legs().is_empty());
+    // A turn with the full feed failing, the taker feed whole and the lookup working again.
+    *lock(&b.flaky.failing) = false;
+    *lock(&b.rows.failing) = Some(TradeFeed::Full);
+    b.poll().await;
+    assert_eq!(b.stats().failed_reads, 5);
+    assert_eq!(b.lane.api_legs(), [key(&one, Role::Taker)]);
+    assert!(
+        delayed(&b.lane, &key(&one, Role::Taker)),
+        "5 failed reads in a row"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn unreconciled_legs_are_counted_by_row_time_not_send_time() {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&warnings)));
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    b.start();
+    // Published late: at minute 15 the feed shows rows from minutes 5 and 10, and one just after.
+    b.polls(300).await;
+    assert_eq!(b.now(), START.saturating_add(seconds(900)));
+    let minute_five = row(wallet(0x0c), 1, START.saturating_add(seconds(300)));
+    let at_the_floor = row(wallet(0x0d), 2, START.saturating_add(seconds(600)));
+    let past_the_floor = row(wallet(0x0e), 3, START.saturating_add(seconds(601)));
+    for one in [&minute_five, &at_the_floor, &past_the_floor] {
+        b.rows.taker(one);
+    }
+    b.poll().await;
+    assert_eq!(b.lane.api_legs().len(), 3);
+    // Recovery at the turn at minute 130: the reconciler reads rows after minute 10 only.
+    b.polls(2_298).await;
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    b.poll().await;
+    assert_eq!(b.now(), START.saturating_add(seconds(7_800)));
+    assert_eq!(b.state(), FailoverState::default());
+    assert_eq!(b.stats().unreconciled_legs, 2, "{:?}", b.stats());
+    assert_eq!(lock(&warnings).len(), 1, "{:?}", lock(&warnings));
+    b.stop().await;
+}
+
 /// Trade volume as rows per 100 s per feed, at pages of 10 rows: the real feeds at pages of
 /// 1,000 scaled down a hundredfold, as in U34a's page-budget tests.
 #[derive(Clone, Copy, Debug)]

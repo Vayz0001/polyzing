@@ -14,14 +14,19 @@
 //!
 //! A leg goes out once per episode: a key whose leg was sent, or found in `seen_facts` in either
 //! role (retracted or not), is not sent again, so a restart during an outage re-emits nothing.
-//! Health is checked again before each send: once a provider is fresh the turn sends nothing more,
-//! so a provisional leg never follows the chain's leg of the same key while the chain catches up.
-//! A leg goes out `delayed` (A §3.9) when its row is more than [`DELAYED_AFTER`] old as it is
-//! sent, or after [`DELAYED_FAILURES`] failed reads in a row.
+//! Health is checked again before each send: once a provider is fresh the turn sends nothing more.
+//! That narrows, but does not close, the window in which a provisional leg follows the chain's leg
+//! of the same key while the chain catches up: the engine guard planned in U13f, which keeps a
+//! hashless leg from revising a hashed seen fact, gives the guarantee.
 //!
-//! A documented limit (owner decision D7): the reconciler corrects a provisional leg's role only
-//! while its rows are within [`MAX_WALK_BACK`] (2 h) of a read. A leg sent longer than that before
-//! the episode ends is out of reach when the chain comes back, so if the feeds got its role wrong,
+//! A leg goes out `delayed` (A §3.9) when its row is more than [`DELAYED_AFTER`] old as it is
+//! sent, or after [`DELAYED_FAILURES`] failed reads in a row. A read counts as failed when a walk
+//! fails or the `seen_facts` lookup does; only a whole read, lookup included, ends the run.
+//!
+//! A documented limit (owner decision D7): a reconciler walk reads only rows timed after its read
+//! minus [`MAX_WALK_BACK`] (2 h), so it corrects a provisional leg's role only while the leg's row
+//! is that recent. A leg whose row is timed at or before the episode's end minus 2 h is out of
+//! reach when the chain comes back, however late it was sent, so if the feeds got its role wrong,
 //! its provisional alert may stay beside the chain leg's. When an episode ends, those legs are
 //! counted in `failover_unreconciled_legs_total` (and [`FailoverStats::unreconciled_legs`]), with
 //! one warning per affected episode. The count is exposure: legs that could not be checked, not
@@ -194,8 +199,22 @@ struct Running {
     settled: HashMap<RowKey, UtcMillis>,
     /// Rows counted as waiting for a cursor, with their time, so each counts once.
     waiting: HashMap<RowKey, UtcMillis>,
-    /// When each leg was sent, oldest first.
+    /// The row time of each leg sent whose row is still within [`MAX_WALK_BACK`] of now.
     sent: Vec<UtcMillis>,
+    /// Legs sent whose row has fallen [`MAX_WALK_BACK`] behind: no reconciler walk reads it again.
+    unreachable: u64,
+}
+
+impl Running {
+    /// Folds the legs whose row a reconciler walk at `now` no longer reads into the count: a walk
+    /// reads rows after `now` minus [`MAX_WALK_BACK`].
+    fn fold_unreachable(&mut self, now: UtcMillis) {
+        let reach = now.saturating_sub(MAX_WALK_BACK);
+        let before = self.sent.len();
+        self.sent.retain(|at| *at > reach);
+        let folded = u64::try_from(before.saturating_sub(self.sent.len())).unwrap_or(u64::MAX);
+        self.unreachable = self.unreachable.saturating_add(folded);
+    }
 }
 
 /// Which counter to bump.
@@ -306,6 +325,7 @@ where
             settled: HashMap::new(),
             waiting: HashMap::new(),
             sent: Vec::new(),
+            unreachable: 0,
         });
     }
 
@@ -321,10 +341,10 @@ where
         };
         info!("chain heads are fresh again: failover ends");
         self.state.send_replace(FailoverState::default());
-        let reach = now.saturating_sub(MAX_WALK_BACK);
-        let unreconciled = running.sent.partition_point(|at| *at < reach);
-        if unreconciled > 0 {
-            let legs = u64::try_from(unreconciled).unwrap_or(u64::MAX);
+        let mut running = running;
+        running.fold_unreachable(now);
+        let legs = running.unreachable;
+        if legs > 0 {
             self.counts.unreconciled_legs = self.counts.unreconciled_legs.saturating_add(legs);
             metrics::counter!("failover_unreconciled_legs_total").increment(legs);
             warn!(
@@ -389,9 +409,7 @@ where
         .await;
         self.count(Count::Read);
         let whole = both.full.covered().is_some() && both.taker.covered().is_some();
-        if whole {
-            self.failures = 0;
-        } else {
+        if !whole {
             self.fail();
         }
         let groups: Vec<RowGroup> = group(&both, &followed)
@@ -401,13 +419,22 @@ where
                     && !running.settled.contains_key(&group.key)
             })
             .collect();
-        if !groups.is_empty() {
-            let Some(unseen) = self.unseen(running, groups, now).await else {
-                if whole {
-                    self.fail();
-                }
-                return Ok(());
-            };
+        let unseen = if groups.is_empty() {
+            Some(Vec::new())
+        } else {
+            self.unseen(running, groups, now).await
+        };
+        let Some(unseen) = unseen else {
+            if whole {
+                self.fail();
+            }
+            return Ok(());
+        };
+        // Only a read that is whole, its lookup included, ends a run of failures.
+        if whole {
+            self.failures = 0;
+        }
+        if !unseen.is_empty() {
             self.emit(running, &unseen, now).await?;
         }
         // After a read cut short the watermark stays: the pages it missed may hold rows newer
@@ -421,6 +448,7 @@ where
             running.settled.retain(|_, at| *at > watermark);
             running.waiting.retain(|_, at| *at > watermark);
         }
+        running.fold_unreachable(now);
         Ok(())
     }
 
@@ -501,7 +529,9 @@ where
             let settles = leg_row(&leg.envelope.fact_key)
                 .and_then(|key| times.get_key_value(&key))
                 .map(|(key, at)| (*key, *at));
-            let old = settles.is_some_and(|(_, at)| at < now.saturating_sub(DELAYED_AFTER));
+            // Its age as it goes out: the market lookup before it may have taken a while.
+            let sent_at = self.deps.clock.now();
+            let old = settles.is_some_and(|(_, at)| at < sent_at.saturating_sub(DELAYED_AFTER));
             leg.envelope.delayed = failing || old;
             self.deps
                 .facts
@@ -509,8 +539,8 @@ where
                 .await?;
             leg.rounded.count();
             self.count(Count::Leg);
-            running.sent.push(now);
             if let Some((key, at)) = settles {
+                running.sent.push(at);
                 running.settled.insert(key, at);
             }
         }
