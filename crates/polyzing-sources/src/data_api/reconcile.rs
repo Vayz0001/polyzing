@@ -16,7 +16,8 @@
 //!   `reconciled_through` stays below the row until they are in `seen_facts`, at most
 //!   [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's builder, counted
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
-//!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
+//!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait, and a later read asks
+//!   first the rows not asked or asked longest ago.
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker walk
 //!   can still tell a full-feed row's role. Each keeps its holds through a walk that does not read
 //!   it (one that rejects the row, say), since past it no walk would read the row again, until no
