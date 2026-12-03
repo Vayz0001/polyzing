@@ -4,7 +4,8 @@
 //!
 //! - **Compared.** While S1 runs, taker-feed rows against taker legs; followed wallets'
 //!   full-feed rows against their legs of either role, since the feeds carry no role (A §3.4).
-//!   Rows newer than `block_time(cursor) - 2 s` wait for the cursor.
+//!   Rows newer than `block_time(cursor) - 2 s` wait for the cursor; a feed already reconciled
+//!   through that time is not read until the cursor moves.
 //! - **Equal.** Counts `reconcile_confirmed_total` and writes nothing: `confirmed_by_api` has
 //!   no store field. A followed wallet's leg whose stored shares differ from its rows' also
 //!   counts `reconcile_mismatch_total` and keeps the chain's values; S1 legs store no shares.
@@ -56,7 +57,8 @@ use crate::chain::finality::leg_identity;
 use crate::chain::pipeline::{ChainTask, ReceiptLeg, ReceiptReply, ReceiptRequest, retraction};
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
-    Cadence, LegBuilder, MAX_WALK_BACK, RowGroup, RowKey, TradePages, Watermarks, group, read,
+    Cadence, Covered, LegBuilder, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey, TradePages, Walk,
+    WalkOutcome, group, walk,
 };
 
 /// How far below the chain cursor's block time a row must be to be compared (A §3.8).
@@ -343,20 +345,24 @@ where
         };
         let now = self.deps.clock.now();
         self.scan(cursor, takers, &followed, now).await;
+        // A feed reconciled through the eligible time has nothing to compare until the cursor
+        // moves: reading it again would only read further back each turn of a finality stall.
+        let due = |feed: TradeFeed| marks.of(feed) < eligible;
+        if !due(TradeFeed::Taker) && !due(TradeFeed::Full) {
+            self.settle_chain_only(marks, now);
+            return Ok(());
+        }
         let Some(gaps) = self.s1_gaps(cursor, now).await else {
             self.count(Count::FailedRead);
             return Ok(());
         };
-        let both = read(
-            &*self.deps.feeds,
-            &*self.deps.clock,
-            self.deps.limit,
-            Watermarks {
-                full: Some(marks.full),
-                taker: Some(marks.taker),
-            },
-        )
-        .await;
+        let full = self
+            .walk(TradeFeed::Full, marks.full, due(TradeFeed::Full))
+            .await;
+        let taker = self
+            .walk(TradeFeed::Taker, marks.taker, due(TradeFeed::Taker))
+            .await;
+        let both = Read { full, taker };
         self.count(Count::Read);
         let (Some(taker), Some(full)) = (both.taker.covered(), both.full.covered()) else {
             self.count(Count::FailedRead);
@@ -412,6 +418,35 @@ where
         let lowest = next.lowest();
         self.judged.retain(|_, at| *at > lowest);
         Ok(())
+    }
+
+    /// `feed` read newest first back to `mark` when `due`; else a walk that read nothing and
+    /// covers nothing, so no row is inferred absent from it.
+    async fn walk(&self, feed: TradeFeed, mark: UtcMillis, due: bool) -> Walk {
+        if due {
+            return walk(
+                &*self.deps.feeds,
+                &*self.deps.clock,
+                feed,
+                self.deps.limit,
+                Some(mark),
+            )
+            .await;
+        }
+        Walk {
+            feed,
+            rows: Vec::new(),
+            pages: 0,
+            rejected: 0,
+            truncated_at: None,
+            blind: Vec::new(),
+            merged: 0,
+            outcome: WalkOutcome::Covered(Covered {
+                after: mark,
+                through: mark,
+                reached: Reached::Watermark,
+            }),
+        }
     }
 
     /// The chain cursor: as the chain task last published it, else as stored.

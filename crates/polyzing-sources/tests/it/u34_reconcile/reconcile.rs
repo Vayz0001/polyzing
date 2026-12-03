@@ -321,11 +321,17 @@ impl WalletLedger for LateLogs {
 #[derive(Default)]
 struct Feeds {
     rows: Mutex<Vec<(TradeFeed, TradeRow)>>,
+    /// Pages served.
+    pages: Mutex<u64>,
 }
 
 impl Feeds {
     fn add(&self, feed: TradeFeed, row: TradeRow) {
         lock(&self.rows).push((feed, row));
+    }
+
+    fn pages(&self) -> u64 {
+        *lock(&self.pages)
     }
 }
 
@@ -336,6 +342,7 @@ impl TradePages for Feeds {
         _cursor: Option<&'a DataCursor>,
     ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
         Box::pin(async move {
+            *lock(&self.pages) += 1;
             let mut rows = Rows::new();
             rows.parsed = lock(&self.rows)
                 .iter()
@@ -1359,5 +1366,37 @@ async fn a_found_row_with_a_provisional_leg_in_the_other_role_holds_until_the_ch
         h.lane.took()
     );
     assert_eq!(h.lane.retractions(&taker), [RetractReason::RoleMismatch]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn while_finality_stalls_the_feeds_are_not_read_once_reconciled_through_reaches_the_cursor() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    h.turns(2).await;
+    h.rig.model().fail_sweeps = true;
+    let stalled = h.cursor_time();
+    // A minute for reconciled_through to reach the stalled cursor's time.
+    for _ in 0..30 {
+        h.block(Vec::new(), true).await;
+    }
+    let (reads, pages) = (h.stats().reads, h.feeds.pages());
+    for _ in 0..60 {
+        h.block(Vec::new(), true).await;
+    }
+    assert_eq!(h.cursor_time(), stalled, "finality stalled");
+    assert_eq!(
+        (h.stats().reads, h.feeds.pages()),
+        (reads, pages),
+        "nothing newer is eligible: {:?}",
+        h.stats()
+    );
+    h.rig.model().fail_sweeps = false;
+    h.until("finality resumes", 30, |h| h.cursor_time() > stalled)
+        .await;
+    h.turns(2).await;
+    assert!(h.stats().reads > reads, "read again: {:?}", h.stats());
     h.stop().await;
 }
