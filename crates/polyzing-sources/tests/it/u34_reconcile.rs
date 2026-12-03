@@ -5,3 +5,4 @@
 mod failover;
 mod feeds;
 mod reconcile;
+mod support;
