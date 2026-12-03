@@ -1326,6 +1326,92 @@ async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_on
     );
 }
 
+/// Flips the books part between stale and healthy at each of 2,100 checks while the facts lane is
+/// shut, far past the 1,024 events the queue holds, then reports `last`. Once the lane opens, the
+/// books' events alternate from `feed_stale`, and the last one announces `last`.
+async fn a_full_queue_ends_on_the_announcement_of_the_part_s_state(last: Condition) -> TestResult {
+    let reports = |books| {
+        BTreeMap::from([
+            (SourcePart::ClobBooks, Reading::from(books)),
+            (SourcePart::ClobLifecycle, Reading::from(Condition::Healthy)),
+        ])
+    };
+    let (shown, announced) = match last {
+        Condition::Stale => (PartState::Stale, SystemKind::FeedStale),
+        _ => (PartState::Healthy, SystemKind::FeedRecovered),
+    };
+    // The lifecycle part, healthy all along, is the sentinel.
+    let running = Running::start(
+        &[Needed::BookShards, Needed::Lifecycle],
+        reports(Condition::Healthy),
+    )
+    .await?;
+    running.tick().await?;
+    running.gate.send_replace(Gate::Shut);
+    for flip in 0..2_100 {
+        let (condition, state) = if flip % 2 == 0 {
+            (Condition::Stale, PartState::Stale)
+        } else {
+            (Condition::Healthy, PartState::Healthy)
+        };
+        running.reports.send_replace(reports(condition));
+        running.tick().await?;
+        assert_eq!(running.state(SourcePart::ClobBooks), Some(state), "{flip}");
+    }
+    running.reports.send_replace(reports(last));
+    for _ in 0..3 {
+        running.tick().await?;
+        assert_eq!(running.state(SourcePart::ClobBooks), Some(shown));
+    }
+    // The lane opens. Once delivery has made room, a check announces what changed since the last
+    // announcement; the sentinel comes after it.
+    running.gate.send_replace(Gate::Open);
+    let mut items = running.lane.items.subscribe();
+    timeout(PATIENCE, items.wait_for(|items| items.len() >= 10))
+        .await?
+        .map(|_| ())?;
+    running.tick().await?;
+    let events = running.settled(SourcePart::ClobLifecycle).await?;
+    let books: Vec<SystemKind> = events
+        .iter()
+        .map(summary)
+        .filter(|(_, _, _, parts)| *parts == names(&[SourcePart::ClobBooks]))
+        .map(|(kind, ..)| kind)
+        .collect();
+    let alternating = [SystemKind::FeedStale, SystemKind::FeedRecovered]
+        .into_iter()
+        .cycle();
+    assert!(
+        books.iter().copied().eq(alternating.take(books.len())),
+        "{books:?}"
+    );
+    assert_eq!(books.last(), Some(&announced), "{} events", books.len());
+    let (kind, _, _, parts) = summary(events.last().ok_or("no event")?);
+    assert_eq!(
+        (kind, parts),
+        (
+            SystemKind::FeedDegraded,
+            names(&[SourcePart::ClobLifecycle])
+        ),
+        "the sentinel is last"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_queue_ends_on_the_announcement_that_the_part_is_stale() {
+    a_full_queue_ends_on_the_announcement_of_the_part_s_state(Condition::Stale)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_queue_ends_on_the_announcement_that_the_part_recovered() {
+    a_full_queue_ends_on_the_announcement_of_the_part_s_state(Condition::Healthy)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn the_task_ends_once_the_engine_stops_taking_its_events() {
     let books = |condition| BTreeMap::from([(SourcePart::ClobBooks, Reading::from(condition))]);

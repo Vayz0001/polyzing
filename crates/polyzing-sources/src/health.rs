@@ -19,10 +19,15 @@
 //! built-in system rule alerts only from `warn`, so a recovery is a stored event, not an alert.
 //! Parts that change at the same check share their event: a chain outage that stops every chain
 //! part is one `feed_stale`, as A §3.9 raises one. A part that stays in its incident raises nothing
-//! more. Events go to every active tenant as its own system event, stamped when the check saw the
-//! transition. They wait in a queue for the facts lane, so a full lane delays them and never a
-//! check: the board, `/health` and `/readyz` keep following the sources, and the events arrive
-//! in order once the lane takes them.
+//! more. Events go to every active tenant as its own system event, in order. They wait in a queue
+//! of 1,024 for the facts lane, so a slow lane delays them and never a check. Below capacity each
+//! transition is one event, stamped when the check saw it. While the queue is full, the board,
+//! `/health` and `/readyz` keep following the sources, but no transition is announced: the first
+//! check with room announces the net change since the last announcement, stamped at that check.
+//! Flaps that start and end while the queue is full are not announced, but every announced
+//! incident still gets its recovery or its move, and the last event for a part always matches its
+//! state then. The skew check skips heads while announcements wait, so its run starts again
+//! afterwards.
 //!
 //! **Clock skew** is measured only on a fresh head (A §3.9): a head newer than the last one seen,
 //! read within [`READ_WITHIN`] of its receipt, and received within [`HEADS_EVERY`] of the head
@@ -116,10 +121,16 @@ pub const HEADS_EVERY: Duration = Duration::from_secs(5);
 /// times have whole-second resolution and delivery delays vary.
 pub const HEADER_SLACK: Duration = Duration::from_secs(2);
 
-/// The most raised events waiting for the facts lane or for the tenant list; past it, later ones
-/// are dropped with a warning. Each is a transition, so only minutes of flapping behind a stuck
-/// lane get there.
+/// The most raised events waiting for the facts lane or for the tenant list. A check announces
+/// only when the queue has room for all it can raise; while it is full, transitions wait
+/// unannounced, and the first check with room announces the net change since the last
+/// announcement (see the module doc). No queued event is dropped.
 const MAX_QUEUED: usize = 1024;
+
+/// The most events one check can raise, the room it reserves before announcing: one
+/// `feed_stale`, one `feed_degraded` and one `feed_recovered` from the parts (parts that move
+/// alike share their event), and one `clock_skew` from the head.
+const MOST_EVENTS_PER_CHECK: usize = 4;
 
 /// `finality_lag_blocks`: blocks between the head and the chain cursor (on `chain_heads`).
 pub const FINALITY_LAG_BLOCKS: &str = "finality_lag_blocks";
@@ -687,9 +698,11 @@ impl Skew {
 /// The health of every source part, with the events of its transitions.
 #[derive(Clone, Debug)]
 pub struct Monitor {
+    /// What was observed of every part: the board.
     parts: Vec<PartHealth>,
-    /// The open incident of every part that has one.
+    /// The open incident announced for every part that has one.
     incidents: BTreeMap<SourcePart, Incident>,
+    /// The clock skew as announced.
     skew: Skew,
 }
 
@@ -716,7 +729,7 @@ impl Monitor {
 
     /// Takes every part's state at `now`: `Off` when in `off`, `Idle` unless in `needed`, else
     /// its reading in `readings`, or `Starting` when nothing reports on it. Returns the events
-    /// of the transitions, at most one per kind and status.
+    /// of the transitions, at most one per kind and status, and records them as announced.
     pub fn check(
         &mut self,
         now: UtcMillis,
@@ -724,10 +737,18 @@ impl Monitor {
         off: &BTreeSet<SourcePart>,
         readings: &BTreeMap<SourcePart, Reading>,
     ) -> Vec<SystemEvent> {
-        let mut stale = Moved::default();
-        let mut degraded = Moved::default();
-        let mut recovered = Moved::default();
-        let mut recovered_from = Map::new();
+        self.update(now, needed, off, readings);
+        self.announce()
+    }
+
+    /// Takes every part's state at `now`, as `check` does, and announces nothing.
+    fn update(
+        &mut self,
+        now: UtcMillis,
+        needed: &BTreeSet<SourcePart>,
+        off: &BTreeSet<SourcePart>,
+        readings: &BTreeMap<SourcePart, Reading>,
+    ) {
         for health in &mut self.parts {
             let (state, reading) = if off.contains(&health.part) {
                 (PartState::Off, None)
@@ -749,8 +770,19 @@ impl Monitor {
             health.measurements = reading
                 .map(|reading| reading.measurements)
                 .unwrap_or_default();
+        }
+    }
+
+    /// The events that bring what was announced in line with every part's state, at most one per
+    /// kind and status; records them as announced.
+    fn announce(&mut self) -> Vec<SystemEvent> {
+        let mut stale = Moved::default();
+        let mut degraded = Moved::default();
+        let mut recovered = Moved::default();
+        let mut recovered_from = Map::new();
+        for health in &self.parts {
             let entry = (health.part, health.last_error.clone());
-            match effect(state) {
+            match effect(health.state) {
                 Effect::Open(incident) => {
                     if self.incidents.insert(health.part, incident) != Some(incident) {
                         match incident {
@@ -898,6 +930,7 @@ async fn observe<S: TenantStore>(
     let mut interval = deps.clock.interval(CHECK_EVERY);
     let mut chain_watch = ChainWatch::default();
     let mut reconcile = ReconcileWatch::default();
+    let mut deferring = false;
     loop {
         let now = tokio::select! {
             () = stop.stopped() => return,
@@ -907,32 +940,43 @@ async fn observe<S: TenantStore>(
         };
         let needed = needed(&deps.interest.borrow());
         let mut readings = deps.reports.borrow().clone();
-        let mut skew = None;
+        let mut chain_health = None;
         if let Some(chain) = &deps.chain {
             let health = chain.health.borrow().clone();
             let stats = chain.stats.borrow().clone();
             let trades_wanted = needed.contains(&SourcePart::ChainTrades)
                 && !deps.off.contains(&SourcePart::ChainTrades);
             readings.extend(chain_watch.read(&health, &stats, trades_wanted, now));
-            skew = monitor.head(now, &health);
+            chain_health = Some(health);
         }
         if let Some(stats) = &deps.reconciler {
             let stats = *stats.borrow();
             readings.insert(SourcePart::Reconciler, reconcile.read(&stats, now));
         }
-        let events = monitor.check(now, &needed, &deps.off, &readings);
+        monitor.update(now, &needed, &deps.off, &readings);
         board.send_replace(monitor.health());
-        for event in events.into_iter().chain(skew) {
-            match queue.try_send(Raised { at: now, event }) {
-                Ok(()) => {}
-                Err(TrySendError::Full(lost)) => {
+        // Only a check with room for all it can raise announces, so a transition is either queued
+        // or still unannounced for the first check with room.
+        let permits = match queue.try_reserve_many(MOST_EVENTS_PER_CHECK) {
+            Ok(permits) => permits,
+            Err(TrySendError::Full(())) => {
+                if !deferring {
                     warn!(
-                        kind = lost.event.kind.as_str(),
-                        "health: too many events wait for the facts lane; one is dropped"
+                        "health: the facts lane is behind; transitions are announced once its queue has room"
                     );
+                    deferring = true;
                 }
-                Err(TrySendError::Closed(_)) => return,
+                continue;
             }
+            Err(TrySendError::Closed(())) => return,
+        };
+        deferring = false;
+        let skew = chain_health
+            .as_ref()
+            .and_then(|health| monitor.head(now, health));
+        // At most MOST_EVENTS_PER_CHECK: three from the parts and one from the head.
+        for (permit, event) in permits.zip(monitor.announce().into_iter().chain(skew)) {
+            permit.send(Raised { at: now, event });
         }
     }
 }
