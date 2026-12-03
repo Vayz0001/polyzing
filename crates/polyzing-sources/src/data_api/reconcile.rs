@@ -845,6 +845,21 @@ where
         // more, its wallet unfollowed say, lets go at once. Every row these rows have was held
         // again or settled above.
         let judged_now: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
+        // A found row whose wait ends unread is settled as one read then would be, so it is not
+        // asked or counted again if it shows up while the marks are still below it.
+        let waited: Vec<(RowKey, UtcMillis)> = self
+            .held
+            .iter()
+            .filter(|(key, held)| {
+                !judged_now.contains(key)
+                    && matches!(held.why, Why::Found)
+                    && now.saturating_duration_since(held.since) >= FOUND_WAIT
+            })
+            .map(|(key, held)| (*key, held.at))
+            .collect();
+        for (key, at) in waited {
+            self.settle(key, at);
+        }
         self.held.retain(|key, held| {
             judged_now.contains(key)
                 || (rows.wants(key.wallet, held.taker)
@@ -1142,10 +1157,15 @@ where
     }
 
     fn settled(&mut self, group: &RowGroup) {
-        self.held.remove(&group.key);
-        self.judged.insert(group.key, group_at(group));
-        self.unmatched
-            .retain(|_, unmatched| unmatched.row != group.key);
+        self.settle(group.key, group_at(group));
+    }
+
+    /// Forgets `key`'s hold and its chain legs' wait for a row, and keeps it from being judged
+    /// again until `reconciled_through` passes `at`.
+    fn settle(&mut self, key: RowKey, at: UtcMillis) {
+        self.held.remove(&key);
+        self.judged.insert(key, at);
+        self.unmatched.retain(|_, unmatched| unmatched.row != key);
     }
 
     /// Counts the chain legs no row showed in time, once `reconciled_through` passed them.

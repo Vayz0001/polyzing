@@ -1641,6 +1641,19 @@ async fn a_found_taker_row_keeps_its_full_hold_through_a_walk_that_rejects_only_
 }
 
 impl Harness {
+    /// The receipt calls the fakes took for `tx`.
+    fn receipts_of(&self, tx: u64) -> usize {
+        let wanted = tx_hash(tx);
+        [&self.rig.hot, &self.rig.standby]
+            .into_iter()
+            .flat_map(FakeRpc::calls)
+            .filter(|call| {
+                call.method == "eth_getTransactionReceipt"
+                    && call.params[0].as_str() == Some(&wanted)
+            })
+            .count()
+    }
+
     fn set_interest(&self, wanted: SourceInterest) {
         self.interest.send_replace(Arc::new(wanted));
     }
@@ -1695,6 +1708,45 @@ async fn a_found_row_the_taker_feed_shows_late_stays_wanted_when_its_wallet_is_u
             h.lane.took()
         );
     }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_absent_when_its_wait_ends_is_settled_and_not_asked_again() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // An older row whose receipt keeps failing pins both marks below it.
+    let older = Spec::fill(6_901, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(older.tx));
+    let m = h.missed(vec![older.clone()]).await;
+    h.feeds.add(TradeFeed::Full, row_of(&older, m, 1_000_000));
+    let fill = Spec::fill(6_902, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    // The engine lags: the leg its receipt finds is not in seen_facts while this runs.
+    *lock(&h.lane.lagging) = true;
+    h.cursor_past(row.at).await;
+    h.until("its receipt finds it", 30, |h| h.stats().found == 1)
+        .await;
+    // The walks miss it until its wait is over.
+    *lock(&h.feeds.rejecting) = Some((TradeFeed::Full, row.tx));
+    let found_at = h.now();
+    h.until("its wait ends", 120, |h| {
+        h.now()
+            > found_at
+                .saturating_add(reconcile::FOUND_WAIT)
+                .saturating_add(TURN)
+    })
+    .await;
+    *lock(&h.feeds.rejecting) = None;
+    // The cursor moves on, so the walks read it again.
+    let reads = h.stats().reads;
+    h.until("three more walks", 40, |h| h.stats().reads >= reads + 3)
+        .await;
+    assert_eq!(h.receipts_of(fill.tx), 1, "asked once: {:?}", h.stats());
+    assert_eq!(h.stats().found, 1, "counted once: {:?}", h.stats());
     h.stop().await;
 }
 
