@@ -1090,6 +1090,113 @@ async fn failover_legs_go_out_delayed_after_five_failed_reads_in_a_row() {
     b.stop().await;
 }
 
+/// The failover poller's warnings, as a subscriber on the test's thread records them.
+struct Recorder(Arc<Mutex<Vec<String>>>);
+
+/// The message of an event.
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Recorder {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let metadata = event.metadata();
+        if *metadata.level() == tracing::Level::WARN
+            && metadata.target() == "polyzing_sources::data_api::failover"
+        {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            lock(&self.0).push(message.0);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn legs_sent_over_two_hours_before_recovery_are_counted_unreconciled_with_one_warning() {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&warnings)));
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(takers_and(&[followed]), down(Some(cursor()))).await;
+    b.start();
+    // A 2 h 10 min outage: a taker leg in its first 10 min.
+    b.polls(100).await;
+    let early = row(wallet(0x0c), 1, b.now());
+    b.rows.taker(&early);
+    b.poll().await;
+    // A followed wallet's maker leg in its last hour: the reconciler can still correct its role.
+    b.polls(1_700).await;
+    let late = row(followed, 2, b.now());
+    b.rows.add(TradeFeed::Full, late.clone());
+    b.poll().await;
+    b.polls(798).await;
+    assert_eq!(b.now(), START.saturating_add(seconds(7_800)));
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&early, Role::Taker), key(&late, Role::Maker)]
+    );
+    assert_eq!(
+        b.stats().unreconciled_legs,
+        0,
+        "counted when the episode ends"
+    );
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    b.poll().await;
+    assert_eq!(b.state(), FailoverState::default());
+    assert_eq!(b.stats().unreconciled_legs, 1, "{:?}", b.stats());
+    let warned = lock(&warnings).clone();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    b.polls(3).await;
+    assert_eq!(b.stats().unreconciled_legs, 1);
+    assert_eq!(lock(&warnings).len(), 1, "one warning per episode");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_episode_under_two_hours_leaves_no_unreconciled_legs_and_no_warning() {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&warnings)));
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    b.start();
+    b.rows.taker(&row(wallet(0x0c), 1, START));
+    b.polls(2_390).await;
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    b.poll().await;
+    assert_eq!(b.state(), FailoverState::default());
+    assert_eq!(b.lane.api_legs().len(), 1);
+    assert_eq!(b.stats().unreconciled_legs, 0);
+    assert!(lock(&warnings).is_empty(), "{:?}", lock(&warnings));
+    b.stop().await;
+}
+
 /// Trade volume as rows per 100 s per feed, at pages of 10 rows: the real feeds at pages of
 /// 1,000 scaled down a hundredfold, as in U34a's page-budget tests.
 #[derive(Clone, Copy, Debug)]

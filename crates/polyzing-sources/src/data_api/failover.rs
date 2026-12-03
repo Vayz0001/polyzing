@@ -18,6 +18,14 @@
 //! so a provisional leg never follows the chain's leg of the same key while the chain catches up.
 //! A leg goes out `delayed` (A §3.9) when its row is more than [`DELAYED_AFTER`] old as it is
 //! sent, or after [`DELAYED_FAILURES`] failed reads in a row.
+//!
+//! A documented limit (owner decision D7): the reconciler corrects a provisional leg's role only
+//! while its rows are within [`MAX_WALK_BACK`] (2 h) of a read. A leg sent longer than that before
+//! the episode ends is out of reach when the chain comes back, so if the feeds got its role wrong,
+//! its provisional alert may stay beside the chain leg's. When an episode ends, those legs are
+//! counted in `failover_unreconciled_legs_total` (and [`FailoverStats::unreconciled_legs`]), with
+//! one warning per affected episode. The count is exposure: legs that could not be checked, not
+//! legs proven wrong.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -39,7 +47,8 @@ use crate::chain::finality::leg_identity;
 use crate::chain::{ChainHealth, ProviderState};
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
-    Cadence, LegBuilder, LegError, Read, RowGroup, RowKey, TradePages, Watermarks, group, read,
+    Cadence, LegBuilder, LegError, MAX_WALK_BACK, Read, RowGroup, RowKey, TradePages, Watermarks,
+    group, read,
 };
 
 /// How long every provider must go without a head before an episode starts (A §3.8, §3.9).
@@ -113,6 +122,9 @@ pub struct FailoverStats {
     pub legs: u64,
     /// Rows whose leg waits for a chain cursor, each counted once (`failover_legs_waiting_total`).
     pub waiting: u64,
+    /// Legs an episode sent more than [`MAX_WALK_BACK`] before it ended, counted when it ends
+    /// (`failover_unreconciled_legs_total`): exposure, not proven wrong roles. See the module doc.
+    pub unreconciled_legs: u64,
 }
 
 /// The running poller.
@@ -182,6 +194,8 @@ struct Running {
     settled: HashMap<RowKey, UtcMillis>,
     /// Rows counted as waiting for a cursor, with their time, so each counts once.
     waiting: HashMap<RowKey, UtcMillis>,
+    /// When each leg was sent, oldest first.
+    sent: Vec<UtcMillis>,
 }
 
 /// Which counter to bump.
@@ -256,7 +270,7 @@ where
             )
         };
         if ended {
-            self.end();
+            self.end(now);
             return Ok(());
         }
         if self.running.is_none() {
@@ -291,6 +305,7 @@ where
             watermark: Some(cursor.map_or(now.saturating_sub(WATERMARK_LAG), |cursor| cursor.time)),
             settled: HashMap::new(),
             waiting: HashMap::new(),
+            sent: Vec::new(),
         });
     }
 
@@ -300,10 +315,23 @@ where
         self.failures = self.failures.saturating_add(1);
     }
 
-    fn end(&mut self) {
-        if self.running.take().is_some() {
-            info!("chain heads are fresh again: failover ends");
-            self.state.send_replace(FailoverState::default());
+    fn end(&mut self, now: UtcMillis) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        info!("chain heads are fresh again: failover ends");
+        self.state.send_replace(FailoverState::default());
+        let reach = now.saturating_sub(MAX_WALK_BACK);
+        let unreconciled = running.sent.partition_point(|at| *at < reach);
+        if unreconciled > 0 {
+            let legs = u64::try_from(unreconciled).unwrap_or(u64::MAX);
+            self.counts.unreconciled_legs = self.counts.unreconciled_legs.saturating_add(legs);
+            metrics::counter!("failover_unreconciled_legs_total").increment(legs);
+            warn!(
+                legs,
+                "failover legs were sent over 2 h before recovery: the reconciler cannot check \
+                 their role, so a wrong-role provisional alert may stay"
+            );
         }
     }
 
@@ -481,6 +509,7 @@ where
                 .await?;
             leg.rounded.count();
             self.count(Count::Leg);
+            running.sent.push(now);
             if let Some((key, at)) = settles {
                 running.settled.insert(key, at);
             }
