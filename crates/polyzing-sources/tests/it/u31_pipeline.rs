@@ -2638,6 +2638,15 @@ async fn a_backfill_from_a_lagging_provider_never_brings_back_a_removed_fill() {
         model.hot_hangs_ranges = false;
         model.standby_catches_up();
     }
+    // The ranges the hot provider left unanswered time out on the clock: blocks settle only once
+    // no job waits on one.
+    for _ in 0..60 {
+        if rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert_eq!(rig.stats().jobs, 0, "the unanswered ranges timed out");
     rig.until("finality passes the reorged block", 60, |rig| {
         rig.cursor() >= n
     })
