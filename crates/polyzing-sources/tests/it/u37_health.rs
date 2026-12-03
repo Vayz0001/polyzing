@@ -1,27 +1,36 @@
 //! U37 (milestone 2): source health transitions under ManualClock, one system event per transition,
-//! no clock skew from a stalled provider.
+//! no clock skew from a stalled provider; and the wallet page's view of the position tracker.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::entitlements::Limits;
 use polyzing_core::event::envelope::SourceRef;
-use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
-use polyzing_core::ids::{BlockHash, BlockNumber};
+use polyzing_core::event::kinds::{EventKind, MarketLink, SystemEvent, SystemKind};
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, ProtocolVersion, TenantId, TokenId, TxHash, Wallet,
+};
+use polyzing_core::money::{Shares, Usdc};
+use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Needed};
 use polyzing_core::seams::{
-    ChainBlock, MarketQuery, MarketSearch, MarketSearchError, MarketSlug, PartHealth, PartState,
-    SourceHealth, SourcePart, stop_signal,
+    ChainBlock, FinalizedPosition, MarketQuery, MarketSearch, MarketSearchError, MarketSlug,
+    PartHealth, PartState, PositionState, Seeding, SourceHealth, SourcePart, UnknownReason,
+    WalletStatus, WalletStatusError, WalletStatusView, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
 use polyzing_net::http::{ClientKind, HttpClient};
+use polyzing_sources::chain::contracts::ContractRegistry;
+use polyzing_sources::chain::decode::{ChainEvent, DecodedLog, Transfer, TransferItem};
 use polyzing_sources::chain::finality::FinalityState;
-use polyzing_sources::chain::pipeline::ChainStats;
+use polyzing_sources::chain::pipeline::{ChainStats, LedgerLogs, WalletLedger};
 use polyzing_sources::chain::provider::ProviderRole;
+use polyzing_sources::chain::sequencer::{LogKey, Release, SequencedLog, Stream, Subscription};
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState};
 use polyzing_sources::data_api::client::DataApiClient;
 use polyzing_sources::data_api::reconcile::ReconcileStats;
@@ -31,11 +40,16 @@ use polyzing_sources::gamma::client::GammaClient;
 use polyzing_sources::health::{
     self, CU_DAYS_LEFT, ChainWatches, Condition, ENGINE_BACKPRESSURE, FINALITY_LAG_BLOCKS,
     HealthDeps, Monitor, Reading, ReconcileWatch, STALLED_WALLETS, SWEEP_FOUND_UNSEEN_TOTAL,
-    TRADES_MOVED_OFF, TRADES_SILENT_SECONDS, chain_readings, needed,
+    TRADES_MOVED_OFF, TRADES_SILENT_SECONDS, TrackedWallets, chain_readings, needed,
 };
-use polyzing_store::tenancy::TenantStore;
+use polyzing_sources::positions::tracker::{PositionTracker, RETRY_AFTER, WalletBoard};
+use polyzing_store::error::StoreResult;
+use polyzing_store::positions::PositionStore;
+use polyzing_store::rules::ListStore;
+use polyzing_store::tenancy::{TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
+use polyzing_testkit::fake_data_api::{FakeDataApi, Reply};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::Value;
 use tokio::sync::watch;
@@ -1053,4 +1067,498 @@ async fn the_catalogue_is_the_market_search_web_part() {
         Err(MarketSearchError::Unavailable)
     );
     assert!(searches.borrow().is_some(), "a search is demand");
+}
+
+// --- The wallet page: the tracker's board through WalletStatusView -----------------------------
+
+/// The block before every followed wallet's coverage, where its seed is read.
+const SEED: u64 = 1_000;
+const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
+const WHALE: Wallet = Wallet::from_bytes([0x11; 20]);
+const OTHER: Wallet = Wallet::from_bytes([0x22; 20]);
+const SOMEONE: Wallet = Wallet::from_bytes([0x33; 20]);
+/// Never asked: a wallet that resumes from its rows makes no OPEN read.
+const NOWHERE: &str = "http://127.0.0.1:9";
+
+fn position_token(n: u8) -> TokenId {
+    TokenId::from_be_bytes([n; 32])
+}
+
+const fn micros(whole: i64) -> i64 {
+    whole * 1_000_000
+}
+
+/// A finalized row of `size` micro-shares through the seed block.
+fn stored(
+    wallet: Wallet,
+    token: TokenId,
+    size: i64,
+    state: PositionState,
+) -> TestResult<FinalizedPosition> {
+    Ok(FinalizedPosition {
+        wallet,
+        token,
+        protocol: ProtocolVersion::CtfV1,
+        size: Shares::from_micros(size).ok_or("size out of range")?,
+        cost_basis: Usdc::ZERO,
+        baseline_block: BlockNumber::new(SEED),
+        applied_through: BlockNumber::new(SEED),
+        state,
+    })
+}
+
+/// Finalized rows the tracker reads when it loads a wallet.
+#[derive(Default)]
+struct Rows(Mutex<Vec<FinalizedPosition>>);
+
+impl PositionStore for Rows {
+    async fn finalized_positions(&self, wallets: &[Wallet]) -> StoreResult<Vec<FinalizedPosition>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|row| wallets.contains(&row.wallet))
+            .cloned()
+            .collect())
+    }
+
+    async fn forget_wallets(&self, _wallets: Vec<Wallet>) -> StoreResult<u64> {
+        Ok(0)
+    }
+}
+
+/// A position tracker and the wallet page's view of it over the store's lists, as the sources
+/// component wires them; the test plays the chain task, polling the tracker.
+struct Tracked {
+    tracker: PositionTracker<Rows>,
+    board: WalletBoard,
+    view: TrackedWallets<SqliteStore>,
+    store: Arc<SqliteStore>,
+    health: watch::Sender<ChainHealth>,
+    now: UtcMillis,
+    next_log: u32,
+    _dir: TempDir,
+}
+
+impl Tracked {
+    async fn start(rows: Vec<FinalizedPosition>, api: &str) -> TestResult<Self> {
+        let clock = ManualClock::new(START);
+        let shared: Arc<dyn Clock> = Arc::new(clock);
+        let dir = TempDir::new()?;
+        let store = Arc::new(
+            SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared)).await?,
+        );
+        let families = [DATA_API, DATA_API_TRADES, DATA_API_POSITIONS, GAMMA_MARKETS];
+        let budget = Arc::new(Budget::new(Arc::clone(&shared), families)?);
+        let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&shared))?;
+        let api = DataApiClient::new(http, Url::parse(api)?, budget, shared)?;
+        let rows = Arc::new(Rows(Mutex::new(rows)));
+        let tracker = PositionTracker::new(ContractRegistry::polygon(), rows, api);
+        let (health, watched) = watch::channel(ChainHealth::default());
+        if !tracker.health_link().attach(watched) {
+            return Err("the health link was attached twice".into());
+        }
+        let board = tracker.wallet_board();
+        let view = TrackedWallets::new(board.clone(), Arc::clone(&store));
+        Ok(Self {
+            tracker,
+            board,
+            view,
+            store,
+            health,
+            now: START.saturating_add(SECOND),
+            next_log: 0,
+            _dir: dir,
+        })
+    }
+
+    /// One poll at `now`, which publishes the board; its requests stay unanswered.
+    fn poll(&mut self) {
+        drop(self.tracker.poll(self.now));
+    }
+
+    /// Polls at `now`, letting the tracker's own reads run, until `check` holds of the board.
+    async fn until(
+        &mut self,
+        what: &str,
+        check: impl Fn(&BTreeMap<Wallet, WalletStatus>) -> bool,
+    ) -> TestResult {
+        let polled = timeout(PATIENCE, async {
+            loop {
+                self.poll();
+                if check(&self.board.borrow()) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        polled.map_err(|_| format!("never: {what}").into())
+    }
+
+    /// Covers `wallet` from the block after the seed, as a rule needing it does.
+    fn cover(&mut self, wallet: Wallet) {
+        self.tracker.covered(wallet, BlockNumber::new(SEED + 1));
+    }
+
+    /// Covers `wallet` and polls until it is live.
+    async fn follow(&mut self, wallet: Wallet) -> TestResult {
+        self.cover(wallet);
+        self.until("the wallet goes live", |board| {
+            board
+                .get(&wallet)
+                .is_some_and(|status| matches!(status.seeding, Seeding::Done { .. }))
+        })
+        .await
+    }
+
+    /// A list of `tenant` holding `wallets`.
+    async fn list(&self, tenant: TenantId, wallets: &[Wallet]) -> TestResult {
+        let body = ListBody {
+            name: "Followed".parse()?,
+            kind: ListKind::Wallets,
+        };
+        let (list, _) = self.store.create_list(tenant, &body, START).await?;
+        let members: Vec<ListMember> = wallets
+            .iter()
+            .map(|wallet| ListMember {
+                item: ListItem::Wallet(*wallet),
+                label: None,
+            })
+            .collect();
+        self.store
+            .add_members(tenant, list, &members, &Limits::default(), START)
+            .await?;
+        Ok(())
+    }
+
+    /// `amount` micro-shares of `token` moved from `from` to `to` in block `n`, released to the
+    /// tracker and not final yet; then the next poll.
+    fn transfer(
+        &mut self,
+        n: u64,
+        (from, to): (Wallet, Wallet),
+        token: TokenId,
+        amount: i64,
+    ) -> TestResult {
+        self.next_log = self.next_log.saturating_add(1);
+        let [low, ..] = n.to_le_bytes();
+        let log = DecodedLog {
+            key: LogKey {
+                block_hash: BlockHash::from_bytes([low; 32]),
+                tx: TxHash::from_bytes([u8::try_from(self.next_log)?; 32]),
+                log_index: self.next_log,
+            },
+            block: BlockNumber::new(n),
+            removed: false,
+            event: ChainEvent::Transfer(Transfer {
+                ledger: CONDITIONAL_TOKENS.parse()?,
+                protocol: ProtocolVersion::CtfV1,
+                operator: from,
+                from,
+                to,
+                items: vec![TransferItem {
+                    token,
+                    amount: Shares::from_micros(amount).ok_or("amount out of range")?,
+                }],
+            }),
+        };
+        let released = [Release::Log(SequencedLog {
+            provider: ProviderName::new("publicnode")?,
+            subscription: Subscription {
+                stream: Stream::WalletTransfers,
+                chunk: 0,
+            },
+            log,
+            delayed: false,
+            observed: 0,
+        })];
+        drop(self.tracker.apply(LedgerLogs::Released(&released)));
+        self.poll();
+        Ok(())
+    }
+}
+
+/// Each position's token, size in micro-shares and state.
+fn sized(status: &WalletStatus) -> Vec<(TokenId, i64, PositionState)> {
+    status
+        .positions
+        .iter()
+        .map(|position| (position.token, position.size.as_micros(), position.state))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_wallet_view_shows_the_tracker_s_pending_changes_and_unknown_reasons() {
+    let rows = vec![
+        stored(WHALE, position_token(1), micros(10), PositionState::Known).unwrap(),
+        stored(
+            WHALE,
+            position_token(2),
+            micros(4),
+            PositionState::Unknown(UnknownReason::LateLog),
+        )
+        .unwrap(),
+        stored(
+            WHALE,
+            position_token(3),
+            0,
+            PositionState::Unknown(UnknownReason::AuditMismatch),
+        )
+        .unwrap(),
+    ];
+    let mut tracked = Tracked::start(rows, NOWHERE).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &[WHALE]).await.unwrap();
+    tracked.follow(WHALE).await.unwrap();
+    let live_at = tracked.now;
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [
+            (position_token(1), micros(10), PositionState::Known),
+            (
+                position_token(2),
+                micros(4),
+                PositionState::Unknown(UnknownReason::LateLog)
+            ),
+            (
+                position_token(3),
+                0,
+                PositionState::Unknown(UnknownReason::AuditMismatch)
+            ),
+        ]
+    );
+    // Not final yet: 5 shares in, and 1 more of the position whose size is not known.
+    tracked.now = tracked.now.saturating_add(SECOND);
+    tracked
+        .transfer(SEED + 3, (SOMEONE, WHALE), position_token(1), micros(5))
+        .unwrap();
+    tracked
+        .transfer(SEED + 4, (SOMEONE, WHALE), position_token(2), micros(1))
+        .unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(status.wallet, WHALE);
+    assert_eq!(
+        status.seeding,
+        Seeding::Done {
+            at: live_at,
+            block: BlockNumber::new(SEED)
+        },
+        "the time it went live stays"
+    );
+    assert_eq!(status.covered_from, Some(BlockNumber::new(SEED + 1)));
+    assert_eq!(status.last_audit, None, "no audit ran");
+    assert_eq!(
+        sized(&status),
+        [
+            (position_token(1), micros(15), PositionState::Known),
+            (
+                position_token(2),
+                micros(5),
+                PositionState::Unknown(UnknownReason::LateLog)
+            ),
+            (
+                position_token(3),
+                0,
+                PositionState::Unknown(UnknownReason::AuditMismatch)
+            ),
+        ]
+    );
+    assert!(
+        status
+            .positions
+            .iter()
+            .all(|position| position.market == MarketLink::Unknown),
+        "CTF tokens are not looked up"
+    );
+    // A transfer out of the whole known position.
+    tracked
+        .transfer(SEED + 5, (WHALE, SOMEONE), position_token(1), micros(15))
+        .unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status).first(),
+        Some(&(position_token(1), 0, PositionState::Known))
+    );
+}
+
+#[tokio::test]
+async fn while_every_chain_provider_is_stale_the_view_shows_chain_down_and_then_the_states_again() {
+    let rows = vec![
+        stored(WHALE, position_token(1), micros(10), PositionState::Known).unwrap(),
+        stored(
+            WHALE,
+            position_token(2),
+            micros(4),
+            PositionState::Unknown(UnknownReason::Gap),
+        )
+        .unwrap(),
+    ];
+    let mut tracked = Tracked::start(rows, NOWHERE).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &[WHALE]).await.unwrap();
+    tracked.follow(WHALE).await.unwrap();
+    let mut stale = provider("publicnode", ProviderRole::Hot).unwrap();
+    stale.state = ProviderState::Stale;
+    tracked.health.send_replace(ChainHealth {
+        providers: vec![stale],
+        ..ChainHealth::default()
+    });
+    tracked.poll();
+    let down = PositionState::Unknown(UnknownReason::ChainDown);
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [
+            (position_token(1), micros(10), down),
+            (position_token(2), micros(4), down),
+        ]
+    );
+    tracked.health.send_replace(ChainHealth::default());
+    tracked.poll();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [
+            (position_token(1), micros(10), PositionState::Known),
+            (
+                position_token(2),
+                micros(4),
+                PositionState::Unknown(UnknownReason::Gap)
+            ),
+        ],
+        "chain_down is shown, never kept"
+    );
+}
+
+#[tokio::test]
+async fn a_wallet_outside_the_tenant_s_lists_is_not_followed_and_two_tenants_see_only_their_own() {
+    let rows = vec![stored(WHALE, position_token(1), micros(10), PositionState::Known).unwrap()];
+    let mut tracked = Tracked::start(rows, NOWHERE).await.unwrap();
+    let first = tracked.store.ensure_default_tenant(START).await.unwrap();
+    let second = tracked
+        .store
+        .create_tenant(&TenantSlug::new("second").unwrap(), START)
+        .await
+        .unwrap();
+    tracked.list(first, &[WHALE]).await.unwrap();
+    tracked.list(second, &[OTHER]).await.unwrap();
+    tracked.follow(WHALE).await.unwrap();
+    let mine = tracked.view.wallet_status(first, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&mine),
+        [(position_token(1), micros(10), PositionState::Known)]
+    );
+    // The tracker follows WHALE for the first tenant only; nobody follows SOMEONE.
+    for (tenant, wallet) in [
+        (first, OTHER),
+        (first, SOMEONE),
+        (second, WHALE),
+        (second, SOMEONE),
+    ] {
+        assert_eq!(
+            tracked.view.wallet_status(tenant, wallet).await,
+            Err(WalletStatusError::NotFollowed),
+            "{wallet}"
+        );
+    }
+    // A wallet the tenant follows that no rule covers yet waits its turn, with nothing tracked.
+    assert_eq!(
+        tracked.view.wallet_status(second, OTHER).await,
+        Ok(WalletStatus {
+            wallet: OTHER,
+            seeding: Seeding::Queued,
+            covered_from: None,
+            positions: Vec::new(),
+            last_audit: None,
+        })
+    );
+    // A tenant without lists follows nothing.
+    let third = tracked
+        .store
+        .create_tenant(&TenantSlug::new("third").unwrap(), START)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked.view.wallet_status(third, WHALE).await,
+        Err(WalletStatusError::NotFollowed)
+    );
+}
+
+#[tokio::test]
+async fn the_wallet_view_follows_each_seeding_stage() {
+    let api = FakeDataApi::spawn().await.unwrap();
+    // OTHER's OPEN read never answers; SOMEONE's fails at once.
+    let hanging = OTHER.to_string();
+    api.on("/v2/positions", move |request| {
+        if request
+            .query
+            .iter()
+            .any(|(key, value)| key == "user" && *value == hanging)
+        {
+            Reply::Hang
+        } else {
+            Reply::Body {
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+    });
+    let mut tracked = Tracked::start(Vec::new(), &api.origin()).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &[OTHER, SOMEONE]).await.unwrap();
+    tracked.cover(OTHER);
+    tracked.cover(SOMEONE);
+    // Their stored rows are being read.
+    tracked.poll();
+    for wallet in [OTHER, SOMEONE] {
+        let status = tracked.view.wallet_status(tenant, wallet).await.unwrap();
+        assert_eq!(status.seeding, Seeding::Queued, "{wallet}");
+        assert_eq!(status.covered_from, Some(BlockNumber::new(SEED + 1)));
+    }
+    let first = tracked.now;
+    tracked
+        .until("one read runs and one failed", |board| {
+            board.get(&OTHER).map(|status| status.seeding)
+                == Some(Seeding::Running { since: first })
+                && board.get(&SOMEONE).map(|status| status.seeding)
+                    == Some(Seeding::Failed { at: first })
+        })
+        .await
+        .unwrap();
+    // The failed read is tried again; the running one keeps its start.
+    tracked.now = tracked.now.saturating_add(RETRY_AFTER);
+    let second = tracked.now;
+    tracked
+        .until("the second try failed", |board| {
+            board.get(&SOMEONE).map(|status| status.seeding) == Some(Seeding::Failed { at: second })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked
+            .board
+            .borrow()
+            .get(&OTHER)
+            .map(|status| status.seeding),
+        Some(Seeding::Running { since: first })
+    );
+    // The third failure gives the OPEN read up: only tokens that move are seeded.
+    tracked.now = tracked.now.saturating_add(RETRY_AFTER);
+    let third = tracked.now;
+    tracked
+        .until("seeding is done", |board| {
+            board.get(&SOMEONE).map(|status| status.seeding)
+                == Some(Seeding::Done {
+                    at: third,
+                    block: BlockNumber::new(SEED),
+                })
+        })
+        .await
+        .unwrap();
+    let status = tracked.view.wallet_status(tenant, SOMEONE).await.unwrap();
+    assert!(status.positions.is_empty());
 }

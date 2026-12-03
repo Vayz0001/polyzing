@@ -30,8 +30,10 @@
 //! no source part recovers. A hot provider that stalls for 30 s and then delivers its backlog
 //! never raises it.
 //!
-//! [`Catalogue`] is the [`MarketSearch`] web part here, beside the other parts the sources
-//! component provides, because the sources module tree is frozen (U2C) and this is U37's module.
+//! The wallet page's and market search's web parts live here too, beside the health board,
+//! because the sources module tree is frozen (U2C) and this is U37's module: [`Catalogue`] is the
+//! [`MarketSearch`], and [`TrackedWallets`] the [`WalletStatusView`] over the position tracker's
+//! [`WalletBoard`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -43,15 +45,17 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
-use polyzing_core::ids::{EventId, TenantId};
+use polyzing_core::ids::{EventId, TenantId, Wallet};
+use polyzing_core::rules::ast::ListItem;
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Needed};
 use polyzing_core::seams::{
     ChainBlock, EngineStopped, FactSink, FactsItem, HealthView, MarketHit, MarketQuery,
-    MarketSearch, MarketSearchError, MarketSlug, Measurement, PartHealth, PartState, SourceHealth,
-    SourcePart, StopSignal,
+    MarketSearch, MarketSearchError, MarketSlug, Measurement, PartHealth, PartState, Seeding,
+    SourceHealth, SourcePart, StopSignal, WalletStatus, WalletStatusError, WalletStatusView,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_store::error::StoreError;
+use polyzing_store::rules::ListStore;
 use polyzing_store::tenancy::{TenantStatus, TenantStore};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -64,7 +68,7 @@ use crate::chain::provider::ProviderRole;
 use crate::chain::{ChainHealth, ProviderState};
 use crate::data_api::reconcile::ReconcileStats;
 use crate::gamma::catalogue::Catalogue;
-use crate::positions::tracker::{CHAIN_DOWN_AFTER, chain_down};
+use crate::positions::tracker::{CHAIN_DOWN_AFTER, WalletBoard, chain_down};
 
 /// How often the monitor checks every part.
 pub const CHECK_EVERY: Duration = Duration::from_secs(1);
@@ -897,5 +901,53 @@ impl MarketSearch for Catalogue {
         slug: &'a MarketSlug,
     ) -> BoxFuture<'a, Result<Option<MarketHit>, MarketSearchError>> {
         Box::pin(Self::by_slug(self, slug))
+    }
+}
+
+/// The wallet page's view (A §5, §9): a wallet as the position tracker's board shows it, for a
+/// tenant one of whose lists holds it. A wallet the tracker does not cover yet, because no rule
+/// needs it or its coverage starts later, is `Queued` with nothing tracked.
+#[derive(Clone, Debug)]
+pub struct TrackedWallets<S> {
+    board: WalletBoard,
+    store: Arc<S>,
+}
+
+impl<S> TrackedWallets<S> {
+    /// The view of `board` for the tenants whose lists `store` keeps.
+    #[must_use]
+    pub const fn new(board: WalletBoard, store: Arc<S>) -> Self {
+        Self { board, store }
+    }
+}
+
+impl<S: ListStore + 'static> WalletStatusView for TrackedWallets<S> {
+    fn wallet_status(
+        &self,
+        tenant: TenantId,
+        wallet: Wallet,
+    ) -> BoxFuture<'_, Result<WalletStatus, WalletStatusError>> {
+        Box::pin(async move {
+            let lists = self.store.lists(tenant).await.map_err(|error| {
+                warn!(%error, "the wallet page could not read the tenant's lists");
+                WalletStatusError::Unavailable
+            })?;
+            let followed = ListItem::Wallet(wallet);
+            let follows = lists
+                .iter()
+                .flat_map(|list| &list.members)
+                .any(|member| member.item == followed);
+            if !follows {
+                return Err(WalletStatusError::NotFollowed);
+            }
+            let tracked = self.board.borrow().get(&wallet).cloned();
+            Ok(tracked.unwrap_or(WalletStatus {
+                wallet,
+                seeding: Seeding::Queued,
+                covered_from: None,
+                positions: Vec::new(),
+                last_audit: None,
+            }))
+        })
     }
 }
