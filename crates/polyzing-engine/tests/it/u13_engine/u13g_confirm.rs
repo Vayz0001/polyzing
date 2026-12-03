@@ -175,9 +175,49 @@ async fn a_same_amount_chain_leg_confirms_a_provisional_leg_silently() {
     );
     let detail = alert(&world, rule, &chain.fact_key).await;
     assert_fired_once(&detail);
-    // A pending chain leg is not further on than the provisional one: finality only moves
-    // forward.
-    assert_eq!(detail.summary.finality, Finality::Provisional);
+    // The chain has the leg now: the alert carries the chain's finality, not the Data API's.
+    assert_eq!(detail.summary.finality, Finality::Pending);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_confirmed_alert_follows_the_chain_from_pending_to_final_silently() {
+    let world = World::new().await;
+    let running = world.start();
+    let rule = watch(&world, &running).await;
+    let chain = world.leg(1, 60_000, 0);
+    let early = provisional(&world, &chain);
+    let mut finalities = Vec::new();
+    for sighting in [
+        early,
+        resent(&world, &chain, Finality::Pending),
+        resent(&world, &chain, Finality::Final),
+    ] {
+        send_apart(&world, &running, &[&sighting]).await;
+        let detail = alert(&world, rule, &chain.fact_key).await;
+        assert_fired_once(&detail);
+        finalities.push(detail.summary.finality);
+    }
+    assert_eq!(
+        finalities,
+        vec![Finality::Provisional, Finality::Pending, Finality::Final]
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_pending_replay_never_downgrades_a_confirmed_final_alert() {
+    let world = World::new().await;
+    let running = world.start();
+    let rule = watch(&world, &running).await;
+    let chain = resent(&world, &world.leg(1, 60_000, 0), Finality::Final);
+    let early = provisional(&world, &chain);
+    let replay = resent(&world, &chain, Finality::Pending);
+    send_apart(&world, &running, &[&early, &chain, &replay]).await;
+
+    let detail = alert(&world, rule, &chain.fact_key).await;
+    assert_fired_once(&detail);
+    assert_eq!(detail.summary.finality, Finality::Final);
     running.stop().await;
 }
 

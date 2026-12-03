@@ -12,8 +12,8 @@
 //! A confirmation only moves an alert's finality forward (pending, provisional, final): a replay
 //! of an older sighting never downgrades it. A chain trade leg that confirms the Data API's
 //! provisional leg with the same trade is a confirmation too, though its content hash differs in
-//! block, block hash and exchange (decision D4). A retracted alert seen again is reinstated, and a
-//! retraction is always explicit.
+//! block, block hash and exchange (decision D4); it gives the alert the chain's finality, pending
+//! included. A retracted alert seen again is reinstated, and a retraction is always explicit.
 
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, transition_id};
 use polyzing_core::event::envelope::{Envelope, Finality, SourceKind};
@@ -76,7 +76,9 @@ impl Planner<'_> {
             return;
         }
         if !reinstated && alert.content_hash == hash {
-            self.advance(alert, envelope.finality);
+            if advances(alert.finality, envelope.finality) {
+                self.set_finality(alert, envelope.finality);
+            }
             return;
         }
         if !reinstated && envelope.revision < alert.fact_revision {
@@ -133,8 +135,8 @@ impl Planner<'_> {
 
     /// Brings an open alert in line with a chain trade leg that confirms the sighting it reflects
     /// (`Lookups::confirms`): when the leg's revision and trade are the alert's, only its finality
-    /// moves forward, with no transition and no delivery. Returns whether that was all it needed;
-    /// otherwise the leg revises it.
+    /// changes, to the chain's ([`chain_confirms`]), with no transition and no delivery. Returns
+    /// whether that was all it needed; otherwise the leg revises it.
     pub(crate) fn confirm(
         &mut self,
         alert: &AlertMatch,
@@ -149,17 +151,14 @@ impl Planner<'_> {
         }
         // A leg whose facts cannot be made is left to `revise`, which reports it.
         let same = facts(envelope).is_ok_and(|facts| same_trade(&alert.latest_facts, &facts));
-        if same {
-            self.advance(alert, envelope.finality);
+        if same && chain_confirms(alert.finality, envelope.finality) {
+            self.set_finality(alert, envelope.finality);
         }
         same
     }
 
-    /// Moves an alert's finality forward to `finality`, without a transition.
-    fn advance(&mut self, alert: &AlertMatch, finality: Finality) {
-        if !advances(alert.finality, finality) {
-            return;
-        }
+    /// Gives an alert `finality`, without a transition.
+    fn set_finality(&mut self, alert: &AlertMatch, finality: Finality) {
         self.push(BatchItem::AlertFinality(AlertFinalityChange {
             tenant: alert.tenant,
             alert: alert.id,
@@ -440,6 +439,13 @@ const fn advances(from: Finality, to: Finality) -> bool {
     matches!((rank(from), rank(to)), (Some(from), Some(to)) if to > from)
 }
 
+/// Whether a chain leg that confirms an alert changes its finality: forward as [`advances`]
+/// goes, and also from the Data API's provisional to the chain's pending, since the chain has the
+/// leg now. Final never changes.
+const fn chain_confirms(from: Finality, to: Finality) -> bool {
+    advances(from, to) || matches!((from, to), (Finality::Provisional, Finality::Pending))
+}
+
 /// The trigger kind an alert's facts were made for, when no version of its rule is known any
 /// more (a rule deleted before a restart): from its fact key, and for detector and tenant events
 /// from the keys its facts carry.
@@ -489,6 +495,24 @@ mod tests {
                 if !forward.contains(&(from, to)) {
                     assert!(!advances(from, to), "{from:?} to {to:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chain_confirmation_moves_a_provisional_alert_to_the_chains_finality() {
+        use Finality::{Final, NotApplicable, Pending, Provisional};
+        let moves = [
+            (Pending, Provisional),
+            (Pending, Final),
+            (Provisional, Pending),
+            (Provisional, Final),
+        ];
+        let all = [Pending, Provisional, Final, NotApplicable];
+        for from in all {
+            for to in all {
+                let expected = moves.contains(&(from, to));
+                assert_eq!(chain_confirms(from, to), expected, "{from:?} to {to:?}");
             }
         }
     }
