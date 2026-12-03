@@ -839,7 +839,7 @@ impl<'a> Planner<'a> {
         hash: ContentHash,
     ) -> Option<HashSet<(TenantId, RuleId)>> {
         let key = &envelope.fact_key;
-        let sighting = self.lookups.sighting(key, envelope.revision, hash);
+        let sighting = self.lookups.sighting(envelope, hash);
         let change = match sighting {
             Sighting::Stale => return None,
             Sighting::Same => None,
@@ -854,7 +854,7 @@ impl<'a> Planner<'a> {
                 at: self.now,
                 change,
             }));
-            self.lookups.see(key, envelope.revision, hash);
+            self.lookups.see(envelope, hash);
         }
         let mut with_alert = HashSet::new();
         for alert in self.lookups.alerts(key) {

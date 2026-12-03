@@ -33,7 +33,25 @@ pub(crate) type SignalKey = (RuleId, GroupKey);
 struct Seen {
     revision: u16,
     hash: ContentHash,
+    block_hash: BlockHashState,
     retracted: bool,
+}
+
+/// Whether a sighting carried a block hash: a trade leg read from the chain does, the Data
+/// API's provisional sighting of it does not (A §3.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockHashState {
+    Hashed,
+    Unhashed,
+}
+
+impl BlockHashState {
+    fn of(block: Option<SeenBlock>) -> Self {
+        match block.and_then(|block| block.hash) {
+            Some(_) => Self::Hashed,
+            None => Self::Unhashed,
+        }
+    }
 }
 
 /// How a public fact compares with its latest sighting within 2 h (A §6.7).
@@ -112,6 +130,7 @@ impl Lookups {
                     let seen = Seen {
                         revision: fact.state.revision,
                         hash: fact.state.content_hash,
+                        block_hash: BlockHashState::of(fact.state.block),
                         retracted: fact.retracted,
                     };
                     (fact.fact_key, seen)
@@ -148,24 +167,36 @@ impl Lookups {
         self.dedup.insert(lookup, (event, hash));
     }
 
-    /// How a public fact at `revision` with `hash` compares with its latest sighting.
-    pub(crate) fn sighting(&self, key: &FactKey, revision: u16, hash: ContentHash) -> Sighting {
-        match self.seen.get(key) {
+    /// How a public fact with content `hash` compares with its latest sighting. A trade leg
+    /// without a block hash is stale against a sighting with one, retracted or not: the Data
+    /// API's provisional leg never replaces what the chain reported (decision D6).
+    pub(crate) fn sighting(&self, envelope: &Envelope, hash: ContentHash) -> Sighting {
+        match self.seen.get(&envelope.fact_key) {
             None => Sighting::New,
+            Some(seen)
+                if seen.block_hash == BlockHashState::Hashed && is_hashless_leg(envelope) =>
+            {
+                Sighting::Stale
+            }
             Some(seen) if seen.retracted => Sighting::Reinstated,
-            Some(seen) if revision < seen.revision => Sighting::Stale,
+            Some(seen) if envelope.revision < seen.revision => Sighting::Stale,
             Some(seen) if seen.hash == hash => Sighting::Same,
             Some(_) => Sighting::Revised,
         }
     }
 
     /// Records a sighting of a public fact in the batch.
-    pub(crate) fn see(&mut self, key: &FactKey, revision: u16, hash: ContentHash) {
+    pub(crate) fn see(&mut self, envelope: &Envelope, hash: ContentHash) {
+        let block_hash = match &envelope.kind {
+            EventKind::TradeLeg(leg) if leg.block_hash.is_some() => BlockHashState::Hashed,
+            _ => BlockHashState::Unhashed,
+        };
         self.seen.insert(
-            key.clone(),
+            envelope.fact_key.clone(),
             Seen {
-                revision,
+                revision: envelope.revision,
                 hash,
+                block_hash,
                 retracted: false,
             },
         );
@@ -193,6 +224,11 @@ impl Lookups {
             None => alerts.push(alert),
         }
     }
+}
+
+/// Whether `envelope` is a trade leg without a block hash yet: the Data API's provisional leg.
+fn is_hashless_leg(envelope: &Envelope) -> bool {
+    matches!(&envelope.kind, EventKind::TradeLeg(leg) if leg.block_hash.is_none())
 }
 
 /// The lookup of a connector event's dedup key; none for a server-assigned key, which never
