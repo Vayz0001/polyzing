@@ -7,7 +7,8 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use polyzing_core::clock::{Clock, UtcMillis};
+use futures_util::future::BoxFuture;
+use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::event::envelope::SourceRef;
 use polyzing_core::event::kinds::{EventKind, MarketLink, SystemEvent, SystemKind};
@@ -18,9 +19,9 @@ use polyzing_core::money::{Shares, Usdc};
 use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Needed};
 use polyzing_core::seams::{
-    ChainBlock, FinalizedPosition, MarketQuery, MarketSearch, MarketSearchError, MarketSlug,
-    PartHealth, PartState, PositionState, Seeding, SourceHealth, SourcePart, UnknownReason,
-    WalletStatus, WalletStatusError, WalletStatusView, stop_signal,
+    ChainBlock, EngineStopped, FactSink, FactsItem, FinalizedPosition, MarketQuery, MarketSearch,
+    MarketSearchError, MarketSlug, PartHealth, PartState, PositionState, Seeding, SourceHealth,
+    SourcePart, UnknownReason, WalletStatus, WalletStatusError, WalletStatusView, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
@@ -839,7 +840,7 @@ fn a_part_reconnecting_between_failures_stays_in_its_incident() {
     assert!(books(&mut probe, 1, Condition::Healthy).is_empty());
     assert_eq!(
         kinds(&books(&mut probe, 2, Condition::Down)),
-        [stale.clone()]
+        std::slice::from_ref(&stale)
     );
     // Reconnecting is not ready: no recovery, and failing again opens nothing new.
     assert!(books(&mut probe, 3, Condition::Starting).is_empty());
@@ -850,7 +851,7 @@ fn a_part_reconnecting_between_failures_stays_in_its_incident() {
     assert!(books(&mut probe, 4, Condition::Down).is_empty());
     assert!(books(&mut probe, 5, Condition::Starting).is_empty());
     let back = books(&mut probe, 6, Condition::Healthy);
-    assert_eq!(kinds(&back), [recovered.clone()]);
+    assert_eq!(kinds(&back), std::slice::from_ref(&recovered));
     assert_eq!(
         back[0].details["recovered_from"],
         serde_json::json!({"clob_books": "stale"})
@@ -939,15 +940,35 @@ fn the_reconciler_is_degraded_after_five_failed_turns_or_a_minute_without_one() 
     assert_eq!(watch.read(&stats, at(165)).condition, Condition::Healthy);
 }
 
+/// A facts lane that holds every send while it is shut, as a full engine lane would.
+struct Gated {
+    lane: Arc<Lane>,
+    open: watch::Receiver<bool>,
+}
+
+impl FactSink for Gated {
+    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
+        Box::pin(async move {
+            let mut open = self.open.clone();
+            open.wait_for(|&open| open)
+                .await
+                .map_err(|_| EngineStopped)?;
+            self.lane.send(item).await
+        })
+    }
+}
+
 /// A health task on a ManualClock over a real store with the default tenant.
 struct Running {
     clock: ManualClock,
     lane: Arc<Lane>,
+    /// Shut, the facts lane holds every send.
+    gate: watch::Sender<bool>,
     chain: watch::Sender<ChainHealth>,
     board: health::HealthBoard,
     _stats: watch::Sender<ChainStats>,
     _interest: watch::Sender<Arc<SourceInterest>>,
-    _reports: watch::Sender<BTreeMap<SourcePart, Reading>>,
+    reports: watch::Sender<BTreeMap<SourcePart, Reading>>,
     _stop: polyzing_core::seams::StopTrigger,
     tenant: polyzing_core::ids::TenantId,
     _dir: TempDir,
@@ -958,8 +979,10 @@ impl Running {
         let clock = ManualClock::new(START);
         let shared: Arc<dyn Clock> = Arc::new(clock.clone());
         let dir = TempDir::new()?;
+        // The store's read time limit runs on the host clock: on the manual clock, two ticks
+        // during one tenant read would time it out, and delivery would wait for the next tick.
         let store = Arc::new(
-            SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared)).await?,
+            SqliteStore::open(&dir.path().join("polyzing.db"), Arc::new(SystemClock)).await?,
         );
         let tenant = store.ensure_default_tenant(START).await?;
         let lane = Lane::new(Arc::clone(&store));
@@ -968,12 +991,17 @@ impl Running {
         let (stats_tx, stats) = watch::channel(start.stats);
         let (interest_tx, interest) = watch::channel(Arc::new(interest(parts)));
         let (reports_tx, reports) = watch::channel(reports);
+        let (gate, open) = watch::channel(true);
+        let facts = Arc::new(Gated {
+            lane: Arc::clone(&lane),
+            open,
+        });
         let (stop, signal) = stop_signal();
         let task = health::spawn(
             HealthDeps {
                 clock: shared,
                 store,
-                facts: Arc::clone(&lane) as _,
+                facts,
                 interest,
                 off: BTreeSet::new(),
                 chain: Some(ChainWatches { health, stats }),
@@ -986,11 +1014,12 @@ impl Running {
         Ok(Self {
             clock,
             lane,
+            gate,
             chain,
             board: task.board,
             _stats: stats_tx,
             _interest: interest_tx,
-            _reports: reports_tx,
+            reports: reports_tx,
             _stop: stop,
             tenant,
             _dir: dir,
@@ -1006,6 +1035,16 @@ impl Running {
 
     fn now(&self) -> UtcMillis {
         self.clock.now()
+    }
+
+    /// The events, once the lane holds at least `count`: delivery runs beside the checks, so a
+    /// tick does not wait for it.
+    async fn delivered(&self, count: usize) -> TestResult<Vec<SystemEvent>> {
+        let mut items = self.lane.items.subscribe();
+        timeout(PATIENCE, items.wait_for(|items| items.len() >= count))
+            .await?
+            .map(|_| ())?;
+        Ok(self.events())
     }
 
     fn events(&self) -> Vec<SystemEvent> {
@@ -1100,7 +1139,7 @@ async fn under_a_manual_clock_a_30_s_stall_raises_one_feed_stale_one_recovery_an
         running.state(SourcePart::ChainTrades).unwrap(),
         PartState::Healthy
     );
-    let events = running.events();
+    let events = running.delivered(3).await.unwrap();
     let stale = names(&[SourcePart::ChainTrades, SourcePart::ChainHeads]);
     let failover = names(&[SourcePart::Failover]);
     assert_eq!(
@@ -1130,6 +1169,50 @@ async fn under_a_manual_clock_a_30_s_stall_raises_one_feed_stale_one_recovery_an
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_once_it_frees() {
+    let books = |condition| BTreeMap::from([(SourcePart::ClobBooks, Reading::from(condition))]);
+    let running = Running::start(&[Needed::BookShards], books(Condition::Healthy))
+        .await
+        .unwrap();
+    running.tick().await.unwrap();
+    // The engine's facts lane is full from here on: checks go on, and the board follows.
+    running.gate.send_replace(false);
+    let mut raised_at = Vec::new();
+    for (condition, state) in [
+        (Condition::Stale, PartState::Stale),
+        (Condition::Healthy, PartState::Healthy),
+        (Condition::Degraded, PartState::Degraded),
+    ] {
+        running.reports.send_replace(books(condition));
+        running.tick().await.unwrap();
+        assert_eq!(running.state(SourcePart::ClobBooks).unwrap(), state);
+        raised_at.push(running.now());
+    }
+    assert!(running.events().is_empty(), "the lane took nothing");
+    // Once it frees, every transition arrives, in order, stamped when it happened.
+    running.gate.send_replace(true);
+    assert_eq!(
+        kinds(&running.delivered(3).await.unwrap()),
+        [
+            (SystemKind::FeedStale, "stale".to_owned()),
+            (SystemKind::FeedRecovered, "recovered".to_owned()),
+            (SystemKind::FeedDegraded, "degraded".to_owned()),
+        ]
+    );
+    assert_eq!(
+        running
+            .lane
+            .facts()
+            .iter()
+            .map(|fact| fact.occurred_at)
+            .collect::<Vec<_>>(),
+        raised_at
+    );
+    running.tick().await.unwrap();
+    assert_eq!(running.events().len(), 3, "each once");
 }
 
 #[tokio::test]

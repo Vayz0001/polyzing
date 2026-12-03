@@ -16,10 +16,13 @@
 //! keeps its incident open: down, starting and down again raises nothing new. A part that goes
 //! idle or off is no longer served, not recovered, so its incident closes without any event; the
 //! health page shows why, and a failure once it is needed again opens a new incident. The
-//! built-in system rule alerts only from `warn`, so a recovery is a stored event, not an alert. Parts that change class at the same check share their event: a
-//! chain outage that stops every chain part is one `feed_stale`, as A §3.9 raises one. A part that
-//! stays in its class raises nothing more. Events go to every active tenant as its own system
-//! event.
+//! built-in system rule alerts only from `warn`, so a recovery is a stored event, not an alert.
+//! Parts that change at the same check share their event: a chain outage that stops every chain
+//! part is one `feed_stale`, as A §3.9 raises one. A part that stays in its incident raises nothing
+//! more. Events go to every active tenant as its own system event, stamped when the check saw the
+//! transition. They wait in a queue for the facts lane, so a full lane delays them and never a
+//! check: the board, `/health` and `/readyz` keep following the sources, and the events arrive
+//! in order once the lane takes them.
 //!
 //! **Clock skew** is measured only on a fresh head (A §3.9): a head newer than the last one seen,
 //! read within [`READ_WITHIN`] of its receipt, and received within [`HEADS_EVERY`] of the head
@@ -62,7 +65,8 @@ use polyzing_store::error::StoreError;
 use polyzing_store::rules::ListStore;
 use polyzing_store::tenancy::{TenantStatus, TenantStore};
 use serde_json::{Map, Value};
-use tokio::sync::watch;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -112,8 +116,10 @@ pub const HEADS_EVERY: Duration = Duration::from_secs(5);
 /// times have whole-second resolution and delivery delays vary.
 pub const HEADER_SLACK: Duration = Duration::from_secs(2);
 
-/// The most raised events kept while the store cannot list the tenants to raise them for.
-const MAX_OWED: usize = 64;
+/// The most raised events waiting for the facts lane or for the tenant list; past it, later ones
+/// are dropped with a warning. Each is a transition, so only minutes of flapping behind a stuck
+/// lane get there.
+const MAX_QUEUED: usize = 1024;
 
 /// `finality_lag_blocks`: blocks between the head and the chain cursor (on `chain_heads`).
 pub const FINALITY_LAG_BLOCKS: &str = "finality_lag_blocks";
@@ -828,15 +834,38 @@ pub fn spawn<S: TenantStore + 'static>(deps: HealthDeps<S>, stop: StopSignal) ->
     }
 }
 
+/// Checks and publishes, and delivers the events it raises, side by side: a full facts lane
+/// slows delivery and never a check. Ends when either ends.
 async fn run<S: TenantStore>(
     deps: HealthDeps<S>,
-    mut monitor: Monitor,
+    monitor: Monitor,
     board: watch::Sender<SourceHealth>,
     stop: StopSignal,
 ) {
+    let (queue, raised) = mpsc::channel(MAX_QUEUED);
+    tokio::join!(
+        observe(&deps, monitor, &board, &stop, queue),
+        deliver(&deps, &stop, raised),
+    );
+}
+
+/// An event the monitor raised, and when.
+struct Raised {
+    at: UtcMillis,
+    event: SystemEvent,
+}
+
+/// Checks every [`CHECK_EVERY`], publishes the board, and queues the events of the transitions
+/// without waiting; ends on stop or once delivery has ended.
+async fn observe<S: TenantStore>(
+    deps: &HealthDeps<S>,
+    mut monitor: Monitor,
+    board: &watch::Sender<SourceHealth>,
+    stop: &StopSignal,
+    queue: mpsc::Sender<Raised>,
+) {
     let mut interval = deps.clock.interval(CHECK_EVERY);
     let mut reconcile = ReconcileWatch::default();
-    let mut owed: Vec<SystemEvent> = Vec::new();
     loop {
         let now = tokio::select! {
             () = stop.stopped() => return,
@@ -855,19 +884,52 @@ async fn run<S: TenantStore>(
             readings.insert(SourcePart::Reconciler, reconcile.read(&stats, now));
         }
         let needed = needed(&deps.interest.borrow());
-        owed.extend(monitor.check(now, &needed, &deps.off, &readings));
-        owed.extend(skew);
+        let events = monitor.check(now, &needed, &deps.off, &readings);
         board.send_replace(monitor.health());
-        if owed.is_empty() {
-            continue;
+        for event in events.into_iter().chain(skew) {
+            match queue.try_send(Raised { at: now, event }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(lost)) => {
+                    warn!(
+                        kind = lost.event.kind.as_str(),
+                        "health: too many events wait for the facts lane; one is dropped"
+                    );
+                }
+                Err(TrySendError::Closed(_)) => return,
+            }
         }
-        match raise(&deps, now, &owed).await {
-            Ok(()) => owed.clear(),
-            Err(Unraised::Stopped) => return,
-            Err(Unraised::Store(error)) => {
-                warn!(%error, owed = owed.len(), "health: the tenants could not be read; raising later");
-                let excess = owed.len().saturating_sub(MAX_OWED);
-                owed.drain(..excess);
+    }
+}
+
+/// Sends each queued event to every active tenant, in order, waiting while the facts lane is
+/// full and retrying every [`CHECK_EVERY`] while the tenants cannot be read; ends on stop, once
+/// the engine stops, or once the queue closes.
+async fn deliver<S: TenantStore>(
+    deps: &HealthDeps<S>,
+    stop: &StopSignal,
+    mut raised: mpsc::Receiver<Raised>,
+) {
+    loop {
+        let next = tokio::select! {
+            () = stop.stopped() => return,
+            next = raised.recv() => next,
+        };
+        let Some(next) = next else { return };
+        loop {
+            let sent = tokio::select! {
+                () = stop.stopped() => return,
+                sent = raise(deps, &next) => sent,
+            };
+            match sent {
+                Ok(()) => break,
+                Err(Unraised::Stopped) => return,
+                Err(Unraised::Store(error)) => {
+                    warn!(%error, "health: the tenants could not be read; raising later");
+                    tokio::select! {
+                        () = stop.stopped() => return,
+                        () = deps.clock.sleep(CHECK_EVERY) => {}
+                    }
+                }
             }
         }
     }
@@ -878,24 +940,18 @@ enum Unraised {
     Store(StoreError),
 }
 
-/// Sends each of `events` to every active tenant.
-async fn raise<S: TenantStore>(
-    deps: &HealthDeps<S>,
-    now: UtcMillis,
-    events: &[SystemEvent],
-) -> Result<(), Unraised> {
+/// Sends `raised` to every active tenant.
+async fn raise<S: TenantStore>(deps: &HealthDeps<S>, raised: &Raised) -> Result<(), Unraised> {
     let tenants = deps.store.tenants().await.map_err(Unraised::Store)?;
     let active = tenants
         .iter()
         .filter(|tenant| tenant.status == TenantStatus::Active);
     for tenant in active {
-        for event in events {
-            let envelope = system_envelope(tenant.id, now, event.clone());
-            deps.facts
-                .send(FactsItem::Fact(Box::new(envelope)))
-                .await
-                .map_err(|EngineStopped| Unraised::Stopped)?;
-        }
+        let envelope = system_envelope(tenant.id, raised.at, raised.event.clone());
+        deps.facts
+            .send(FactsItem::Fact(Box::new(envelope)))
+            .await
+            .map_err(|EngineStopped| Unraised::Stopped)?;
     }
     Ok(())
 }
