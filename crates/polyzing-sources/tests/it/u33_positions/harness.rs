@@ -224,6 +224,9 @@ pub(crate) struct Chain {
     /// The block every provider is final through, when set: a receipt asked for a later block
     /// gets no answer.
     pub(crate) final_through: Option<u64>,
+    /// The ledger of each token listed: another ledger's contract reads 0 of it. An unlisted
+    /// token reads the same on either.
+    pub(crate) ledgers: BTreeMap<TokenId, ProtocolVersion>,
 }
 
 impl Chain {
@@ -366,7 +369,11 @@ impl Harness {
 
     fn read(&self, request: &LedgerRequest) -> Result<LedgerAnswer, LedgerFailure> {
         match request {
-            LedgerRequest::Balances { holdings, at, .. } => {
+            LedgerRequest::Balances {
+                ledger,
+                holdings,
+                at,
+            } => {
                 let at = match at {
                     BlockTag::Number(n) => n.get(),
                     BlockTag::Latest | BlockTag::Finalized => self.chain.head,
@@ -379,8 +386,16 @@ impl Harness {
                     .iter()
                     .map(|(wallet, token)| {
                         let mut word = [0_u8; 32];
-                        let balance =
-                            u64::try_from(self.chain.balance(*wallet, *token, at)).unwrap();
+                        let elsewhere = self
+                            .chain
+                            .ledgers
+                            .get(token)
+                            .is_some_and(|held| held != ledger);
+                        let balance = if elsewhere {
+                            0
+                        } else {
+                            u64::try_from(self.chain.balance(*wallet, *token, at)).unwrap()
+                        };
                         word[24..].copy_from_slice(&balance.to_be_bytes());
                         word
                     })

@@ -741,6 +741,75 @@ async fn a_lapsed_log_the_sweep_omits_leaves_its_position_finality_stalled() {
 }
 
 #[tokio::test]
+async fn a_log_below_the_cursor_of_a_token_never_seen_makes_it_unknown_late_log() {
+    let (mut harness, followed) = resumed(4).await;
+    harness.finalize(SEED + 20);
+    let below = harness.mine(
+        SEED + 15,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.answering = false;
+    harness.tracker.arrived_late(&below[0]);
+    harness.finalize(SEED + 21);
+    assert_eq!(
+        harness.stored(followed, token(2)).map(|(_, state)| state),
+        Some(unknown(UnknownReason::LateLog))
+    );
+    harness.answering = true;
+    harness.tick();
+    harness.finalize(SEED + 22);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_lapsed_log_the_sweep_omits_of_a_token_never_seen_makes_it_finality_stalled() {
+    let (mut harness, followed) = resumed(4).await;
+    // Token 2 is on the CTF ledger: the V2 one reads none of it.
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.apply_released(&[held(HeldPair {
+        block: BlockNumber::new(SEED + 10),
+        wallet: followed,
+        token: token(2),
+    })]);
+    harness.finalize(SEED + 10);
+    assert_eq!(
+        harness.stored(followed, token(2)).map(|(_, state)| state),
+        Some(unknown(UnknownReason::FinalityStalled))
+    );
+    harness.finalize(SEED + 11);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_lapsed_fill_the_sweep_redelivers_leaves_its_released_transfer_known() {
+    let (mut harness, followed) = resumed(4).await;
+    let sold = harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    let fill = harness.fill(SEED + 10, 1, followed, Side::Sell, token(1), shares(1));
+    harness.release(&sold);
+    harness.apply_released(&[held(HeldPair {
+        block: BlockNumber::new(SEED + 10),
+        wallet: followed,
+        token: token(1),
+    })]);
+    harness.late(&[fill]);
+    harness.finalize(SEED + 10);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
 async fn a_lapsed_log_the_sweep_redelivers_keeps_the_exact_known_balance() {
     let (mut harness, followed) = resumed(4).await;
     let sold = harness.mine(
