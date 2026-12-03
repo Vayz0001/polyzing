@@ -1640,6 +1640,64 @@ async fn a_found_taker_row_keeps_its_full_hold_through_a_walk_that_rejects_only_
     h.stop().await;
 }
 
+impl Harness {
+    fn set_interest(&self, wanted: SourceInterest) {
+        self.interest.send_replace(Arc::new(wanted));
+    }
+}
+
+fn takers_and(wallets: &[Wallet]) -> SourceInterest {
+    interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        wallets,
+    )
+}
+
+#[tokio::test]
+async fn a_found_row_the_taker_feed_shows_late_stays_wanted_when_its_wallet_is_unfollowed() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    // The followed wallet took this fill; the taker feed has not shown it yet.
+    let fill = Spec::fill(7_201, followed, None, 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("its receipt finds it", 30, |h| h.stats().found == 1)
+        .await;
+    h.feeds.add(TradeFeed::Taker, row.clone());
+    h.past_the_lag(row.at).await;
+    // S1 still wants it as a taker's fill.
+    h.set_interest(takers_and(&[]));
+    h.walk_rejecting(TradeFeed::Taker, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
     let followed = wallet(0x0f);
