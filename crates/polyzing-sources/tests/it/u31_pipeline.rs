@@ -3113,6 +3113,166 @@ async fn a_failed_read_of_recorded_revisions_holds_the_facts_and_never_ends_the_
     assert!(rig.book().finals.contains(&fill.leg()));
 }
 
+/// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
+/// down, so the standby carries the wallet's sockets and serves the sweeps under the same
+/// provider name; the clock one second before a sweep is due; and 406 blocks mined that no
+/// socket announced, block `n` holding `logs`. Returns `n`.
+async fn sockets_406_blocks_behind(rig: &mut Rig, logs: Vec<Spec>) -> u64 {
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.down = Down::Hot;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..15 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        !rig.standby.subscriptions().iter().any(is_trades),
+        "S1 is refused"
+    );
+    let wallet_subscriptions = rig
+        .standby
+        .subscriptions()
+        .iter()
+        .filter(|params| is_logs(params) && !is_trades(params))
+        .count();
+    assert_eq!(
+        wallet_subscriptions, 3,
+        "the standby carries the wallet's three subscriptions"
+    );
+    // A sweep runs at the tick that reads a new `finalized` block; the next is due 10 s later.
+    let mut seen = block_calls(&rig.standby, "finalized");
+    let mut swept = false;
+    for _ in 0..30 {
+        rig.tick_alive().await;
+        rig.settle().await;
+        let now = block_calls(&rig.standby, "finalized");
+        if now > seen {
+            swept = true;
+            break;
+        }
+        seen = now;
+    }
+    assert!(swept, "a sweep ran");
+    for _ in 0..9 {
+        rig.tick_alive().await;
+        rig.settle().await;
+    }
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        for _ in 0..404 {
+            model.mine(Vec::new());
+        }
+        let n = model.mine(logs);
+        model.mine(Vec::new());
+        n
+    };
+    assert_eq!(rig.model().head, before + 406);
+    n
+}
+
+/// Sends `spec`, the log at `index` of block `n`, to the one socket subscription that carries
+/// it, and waits until the chain task read it, without moving the clock.
+async fn send_log(rig: &mut Rig, n: u64, index: usize, spec: &Spec) {
+    let note = {
+        let model = rig.model();
+        let hash = model.hash_of(n);
+        model.log_json(n, index, spec, false, &hash)
+    };
+    let carries = |params: &Value| is_logs(params) && matches(&params[1], spec);
+    let delivered = rig.hot.notify(carries, note.clone()) + rig.standby.notify(carries, note);
+    assert_eq!(delivered, 1, "one socket carries it");
+    rig.sent += 1;
+    rig.settle().await;
+}
+
+/// Lets the sweep due now run, with no socket head, for at most two seconds: both before the
+/// fallback timer of a group opened a second ago (1 s + 1.5 s grace) closes it. Says whether a
+/// sweep took `head`, read over HTTPS.
+async fn sweep_took_head(rig: &mut Rig, head: u64) -> bool {
+    for _ in 0..2 {
+        rig.tick().await;
+        rig.settle().await;
+        if rig.stats().head == Some(BlockNumber::new(head)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A block's two transfers of one wallet and token come on two subscriptions of one socket, the
+/// second after a sweep took a head it read over HTTPS: the ledger takes them in log order.
+#[tokio::test]
+async fn an_https_head_never_closes_a_socket_group_transfers() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    let into = Spec::transfer(70_001, wallet(60), followed, 9, 5_000_000);
+    let out = Spec::transfer(70_002, followed, wallet(61), 9, 5_000_000);
+    let n = sockets_406_blocks_behind(&mut rig, vec![into.clone(), out.clone()]).await;
+    send_log(&mut rig, n, 1, &out).await;
+    assert!(
+        sweep_took_head(&mut rig, n + 1).await,
+        "precondition: a sweep took the HTTPS head while the group was open"
+    );
+    send_log(&mut rig, n, 0, &into).await;
+    for _ in 0..6 {
+        rig.tick().await;
+        rig.settle().await;
+    }
+    let trace = rig
+        .book()
+        .pair_trace
+        .get(&(followed, TokenId::from_be_bytes(word(9))))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        trace,
+        vec![(n, 0, 5_000_000), (n, 1, 0)],
+        "the ledger takes block {n}'s transfers in log order"
+    );
+}
+
+/// A leg's two fills in one block come on one socket, the second after a sweep took a head it
+/// read over HTTPS: the leg goes out once, whole.
+#[tokio::test]
+async fn an_https_head_never_closes_a_socket_group_fills() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    let first = Spec::fill(80_001, followed, Some(wallet(62)), 7, 1_000_000);
+    let second = Spec::fill(80_001, followed, Some(wallet(63)), 7, 3_000_000);
+    let n = sockets_406_blocks_behind(&mut rig, vec![first.clone(), second.clone()]).await;
+    send_log(&mut rig, n, 0, &first).await;
+    assert!(
+        sweep_took_head(&mut rig, n + 1).await,
+        "precondition: a sweep took the HTTPS head while the group was open"
+    );
+    send_log(&mut rig, n, 1, &second).await;
+    for _ in 0..6 {
+        rig.tick().await;
+        rig.settle().await;
+    }
+    assert_eq!(
+        rig.book().leg_fills.get(&first.leg()).cloned(),
+        Some(vec![2]),
+        "the leg goes out once, with both fills"
+    );
+}
+
 /// A head a sweep reads over HTTPS is taken only when it is more than 400 blocks past the
 /// sockets' head: 400 past is left to the sockets, 401 past is taken.
 #[tokio::test]

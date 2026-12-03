@@ -1212,16 +1212,26 @@ where
         Ok(())
     }
 
-    /// A head `provider` brought, received at `received_at`: from its socket, or read by a sweep
-    /// far past the sockets' stale one (see [`Self::swept`]).
+    /// A head `provider`'s socket brought, received at `received_at`: it closes that provider's
+    /// groups of earlier blocks.
     async fn on_head(
         &mut self,
         provider: &ProviderName,
         head: ChainBlock,
         received_at: UtcMillis,
     ) -> Result<(), ChainError> {
-        self.times.record(head);
         self.sequencer.on_head(provider, head.number);
+        self.take_head(head, received_at).await
+    }
+
+    /// Where the chain is: a socket's head, or one a sweep read far past the sockets' stale one
+    /// (see [`Self::swept`]).
+    async fn take_head(
+        &mut self,
+        head: ChainBlock,
+        received_at: UtcMillis,
+    ) -> Result<(), ChainError> {
+        self.times.record(head);
         if self.head.is_none_or(|known| head.number > known.number) {
             for from in self.live_from.values_mut() {
                 from.get_or_insert(next(head.number));
@@ -1865,9 +1875,12 @@ where
         {
             // The sockets' head is that stale only after an outage they have not caught up
             // with: taken as a head, it makes what the sweeps hand from that far back late, as
-            // it is once their heads come. A nearer one is left to the sockets, whose logs of
-            // their newest blocks may still be on the way.
-            self.on_head(&swept.provider, head, now).await?;
+            // it is once their heads come. Read over HTTPS, it closes no group, since the socket
+            // under the sweep's provider name may still be sending those blocks' logs; it only
+            // raises the late floor, as a socket's head would. A nearer one is left to the
+            // sockets.
+            self.sequencer.raise_floor(head.number);
+            self.take_head(head, now).await?;
         }
         if let (Some(head), Some(missed)) = (swept.head, self.trades_missed)
             && !self.judge_trades(head.number, missed).await

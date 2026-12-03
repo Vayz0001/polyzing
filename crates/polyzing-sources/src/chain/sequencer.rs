@@ -342,8 +342,7 @@ impl Sequencer {
     }
 
     /// `provider`'s new head: its groups of earlier blocks are complete and go out first. Then
-    /// keys more than [`RETAINED_BLOCKS`] below it are forgotten, and a log there is
-    /// [`Arrival::Late`].
+    /// the late floor rises with it (see [`Self::raise_floor`]).
     pub fn on_head(&mut self, provider: &ProviderName, head: BlockNumber) {
         let complete: Vec<GroupId> = self
             .groups
@@ -355,6 +354,14 @@ impl Sequencer {
             self.close(id);
         }
         self.release_ready();
+        self.raise_floor(head);
+    }
+
+    /// The chain reached `head`: keys more than [`RETAINED_BLOCKS`] below it are forgotten, a log
+    /// there is [`Arrival::Late`], and held logs there are discarded and reported. It closes no
+    /// group, so a head that came from no socket, such as one a sweep read, raises the floor
+    /// without cutting a socket's block short.
+    pub fn raise_floor(&mut self, head: BlockNumber) {
         self.forget_below(BlockNumber::new(head.get().saturating_sub(RETAINED_BLOCKS)));
         self.release_ready();
     }
