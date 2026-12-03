@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -459,14 +460,34 @@ impl Provider {
         holdings: &[(Wallet, TokenId)],
         at: BlockTag,
     ) -> Result<Vec<[u8; 32]>, RpcError> {
-        let mut balances = Vec::with_capacity(holdings.len());
-        for chunk in holdings.chunks(MAX_BALANCES_PER_CALL) {
-            let data = self
-                .eth_call(ledger, &rpc::balance_of_batch_data(chunk), at)
-                .await?;
-            balances.extend(rpc::parse_balances(&data, chunk.len())?);
-        }
-        Ok(balances)
+        balances_in_chunks(holdings, |data| async move {
+            self.eth_call(ledger, &data, at).await
+        })
+        .await
+    }
+
+    /// The ERC-1155 balance of each `(wallet, token)` pair on `ledger` in the state of the block
+    /// `hash` (EIP-1898), as [`Self::balance_of_batch`] reads them: every call reads that one
+    /// block, whatever fork replaces it meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError`] from the first call that failed, such as on a provider without that block's
+    /// state, or answered the wrong number of balances.
+    pub async fn balance_of_batch_at_hash(
+        &self,
+        ledger: Wallet,
+        holdings: &[(Wallet, TokenId)],
+        hash: BlockHash,
+    ) -> Result<Vec<[u8; 32]>, RpcError> {
+        balances_in_chunks(holdings, |data| async move {
+            let params = json!([
+                { "to": ledger.to_string(), "data": rpc::hex(&data) },
+                { "blockHash": hash.to_string() },
+            ]);
+            rpc::bytes(&self.call("eth_call", params).await?, "data")
+        })
+        .await
     }
 
     /// Records the compute units of a socket call that went out. Its request token was taken
@@ -523,6 +544,23 @@ impl Provider {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The balances of `holdings`, asked [`MAX_BALANCES_PER_CALL`] pairs at a time: `call` returns
+/// what one `balanceOfBatch` call with the data it gets answers.
+async fn balances_in_chunks<Fut>(
+    holdings: &[(Wallet, TokenId)],
+    call: impl Fn(Vec<u8>) -> Fut,
+) -> Result<Vec<[u8; 32]>, RpcError>
+where
+    Fut: Future<Output = Result<Vec<u8>, RpcError>>,
+{
+    let mut balances = Vec::with_capacity(holdings.len());
+    for chunk in holdings.chunks(MAX_BALANCES_PER_CALL) {
+        let data = call(rpc::balance_of_batch_data(chunk)).await?;
+        balances.extend(rpc::parse_balances(&data, chunk.len())?);
+    }
+    Ok(balances)
 }
 
 /// The inclusive ranges of at most `width` blocks that cover `from` to `to`.

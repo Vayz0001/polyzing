@@ -36,8 +36,12 @@ use polyzing_core::clock::{Clock, Sleep, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
-use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
-use polyzing_core::ids::{BlockHash, BlockNumber, EventId, ProtocolVersion, TokenId, Wallet};
+use polyzing_core::event::kinds::{
+    EventKind, MarketLink, PositionChange, RetractReason, Role, TradeLeg,
+};
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, EventId, ProtocolVersion, TokenId, TxHash, Wallet,
+};
 use polyzing_core::money::{Price, Shares, Usdc};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::seams::{
@@ -58,9 +62,9 @@ use crate::chain::backfill::{
     Owing, fetch, on_first,
 };
 use crate::chain::blocktime::BlockTimes;
-use crate::chain::contracts::ContractRegistry;
+use crate::chain::contracts::{ContractRegistry, ContractRole};
 use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
-use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
+use crate::chain::decode::{ChainEvent, DecodeError, DecodedLog, Decoder};
 use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
 use crate::chain::finality::{
     self, Checked, Checks, Evidence, FinalityState, HeadRead, Lacking, PENDING_CAP_BLOCKS, Pending,
@@ -68,7 +72,7 @@ use crate::chain::finality::{
 };
 use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
-use crate::chain::rpc::{BlockTag, LogFilter, RpcError};
+use crate::chain::rpc::{BlockTag, LogFilter, Receipt, RpcError, TxOutcome};
 use crate::chain::sequencer::{
     Arrival, Fetched, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, SequencedLog, Sequencer,
     Stream, Subscription,
@@ -112,6 +116,172 @@ const TRADES: Subscription = Subscription {
     chunk: 0,
 };
 
+/// Logs for the [`WalletLedger`], in the order it must take them.
+#[derive(Clone, Copy, Debug)]
+pub enum LedgerLogs<'a> {
+    /// What the sequencer released, in order.
+    Released(&'a [Release]),
+    /// Final logs the sequencer had already forgotten, each once and in block order.
+    Late {
+        /// The provider that served them.
+        provider: &'a ProviderName,
+        /// The logs.
+        logs: &'a [DecodedLog],
+    },
+}
+
+/// A position change the ledger made, for the chain task to complete and send like a leg: its
+/// `occurred_at` is the header time of its block read by `block_hash`, an `Unknown` market is
+/// looked up with the batch's legs, and its revision goes on from the one the engine recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PositionDraft {
+    /// The change; its market is `Unknown` unless the ledger knows it, such as a combo's.
+    pub change: PositionChange,
+    /// The hash of the change's block.
+    pub block_hash: BlockHash,
+    /// The change's revision, counted from 0 per key in this run.
+    pub revision: u16,
+    /// The provider that served the logs that made it.
+    pub provider: ProviderName,
+    /// Whether those logs were missed live.
+    pub delayed: bool,
+}
+
+/// A position fact the ledger hands the chain task to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PositionFact {
+    /// A change to complete and send.
+    Changed(PositionDraft),
+    /// A change sent before that positive evidence took back. It goes out `Final` unless
+    /// released logs made it outside a sweep, as a live removal that a later block may undo: from
+    /// an answer, recorded positions or a poll it rests on final evidence, a receipt from a
+    /// provider final through its block.
+    Retracted {
+        /// The change's key.
+        key: FactKey,
+        /// The change's block.
+        block: BlockNumber,
+        /// The provider that showed the evidence.
+        provider: ProviderName,
+    },
+    /// An envelope a v1 ledger made whole: sent as it is.
+    Ready(Envelope),
+}
+
+/// The ledger's name for one of its requests, unique among those it has out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LedgerRequestId(pub u64);
+
+/// A read the ledger needs from the chain. The chain task runs it as a job and hands the answer
+/// to [`WalletLedger::answered`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LedgerRequest {
+    /// The ERC-1155 balances of `holdings` on the ledger contract of `ledger` at `at`, read
+    /// from the hot providers in configuration order, then the standby. The provider that
+    /// answers serves the header for `at` first: a `Latest` or `Finalized` tag resolves to
+    /// its number, and the answer names its hash.
+    Balances {
+        /// The generation whose ledger contract holds the tokens.
+        ledger: ProtocolVersion,
+        /// The wallets and tokens, in the order of the answer's balances.
+        holdings: Vec<(Wallet, TokenId)>,
+        /// The block to read at.
+        at: BlockTag,
+    },
+    /// The receipt of `tx`, asked of the standby first. Only a provider final through `block`
+    /// answers: one behind it could still lack a transaction the block holds, so it is passed
+    /// over. When none answers, the answer is an `Err`: `Fetch(FetchError::NotFinal)` when
+    /// the last provider asked was behind.
+    Receipt {
+        /// The transaction.
+        tx: TxHash,
+        /// The block the ledger has the transaction at.
+        block: BlockNumber,
+    },
+}
+
+/// What a [`LedgerRequest`] read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LedgerAnswer {
+    /// The balances, as big-endian uint256 words in the holdings' order.
+    Balances {
+        /// The provider that answered.
+        provider: ProviderName,
+        /// The block they were read at.
+        at: BlockNumber,
+        /// That block's hash on the provider that answered, from the header it served for
+        /// `at`: a position change drafted at the block takes it.
+        hash: BlockHash,
+        /// The balances.
+        balances: Vec<[u8; 32]>,
+    },
+    /// The receipt from a provider final through the request's block; `None` when that
+    /// provider does not know the transaction.
+    Receipt {
+        /// The provider that answered.
+        provider: ProviderName,
+        /// The receipt.
+        receipt: Option<DecodedReceipt>,
+    },
+}
+
+/// A transaction receipt with the logs the decoder reads; it leaves out the others and counts
+/// those of a decoded event that did not fit it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedReceipt {
+    /// The transaction.
+    pub tx: TxHash,
+    /// Its block.
+    pub block: BlockNumber,
+    /// Its block's hash.
+    pub block_hash: BlockHash,
+    /// Whether it succeeded.
+    pub outcome: TxOutcome,
+    /// Its decoded logs, in log index order.
+    pub logs: Vec<DecodedLog>,
+    /// Its logs of a decoded event that did not fit the event. While there are any, a transfer
+    /// missing from `logs` is no evidence that the transaction lacks it.
+    pub malformed: usize,
+}
+
+/// Why a [`LedgerRequest`] has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum LedgerFailure {
+    /// Every provider failed.
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    /// The registry has no ledger contract of this generation.
+    #[error("no ledger contract of {0:?} is registered")]
+    NoLedgerContract(ProtocolVersion),
+    /// The request's job ended without a result.
+    #[error("the request's job ended without a result")]
+    JobEnded,
+}
+
+/// What a ledger call hands back: facts to send and requests to run.
+#[derive(Debug, Default)]
+pub struct LedgerOutput {
+    /// The facts, sent in this order.
+    pub facts: Vec<PositionFact>,
+    /// The requests, each answered once through [`WalletLedger::answered`].
+    pub requests: Vec<(LedgerRequestId, LedgerRequest)>,
+}
+
+/// A position change the engine recorded, in a range a finality sweep read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedPosition {
+    /// Its key.
+    pub key: FactKey,
+    /// The wallet.
+    pub wallet: Wallet,
+    /// The token.
+    pub token: TokenId,
+    /// The transaction.
+    pub tx: TxHash,
+    /// The block it was recorded at.
+    pub block: BlockNumber,
+}
+
 /// The positions of followed wallets, kept by the tracker (U33) inside the chain task: it sees
 /// every S2/S3 log in release order and answers with the position facts to send and, at each
 /// finality step, the rows to commit with it.
@@ -129,11 +299,15 @@ pub trait WalletLedger: Send {
     fn dropped(&mut self, wallet: Wallet);
 
     /// What the sequencer released, in order; returns the position facts it makes.
-    fn released(&mut self, released: &[Release]) -> Vec<Envelope>;
+    fn released(&mut self, _released: &[Release]) -> Vec<Envelope> {
+        Vec::new()
+    }
 
     /// Final logs the sequencer had already forgotten (finality ran more than 400 blocks behind,
     /// or the process was down), each once and in block order; returns the position facts.
-    fn late(&mut self, logs: &[DecodedLog]) -> Vec<Envelope>;
+    fn late(&mut self, _logs: &[DecodedLog]) -> Vec<Envelope> {
+        Vec::new()
+    }
 
     /// A live S2/S3 log the sequencer could not place ([`Arrival::Late`]): below the keys it
     /// retains, so it cannot be told from a replay, or an S3 log of a block whose refetch was
@@ -148,6 +322,47 @@ pub trait WalletLedger: Send {
 
     /// Finality reached `through`: the position rows to commit with the step.
     fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition>;
+
+    /// The logs to take, released or late; returns the facts they make and the reads they need.
+    /// A v1 ledger's [`WalletLedger::released`] and [`WalletLedger::late`] envelopes go out as
+    /// they are.
+    fn apply(&mut self, logs: LedgerLogs<'_>) -> LedgerOutput {
+        let envelopes = match logs {
+            LedgerLogs::Released(released) => self.released(released),
+            LedgerLogs::Late { logs, .. } => self.late(logs),
+        };
+        LedgerOutput {
+            facts: envelopes.into_iter().map(PositionFact::Ready).collect(),
+            requests: Vec::new(),
+        }
+    }
+
+    /// The answer to request `id`: exactly one per request, unless the wallets it was for were
+    /// dropped first.
+    fn answered(
+        &mut self,
+        _id: LedgerRequestId,
+        _answer: Result<LedgerAnswer, LedgerFailure>,
+    ) -> LedgerOutput {
+        LedgerOutput::default()
+    }
+
+    /// The position changes the engine recorded at or below `through`, in a sweep's range, before
+    /// the step there is computed: every log at or below `through` has reached the ledger. A key
+    /// the step does not pass comes again with the next sweep.
+    fn recorded(&mut self, _recorded: &[RecordedPosition], _through: BlockNumber) -> LedgerOutput {
+        LedgerOutput::default()
+    }
+
+    /// Called once a tick, for what the ledger makes of its own reads.
+    fn poll(&mut self, _now: UtcMillis) -> LedgerOutput {
+        LedgerOutput::default()
+    }
+
+    /// The lowest block the ledger cannot finalize yet: no finality step reaches it.
+    fn held_from(&self) -> Option<BlockNumber> {
+        None
+    }
 }
 
 /// A ledger that tracks nothing, while no positions are wanted.
@@ -250,6 +465,9 @@ pub struct ChainStats {
     pub block_times: usize,
     /// Wallets marked `Unknown(finality_stalled)` in this stall.
     pub stalled_wallets: usize,
+    /// Position drafts of answers given up because a sweep showed another hash canonical at
+    /// their block.
+    pub orphaned_drafts: u64,
 }
 
 /// Why the chain task ended.
@@ -308,6 +526,13 @@ enum Done {
         Subscription,
         Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
     ),
+    Ledger(LedgerRequestId, Result<LedgerRead, LedgerFailure>),
+}
+
+/// What a ledger request's job read. The task decodes a receipt's logs.
+enum LedgerRead {
+    Ready(LedgerAnswer),
+    Receipt(ProviderName, Option<Receipt>),
 }
 
 /// What woke the task.
@@ -339,40 +564,50 @@ enum Made {
     /// Late logs: nothing makes them again. The batch holds finality below it, so the sweep range
     /// bounds it.
     Swept,
+    /// What the ledger made from an answer, from recorded positions or from its own reads:
+    /// nothing makes it again either. The ledger bounds how long it holds its blocks.
+    Answered,
 }
 
-/// Facts made but not sent yet. A batch waits for its legs' block headers, so a leg's
-/// `occurred_at` is its own block's time, never an estimate: the engine records, and does not
-/// deliver, a fact from before a rule version's activation, comparing the two exactly.
+/// Facts made but not sent yet. A batch waits for the block headers of its legs and position
+/// drafts, so their `occurred_at` is their own block's time, never an estimate: the engine
+/// records, and does not deliver, a fact from before a rule version's activation, comparing the
+/// two exactly.
 #[derive(Debug)]
 struct Unsent {
     made: Made,
     updates: Vec<LegUpdate>,
-    positions: Vec<Envelope>,
+    /// Position facts, sent after the legs.
+    positions: Vec<PositionFact>,
     /// Legs at or below this block are final: the range a sweep applies, or the cursor.
     final_through: Option<BlockNumber>,
     /// Made by a sweep, whose retractions are final.
     in_sweep: bool,
     /// Block times already known for it, by block and hash, such as the headers its sweep read.
     times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
-    /// The lowest and the highest block of the logs that made it, whatever it holds: legs,
-    /// retractions or positions. Finality stays below the lowest while it waits, and the pending
-    /// cap drops it, when released logs made it, once the highest is below the cap.
+    /// The lowest and the highest block of the logs that made it and of its position facts,
+    /// whatever it holds: legs, retractions or positions. Finality stays below the lowest while
+    /// it waits, and the pending cap drops it, when released logs made it, once the highest is
+    /// below the cap.
     blocks: Option<(BlockNumber, BlockNumber)>,
 }
 
 impl Unsent {
+    /// Whether a leg or a position draft of it is at `header`.
     fn has_leg_at(&self, header: &ChainBlock) -> bool {
-        self.updates.iter().any(|update| match update {
+        let leg = self.updates.iter().any(|update| match update {
             LegUpdate::Revised { leg, .. } => {
                 leg.block == header.number && leg.block_hash == Some(header.hash)
             }
             LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => false,
-        })
+        });
+        leg || self
+            .drafts()
+            .any(|draft| draft.change.block == header.number && draft.block_hash == header.hash)
     }
 
-    /// The blocks of its legs, each with the hash the leg is at: a block's time is its own
-    /// fork's.
+    /// The blocks of its legs and position drafts, each with the hash it is at: a block's time
+    /// is its own fork's.
     fn leg_blocks(&self) -> BTreeSet<(BlockNumber, BlockHash)> {
         self.updates
             .iter()
@@ -380,8 +615,30 @@ impl Unsent {
                 LegUpdate::Revised { leg, .. } => Some((leg.block, leg.block_hash?)),
                 LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
             })
+            .chain(
+                self.drafts()
+                    .map(|draft| (draft.change.block, draft.block_hash)),
+            )
             .collect()
     }
+
+    fn drafts(&self) -> impl Iterator<Item = &PositionDraft> {
+        self.positions.iter().filter_map(|fact| match fact {
+            PositionFact::Changed(draft) => Some(draft),
+            PositionFact::Retracted { .. } | PositionFact::Ready(_) => None,
+        })
+    }
+}
+
+/// A position change sent pending, until the finality step past its block.
+#[derive(Debug)]
+struct PendingPosition {
+    block: BlockNumber,
+    hash: BlockHash,
+    envelope: Envelope,
+    /// What made its batch: the pending cap forgets it only when released logs did, since the
+    /// sweep hands those logs on again as late ones.
+    made: Made,
 }
 
 /// What the engine recorded of a leg this run has not built yet: its block hash, content hash
@@ -528,6 +785,8 @@ struct Round {
     reinclude: Vec<(Subscription, DecodedLog)>,
     /// The first block whose logs were dropped as removed during the first phase.
     dropped: Option<BlockNumber>,
+    /// The position changes `seen_facts` holds in the range, not retracted.
+    positions: Vec<RecordedPosition>,
 }
 
 #[derive(Debug)]
@@ -545,6 +804,7 @@ struct Counters {
     unseen_resubscribes: u64,
     refused_resubscribes: u64,
     store_errors: u64,
+    orphaned_drafts: u64,
 }
 
 struct Chain<S> {
@@ -570,6 +830,8 @@ struct Chain<S> {
     sweep_job: Option<Id>,
     probe_job: Option<Id>,
     header_job: Option<Id>,
+    /// The ledger's requests out, by job.
+    ledger_jobs: HashMap<Id, LedgerRequestId>,
     /// The provider that served the last headers read for facts: the next read asks it first.
     headers_from: Option<ProviderName>,
 
@@ -621,6 +883,9 @@ struct Chain<S> {
     /// block hash and content hash of each.
     recorded: HashMap<FactKey, Recorded>,
     doubtful: BTreeMap<FactKey, Doubt>,
+    /// The newest pending envelope of each position change sent: the finality step past its
+    /// block confirms it final when its hash is canonical there.
+    positions_pending: HashMap<FactKey, PendingPosition>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
@@ -675,6 +940,7 @@ where
             sweep_job: None,
             probe_job: None,
             header_job: None,
+            ledger_jobs: HashMap::new(),
             headers_from: None,
             parts: ChainParts::default(),
             coverage: Coverage::new(),
@@ -704,6 +970,7 @@ where
             fills_owed: Vec::new(),
             recorded: HashMap::new(),
             doubtful: BTreeMap::new(),
+            positions_pending: HashMap::new(),
             final_through: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
@@ -748,7 +1015,7 @@ where
             match wake {
                 Wake::Stop => return Ok(()),
                 Wake::Job(Ok((id, done))) => self.done(id, done).await?,
-                Wake::Job(Err(error)) => self.job_failed(&error),
+                Wake::Job(Err(error)) => self.job_failed(&error).await?,
                 Wake::Feed(event) => self.on_feed(event).await?,
                 Wake::Fallback => {
                     let refetches = self.sequencer.close_expired();
@@ -944,6 +1211,7 @@ where
         self.sweep_job = None;
         self.probe_job = None;
         self.header_job = None;
+        self.ledger_jobs.clear();
         self.adding.clear();
         self.chunks.clear();
         self.subscribed.clear();
@@ -962,6 +1230,7 @@ where
         self.unsent.clear();
         self.recorded.clear();
         self.doubtful.clear();
+        self.positions_pending.clear();
         self.final_through = None;
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
@@ -1371,11 +1640,18 @@ where
             Done::CrossChecked(key, subscription, answers) => {
                 self.cross_checked(key, subscription, answers).await?;
             }
+            Done::Ledger(request, read) => {
+                self.ledger_jobs.remove(&id);
+                let answer = read.map(|read| self.ledger_answer(read));
+                let out = self.ledger.answered(request, answer);
+                self.take_ledger(out, Made::Answered).await?;
+            }
         }
         Ok(())
     }
 
-    fn job_failed(&mut self, error: &JoinError) {
+    /// A job ended without a result. A ledger request's still gets its one answer.
+    async fn job_failed(&mut self, error: &JoinError) -> Result<(), ChainError> {
         warn!(%error, "a chain job ended without a result");
         if self.sweep_job == Some(error.id()) {
             self.sweep_job = None;
@@ -1388,6 +1664,107 @@ where
         }
         if self.header_job == Some(error.id()) {
             self.header_job = None;
+        }
+        if let Some(request) = self.ledger_jobs.remove(&error.id()) {
+            let out = self.ledger.answered(request, Err(LedgerFailure::JobEnded));
+            self.take_ledger(out, Made::Answered).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs each of the ledger's requests as a job, whose answer goes to
+    /// [`WalletLedger::answered`].
+    fn spawn_ledger_requests(&mut self, requests: Vec<(LedgerRequestId, LedgerRequest)>) {
+        for (request, asked) in requests {
+            let handle = match asked {
+                LedgerRequest::Balances {
+                    ledger,
+                    holdings,
+                    at,
+                } => {
+                    let contract = self
+                        .registry
+                        .contracts()
+                        .iter()
+                        .find(|contract| contract.role == ContractRole::Ledger(ledger))
+                        .map(|contract| contract.address);
+                    let providers = self.balance_providers();
+                    self.jobs.spawn(async move {
+                        let read = match contract {
+                            Some(contract) => read_balances(&providers, contract, &holdings, at)
+                                .await
+                                .map_err(LedgerFailure::from),
+                            None => Err(LedgerFailure::NoLedgerContract(ledger)),
+                        };
+                        Done::Ledger(request, read.map(LedgerRead::Ready))
+                    })
+                }
+                LedgerRequest::Receipt { tx, block } => {
+                    let providers = self.receipt_providers();
+                    self.jobs.spawn(async move {
+                        let read = read_receipt(&providers, tx, block).await;
+                        Done::Ledger(
+                            request,
+                            read.map(|(provider, receipt)| LedgerRead::Receipt(provider, receipt))
+                                .map_err(LedgerFailure::from),
+                        )
+                    })
+                }
+            };
+            self.ledger_jobs.insert(handle.id(), request);
+        }
+    }
+
+    /// The providers to read balances from: the hot ones in configuration order, then the
+    /// standby.
+    fn balance_providers(&self) -> Vec<Arc<Provider>> {
+        let mut providers = self.providers.clone();
+        providers.sort_by_key(|provider| provider.config().role() == ProviderRole::Standby);
+        providers
+    }
+
+    /// The providers to ask for a receipt: the standby, which serves receipts, first.
+    fn receipt_providers(&self) -> Vec<Arc<Provider>> {
+        let mut providers = self.providers.clone();
+        providers.sort_by_key(|provider| provider.config().role() != ProviderRole::Standby);
+        providers
+    }
+
+    fn ledger_answer(&self, read: LedgerRead) -> LedgerAnswer {
+        match read {
+            LedgerRead::Ready(answer) => answer,
+            LedgerRead::Receipt(provider, receipt) => LedgerAnswer::Receipt {
+                provider,
+                receipt: receipt.map(|receipt| self.decode_receipt(receipt)),
+            },
+        }
+    }
+
+    /// `receipt` with the logs the decoder reads; it leaves out the others and counts those of
+    /// a decoded event that did not fit it.
+    fn decode_receipt(&self, receipt: Receipt) -> DecodedReceipt {
+        let mut logs = Vec::with_capacity(receipt.logs.len());
+        let mut malformed = 0_usize;
+        for raw in &receipt.logs {
+            match self.decoder.decode(raw) {
+                Ok(log) => logs.push(log),
+                Err(DecodeError::Malformed { .. } | DecodeError::Fill(_)) => {
+                    malformed = malformed.saturating_add(1);
+                }
+                Err(
+                    DecodeError::NoTopic
+                    | DecodeError::UnknownTopic
+                    | DecodeError::UnexpectedContract { .. },
+                ) => {}
+            }
+        }
+        DecodedReceipt {
+            tx: receipt.tx,
+            block: receipt.block,
+            block_hash: receipt.block_hash,
+            outcome: receipt.outcome,
+            logs,
+            malformed,
         }
     }
 
@@ -1637,6 +2014,8 @@ where
             self.started(resumed);
         }
         self.delete_coverage().await;
+        let polled = self.ledger.poll(now);
+        self.take_ledger(polled, Made::Answered).await?;
         self.send_unsent().await?;
         self.store_fills().await;
         self.spawn_cross_checks();
@@ -1940,6 +2319,22 @@ where
         self.final_through = None;
         let late = delivered?;
         let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
+        let positions = swept
+            .seen
+            .iter()
+            .filter(|fact| !fact.retracted)
+            .filter_map(|fact| {
+                let block = fact.state.block?.number;
+                let (wallet, token, tx) = position_identity(&fact.fact_key)?;
+                (swept.from <= block && block <= swept.to.number).then(|| RecordedPosition {
+                    key: fact.fact_key.clone(),
+                    wallet,
+                    token,
+                    tx,
+                    block,
+                })
+            })
+            .collect();
         let round = Round {
             provider: swept.provider,
             from: swept.from,
@@ -1952,6 +2347,7 @@ where
             late,
             reinclude,
             dropped,
+            positions,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
@@ -1983,6 +2379,31 @@ where
                 .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
                 .chain(&round.resolutions)
                 .map(|log| log.block),
+        );
+        // The headers of the position changes sent pending up to the range's end, and of the
+        // drafts of answers still waiting at a final block, show whether their hashes are
+        // canonical: the step confirms the one, and the other is given up when a reorg orphaned
+        // it. Their blocks need not hold a log the sweep reads, nor be in the range: a change
+        // sent before the first step can be below where coverage starts, and a waiting draft
+        // holds every step below its block, and the batches behind it, also while the range
+        // catches up short of it. Each holds the step below its block until its header is read.
+        // Giving a draft up rests on its block's numbered header alone, also where a log showed a
+        // hash: that is no evidence of which fork is final.
+        checks.headers.extend(
+            self.positions_pending
+                .values()
+                .map(|pending| pending.block)
+                .filter(|block| {
+                    *block <= round.to.number && !round.evidence.canonical.contains_key(block)
+                }),
+        );
+        checks.headers.extend(
+            self.unsent
+                .iter()
+                .filter(|batch| batch.made == Made::Answered)
+                .flat_map(Unsent::drafts)
+                .map(|draft| draft.change.block)
+                .filter(|block| *block <= round.finalized),
         );
         if checks.headers.is_empty() && checks.retries.is_empty() {
             return self.finish(round, Checked::default()).await;
@@ -2092,9 +2513,13 @@ where
             })
             .collect();
         let updates = LegAggregator::new().apply(&fills);
-        let positions = self.ledger.late(&late);
+        let out = self.ledger.apply(LedgerLogs::Late {
+            provider,
+            logs: &late,
+        });
+        self.spawn_ledger_requests(out.requests);
         let blocks = bounds(late.iter().map(|log| log.block));
-        self.emit(Made::Swept, updates, positions, times, blocks)
+        self.emit(Made::Swept, updates, out.facts, times, blocks)
             .await
     }
 
@@ -2236,7 +2661,8 @@ where
     }
 
     /// Where the finality step of `round` may go: through what it delivered whole, below the
-    /// sequencer's lowest held block and below every filter that started since it was planned.
+    /// sequencer's lowest held block, below what the ledger holds and below every filter that
+    /// started since it was planned.
     fn through(
         &self,
         round: &Round,
@@ -2254,6 +2680,7 @@ where
             )
             .chain(self.fills_owed.iter().map(|row| row.block))
             .chain(self.doubtful.values().map(|doubt| doubt.block))
+            .chain(self.ledger.held_from())
             .chain(
                 self.coverage
                     .filters()
@@ -2267,7 +2694,8 @@ where
     }
 
     /// Settles a checked round: retracts what a reorg took, counts what a provider left out,
-    /// confirms the range's pending legs, sends its resolutions and then its finality step.
+    /// hands the ledger the position changes the engine recorded, confirms the range's pending
+    /// legs and position changes, sends its resolutions and then its finality step.
     async fn finish(&mut self, mut round: Round, checked: Checked) -> Result<(), ChainError> {
         let now = self.clock.now();
         for header in checked.headers.values() {
@@ -2508,7 +2936,28 @@ where
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         self.store_fills().await;
-        let through = self.through(round, canonical);
+        self.give_up_orphaned(headers);
+        self.send_unsent().await?;
+        // Every log at or below the bound has reached the ledger: it judges the recorded changes
+        // there before the step, which a retraction it makes goes out before and a hold it takes
+        // stops. The step goes no further than the bound, also when the ledger released a hold:
+        // a key above the bound comes in a later round, before the step passes it.
+        let Some(bound) = self.through(round, canonical) else {
+            return Ok(());
+        };
+        let recorded: Vec<RecordedPosition> = round
+            .positions
+            .iter()
+            .filter(|position| position.block <= bound)
+            .cloned()
+            .collect();
+        let out = self.ledger.recorded(&recorded, bound);
+        self.take_ledger(out, Made::Answered).await?;
+        let through = self
+            .through(round, canonical)
+            .map(|through| through.min(bound))
+            .and_then(|through| self.below_unconfirmed(through, canonical))
+            .filter(|through| *through >= round.from);
         let through_block = through.and_then(|through| {
             if through == round.to.number {
                 Some(round.to)
@@ -2531,6 +2980,25 @@ where
                     observed_at: now,
                     finality: Finality::Final,
                     ..envelope
+                };
+                self.send(FactsItem::Fact(Box::new(confirmed))).await?;
+            }
+        }
+        let mut positions: Vec<PendingPosition> = self
+            .positions_pending
+            .extract_if(|_, pending| pending.block <= through)
+            .map(|(_, pending)| pending)
+            .collect();
+        positions.sort_unstable_by(|first, second| {
+            (first.block, &first.envelope.fact_key).cmp(&(second.block, &second.envelope.fact_key))
+        });
+        for pending in positions {
+            if canonical.get(&pending.block) == Some(&pending.hash) {
+                let confirmed = Envelope {
+                    id: EventId::new(now),
+                    observed_at: now,
+                    finality: Finality::Final,
+                    ..pending.envelope
                 };
                 self.send(FactsItem::Fact(Box::new(confirmed))).await?;
             }
@@ -2582,6 +3050,64 @@ where
         Ok(())
     }
 
+    /// `through`, or right below the lowest position change sent pending at or below it whose
+    /// block `canonical` holds no hash of: one sent while the round's check was out, at a block it
+    /// read no header of. A later round reads that header and confirms the change before its step
+    /// passes the block.
+    fn below_unconfirmed(
+        &self,
+        through: BlockNumber,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+    ) -> Option<BlockNumber> {
+        let unknown = self
+            .positions_pending
+            .values()
+            .map(|pending| pending.block)
+            .filter(|block| *block <= through && !canonical.contains_key(block))
+            .min();
+        match unknown {
+            Some(block) => previous(block),
+            None => Some(through),
+        }
+    }
+
+    /// Gives up the position drafts of answers whose block's numbered header, from a provider
+    /// final through it, shows another hash; a log's hash never does. No provider need serve the
+    /// header of an orphaned block, and their batch would hold the facts lane and finality until
+    /// one did. Nothing makes a draft of a released log at an orphaned hash wait that long: the
+    /// pending cap drops its batch.
+    fn give_up_orphaned(&mut self, headers: &BTreeMap<BlockNumber, ChainBlock>) {
+        let mut orphaned = 0_usize;
+        for batch in &mut self.unsent {
+            if batch.made != Made::Answered {
+                continue;
+            }
+            let before = batch.positions.len();
+            batch.positions.retain(|fact| match fact {
+                PositionFact::Changed(draft) => headers
+                    .get(&draft.change.block)
+                    .is_none_or(|header| header.hash == draft.block_hash),
+                PositionFact::Retracted { .. } | PositionFact::Ready(_) => true,
+            });
+            let dropped = before.saturating_sub(batch.positions.len());
+            if dropped > 0 {
+                orphaned = orphaned.saturating_add(dropped);
+                // An answer's batch holds no logs: its facts are all its blocks.
+                batch.blocks = bounds(batch.positions.iter().filter_map(fact_block));
+            }
+        }
+        if orphaned == 0 {
+            return;
+        }
+        warn!(
+            orphaned,
+            "position drafts at a block hash a reorg orphaned are given up"
+        );
+        let orphaned = u64::try_from(orphaned).unwrap_or(u64::MAX);
+        self.counters.orphaned_drafts = self.counters.orphaned_drafts.saturating_add(orphaned);
+        metrics::counter!("chain_orphaned_drafts_total").increment(orphaned);
+    }
+
     /// Publishes a final resolution. A broadcast never waits, so a lifecycle that lags loses its
     /// oldest resolutions rather than holding back the chain task, and a receiver that
     /// subscribes later still gets the next ones.
@@ -2603,29 +3129,45 @@ where
         }
         self.pending.track(&released);
         let updates = self.legs.apply(&released);
-        let positions = self.ledger.released(&released);
+        let out = self.ledger.apply(LedgerLogs::Released(&released));
+        self.spawn_ledger_requests(out.requests);
         let blocks = bounds(released.iter().map(|release| match release {
             Release::Log(log) | Release::Removed(log) => log.log.block,
             Release::Lapsed(pair) => pair.block,
             Release::GaveUp(refetch) => refetch.block,
         }));
-        self.emit(Made::Released, updates, positions, BTreeMap::new(), blocks)
+        self.emit(Made::Released, updates, out.facts, BTreeMap::new(), blocks)
+            .await
+    }
+
+    /// Runs the requests the ledger handed back and queues its facts as one batch `made` made,
+    /// after every batch before it.
+    async fn take_ledger(&mut self, out: LedgerOutput, made: Made) -> Result<(), ChainError> {
+        self.spawn_ledger_requests(out.requests);
+        self.emit(made, Vec::new(), out.facts, BTreeMap::new(), None)
             .await
     }
 
     /// Queues leg updates and `positions` as one batch, with the block times already known for
-    /// it, and sends what can go.
+    /// it, and sends what can go. `blocks` are those of the logs that made it; the batch's
+    /// bounds take in its position facts' too.
     async fn emit(
         &mut self,
         made: Made,
         updates: Vec<LegUpdate>,
-        positions: Vec<Envelope>,
+        positions: Vec<PositionFact>,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
         blocks: Option<(BlockNumber, BlockNumber)>,
     ) -> Result<(), ChainError> {
         if updates.is_empty() && positions.is_empty() {
             return Ok(());
         }
+        let blocks = bounds(
+            blocks
+                .into_iter()
+                .flat_map(|(lowest, highest)| [lowest, highest])
+                .chain(positions.iter().filter_map(fact_block)),
+        );
         self.unsent.push_back(Unsent {
             made,
             updates,
@@ -2666,7 +3208,7 @@ where
             let Some(batch) = self.unsent.pop_front() else {
                 break;
             };
-            if let Err(error) = self.seed_revisions(&batch.updates).await {
+            if let Err(error) = self.seed_revisions(&batch.updates, &batch.positions).await {
                 warn!(%error, "recorded revisions could not be read; the facts wait");
                 self.store_failed();
                 self.unsent.push_front(batch);
@@ -2735,11 +3277,12 @@ where
         }
     }
 
-    /// Sends one batch's leg updates, enriched with their markets in one lookup, then its
-    /// position facts; stores the fills of followed wallets. Every leg's block time is in
-    /// `batch.times`.
+    /// Sends one batch's leg updates, then its position facts, the drafts among them completed
+    /// like legs: their markets enriched in one lookup with the legs'. Stores the fills of
+    /// followed wallets. Every leg's and draft's block time is in `batch.times`.
     async fn send_batch(&mut self, batch: Unsent) -> Result<(), ChainError> {
         let Unsent {
+            made,
             updates,
             positions,
             final_through,
@@ -2758,6 +3301,14 @@ where
                 | LegUpdate::Retracted { .. }
                 | LegUpdate::Invalid { .. } => None,
             })
+            .chain(positions.iter().filter_map(|fact| match fact {
+                PositionFact::Changed(draft) if draft.change.market == MarketLink::Unknown => {
+                    Some(draft.change.token)
+                }
+                PositionFact::Changed(_)
+                | PositionFact::Retracted { .. }
+                | PositionFact::Ready(_) => None,
+            }))
             .collect();
         tokens.sort_unstable();
         tokens.dedup();
@@ -2769,6 +3320,11 @@ where
         };
         let mut envelopes = Vec::with_capacity(updates.len() + positions.len());
         let mut fills = Vec::new();
+        let retracted = if in_sweep {
+            Finality::Final
+        } else {
+            Finality::Pending
+        };
         for update in updates {
             match update {
                 LegUpdate::Revised {
@@ -2846,19 +3402,48 @@ where
                             FillState::Retracted,
                         ));
                     }
-                    let finality = if in_sweep {
-                        Finality::Final
-                    } else {
-                        Finality::Pending
-                    };
-                    envelopes.push(retraction(now, &provider, key, finality));
+                    envelopes.push(retraction(now, &provider, key, retracted));
                 }
                 LegUpdate::Invalid { id, error } => {
                     warn!(%error, leg = %id.fact_key(ChainId::POLYGON), "a leg's fills make no leg");
                 }
             }
         }
-        envelopes.extend(positions);
+        for fact in positions {
+            match fact {
+                PositionFact::Changed(draft) => {
+                    let (block, hash) = (draft.change.block, draft.block_hash);
+                    let Some(envelope) =
+                        self.position_envelope(draft, &times, &markets, final_through, now)
+                    else {
+                        continue;
+                    };
+                    if envelope.finality == Finality::Pending {
+                        let pending = PendingPosition {
+                            block,
+                            hash,
+                            envelope: envelope.clone(),
+                            made,
+                        };
+                        self.positions_pending
+                            .insert(envelope.fact_key.clone(), pending);
+                    } else {
+                        self.positions_pending.remove(&envelope.fact_key);
+                    }
+                    envelopes.push(envelope);
+                }
+                PositionFact::Retracted { key, provider, .. } => {
+                    self.positions_pending.remove(&key);
+                    let finality = if made == Made::Answered {
+                        Finality::Final
+                    } else {
+                        retracted
+                    };
+                    envelopes.push(retraction(now, &provider, key, finality));
+                }
+                PositionFact::Ready(envelope) => envelopes.push(envelope),
+            }
+        }
         for row in fills {
             self.owe_fill(row);
         }
@@ -2867,6 +3452,64 @@ where
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         Ok(())
+    }
+
+    /// The envelope of `draft`, completed like a leg: its block's time, the market the batch
+    /// looked up when the ledger did not know it, and its revision after the one the engine
+    /// recorded.
+    fn position_envelope(
+        &self,
+        draft: PositionDraft,
+        times: &BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+        markets: &HashMap<TokenId, MarketLink>,
+        final_through: Option<BlockNumber>,
+        now: UtcMillis,
+    ) -> Option<Envelope> {
+        let PositionDraft {
+            mut change,
+            block_hash,
+            revision,
+            provider,
+            delayed,
+        } = draft;
+        let Some(occurred_at) = times.get(&(change.block, block_hash)).copied() else {
+            // send_unsent reads every draft's header before it sends a batch.
+            error!(
+                block = change.block.get(),
+                "a position change's block time is unknown; it is not sent"
+            );
+            return None;
+        };
+        let fact_key = change.fact_key();
+        let revision = self
+            .bases
+            .get(&fact_key)
+            .map_or(revision, |(_, base)| base.saturating_add(revision));
+        if change.market == MarketLink::Unknown
+            && let Some(link) = markets.get(&change.token)
+        {
+            change.market = link.clone();
+        }
+        let finality = if final_through.is_some_and(|through| change.block <= through) {
+            Finality::Final
+        } else {
+            Finality::Pending
+        };
+        Some(Envelope {
+            schema: SchemaVersion::V1,
+            id: EventId::new(now),
+            fact_key,
+            revision,
+            scope: Scope::Public,
+            source: SourceRef::Chain {
+                provider: provider.to_string(),
+            },
+            occurred_at,
+            observed_at: now,
+            finality,
+            delayed,
+            kind: EventKind::PositionChanged(change),
+        })
     }
 
     /// Holds `envelope` while its leg is in doubt, or puts it in doubt when it is the first build
@@ -3076,10 +3719,15 @@ where
         self.fills_owed.push(row);
     }
 
-    /// Reads the revision the engine recorded of each leg `updates` builds for the first time
-    /// here, so its revisions go on from the one after it. A read that fails leaves the batch
-    /// waiting, and finality below it, for the next try.
-    async fn seed_revisions(&mut self, updates: &[LegUpdate]) -> Result<(), StoreError> {
+    /// Reads the revision the engine recorded of each leg `updates` builds, and each position
+    /// change `positions` drafts, for the first time here, so its revisions go on from the one
+    /// after it. A read that fails leaves the batch waiting, and finality below it, for the next
+    /// try.
+    async fn seed_revisions(
+        &mut self,
+        updates: &[LegUpdate],
+        positions: &[PositionFact],
+    ) -> Result<(), StoreError> {
         let now = self.clock.now();
         let first: HashMap<FactKey, BlockNumber> = updates
             .iter()
@@ -3092,18 +3740,31 @@ where
                 | LegUpdate::Invalid { .. } => None,
             })
             .collect();
-        if first.is_empty() {
+        let drafts: HashMap<FactKey, BlockNumber> = positions
+            .iter()
+            .filter_map(|fact| match fact {
+                PositionFact::Changed(draft) if draft.revision == 0 => {
+                    Some((draft.change.fact_key(), draft.change.block))
+                }
+                PositionFact::Changed(_)
+                | PositionFact::Retracted { .. }
+                | PositionFact::Ready(_) => None,
+            })
+            .collect();
+        if first.is_empty() && drafts.is_empty() {
             return Ok(());
         }
-        let keys: Vec<FactKey> = first.keys().cloned().collect();
+        let keys: Vec<FactKey> = first.keys().chain(drafts.keys()).cloned().collect();
         let recorded = self.store.lookup(&keys, now).await?;
         for key in &keys {
             self.bases.remove(key);
             self.recorded.remove(key);
         }
         for fact in recorded {
-            if let Some(block) = first.get(&fact.fact_key) {
-                let base = fact.state.revision.saturating_add(1);
+            let base = fact.state.revision.saturating_add(1);
+            if let Some(block) = drafts.get(&fact.fact_key) {
+                self.bases.insert(fact.fact_key, (*block, base));
+            } else if let Some(block) = first.get(&fact.fact_key) {
                 if let (
                     Some(SeenBlock {
                         hash: Some(hash), ..
@@ -3162,8 +3823,11 @@ where
             }
         }
         self.unsent.retain(|batch| {
-            batch.made == Made::Swept || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
+            matches!(batch.made, Made::Swept | Made::Answered)
+                || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
         });
+        self.positions_pending
+            .retain(|_, pending| pending.made != Made::Released || pending.block >= floor);
         self.doubtful.retain(|key, doubt| {
             let held = doubt.since.get().saturating_add(PENDING_CAP_BLOCKS) >= head.number.get();
             if !held {
@@ -3243,6 +3907,7 @@ where
             owed_fills: self.fills_owed.len(),
             block_times: self.times.len(),
             stalled_wallets: self.stalled.len(),
+            orphaned_drafts: self.counters.orphaned_drafts,
         };
         self.stats.send_if_modified(|current| {
             let changed = *current != stats;
@@ -3277,6 +3942,55 @@ fn gone(round: &Round, checked: &Checked, log: &DecodedLog) -> bool {
             .headers
             .get(&log.block)
             .is_some_and(|header| header.hash != hash)
+}
+
+/// The balances of `holdings` on `ledger` from the first of `providers` that answers, read at
+/// `at` as that provider resolves it: the header it serves for `at`, a number too, names the
+/// block and its hash there. Every call reads the state of that hash, never of what is at its
+/// number later: a provider that lacks it fails, and the next one is asked.
+async fn read_balances(
+    providers: &[Arc<Provider>],
+    ledger: Wallet,
+    holdings: &[(Wallet, TokenId)],
+    at: BlockTag,
+) -> Result<LedgerAnswer, FetchError> {
+    let (provider, (header, balances)) = on_first(providers, |provider| async move {
+        let header = provider.block(at).await?.ok_or(FetchError::NoBlock(at))?;
+        let balances = provider
+            .balance_of_batch_at_hash(ledger, holdings, header.hash)
+            .await?;
+        Ok((header, balances))
+    })
+    .await?;
+    Ok(LedgerAnswer::Balances {
+        provider,
+        at: header.number,
+        hash: header.hash,
+        balances,
+    })
+}
+
+/// The receipt of `tx` from the first of `providers` final through `block` that answers;
+/// `None` when it does not know the transaction. One behind the block is passed over: it could
+/// still lack a transaction the block holds. Its `finalized` block is read before the receipt,
+/// so the receipt is no older than that.
+async fn read_receipt(
+    providers: &[Arc<Provider>],
+    tx: TxHash,
+    block: BlockNumber,
+) -> Result<(ProviderName, Option<Receipt>), FetchError> {
+    on_first(providers, |provider| async move {
+        let finalized = provider
+            .block(BlockTag::Finalized)
+            .await?
+            .ok_or(FetchError::NoBlock(BlockTag::Finalized))?
+            .number;
+        if finalized < block {
+            return Err(FetchError::NotFinal { block, finalized });
+        }
+        Ok(provider.receipt(tx).await?)
+    })
+    .await
 }
 
 /// A retraction of the leg `of` after a reorg.
@@ -3336,6 +4050,25 @@ fn retraction_mark(key: &FactKey, block: BlockNumber, hash: BlockHash) -> Option
         condition_id: None,
         state: FillState::Retracted,
     })
+}
+
+/// The wallet, token and transaction of a position change's fact key,
+/// `pos:<wallet>:<token>:<tx>`.
+fn position_identity(key: &FactKey) -> Option<(Wallet, TokenId, TxHash)> {
+    let parts: Vec<&str> = key.as_str().split(':').collect();
+    let ["pos", wallet, token, tx] = parts.as_slice() else {
+        return None;
+    };
+    Some((wallet.parse().ok()?, token.parse().ok()?, tx.parse().ok()?))
+}
+
+/// The block of a position fact the ledger made itself.
+const fn fact_block(fact: &PositionFact) -> Option<BlockNumber> {
+    match fact {
+        PositionFact::Changed(draft) => Some(draft.change.block),
+        PositionFact::Retracted { block, .. } => Some(*block),
+        PositionFact::Ready(_) => None,
+    }
 }
 
 /// The lowest and the highest of `blocks`.

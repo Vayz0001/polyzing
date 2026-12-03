@@ -626,6 +626,10 @@ pub(crate) struct Book {
     /// Per followed wallet and token, the transfers the ledger took, released or late, in the
     /// order it took them.
     pub(crate) pair_trace: BTreeMap<(Wallet, TokenId), Vec<Took>>,
+    /// Every fact the engine took, in order: a retraction by the fact it retracts.
+    pub(crate) taken: Vec<FactKey>,
+    /// The finality of every retraction the engine took, by the fact it retracts, in order.
+    pub(crate) retraction_finality: Vec<(FactKey, Finality)>,
 }
 
 /// A transfer the ledger took: its block, its log index and the balance after it, from 0.
@@ -673,7 +677,17 @@ impl Engine {
     }
 
     async fn fact(&self, envelope: &Envelope, now: UtcMillis) {
-        lock(&self.book).facts += 1;
+        {
+            let mut book = lock(&self.book);
+            book.facts += 1;
+            if let EventKind::Retraction { of, .. } = &envelope.kind {
+                book.taken.push(of.clone());
+                book.retraction_finality
+                    .push((of.clone(), envelope.finality));
+            } else {
+                book.taken.push(envelope.fact_key.clone());
+            }
+        }
         if let EventKind::Retraction { of, .. } = &envelope.kind {
             let seen = self
                 .store
@@ -1059,6 +1073,15 @@ struct Run {
 #[derive(Debug)]
 struct Ended;
 
+/// What a seam test sets in the chain task's deps beside its ledger.
+#[derive(Default)]
+pub(crate) struct Seam {
+    /// Enriches legs and position drafts with their markets; none is known when `None`.
+    pub(crate) resolver: Option<Arc<dyn MarketResolver>>,
+    /// Lists the standby before the hot provider.
+    pub(crate) standby_first: bool,
+}
+
 pub(crate) struct Rig {
     pub(crate) clock: ManualClock,
     pub(crate) model: Arc<Mutex<Model>>,
@@ -1256,9 +1279,21 @@ impl Rig {
 
     /// Starts a chain task over the store; its engine takes `steps` finality steps, if limited.
     pub(crate) async fn start_with(&mut self, steps: Option<u32>) {
+        let ledger = Box::new(Positions::new(Arc::clone(&self.book)));
+        self.start_with_ledger(steps, ledger, Seam::default()).await;
+    }
+
+    /// Starts a chain task over the store that keeps positions with `ledger`, with what `seam`
+    /// sets; its engine takes `steps` finality steps, if limited.
+    pub(crate) async fn start_with_ledger(
+        &mut self,
+        steps: Option<u32>,
+        ledger: Box<dyn WalletLedger>,
+        seam: Seam,
+    ) {
         let shared: Arc<dyn Clock> = Arc::new(self.clock.clone());
         let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
-        let providers = [
+        let mut providers = [
             config("hot", ProviderRole::Hot, &self.hot),
             config("standby", ProviderRole::Standby, &self.standby),
         ]
@@ -1266,6 +1301,13 @@ impl Rig {
             Arc::new(Provider::new(config, Arc::clone(&shared), Arc::clone(&sockets)).unwrap())
         })
         .to_vec();
+        if seam.standby_first {
+            providers.reverse();
+        }
+        let resolver: Arc<dyn MarketResolver> = match seam.resolver {
+            Some(resolver) => resolver,
+            None => Arc::new(NoMarkets),
+        };
         let engine = Arc::new(Engine {
             store: Arc::clone(&self.store),
             clock: self.clock.clone(),
@@ -1278,14 +1320,14 @@ impl Rig {
                 clock: shared,
                 providers,
                 registry: ContractRegistry::polygon(),
-                resolver: Arc::new(NoMarkets),
+                resolver,
                 facts: engine,
                 store: Arc::new(Flaky {
                     inner: Arc::clone(&self.store),
                     faults: Arc::clone(&self.faults),
                 }),
                 interest: self.interest.subscribe(),
-                ledger: Box::new(Positions::new(Arc::clone(&self.book))),
+                ledger,
                 resolutions: self.resolutions.clone(),
                 feed_capacity: NonZeroUsize::new(4_096).unwrap(),
             },
@@ -3327,6 +3369,8 @@ async fn an_https_head_is_taken_only_more_than_400_blocks_past_the_sockets() {
         "a head 401 blocks past the sockets' is taken"
     );
 }
+
+mod seams;
 
 /// The finality states, by name.
 mod pipeline_state {
