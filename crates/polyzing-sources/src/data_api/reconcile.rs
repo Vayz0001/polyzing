@@ -28,6 +28,8 @@
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
 //!   others still fail, so a chain outage leaves the Data API's budget to the failover poller.
+//!   A row such a turn finds not on chain gets its leg from the walk that resumes, built from
+//!   fresh rows, since the taker feed may have shown its role meanwhile.
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
@@ -264,6 +266,15 @@ enum Verdict {
     Held,
 }
 
+/// What a judgement read its rows from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// A walk of the feeds this turn.
+    Walk,
+    /// The rows an earlier walk read, kept while only their receipts are owed.
+    ReceiptsOnly,
+}
+
 /// Why a row not on chain made no leg yet.
 #[derive(Clone, Copy)]
 enum Unbuilt {
@@ -301,8 +312,8 @@ struct State<S> {
     /// Keys judged, by row time, until `reconciled_through` passes them.
     judged: HashMap<RowKey, UtcMillis>,
     waiting: HashMap<RowKey, Waiting>,
-    /// Rows not on chain whose Data API leg the builder refused until their rows tell it: since
-    /// when.
+    /// Rows not on chain whose Data API leg the builder refused until their rows tell it, or
+    /// whose receipt answered while the walk was skipped: since when.
     unbuilt: HashMap<RowKey, UtcMillis>,
     /// The highest block whose chain legs were noted.
     scanned: Option<BlockNumber>,
@@ -430,7 +441,10 @@ where
             takers,
             followed,
         };
-        let Some(holds) = self.judge(&rows, &gaps, cursor, marks, now).await? else {
+        let Some(holds) = self
+            .judge(&rows, &gaps, cursor, marks, now, Pass::Walk)
+            .await?
+        else {
             self.count(Count::FailedRead);
             return Ok(());
         };
@@ -496,7 +510,10 @@ where
             takers,
             followed,
         };
-        if self.judge(&rows, gaps, cursor, marks, now).await?.is_none() {
+        let judged = self
+            .judge(&rows, gaps, cursor, marks, now, Pass::ReceiptsOnly)
+            .await?;
+        if judged.is_none() {
             self.count(Count::FailedRead);
         }
         self.settle_chain_only(marks, now);
@@ -683,6 +700,7 @@ where
         cursor: ChainBlock,
         marks: Marks,
         now: UtcMillis,
+        pass: Pass,
     ) -> Result<Option<Vec<(TradeFeed, UtcMillis)>>, EngineStopped> {
         let keys: Vec<FactKey> = rows
             .groups
@@ -734,6 +752,12 @@ where
             walk_again |= !matches!(answer, ReceiptReply::Failed);
             match self.answered(rows, group, &seen, answer, now).await? {
                 Some(Verdict::Done) => self.settled(group),
+                // Its kept rows may be stale: the taker feed may have shown its role since. The
+                // walk this answer resumes builds its leg from fresh rows, asking no receipt.
+                Some(Verdict::Build) if pass == Pass::ReceiptsOnly => {
+                    self.unbuilt.entry(group.key).or_insert(now);
+                    holds.extend(held(group));
+                }
                 Some(Verdict::Build) => unfound.push(group.clone()),
                 Some(Verdict::Held) => {
                     walk_again = true;

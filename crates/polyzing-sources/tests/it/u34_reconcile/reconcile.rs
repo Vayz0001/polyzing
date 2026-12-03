@@ -1353,6 +1353,44 @@ async fn a_receipt_that_answers_while_another_still_fails_resumes_the_walk() {
 }
 
 #[tokio::test]
+async fn a_row_not_found_while_the_walk_is_skipped_goes_out_in_the_role_the_feeds_show_by_then() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    // The followed wallet took this fill; the taker feed has not shown it yet.
+    let ghost = Spec::fill(6_201, followed, None, 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    let stalled = h.stall().await;
+    let pages = h.feeds.pages();
+    h.turns(2).await;
+    assert_eq!(h.feeds.pages(), pages, "its receipt fails: {:?}", h.stats());
+    // The taker feed catches up while the walk is skipped; then the receipt answers.
+    h.feeds.add(TradeFeed::Taker, row.clone());
+    h.turn().await;
+    let receipts = h.stats().receipts;
+    *lock(&h.refuse) = false;
+    h.turns(3).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert_eq!(
+        h.api_legs(),
+        [leg_in(&ghost, Role::Taker)],
+        "{:?}",
+        h.stats()
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.api_only),
+        (receipts + 1, 1),
+        "asked and counted once: {stats:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(following(&[followed])).await;
