@@ -1759,7 +1759,8 @@ async fn a_pending_position_is_confirmed_final_at_the_step_but_not_after_its_ret
 }
 
 #[tokio::test]
-async fn a_draft_sent_pending_while_a_sweep_is_checked_is_confirmed_final_before_the_step_past_it() {
+async fn a_draft_sent_pending_while_a_sweep_is_checked_is_confirmed_final_before_the_step_past_it()
+{
     let mut rig = Rig::new(trades()).await;
     let script = Shared::default();
     start_live(&mut rig, &script).await;
@@ -1930,7 +1931,13 @@ async fn a_logs_hash_from_another_fork_never_gives_up_a_draft_its_blocks_final_h
     let fill = Spec::fill(1999, wallet(199), None, 7, 2_000_000);
     rig.down(
         (0..20)
-            .map(|i| if i == 4 { vec![fill.clone()] } else { Vec::new() })
+            .map(|i| {
+                if i == 4 {
+                    vec![fill.clone()]
+                } else {
+                    Vec::new()
+                }
+            })
             .collect(),
     );
     let canonical = {
@@ -1987,7 +1994,10 @@ async fn a_logs_hash_from_another_fork_never_gives_up_a_draft_its_blocks_final_h
         "at its own block's time"
     );
     assert!(
-        rig.standby.calls().iter().any(|call| call.method == "eth_getLogs"),
+        rig.standby
+            .calls()
+            .iter()
+            .any(|call| call.method == "eth_getLogs"),
         "the standby swept"
     );
 }
