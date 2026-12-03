@@ -301,9 +301,9 @@ struct Pair {
     dirty: bool,
     /// The store has a row of it, which a restart resumes from or re-reads.
     stored: bool,
-    /// A row stands for it as `Unknown(baseline_failed)` while its first balance is read at the
-    /// head.
-    parked: bool,
+    /// The reason its row is `Unknown` while its balance is read, or was read past the step: why
+    /// it was last unknown, or a first balance not yet read.
+    reason: UnknownReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,7 +460,7 @@ impl Pair {
             changes: Vec::new(),
             dirty: false,
             stored: false,
-            parked: false,
+            reason: UnknownReason::BaselineFailed,
         }
     }
 
@@ -479,7 +479,10 @@ impl Pair {
             changes: Vec::new(),
             dirty: false,
             stored: true,
-            parked: false,
+            reason: match row.state {
+                PositionState::Unknown(reason) => reason,
+                PositionState::Known => UnknownReason::BaselineFailed,
+            },
         }
     }
 
@@ -494,6 +497,7 @@ impl Pair {
     /// Makes it `Unknown(reason)` until a re-baseline, which it asks unless one is out.
     fn unknown(&mut self, reason: UnknownReason, now: UtcMillis) {
         self.state = PositionState::Unknown(reason);
+        self.reason = reason;
         self.dirty = true;
         if !matches!(
             self.base,
@@ -525,13 +529,16 @@ impl Pair {
         self.state = PositionState::Known;
         self.base = Base::Ready;
         self.dirty = true;
-        self.parked = false;
     }
 
-    /// Whether a step through `through` stores it as `Unknown(baseline_failed)` while its first
-    /// balance is read at the head: the step passes one of its changes, which a restart would not
-    /// replay, or nothing would make a restart read it again.
-    fn parks(&self, through: BlockNumber) -> bool {
+    /// Whether a step through `through` stores it as `Unknown` at the step: it is not settled
+    /// at or below the step, its balance still being read or read past it, and a restart would
+    /// otherwise resume it from an older row, lose a change the step passed, or never read it.
+    /// A point read holds the step below its block, so no change of it passes.
+    fn behind(&self, through: BlockNumber) -> bool {
+        if self.ready() && self.applied_through <= through {
+            return false;
+        }
         let first_seen = matches!(
             self.base,
             Base::Latest {
@@ -546,7 +553,11 @@ impl Pair {
             .changes
             .first()
             .is_some_and(|change| change.block <= through);
-        first_seen && !self.parked && (passed || (!self.stored && self.changes.is_empty()))
+        !matches!(self.base, Base::Point { .. })
+            && (self.stored
+                || passed
+                || matches!(self.state, PositionState::Unknown(_))
+                || (first_seen && self.changes.is_empty()))
     }
 
     /// Places `part` of `log` in the change of its transaction, which a reorg may have moved; a
@@ -1439,6 +1450,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     if tries >= MAX_TRIES {
                         warn!(%wallet, %token, "a position's balance read is given up");
                         pair.state = PositionState::Unknown(UnknownReason::BaselineFailed);
+                        pair.reason = UnknownReason::BaselineFailed;
                         pair.base = Base::Ready;
                         pair.dirty = true;
                     } else {
@@ -2129,21 +2141,19 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     self.unasked.insert((wallet, token));
                 }
             }
-            let writable = pair.ready() || matches!(pair.state, PositionState::Unknown(_));
             let live = book.phase == Phase::Live;
-            // Every log through `through` has arrived, so a row written by this step holds
-            // through it; one read at a later block waits for the step that reaches its block.
-            if pair.dirty && writable && live && pair.applied_through <= through {
-                if pair.ready() {
-                    pair.applied_through = through;
-                }
+            let settled = pair.ready() && pair.applied_through <= through;
+            // Every log through `through` has arrived, so a settled row written by this step
+            // holds through it; one read at a later block waits for the step that reaches its
+            // block, and is `Unknown` at each step until then.
+            if live && settled && pair.dirty {
+                pair.applied_through = through;
                 rows.extend(pair.row(wallet, token, through, pair.state));
                 pair.dirty = false;
                 pair.stored = true;
-            } else if live && pair.parks(through) {
-                let parked = PositionState::Unknown(UnknownReason::BaselineFailed);
-                rows.extend(pair.row(wallet, token, through, parked));
-                pair.parked = true;
+            } else if live && pair.behind(through) {
+                let state = PositionState::Unknown(pair.reason);
+                rows.extend(pair.row(wallet, token, through, state));
                 pair.stored = true;
             }
             if !pair.ready() || pair.dirty || !pair.changes.is_empty() {

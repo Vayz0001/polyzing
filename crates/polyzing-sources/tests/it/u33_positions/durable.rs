@@ -1,14 +1,18 @@
 //! What a finality step commits is enough to resume exactly: no row runs ahead of its step, and
-//! a position still waiting for its first balance is stored `Unknown` once a step passes it.
+//! a position whose balance is still read, or was read past the step, is stored `Unknown` at
+//! every step until one reaches its settled block.
 
 use polyzing_core::event::kinds::PositionChangeKind::Reduce;
 use polyzing_core::ids::BlockNumber;
 use polyzing_core::money::Side;
-use polyzing_core::seams::PositionState;
+use polyzing_core::seams::{PositionState, UnknownReason};
 
-use polyzing_sources::chain::pipeline::WalletLedger;
+use polyzing_sources::chain::pipeline::{LedgerAnswer, LedgerRequest, WalletLedger};
+use polyzing_sources::chain::rpc::BlockTag;
 
-use super::harness::{Harness, Move, OpenRow, SEED, row, shares, token, wallet};
+use super::harness::{
+    Harness, Move, OpenRow, SEED, block_hash, hot, row, shares, token, unknown, wallet,
+};
 
 const KNOWN: PositionState = PositionState::Known;
 
@@ -169,4 +173,154 @@ async fn a_transfer_buffered_while_the_rows_load_is_drafted_on_its_valid_row() {
     assert_eq!(harness.changes(followed, token(1)), vec![(Reduce, 4, 3)]);
     harness.finalize(SEED + 6);
     assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_parked_position_follows_every_step_its_first_balance_stays_out() {
+    let mut harness = resumed().await;
+    let followed = wallet(0x11);
+    harness.chain.failing = true;
+    let bought = harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(5))],
+    );
+    harness.release(&bought);
+    harness.finalize(SEED + 10);
+    let again = harness.mine(
+        SEED + 13,
+        2,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.release(&again);
+    harness.finalize(SEED + 15);
+    // Killed here. After the restart a lagging provider's head is before the second buy.
+    harness.restart();
+    harness.chain.failing = false;
+    harness.chain.head = SEED + 11;
+    harness.follow(followed).await;
+    harness.finalize(SEED + 16);
+    assert_eq!(
+        harness.stored(followed, token(2)),
+        Some((0, unknown(UnknownReason::BaselineFailed)))
+    );
+    harness.chain.head = SEED + 16;
+    harness.wait_retry();
+    harness.finalize(SEED + 17);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(8), KNOWN)));
+}
+
+#[tokio::test]
+async fn an_unknown_position_follows_every_step_its_re_baseline_stays_out() {
+    let mut harness = resumed().await;
+    let followed = wallet(0x11);
+    // A transfer in that no log brought, then a sale of more than the tracker holds.
+    harness
+        .chain
+        .credit(followed, token(1), SEED + 10, shares(2));
+    let sold = harness.mine(
+        SEED + 12,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(5))],
+    );
+    harness.answering = false;
+    harness.release(&sold);
+    harness.finalize(SEED + 12);
+    let again = harness.mine(
+        SEED + 14,
+        2,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    harness.release(&again);
+    harness.finalize(SEED + 16);
+    // Killed here. After the restart a lagging provider's head is before the second sale.
+    harness.restart();
+    harness.chain.head = SEED + 13;
+    harness.answering = true;
+    harness.follow(followed).await;
+    harness.finalize(SEED + 17);
+    assert_eq!(
+        harness.stored(followed, token(1)),
+        Some((shares(4), unknown(UnknownReason::Gap)))
+    );
+    harness.chain.head = SEED + 17;
+    harness.wait_retry();
+    harness.finalize(SEED + 18);
+    assert_eq!(harness.stored(followed, token(1)), Some((0, KNOWN)));
+}
+
+/// A `balanceOfBatch` word of `amount` micro-shares.
+fn word(amount: i64) -> [u8; 32] {
+    let mut word = [0_u8; 32];
+    word[24..].copy_from_slice(&u64::try_from(amount).unwrap().to_be_bytes());
+    word
+}
+
+#[tokio::test]
+async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_step() {
+    let mut harness = resumed().await;
+    let followed = wallet(0x11);
+    harness.finalize(SEED + 10);
+    // Token 1 gained a share at 1008, delivered below the cursor.
+    let below = harness.mine(
+        SEED + 8,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(1), shares(1))],
+    );
+    harness.answering = false;
+    harness.tracker.arrived_late(&below[0]);
+    // A first-seen token 2 at 1014 whose point read stays out holds finality there.
+    harness.chain.credit(followed, token(2), 900, shares(1));
+    let other = harness.mine(
+        SEED + 14,
+        3,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(1))],
+    );
+    harness.release(&other);
+    let sold = harness.mine(
+        SEED + 17,
+        2,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    harness.release(&sold);
+    // Only token 1's re-baseline is answered, at 1018.
+    let asked = std::mem::take(&mut harness.requests);
+    let (mine, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(_, request)| {
+        matches!(
+            request,
+            LedgerRequest::Balances { holdings, at: BlockTag::Latest, .. }
+                if holdings.as_slice() == [(followed, token(1))]
+        )
+    });
+    assert_eq!(mine.len(), 1, "token 1's head read is asked");
+    harness.requests = others;
+    let balance = harness.chain.balance(followed, token(1), SEED + 18);
+    let out = harness.tracker.answered(
+        mine[0].0,
+        Ok(LedgerAnswer::Balances {
+            provider: hot(),
+            at: BlockNumber::new(SEED + 18),
+            hash: block_hash(SEED + 18),
+            balances: vec![word(balance)],
+        }),
+    );
+    harness.take(out);
+    harness.finalize(SEED + 20);
+    assert_eq!(harness.through, SEED + 13, "token 2's read holds the step");
+    assert_eq!(
+        harness.stored(followed, token(1)),
+        Some((shares(4), unknown(UnknownReason::LateLog)))
+    );
+    // Killed here. The restart replays every log past the cursor.
+    harness.restart();
+    harness.answering = true;
+    harness.follow(followed).await;
+    harness.release(&other);
+    harness.release(&sold);
+    harness.finalize(SEED + 20);
+    assert_eq!(
+        harness.chain.balance(followed, token(1), SEED + 20),
+        shares(4)
+    );
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
 }
