@@ -1094,16 +1094,33 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let Some(book) = self.wallets.get_mut(&wallet) else {
             return false;
         };
-        // A token first seen in a live or stalled wallet is read just before its change; one of a
-        // wallet still seeding is read with the seed.
-        let at = if matches!(book.phase, Phase::Live | Phase::Loading { stalled: true }) {
+        // A token first seen in a live wallet is read just before its change, one of a wallet
+        // still seeding with the seed. One of a stalled wallet whose rows are still read is read
+        // at the head once they come: a point read would hold finality until then.
+        let now = self.now;
+        let phase = book.phase;
+        let at = if phase == Phase::Live {
             before(log.block)
         } else {
             book.seed_at()
         };
         let pair = book.pairs.entry(token).or_insert_with(|| {
             self.unasked.insert((wallet, token));
-            Pair::pointed(protocol, at)
+            let pointed = Pair::pointed(protocol, at);
+            if phase == (Phase::Loading { stalled: true }) {
+                Pair {
+                    base: Base::Latest {
+                        request: None,
+                        tries: 0,
+                        due: now,
+                        since: before(log.block),
+                        mode: Mode::FirstSeen,
+                    },
+                    ..pointed
+                }
+            } else {
+                pointed
+            }
         });
         match pair.base {
             // A first balance counts every logged change, whatever its block: a reorg can move

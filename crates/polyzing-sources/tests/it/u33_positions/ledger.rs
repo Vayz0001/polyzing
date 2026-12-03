@@ -1077,6 +1077,49 @@ async fn a_wallet_stalled_while_its_rows_cannot_be_read_holds_finality_no_more_a
 }
 
 #[tokio::test]
+async fn a_token_first_seen_while_a_stalled_wallets_rows_are_read_holds_no_finality() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    harness.chain.credit(followed, token(2), 900, shares(3));
+    harness.rows.fail_reads(true);
+    harness
+        .tracker
+        .covered(followed, BlockNumber::new(SEED + 1));
+    harness
+        .until("a read of its rows fails", |harness| {
+            harness.rows.failed_reads() > 0
+        })
+        .await;
+    harness.tracker.stalled(followed);
+    let bought = harness.mine(
+        SEED + 9,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(2))],
+    );
+    harness.release(&bought);
+    assert_eq!(harness.tracker.held_from(), None);
+    harness.rows.fail_reads(false);
+    harness.answering = false;
+    harness.wait_retry();
+    harness
+        .until("token 2 is read once the rows come", |harness| {
+            !harness.requests.is_empty()
+        })
+        .await;
+    assert!(matches!(
+        harness.requests[0].1,
+        LedgerRequest::Balances {
+            at: BlockTag::Latest,
+            ..
+        }
+    ));
+    harness.answering = true;
+    harness.answer();
+    harness.finalize(SEED + 9);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(5), KNOWN)));
+}
+
+#[tokio::test]
 async fn a_stalled_wallet_is_finality_stalled_until_re_baselined() {
     let (mut harness, followed) = resumed(4).await;
     let sold = harness.mine(
