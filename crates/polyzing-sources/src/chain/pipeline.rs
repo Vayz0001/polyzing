@@ -619,6 +619,17 @@ impl Unsent {
     }
 }
 
+/// A position change sent pending, until the finality step past its block.
+#[derive(Debug)]
+struct PendingPosition {
+    block: BlockNumber,
+    hash: BlockHash,
+    envelope: Envelope,
+    /// What made its batch: the pending cap forgets it only when released logs did, since the
+    /// sweep hands those logs on again as late ones.
+    made: Made,
+}
+
 /// What the engine recorded of a leg this run has not built yet: its block hash, content hash
 /// and revision.
 #[derive(Clone, Debug)]
@@ -860,9 +871,9 @@ struct Chain<S> {
     /// block hash and content hash of each.
     recorded: HashMap<FactKey, Recorded>,
     doubtful: BTreeMap<FactKey, Doubt>,
-    /// The newest pending envelope of each position change sent, with its block and hash: the
-    /// finality step past its block confirms it final when the hash is canonical there.
-    positions_pending: HashMap<FactKey, (BlockNumber, BlockHash, Envelope)>,
+    /// The newest pending envelope of each position change sent: the finality step past its
+    /// block confirms it final when its hash is canonical there.
+    positions_pending: HashMap<FactKey, PendingPosition>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
@@ -2349,6 +2360,18 @@ where
                 .chain(&round.resolutions)
                 .map(|log| log.block),
         );
+        // The headers of the position changes sent pending in the range show whether their
+        // hashes are canonical, for the step to confirm them: their blocks need not hold a log
+        // the sweep reads.
+        checks.headers.extend(
+            self.positions_pending
+                .values()
+                .map(|pending| pending.block)
+                .filter(|block| {
+                    (round.from..=round.to.number).contains(block)
+                        && !round.evidence.canonical.contains_key(block)
+                }),
+        );
         if checks.headers.is_empty() && checks.retries.is_empty() {
             return self.finish(round, Checked::default()).await;
         }
@@ -2924,21 +2947,21 @@ where
                 self.send(FactsItem::Fact(Box::new(confirmed))).await?;
             }
         }
-        let mut positions: Vec<(BlockNumber, BlockHash, Envelope)> = self
+        let mut positions: Vec<PendingPosition> = self
             .positions_pending
-            .extract_if(|_, (block, ..)| *block <= through)
+            .extract_if(|_, pending| pending.block <= through)
             .map(|(_, pending)| pending)
             .collect();
-        positions.sort_unstable_by(|(left, _, first), (right, _, second)| {
-            (left, &first.fact_key).cmp(&(right, &second.fact_key))
+        positions.sort_unstable_by(|first, second| {
+            (first.block, &first.envelope.fact_key).cmp(&(second.block, &second.envelope.fact_key))
         });
-        for (block, hash, envelope) in positions {
-            if canonical.get(&block) == Some(&hash) {
+        for pending in positions {
+            if canonical.get(&pending.block) == Some(&pending.hash) {
                 let confirmed = Envelope {
                     id: EventId::new(now),
                     observed_at: now,
                     finality: Finality::Final,
-                    ..envelope
+                    ..pending.envelope
                 };
                 self.send(FactsItem::Fact(Box::new(confirmed))).await?;
             }
@@ -3164,6 +3187,7 @@ where
     /// followed wallets. Every leg's and draft's block time is in `batch.times`.
     async fn send_batch(&mut self, batch: Unsent) -> Result<(), ChainError> {
         let Unsent {
+            made,
             updates,
             positions,
             final_through,
@@ -3300,8 +3324,14 @@ where
                         continue;
                     };
                     if envelope.finality == Finality::Pending {
+                        let pending = PendingPosition {
+                            block,
+                            hash,
+                            envelope: envelope.clone(),
+                            made,
+                        };
                         self.positions_pending
-                            .insert(envelope.fact_key.clone(), (block, hash, envelope.clone()));
+                            .insert(envelope.fact_key.clone(), pending);
                     } else {
                         self.positions_pending.remove(&envelope.fact_key);
                     }
@@ -3697,7 +3727,7 @@ where
                 || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
         });
         self.positions_pending
-            .retain(|_, (block, ..)| *block >= floor);
+            .retain(|_, pending| pending.made != Made::Released || pending.block >= floor);
         self.doubtful.retain(|key, doubt| {
             let held = doubt.since.get().saturating_add(PENDING_CAP_BLOCKS) >= head.number.get();
             if !held {

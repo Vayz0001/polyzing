@@ -1031,6 +1031,53 @@ async fn an_answers_facts_go_out_before_the_step_past_their_block_and_survive_th
 }
 
 #[tokio::test]
+async fn an_answers_pending_position_is_confirmed_final_after_a_head_past_the_pending_cap() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let b = rig.block(Vec::new()).await;
+    // No step passes the draft's block until a head is past the cap. The block holds no log a
+    // sweep reads, so only its header shows its hash canonical.
+    lock(&script).held_from = Some(BlockNumber::new(b));
+    let made = draft(
+        wallet(186),
+        7,
+        1860,
+        b,
+        BlockHash::from_str(&rig.model().hash_of(b)).unwrap(),
+    );
+    let key = made.change.fact_key();
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(made)]));
+    rig.until("the answer's draft goes out", 10, |rig| {
+        rig.alerts(&key) == 1
+    })
+    .await;
+    assert!(!rig.book().finals.contains(&key), "pending");
+    // The next head is 450 blocks on.
+    for _ in 0..450 {
+        rig.model().mine(Vec::new());
+    }
+    rig.block(Vec::new()).await;
+    assert!(
+        rig.stats().head.is_some_and(|head| head.get() > b + 400),
+        "a head past the cap"
+    );
+    assert!(rig.cursor() < b, "before the step");
+    lock(&script).held_from = None;
+    rig.until("finality passes the draft's block", 60, |rig| {
+        rig.cursor() >= b
+    })
+    .await;
+    assert!(
+        rig.book().finals.contains(&key),
+        "confirmed final at the step"
+    );
+    assert_eq!(rig.alerts(&key), 1);
+}
+
+#[tokio::test]
 async fn going_idle_delivers_no_answers() {
     let mut rig = Rig::new(trades()).await;
     rig.standby
