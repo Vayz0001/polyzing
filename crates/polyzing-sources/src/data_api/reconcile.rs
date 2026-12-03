@@ -1054,9 +1054,12 @@ where
         answer: ReceiptReply,
         now: UtcMillis,
     ) -> Result<Option<Verdict>, EngineStopped> {
-        // The chain leg in `seen_facts` decides whatever the receipt says. A found one has
-        // already sent that leg again, as the chain task does before it answers.
-        if let Some(role) = mismatched(group, seen) {
+        // The chain leg in `seen_facts` decides unless the receipt shows the provisional leg's role
+        // too: the wallet filled both ways at the key. A found one has already sent the chain leg
+        // again, as the chain task does before it answers.
+        if let Some(role) = mismatched(group, seen)
+            && !shows(&answer, group, role)
+        {
             self.retract(leg_key(group, role), RetractReason::RoleMismatch, now)
                 .await?;
             if confirmed(rows, group, seen) && self.found(&group.key).is_none() {
@@ -1290,6 +1293,13 @@ fn mismatched(group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> Option<Rol
         let mine = seen.get(&leg_key(group, *role));
         mine.is_some() && !hashed(mine) && hashed(seen.get(&leg_key(group, other(*role))))
     })
+}
+
+/// Whether `answer` is a found receipt with a leg of `group` in `role`.
+fn shows(answer: &ReceiptReply, group: &RowGroup, role: Role) -> bool {
+    matches!(answer, ReceiptReply::Found { legs, .. } if legs
+        .iter()
+        .any(|leg| leg.role == role && leg_row(&leg.key) == Some(group.key)))
 }
 
 /// Whether `seen` has a chain leg of `group` in a role that answers its rows.

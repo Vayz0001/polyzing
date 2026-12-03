@@ -2556,3 +2556,35 @@ async fn a_role_mismatch_past_a_reads_receipts_keeps_its_taker_demand_when_its_w
     assert_eq!(h.lane.alerts(&fill.leg()), 1);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_receipt_with_the_provisional_role_too_retracts_nothing_and_brings_in_that_leg() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    // The followed wallet took one fill and made another of the same token and side in one
+    // transaction. The chain heard only the taker's; the receipt has both.
+    let took = Spec::fill(8_701, followed, None, 7, 1_000_000);
+    let made = Spec::fill(8_701, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    assert_eq!(leg_in(&took, Role::Maker), made.leg());
+    let n = h.block(vec![took.clone()], true).await;
+    lock(&h.mined).get_mut(&n).unwrap().push(made.clone());
+    h.until_final(&took.leg()).await;
+    let row = row_of(&made, n, 1_000_000);
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    h.feeds.taker(&row_of(&took, n, 1_000_000));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert!(
+        h.lane.retractions(&maker).is_empty(),
+        "the receipt shows the maker's fill: {:?}",
+        h.lane.took()
+    );
+    assert!(h.lane.chain_leg(&maker), "{:?}", h.lane.took());
+    assert_eq!(h.lane.alerts(&maker), 1, "the chain leg confirms it");
+    assert_eq!(h.stats().role_mismatches, 0, "{:?}", h.stats());
+    h.stop().await;
+}
