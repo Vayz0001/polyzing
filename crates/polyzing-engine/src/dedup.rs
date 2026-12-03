@@ -185,6 +185,26 @@ impl Lookups {
         }
     }
 
+    /// Whether `envelope` is a trade leg with a block hash that confirms the latest sighting of
+    /// its fact and revision: one without a block hash, the Data API's provisional leg, or this
+    /// very content, already recorded by an earlier confirmation. Its alerts then only need to
+    /// learn the chain's finality when their amounts are the same (decision D4).
+    ///
+    /// With no sighting within the seen horizon left, the alerts' own facts decide: a confirmed
+    /// leg replayed after 2 h then stays silent too, since its alert keeps the provisional leg's
+    /// content hash. The cost is that a same-amount reorg reinclusion more than 2 h late is
+    /// silent as well, though it changes nothing but the block and its hash.
+    pub(crate) fn confirms(&self, envelope: &Envelope, hash: ContentHash) -> bool {
+        if !matches!(&envelope.kind, EventKind::TradeLeg(leg) if leg.block_hash.is_some()) {
+            return false;
+        }
+        self.seen.get(&envelope.fact_key).is_none_or(|seen| {
+            !seen.retracted
+                && seen.revision == envelope.revision
+                && (seen.block_hash == BlockHashState::Unhashed || seen.hash == hash)
+        })
+    }
+
     /// Records a sighting of a public fact in the batch.
     pub(crate) fn see(&mut self, envelope: &Envelope, hash: ContentHash) {
         let block_hash = match &envelope.kind {

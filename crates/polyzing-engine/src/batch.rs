@@ -831,8 +831,10 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Records a sighting of a public fact and corrects its alerts. Returns the rules that have
-    /// an alert on it, or `None` when nothing new is left to evaluate.
+    /// Records a sighting of a public fact and corrects its alerts; a chain trade leg that
+    /// confirms one without a block hash with the same trade only moves their finality (decision
+    /// D4). Returns the rules that have an alert on it, or `None` when nothing new is left to
+    /// evaluate.
     pub(crate) fn sight(
         &mut self,
         envelope: &Envelope,
@@ -840,6 +842,7 @@ impl<'a> Planner<'a> {
     ) -> Option<HashSet<(TenantId, RuleId)>> {
         let key = &envelope.fact_key;
         let sighting = self.lookups.sighting(envelope, hash);
+        let confirms = self.lookups.confirms(envelope, hash);
         let change = match sighting {
             Sighting::Stale => return None,
             Sighting::Same => None,
@@ -859,7 +862,9 @@ impl<'a> Planner<'a> {
         let mut with_alert = HashSet::new();
         for alert in self.lookups.alerts(key) {
             with_alert.insert((alert.tenant, alert.rule));
-            self.revise(&alert, envelope, hash);
+            if !(confirms && self.confirm(&alert, envelope, hash)) {
+                self.revise(&alert, envelope, hash);
+            }
         }
         (sighting != Sighting::Same).then_some(with_alert)
     }

@@ -144,7 +144,9 @@ async fn a_provisional_leg_then_its_chain_leg_in_one_batch_commit_and_end_on_the
     let running = world.start();
     let rule = watch(&world, &running).await;
     let chain = world.leg(1, 60_000, 0);
-    let early = provisional(&world, &chain, PROVISIONAL_BLOCK);
+    // The provisional leg reports another notional, so the chain leg revises it: a same-amount
+    // confirmation is silent (D4).
+    let early = provisional(&world, &world.leg(1, 70_000, 0), PROVISIONAL_BLOCK);
     let running = send_together(&world, running, &early, &chain).await;
 
     assert_eq!(
@@ -320,7 +322,9 @@ async fn a_chain_leg_after_its_provisional_leg_still_revises_it() {
     let running = world.start();
     let rule = watch(&world, &running).await;
     let chain = world.leg(1, 60_000, 0);
-    let early = provisional(&world, &chain, PROVISIONAL_BLOCK);
+    // The provisional leg reports another notional, so the chain leg revises it: a same-amount
+    // confirmation is silent (D4).
+    let early = provisional(&world, &world.leg(1, 70_000, 0), PROVISIONAL_BLOCK);
     send_apart(&world, &running, &[&early, &chain]).await;
 
     assert_eq!(
