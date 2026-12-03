@@ -14,6 +14,7 @@ use polyzing_core::money::{FillAmounts, Price, Shares, Side, Usdc};
 use polyzing_core::seams::{ChainBlock, FinalizedPosition, PositionState, UnknownReason};
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
 use polyzing_net::http::{ClientKind, HttpClient};
+use polyzing_sources::chain::backfill::FetchError;
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::{
     ChainEvent, DecodedLog, Decoder, Fill, Transfer, TransferItem,
@@ -220,6 +221,9 @@ pub(crate) struct Chain {
     pub(crate) receipts: BTreeMap<TxHash, DecodedReceipt>,
     /// Balance reads fail while set.
     pub(crate) failing: bool,
+    /// The block every provider is final through, when set: a receipt asked for a later block
+    /// gets no answer.
+    pub(crate) final_through: Option<u64>,
 }
 
 impl Chain {
@@ -388,10 +392,18 @@ impl Harness {
                     balances,
                 })
             }
-            LedgerRequest::Receipt { tx, .. } => Ok(LedgerAnswer::Receipt {
-                provider: hot(),
-                receipt: self.chain.receipts.get(tx).cloned(),
-            }),
+            LedgerRequest::Receipt { tx, block } => match self.chain.final_through {
+                Some(finalized) if finalized < block.get() => {
+                    Err(LedgerFailure::Fetch(FetchError::NotFinal {
+                        block: *block,
+                        finalized: BlockNumber::new(finalized),
+                    }))
+                }
+                _ => Ok(LedgerAnswer::Receipt {
+                    provider: hot(),
+                    receipt: self.chain.receipts.get(tx).cloned(),
+                }),
+            },
         }
     }
 

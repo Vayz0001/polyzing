@@ -844,11 +844,10 @@ async fn a_downtime_reorg_retracts_on_a_fresh_receipt_and_an_omitted_transfer_is
 }
 
 #[tokio::test]
-async fn a_receipt_from_a_provider_not_known_fresh_retracts_nothing_and_releases_its_hold() {
+async fn a_lagging_providers_receipt_is_no_evidence_and_retracts_nothing() {
     let (mut harness, followed) = resumed(4).await;
-    harness
-        .health
-        .send_modify(|health| health.providers[0].state = ProviderState::Stale);
+    // No provider is final through the change's block: each asks ends `NotFinal`.
+    harness.chain.final_through = Some(SEED + 7);
     let out = harness.tracker.recorded(
         &[recorded(followed, 1, SEED + 8)],
         BlockNumber::new(SEED + 12),
@@ -858,6 +857,46 @@ async fn a_receipt_from_a_provider_not_known_fresh_retracts_nothing_and_releases
         harness.wait_retry();
     }
     assert_eq!(harness.retracted(), 0);
+    assert_eq!(
+        harness.tracker.held_from(),
+        None,
+        "given up, it holds nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_with_a_malformed_log_is_no_evidence_that_the_transfer_is_absent() {
+    let (mut harness, followed) = resumed(4).await;
+    let mut receipt = fixture_receipt("receipt_ctf_direct_match.json");
+    receipt.tx = tx(1);
+    receipt.block = BlockNumber::new(SEED + 8);
+    receipt.logs = Vec::new();
+    receipt.malformed = 1;
+    harness.chain.receipts.insert(tx(1), receipt);
+    let out = harness.tracker.recorded(
+        &[recorded(followed, 1, SEED + 8)],
+        BlockNumber::new(SEED + 12),
+    );
+    harness.take(out);
+    assert_eq!(harness.retracted(), 0);
+    assert_eq!(harness.tracker.held_from(), None);
+}
+
+#[tokio::test]
+async fn a_final_providers_receipt_without_the_transfer_retracts_once_whatever_its_health() {
+    let (mut harness, followed) = resumed(4).await;
+    // Health is no evidence: the chain task asked only a provider final through the block.
+    harness
+        .health
+        .send_modify(|health| health.providers[0].state = ProviderState::Stale);
+    for _ in 0..2 {
+        let out = harness.tracker.recorded(
+            &[recorded(followed, 1, SEED + 8)],
+            BlockNumber::new(SEED + 12),
+        );
+        harness.take(out);
+    }
+    assert_eq!(harness.retracted(), 1);
     assert_eq!(harness.tracker.held_from(), None);
 }
 

@@ -23,11 +23,12 @@
 //!
 //! **Downtime reorgs (I8).** A change the engine recorded in a range a sweep read, whose logs did
 //! not reach the tracker in this run, is judged by its transaction's receipt, holding finality at
-//! its block meanwhile: retracted when a fresh provider says the transaction is unknown, reverted
-//! or moved none of that wallet's token; counted and kept when the receipt shows the transfer at
-//! that block, which means a provider left the log out. A receipt from a provider not known to be
-//! fresh is no evidence either way: it is asked again, and after bounded tries nothing is
-//! retracted.
+//! its block meanwhile. The chain task asks only a provider final through that block, so its
+//! answer is evidence: the change is retracted when the transaction is unknown, reverted or moved
+//! none of that wallet's token. Anything else keeps the change and is counted: a receipt showing
+//! the transfer (a provider left the log out), one with a malformed log (the transfer may be the
+//! log that did not decode), and a read that failed, a lagging provider's `NotFinal` too, once
+//! its bounded tries are spent.
 //!
 //! **Lapsed logs.** A held log the sequencer discarded unreleased (`Release::Lapsed`) is
 //! recorded by wallet, token and block; a sweep handing that pair's log at that block through
@@ -116,8 +117,7 @@ pub fn chain_down(health: &ChainHealth, now: UtcMillis) -> bool {
 }
 
 /// The chain task's health, attached once the task runs (`ChainTask::health`): the audit
-/// compares with the cursor's block time from it, and a receipt is evidence only from a provider
-/// it shows fresh. Until it is attached no audit runs and no receipt retracts.
+/// compares with the cursor's block time from it. Until it is attached no audit runs.
 #[derive(Clone, Debug, Default)]
 pub struct HealthLink(Arc<OnceLock<watch::Receiver<ChainHealth>>>);
 
@@ -129,16 +129,6 @@ impl HealthLink {
 
     fn cursor(&self) -> Option<ChainBlock> {
         self.0.get().and_then(|health| health.borrow().cursor)
-    }
-
-    fn fresh(&self, provider: &ProviderName) -> bool {
-        self.0.get().is_some_and(|health| {
-            health
-                .borrow()
-                .providers
-                .iter()
-                .any(|known| known.name == *provider && known.state == ProviderState::Fresh)
-        })
     }
 }
 
@@ -1385,7 +1375,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         }
     }
 
-    /// The receipt of a transaction whose recorded changes no log brought in this run (I8).
+    /// The receipt of a transaction whose recorded changes no log brought in this run (I8),
+    /// from a provider final through their block: see the module doc.
     fn evidence(
         &mut self,
         tx: TxHash,
@@ -1393,31 +1384,35 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         tries: u8,
         answer: Result<LedgerAnswer, LedgerFailure>,
     ) {
-        let qualified = match answer {
-            Ok(LedgerAnswer::Receipt { provider, receipt }) if self.health.fresh(&provider) => {
-                Some((provider, receipt))
+        let (provider, receipt) = match answer {
+            Ok(LedgerAnswer::Receipt { provider, receipt })
+                if receipt
+                    .as_ref()
+                    .is_none_or(|receipt| receipt.tx == tx && receipt.malformed == 0) =>
+            {
+                (provider, receipt)
             }
-            Ok(_) => None,
+            Ok(_) => {
+                warn!(%tx, "a recorded change's receipt has a log that did not decode");
+                self.keep_recorded(tx);
+                return;
+            }
             Err(error) => {
                 warn!(%error, %tx, "a recorded change's receipt read failed");
-                None
+                if tries.saturating_add(1) < MAX_TRIES {
+                    self.retries.push((
+                        retry_at(self.now),
+                        Asked::Evidence {
+                            tx,
+                            block,
+                            tries: tries.saturating_add(1),
+                        },
+                    ));
+                } else {
+                    self.keep_recorded(tx);
+                }
+                return;
             }
-        };
-        let Some((provider, receipt)) = qualified else {
-            if tries.saturating_add(1) < MAX_TRIES {
-                self.retries.push((
-                    retry_at(self.now),
-                    Asked::Evidence {
-                        tx,
-                        block,
-                        tries: tries.saturating_add(1),
-                    },
-                ));
-            } else {
-                warn!(%tx, "no receipt settled a recorded change; it is kept");
-                self.evidence.remove(&tx);
-            }
-            return;
         };
         for position in self.evidence.remove(&tx).unwrap_or_default() {
             if !self.wallets.contains_key(&position.wallet) {
@@ -1427,7 +1422,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 Some(receipt) if moves(receipt, position.wallet, position.token) => {
                     if receipt.block == position.block {
                         self.omitted = self.omitted.saturating_add(1);
+                        metrics::counter!("positions_omitted_transfers_total").increment(1);
                         warn!(key = %position.key, "a receipt shows a transfer no log brought");
+                    } else {
+                        metrics::counter!("positions_recorded_unjudged_total").increment(1);
                     }
                 }
                 Some(_) | None => self.out.facts.push(PositionFact::Retracted {
@@ -1437,6 +1435,17 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 }),
             }
         }
+    }
+
+    /// Keeps the recorded changes of `tx` without evidence either way, and counts them.
+    fn keep_recorded(&mut self, tx: TxHash) {
+        let kept = self
+            .evidence
+            .remove(&tx)
+            .map_or(0, |positions| positions.len());
+        warn!(%tx, kept, "no evidence judged recorded changes; they are kept");
+        metrics::counter!("positions_recorded_unjudged_total")
+            .increment(u64::try_from(kept).unwrap_or(u64::MAX));
     }
 
     // --- own reads ---
