@@ -232,10 +232,8 @@ pub(crate) struct Model {
     pub(crate) fail_backfill_of: Option<Wallet>,
     /// Transactions `eth_getLogs` leaves out, whatever the hash.
     pub(crate) omit: HashSet<u64>,
-    /// Every call fails and every subscription is refused while set: both providers are down.
-    pub(crate) down: bool,
-    /// As `down`, for the standby alone.
-    pub(crate) standby_down: bool,
+    /// The providers that are down: every call fails and every subscription is refused there.
+    pub(crate) down: Down,
     /// Transactions only the hot provider's `eth_getLogs` leaves out.
     pub(crate) hot_omit: HashSet<u64>,
     /// Blocks whose header the hot provider fails to serve by number.
@@ -275,6 +273,18 @@ pub(crate) struct Model {
     stale_standby: Option<(u64, BTreeMap<u64, Mined>)>,
 }
 
+/// Which providers are down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Down {
+    #[default]
+    Neither,
+    Both,
+    /// The hot provider alone.
+    Hot,
+    /// The standby alone.
+    Standby,
+}
+
 /// A provider on another fork: blocks from `from` on have other hashes there, and it counts
 /// blocks only up to `finalized` as final.
 #[derive(Clone, Copy, Debug)]
@@ -290,7 +300,12 @@ impl Model {
 
     /// Whether the hot provider (`hot`) or the standby is down.
     fn down_on(&self, hot: bool) -> bool {
-        self.down || (!hot && self.standby_down)
+        match self.down {
+            Down::Neither => false,
+            Down::Both => true,
+            Down::Hot => hot,
+            Down::Standby => !hot,
+        }
     }
 
     fn hash(&self, n: u64) -> Option<String> {
@@ -545,7 +560,7 @@ pub(crate) fn matches(filter: &Value, spec: &Spec) -> bool {
             })
 }
 
-fn is_heads(params: &Value) -> bool {
+pub(crate) fn is_heads(params: &Value) -> bool {
     params[0] == "newHeads"
 }
 
@@ -1319,9 +1334,9 @@ impl Rig {
 
     /// Both providers go down for as long as `blocks` take, with the chain task running: their
     /// sockets close, every call fails and every subscription is refused, while time passes a
-    /// minute at a time; then the hot one comes back, and the standby with [`Rig::standby_back`].
+    /// minute at a time; then both come back at once.
     pub(crate) async fn outage(&mut self, blocks: Vec<Vec<Spec>>) {
-        self.model().down = true;
+        self.model().down = Down::Both;
         for fake in [&self.hot, &self.standby] {
             fake.drop_connections();
         }
@@ -1333,26 +1348,7 @@ impl Rig {
             self.clock.advance(60 * SECOND);
             self.tick().await;
         }
-        let mut model = self.model();
-        model.down = false;
-        model.standby_down = true;
-    }
-
-    /// The standby comes back once the hot provider carries the feed again, while blocks go on: it
-    /// took the heads and every wanted log subscription, and the newest head reached the chain
-    /// task through it. Back first, the standby would take the subscriptions over from a hot
-    /// provider still waiting out its reconnect backoff, and the handovers would open gaps of
-    /// their own.
-    pub(crate) async fn standby_back(&mut self) {
-        self.until("the hot provider carries the feed again", 60, |rig| {
-            let live = rig.hot.subscriptions();
-            let head = rig.model().head;
-            live.iter().any(is_heads)
-                && live.iter().filter(|params| is_logs(params)).count() >= rig.stats().subscriptions
-                && rig.stats().head == Some(BlockNumber::new(head))
-        })
-        .await;
-        self.model().standby_down = false;
+        self.model().down = Down::Neither;
     }
 
     /// Blocks pass while the chain task is down: mined, but nobody hears them.
@@ -1414,11 +1410,26 @@ impl Rig {
         );
     }
 
-    /// Waits until the chain task read head `n`, which the hot fake sent. A head sent on a socket
-    /// the chain task is closing is lost, so one not read soon goes again, and again whenever the
-    /// hot fake's subscriptions changed since; left with no heads subscription, the hot fake hears
-    /// nothing, as when it had none to begin with. A head read twice changes nothing.
-    async fn until_head_read(&self, n: u64, head: &Value) {
+    /// Sends head `n` to the fakes' heads subscriptions, each fake its own view of it, and says
+    /// how many got it.
+    fn announce_head(&self, n: u64) -> usize {
+        let (hot, standby) = {
+            let model = self.model();
+            (model.block_json_on(n, true), model.block_json_on(n, false))
+        };
+        let to_standby = if standby.is_null() {
+            0
+        } else {
+            self.standby.notify(is_heads, standby)
+        };
+        self.hot.notify(is_heads, hot) + to_standby
+    }
+
+    /// Waits until the chain task read head `n`, which went out to the fakes. A head sent on a
+    /// socket the chain task is closing is lost, so one not read soon goes again, and again
+    /// whenever the fakes' subscriptions changed since; left with no heads subscription, the
+    /// fakes hear nothing, as when they had none to begin with. A head read twice changes nothing.
+    async fn until_head_read(&self, n: u64) {
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut sent = None;
         let mut waited = Duration::ZERO;
@@ -1433,9 +1444,9 @@ impl Rig {
             }
             waited += RECHECK;
             assert!(waited < PATIENCE, "the chain task never read head {n}");
-            let now = churn(&[&self.hot], &is_heads);
+            let now = churn(&[&self.hot, &self.standby], &is_heads);
             if sent != Some(now) {
-                if self.hot.notify(is_heads, head.clone()) == 0 {
+                if self.announce_head(n) == 0 {
                     return;
                 }
                 sent = Some(now);
@@ -1492,9 +1503,9 @@ impl Rig {
     }
 
     /// Mines a block with `logs`, announces it and its logs (unless `live` is false) to the
-    /// fakes' subscribers, and lets two seconds pass.
+    /// subscribers of both fakes, and lets two seconds pass.
     pub(crate) async fn block_with(&mut self, logs: Vec<Spec>, live: bool) -> u64 {
-        let (n, head, notes) = {
+        let (n, notes) = {
             let mut model = self.model();
             let n = model.mine(logs.clone());
             let hash = model.hash_of(n);
@@ -1503,18 +1514,17 @@ impl Rig {
                 .enumerate()
                 .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, false, &hash)))
                 .collect();
-            (n, model.block_json(n), notes)
+            (n, notes)
         };
-        if self.hot.notify(is_heads, head.clone()) > 0 {
-            self.until_head_read(n, &head).await;
+        if self.announce_head(n) > 0 {
+            self.until_head_read(n).await;
         }
         if live {
             for (spec, note) in notes {
-                self.sent += u64::try_from(
-                    self.hot
-                        .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
-                )
-                .unwrap();
+                let carries = |params: &Value| is_logs(params) && matches(&params[1], &spec);
+                let delivered =
+                    self.hot.notify(carries, note.clone()) + self.standby.notify(carries, note);
+                self.sent += u64::try_from(delivered).unwrap();
             }
         }
         self.second().await;

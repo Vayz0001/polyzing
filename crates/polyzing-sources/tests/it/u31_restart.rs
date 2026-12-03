@@ -13,10 +13,11 @@ use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{ChainFilter, PositionState};
 use polyzing_store::chain::{Fill, FillState, GapReason};
+use polyzing_testkit::fake_rpc::FakeRpc;
 
 use crate::u31_pipeline::{
-    DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_logs, matches,
-    ranges_of, trades, wallet,
+    DEPTH, Down, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_heads,
+    is_logs, matches, ranges_of, trades, wallet,
 };
 
 fn token(n: u64) -> TokenId {
@@ -410,8 +411,93 @@ async fn a_three_hour_outage_backfills_s1_for_an_hour_and_records_a_gap_while_s2
     assert_eq!(covered.get(), through + 1);
 }
 
-#[tokio::test]
-async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete_and_exact() {
+/// How the providers come back after an in-process outage.
+#[derive(Clone, Copy, Debug)]
+enum Recovery {
+    /// Both at once.
+    Together,
+    /// The hot provider first: its heads come before it takes any log subscription, and a sweep
+    /// runs in between.
+    HotFirst,
+    /// The standby first, taking the feed over while the hot provider stays down; the hot one
+    /// then comes back and takes the feed back.
+    StandbyFirst,
+    /// The standby alone: the hot provider never comes back.
+    StandbyOnly,
+    /// The hot provider first, carrying every subscription before any head comes, while sweeps
+    /// run at the head from before the outage.
+    LiveAtAStaleHead,
+}
+
+/// Whether `fake` carries the heads and every log subscription the chain task wants.
+fn carries_all(rig: &Rig, fake: &FakeRpc) -> bool {
+    let live = fake.subscriptions();
+    live.iter().any(is_heads)
+        && live.iter().filter(|params| is_logs(params)).count() >= rig.stats().subscriptions
+}
+
+/// Brings the providers back after [`Rig::outage`] as `recovery` says.
+async fn recover(rig: &mut Rig, recovery: Recovery) {
+    match recovery {
+        Recovery::Together => {}
+        Recovery::HotFirst => {
+            {
+                let mut model = rig.model();
+                model.down = Down::Standby;
+                model.refuse_logs = true;
+            }
+            rig.until("the hot provider's heads are read", 60, |rig| {
+                rig.hot.subscriptions().iter().any(is_heads)
+                    && rig.stats().head == Some(BlockNumber::new(rig.model().head))
+            })
+            .await;
+            for _ in 0..6 {
+                rig.block(Vec::new()).await;
+            }
+            rig.model().refuse_logs = false;
+            rig.until("the hot provider carries the feed", 60, |rig| {
+                carries_all(rig, &rig.hot)
+            })
+            .await;
+            rig.model().down = Down::Neither;
+        }
+        Recovery::StandbyFirst | Recovery::StandbyOnly => {
+            rig.model().down = Down::Hot;
+            rig.until("the standby carries the feed", 60, |rig| {
+                carries_all(rig, &rig.standby)
+            })
+            .await;
+            if matches!(recovery, Recovery::StandbyFirst) {
+                for _ in 0..6 {
+                    rig.block(Vec::new()).await;
+                }
+                rig.model().down = Down::Neither;
+                rig.until("the hot provider carries the feed again", 60, |rig| {
+                    carries_all(rig, &rig.hot) && !rig.standby.subscriptions().iter().any(is_logs)
+                })
+                .await;
+            }
+        }
+        Recovery::LiveAtAStaleHead => {
+            rig.model().down = Down::Standby;
+            rig.until_quiet("the hot provider carries the feed", 60, |rig| {
+                carries_all(rig, &rig.hot)
+            })
+            .await;
+            let stale = rig.stats().head;
+            for _ in 0..22 {
+                rig.second().await;
+            }
+            assert_eq!(rig.stats().head, stale, "no head came");
+            rig.model().down = Down::Neither;
+        }
+    }
+}
+
+/// Three hours of blocks while both providers are down, with the chain task running; they come
+/// back as `recovery` says. S1 is capped once, at an hour below a head from after the outage, and
+/// S2 is complete and exact.
+async fn a_three_hour_outage_in_process(recovery: Recovery) {
     let followed = wallet(45);
     let mut rig = Rig::new(interest(
         &[SourcePart::TakerTrades, SourcePart::WalletActivity],
@@ -451,7 +537,7 @@ async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete
         cursor <= start,
         "no sweep ran while the providers were down"
     );
-    rig.standby_back().await;
+    recover(&mut rig, recovery).await;
 
     let last = start + 5_400;
     rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
@@ -488,6 +574,31 @@ async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete
     );
     let covered = covered_from(&rig, ChainFilter::Trades).await.unwrap();
     assert_eq!(covered.get(), through + 1);
+}
+
+#[tokio::test]
+async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete_and_exact() {
+    a_three_hour_outage_in_process(Recovery::Together).await;
+}
+
+#[tokio::test]
+async fn an_outage_the_hot_provider_recovers_from_first_caps_s1_once() {
+    a_three_hour_outage_in_process(Recovery::HotFirst).await;
+}
+
+#[tokio::test]
+async fn an_outage_the_standby_recovers_from_first_caps_s1_once_also_across_the_fail_back() {
+    a_three_hour_outage_in_process(Recovery::StandbyFirst).await;
+}
+
+#[tokio::test]
+async fn an_outage_the_hot_provider_never_recovers_from_caps_s1_once() {
+    a_three_hour_outage_in_process(Recovery::StandbyOnly).await;
+}
+
+#[tokio::test]
+async fn an_outage_whose_s1_is_live_again_before_any_new_head_caps_s1_once_at_a_new_head() {
+    a_three_hour_outage_in_process(Recovery::LiveAtAStaleHead).await;
 }
 
 #[tokio::test]

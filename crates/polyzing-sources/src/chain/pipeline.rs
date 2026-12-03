@@ -61,7 +61,7 @@ use crate::chain::blocktime::BlockTimes;
 use crate::chain::contracts::ContractRegistry;
 use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
 use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
-use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
+use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus, STALE_AFTER};
 use crate::chain::finality::{
     self, Checked, Checks, Evidence, FinalityState, Lacking, PENDING_CAP_BLOCKS, Pending,
     SWEEP_EVERY, SweepPlan, Swept, leg_identity, leg_key, leg_parts,
@@ -493,6 +493,14 @@ struct OpenGap {
     wallets: Vec<Wallet>,
 }
 
+/// S1 was not read live, from a resume from stored coverage or a feed gap, and no sweep has
+/// judged its cap since.
+#[derive(Clone, Copy, Debug)]
+struct Missed {
+    /// The first block it may have missed; `None`: its coverage start.
+    from: Option<BlockNumber>,
+}
+
 /// A sweep out in its first phase.
 #[derive(Debug, Default)]
 struct Flight {
@@ -621,9 +629,14 @@ struct Chain<S> {
     silence: SilenceWatch,
     unseen: UnseenWatch,
     stalled: BTreeSet<Wallet>,
-    /// S1 was not read live for a while (it resumed from stored coverage, or its feed had a gap):
-    /// the next sweep caps it at an hour below the head.
-    cap_trades: bool,
+    /// What S1 missed live and no sweep judged yet: the next sweep at a fresh head caps it at an
+    /// hour below that head, if it missed more. Kept while its feed gap is open, which may go on
+    /// missing logs, such as through an outage the gap absorbs.
+    trades_missed: Option<Missed>,
+    /// The head S1's cap was last judged at: what S1 missed below it, that cap judged. A later
+    /// gap from further back, such as one a provider opens before its first head after an outage,
+    /// is not capped again.
+    trades_judged: Option<BlockNumber>,
     counters: Counters,
     logs_read: u64,
     checked_at: Option<UtcMillis>,
@@ -696,7 +709,8 @@ where
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
             stalled: BTreeSet::new(),
-            cap_trades: false,
+            trades_missed: None,
+            trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
             checked_at: None,
@@ -837,7 +851,9 @@ where
             match stored.get(&filter) {
                 Some(from) => {
                     self.cover(filter, *from);
-                    self.cap_trades |= filter == ChainFilter::Trades;
+                    if filter == ChainFilter::Trades {
+                        self.note_trades_missed(None);
+                    }
                     resumed.push(filter);
                 }
                 None => {
@@ -1286,7 +1302,9 @@ where
             return;
         }
         self.live_from.remove(&carried);
-        self.cap_trades |= carried == Carried::Trades;
+        if carried == Carried::Trades {
+            self.note_trades_missed(from);
+        }
         if let Some(gap) = self.gaps.get_mut(&carried) {
             gap.from = gap.from.zip(from).map(|(open, new)| open.min(new));
             return;
@@ -1351,6 +1369,20 @@ where
         if self.header_job == Some(error.id()) {
             self.header_job = None;
         }
+    }
+
+    /// The newest head, if it arrived at most [`STALE_AFTER`] before `now`: an older one, as
+    /// after an outage, says too little of where the chain is now.
+    fn fresh_head(&self, now: UtcMillis) -> Option<BlockNumber> {
+        let status = self.status.as_ref().and_then(|status| {
+            let status = status.borrow();
+            status.head.zip(status.head_received_at)
+        });
+        let (head, received_at) = status
+            .into_iter()
+            .chain(self.head.zip(self.head_received_at))
+            .max_by_key(|(head, _)| head.number)?;
+        (now.saturating_duration_since(received_at) <= STALE_AFTER).then_some(head.number)
     }
 
     fn status_head(&self) -> Option<BlockNumber> {
@@ -1644,15 +1676,33 @@ where
 
     // --- sweeps ---
 
-    /// Caps S1's coverage at an hour below `head`, recording what it leaves out as a gap. Only an
-    /// S1 that was not read live is capped (a resume, a feed gap): one read live all along was
-    /// delivered as it happened, however far its sweep lags.
+    /// S1 may have missed logs live from `from` on (`None`: its coverage start).
+    fn note_trades_missed(&mut self, from: Option<BlockNumber>) {
+        // `None`, the coverage start, sorts before every block.
+        let from = self
+            .trades_missed
+            .map_or(from, |missed| missed.from.min(from));
+        self.trades_missed = Some(Missed { from });
+    }
+
+    /// Caps S1's coverage at an hour below `head`, recording what it leaves out as a gap, when S1
+    /// missed logs live from more than an hour below it: from `missed` on (`None`: its coverage
+    /// start), above the head an earlier cap was judged at. Only an S1 that was not read live is
+    /// capped (a resume, a feed gap): one read live all along was delivered as it happened,
+    /// however far its sweep lags.
     /// Returns false when the gap could not be recorded, so nothing was capped.
-    async fn cap_trades(&mut self, head: BlockNumber) -> bool {
+    async fn cap_trades(&mut self, head: BlockNumber, missed: Option<BlockNumber>) -> bool {
         let cursor = self.cursor.map(|cursor| cursor.number);
         let Some(start) = self.coverage.start(ChainFilter::Trades, cursor) else {
             return true;
         };
+        let first_missed = [missed, self.trades_judged]
+            .into_iter()
+            .flatten()
+            .fold(start, BlockNumber::max);
+        if capped_start(first_missed, head).1.is_none() {
+            return true;
+        }
         let (capped, Some((from, through))) = capped_start(start, head) else {
             return true;
         };
@@ -1683,16 +1733,24 @@ where
     }
 
     async fn start_sweep(&mut self, now: UtcMillis) {
-        let Some(head) = self.status_head() else {
+        if self.status_head().is_none() {
             return;
-        };
-        if self.cap_trades {
-            if !self.cap_trades(head).await {
-                return;
+        }
+        if let Some(missed) = self.trades_missed {
+            if self.coverage.get(ChainFilter::Trades).is_some() {
+                // A head from before the outage would cap too little, and S1 would be swept from
+                // where it stopped, however far back: the sweep waits for a fresh one.
+                let Some(head) = self.fresh_head(now) else {
+                    return;
+                };
+                if !self.cap_trades(head, missed.from).await {
+                    return;
+                }
+                self.trades_judged = Some(head);
             }
-            // While S1's gap is open the head may be stale, as during an outage: the cap applies
-            // again once S1 is live at a fresh head.
-            self.cap_trades = self.gaps.contains_key(&Carried::Trades);
+            if !self.gaps.contains_key(&Carried::Trades) {
+                self.trades_missed = None;
+            }
         }
         let cursor = self.cursor.map(|cursor| cursor.number);
         let mut filters = Vec::new();
