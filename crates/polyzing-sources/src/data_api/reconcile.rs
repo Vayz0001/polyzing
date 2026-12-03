@@ -39,7 +39,11 @@
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
-//!   retracts nothing (positive evidence only).
+//!   retracts nothing (positive evidence only). A chain leg in `seen_facts` decides alone, but
+//!   its receipt is still asked first, so the chain task sends that leg again: the engine may
+//!   have seen it and stopped it, by a cooldown say, before the provisional leg alerted, and only
+//!   an identical replay of it replaces the retracted alert (U13h). The retraction goes once the
+//!   receipt answers, failed or not; one that failed sends nothing again, and the row is settled.
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
@@ -803,16 +807,14 @@ where
         // for something other than its receipt.
         let mut walk_again = false;
         let mut wanting: Vec<&RowGroup> = Vec::new();
-        let mut confirmed: Vec<&RowGroup> = Vec::new();
+        let mut compared: Vec<&RowGroup> = Vec::new();
         let mut unfound: Vec<RowGroup> = Vec::new();
         for group in &rows.groups {
             let verdict = self.compare(rows, group, &seen, gaps, now).await?;
             match verdict {
                 Verdict::Done => {
-                    if [Role::Taker, Role::Maker].into_iter().any(|role| {
-                        rows.accepts(group, role) && hashed(seen.get(&leg_key(group, role)))
-                    }) {
-                        confirmed.push(group);
+                    if confirmed(rows, group, &seen) {
+                        compared.push(group);
                     }
                     self.settled(group);
                 }
@@ -842,12 +844,16 @@ where
         for group in later {
             holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
         }
-        self.compare_sizes(&confirmed).await;
         let answers = self.receipts(&asks).await;
         for (group, answer) in asks.into_iter().zip(answers) {
             walk_again |= !matches!(answer, ReceiptReply::Failed);
             match self.answered(rows, group, &seen, answer, now).await? {
-                Some(Verdict::Done) => self.settled(group),
+                Some(Verdict::Done) => {
+                    if confirmed(rows, group, &seen) {
+                        compared.push(group);
+                    }
+                    self.settled(group);
+                }
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
                 // walk this answer resumes builds its leg from fresh rows, asking no receipt.
                 Some(Verdict::Build) if pass == Pass::ReceiptsOnly => {
@@ -869,6 +875,7 @@ where
                 }
             }
         }
+        self.compare_sizes(&compared).await;
         let unbuilt = self.emit_unfound(&unfound, cursor, now).await?;
         for group in &unfound {
             let why = unbuilt
@@ -967,29 +974,18 @@ where
         gaps: &[(UtcMillis, UtcMillis)],
         now: UtcMillis,
     ) -> Result<Verdict, EngineStopped> {
-        let chain = |role: Role| hashed(seen.get(&leg_key(group, role)));
         let provisional = |role: Role| {
             seen.get(&leg_key(group, role))
                 .is_some_and(|fact| !hashed(Some(fact)))
         };
-        let mut retracted = false;
-        for role in [Role::Taker, Role::Maker] {
-            if provisional(role) && chain(other(role)) {
-                self.retract(leg_key(group, role), RetractReason::RoleMismatch, now)
-                    .await?;
-                retracted = true;
-            }
+        // Retracted once the receipt answers (`answered`), which sends the chain leg again.
+        if mismatched(group, seen).is_some() {
+            return Ok(Verdict::Ask);
         }
-        if [Role::Taker, Role::Maker]
-            .into_iter()
-            .any(|role| rows.accepts(group, role) && chain(role))
-        {
+        if confirmed(rows, group, seen) {
             if self.found(&group.key).is_none() {
                 self.count(Count::Confirmed);
             }
-            return Ok(Verdict::Done);
-        }
-        if retracted {
             return Ok(Verdict::Done);
         }
         if let Some(found) = self.found(&group.key) {
@@ -1051,6 +1047,16 @@ where
         answer: ReceiptReply,
         now: UtcMillis,
     ) -> Result<Option<Verdict>, EngineStopped> {
+        // The chain leg in `seen_facts` decides whatever the receipt says. A found one has
+        // already sent that leg again, as the chain task does before it answers.
+        if let Some(role) = mismatched(group, seen) {
+            self.retract(leg_key(group, role), RetractReason::RoleMismatch, now)
+                .await?;
+            if confirmed(rows, group, seen) && self.found(&group.key).is_none() {
+                self.count(Count::Confirmed);
+            }
+            return Ok(Some(Verdict::Done));
+        }
         let provisional: Vec<Role> = [Role::Taker, Role::Maker]
             .into_iter()
             .filter(|role| {
@@ -1269,6 +1275,21 @@ fn receipt_retraction(role: Role, mine: &[&ReceiptLeg], whole: bool) -> Option<R
     } else {
         Some(RetractReason::RoleMismatch)
     }
+}
+
+/// The role of `group`'s provisional leg when `seen` has a chain leg of it in the other role.
+fn mismatched(group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> Option<Role> {
+    [Role::Taker, Role::Maker].into_iter().find(|role| {
+        let mine = seen.get(&leg_key(group, *role));
+        mine.is_some() && !hashed(mine) && hashed(seen.get(&leg_key(group, other(*role))))
+    })
+}
+
+/// Whether `seen` has a chain leg of `group` in a role that answers its rows.
+fn confirmed(rows: &Rows, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
+    [Role::Taker, Role::Maker]
+        .into_iter()
+        .any(|role| rows.accepts(group, role) && hashed(seen.get(&leg_key(group, role))))
 }
 
 fn leg_key(group: &RowGroup, role: Role) -> FactKey {
