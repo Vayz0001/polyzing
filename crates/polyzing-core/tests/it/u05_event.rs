@@ -992,6 +992,9 @@ fn position_change() -> PositionChange {
         change: PositionChangeKind::Add,
         size_before: Shares::from_micros(10_000_000).unwrap(),
         size_after: Shares::from_micros(22_500_000).unwrap(),
+        fill: None,
+        cost_before: None,
+        cost_after: None,
         market: MarketLink::Combo {
             condition_id: ConditionId::from_bytes([0xcd; 32]),
         },

@@ -16,7 +16,7 @@ use crate::ids::{
     BlockHash, BlockNumber, ConditionId, ProtocolVersion, RuleId, RuleVersion, TokenId, TxHash,
     Wallet,
 };
-use crate::money::{Price, Shares, Side, Usdc};
+use crate::money::{FillAmounts, Price, Shares, Side, Usdc};
 use crate::severity::Severity;
 
 /// What happened (A §4).
@@ -203,8 +203,26 @@ pub struct PositionChange {
     pub size_before: Shares,
     /// The size after the transaction.
     pub size_after: Shares,
+    /// The wallet's own fills of the token in the transaction, when it traded.
+    pub fill: Option<PositionFill>,
+    /// What the shares held before the transaction cost, from the notional of the wallet's own
+    /// fills less the part sold or sent since; `None` while some of them came another way (held
+    /// before the wallet was followed, or moved in outside a trade), at no known cost.
+    pub cost_before: Option<Usdc>,
+    /// What the shares held after the transaction cost, as `cost_before`.
+    pub cost_after: Option<Usdc>,
     /// The market the token belongs to.
     pub market: MarketLink,
+}
+
+/// A followed wallet's own fills of one token in one transaction, summed: the `fill.*` fields
+/// of its position change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionFill {
+    /// Buy or sell, from the wallet's own orders.
+    pub side: Side,
+    /// Shares, notional and price: the notional over the shares, rounded half-even once.
+    pub amounts: FillAmounts,
 }
 
 impl PositionChange {

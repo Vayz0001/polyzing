@@ -137,6 +137,9 @@ impl Scripted {
                     change: PositionChangeKind::TransferIn,
                     size_before: Shares::ZERO,
                     size_after: item.amount,
+                    fill: None,
+                    cost_before: None,
+                    cost_after: None,
                     market: market.clone(),
                 };
                 let next = self.revisions.entry(change.fact_key()).or_default();
@@ -353,6 +356,9 @@ fn change(wallet: Wallet, token_n: u64, tx_n: u64, n: u64, market: MarketLink) -
         change: PositionChangeKind::TransferIn,
         size_before: Shares::ZERO,
         size_after: Shares::from_micros(2_000_000).unwrap(),
+        fill: None,
+        cost_before: None,
+        cost_after: None,
         market,
     }
 }

@@ -661,7 +661,7 @@ impl Engine {
                 }
                 self.commit(vec![BatchItem::FinalityCommit {
                     through_block: commit.through_block,
-                    positions: Arc::from(Vec::new()),
+                    positions: Arc::from(commit.positions.clone()),
                 }])
                 .await;
                 let mut book = lock(&self.book);
