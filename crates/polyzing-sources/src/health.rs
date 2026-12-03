@@ -301,8 +301,10 @@ fn feed(health: &ChainHealth, now: UtcMillis) -> Reading {
 }
 
 /// The chain parts' readings, check after check. It remembers since when a rule has wanted S1
-/// while heads arrive: the chain task subscribes S1 as soon as a rule needs it, so an S1 that has
-/// delivered nothing since is silent from then (A §3.9).
+/// while heads arrive. The chain task subscribes S1 once a probe has read the head and its
+/// coverage is stored. Until U31 exports when S1 subscribed, an S1 that has delivered nothing is
+/// silent from the first check at which a rule wanted it while heads arrived (A §3.9), so a
+/// coverage write that keeps failing for 30 s shows as S1 silence.
 #[derive(Clone, Debug, Default)]
 pub struct ChainWatch {
     /// The first check of an unbroken run at which S1 was wanted and heads arrived.
@@ -392,7 +394,9 @@ fn chain_readings(
     trades
         .measurements
         .push(measure(TRADES_MOVED_OFF, flag(moved_off.is_some())));
-    // From S1's last log, or from when it was wanted while heads arrive if that is later.
+    // From S1's last log, or from the first check that wanted S1 while heads arrived if that is
+    // later; the subscription itself starts once its coverage is stored, which U31 does not
+    // export yet.
     let heard = match (health.last_trade_log_at, listening_since) {
         (Some(log), Some(since)) => Some(log.max(since)),
         (log, since) => log.or(since),
