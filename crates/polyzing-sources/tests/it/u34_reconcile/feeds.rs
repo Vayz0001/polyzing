@@ -1290,8 +1290,10 @@ async fn a_cold_walk_at_five_times_volume_reaches_the_cap_with_room_to_spare() {
     );
 }
 
+/// A row is one fill by what it trades: the same row re-served with edited labels counts once,
+/// while one differing in its market alone, or in its size, is another fill.
 #[tokio::test]
-async fn rows_differing_in_any_field_are_kept_and_repeats_are_counted() {
+async fn rows_are_one_fill_by_their_economics_not_their_labels() {
     let clock = ManualClock::new(START);
     let fake = FakeDataApi::spawn().await.unwrap();
     let now = secs(START);
@@ -1299,16 +1301,20 @@ async fn rows_differing_in_any_field_are_kept_and_repeats_are_counted() {
     let repeated = row(wallet(0x02), tx(2), at_secs(now - 1));
     let mut other_market = repeated.clone();
     other_market.condition = ConditionId::from_bytes([0xab; 32]);
-    let mut other_label = repeated.clone();
-    other_label.title = Some("Another title".to_owned());
+    let mut other_size = repeated.clone();
+    other_size.size.value = shares(7_000_000);
     let last = row(wallet(0x03), tx(3), at_secs(now - 2));
     let page_one = rows_page(&[first, repeated.clone()], Some("p2"));
-    // The title is not in row_json: the same row with one added. The repeat comes after the
-    // rows that differ from it, so they are not kept only as a second copy on one page.
+    // The labels are not in row_json: the repeat re-served with a title, slug and outcome added.
+    let relabelled = row_json(&repeated).replacen(
+        '{',
+        r#"{"title":"Another title","slug":"another-slug","outcome":"No","#,
+        1,
+    );
     let page_two = vec![
         row_json(&other_market),
-        row_json(&other_label).replacen('{', r#"{"title":"Another title","#, 1),
-        row_json(&repeated),
+        row_json(&other_size),
+        relabelled,
         row_json(&last),
     ];
     script(
@@ -1317,22 +1323,23 @@ async fn rows_differing_in_any_field_are_kept_and_repeats_are_counted() {
     );
     let (client, _) = client(&clock, &fake.origin());
     let walked = bounded(walk(&client, &clock, TradeFeed::Full, limit(4), None)).await;
-    let kept: Vec<(TxHash, ConditionId, Option<String>)> = walked
+    let kept: Vec<(TxHash, ConditionId, Shares, Option<String>)> = walked
         .rows
         .iter()
-        .map(|row| (row.tx, row.condition, row.title.clone()))
+        .map(|row| (row.tx, row.condition, row.size.value, row.title.clone()))
         .collect();
+    let one = repeated.size.value;
     assert_eq!(
         kept,
         [
-            (tx(1), v1_condition(), None),
-            (tx(2), v1_condition(), None),
-            (tx(2), other_market.condition, None),
-            (tx(2), v1_condition(), Some("Another title".to_owned())),
-            (tx(3), v1_condition(), None),
+            (tx(1), v1_condition(), one, None),
+            (tx(2), v1_condition(), one, None),
+            (tx(2), other_market.condition, one, None),
+            (tx(2), v1_condition(), shares(7_000_000), None),
+            (tx(3), v1_condition(), one, None),
         ]
     );
-    assert_eq!(walked.merged, 1, "only the exact repeat is merged");
+    assert_eq!(walked.merged, 1, "the relabelled repeat is merged");
     fake.shutdown().await.unwrap();
 }
 

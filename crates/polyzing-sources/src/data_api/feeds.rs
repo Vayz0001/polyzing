@@ -12,9 +12,10 @@
 //!   rows of the pages read before a failure are kept, but a transaction at the oldest time read
 //!   may go on in the failed page, so its group is [`Fills::Partial`] and builds no leg.
 //! - **Duplicates.** Rows carry no id, and a feed moving under a keyset walk can serve a row on
-//!   two pages. Rows equal in every field count as many times as the page holding them most often
-//!   holds them, so a repeat across pages counts once while two identical fills on one page count
-//!   twice. Known limit: two identical fills split across a page boundary cannot be told from a
+//!   two pages, its labels (title, slug, outcome) possibly edited in between. A fill is what a
+//!   row trades: its transaction, wallet, token, side, condition, size, price and time. Rows of
+//!   one fill count as many times as the page holding them most often holds them, so a repeat
+//!   across pages counts once while two identical fills on one page count twice. Known limit: two identical fills split across a page boundary cannot be told from a
 //!   repeat, and count once; every such merge is counted in `data_api_rows_merged_total{feed}`
 //!   and [`Walk::merged`].
 //! - **Pacing.** Every page is taken from U29's page budget (the `/v2` and `/v2/trades`
@@ -36,8 +37,8 @@ use polyzing_core::clock::{Clock, Interval, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::ChainId;
 use polyzing_core::event::kinds::{EventKind, MarketLink, Role, TradeLeg};
-use polyzing_core::ids::{EventId, ProtocolVersion, TokenId, TxHash, Wallet};
-use polyzing_core::money::{FillError, Rounded, Shares, Side, notional_and_price};
+use polyzing_core::ids::{ConditionId, EventId, ProtocolVersion, TokenId, TxHash, Wallet};
+use polyzing_core::money::{FillError, Price, Rounded, Shares, Side, notional_and_price};
 use polyzing_core::seams::{ChainBlock, TradeFeed};
 use polyzing_core::severity::Scope;
 
@@ -371,42 +372,54 @@ impl Gaps {
     }
 }
 
-/// Rows kept so far by key, each distinct row with the most times one page held it.
-type Kept = HashMap<RowKey, Vec<(TradeRow, usize)>>;
+/// What tells one fill from another: everything a row trades, none of its labels (title, slug,
+/// outcome text and index), which the API may edit between the pages of a walk.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FillId {
+    key: RowKey,
+    condition: ConditionId,
+    size: Shares,
+    size_rounded: Rounded,
+    price: Price,
+    price_rounded: Rounded,
+    at: UtcMillis,
+}
 
-/// Appends the rows of one page to `rows`, each distinct row (equal in every field) as many
-/// times as this page or an earlier one held it at most; returns how many it dropped as repeats.
+impl FillId {
+    const fn of(row: &TradeRow) -> Self {
+        Self {
+            key: RowKey::of(row),
+            condition: row.condition,
+            size: row.size.value,
+            size_rounded: row.size.rounded,
+            price: row.price.value,
+            price_rounded: row.price.rounded,
+            at: row.at,
+        }
+    }
+}
+
+/// Each fill kept so far, with the most times one page held it.
+type Kept = HashMap<FillId, usize>;
+
+/// Appends the rows of one page to `rows`, each fill as many times as this page or an earlier
+/// one held it at most; returns how many it dropped as repeats.
 fn keep_once(kept: &mut Kept, rows: &mut Vec<TradeRow>, page: Vec<TradeRow>) -> usize {
     let mut on_page: Kept = HashMap::new();
     let mut merged = 0_usize;
     for row in page {
-        let key = RowKey::of(&row);
-        let seen = bump(on_page.entry(key).or_default(), &row);
-        let bucket = kept.entry(key).or_default();
-        match bucket.iter_mut().find(|(known, _)| *known == row) {
-            Some((_, most)) if *most >= seen => merged = merged.saturating_add(1),
-            Some((_, most)) => {
-                *most = seen;
-                rows.push(row);
-            }
-            None => {
-                bucket.push((row.clone(), seen));
-                rows.push(row);
-            }
+        let fill = FillId::of(&row);
+        let seen = on_page.entry(fill).or_default();
+        *seen = seen.saturating_add(1);
+        let most = kept.entry(fill).or_default();
+        if *most >= *seen {
+            merged = merged.saturating_add(1);
+        } else {
+            *most = *seen;
+            rows.push(row);
         }
     }
     merged
-}
-
-/// Counts one more `row` in `bucket`; returns its count.
-fn bump(bucket: &mut Vec<(TradeRow, usize)>, row: &TradeRow) -> usize {
-    if let Some((_, count)) = bucket.iter_mut().find(|(known, _)| known == row) {
-        *count = count.saturating_add(1);
-        *count
-    } else {
-        bucket.push((row.clone(), 1));
-        1
-    }
 }
 
 /// A feed's metric label.
