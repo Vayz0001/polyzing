@@ -1,0 +1,55 @@
+{#- The wallet page (U37): seeding status, coverage, the last audit and the positions the tracker
+    holds in memory, each Known or Unknown with its reason. Questions and outcomes come from Gamma
+    and are escaped by default; no filter turns that off. -#}
+{%- extends "base.html" -%}
+{%- block title %}Wallet {{ wallet }} · PolyZing{% endblock -%}
+{%- block content %}
+<h1>Wallet <code>{{ wallet }}</code></h1>
+{%- match view %}
+{%- when View::NotConfigured %}
+<p>No Polymarket source runs in this process, so no position is tracked.</p>
+{%- when View::Unavailable %}
+<p role="alert">The position tracker did not answer; try again in a moment.</p>
+{%- when View::Status with (status) %}
+<dl>
+  <dt>Seeding</dt><dd>{{ status.seeding }}</dd>
+  <dt>Chain filters cover from block</dt><dd>{% if let Some(block) = status.covered_from %}{{ block }}{% else %}not subscribed yet{% endif %}</dd>
+  <dt>Last hourly audit against <code>/v2/positions</code></dt><dd>{% if let Some(at) = status.last_audit %}{{ at }}{% else %}none yet{% endif %}</dd>
+</dl>
+<h2>Positions</h2>
+  {%- if status.positions.is_empty() %}
+<p>No positions yet.</p>
+  {%- else %}
+    {%- if status.unknown > 0 %}
+<p role="status">{{ status.unknown }} of {{ status.positions.len() }} positions are Unknown: trade alerts still fire for them, while open and close alerts wait until each is re-baselined.</p>
+    {%- else %}
+<p role="status">Every position is known.</p>
+    {%- endif %}
+<table class="positions">
+  <thead>
+    <tr><th scope="col">Market</th><th scope="col">Token</th><th scope="col">Shares</th><th scope="col">Cost basis</th><th scope="col">State</th></tr>
+  </thead>
+  <tbody>
+    {%- for row in status.positions %}
+    <tr>
+      <td>
+        {%- match row.market %}
+        {%- when MarketCell::Known with { question, outcome } %}
+        {{ question }}{% if let Some(outcome) = outcome %}<br><small>{{ outcome }}</small>{% endif %}
+        {%- when MarketCell::Combo with { condition } %}
+        combo <code title="{{ condition.full }}">{{ condition.short }}</code><br><small>not audited: <code>/v2/positions</code> does not list combos (v1)</small>
+        {%- when MarketCell::Unknown %}
+        <small>not looked up</small>
+        {%- endmatch %}
+      </td>
+      <td><code title="{{ row.token.full }}">{{ row.token.short }}</code></td>
+      <td>{{ row.size }}</td>
+      <td>{{ row.cost }}</td>
+      <td>{{ row.state }}{% if let Some(why) = row.why %}<br><small>{{ why }}</small>{% endif %}</td>
+    </tr>
+    {%- endfor %}
+  </tbody>
+</table>
+  {%- endif %}
+{%- endmatch %}
+{%- endblock %}

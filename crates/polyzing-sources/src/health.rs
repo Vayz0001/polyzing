@@ -1,4 +1,878 @@
 //! Health per source part for `/readyz` and the health page, and the `system.feed_stale`,
 //! `feed_degraded`, `feed_recovered` and `clock_skew` events, one per transition (A §3.9).
 //!
-//! Stub: U37 (milestone 2).
+//! [`Monitor`] keeps the state of every [`SourcePart`]: `Off` when `POLYZING_SOURCES` switched
+//! it off, `Idle` while no compiled rule needs it (A §3.12), and otherwise what its source reports
+//! as a [`Reading`]: [`chain_readings`] from the chain task's health and counters,
+//! [`ReconcileWatch`] from the reconciler's, and readings the wiring reports for the parts that
+//! publish none of their own (the CLOB sockets, the catalogue, the resolutions poller). A needed
+//! part nothing reports on stays `Starting`, so `/readyz` never passes on a part no one watches.
+//!
+//! **Events.** States fall in three classes: fine (off, idle, starting, healthy), degraded, and
+//! stale (stale, down). A check raises one `system.feed_stale` (warn) for the parts that became
+//! stale, one `system.feed_degraded` (warn) for those that became degraded, and one recovery for
+//! those that left either class for fine. The frozen `SystemKind` has no `feed_recovered`, so a
+//! recovery is an `info` event of the kind it recovers from, with `status: recovered`; the
+//! built-in system rule alerts only from `warn`, so it is a stored event, not an alert. Parts that
+//! change class at the same check share their event: a chain outage that stops every chain part
+//! is one `feed_stale`, as A §3.9 raises one. A part that stays in its class raises nothing more.
+//! Events go to every active tenant as its own system event.
+//!
+//! **Clock skew** is measured only on a fresh head (A §3.9): a head newer than the last one seen,
+//! read within [`READ_WITHIN`] of its receipt, and received within [`HEADS_EVERY`] of the head
+//! before it (heads were flowing). Receipt time minus header time beyond [`SKEW_LIMIT`] raises
+//! `system.clock_skew` once fresh heads have shown it for [`SKEW_CONFIRM`] of receipt time, during
+//! which header times advanced no more than receipt times plus [`HEADER_SLACK`]: a provider
+//! catching up after a stall delivers old headers faster than blocks are made, so its lag shrinks
+//! and the run starts again, while a skewed clock shows the same offset on every head. Fresh heads
+//! within the limit for as long raise its recovery. A hot provider that stalls for 30 s and then
+//! delivers its backlog never raises it.
+//!
+//! [`Catalogue`] is the [`MarketSearch`] web part here, beside the other parts the sources
+//! component provides, because the sources module tree is frozen (U2C) and this is U37's module.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
+use polyzing_core::event::fact::FactKey;
+use polyzing_core::event::kinds::{EventKind, SystemEvent, SystemKind};
+use polyzing_core::ids::{EventId, TenantId};
+use polyzing_core::rules::interest::{SourceInterest, SourcePart as Needed};
+use polyzing_core::seams::{
+    ChainBlock, EngineStopped, FactSink, FactsItem, HealthView, MarketHit, MarketQuery,
+    MarketSearch, MarketSearchError, MarketSlug, Measurement, PartHealth, PartState, SourceHealth,
+    SourcePart, StopSignal,
+};
+use polyzing_core::severity::{Scope, Severity};
+use polyzing_store::error::StoreError;
+use polyzing_store::tenancy::{TenantStatus, TenantStore};
+use serde_json::{Map, Value};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::warn;
+
+use crate::chain::finality::FinalityState;
+use crate::chain::pipeline::ChainStats;
+use crate::chain::provider::ProviderRole;
+use crate::chain::{ChainHealth, ProviderState};
+use crate::data_api::reconcile::ReconcileStats;
+use crate::gamma::catalogue::Catalogue;
+use crate::positions::tracker::{CHAIN_DOWN_AFTER, chain_down};
+
+/// How often the monitor checks every part.
+pub const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// A chain part whose newest head arrived longer ago than this is stale: the hot provider is
+/// stale after 10 s (A §3.9).
+pub const HEADS_STALE_AFTER: Duration = CHAIN_DOWN_AFTER;
+
+/// S1 silent this long while heads arrive makes trades Degraded: the chain task has resubscribed
+/// it after 5 s, and until it delivers again only the 10 s sweeps find its trades, late.
+pub const TRADES_SILENT_AFTER: Duration = Duration::from_secs(30);
+
+/// A followed wallet's S2/S3 block group open longer than this is Degraded.
+pub const GROUP_OPEN_AFTER: Duration = Duration::from_secs(10);
+
+/// No reconciler turn for longer than this is Degraded: Data API lag over 60 s (A §3.9).
+pub const RECONCILE_LATE_AFTER: Duration = Duration::from_secs(60);
+
+/// Reconciler turns in a row whose reads failed before it is Degraded (A §3.9).
+pub const RECONCILE_FAILURES: u32 = 5;
+
+/// Receipt time minus header time beyond this is clock skew (A §3.9).
+pub const SKEW_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long, in receipt time, fresh heads must show a skew (or its end) before it is raised (or
+/// cleared).
+pub const SKEW_CONFIRM: Duration = Duration::from_secs(20);
+
+/// A head is measured only when the monitor reads it this soon after its receipt.
+pub const READ_WITHIN: Duration = Duration::from_secs(2);
+
+/// A head is measured only when the head before it was received this shortly before: heads
+/// arrive within 5 s while the provider is healthy (A §3.9).
+pub const HEADS_EVERY: Duration = Duration::from_secs(5);
+
+/// How much further header time may advance than receipt time over a run of fresh heads: header
+/// times have whole-second resolution and delivery delays vary.
+pub const HEADER_SLACK: Duration = Duration::from_secs(2);
+
+/// The most raised events kept while the store cannot list the tenants to raise them for.
+const MAX_OWED: usize = 64;
+
+/// `finality_lag_blocks`: blocks between the head and the chain cursor (on `chain_heads`).
+pub const FINALITY_LAG_BLOCKS: &str = "finality_lag_blocks";
+/// `sweep_found_unseen_total`: sweeps that found logs the live subscriptions missed.
+pub const SWEEP_FOUND_UNSEEN_TOTAL: &str = "sweep_found_unseen_total";
+/// `engine_backpressure`: 1 while the chain task waits on a full facts lane.
+pub const ENGINE_BACKPRESSURE: &str = "engine_backpressure";
+/// `cu_days_left`: the fewest whole days a provider's compute-unit quota is projected to last.
+pub const CU_DAYS_LEFT: &str = "cu_days_left";
+/// `trades_moved_off`: 1 while the CU governor keeps S1 off the standby (on `chain_trades`).
+pub const TRADES_MOVED_OFF: &str = "trades_moved_off";
+/// `trades_silent_seconds`: seconds since S1 last delivered a log.
+pub const TRADES_SILENT_SECONDS: &str = "trades_silent_seconds";
+/// `oldest_open_group_seconds`: age of the oldest open S2/S3 block group.
+pub const OLDEST_OPEN_GROUP_SECONDS: &str = "oldest_open_group_seconds";
+/// `stalled_wallets`: wallets marked `Unknown(finality_stalled)` in this stall.
+pub const STALLED_WALLETS: &str = "stalled_wallets";
+/// `reconcile_failed_reads_total`.
+pub const RECONCILE_FAILED_READS_TOTAL: &str = "reconcile_failed_reads_total";
+/// `reconcile_api_only_total`.
+pub const RECONCILE_API_ONLY_TOTAL: &str = "reconcile_api_only_total";
+/// `reconcile_chain_only_total`.
+pub const RECONCILE_CHAIN_ONLY_TOTAL: &str = "reconcile_chain_only_total";
+/// `reconcile_mismatch_total`.
+pub const RECONCILE_MISMATCH_TOTAL: &str = "reconcile_mismatch_total";
+
+/// The state a needed part's source can report; `Off` and `Idle` come from configuration and
+/// demand, never from a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Condition {
+    /// Connecting, seeding or backfilling.
+    Starting,
+    /// Fresh.
+    Healthy,
+    /// Serving, but behind or on a fallback.
+    Degraded,
+    /// Its data stopped arriving.
+    Stale,
+    /// Failing to connect.
+    Down,
+}
+
+impl Condition {
+    const fn state(self) -> PartState {
+        match self {
+            Self::Starting => PartState::Starting,
+            Self::Healthy => PartState::Healthy,
+            Self::Degraded => PartState::Degraded,
+            Self::Stale => PartState::Stale,
+            Self::Down => PartState::Down,
+        }
+    }
+}
+
+/// What a needed part's source says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    /// Its condition.
+    pub condition: Condition,
+    /// How far behind its newest data is, when it has a notion of lag.
+    pub lag: Option<Duration>,
+    /// Why it is not healthy, or what it is doing; never a secret or a followed wallet.
+    pub note: Option<String>,
+    /// Its numbers for the health page.
+    pub measurements: Vec<Measurement>,
+}
+
+impl From<Condition> for Reading {
+    fn from(condition: Condition) -> Self {
+        Self {
+            condition,
+            lag: None,
+            note: None,
+            measurements: Vec::new(),
+        }
+    }
+}
+
+impl Reading {
+    /// `condition` because of `note`, with nothing measured.
+    fn because(condition: Condition, note: &str) -> Self {
+        Self {
+            note: Some(note.to_owned()),
+            ..Self::from(condition)
+        }
+    }
+
+    fn noted(mut self, condition: Condition, note: String) -> Self {
+        self.condition = condition;
+        self.note = Some(note);
+        self
+    }
+}
+
+fn measure(name: &'static str, value: u64) -> Measurement {
+    Measurement { name, value }
+}
+
+fn flag(set: bool) -> u64 {
+    u64::from(set)
+}
+
+fn count(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// The parts the rules' interest needs (A §3.12). Every chain part needs heads; the reconciler and
+/// the failover serve S1 and the followed wallets.
+#[must_use]
+pub fn needed(interest: &SourceInterest) -> BTreeSet<SourcePart> {
+    let mut parts = BTreeSet::new();
+    for need in &interest.parts {
+        let more: &[SourcePart] = match need {
+            Needed::TakerTrades => &[
+                SourcePart::ChainHeads,
+                SourcePart::ChainTrades,
+                SourcePart::Reconciler,
+                SourcePart::Failover,
+            ],
+            Needed::WalletActivity => &[
+                SourcePart::ChainHeads,
+                SourcePart::ChainWalletFills,
+                SourcePart::ChainWalletTransfers,
+                SourcePart::Positions,
+                SourcePart::Reconciler,
+                SourcePart::Failover,
+            ],
+            Needed::Resolutions => &[
+                SourcePart::ChainHeads,
+                SourcePart::ChainResolutions,
+                SourcePart::Resolutions,
+            ],
+            Needed::BookShards => &[SourcePart::ClobBooks],
+            Needed::Lifecycle => &[SourcePart::ClobLifecycle],
+            Needed::Catalogue => &[SourcePart::GammaCatalogue],
+        };
+        parts.extend(more.iter().copied());
+    }
+    parts
+}
+
+/// The chain feed: whether heads arrive, on receipt time (A §3.9).
+fn feed(health: &ChainHealth, now: UtcMillis) -> Reading {
+    let lag = health
+        .head_received_at
+        .map(|at| now.saturating_duration_since(at));
+    let all_down = !health.providers.is_empty()
+        && health
+            .providers
+            .iter()
+            .all(|provider| provider.state == ProviderState::Down);
+    let reading = Reading {
+        lag,
+        ..Reading::from(Condition::Healthy)
+    };
+    match lag {
+        Some(lag) if lag <= HEADS_STALE_AFTER => reading,
+        _ if all_down => reading.noted(
+            Condition::Down,
+            "every chain provider is failing to connect".to_owned(),
+        ),
+        None => reading.noted(Condition::Starting, "no head yet".to_owned()),
+        Some(lag) => reading.noted(
+            Condition::Stale,
+            format!("no new head for {} s", lag.as_secs()),
+        ),
+    }
+}
+
+/// The chain parts' readings at `now`, from the chain task's health and counters: heads, the
+/// four log subscriptions, positions, and the failover standing by.
+#[must_use]
+pub fn chain_readings(
+    health: &ChainHealth,
+    stats: &ChainStats,
+    now: UtcMillis,
+) -> BTreeMap<SourcePart, Reading> {
+    let feed = feed(health, now);
+    let flowing = feed.condition == Condition::Healthy;
+    let mut readings = BTreeMap::new();
+
+    let mut heads = feed.clone();
+    if let Some(lag) = stats.finality_lag_blocks {
+        heads.measurements.push(measure(FINALITY_LAG_BLOCKS, lag));
+    }
+    heads.measurements.extend([
+        measure(SWEEP_FOUND_UNSEEN_TOTAL, health.sweep_found_unseen_total),
+        measure(ENGINE_BACKPRESSURE, flag(health.engine_backpressure)),
+    ]);
+    if let Some(days) = health
+        .providers
+        .iter()
+        .filter_map(|provider| provider.cu_days_left)
+        .min()
+    {
+        heads
+            .measurements
+            .push(measure(CU_DAYS_LEFT, u64::from(days)));
+    }
+    let lag_blocks = stats.finality_lag_blocks.unwrap_or_default();
+    let standby = health
+        .providers
+        .iter()
+        .find(|provider| provider.carrying && provider.role == ProviderRole::Standby);
+    if flowing {
+        heads = match (stats.finality, standby) {
+            (FinalityState::OtherProvider, _) => heads.noted(
+                Condition::Stale,
+                format!(
+                    "finality is {lag_blocks} blocks behind: sweeps moved to the other provider"
+                ),
+            ),
+            (FinalityState::Degraded, _) => heads.noted(
+                Condition::Degraded,
+                format!("finality is {lag_blocks} blocks behind"),
+            ),
+            (FinalityState::Healthy, Some(standby)) => heads.noted(
+                Condition::Degraded,
+                format!("the standby {} carries the subscriptions", standby.name),
+            ),
+            (FinalityState::Healthy, None) => heads,
+        };
+    }
+    readings.insert(SourcePart::ChainHeads, heads);
+
+    let mut trades = feed.clone();
+    let moved_off = health
+        .providers
+        .iter()
+        .find(|provider| provider.trades_moved_off);
+    trades
+        .measurements
+        .push(measure(TRADES_MOVED_OFF, flag(moved_off.is_some())));
+    let silent = health
+        .last_trade_log_at
+        .map(|at| now.saturating_duration_since(at));
+    if let Some(silent) = silent {
+        trades
+            .measurements
+            .push(measure(TRADES_SILENT_SECONDS, silent.as_secs()));
+    }
+    if flowing {
+        if let Some(provider) = moved_off {
+            let days = provider.cu_days_left.map_or_else(
+                || "an unknown number of".to_owned(),
+                |days| days.to_string(),
+            );
+            trades = trades.noted(
+                Condition::Degraded,
+                format!(
+                    "the CU governor moved S1 off {}: its quota lasts {days} days, so trades come at the Data API cadence",
+                    provider.name
+                ),
+            );
+        } else if let Some(silent) = silent.filter(|silent| *silent > TRADES_SILENT_AFTER) {
+            trades = trades.noted(
+                Condition::Degraded,
+                format!(
+                    "no trade log for {} s while heads arrive: sweeps deliver trades late",
+                    silent.as_secs()
+                ),
+            );
+        }
+    }
+    readings.insert(SourcePart::ChainTrades, trades);
+
+    let mut wallets = feed.clone();
+    if let Some(open) = health.oldest_open_group {
+        wallets
+            .measurements
+            .push(measure(OLDEST_OPEN_GROUP_SECONDS, open.as_secs()));
+        if flowing && open > GROUP_OPEN_AFTER {
+            wallets = wallets.noted(
+                Condition::Degraded,
+                format!(
+                    "a block's wallet logs have been open for {} s",
+                    open.as_secs()
+                ),
+            );
+        }
+    }
+    readings.insert(SourcePart::ChainWalletFills, wallets.clone());
+    readings.insert(SourcePart::ChainWalletTransfers, wallets);
+    readings.insert(SourcePart::ChainResolutions, feed);
+
+    let down = chain_down(health, now);
+    let mut positions = Reading::from(Condition::Healthy);
+    positions
+        .measurements
+        .push(measure(STALLED_WALLETS, count(stats.stalled_wallets)));
+    if down {
+        positions = positions.noted(
+            Condition::Degraded,
+            "positions show Unknown(chain_down) while every chain provider is stale".to_owned(),
+        );
+    } else if stats.stalled_wallets > 0 {
+        positions = positions.noted(
+            Condition::Degraded,
+            format!(
+                "{} wallets are Unknown(finality_stalled) until re-baselined",
+                stats.stalled_wallets
+            ),
+        );
+    }
+    readings.insert(SourcePart::Positions, positions);
+
+    let failover = if down {
+        Reading::because(
+            Condition::Degraded,
+            "every chain provider is stale: the Data API failover carries trades, provisionally",
+        )
+    } else {
+        Reading::because(
+            Condition::Healthy,
+            "standing by while a chain provider is fresh",
+        )
+    };
+    readings.insert(SourcePart::Failover, failover);
+    readings
+}
+
+/// The reconciler's reading, from its counters (A §3.8, §3.9). It remembers the previous
+/// counters to tell turns whose reads failed.
+#[derive(Clone, Debug, Default)]
+pub struct ReconcileWatch {
+    last: Option<ReconcileStats>,
+    failing: u32,
+}
+
+impl ReconcileWatch {
+    /// The reconciler's reading at `now` from `stats`.
+    pub fn read(&mut self, stats: &ReconcileStats, now: UtcMillis) -> Reading {
+        if let Some(last) = self.last.filter(|last| last.checked_at != stats.checked_at) {
+            if stats.failed_reads > last.failed_reads {
+                self.failing = self.failing.saturating_add(1);
+            } else if stats.reads > last.reads {
+                self.failing = 0;
+            }
+        }
+        self.last = Some(*stats);
+        let Some(checked_at) = stats.checked_at else {
+            return Reading::from(Condition::Starting);
+        };
+        let lag = now.saturating_duration_since(checked_at);
+        let reading = Reading {
+            lag: Some(lag),
+            measurements: vec![
+                measure(RECONCILE_FAILED_READS_TOTAL, stats.failed_reads),
+                measure(RECONCILE_API_ONLY_TOTAL, stats.api_only),
+                measure(RECONCILE_CHAIN_ONLY_TOTAL, stats.chain_only),
+                measure(RECONCILE_MISMATCH_TOTAL, stats.mismatched),
+            ],
+            ..Reading::from(Condition::Healthy)
+        };
+        if lag > RECONCILE_LATE_AFTER {
+            reading.noted(
+                Condition::Degraded,
+                format!("no reconcile turn for {} s", lag.as_secs()),
+            )
+        } else if self.failing >= RECONCILE_FAILURES {
+            reading.noted(
+                Condition::Degraded,
+                format!(
+                    "the Data API reads of the last {} turns failed",
+                    self.failing
+                ),
+            )
+        } else {
+            reading
+        }
+    }
+}
+
+/// A state's class: a move between classes is a transition that raises an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Fine,
+    Degraded,
+    Stale,
+}
+
+const fn class(state: PartState) -> Class {
+    match state {
+        PartState::Off | PartState::Idle | PartState::Starting | PartState::Healthy => Class::Fine,
+        PartState::Degraded => Class::Degraded,
+        PartState::Stale | PartState::Down => Class::Stale,
+    }
+}
+
+/// The parts that moved to one class at one check, with their notes.
+#[derive(Default)]
+struct Moved(Vec<(SourcePart, Option<String>)>);
+
+impl Moved {
+    fn event(&self, kind: SystemKind, severity: Severity, status: &str) -> Option<SystemEvent> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = self.0.iter().map(|(part, _)| part.as_str()).collect();
+        let notes: Map<String, Value> = self
+            .0
+            .iter()
+            .filter_map(|(part, note)| Some((part.as_str().to_owned(), Value::from(note.clone()?))))
+            .collect();
+        let mut details = Map::new();
+        details.insert("status".to_owned(), Value::from(status));
+        details.insert("source_parts".to_owned(), Value::from(names.clone()));
+        if !notes.is_empty() {
+            details.insert("notes".to_owned(), Value::Object(notes));
+        }
+        Some(SystemEvent {
+            kind,
+            severity,
+            title: format!("Polymarket sources {status}: {}", names.join(", ")),
+            details,
+        })
+    }
+}
+
+/// A head as the skew check last saw it.
+#[derive(Clone, Copy, Debug)]
+struct SeenHead {
+    block: ChainBlock,
+    received: UtcMillis,
+}
+
+/// The clock skew check (A §3.9).
+#[derive(Clone, Debug, Default)]
+struct Skew {
+    last: Option<SeenHead>,
+    skewed: bool,
+    /// The first of the fresh heads in a row that disagree with `skewed`.
+    run: Option<SeenHead>,
+}
+
+impl Skew {
+    /// Measures `head`, received at `received` and read at `now`, when it is fresh; returns the
+    /// event of a transition.
+    fn observe(
+        &mut self,
+        now: UtcMillis,
+        head: ChainBlock,
+        received: UtcMillis,
+    ) -> Option<SystemEvent> {
+        if self
+            .last
+            .is_some_and(|last| head.number <= last.block.number)
+        {
+            return None;
+        }
+        let seen = SeenHead {
+            block: head,
+            received,
+        };
+        let previous = self.last.replace(seen)?;
+        let fresh = now.saturating_duration_since(received) <= READ_WITHIN
+            && received >= previous.received
+            && received.saturating_duration_since(previous.received) <= HEADS_EVERY;
+        if !fresh {
+            return None;
+        }
+        let skew_ms = received.as_millis().saturating_sub(head.time.as_millis());
+        let skewed = u128::from(skew_ms.unsigned_abs()) > SKEW_LIMIT.as_millis();
+        if skewed == self.skewed {
+            self.run = None;
+            return None;
+        }
+        let start = *self.run.get_or_insert(seen);
+        let receipts = received.saturating_duration_since(start.received);
+        let headers = head.time.saturating_duration_since(start.block.time);
+        if headers > receipts.saturating_add(HEADER_SLACK) {
+            // Catching up a backlog: its lag is shrinking, so it says nothing about the clock.
+            self.run = Some(seen);
+            return None;
+        }
+        if receipts < SKEW_CONFIRM {
+            return None;
+        }
+        self.run = None;
+        self.skewed = skewed;
+        let mut details = Map::new();
+        details.insert("skew_ms".to_owned(), Value::from(skew_ms));
+        details.insert("block".to_owned(), Value::from(head.number.get()));
+        let (severity, status, title) = if skewed {
+            let seconds = skew_ms.unsigned_abs() / 1000;
+            (
+                Severity::Warn,
+                "skewed",
+                format!("The host clock is {seconds} s off the chain head"),
+            )
+        } else {
+            (
+                Severity::Info,
+                "recovered",
+                "The host clock is back within 5 s of the chain head".to_owned(),
+            )
+        };
+        details.insert("status".to_owned(), Value::from(status));
+        Some(SystemEvent {
+            kind: SystemKind::ClockSkew,
+            severity,
+            title,
+            details,
+        })
+    }
+}
+
+/// The health of every source part, with the events of its transitions.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    parts: Vec<PartHealth>,
+    skew: Skew,
+}
+
+impl Monitor {
+    /// Every part idle since `now`.
+    #[must_use]
+    pub fn new(now: UtcMillis) -> Self {
+        Self {
+            parts: SourcePart::ALL
+                .iter()
+                .map(|part| PartHealth {
+                    part: *part,
+                    state: PartState::Idle,
+                    since: now,
+                    lag: None,
+                    last_error: None,
+                    measurements: Vec::new(),
+                })
+                .collect(),
+            skew: Skew::default(),
+        }
+    }
+
+    /// Takes every part's state at `now`: `Off` when in `off`, `Idle` unless in `needed`, else
+    /// its reading in `readings`, or `Starting` when nothing reports on it. Returns the events
+    /// of the transitions, at most one per kind and status.
+    pub fn check(
+        &mut self,
+        now: UtcMillis,
+        needed: &BTreeSet<SourcePart>,
+        off: &BTreeSet<SourcePart>,
+        readings: &BTreeMap<SourcePart, Reading>,
+    ) -> Vec<SystemEvent> {
+        let mut stale = Moved::default();
+        let mut degraded = Moved::default();
+        let mut stale_over = Moved::default();
+        let mut degraded_over = Moved::default();
+        for health in &mut self.parts {
+            let (state, reading) = if off.contains(&health.part) {
+                (PartState::Off, None)
+            } else if !needed.contains(&health.part) {
+                (PartState::Idle, None)
+            } else {
+                let reading = readings.get(&health.part).cloned().unwrap_or_else(|| {
+                    Reading::because(Condition::Starting, "no health reported yet")
+                });
+                (reading.condition.state(), Some(reading))
+            };
+            let (before, after) = (class(health.state), class(state));
+            if state != health.state {
+                health.since = now;
+            }
+            health.state = state;
+            // An off or idle part shows nothing beyond its state.
+            health.lag = reading.as_ref().and_then(|reading| reading.lag);
+            health.last_error = reading.as_ref().and_then(|reading| reading.note.clone());
+            health.measurements = reading
+                .map(|reading| reading.measurements)
+                .unwrap_or_default();
+            let entry = (health.part, health.last_error.clone());
+            match (before, after) {
+                (from, to) if from == to => {}
+                (_, Class::Stale) => stale.0.push(entry),
+                (_, Class::Degraded) => degraded.0.push(entry),
+                (Class::Stale, Class::Fine) => stale_over.0.push(entry),
+                (Class::Degraded | Class::Fine, Class::Fine) => degraded_over.0.push(entry),
+            }
+        }
+        [
+            stale.event(SystemKind::FeedStale, Severity::Warn, "stale"),
+            degraded.event(SystemKind::FeedDegraded, Severity::Warn, "degraded"),
+            stale_over.event(SystemKind::FeedStale, Severity::Info, "recovered"),
+            degraded_over.event(SystemKind::FeedDegraded, Severity::Info, "recovered"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Measures the clock skew on the chain's newest head when it is fresh (A §3.9); returns
+    /// `system.clock_skew` or its recovery on a transition.
+    pub fn head(&mut self, now: UtcMillis, chain: &ChainHealth) -> Option<SystemEvent> {
+        let head = chain.head?;
+        let received = chain.head_received_at?;
+        self.skew.observe(now, head, received)
+    }
+
+    /// Every part's health, in [`SourcePart::ALL`] order.
+    #[must_use]
+    pub fn health(&self) -> SourceHealth {
+        SourceHealth::Running(self.parts.clone())
+    }
+}
+
+/// The health the monitor last published: the `health` web part.
+#[derive(Clone, Debug)]
+pub struct HealthBoard(watch::Receiver<SourceHealth>);
+
+impl HealthView for HealthBoard {
+    fn source_health(&self) -> SourceHealth {
+        self.0.borrow().clone()
+    }
+}
+
+/// The chain task's watches (`ChainTask::health` and `ChainTask::stats`).
+#[derive(Clone, Debug)]
+pub struct ChainWatches {
+    /// Its health.
+    pub health: watch::Receiver<ChainHealth>,
+    /// Its counters.
+    pub stats: watch::Receiver<ChainStats>,
+}
+
+/// What the health monitor reads, and where it raises its events.
+pub struct HealthDeps<S> {
+    /// The clock.
+    pub clock: Arc<dyn Clock>,
+    /// The tenants to raise events for: every active one.
+    pub store: Arc<S>,
+    /// The facts lane.
+    pub facts: Arc<dyn FactSink>,
+    /// What the rules need (A §3.12).
+    pub interest: watch::Receiver<Arc<SourceInterest>>,
+    /// The parts `POLYZING_SOURCES` switched off.
+    pub off: BTreeSet<SourcePart>,
+    /// The chain task, when one runs.
+    pub chain: Option<ChainWatches>,
+    /// The reconciler's counters (`Reconciler::stats`), when one runs.
+    pub reconciler: Option<watch::Receiver<ReconcileStats>>,
+    /// Readings the wiring reports for parts with no watch of their own; a reading here for a
+    /// part the chain or the reconciler reports is replaced by theirs.
+    pub reports: watch::Receiver<BTreeMap<SourcePart, Reading>>,
+}
+
+/// The running health monitor.
+#[derive(Debug)]
+pub struct HealthTask {
+    /// Its board, the `health` web part.
+    pub board: HealthBoard,
+    /// The task, which ends on stop or when the engine stops.
+    pub task: JoinHandle<()>,
+}
+
+/// Starts the health monitor: it checks every [`CHECK_EVERY`] and raises its events as every
+/// active tenant's system events.
+pub fn spawn<S: TenantStore + 'static>(deps: HealthDeps<S>, stop: StopSignal) -> HealthTask {
+    let monitor = Monitor::new(deps.clock.now());
+    let (board, receiver) = watch::channel(monitor.health());
+    HealthTask {
+        board: HealthBoard(receiver),
+        task: tokio::spawn(run(deps, monitor, board, stop)),
+    }
+}
+
+async fn run<S: TenantStore>(
+    deps: HealthDeps<S>,
+    mut monitor: Monitor,
+    board: watch::Sender<SourceHealth>,
+    stop: StopSignal,
+) {
+    let mut interval = deps.clock.interval(CHECK_EVERY);
+    let mut reconcile = ReconcileWatch::default();
+    let mut owed: Vec<SystemEvent> = Vec::new();
+    loop {
+        let now = tokio::select! {
+            () = stop.stopped() => return,
+            now = interval.tick() => now,
+        };
+        let mut readings = deps.reports.borrow().clone();
+        let mut skew = None;
+        if let Some(chain) = &deps.chain {
+            let health = chain.health.borrow().clone();
+            let stats = chain.stats.borrow().clone();
+            readings.extend(chain_readings(&health, &stats, now));
+            skew = monitor.head(now, &health);
+        }
+        if let Some(stats) = &deps.reconciler {
+            let stats = *stats.borrow();
+            readings.insert(SourcePart::Reconciler, reconcile.read(&stats, now));
+        }
+        let needed = needed(&deps.interest.borrow());
+        owed.extend(monitor.check(now, &needed, &deps.off, &readings));
+        owed.extend(skew);
+        board.send_replace(monitor.health());
+        if owed.is_empty() {
+            continue;
+        }
+        match raise(&deps, now, &owed).await {
+            Ok(()) => owed.clear(),
+            Err(Unraised::Stopped) => return,
+            Err(Unraised::Store(error)) => {
+                warn!(%error, owed = owed.len(), "health: the tenants could not be read; raising later");
+                let excess = owed.len().saturating_sub(MAX_OWED);
+                owed.drain(..excess);
+            }
+        }
+    }
+}
+
+enum Unraised {
+    Stopped,
+    Store(StoreError),
+}
+
+/// Sends each of `events` to every active tenant.
+async fn raise<S: TenantStore>(
+    deps: &HealthDeps<S>,
+    now: UtcMillis,
+    events: &[SystemEvent],
+) -> Result<(), Unraised> {
+    let tenants = deps.store.tenants().await.map_err(Unraised::Store)?;
+    let active = tenants
+        .iter()
+        .filter(|tenant| tenant.status == TenantStatus::Active);
+    for tenant in active {
+        for event in events {
+            let envelope = system_envelope(tenant.id, now, event.clone());
+            deps.facts
+                .send(FactsItem::Fact(Box::new(envelope)))
+                .await
+                .map_err(|EngineStopped| Unraised::Stopped)?;
+        }
+    }
+    Ok(())
+}
+
+/// `event` as `tenant`'s system event at `now`.
+#[must_use]
+pub fn system_envelope(tenant: TenantId, now: UtcMillis, event: SystemEvent) -> Envelope {
+    let id = EventId::new(now);
+    Envelope {
+        schema: SchemaVersion::V1,
+        id,
+        fact_key: FactKey::event(id),
+        revision: 0,
+        scope: Scope::Tenant(tenant),
+        source: SourceRef::System,
+        occurred_at: now,
+        observed_at: now,
+        finality: Finality::NotApplicable,
+        delayed: false,
+        kind: EventKind::System(event),
+    }
+}
+
+impl MarketSearch for Catalogue {
+    fn search<'a>(
+        &'a self,
+        query: &'a MarketQuery,
+        limit: NonZeroU32,
+    ) -> BoxFuture<'a, Result<Vec<MarketHit>, MarketSearchError>> {
+        Box::pin(Self::search(self, query, limit))
+    }
+
+    fn by_slug<'a>(
+        &'a self,
+        slug: &'a MarketSlug,
+    ) -> BoxFuture<'a, Result<Option<MarketHit>, MarketSearchError>> {
+        Box::pin(Self::by_slug(self, slug))
+    }
+}
