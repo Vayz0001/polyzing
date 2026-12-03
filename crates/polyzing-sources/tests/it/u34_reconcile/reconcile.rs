@@ -2725,3 +2725,95 @@ async fn a_role_mismatch_asked_from_kept_rows_compares_no_sizes_after_an_unfollo
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_found_row_holds_both_marks_until_every_leg_its_receipt_found_lands() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    let took = Spec::fill(9_301, followed, None, 7, 1_000_000);
+    let made = Spec::fill(9_301, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(vec![took.clone()], true).await;
+    lock(&h.mined).get_mut(&n).unwrap().push(made.clone());
+    h.until_final(&took.leg()).await;
+    let row = row_of(&made, n, 1_000_000);
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    // The engine lags: the maker leg the receipt brings in is not in seen_facts yet.
+    *lock(&h.lane.lagging) = true;
+    h.feeds.taker(&row_of(&took, n, 1_000_000));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("its receipt shows both roles", 10, |h| h.stats().found == 1)
+        .await;
+    for _ in 0..3 {
+        h.block(Vec::new(), true).await;
+        h.turn().await;
+    }
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&maker, feed, row.at).1,
+            None,
+            "{feed:?} passed the row before its maker leg landed: {:?}",
+            h.lane.took()
+        );
+    }
+    // The engine catches up: the maker leg it took lands.
+    *lock(&h.lane.lagging) = false;
+    let leg = lock(&h.lane.book)
+        .legs
+        .iter()
+        .find(|leg| leg.fact_key == maker && matches!(leg.source, SourceRef::Chain { .. }))
+        .cloned()
+        .unwrap();
+    h.lane.send(FactsItem::Fact(Box::new(leg))).await.unwrap();
+    h.block(Vec::new(), true).await;
+    h.turns(2).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert!(
+            h.lane.order(&maker, feed, row.at).1.is_some(),
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    assert!(h.lane.retractions(&maker).is_empty(), "{:?}", h.lane.took());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_whose_leg_never_lands_lets_its_marks_go_once_found_wait_ends() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    let took = Spec::fill(9_401, followed, None, 7, 1_000_000);
+    let made = Spec::fill(9_401, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(vec![took.clone()], true).await;
+    lock(&h.mined).get_mut(&n).unwrap().push(made.clone());
+    h.until_final(&took.leg()).await;
+    let row = row_of(&made, n, 1_000_000);
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    *lock(&h.lane.lagging) = true;
+    h.feeds.taker(&row_of(&took, n, 1_000_000));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("its receipt shows both roles", 10, |h| h.stats().found == 1)
+        .await;
+    let found_at = h.now();
+    while h.now().saturating_duration_since(found_at) < reconcile::FOUND_WAIT + TURN {
+        h.block(Vec::new(), true).await;
+        h.turn().await;
+    }
+    h.turns(2).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert!(
+            h.lane.order(&maker, feed, row.at).1.is_some(),
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    assert!(h.lane.retractions(&maker).is_empty(), "{:?}", h.lane.took());
+    h.stop().await;
+}

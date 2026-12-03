@@ -264,6 +264,9 @@ struct Held {
     /// The roles its found receipt showed at its key: a provisional leg in one of them is real,
     /// even while its chain leg is not in `seen_facts` yet.
     shown: Vec<Role>,
+    /// The roles of the covered legs a rule wants that its found receipt showed: it waits for
+    /// every one of them, not just the first to land.
+    owed: Vec<Role>,
 }
 
 impl Held {
@@ -289,6 +292,7 @@ impl Held {
             asked: None,
             taker_leg: false,
             shown: Vec::new(),
+            owed: Vec::new(),
         }
     }
 
@@ -876,6 +880,10 @@ where
                 .into_iter()
                 .filter(|role| shows(&answer, group, *role))
                 .collect();
+            let owed: Vec<Role> = [Role::Taker, Role::Maker]
+                .into_iter()
+                .filter(|role| rows.accepts(group, *role) && brings(&answer, group, *role))
+                .collect();
             match self.answered(rows, group, &seen, answer, now).await? {
                 Some(Verdict::Done) => {
                     if sizes(rows, group, &seen) {
@@ -897,6 +905,11 @@ where
                         for role in shown {
                             if !held.shown.contains(&role) {
                                 held.shown.push(role);
+                            }
+                        }
+                        for role in owed {
+                            if !held.owed.contains(&role) {
+                                held.owed.push(role);
                             }
                         }
                     }
@@ -983,6 +996,7 @@ where
             held.asked = before.asked;
             held.taker_leg |= before.taker_leg;
             held.shown.clone_from(&before.shown);
+            held.owed.clone_from(&before.owed);
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
                 held.queued = before.queued;
@@ -1027,6 +1041,19 @@ where
         // Retracted once the receipt answers (`answered`), which sends the chain leg again.
         if self.mismatch(group, seen).is_some() {
             return Ok(Verdict::Ask);
+        }
+        // A found row waits for every leg its receipt found, so reconciled_through does not pass
+        // one still on its way while another is in `seen_facts`.
+        if let Some(found) = self.found(&group.key)
+            && found
+                .owed
+                .iter()
+                .any(|role| !hashed(seen.get(&leg_key(group, *role))))
+        {
+            if now.saturating_duration_since(found.since) < FOUND_WAIT {
+                return Ok(Verdict::Held { taker_leg: false });
+            }
+            return Ok(Verdict::Done);
         }
         if confirmed(rows, group, seen) {
             if self.found(&group.key).is_none() {
@@ -1333,6 +1360,14 @@ fn mismatched(group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> Option<Rol
         let mine = seen.get(&leg_key(group, *role));
         mine.is_some() && !hashed(mine) && hashed(seen.get(&leg_key(group, other(*role))))
     })
+}
+
+/// Whether `answer` is a found receipt with a covered leg of `group` in `role`: one the chain
+/// task sends.
+fn brings(answer: &ReceiptReply, group: &RowGroup, role: Role) -> bool {
+    matches!(answer, ReceiptReply::Found { legs, .. } if legs
+        .iter()
+        .any(|leg| leg.covered && leg.role == role && leg_row(&leg.key) == Some(group.key)))
 }
 
 /// Whether `answer` is a found receipt with a leg of `group` in `role`.
