@@ -283,8 +283,8 @@ pub(crate) struct ReceiptRequest {
 /// What the chain task read of a receipt the reconciler asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptReply {
-    /// A provider final through the chain cursor has the transaction. Its fills and transfers
-    /// that a running filter covers went on as late logs.
+    /// A provider final through the chain cursor has the transaction, in a block at or below the
+    /// cursor. Its fills and transfers that a running filter covers went on as late logs.
     Found {
         /// Every leg its fills make, covered or not.
         legs: Vec<ReceiptLeg>,
@@ -294,7 +294,8 @@ pub(crate) enum ReceiptReply {
     },
     /// No provider final through the cursor knows the transaction.
     NotFound,
-    /// No provider answered, or there is no chain cursor yet: no evidence either way.
+    /// No provider answered, there is no chain cursor yet, or the receipt's block is above it:
+    /// no evidence either way.
     Failed,
 }
 
@@ -1809,11 +1810,11 @@ where
         });
     }
 
-    /// A receipt the reconciler asked for landed. Only its logs a running filter covers go on,
-    /// so other wallets' logs drop out here. Those at or below the cursor go on as late logs
-    /// do: fills as delayed final legs, transfers to the ledger as arrived late, since it has
-    /// finalized past them (A §3.3). Those above it are left to the sweeps, which read their
-    /// blocks anyway.
+    /// A receipt the reconciler asked for landed. One in a block above the cursor is no evidence
+    /// yet, since a reorg may still take the block: it fails, and the sweeps read its block
+    /// anyway. Otherwise only its logs a running filter covers go on, so other wallets' logs drop
+    /// out here, as late logs do: fills as delayed final legs, transfers to the ledger as arrived
+    /// late, since it has finalized past them (A §3.3).
     async fn receipt_read(
         &mut self,
         reply: oneshot::Sender<ReceiptReply>,
@@ -1831,17 +1832,22 @@ where
                 return Ok(());
             }
         };
+        if self
+            .cursor
+            .is_none_or(|cursor| receipt.block > cursor.number)
+        {
+            let _unheard = reply.send(ReceiptReply::Failed);
+            return Ok(());
+        }
         let found = ReceiptReply::Found {
             legs: receipt_legs(&receipt.logs, &self.coverage),
             whole: receipt.malformed == 0,
         };
-        let cursor = self.cursor.map(|cursor| cursor.number);
         let late: Vec<DecodedLog> = receipt
             .logs
             .into_iter()
             .filter(|log| {
                 !log.removed
-                    && cursor.is_some_and(|cursor| log.block <= cursor)
                     && self.coverage.covers(log)
                     && !self.late_handed.contains_key(&log.key)
             })

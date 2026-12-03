@@ -1598,3 +1598,36 @@ async fn a_chain_leg_counts_as_chain_only_only_once_reconciled_through_passes_it
     assert_eq!(h.api_legs(), [ghost.leg()]);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_receipt_above_the_chain_cursor_retracts_nothing_until_the_cursor_passes_it() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    let n = h.rig.model().head + 1;
+    // The row is timed where the cursor stops, four blocks below the head; its transaction, which
+    // holds another wallet's fill only, is in the head.
+    let lacking = Spec::fill(5_301, wallet(0x0d), Some(wallet(0x0e)), 7, 1_000_000);
+    let ours = Spec::fill(5_301, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let mut row = row_of(&ours, n, 1_000_000);
+    row.at = block_time(n - 4).saturating_sub(Duration::from_secs(2));
+    let provisional = h.seed_provisional(&row, Role::Maker).await;
+    h.feeds.add(TradeFeed::Full, row);
+    assert_eq!(h.block(vec![lacking], true).await, n);
+    h.turns(2).await;
+    assert!(h.stats().receipts >= 1, "{:?}", h.stats());
+    assert!(
+        h.lane.retractions(&provisional).is_empty(),
+        "its block may still be reorged away: {:?}",
+        h.lane.took()
+    );
+    h.cursor_past(block_time(n)).await;
+    h.turns(2).await;
+    assert_eq!(
+        h.lane.retractions(&provisional),
+        [RetractReason::NotOnChain]
+    );
+    h.stop().await;
+}

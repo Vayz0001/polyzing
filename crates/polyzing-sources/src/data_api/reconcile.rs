@@ -4,13 +4,14 @@
 //!
 //! - **Compared.** While S1 runs, taker-feed rows against taker legs; followed wallets'
 //!   full-feed rows against their legs of either role, since the feeds carry no role (A §3.4).
-//!   Rows newer than `block_time(cursor) - 2 s` wait for the cursor; a feed already reconciled
+//!   A row's time is its block's timestamp, so it is compared with the cursor's block time: rows
+//!   newer than `block_time(cursor) - 2 s` wait for the cursor; a feed already reconciled
 //!   through that time is not read until the cursor moves.
 //! - **Equal.** Counts `reconcile_confirmed_total` and writes nothing: `confirmed_by_api` has
 //!   no store field. A followed wallet's leg whose stored shares differ from its rows' also
 //!   counts `reconcile_mismatch_total` and keeps the chain's values; S1 legs store no shares.
 //! - **API only.** The chain task reads the receipt, standby first, from a provider final
-//!   through the cursor. Found: it sends the covered legs as delayed final legs, their role
+//!   through the cursor; one in a block above the cursor is no evidence yet and is asked again. Found: it sends the covered legs as delayed final legs, their role
 //!   from the logs, and `reconciled_through` stays below the row until they are in
 //!   `seen_facts`, at most [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's
 //!   builder, counted `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and
