@@ -358,6 +358,8 @@ pub enum SystemKind {
     FeedStale,
     /// A source is behind or partly failing.
     FeedDegraded,
+    /// Sources that were stale or degraded serve again.
+    FeedRecovered,
     /// The host clock is more than 5 s off the chain head.
     ClockSkew,
     /// A destination was disabled after permanent failures.
@@ -380,6 +382,7 @@ impl SystemKind {
         match self {
             Self::FeedStale => "system.feed_stale",
             Self::FeedDegraded => "system.feed_degraded",
+            Self::FeedRecovered => "system.feed_recovered",
             Self::ClockSkew => "system.clock_skew",
             Self::DestinationDisabled => "system.destination_disabled",
             Self::DeliveriesExpired => "system.deliveries_expired",

@@ -10,13 +10,13 @@
 //!
 //! **Events.** States fall in three classes: fine (off, idle, starting, healthy), degraded, and
 //! stale (stale, down). A check raises one `system.feed_stale` (warn) for the parts that became
-//! stale, one `system.feed_degraded` (warn) for those that became degraded, and one recovery for
-//! those that left either class for fine. The frozen `SystemKind` has no `feed_recovered`, so a
-//! recovery is an `info` event of the kind it recovers from, with `status: recovered`; the
-//! built-in system rule alerts only from `warn`, so it is a stored event, not an alert. Parts that
-//! change class at the same check share their event: a chain outage that stops every chain part
-//! is one `feed_stale`, as A §3.9 raises one. A part that stays in its class raises nothing more.
-//! Events go to every active tenant as its own system event.
+//! stale, one `system.feed_degraded` (warn) for those that became degraded, and one
+//! `system.feed_recovered` (info) for those that left either class for fine, with the class each
+//! left in `recovered_from`. The built-in system rule alerts only from `warn`, so a recovery is a
+//! stored event, not an alert. Parts that change class at the same check share their event: a
+//! chain outage that stops every chain part is one `feed_stale`, as A §3.9 raises one. A part that
+//! stays in its class raises nothing more. Events go to every active tenant as its own system
+//! event.
 //!
 //! **Clock skew** is measured only on a fresh head (A §3.9): a head newer than the last one seen,
 //! read within [`READ_WITHIN`] of its receipt, and received within [`HEADS_EVERY`] of the head
@@ -25,8 +25,10 @@
 //! which header times advanced no more than receipt times plus [`HEADER_SLACK`]: a provider
 //! catching up after a stall delivers old headers faster than blocks are made, so its lag shrinks
 //! and the run starts again, while a skewed clock shows the same offset on every head. Fresh heads
-//! within the limit for as long raise its recovery. A hot provider that stalls for 30 s and then
-//! delivers its backlog never raises it.
+//! within the limit for as long raise its recovery: an `info` `system.clock_skew` with `status:
+//! recovered`. It stays of its own kind, not `feed_recovered`, because the clock is the host's and
+//! no source part recovers. A hot provider that stalls for 30 s and then delivers its backlog
+//! never raises it.
 //!
 //! [`Catalogue`] is the [`MarketSearch`] web part here, beside the other parts the sources
 //! component provides, because the sources module tree is frozen (U2C) and this is U37's module.
@@ -485,6 +487,17 @@ enum Class {
     Stale,
 }
 
+impl Class {
+    /// The class as `recovered_from` names it.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Fine => "fine",
+            Self::Degraded => "degraded",
+            Self::Stale => "stale",
+        }
+    }
+}
+
 const fn class(state: PartState) -> Class {
     match state {
         PartState::Off | PartState::Idle | PartState::Starting | PartState::Healthy => Class::Fine,
@@ -650,8 +663,8 @@ impl Monitor {
     ) -> Vec<SystemEvent> {
         let mut stale = Moved::default();
         let mut degraded = Moved::default();
-        let mut stale_over = Moved::default();
-        let mut degraded_over = Moved::default();
+        let mut recovered = Moved::default();
+        let mut recovered_from = Map::new();
         for health in &mut self.parts {
             let (state, reading) = if off.contains(&health.part) {
                 (PartState::Off, None)
@@ -679,15 +692,25 @@ impl Monitor {
                 (from, to) if from == to => {}
                 (_, Class::Stale) => stale.0.push(entry),
                 (_, Class::Degraded) => degraded.0.push(entry),
-                (Class::Stale, Class::Fine) => stale_over.0.push(entry),
-                (Class::Degraded | Class::Fine, Class::Fine) => degraded_over.0.push(entry),
+                (from, Class::Fine) => {
+                    recovered_from
+                        .insert(health.part.as_str().to_owned(), Value::from(from.name()));
+                    recovered.0.push(entry);
+                }
             }
         }
+        let recovered = recovered
+            .event(SystemKind::FeedRecovered, Severity::Info, "recovered")
+            .map(|mut event| {
+                event
+                    .details
+                    .insert("recovered_from".to_owned(), Value::Object(recovered_from));
+                event
+            });
         [
             stale.event(SystemKind::FeedStale, Severity::Warn, "stale"),
             degraded.event(SystemKind::FeedDegraded, Severity::Warn, "degraded"),
-            stale_over.event(SystemKind::FeedStale, Severity::Info, "recovered"),
-            degraded_over.event(SystemKind::FeedDegraded, Severity::Info, "recovered"),
+            recovered,
         ]
         .into_iter()
         .flatten()

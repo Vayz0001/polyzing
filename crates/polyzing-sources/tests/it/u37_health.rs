@@ -357,22 +357,29 @@ fn a_stall_raises_one_feed_stale_for_the_parts_it_stops_and_one_recovery() {
     );
     chain.set_providers(ProviderState::Fresh);
     let back = steady(&mut probe, &mut chain, &mut number, (60, 70), 800);
+    // One system.feed_recovered for every part that came back, whichever class it left.
     assert_eq!(
         back.iter().map(summary).collect::<Vec<_>>(),
-        [
-            (
-                SystemKind::FeedStale,
-                Severity::Info,
-                "recovered".to_owned(),
-                stale
-            ),
-            (
-                SystemKind::FeedDegraded,
-                Severity::Info,
-                "recovered".to_owned(),
-                names(&[SourcePart::Failover])
-            ),
-        ]
+        [(
+            SystemKind::FeedRecovered,
+            Severity::Info,
+            "recovered".to_owned(),
+            names(&[
+                SourcePart::ChainTrades,
+                SourcePart::ChainResolutions,
+                SourcePart::ChainHeads,
+                SourcePart::Failover,
+            ])
+        )]
+    );
+    assert_eq!(
+        back[0].details["recovered_from"],
+        serde_json::json!({
+            "chain_trades": "stale",
+            "chain_resolutions": "stale",
+            "chain_heads": "stale",
+            "failover": "degraded",
+        })
     );
     for part in [
         SourcePart::ChainHeads,
@@ -729,7 +736,7 @@ fn a_part_changing_class_twice_raises_twice_and_one_staying_raises_nothing() {
     assert_eq!(
         check(7, Condition::Starting, &mut readings),
         [(
-            SystemKind::FeedStale,
+            SystemKind::FeedRecovered,
             Severity::Info,
             "recovered".to_owned()
         )]
@@ -743,11 +750,15 @@ fn a_part_changing_class_twice_raises_twice_and_one_staying_raises_nothing() {
     assert_eq!(
         left.iter().map(summary).collect::<Vec<_>>(),
         [(
-            SystemKind::FeedDegraded,
+            SystemKind::FeedRecovered,
             Severity::Info,
             "recovered".to_owned(),
             names(&[SourcePart::ClobBooks])
         )]
+    );
+    assert_eq!(
+        left[0].details["recovered_from"],
+        serde_json::json!({"clob_books": "degraded"})
     );
 }
 
@@ -963,16 +974,14 @@ async fn under_a_manual_clock_a_30_s_stall_raises_one_feed_stale_one_recovery_an
                 failover.clone()
             ),
             (
-                SystemKind::FeedStale,
+                SystemKind::FeedRecovered,
                 Severity::Info,
                 "recovered".to_owned(),
-                stale
-            ),
-            (
-                SystemKind::FeedDegraded,
-                Severity::Info,
-                "recovered".to_owned(),
-                failover
+                names(&[
+                    SourcePart::ChainTrades,
+                    SourcePart::ChainHeads,
+                    SourcePart::Failover
+                ])
             ),
         ]
     );
