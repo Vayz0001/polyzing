@@ -17,7 +17,7 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::event::envelope::{Finality, SourceRef};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{RetractReason, Role};
-use polyzing_core::ids::{BlockNumber, Wallet};
+use polyzing_core::ids::{BlockNumber, TxHash, Wallet};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
     ChainFilter, FactSink, FactsItem, FinalizedPosition, SourceCursor, StopTrigger, TradeFeed,
@@ -1441,6 +1441,71 @@ async fn a_row_found_not_on_chain_while_the_walk_is_skipped_stays_held_through_a
     );
     for feed in [TradeFeed::Full, TradeFeed::Taker] {
         let (leg, cursor) = h.lane.order(&ghost.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+impl Harness {
+    /// Mines empty blocks until the row at `at` is a publication lag and a turn old, so a walk
+    /// that misses it would reconcile past it.
+    async fn past_the_lag(&mut self, at: UtcMillis) {
+        let old = at
+            .saturating_add(reconcile::PUBLICATION_LAG)
+            .saturating_add(TURN);
+        self.until("the row is past the publication lag", 60, |h| h.now() > old)
+            .await;
+    }
+
+    /// One walk of the feeds in which `feed` cannot parse `tx`'s rows, the cursor moving.
+    async fn walk_rejecting(&mut self, feed: TradeFeed, tx: TxHash) {
+        *lock(&self.feeds.rejecting) = Some((feed, tx));
+        let reads = self.stats().reads;
+        self.until("a walk", 30, |h| h.stats().reads > reads).await;
+        *lock(&self.feeds.rejecting) = None;
+    }
+}
+
+#[tokio::test]
+async fn a_row_held_for_its_receipt_stays_held_through_a_walk_that_rejects_it() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(6_501, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(fill.tx));
+    let n = h.missed(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    assert!(h.stats().receipts >= 2, "{:?}", h.stats());
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.refused).clear();
+    let receipts = h.stats().receipts;
+    h.until("its leg", 30, |h| h.lane.alerts(&fill.leg()) > 0)
+        .await;
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.found, stats.api_only),
+        (receipts + 1, 1, 0),
+        "{stats:?}"
+    );
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
         assert!(
             leg.is_some() && cursor.is_some() && leg < cursor,
             "{feed:?} passed the row only after its leg: {:?}",

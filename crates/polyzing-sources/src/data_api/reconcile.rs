@@ -330,8 +330,9 @@ struct State<S> {
     /// The highest block whose chain legs were noted.
     scanned: Option<BlockNumber>,
     unmatched: HashMap<FactKey, Unmatched>,
-    /// The rows the last judgement held only for their receipts: one failed, or was past the
-    /// read's limit.
+    /// The rows held only for their receipts: one failed, or was past the read's limit. One a
+    /// walk does not read, one it rejects say, stays here until a walk reads it again or it is
+    /// older than a walk reaches.
     asking: HashMap<RowKey, RowGroup>,
     /// The cursor of the last judgement when it held rows, every one waiting on its receipt, and
     /// no receipt answered.
@@ -731,7 +732,7 @@ where
             }
         };
         let mut holds: Vec<(TradeFeed, UtcMillis)> = Vec::new();
-        self.asking.clear();
+        let asked_before = std::mem::take(&mut self.asking);
         // Whether the next turn walks even at this cursor: a receipt answered, or a row is held
         // for something other than its receipt.
         let mut walk_again = false;
@@ -802,9 +803,16 @@ where
                 None => self.settled(group),
             }
         }
-        // A deferred row these rows lack, from a walk that rejected it say, still holds
-        // reconciled_through: past it, no walk would read the row again to build its leg.
+        // A held row these rows lack, from a walk that rejected it say, still holds
+        // reconciled_through: past it, no walk would read the row again.
         let judged_now: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
+        for (key, group) in asked_before {
+            if !judged_now.contains(&key)
+                && now.saturating_duration_since(group_at(&group)) < MAX_WALK_BACK
+            {
+                self.ask_later(&group, &mut holds);
+            }
+        }
         for (key, deferred) in &self.unbuilt {
             if !judged_now.contains(key) {
                 holds.extend(deferred.holds.iter().copied());
