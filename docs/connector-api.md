@@ -63,6 +63,10 @@ These are the implemented API and operations endpoints, not browser form routes.
 | `/v1/destinations/{id}/verify` | POST | Send a test request or message |
 | `/v1/destinations/{id}/replay` | POST | Requeue eligible skipped deliveries |
 | `/v1/destinations/{id}/rotate-secret` | POST | Rotate a webhook signing secret |
+| `/v1/discord/bot` | GET | Read the bot's setup status and invite URL |
+| `/v1/discord/guilds` | GET | List the guilds the bot is installed in |
+| `/v1/discord/guilds/{guild}/channels` | GET | List channels the bot can post in |
+| `/v1/discord/guilds/{guild}/roles` | GET | List mentionable roles |
 | `/v1/tenant` | GET, PATCH | Read or change tenant settings |
 | `/v1/schedules` | GET, POST | List or create quiet-hour schedules |
 | `/v1/schedules/{id}` | GET, PUT, DELETE | Inspect, replace or delete a schedule |
