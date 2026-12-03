@@ -632,9 +632,10 @@ impl Pair {
 
     /// The position as the wallet page shows it, with its changes not final yet, and
     /// `Unknown(chain_down)` while `down`; `None` while its first balance is read. While it is
-    /// known, each change counts as drafted when its draft followed what came before it, and is
-    /// stepped on otherwise: a settlement waiting for its receipt, a trade waiting for its fill,
-    /// and the changes behind them. While it is not, the changes are summed.
+    /// known, each change counts as drafted when its draft followed what came before it and still
+    /// moves the size by the change's own delta, and is stepped on otherwise: a settlement waiting
+    /// for its receipt, a trade waiting for its fill, a change a late part joined, and the changes
+    /// behind them. While it is not, the changes are summed.
     fn position(&self, token: TokenId, down: bool) -> Option<WalletPosition> {
         let known = self.state == PositionState::Known;
         if known && !self.ready() {
@@ -648,7 +649,12 @@ impl Pair {
                     |(size, cost), change| match &change.drafted {
                         Some(drafted)
                             if drafted.size_before.as_micros() == size
-                                && drafted.cost_before.map(Usdc::as_micros) == cost =>
+                                && drafted.cost_before.map(Usdc::as_micros) == cost
+                                && drafted
+                                    .size_after
+                                    .as_micros()
+                                    .saturating_sub(drafted.size_before.as_micros())
+                                    == change.delta() =>
                         {
                             (
                                 drafted.size_after.as_micros(),

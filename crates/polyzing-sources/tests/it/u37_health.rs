@@ -1534,16 +1534,31 @@ impl Tracked {
     fn transfer(
         &mut self,
         n: u64,
-        (from, to): (Wallet, Wallet),
+        moved: (Wallet, Wallet),
         token: TokenId,
         amount: i64,
     ) -> TestResult {
+        let tx = u8::try_from(self.next_log.saturating_add(1))?;
+        let log = self.log(n, tx, moved, token, amount)?;
+        self.release(log)
+    }
+
+    /// A log of `amount` micro-shares of `token` moved from `from` to `to` in block `n`, in the
+    /// transaction numbered `tx`.
+    fn log(
+        &mut self,
+        n: u64,
+        tx: u8,
+        (from, to): (Wallet, Wallet),
+        token: TokenId,
+        amount: i64,
+    ) -> TestResult<DecodedLog> {
         self.next_log = self.next_log.saturating_add(1);
         let [low, ..] = n.to_le_bytes();
-        let log = DecodedLog {
+        Ok(DecodedLog {
             key: LogKey {
                 block_hash: BlockHash::from_bytes([low; 32]),
-                tx: TxHash::from_bytes([u8::try_from(self.next_log)?; 32]),
+                tx: TxHash::from_bytes([tx; 32]),
                 log_index: self.next_log,
             },
             block: BlockNumber::new(n),
@@ -1559,7 +1574,11 @@ impl Tracked {
                     amount: Shares::from_micros(amount).ok_or("amount out of range")?,
                 }],
             }),
-        };
+        })
+    }
+
+    /// `log` released to the tracker and not final yet; then the next poll.
+    fn release(&mut self, log: DecodedLog) -> TestResult {
         let released = [Release::Log(SequencedLog {
             provider: ProviderName::new("publicnode")?,
             subscription: Subscription {
@@ -1571,6 +1590,17 @@ impl Tracked {
             observed: 0,
         })];
         drop(self.tracker.apply(LedgerLogs::Released(&released)));
+        self.poll();
+        Ok(())
+    }
+
+    /// `logs` found late by a sweep; then the next poll.
+    fn late(&mut self, logs: &[DecodedLog]) -> TestResult {
+        let provider = ProviderName::new("publicnode")?;
+        drop(self.tracker.apply(LedgerLogs::Late {
+            provider: &provider,
+            logs,
+        }));
         self.poll();
         Ok(())
     }
@@ -1706,6 +1736,93 @@ async fn a_settlement_waiting_for_its_receipt_shows_as_a_pending_change() {
     assert_eq!(
         sized(&status),
         [(position_token(1), micros(7), PositionState::Known)]
+    );
+}
+
+#[tokio::test]
+async fn a_part_added_to_a_drafted_transaction_while_its_receipt_waits_counts() {
+    let rows = vec![stored(WHALE, position_token(1), micros(10), PositionState::Known).unwrap()];
+    let mut tracked = Tracked::start(rows, NOWHERE).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &[WHALE]).await.unwrap();
+    tracked.follow(WHALE).await.unwrap();
+    tracked.now = tracked.now.saturating_add(SECOND);
+    let received = tracked
+        .log(
+            SEED + 3,
+            0xA1,
+            (SOMEONE, WHALE),
+            position_token(1),
+            micros(2),
+        )
+        .unwrap();
+    tracked.release(received).unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [(position_token(1), micros(12), PositionState::Known)],
+        "the +2 transfer is drafted"
+    );
+    // A sweep finds a burn in the same transaction: a settlement, whose receipt stays unanswered.
+    // The +2 draft no longer describes the change.
+    let burned = tracked
+        .log(
+            SEED + 3,
+            0xA1,
+            (WHALE, BURNED),
+            position_token(1),
+            micros(4),
+        )
+        .unwrap();
+    tracked.late(&[burned]).unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [(position_token(1), micros(8), PositionState::Known)],
+        "10 + 2 - 4 while the receipt waits"
+    );
+}
+
+#[tokio::test]
+async fn a_drafted_change_behind_a_late_earlier_settlement_is_stepped() {
+    let rows = vec![stored(WHALE, position_token(1), micros(10), PositionState::Known).unwrap()];
+    let mut tracked = Tracked::start(rows, NOWHERE).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &[WHALE]).await.unwrap();
+    tracked.follow(WHALE).await.unwrap();
+    tracked.now = tracked.now.saturating_add(SECOND);
+    let received = tracked
+        .log(
+            SEED + 5,
+            0xB1,
+            (SOMEONE, WHALE),
+            position_token(1),
+            micros(1),
+        )
+        .unwrap();
+    tracked.release(received).unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [(position_token(1), micros(11), PositionState::Known)],
+        "the +1 transfer is drafted"
+    );
+    // A sweep finds an earlier burn: the +1 draft followed a size the position no longer had.
+    let burned = tracked
+        .log(
+            SEED + 3,
+            0xB2,
+            (WHALE, BURNED),
+            position_token(1),
+            micros(4),
+        )
+        .unwrap();
+    tracked.late(&[burned]).unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [(position_token(1), micros(7), PositionState::Known)],
+        "10 - 4 + 1 while the earlier receipt waits"
     );
 }
 
