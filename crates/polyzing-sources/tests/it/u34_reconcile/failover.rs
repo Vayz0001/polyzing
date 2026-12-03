@@ -1285,7 +1285,8 @@ async fn unreconciled_legs_are_counted_by_row_time_not_send_time() {
     assert_eq!(b.now(), START.saturating_add(seconds(7_800)));
     assert_eq!(b.state(), FailoverState::default());
     assert_eq!(b.stats().unreconciled_legs, 2, "{:?}", b.stats());
-    assert_eq!(lock(&warnings).len(), 1, "{:?}", lock(&warnings));
+    let warned = lock(&warnings).len();
+    assert_eq!(warned, 1);
     b.stop().await;
 }
 

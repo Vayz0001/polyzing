@@ -127,8 +127,9 @@ pub struct FailoverStats {
     pub legs: u64,
     /// Rows whose leg waits for a chain cursor, each counted once (`failover_legs_waiting_total`).
     pub waiting: u64,
-    /// Legs an episode sent more than [`MAX_WALK_BACK`] before it ended, counted when it ends
-    /// (`failover_unreconciled_legs_total`): exposure, not proven wrong roles. See the module doc.
+    /// Legs whose rows are timestamped at or before the episode's end minus [`MAX_WALK_BACK`],
+    /// counted when it ends (`failover_unreconciled_legs_total`): exposure, not proven wrong
+    /// roles. See the module doc.
     pub unreconciled_legs: u64,
 }
 
@@ -349,8 +350,8 @@ where
             metrics::counter!("failover_unreconciled_legs_total").increment(legs);
             warn!(
                 legs,
-                "failover legs were sent over 2 h before recovery: the reconciler cannot check \
-                 their role, so a wrong-role provisional alert may stay"
+                "failover legs have rows at or before recovery minus 2 h: the reconciler cannot \
+                 check their role, so a wrong-role provisional alert may stay"
             );
         }
     }
