@@ -32,8 +32,8 @@ use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 
 use super::{
-    Book, CONDITIONAL_TOKENS, DEPTH, Model, Rig, Spec, following, hex, lock, number, quantity,
-    trades, tx_hash, wallet, word,
+    Book, CONDITIONAL_TOKENS, DEPTH, Model, Rig, Seam, Spec, following, hex, lock, number,
+    quantity, trades, tx_hash, wallet, word,
 };
 
 /// A finality step as the ledger saw it.
@@ -239,8 +239,13 @@ impl WalletLedger for Scripted {
 /// Starts the chain task with a scripted ledger and lets it subscribe and finish its first
 /// backfills, as `Rig::start_live` does.
 async fn start_live(rig: &mut Rig, script: &Shared) {
+    start_live_with(rig, script, Seam::default()).await;
+}
+
+/// `start_live` with what `seam` sets.
+async fn start_live_with(rig: &mut Rig, script: &Shared, seam: Seam) {
     let ledger = Scripted::new(script, rig);
-    rig.start_with_ledger(None, ledger).await;
+    rig.start_with_ledger(None, ledger, seam).await;
     rig.until("the chain task subscribes", 20, Rig::subscribed_logs)
         .await;
     for _ in 0..3 {
@@ -748,6 +753,46 @@ async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_ove
     let calls = rig.standby.calls();
     let call = calls.iter().find(|call| call.method == "eth_call").unwrap();
     assert_eq!(call.params[1], quantity(head - 1).as_str());
+}
+
+#[tokio::test]
+async fn balances_are_read_hot_first_whatever_the_configured_order() {
+    let mut rig = Rig::new(trades()).await;
+    answer_balances(&rig.hot, &[5]);
+    answer_balances(&rig.standby, &[7]);
+    let script = Shared::default();
+    let seam = Seam {
+        standby_first: true,
+        ..Seam::default()
+    };
+    start_live_with(&mut rig, &script, seam).await;
+    lock(&script).polls.push_back(asking(
+        1,
+        LedgerRequest::Balances {
+            ledger: ProtocolVersion::CtfV1,
+            holdings: vec![(wallet(187), token(7))],
+            at: BlockTag::Latest,
+        },
+    ));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    assert!(
+        matches!(
+            &lock(&script).answers[..],
+            [(LedgerRequestId(1), Ok(LedgerAnswer::Balances { provider: from, balances, .. }))]
+                if *from == provider("hot") && *balances == vec![word(5)]
+        ),
+        "{:?}",
+        answers(&script)
+    );
+    assert!(
+        rig.standby
+            .calls()
+            .iter()
+            .all(|call| call.method != "eth_call")
+    );
 }
 
 #[tokio::test]

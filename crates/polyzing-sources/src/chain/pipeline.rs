@@ -173,8 +173,9 @@ pub struct LedgerRequestId(pub u64);
 /// to [`WalletLedger::answered`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedgerRequest {
-    /// The ERC-1155 balances of `holdings` on the ledger contract of `ledger` at `at`. A
-    /// `Latest` or `Finalized` tag is resolved to a number on the provider that answers.
+    /// The ERC-1155 balances of `holdings` on the ledger contract of `ledger` at `at`, read
+    /// from the hot providers in configuration order, then the standby. A `Latest` or
+    /// `Finalized` tag is resolved to a number on the provider that answers.
     Balances {
         /// The generation whose ledger contract holds the tokens.
         ledger: ProtocolVersion,
@@ -1676,7 +1677,7 @@ where
                         .iter()
                         .find(|contract| contract.role == ContractRole::Ledger(ledger))
                         .map(|contract| contract.address);
-                    let providers = self.providers.clone();
+                    let providers = self.balance_providers();
                     self.jobs.spawn(async move {
                         let read = match contract {
                             Some(contract) => read_balances(&providers, contract, &holdings, at)
@@ -1701,6 +1702,14 @@ where
             };
             self.ledger_jobs.insert(handle.id(), request);
         }
+    }
+
+    /// The providers to read balances from: the hot ones in configuration order, then the
+    /// standby.
+    fn balance_providers(&self) -> Vec<Arc<Provider>> {
+        let mut providers = self.providers.clone();
+        providers.sort_by_key(|provider| provider.config().role() == ProviderRole::Standby);
+        providers
     }
 
     /// The providers to ask for a receipt: the standby, which serves receipts, first.
