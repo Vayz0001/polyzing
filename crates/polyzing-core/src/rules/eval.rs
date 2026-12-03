@@ -279,16 +279,25 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
                 )
             })
             .map(FieldValue::Number),
+        FieldId::FillNotionalUsd => position
+            .and_then(|change| change.fill)
+            .map(|fill| FieldValue::Number(fill.amounts.notional.as_micros())),
+        FieldId::FillPrice => position
+            .and_then(|change| change.fill)
+            .map(|fill| FieldValue::Number(i64::from(fill.amounts.price.as_micros()))),
+        FieldId::FillSize => position
+            .and_then(|change| change.fill)
+            .map(|fill| FieldValue::Number(fill.amounts.shares.as_micros())),
+        FieldId::FillSide => position
+            .and_then(|change| change.fill)
+            .and_then(|fill| named(field, side_name(fill.side))),
+        FieldId::PositionCostUsd => position
+            .and_then(|change| change.cost_after)
+            .map(|cost| FieldValue::Number(cost.as_micros())),
         // No source reports these yet; the facts carry them as null too. The two flags are the
         // only boolean fields, so no boolean value exists yet and `is_true` and `is_false` are
         // always Unknown.
-        FieldId::FillNotionalUsd
-        | FieldId::FillPrice
-        | FieldId::FillSize
-        | FieldId::FillSide
-        | FieldId::PositionCostUsd
-        | FieldId::WalletIsNew
-        | FieldId::MarketNegRisk => None,
+        FieldId::WalletIsNew | FieldId::MarketNegRisk => None,
         FieldId::MarketQuestion => {
             market_of(event).map(|market| FieldValue::Text(&market.question))
         }
@@ -328,7 +337,7 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
 /// The signed change from `before` to `after` in basis points of `before` (`position.change_pct`),
 /// rounded half to even. `None` from a zero baseline, which has no percentage, and for a change
 /// past the `i64` range.
-fn change_bps(before: i64, after: i64) -> Option<i64> {
+pub(crate) fn change_bps(before: i64, after: i64) -> Option<i64> {
     if before == 0 {
         return None;
     }

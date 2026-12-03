@@ -9,6 +9,8 @@ use polyzing_sources::chain::provider::ProviderRole;
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState};
 use polyzing_sources::positions::tracker::{CHAIN_DOWN_AFTER, chain_down};
 
+mod facts;
+
 const NOW: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
 
 fn provider(name: &str, role: ProviderRole, state: ProviderState) -> ProviderHealth {

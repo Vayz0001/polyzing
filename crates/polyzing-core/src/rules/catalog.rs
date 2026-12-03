@@ -28,8 +28,9 @@ use crate::ids::{
     BlockHash, BlockNumber, ConditionId, DestinationId, EventId, ProtocolVersion, RuleId,
     RuleVersion, SourceId, TenantId, TokenId, TxHash, Wallet,
 };
-use crate::money::{Price, Shares, Side, Usdc};
+use crate::money::{Bps, Price, Shares, Side, Usdc};
 use crate::rules::ast::GroupBy;
+use crate::rules::eval::change_bps;
 use crate::severity::{Scope, Severity};
 use crate::time::format_rfc3339;
 
@@ -901,19 +902,43 @@ pub fn facts(envelope: &Envelope) -> Result<Map<String, Value>, FactsError> {
             put(&mut facts, "action", change.change.as_str());
             put(&mut facts, "size_before", change.size_before.to_string());
             put(&mut facts, "size", change.size_after.to_string());
-            // Position events carry neither the coalesced fill, the cost and the change
-            // percentage, nor whether the wallet is new, yet: Unknown.
-            for key in [
+            let fill = change.fill.as_ref();
+            put(
+                &mut facts,
                 "fill_notional_usd",
+                fill.map(|fill| fill.amounts.notional.to_string()),
+            );
+            put(
+                &mut facts,
                 "fill_price",
+                fill.map(|fill| fill.amounts.price.to_string()),
+            );
+            put(
+                &mut facts,
                 "fill_size",
+                fill.map(|fill| fill.amounts.shares.to_string()),
+            );
+            put(
+                &mut facts,
                 "fill_side",
+                fill.map(|fill| side_name(fill.side)),
+            );
+            put(
+                &mut facts,
                 "cost_usd",
-                "change_pct",
-                "wallet_is_new",
-            ] {
-                put(&mut facts, key, Value::Null);
-            }
+                change.cost_after.map(|cost| cost.to_string()),
+            );
+            // The percentage where-eval compares; one past what a percentage fact can write is
+            // Unknown, as from a zero size.
+            let pct = change_bps(
+                change.size_before.as_micros(),
+                change.size_after.as_micros(),
+            )
+            .and_then(|bps| i32::try_from(bps).ok())
+            .map(|bps| Bps::from_bps(bps).to_string());
+            put(&mut facts, "change_pct", pct);
+            // No source tracks first-seen wallets yet: Unknown.
+            put(&mut facts, "wallet_is_new", Value::Null);
             market_facts(&mut facts, &change.market, None, true)?;
         }
         EventKind::SignalEdge(edge) => {
@@ -1230,6 +1255,9 @@ fn example_position() -> Result<PositionChange, FactsError> {
         change: PositionChangeKind::Open,
         size_before: Shares::ZERO,
         size_after: Shares::from_micros(12_500_000_000).ok_or(FactsError::Example)?,
+        fill: None,
+        cost_before: None,
+        cost_after: None,
         market: MarketLink::Known(example_market(Some("Yes"))),
     })
 }
