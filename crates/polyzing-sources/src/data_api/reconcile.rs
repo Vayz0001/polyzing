@@ -26,8 +26,8 @@
 //!   rows held this way, so it asks and counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
-//!   receipts again. The walk resumes once the cursor moves or a receipt answers, so a chain
-//!   outage leaves the Data API's budget to the failover poller.
+//!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
+//!   others still fail, so a chain outage leaves the Data API's budget to the failover poller.
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
@@ -310,7 +310,8 @@ struct State<S> {
     /// The rows the last judgement held only for their receipts: one failed, or was past the
     /// read's limit.
     asking: HashMap<RowKey, RowGroup>,
-    /// The cursor of the last judgement when it held rows and every one waited on its receipt.
+    /// The cursor of the last judgement when it held rows, every one waiting on its receipt, and
+    /// no receipt answered.
     receipt_bound: Option<ChainBlock>,
 }
 
@@ -701,8 +702,9 @@ where
         };
         let mut holds: Vec<(TradeFeed, UtcMillis)> = Vec::new();
         self.asking.clear();
-        // Whether a row is held for something other than its receipt.
-        let mut held_otherwise = false;
+        // Whether the next turn walks even at this cursor: a receipt answered, or a row is held
+        // for something other than its receipt.
+        let mut walk_again = false;
         let mut asks: Vec<&RowGroup> = Vec::new();
         let mut confirmed: Vec<&RowGroup> = Vec::new();
         let mut unfound: Vec<RowGroup> = Vec::new();
@@ -721,7 +723,7 @@ where
                 Verdict::Ask if asks.len() < RECEIPTS_PER_READ => asks.push(group),
                 Verdict::Ask => self.ask_later(group, &mut holds),
                 Verdict::Held => {
-                    held_otherwise = true;
+                    walk_again = true;
                     holds.extend(held(group));
                 }
             }
@@ -729,11 +731,12 @@ where
         self.compare_sizes(&confirmed).await;
         let answers = self.receipts(&asks).await;
         for (group, answer) in asks.into_iter().zip(answers) {
+            walk_again |= !matches!(answer, ReceiptReply::Failed);
             match self.answered(rows, group, &seen, answer, now).await? {
                 Some(Verdict::Done) => self.settled(group),
                 Some(Verdict::Build) => unfound.push(group.clone()),
                 Some(Verdict::Held) => {
-                    held_otherwise = true;
+                    walk_again = true;
                     holds.extend(held(group));
                 }
                 Some(Verdict::Ask) | None => self.ask_later(group, &mut holds),
@@ -759,13 +762,13 @@ where
                 }
                 Some(_) => {
                     self.unbuilt.entry(group.key).or_insert(now);
-                    held_otherwise = true;
+                    walk_again = true;
                     holds.extend(held(group));
                 }
                 None => self.settled(group),
             }
         }
-        self.receipt_bound = (!held_otherwise && !self.asking.is_empty()).then_some(cursor);
+        self.receipt_bound = (!walk_again && !self.asking.is_empty()).then_some(cursor);
         Ok(Some(holds))
     }
 

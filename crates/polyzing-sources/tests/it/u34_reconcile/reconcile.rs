@@ -1312,6 +1312,47 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn a_receipt_that_answers_while_another_still_fails_resumes_the_walk() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    // A: missed by the chain; its receipt keeps failing.
+    let pending = Spec::fill(6_102, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(pending.tx));
+    let n = h.missed(vec![pending.clone()]).await;
+    h.feeds.add(TradeFeed::Full, row_of(&pending, n, 1_000_000));
+    // B: not on chain, with failover's provisional leg; its answer settles it.
+    let ghost = Spec::fill(6_101, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let ghost_row = row_of(&ghost, n, 1_000_000);
+    h.seed_provisional(&ghost_row, Role::Maker).await;
+    h.feeds.add(TradeFeed::Full, ghost_row.clone());
+    h.cursor_past(ghost_row.at).await;
+    let stalled = h.stall().await;
+    let (pages, receipts) = (h.feeds.pages(), h.stats().receipts);
+    h.turns(2).await;
+    assert_eq!(
+        (h.feeds.pages(), h.stats().receipts),
+        (pages, receipts + 4),
+        "both wait on receipts, asked each turn: {:?}",
+        h.stats()
+    );
+    *lock(&h.refuse) = false;
+    h.turn().await;
+    assert_eq!(h.stats().api_only, 1, "B answered: {:?}", h.stats());
+    let pages = h.feeds.pages();
+    h.turn().await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert!(
+        h.feeds.pages() > pages,
+        "B answered while A still fails: the walk resumes: {:?}",
+        h.stats()
+    );
+    assert_eq!(h.lane.alerts(&pending.leg()), 0, "A still waits");
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(following(&[followed])).await;
