@@ -15,9 +15,16 @@
 //!   two pages, its labels (title, slug, outcome) possibly edited in between. A fill is what a
 //!   row trades: its transaction, wallet, token, side, condition, size, price and time. Rows of
 //!   one fill count as many times as the page holding them most often holds them, so a repeat
-//!   across pages counts once while two identical fills on one page count twice. Known limit: two identical fills split across a page boundary cannot be told from a
-//!   repeat, and count once; every such merge is counted in `data_api_rows_merged_total{feed}`
-//!   and [`Walk::merged`].
+//!   across pages counts once while two identical fills on one page count twice. Known limit:
+//!   two identical fills split across a page boundary cannot be told from a repeat, and count
+//!   once; every such merge is counted in `data_api_rows_merged_total{feed}` and
+//!   [`Walk::merged`].
+//! - **Blind spans.** A row that does not parse has no time, so the [`Blind`] span it may hide
+//!   is inferred from its neighbours in the walk's order: from the next parsed row (or the
+//!   floor) through the one before it (or the read's time), both ends included. This assumes
+//!   times never increase from one row to the next, across a cursor boundary as within a page,
+//!   as a newest-first keyset walk serves them; a feed that broke that order could hide a
+//!   rejected row outside its span.
 //! - **Pacing.** Every page is taken from U29's page budget (the `/v2` and `/v2/trades`
 //!   families) before it is sent, so a walk never outruns it: it waits instead. A read is both
 //!   feeds, the full feed first (A §3.4), at the [`Cadence`] of its caller.
