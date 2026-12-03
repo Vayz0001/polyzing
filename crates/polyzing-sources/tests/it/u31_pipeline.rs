@@ -246,6 +246,11 @@ pub(crate) struct Model {
     pub(crate) refuse_logs: bool,
     /// S1's log subscription alone is refused while set.
     pub(crate) refuse_trades: bool,
+    /// S1 `eth_getLogs` by range from below this block is refused with -32005, a result limit,
+    /// on both providers, while set.
+    pub(crate) refuse_s1_below: Option<u64>,
+    /// How many S1 `eth_getLogs` ranges `refuse_s1_below` refused.
+    pub(crate) refused_s1: usize,
     /// The hot provider leaves `eth_getLogs` by range unanswered while set.
     pub(crate) hot_hangs_ranges: bool,
     /// The hot provider answers a block header asked for by number or hash with 429 and
@@ -480,6 +485,17 @@ impl Model {
                 message: "logs by hash unavailable".to_owned(),
             };
         }
+        if let Some(floor) = self.refuse_s1_below
+            && filter.get("blockHash").is_none()
+            && is_trades_filter(filter)
+            && number(&filter["fromBlock"]) < floor
+        {
+            self.refused_s1 += 1;
+            return RpcReply::Error {
+                code: -32_005,
+                message: "query returned more than 10000 results".to_owned(),
+            };
+        }
         let range: Vec<u64> = match filter.get("blockHash") {
             Some(hash) => self
                 .blocks
@@ -572,16 +588,21 @@ pub(crate) fn is_logs(params: &Value) -> bool {
 
 /// Whether `params` subscribe to S1: `OrderFilled` filtered on its fourth topic, the taker.
 fn is_trades(params: &Value) -> bool {
+    is_logs(params) && is_trades_filter(&params[1])
+}
+
+/// Whether the filter object `filter` (an `eth_getLogs` or `eth_subscribe` one) is S1's:
+/// `OrderFilled` filtered on its fourth topic, the taker.
+fn is_trades_filter(filter: &Value) -> bool {
     let order_filled = hex(&abi::ORDER_FILLED);
-    is_logs(params)
-        && params[1]["topics"].as_array().is_some_and(|topics| {
-            topics.len() == 4
-                && topics[0].as_array().is_some_and(|words| {
-                    words
-                        .iter()
-                        .any(|word| word.as_str() == Some(&order_filled))
-                })
-        })
+    filter["topics"].as_array().is_some_and(|topics| {
+        topics.len() == 4
+            && topics[0].as_array().is_some_and(|words| {
+                words
+                    .iter()
+                    .any(|word| word.as_str() == Some(&order_filled))
+            })
+    })
 }
 
 /// What the fake engine booked, across restarts.

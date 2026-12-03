@@ -669,6 +669,98 @@ async fn two_hours_of_failing_sweeps_while_s1_is_refused_cap_s1_once() {
     }
 }
 
+/// S1 refused live, and finality held below a fill the store refuses, for two hours while every
+/// sweep's first phase succeeds. Once both clear, no S1 trade more than an hour behind the head
+/// alerts for the first time: a sweep that read a head judged only what S1 it delivered.
+#[tokio::test]
+async fn dec_r6_b2_a_cursor_held_two_hours_while_s1_is_refused_keeps_s1_capped() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().refuse_trades = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    rig.faults().record_fills = true;
+    let fill = Spec::fill(90_000, followed, Some(wallet(63)), 7, 2_000_000);
+    rig.block(vec![fill]).await;
+    let mut taker = Vec::new();
+    for offset in 1..=3_600_u64 {
+        if offset.is_multiple_of(100) {
+            let trade = Spec::fill(90_000 + offset, wallet(46), None, 7, 2_000_000);
+            let n = rig.block(vec![trade.clone()]).await;
+            taker.push((n, trade));
+        } else {
+            rig.block(Vec::new()).await;
+        }
+    }
+    let cursor = rig.cursor();
+    let last = rig.model().head;
+    assert!(
+        cursor + 3_000 < last,
+        "precondition: finality was held all along"
+    );
+    let early: Vec<u64> = taker
+        .iter()
+        .filter(|(_, trade)| rig.alerts(&trade.leg()) > 0)
+        .map(|(n, _)| *n)
+        .collect();
+    rig.faults().record_fills = false;
+    rig.model().refuse_trades = false;
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    let stale: Vec<u64> = taker
+        .iter()
+        .filter(|(n, trade)| {
+            !early.contains(n) && *n + 1_800 < last && rig.alerts(&trade.leg()) > 0
+        })
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "S1 trades more than an hour old first alerted after the hold: {stale:?}; gaps {:?}",
+        rig.gap_reasons().await
+    );
+}
+
+/// After a three-hour outage both providers refuse S1 `eth_getLogs` from more than an hour below
+/// the head (-32005), history the cap leaves out anyway. Finality still catches up, and S1 is
+/// capped once: no sweep asks S1 for what its cap leaves out.
+#[tokio::test]
+async fn dec_r6_b3_providers_refusing_s1_below_the_cap_floor_stall_nothing() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.outage((0..5_400).map(|_| Vec::new()).collect()).await;
+    let last = rig.model().head;
+    rig.model().refuse_s1_below = Some(last - 1_850);
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    let capped = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .count();
+    assert_eq!(
+        capped,
+        1,
+        "{gaps:?}; S1 ranges refused: {}",
+        rig.model().refused_s1
+    );
+}
+
 /// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the
 /// outage, and S1 is still capped once, at an hour below the head after it.
 #[tokio::test]

@@ -27,6 +27,7 @@ use polyzing_store::seen::{SeenFact, SeenFacts};
 use tracing::warn;
 
 use crate::chain::backfill::{FetchError, on_first};
+use crate::chain::coverage::capped_start;
 use crate::chain::decode::{ChainEvent, DecodedLog};
 use crate::chain::legs::LegId;
 use crate::chain::provider::Provider;
@@ -370,8 +371,34 @@ pub struct SweepPlan {
 pub enum HeadRead {
     /// It does not.
     Skip,
-    /// It does, after `finalized`: S1's cap is judged at it.
+    /// It does, after `finalized`, with no S1 cap to judge at it: S1 does not run.
     Read,
+    /// It does, after `finalized`, and judges S1's cap at it when the range reaches what S1
+    /// missed: S1 is then swept from where [`TradesCap::at`] puts it.
+    Judge(TradesCap),
+}
+
+/// What S1's backfill cap is judged on: S1 missed logs live, and no sweep judged them yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradesCap {
+    /// Where S1 is swept from before any cap: after the cursor, at or past its coverage.
+    pub start: BlockNumber,
+    /// The first block S1 may have missed live that no sweep judged, at or past `start`.
+    pub missed: BlockNumber,
+}
+
+impl TradesCap {
+    /// Where S1 is swept from once judged at `head`, and the range its cap leaves out, if any:
+    /// an hour below `head`, from `start` on, only when what S1 missed reaches further back.
+    /// The sweep fetches S1 from there and the chain task records the same cap, so no sweep
+    /// asks for S1 below the start its cap sets.
+    #[must_use]
+    pub fn at(self, head: BlockNumber) -> (BlockNumber, Option<(BlockNumber, BlockNumber)>) {
+        if capped_start(self.missed.max(self.start), head).1.is_none() {
+            return (self.start, None);
+        }
+        capped_start(self.start, head)
+    }
 }
 
 /// One range as the first phase fetched it.
@@ -387,6 +414,9 @@ pub struct Swept {
     pub finalized: BlockNumber,
     /// The provider's head, when the plan asked for it.
     pub head: Option<ChainBlock>,
+    /// S1's cap, judged at `head`, when the plan asked for it and the range reached what S1
+    /// missed: S1 was swept from where [`TradesCap::at`] puts it.
+    pub judged: Option<TradesCap>,
     /// Every filter's logs.
     pub logs: Vec<(Carried, Vec<RawLog>)>,
     /// The facts `seen_facts` holds in the range.
@@ -396,6 +426,12 @@ pub struct Swept {
 /// The first phase: `finalized`, the head when the plan asks for it, the range up to `finalized`
 /// (at most [`MAX_SWEEP_BLOCKS`]), its logs and seen facts. `None` when nothing past `plan.from`
 /// is final yet.
+///
+/// When the plan judges S1's cap and the range reaches what S1 missed, S1 is swept from the start
+/// the cap sets at the head read, and the range from the first block any filter is then swept
+/// from: a provider that refuses S1's older history, which the cap leaves out anyway, fails no
+/// sweep. A filter's failed `eth_getLogs` fails the sweep on that provider, so every filter's
+/// finality waits for it; it is logged with the filter.
 ///
 /// # Errors
 ///
@@ -415,48 +451,102 @@ pub async fn sweep<S: SeenFacts>(
         }
         let head = match plan.head {
             HeadRead::Skip => None,
-            HeadRead::Read => Some(
+            HeadRead::Read | HeadRead::Judge(_) => Some(
                 provider
                     .block(BlockTag::Latest)
                     .await?
                     .ok_or(FetchError::NoBlock(BlockTag::Latest))?,
             ),
         };
-        let last = BlockNumber::new(
-            finalized
-                .number
-                .get()
-                .min(plan.from.get().saturating_add(MAX_SWEEP_BLOCKS - 1)),
-        );
+        let judged = match (plan.head, head) {
+            (HeadRead::Judge(cap), Some(head))
+                if cap.missed <= last_swept(plan.from, finalized.number) =>
+            {
+                Some((cap, cap.at(head.number).0))
+            }
+            _ => None,
+        };
+        let starts: Vec<(Carried, &LogFilter, BlockNumber)> = plan
+            .filters
+            .iter()
+            .map(|(carried, filter, start)| match judged {
+                Some((_, trades)) if *carried == Carried::Trades => (*carried, filter, trades),
+                _ => (*carried, filter, *start),
+            })
+            .collect();
+        let from = match judged {
+            Some(_) => starts
+                .iter()
+                .map(|(_, _, start)| *start)
+                .min()
+                .unwrap_or(plan.from)
+                .max(plan.from),
+            None => plan.from,
+        };
+        if finalized.number < from {
+            return Ok(None);
+        }
+        let last = last_swept(from, finalized.number);
         let to = if last == finalized.number {
             finalized
         } else {
             let tag = BlockTag::Number(last);
             provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?
         };
-        let mut logs = Vec::with_capacity(plan.filters.len());
-        for (carried, filter, start) in &plan.filters {
-            let from = plan.from.max(*start);
-            if from <= to.number {
-                logs.push((*carried, provider.get_logs(filter, from, to.number).await?));
+        let mut logs = Vec::with_capacity(starts.len());
+        for (carried, filter, start) in starts {
+            let first = from.max(start);
+            if first <= to.number {
+                let found = provider
+                    .get_logs(filter, first, to.number)
+                    .await
+                    .inspect_err(|error| {
+                        warn!(
+                            %error,
+                            filter = ?carried,
+                            provider = %provider.config().name(),
+                            from = first.get(),
+                            to = to.number.get(),
+                            "a sweep's eth_getLogs failed: the sweep fails on this provider, and \
+                             every filter's finality waits for it"
+                        );
+                    })?;
+                logs.push((carried, found));
             }
         }
-        Ok(Some((finalized.number, to, head, logs)))
+        Ok(Some((
+            from,
+            finalized.number,
+            to,
+            head,
+            judged.map(|(cap, _)| cap),
+            logs,
+        )))
     })
     .await?;
-    let Some((finalized, to, head, logs)) = found else {
+    let Some((from, finalized, to, head, judged, logs)) = found else {
         return Ok(None);
     };
-    let seen = store.in_blocks(plan.from, to.number).await?;
+    let seen = store.in_blocks(from, to.number).await?;
     Ok(Some(Swept {
         provider,
-        from: plan.from,
+        from,
         to,
         finalized,
         head,
+        judged,
         logs,
         seen,
     }))
+}
+
+/// The last block a sweep from `from` covers: `finalized`, at most [`MAX_SWEEP_BLOCKS`] on.
+fn last_swept(from: BlockNumber, finalized: BlockNumber) -> BlockNumber {
+    BlockNumber::new(
+        finalized
+            .get()
+            .min(from.get().saturating_add(MAX_SWEEP_BLOCKS - 1)),
+    )
 }
 
 /// What the second phase checks.
@@ -556,6 +646,50 @@ mod tests {
     use polyzing_core::money::Side;
 
     use super::*;
+
+    fn n(number: u64) -> BlockNumber {
+        BlockNumber::new(number)
+    }
+
+    fn cap(start: u64, missed: u64) -> TradesCap {
+        TradesCap {
+            start: n(start),
+            missed: n(missed),
+        }
+    }
+
+    #[test]
+    fn s1_is_capped_from_its_start_only_when_what_it_missed_is_over_an_hour_old() {
+        let head = n(10_000);
+        assert_eq!(cap(9_000, 9_000).at(head), (n(9_000), None));
+        assert_eq!(cap(8_200, 8_200).at(head), (n(8_200), None));
+        // Read live below what it missed: an older start is no reason to cap.
+        assert_eq!(cap(4_600, 8_200).at(head), (n(4_600), None));
+        assert_eq!(
+            cap(4_600, 8_199).at(head),
+            (n(8_200), Some((n(4_600), n(8_199))))
+        );
+        assert_eq!(
+            cap(4_600, 4_600).at(head),
+            (n(8_200), Some((n(4_600), n(8_199))))
+        );
+        // What it missed counts from its start at the earliest.
+        assert_eq!(
+            cap(4_600, 100).at(head),
+            (n(8_200), Some((n(4_600), n(8_199))))
+        );
+        assert_eq!(cap(0, 0).at(n(100)), (n(0), None));
+        assert_eq!(cap(0, 0).at(n(0)), (n(0), None));
+        assert_eq!(cap(0, 0).at(n(1_801)), (n(1), Some((n(0), n(0)))));
+    }
+
+    #[test]
+    fn a_sweep_covers_at_most_its_block_count_up_to_finalized() {
+        assert_eq!(last_swept(n(100), n(50)), n(50));
+        assert_eq!(last_swept(n(100), n(1_000)), n(399));
+        assert_eq!(last_swept(n(100), n(399)), n(399));
+        assert_eq!(last_swept(n(u64::MAX - 5), n(u64::MAX)), n(u64::MAX));
+    }
 
     #[test]
     fn lag_states() {
