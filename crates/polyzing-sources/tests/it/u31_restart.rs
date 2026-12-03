@@ -222,8 +222,9 @@ async fn a_crash_between_two_batches_of_a_range_leaves_cursor_and_positions_cons
     while !rig.task_ended() {
         tx += 1;
         let amount = tx * 1_000;
+        // The engine stops after one finality step and the task ends, maybe in this block.
         let n = rig
-            .block(vec![Spec::transfer(tx, wallet(24), followed, 11, amount)])
+            .block_or_end(vec![Spec::transfer(tx, wallet(24), followed, 11, amount)])
             .await;
         minted.push((n, i64::try_from(amount).unwrap()));
         assert!(tx < 400, "the engine never stopped");

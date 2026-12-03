@@ -1039,6 +1039,10 @@ struct Run {
     stop: StopTrigger,
 }
 
+/// The chain task ended by itself, as it does once its engine stops.
+#[derive(Debug)]
+struct Ended;
+
 pub(crate) struct Rig {
     pub(crate) clock: ManualClock,
     pub(crate) model: Arc<Mutex<Model>>,
@@ -1371,6 +1375,12 @@ impl Rig {
 
     /// Advances one virtual second and waits only until the chain task has checked at it.
     pub(crate) async fn tick(&mut self) {
+        let ticked = self.tick_or_end().await;
+        assert!(ticked.is_ok(), "the chain task ended");
+    }
+
+    /// As [`Rig::tick`]; says `Err` when the chain task ended instead.
+    async fn tick_or_end(&mut self) -> Result<(), Ended> {
         self.clock.advance(SECOND);
         let now = self.clock.now();
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
@@ -1379,10 +1389,12 @@ impl Rig {
             stats.wait_for(|stats| stats.checked_at >= Some(now)),
         )
         .await;
-        assert!(
-            matches!(ticked, Ok(Ok(_))),
-            "the chain task never checked at {now:?}"
-        );
+        assert!(ticked.is_ok(), "the chain task never checked at {now:?}");
+        // A closed watch: the chain task ended.
+        match ticked {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(Ended),
+        }
     }
 
     pub(crate) fn stats(&self) -> ChainStats {
@@ -1438,8 +1450,8 @@ impl Rig {
     /// socket the chain task is closing is lost, so one not read soon goes again, and again
     /// whenever the fakes' subscriptions changed since. While no fake carries the heads, as after
     /// a socket closed, seconds pass until one does, for at most a minute. A head read twice
-    /// changes nothing.
-    async fn until_head_read(&mut self, n: u64) {
+    /// changes nothing. Says `Err` when the chain task ended first.
+    async fn until_head_read(&mut self, n: u64) -> Result<(), Ended> {
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut sent = None;
         let mut seconds = 0;
@@ -1450,8 +1462,11 @@ impl Rig {
                 stats.wait_for(|stats| stats.head >= Some(BlockNumber::new(n))),
             )
             .await;
-            if read.is_ok() {
-                return;
+            match read {
+                Ok(Ok(_)) => return Ok(()),
+                // A closed watch: the chain task ended.
+                Ok(Err(_)) => return Err(Ended),
+                Err(_) => {}
             }
             waited += RECHECK;
             assert!(waited < PATIENCE, "the chain task never read head {n}");
@@ -1464,7 +1479,7 @@ impl Rig {
                     seconds < 60,
                     "head {n} went out, then no fake carried the heads for a minute"
                 );
-                self.tick().await;
+                self.tick_or_end().await?;
                 seconds += 1;
                 continue;
             }
@@ -1478,7 +1493,8 @@ impl Rig {
     /// is letting go, or on a socket it is closing, is lost, so it goes again whenever the fakes'
     /// subscriptions changed meanwhile. While an old and a new subscription overlap it waits for
     /// the old one to go, and fails when two go on carrying it; while no fake carries one, as
-    /// after a socket closed, seconds pass until one does.
+    /// after a socket closed, seconds pass until one does. Unless `read` holds already, it also
+    /// fails when it holds before the note went out, or when the chain task ends.
     pub(crate) async fn notify_until(
         &mut self,
         what: &str,
@@ -1486,12 +1502,16 @@ impl Rig {
         note: &Value,
         read: impl Fn(&ChainStats) -> bool,
     ) {
+        if read(&self.stats()) {
+            return;
+        }
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut sent = None;
         let mut seconds = 0;
         let mut waited = Duration::ZERO;
         loop {
             if read(&self.stats()) {
+                assert!(sent.is_some(), "{what}: read before the note went out");
                 return;
             }
             let now = churn(&[&self.hot, &self.standby], &accepts);
@@ -1513,7 +1533,10 @@ impl Rig {
                 }
             }
             let done = tokio::time::timeout(RECHECK, stats.wait_for(&read)).await;
+            // A closed watch: the chain task ended.
+            assert!(!matches!(done, Ok(Err(_))), "{what}: the chain task ended");
             if done.is_ok() {
+                assert!(sent.is_some(), "{what}: read before the note went out");
                 return;
             }
             waited += RECHECK;
@@ -1529,10 +1552,26 @@ impl Rig {
     /// Mines a block with `logs`, announces it and its logs (unless `live` is false) to the
     /// subscribers of both fakes, and lets two seconds pass.
     pub(crate) async fn block_with(&mut self, logs: Vec<Spec>, live: bool) -> u64 {
+        let (n, read) = self.send_block(logs, live).await;
+        assert!(read.is_ok(), "the chain task ended before it read head {n}");
+        n
+    }
+
+    /// As [`Rig::block`], for a chain task meant to end by itself meanwhile, as once its engine
+    /// stops: a head it ended before reading is no failure.
+    pub(crate) async fn block_or_end(&mut self, logs: Vec<Spec>) -> u64 {
+        self.send_block(logs, true).await.0
+    }
+
+    /// As [`Rig::block_with`]; also says `Err` when the chain task ended before it read the
+    /// block's head.
+    async fn send_block(&mut self, logs: Vec<Spec>, live: bool) -> (u64, Result<(), Ended>) {
         let (n, notes) = self.mine_notes(&logs);
-        if self.announce_head(n) > 0 {
-            self.until_head_read(n).await;
-        }
+        let read = if self.announce_head(n) > 0 {
+            self.until_head_read(n).await
+        } else {
+            Ok(())
+        };
         if live {
             for (spec, note) in notes {
                 let carries = |params: &Value| is_logs(params) && matches(&params[1], &spec);
@@ -1543,7 +1582,7 @@ impl Rig {
         }
         self.second().await;
         self.second().await;
-        n
+        (n, read)
     }
 
     pub(crate) async fn block(&mut self, logs: Vec<Spec>) -> u64 {
