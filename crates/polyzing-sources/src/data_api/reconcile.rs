@@ -19,8 +19,8 @@
 //!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
 //!   walk can still tell a full-feed row's role. A row whose receipt was not found, but whose leg
-//!   the builder cannot make yet (its rows do not tell its role yet, or not all its fills are
-//!   in), stays held, and its receipt is not asked again. When its role is unknown and the
+//!   the builder cannot make yet (its rows do not tell its role yet, not all its fills are in,
+//!   or it has no chain cursor to reference yet), stays held, and its receipt is not asked again. When its role is unknown and the
 //!   taker feed is already reconciled past it, no taker walk can tell its role any more: it is
 //!   settled without a leg and counted `reconcile_role_unknown_total`. A restart forgets the
 //!   rows held this way, so it asks and counts `reconcile_api_only_total` for them again.
