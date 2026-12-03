@@ -1609,9 +1609,13 @@ fn merged_repeats_are_counted_by_feed() {
             ],
         );
         let (client, _) = client(&clock, &fake.origin());
-        let walked = bounded(walk(&client, &clock, TradeFeed::Full, limit(2), None)).await;
-        assert_eq!(walked.merged, 1);
-        assert_eq!(walked.rows.len(), 3);
+        let full = bounded(walk(&client, &clock, TradeFeed::Full, limit(2), None)).await;
+        assert_eq!((full.merged, full.rows.len()), (1, 3));
+        // Two taker walks over the same pages: two repeats.
+        for _ in 0..2 {
+            let taker = bounded(walk(&client, &clock, TradeFeed::Taker, limit(2), None)).await;
+            assert_eq!((taker.merged, taker.rows.len()), (1, 3));
+        }
         fake.shutdown().await.unwrap();
     });
     assert_eq!(
@@ -1619,10 +1623,7 @@ fn merged_repeats_are_counted_by_feed() {
         Some(&1)
     );
     assert_eq!(
-        counters
-            .get("data_api_rows_merged_total{feed=taker}")
-            .copied()
-            .unwrap_or(0),
-        0
+        counters.get("data_api_rows_merged_total{feed=taker}"),
+        Some(&2)
     );
 }
