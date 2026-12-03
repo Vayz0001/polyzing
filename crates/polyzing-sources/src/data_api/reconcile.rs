@@ -46,7 +46,8 @@
 //!   an identical replay of it replaces the retracted alert (U13h). The retraction goes once the
 //!   receipt answers, failed or not; one that failed sends nothing again, and the row is settled.
 //!   A found receipt that also shows the provisional leg's role retracts nothing: the wallet
-//!   filled both ways. A row waiting past a read's receipts keeps its chain taker leg as S1's
+//!   filled both ways. That evidence lasts while the row waits for the legs it found, so a later
+//!   answer, an unavailable receipt say, retracts nothing either. A row waiting past a read's receipts keeps its chain taker leg as S1's
 //!   demand. Two limits remain (U34f): a covered leg the chain task handed on late since its last
 //!   finality step (a sweep or an earlier receipt of the transaction) is not sent again, and the
 //!   answer can come while the leg still waits for its block's header, so a crash then loses the
@@ -260,6 +261,9 @@ struct Held {
     /// Whether its receipt found a covered taker leg a rule wanted, or `seen_facts` has its chain
     /// taker leg: a taker's fill S1 still wants even before the taker feed shows it.
     taker_leg: bool,
+    /// The roles its found receipt showed at its key: a provisional leg in one of them is real,
+    /// even while its chain leg is not in `seen_facts` yet.
+    shown: Vec<Role>,
 }
 
 impl Held {
@@ -284,6 +288,7 @@ impl Held {
             full: !group.full.is_empty(),
             asked: None,
             taker_leg: false,
+            shown: Vec::new(),
         }
     }
 
@@ -867,6 +872,10 @@ where
         let answers = self.receipts(&asks).await;
         for (group, answer) in asks.into_iter().zip(answers) {
             walk_again |= !matches!(answer, ReceiptReply::Failed);
+            let shown: Vec<Role> = [Role::Taker, Role::Maker]
+                .into_iter()
+                .filter(|role| shows(&answer, group, *role))
+                .collect();
             match self.answered(rows, group, &seen, answer, now).await? {
                 Some(Verdict::Done) => {
                     if confirmed(rows, group, &seen) {
@@ -885,6 +894,11 @@ where
                     holds.extend(self.hold(Why::Found, group, now));
                     if let Some(held) = self.held.get_mut(&group.key) {
                         held.taker_leg |= taker_leg;
+                        for role in shown {
+                            if !held.shown.contains(&role) {
+                                held.shown.push(role);
+                            }
+                        }
                     }
                 }
                 Some(Verdict::Ask) | None => {
@@ -968,6 +982,7 @@ where
             held.full |= before.full;
             held.asked = before.asked;
             held.taker_leg |= before.taker_leg;
+            held.shown.clone_from(&before.shown);
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
                 held.queued = before.queued;
@@ -976,6 +991,17 @@ where
         let holds = held.holds().collect();
         self.held.insert(group.key, held);
         holds
+    }
+
+    /// The role of `group`'s provisional leg when `seen` has a chain leg of it in the other role,
+    /// unless a found receipt showed the provisional role at its key too.
+    fn mismatch(&self, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> Option<Role> {
+        mismatched(group, seen).filter(|role| {
+            !self
+                .held
+                .get(&group.key)
+                .is_some_and(|held| held.shown.contains(role))
+        })
     }
 
     /// The hold of `key` while it waits for the legs a receipt found.
@@ -999,7 +1025,7 @@ where
                 .is_some_and(|fact| !hashed(Some(fact)))
         };
         // Retracted once the receipt answers (`answered`), which sends the chain leg again.
-        if mismatched(group, seen).is_some() {
+        if self.mismatch(group, seen).is_some() {
             return Ok(Verdict::Ask);
         }
         if confirmed(rows, group, seen) {
@@ -1067,10 +1093,11 @@ where
         answer: ReceiptReply,
         now: UtcMillis,
     ) -> Result<Option<Verdict>, EngineStopped> {
-        // The chain leg in `seen_facts` decides unless the receipt shows the provisional leg's role
-        // too: the wallet filled both ways at the key. A found one has already sent the chain leg
-        // again, as the chain task does before it answers.
-        if let Some(role) = mismatched(group, seen)
+        // The chain leg in `seen_facts` decides unless a receipt, this one or an earlier found
+        // one, shows the provisional leg's role too: the wallet filled both ways at the key. A
+        // found answer has asked the chain task to send the chain leg again, as the module doc
+        // says, though not always (U34f).
+        if let Some(role) = self.mismatch(group, seen)
             && !shows(&answer, group, role)
         {
             self.retract(leg_key(group, role), RetractReason::RoleMismatch, now)
