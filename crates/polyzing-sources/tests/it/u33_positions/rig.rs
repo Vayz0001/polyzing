@@ -7,18 +7,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use polyzing_core::clock::Clock;
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{TokenId, TxHash, Wallet};
-use polyzing_core::seams::PositionState;
+use polyzing_core::seams::{FinalizedPosition, PositionState};
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
 use polyzing_net::http::{ClientKind, HttpClient};
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::data_api::client::DataApiClient;
 use polyzing_sources::positions::tracker::PositionTracker;
+use polyzing_store::chain::ChainStore as _;
+use polyzing_store::positions::PositionStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
-use polyzing_testkit::fake_data_api::{FakeDataApi, Reply};
+use polyzing_testkit::fake_data_api::FakeDataApi;
 use polyzing_testkit::fake_rpc::RpcReply;
-use serde_json::{Value, json};
+use serde_json::Value;
 use url::Url;
 
+use super::harness::{OpenRow, serve_open};
 use crate::u31_pipeline::{Rig, Seam, Spec, following, wallet};
 
 /// Balances by wallet and token, by the block that set them.
@@ -96,8 +99,12 @@ fn answer_balances(rig: &Rig, balances: &Balances) {
 }
 
 fn credit(balances: &Balances, wallet: Wallet, block: u64, delta: i64) {
+    credit_token(balances, wallet, TOKEN, block, delta);
+}
+
+fn credit_token(balances: &Balances, wallet: Wallet, token: u64, block: u64, delta: i64) {
     let mut balances = balances.lock().unwrap_or_else(PoisonError::into_inner);
-    let history = balances.entry((wallet, token_id(TOKEN))).or_default();
+    let history = balances.entry((wallet, token_id(token))).or_default();
     let before = history
         .range(..=block)
         .next_back()
@@ -126,18 +133,19 @@ fn tx_hash(tx: u64) -> TxHash {
 /// A chain task following `followed` with the tracker as its ledger, subscribed, over a Data API
 /// with no OPEN positions and the balances the returned map holds.
 async fn started(followed: Wallet) -> (Rig, FakeDataApi, Balances) {
+    started_with(followed, Vec::new(), Arc::default()).await
+}
+
+/// A chain task following `followed` with the tracker as its ledger, subscribed, over a Data API
+/// listing `open` and `balances`.
+async fn started_with(
+    followed: Wallet,
+    open: Vec<OpenRow>,
+    balances: Balances,
+) -> (Rig, FakeDataApi, Balances) {
     let mut rig = Rig::new(following(&[followed])).await;
     let api = FakeDataApi::spawn().await.unwrap();
-    api.on("/v2/positions", |_| Reply::Body {
-        status: 200,
-        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-        body: serde_json::to_vec(&json!({
-            "data": [],
-            "pagination": {"has_more": false, "limit": 1000, "offset": 0, "next_cursor": null},
-        }))
-        .unwrap(),
-    });
-    let balances: Balances = Arc::default();
+    serve_open(&api, &Arc::new(Mutex::new(open)));
     answer_balances(&rig, &balances);
     let ledger = tracker(&rig, &api);
     rig.start_with_ledger(None, ledger, Seam::default()).await;
@@ -223,4 +231,168 @@ async fn the_engine_takes_a_trades_position_change_once_with_its_fill() {
     assert_eq!(rig.alerts(&fact), 1);
     // One revision: none that adds only the fill, which the engine could not tell apart.
     assert_eq!(rig.book().revisions.get(&fact), Some(&0));
+}
+
+/// Mines `followed` buying `amount` micro-shares of the token from wallet 0x99 in transaction
+/// `tx`, with its fill; returns the block.
+async fn buy(rig: &mut Rig, balances: &Balances, followed: Wallet, tx: u64, amount: u64) -> u64 {
+    let next = rig.model().head + 1;
+    credit(balances, followed, next, i64::try_from(amount).unwrap());
+    rig.block(vec![
+        Spec::transfer(tx, wallet(0x99), followed, TOKEN, amount),
+        Spec::fill(tx, followed, None, TOKEN, amount),
+    ])
+    .await
+}
+
+async fn restart(rig: &mut Rig, api: &FakeDataApi) {
+    let ledger = tracker(rig, api);
+    rig.start_with_ledger(None, ledger, Seam::default()).await;
+    rig.until("the chain task subscribes again", 20, Rig::subscribed_logs)
+        .await;
+}
+
+/// The rows of `wallets` and the cursor SQLite holds on disk, read with no chain task running.
+async fn on_disk(rig: &Rig, wallets: &[Wallet]) -> (Vec<FinalizedPosition>, Option<u64>) {
+    let mut rows = rig.store.finalized_positions(wallets).await.unwrap();
+    rows.sort_by_key(|row| (row.wallet, row.token));
+    let cursor = rig.store.chain_cursor().await.unwrap();
+    (rows, cursor.map(|cursor| cursor.number.get()))
+}
+
+/// The rows the finality steps committed, by wallet and token.
+fn committed(rig: &Rig) -> Vec<FinalizedPosition> {
+    rig.book().positions.values().cloned().collect()
+}
+
+fn size_of(rig: &Rig, holder: Wallet) -> Option<(i64, PositionState)> {
+    rig.book()
+        .positions
+        .get(&(holder, token_id(TOKEN)))
+        .map(|row| (row.size.as_micros(), row.state))
+}
+
+#[tokio::test]
+async fn a_kill_between_a_release_and_its_step_keeps_the_committed_rows_and_cursor_on_disk() {
+    let followed = wallet(0x11);
+    let (mut rig, api, balances) = started(followed).await;
+    for _ in 0..3 {
+        rig.block(Vec::new()).await;
+    }
+    let first = buy(&mut rig, &balances, followed, 1, 5_000_000).await;
+    rig.until("the first buy is final", 40, |rig| rig.cursor() >= first)
+        .await;
+    let second = buy(&mut rig, &balances, followed, 2, 2_000_000).await;
+    rig.block(Vec::new()).await;
+    let fact = FactKey::position_change(followed, token_id(TOKEN), tx_hash(2));
+    assert_eq!(rig.alerts(&fact), 1, "released and sent");
+    assert!(rig.cursor() < second, "no step has passed it");
+    let before = committed(&rig);
+    rig.kill().await;
+
+    let (rows, cursor) = on_disk(&rig, &[followed]).await;
+    assert_eq!(rows, before);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.size.as_micros(), row.state))
+            .collect::<Vec<_>>(),
+        vec![(5_000_000, PositionState::Known)]
+    );
+    assert_eq!(cursor, Some(rig.cursor()));
+    assert!(cursor.is_some_and(|cursor| cursor >= first && cursor < second));
+
+    restart(&mut rig, &api).await;
+    rig.until("the replayed buy is final", 60, |rig| {
+        rig.cursor() >= second
+    })
+    .await;
+    assert_eq!(
+        size_of(&rig, followed),
+        Some((7_000_000, PositionState::Known))
+    );
+    assert_eq!(rig.alerts(&fact), 1, "the replay sends nothing new");
+}
+
+#[tokio::test]
+async fn a_kill_inside_a_new_wallets_backfill_keeps_no_row_of_it_and_the_rest_on_disk() {
+    let kept = wallet(0x11);
+    let added = wallet(0x12);
+    let (mut rig, api, balances) = started(kept).await;
+    for _ in 0..3 {
+        rig.block(Vec::new()).await;
+    }
+    let first = buy(&mut rig, &balances, kept, 1, 5_000_000).await;
+    rig.until("kept's buy is final", 40, |rig| rig.cursor() >= first)
+        .await;
+    rig.model().fail_backfill_of = Some(added);
+    rig.set_interest(following(&[kept, added]));
+    rig.until("the new wallet is covered", 10, |rig| {
+        rig.stats().subscriptions == 3
+    })
+    .await;
+    let mut received = 0;
+    for tx in 10..14 {
+        buy(&mut rig, &balances, added, tx, 1_000_000).await;
+        received += 1_000_000;
+    }
+    let before = committed(&rig);
+    rig.kill().await;
+
+    let (rows, cursor) = on_disk(&rig, &[kept, added]).await;
+    assert_eq!(rows, before);
+    assert!(!rows.is_empty() && rows.iter().all(|row| row.wallet == kept));
+    assert_eq!(cursor, Some(rig.cursor()));
+
+    rig.model().fail_backfill_of = None;
+    restart(&mut rig, &api).await;
+    let last = rig.model().head;
+    rig.until("finality passes the new wallet's blocks", 60, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    assert_eq!(size_of(&rig, added), Some((received, PositionState::Known)));
+    assert_eq!(size_of(&rig, kept), Some((5_000_000, PositionState::Known)));
+}
+
+#[tokio::test]
+async fn ten_thousand_open_tokens_are_read_in_fifty_balance_calls_under_an_advancing_head() {
+    let followed = wallet(0x11);
+    let balances: Balances = Arc::default();
+    let open: Vec<OpenRow> = (1..=10_000_u64)
+        .map(|n| {
+            credit_token(&balances, followed, n, 1, i64::try_from(n).unwrap() * 1_000);
+            let size = i64::try_from(n).unwrap() * 1_000;
+            OpenRow::ctf(followed, token_id(n), size)
+        })
+        .collect();
+    let (mut rig, _api, _) = started_with(followed, open, balances).await;
+    let mut steps = 0;
+    while rig
+        .book()
+        .positions
+        .keys()
+        .filter(|(wallet, _)| *wallet == followed)
+        .count()
+        < 10_000
+    {
+        rig.block(Vec::new()).await;
+        steps += 1;
+        assert!(steps < 60, "the seed is committed");
+    }
+    let calls = [&rig.hot, &rig.standby]
+        .iter()
+        .map(|fake| {
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "eth_call")
+                .count()
+        })
+        .sum::<usize>();
+    assert_eq!(calls, 50);
+    let book = rig.book();
+    for n in 1..=10_000_u64 {
+        let row = &book.positions[&(followed, token_id(n))];
+        assert_eq!(row.size.as_micros(), i64::try_from(n).unwrap() * 1_000);
+        assert_eq!(row.state, PositionState::Known);
+    }
 }

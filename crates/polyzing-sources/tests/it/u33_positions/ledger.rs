@@ -10,7 +10,7 @@ use polyzing_core::event::kinds::PositionChangeKind::{
 };
 use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId, Wallet};
 use polyzing_core::money::Side;
-use polyzing_core::seams::{PositionState, UnknownReason};
+use polyzing_core::seams::{FinalizedPosition, PositionState, UnknownReason};
 use polyzing_sources::chain::ProviderState;
 use polyzing_sources::chain::contracts::{ContractRegistry, ContractRole};
 use polyzing_sources::chain::decode::DecodedLog;
@@ -1174,6 +1174,37 @@ async fn a_combo_and_a_hundred_quiet_positions_stay_known_over_three_audits() {
             "token {n}"
         );
     }
+    assert_eq!(
+        harness.stored(followed, combo),
+        None,
+        "the listed combo is never judged"
+    );
+}
+
+#[tokio::test]
+async fn a_held_combo_missing_from_open_is_never_judged() {
+    let combo = {
+        let mut bytes = [3_u8; 32];
+        bytes[31] = 1;
+        TokenId::from_be_bytes(bytes)
+    };
+    let (mut harness, followed) = resumed(4).await;
+    harness.rows.commit(&[FinalizedPosition {
+        token: combo,
+        protocol: ProtocolVersion::PmV2,
+        ..row(followed, combo, shares(50), SEED + 5)
+    }]);
+    harness.chain.credit(followed, combo, SEED, shares(50));
+    harness.restart();
+    harness.follow(followed).await;
+    // Token 1 agrees; the combo, whose market is its own id's, is left out.
+    *harness.open.lock().unwrap() = vec![OpenRow::ctf(followed, token(1), shares(4))];
+    run_audits(&mut harness, 3).await;
+    let held = harness.rows.get(followed, combo).unwrap();
+    assert_eq!(
+        (held.size.as_micros(), held.state, held.baseline_block.get()),
+        (shares(50), KNOWN, SEED)
+    );
 }
 
 #[tokio::test]
@@ -1207,7 +1238,41 @@ async fn a_trade_racing_the_audit_does_not_flip() {
         vec![row]
     };
     let (harness, followed) = audited(0, racing, 3).await;
-    assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
+    assert_eq!(
+        token_one(&harness, followed),
+        (shares(4), KNOWN, SEED),
+        "never re-baselined"
+    );
+}
+
+#[tokio::test]
+async fn a_position_that_changes_while_its_audit_reads_is_compared_next_time() {
+    let (mut harness, followed) = audited(0, |_| Vec::new(), 0).await;
+    let mut size = 4;
+    for (tx_n, block) in [(1, SEED + 6), (2, SEED + 7)] {
+        size += 8;
+        // The API already lists the size after the trade the audit races.
+        *harness.open.lock().unwrap() = vec![OpenRow::ctf(followed, token(1), shares(size))];
+        harness.now = harness
+            .now
+            .saturating_add(AUDIT_EVERY.saturating_mul(2) + Duration::from_secs(1));
+        let before = harness.tracker.audits_read();
+        // The audit starts: it holds the size before the trade.
+        harness.tick();
+        let bought = harness.mine(
+            block,
+            tx_n,
+            &[Move::trade(wallet(0x99), followed, token(1), shares(8))],
+        );
+        harness.release(&bought);
+        harness
+            .until("the audit reads", |harness| {
+                harness.tracker.audits_read() > before
+            })
+            .await;
+        harness.finalize(block);
+    }
+    assert_eq!(token_one(&harness, followed), (shares(20), KNOWN, SEED));
 }
 
 /// The stored size, state and baseline block of `wallet`'s token 1.

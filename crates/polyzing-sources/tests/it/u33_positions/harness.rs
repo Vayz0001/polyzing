@@ -169,6 +169,14 @@ fn hex(bytes: &[u8]) -> String {
     format!("0x{digits}")
 }
 
+/// `api` lists the rows `open` holds as each request comes.
+pub(crate) fn serve_open(api: &FakeDataApi, open: &Arc<Mutex<Vec<OpenRow>>>) {
+    let served = Arc::clone(open);
+    api.on("/v2/positions", move |request| {
+        pages(&lock(&served), request)
+    });
+}
+
 /// `rows` as `/v2/positions` pages of 1,000.
 fn pages(rows: &[OpenRow], request: &Request) -> Reply {
     let (row, pagination) = template();
@@ -325,10 +333,7 @@ impl Harness {
     pub(crate) async fn new() -> Self {
         let api = FakeDataApi::spawn().await.unwrap();
         let open: Arc<Mutex<Vec<OpenRow>>> = Arc::default();
-        let served = Arc::clone(&open);
-        api.on("/v2/positions", move |request| {
-            pages(&lock(&served), request)
-        });
+        serve_open(&api, &open);
         let rows = Arc::new(Rows::default());
         let (health, _) = watch::channel(health(ProviderState::Fresh, SEED, START));
         let clock = ManualClock::new(START);
