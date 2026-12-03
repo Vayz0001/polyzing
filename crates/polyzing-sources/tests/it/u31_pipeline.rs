@@ -244,6 +244,8 @@ pub(crate) struct Model {
     pub(crate) shift: Option<(u64, u64)>,
     /// Log subscriptions are refused while set.
     pub(crate) refuse_logs: bool,
+    /// S1's log subscription alone is refused while set.
+    pub(crate) refuse_trades: bool,
     /// The hot provider leaves `eth_getLogs` by range unanswered while set.
     pub(crate) hot_hangs_ranges: bool,
     /// The hot provider answers a block header asked for by number or hash with 429 and
@@ -566,6 +568,20 @@ pub(crate) fn is_heads(params: &Value) -> bool {
 
 pub(crate) fn is_logs(params: &Value) -> bool {
     params[0] == "logs"
+}
+
+/// Whether `params` subscribe to S1: `OrderFilled` filtered on its fourth topic, the taker.
+fn is_trades(params: &Value) -> bool {
+    let order_filled = hex(&abi::ORDER_FILLED);
+    is_logs(params)
+        && params[1]["topics"].as_array().is_some_and(|topics| {
+            topics.len() == 4
+                && topics[0].as_array().is_some_and(|words| {
+                    words
+                        .iter()
+                        .any(|word| word.as_str() == Some(&order_filled))
+                })
+        })
 }
 
 /// What the fake engine booked, across restarts.
@@ -1158,7 +1174,10 @@ impl Rig {
             let subscribe = Arc::clone(&model);
             fake.on("eth_subscribe", move |params| {
                 let model = lock(&subscribe);
-                if model.down_on(on_hot) || (model.refuse_logs && is_logs(params)) {
+                if model.down_on(on_hot)
+                    || (model.refuse_logs && is_logs(params))
+                    || (model.refuse_trades && is_trades(params))
+                {
                     RpcReply::Error {
                         code: -32_000,
                         message: "down".to_owned(),
@@ -2650,6 +2669,14 @@ fn sweeps_with(fake: &FakeRpc, from: usize, n: u64) -> usize {
     sweeps
 }
 
+/// Calls on `fake` that asked `eth_getBlockByNumber` for `tag`.
+fn block_calls(fake: &FakeRpc, tag: &str) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| call.method == "eth_getBlockByNumber" && call.params[0] == tag)
+        .count()
+}
+
 /// Calls on `fake` from the `from`th on that asked `eth_getLogs` for a range.
 fn range_calls(fake: &FakeRpc, from: usize) -> usize {
     fake.calls()
@@ -3084,6 +3111,61 @@ async fn a_failed_read_of_recorded_revisions_holds_the_facts_and_never_ends_the_
         .await;
     assert_eq!(rig.alerts(&fill.leg()), 1);
     assert!(rig.book().finals.contains(&fill.leg()));
+}
+
+/// A head a sweep reads over HTTPS is taken only when it is more than 400 blocks past the
+/// sockets' head: 400 past is left to the sockets, 401 past is taken.
+#[tokio::test]
+async fn an_https_head_is_taken_only_more_than_400_blocks_past_the_sockets() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().refuse_trades = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..15 {
+        rig.block(Vec::new()).await;
+    }
+    let socket_head = rig.model().head;
+    assert_eq!(rig.stats().head, Some(BlockNumber::new(socket_head)));
+    for _ in 0..400 {
+        rig.model().mine(Vec::new());
+    }
+    let heads_read =
+        |rig: &Rig| block_calls(&rig.hot, "latest") + block_calls(&rig.standby, "latest");
+    let read_before = heads_read(&rig);
+    for _ in 0..12 {
+        rig.announce_head(socket_head);
+        rig.tick().await;
+        rig.settle().await;
+    }
+    assert!(
+        heads_read(&rig) > read_before,
+        "precondition: a sweep read the head over HTTPS"
+    );
+    assert_eq!(
+        rig.stats().head,
+        Some(BlockNumber::new(socket_head)),
+        "a head 400 blocks past the sockets' is left to them"
+    );
+    rig.model().mine(Vec::new());
+    for _ in 0..12 {
+        rig.announce_head(socket_head);
+        rig.tick().await;
+        rig.settle().await;
+    }
+    assert_eq!(
+        rig.stats().head,
+        Some(BlockNumber::new(socket_head + 401)),
+        "a head 401 blocks past the sockets' is taken"
+    );
 }
 
 /// The finality states, by name.
