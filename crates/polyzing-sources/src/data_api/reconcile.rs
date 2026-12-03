@@ -21,7 +21,8 @@
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker walk
 //!   can still tell a full-feed row's role. Each keeps its holds through a walk that does not read
 //!   it (one that rejects the row, say), since past it no walk would read the row again, until no
-//!   rule wants it any more (its wallet unfollowed, say). One whose receipt found a taker leg S1
+//!   rule wants it any more (its wallet unfollowed, say). Such a walk still asks the receipt of
+//!   one held for it, from the rows it was held with, in the same queue as the rows it read. One whose receipt found a taker leg S1
 //!   wants stays wanted as a taker's fill before the taker feed shows it. A row whose receipt was
 //!   not found, but whose leg the builder cannot make yet (its rows do not tell its role yet, not
 //!   all its fills are in, or it has no chain cursor to reference yet), stays held without asking
@@ -39,7 +40,20 @@
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
-//!   retracts nothing (positive evidence only).
+//!   retracts nothing (positive evidence only). A chain leg in `seen_facts` decides alone, but
+//!   its receipt is still asked first, so the chain task sends that leg again: the engine may
+//!   have seen it and stopped it, by a cooldown say, before the provisional leg alerted, and only
+//!   an identical replay of it replaces the retracted alert (U13h). The retraction goes once the
+//!   receipt answers, failed or not; one that failed sends nothing again, and the row is settled.
+//!   A found receipt that also shows the provisional leg's role retracts nothing: the wallet
+//!   filled both ways. That evidence lasts while the row waits for the legs it found, so a later
+//!   answer, an unavailable receipt say, retracts nothing either. A row waiting past a read's
+//!   receipts keeps its chain taker leg as S1's demand. Three limits remain (U34f): a covered leg
+//!   the chain task handed on late since its last finality step (a sweep or an earlier receipt of
+//!   the transaction) is not sent again; the answer can come while the leg still waits for its
+//!   block's header, so a crash then loses the replay after the retraction and
+//!   `reconciled_through` went; and a removed log in a receipt still shows its role, since the
+//!   answer does not mark it, so it can keep a wrong provisional leg from being retracted.
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
@@ -246,9 +260,15 @@ struct Held {
     queued: u64,
     /// The judgement its receipt was last asked in, if it was.
     asked: Option<u64>,
-    /// Whether its receipt found a covered taker leg a rule wanted: a taker's fill S1 still wants
-    /// even before the taker feed shows it.
+    /// Whether its receipt found a covered taker leg a rule wanted, or `seen_facts` has its chain
+    /// taker leg: a taker's fill S1 still wants even before the taker feed shows it.
     taker_leg: bool,
+    /// The roles its found receipt showed at its key: a provisional leg in one of them is real,
+    /// even while its chain leg is not in `seen_facts` yet.
+    shown: Vec<Role>,
+    /// The roles of the covered legs a rule wants that its found receipt showed: it waits for
+    /// every one of them, not just the first to land.
+    owed: Vec<Role>,
 }
 
 impl Held {
@@ -273,6 +293,8 @@ impl Held {
             full: !group.full.is_empty(),
             asked: None,
             taker_leg: false,
+            shown: Vec::new(),
+            owed: Vec::new(),
         }
     }
 
@@ -311,6 +333,9 @@ struct Unmatched {
 /// The rows of one read to judge, with what the reconciler knows of them.
 struct Rows {
     groups: Vec<RowGroup>,
+    /// The groups among them no walk read this turn, kept from an earlier walk while their
+    /// receipts are owed: their rows may be stale.
+    kept: HashSet<RowKey>,
     takers: bool,
     followed: BTreeSet<Wallet>,
 }
@@ -339,15 +364,6 @@ enum Verdict {
     /// It waits: a receipt failed, or its found legs are not in `seen_facts` yet. `taker_leg`: its
     /// receipt found a covered taker leg a rule wants.
     Held { taker_leg: bool },
-}
-
-/// What a judgement read its rows from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    /// A walk of the feeds this turn.
-    Walk,
-    /// The rows an earlier walk read, kept while only their receipts are owed.
-    ReceiptsOnly,
 }
 
 /// Why a row not on chain made no leg yet.
@@ -502,7 +518,7 @@ where
             self.count(Count::FailedRead);
             return Ok(());
         };
-        let rows = Rows {
+        let mut rows = Rows {
             groups: group(&both, &followed)
                 .into_iter()
                 .filter(|group| {
@@ -511,13 +527,17 @@ where
                         && !self.judged.contains_key(&group.key)
                 })
                 .collect(),
+            kept: HashSet::new(),
             takers,
             followed,
         };
-        let Some(holds) = self
-            .judge(&rows, &gaps, cursor, marks, now, Pass::Walk)
-            .await?
-        else {
+        // A row held for its receipt that this walk did not read, its wallet unfollowed while S1
+        // still wants it say, takes its turn in the receipt queue from the rows it was held with:
+        // while the cursor moves, no receipts-only turn would ask it.
+        let waiting = self.waiting(&rows, now);
+        rows.kept = waiting.iter().map(|group| group.key).collect();
+        rows.groups.extend(waiting);
+        let Some(holds) = self.judge(&rows, &gaps, cursor, marks, now).await? else {
             self.count(Count::FailedRead);
             return Ok(());
         };
@@ -573,30 +593,36 @@ where
     ) -> Result<(), EngineStopped> {
         let mut rows = Rows {
             groups: Vec::new(),
+            kept: HashSet::new(),
             takers,
             followed,
         };
-        // Only rows the walks would still hold: one no rule wants, or older than a walk reaches,
-        // is dropped below instead of asked again.
+        rows.groups = self.waiting(&rows, now);
+        rows.kept = rows.groups.iter().map(|group| group.key).collect();
+        let judged = self.judge(&rows, gaps, cursor, marks, now).await?;
+        if judged.is_none() {
+            self.count(Count::FailedRead);
+        }
+        self.settle_chain_only(marks, now);
+        Ok(())
+    }
+
+    /// The rows held for their receipts that the walks would still hold and `rows` lack, oldest
+    /// first: one no rule wants, or older than a walk reaches, is dropped by the judgement instead
+    /// of asked again.
+    fn waiting(&self, rows: &Rows, now: UtcMillis) -> Vec<RowGroup> {
+        let read: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
         let mut groups: Vec<RowGroup> = self
             .held
             .iter()
-            .filter(|(key, held)| held.kept(key.wallet, &rows, now))
+            .filter(|(key, held)| !read.contains(key) && held.kept(key.wallet, rows, now))
             .filter_map(|(_, held)| match &held.why {
                 Why::Receipt(group) => Some(group.clone()),
                 Why::Found | Why::Deferred => None,
             })
             .collect();
         groups.sort_by_key(group_at);
-        rows.groups = groups;
-        let judged = self
-            .judge(&rows, gaps, cursor, marks, now, Pass::ReceiptsOnly)
-            .await?;
-        if judged.is_none() {
-            self.count(Count::FailedRead);
-        }
-        self.settle_chain_only(marks, now);
-        Ok(())
+        groups
     }
 
     /// `feed` read newest first back to `mark` when `due`; else a walk that read nothing and
@@ -779,7 +805,6 @@ where
         cursor: ChainBlock,
         marks: Marks,
         now: UtcMillis,
-        pass: Pass,
     ) -> Result<Option<Vec<(TradeFeed, UtcMillis)>>, EngineStopped> {
         self.judgements = self.judgements.saturating_add(1);
         let keys: Vec<FactKey> = rows
@@ -803,16 +828,14 @@ where
         // for something other than its receipt.
         let mut walk_again = false;
         let mut wanting: Vec<&RowGroup> = Vec::new();
-        let mut confirmed: Vec<&RowGroup> = Vec::new();
+        let mut compared: Vec<&RowGroup> = Vec::new();
         let mut unfound: Vec<RowGroup> = Vec::new();
         for group in &rows.groups {
             let verdict = self.compare(rows, group, &seen, gaps, now).await?;
             match verdict {
                 Verdict::Done => {
-                    if [Role::Taker, Role::Maker].into_iter().any(|role| {
-                        rows.accepts(group, role) && hashed(seen.get(&leg_key(group, role)))
-                    }) {
-                        confirmed.push(group);
+                    if sizes(rows, group, &seen) {
+                        compared.push(group);
                     }
                     self.settled(group);
                 }
@@ -841,16 +864,35 @@ where
         let asks = wanting;
         for group in later {
             holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
+            // A chain taker leg in seen_facts, of a role mismatch say, is a taker's fill S1 still
+            // wants while it waits, even if no taker feed has shown it.
+            if hashed(seen.get(&leg_key(group, Role::Taker)))
+                && let Some(held) = self.held.get_mut(&group.key)
+            {
+                held.taker_leg = true;
+            }
         }
-        self.compare_sizes(&confirmed).await;
         let answers = self.receipts(&asks).await;
         for (group, answer) in asks.into_iter().zip(answers) {
             walk_again |= !matches!(answer, ReceiptReply::Failed);
+            let shown: Vec<Role> = [Role::Taker, Role::Maker]
+                .into_iter()
+                .filter(|role| shows(&answer, group, *role))
+                .collect();
+            let owed: Vec<Role> = [Role::Taker, Role::Maker]
+                .into_iter()
+                .filter(|role| rows.accepts(group, *role) && brings(&answer, group, *role))
+                .collect();
             match self.answered(rows, group, &seen, answer, now).await? {
-                Some(Verdict::Done) => self.settled(group),
+                Some(Verdict::Done) => {
+                    if sizes(rows, group, &seen) {
+                        compared.push(group);
+                    }
+                    self.settled(group);
+                }
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
                 // walk this answer resumes builds its leg from fresh rows, asking no receipt.
-                Some(Verdict::Build) if pass == Pass::ReceiptsOnly => {
+                Some(Verdict::Build) if rows.kept.contains(&group.key) => {
                     holds.extend(self.hold(Why::Deferred, group, now));
                 }
                 Some(Verdict::Build) => unfound.push(group.clone()),
@@ -859,6 +901,16 @@ where
                     holds.extend(self.hold(Why::Found, group, now));
                     if let Some(held) = self.held.get_mut(&group.key) {
                         held.taker_leg |= taker_leg;
+                        for role in shown {
+                            if !held.shown.contains(&role) {
+                                held.shown.push(role);
+                            }
+                        }
+                        for role in owed {
+                            if !held.owed.contains(&role) {
+                                held.owed.push(role);
+                            }
+                        }
                     }
                 }
                 Some(Verdict::Ask) | None => {
@@ -869,6 +921,7 @@ where
                 }
             }
         }
+        self.compare_sizes(&compared).await;
         let unbuilt = self.emit_unfound(&unfound, cursor, now).await?;
         for group in &unfound {
             let why = unbuilt
@@ -941,6 +994,8 @@ where
             held.full |= before.full;
             held.asked = before.asked;
             held.taker_leg |= before.taker_leg;
+            held.shown.clone_from(&before.shown);
+            held.owed.clone_from(&before.owed);
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
                 held.queued = before.queued;
@@ -949,6 +1004,17 @@ where
         let holds = held.holds().collect();
         self.held.insert(group.key, held);
         holds
+    }
+
+    /// The role of `group`'s provisional leg when `seen` has a chain leg of it in the other role,
+    /// unless a found receipt showed the provisional role at its key too.
+    fn mismatch(&self, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> Option<Role> {
+        mismatched(group, seen).filter(|role| {
+            !self
+                .held
+                .get(&group.key)
+                .is_some_and(|held| held.shown.contains(role))
+        })
     }
 
     /// The hold of `key` while it waits for the legs a receipt found.
@@ -967,29 +1033,31 @@ where
         gaps: &[(UtcMillis, UtcMillis)],
         now: UtcMillis,
     ) -> Result<Verdict, EngineStopped> {
-        let chain = |role: Role| hashed(seen.get(&leg_key(group, role)));
         let provisional = |role: Role| {
             seen.get(&leg_key(group, role))
                 .is_some_and(|fact| !hashed(Some(fact)))
         };
-        let mut retracted = false;
-        for role in [Role::Taker, Role::Maker] {
-            if provisional(role) && chain(other(role)) {
-                self.retract(leg_key(group, role), RetractReason::RoleMismatch, now)
-                    .await?;
-                retracted = true;
-            }
+        // Retracted once the receipt answers (`answered`), which sends the chain leg again.
+        if self.mismatch(group, seen).is_some() {
+            return Ok(Verdict::Ask);
         }
-        if [Role::Taker, Role::Maker]
-            .into_iter()
-            .any(|role| rows.accepts(group, role) && chain(role))
+        // A found row waits for every leg its receipt found, so reconciled_through does not pass
+        // one still on its way while another is in `seen_facts`.
+        if let Some(found) = self.found(&group.key)
+            && found
+                .owed
+                .iter()
+                .any(|role| !hashed(seen.get(&leg_key(group, *role))))
         {
-            if self.found(&group.key).is_none() {
-                self.count(Count::Confirmed);
+            if now.saturating_duration_since(found.since) < FOUND_WAIT {
+                return Ok(Verdict::Held { taker_leg: false });
             }
             return Ok(Verdict::Done);
         }
-        if retracted {
+        if confirmed(rows, group, seen) {
+            if self.found(&group.key).is_none() {
+                self.count(Count::Confirmed);
+            }
             return Ok(Verdict::Done);
         }
         if let Some(found) = self.found(&group.key) {
@@ -1051,6 +1119,20 @@ where
         answer: ReceiptReply,
         now: UtcMillis,
     ) -> Result<Option<Verdict>, EngineStopped> {
+        // The chain leg in `seen_facts` decides unless a receipt, this one or an earlier found
+        // one, shows the provisional leg's role too: the wallet filled both ways at the key. A
+        // found answer has asked the chain task to send the chain leg again, as the module doc
+        // says, though not always (U34f).
+        if let Some(role) = self.mismatch(group, seen)
+            && !shows(&answer, group, role)
+        {
+            self.retract(leg_key(group, role), RetractReason::RoleMismatch, now)
+                .await?;
+            if confirmed(rows, group, seen) && self.found(&group.key).is_none() {
+                self.count(Count::Confirmed);
+            }
+            return Ok(Some(Verdict::Done));
+        }
         let provisional: Vec<Role> = [Role::Taker, Role::Maker]
             .into_iter()
             .filter(|role| {
@@ -1269,6 +1351,43 @@ fn receipt_retraction(role: Role, mine: &[&ReceiptLeg], whole: bool) -> Option<R
     } else {
         Some(RetractReason::RoleMismatch)
     }
+}
+
+/// The role of `group`'s provisional leg when `seen` has a chain leg of it in the other role.
+fn mismatched(group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> Option<Role> {
+    [Role::Taker, Role::Maker].into_iter().find(|role| {
+        let mine = seen.get(&leg_key(group, *role));
+        mine.is_some() && !hashed(mine) && hashed(seen.get(&leg_key(group, other(*role))))
+    })
+}
+
+/// Whether `answer` is a found receipt with a covered leg of `group` in `role`: one the chain
+/// task sends.
+fn brings(answer: &ReceiptReply, group: &RowGroup, role: Role) -> bool {
+    matches!(answer, ReceiptReply::Found { legs, .. } if legs
+        .iter()
+        .any(|leg| leg.covered && leg.role == role && leg_row(&leg.key) == Some(group.key)))
+}
+
+/// Whether `answer` is a found receipt with a leg of `group` in `role`.
+fn shows(answer: &ReceiptReply, group: &RowGroup, role: Role) -> bool {
+    matches!(answer, ReceiptReply::Found { legs, .. } if legs
+        .iter()
+        .any(|leg| leg.role == role && leg_row(&leg.key) == Some(group.key)))
+}
+
+/// Whether `group`'s rows are compared with its chain legs' stored shares: a chain leg answers
+/// them, and a walk read them this turn. Kept rows may be stale, their wallet unfollowed since
+/// say: their key and chain legs still decide a retraction, but not a size.
+fn sizes(rows: &Rows, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
+    !rows.kept.contains(&group.key) && confirmed(rows, group, seen)
+}
+
+/// Whether `seen` has a chain leg of `group` in a role that answers its rows.
+fn confirmed(rows: &Rows, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
+    [Role::Taker, Role::Maker]
+        .into_iter()
+        .any(|role| rows.accepts(group, role) && hashed(seen.get(&leg_key(group, role))))
 }
 
 fn leg_key(group: &RowGroup, role: Role) -> FactKey {

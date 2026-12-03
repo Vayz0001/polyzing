@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -80,6 +80,23 @@ pub(super) fn row_of(spec: &Spec, n: u64, shares: i64) -> TradeRow {
     }
 }
 
+/// The leg key `key` in the other role.
+pub(super) fn other_role(key: &FactKey) -> Option<FactKey> {
+    let (tx, wallet, token, side, role) = leg_identity(key)?;
+    let other = match role {
+        Role::Taker => Role::Maker,
+        Role::Maker => Role::Taker,
+    };
+    Some(FactKey::trade_leg(
+        polyzing_core::event::fact::ChainId::POLYGON,
+        tx,
+        wallet,
+        token,
+        side,
+        other,
+    ))
+}
+
 /// `spec`'s leg key in `role`.
 pub(super) fn leg_in(spec: &Spec, role: Role) -> FactKey {
     let (tx, wallet, token, side, _) = leg_identity(&spec.leg()).unwrap();
@@ -126,6 +143,8 @@ pub(super) struct Book {
     pub(super) cursor: Option<ChainBlock>,
     /// Every trade leg taken, in order.
     pub(super) legs: Vec<Envelope>,
+    /// The keys a provisional leg alerted on.
+    pub(super) provisional: BTreeSet<FactKey>,
 }
 
 /// A fact sink that commits like the engine: seen facts, finality steps and source cursors.
@@ -136,6 +155,8 @@ pub(super) struct Lane {
     /// While set, facts are taken but not committed yet, as by an engine that lags: every leg
     /// taken alerts.
     pub(super) lagging: Mutex<bool>,
+    /// Keys whose first sighting a rule's gate stops, as a cooldown would: seen, no alert.
+    pub(super) suppressed: Mutex<BTreeSet<FactKey>>,
 }
 
 impl Lane {
@@ -145,6 +166,7 @@ impl Lane {
             clock,
             book: Mutex::default(),
             lagging: Mutex::new(false),
+            suppressed: Mutex::default(),
         }
     }
 
@@ -218,10 +240,13 @@ impl Lane {
             .await
             .unwrap();
         let (change, alert) = match seen.first() {
-            None => (Some(SeenChange::First(state)), true),
+            None => (
+                Some(SeenChange::First(state)),
+                !lock(&self.suppressed).contains(&key),
+            ),
             Some(fact) if fact.retracted => (Some(SeenChange::Update(state)), true),
             Some(fact) if envelope.revision < fact.state.revision => (None, false),
-            Some(fact) if fact.state.content_hash == hash => (None, false),
+            Some(fact) if fact.state.content_hash == hash => (None, self.replaces(&envelope)),
             Some(_) => (Some(SeenChange::Update(state)), false),
         };
         if let Some(change) = change {
@@ -230,6 +255,9 @@ impl Lane {
         let mut book = lock(&self.book);
         if alert {
             *book.alerts.entry(key.clone()).or_default() += 1;
+            if envelope.finality == Finality::Provisional {
+                book.provisional.insert(key.clone());
+            }
         }
         let took = match &envelope.kind {
             EventKind::TradeLeg(_) => Took::Leg {
@@ -244,6 +272,18 @@ impl Lane {
         if matches!(envelope.kind, EventKind::TradeLeg(_)) {
             book.legs.push(envelope);
         }
+    }
+
+    /// Whether an identical replay of `envelope` fires as the engine's replacement (U13h): a
+    /// chain leg without an alert, whose other-role key a provisional leg alerted on.
+    fn replaces(&self, envelope: &Envelope) -> bool {
+        let EventKind::TradeLeg(leg) = &envelope.kind else {
+            return false;
+        };
+        let book = lock(&self.book);
+        leg.block_hash.is_some()
+            && !book.alerts.contains_key(&envelope.fact_key)
+            && other_role(&envelope.fact_key).is_some_and(|other| book.provisional.contains(&other))
     }
 
     pub(super) async fn seen(&self, key: &FactKey, change: SeenChange, now: UtcMillis) {
