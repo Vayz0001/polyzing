@@ -11,7 +11,8 @@ use polyzing_core::seams::SourcePart as HealthPart;
 use polyzing_sources::health::{ChainWatch, Condition, HEADS_STALE_AFTER};
 
 use super::{
-    DEPTH, Down, PATIENCE, Rig, SECOND, Spec, interest, is_heads, pipeline_state, trades, wallet,
+    DEPTH, Down, PATIENCE, Rig, SECOND, Spec, following, interest, is_heads, pipeline_state,
+    trades, wallet,
 };
 
 /// Mines an empty block and sends its head to whichever fake carries the heads, without waiting
@@ -47,9 +48,9 @@ async fn second_or_held(rig: &Rig) {
     );
 }
 
-/// The hot provider goes down and S1 is refused, then 15 blocks pass: the standby's socket carries
-/// the heads and the wallet's subscriptions, so no provider polls the head, and S1's gap stays
-/// open, so every sweep reads the head over HTTPS.
+/// The hot provider goes down and S1, if wanted, is refused, then 15 blocks pass: the standby's
+/// socket carries the heads and the wallet's subscriptions, so no provider polls the head. With S1
+/// wanted, its gap stays open, so every sweep reads the head over HTTPS; without, none does.
 async fn sockets_on_the_standby(rig: &mut Rig) {
     {
         let mut model = rig.model();
@@ -95,8 +96,9 @@ async fn heads_reach_the_health_page_while_the_engine_holds_the_facts_lane() {
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
     rig.hold_facts(true);
-    // Each sweep sends a finality step, 10 s apart: the first after the hold waits.
-    for _ in 0..15 {
+    // Each sweep sends a finality step, 10 s apart: the first after the hold waits. A minute of
+    // heads, six sweeps, leaves room for sweeps that finish late in real time.
+    for _ in 0..30 {
         if rig.health().engine_backpressure {
             break;
         }
@@ -115,13 +117,15 @@ async fn heads_reach_the_health_page_while_the_engine_holds_the_facts_lane() {
     for _ in 0..8 {
         let n = head_out(&rig);
         let sent_at = rig.clock.now();
+        // A bool, not the watch's read guard, which would block the chain task's next publish.
         let reached = tokio::time::timeout(
             PATIENCE,
             health.wait_for(|health| health.head.map(|head| head.number.get()) == Some(n)),
         )
-        .await;
+        .await
+        .is_ok_and(|read| read.is_ok());
         assert!(
-            matches!(reached, Ok(Ok(_))),
+            reached,
             "head {n} never reached the health page while the engine held the lane: {:?}",
             rig.health()
         );
@@ -134,6 +138,18 @@ async fn heads_reach_the_health_page_while_the_engine_holds_the_facts_lane() {
         assert!(
             now.engine_backpressure,
             "the chain task still waits on the engine"
+        );
+        let carrying: Vec<_> = now
+            .providers
+            .iter()
+            .filter(|provider| provider.carrying)
+            .map(|provider| provider.last_head_at)
+            .collect();
+        assert_eq!(
+            carrying,
+            vec![Some(sent_at)],
+            "the carrying provider's last head, as the failover poller reads it: {:?}",
+            now.providers
         );
         first.get_or_insert(sent_at);
         rig.clock.advance(SECOND);
@@ -262,4 +278,114 @@ async fn a_head_read_over_https_never_freshens_the_sockets_receipt_time() {
         Some(Condition::Stale),
         "{readings:?}"
     );
+}
+
+/// With the sockets stale and no sweep reading the head (no S1, so every sweep skips it), finality
+/// lag counts from the `finalized` block the sweeps read: a cursor held over 100 blocks below it
+/// is Degraded, not Healthy at the sockets' lag.
+#[tokio::test]
+async fn finality_lag_counts_from_the_finalized_block_past_the_stale_sockets() {
+    let followed = wallet(48);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    // A fill row the store refuses holds finality below its block.
+    rig.faults().record_fills = true;
+    let fill = Spec::fill(90_002, followed, Some(wallet(65)), 7, 2_000_000);
+    let n = rig.block(vec![fill]).await;
+    sockets_on_the_standby(&mut rig).await;
+    let held = rig.cursor();
+    assert!(held < n, "precondition: finality waits below the fill");
+    let stats = rig.stats();
+    assert_eq!(
+        stats.finality,
+        pipeline_state::HEALTHY,
+        "precondition: {stats:?}"
+    );
+    // The sockets go quiet while 100 more blocks are mined.
+    for _ in 0..100 {
+        rig.model().mine(Vec::new());
+    }
+    let head = rig.model().head;
+    swept_through(&mut rig, head - DEPTH).await;
+    assert_eq!(rig.cursor(), held, "precondition: finality is still held");
+    let stats = rig.stats();
+    assert_eq!(
+        stats.head,
+        Some(BlockNumber::new(n + 15)),
+        "precondition: no head read over HTTPS was taken"
+    );
+    assert_eq!(
+        stats.finality_lag_blocks,
+        Some(head - DEPTH - held),
+        "lag from the finalized block: {stats:?}"
+    );
+    assert_eq!(stats.finality, pipeline_state::DEGRADED, "{stats:?}");
+}
+
+/// After a sweep took a head it read over HTTPS, a socket head newer than the last one the chain
+/// task handled but below the taken one still reaches the health with its receipt time, here
+/// while the engine holds the facts lane: the health follows the sockets, never the taken head.
+#[tokio::test]
+async fn a_socket_head_below_a_taken_https_head_still_reaches_the_health() {
+    let followed = wallet(49);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    sockets_on_the_standby(&mut rig).await;
+    let socket_head = rig.model().head;
+    for _ in 0..450 {
+        rig.model().mine(Vec::new());
+    }
+    let taken = rig.model().head;
+    swept_through(&mut rig, taken - DEPTH).await;
+    assert_eq!(
+        rig.stats().head,
+        Some(BlockNumber::new(taken)),
+        "precondition: a sweep took the head it read over HTTPS"
+    );
+    // One more block, unannounced, gives the next sweep a finality step to send; sweeps run every
+    // 10 s, and 30 s leaves room for one that finishes late in real time.
+    rig.hold_facts(true);
+    rig.model().mine(Vec::new());
+    for _ in 0..30 {
+        if rig.health().engine_backpressure {
+            break;
+        }
+        second_or_held(&rig).await;
+    }
+    assert!(
+        rig.health().engine_backpressure,
+        "precondition: the chain task waits on the engine"
+    );
+    let between = socket_head + 1;
+    let sent_at = rig.clock.now();
+    assert!(
+        rig.announce_head(between) > 0,
+        "precondition: a socket carries the heads"
+    );
+    let mut health = rig.run.as_ref().unwrap().task.health.clone();
+    // A bool, not the watch's read guard: held across the awaits below, the guard would block
+    // the chain task's next publish.
+    let reached = tokio::time::timeout(
+        PATIENCE,
+        health.wait_for(|health| health.head.map(|head| head.number.get()) == Some(between)),
+    )
+    .await
+    .is_ok_and(|read| read.is_ok());
+    assert!(
+        reached,
+        "head {between} never reached the health: {:?}",
+        rig.health()
+    );
+    assert_eq!(rig.health().head_received_at, Some(sent_at));
+
+    rig.hold_facts(false);
+    rig.settle().await;
 }
