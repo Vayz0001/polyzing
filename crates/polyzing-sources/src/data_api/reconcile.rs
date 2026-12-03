@@ -17,16 +17,17 @@
 //!   [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's builder, counted
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
 //!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
-//! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
-//!   walk can still tell a full-feed row's role. Each keeps its holds through a walk that does
-//!   not read it (one that rejects the row, say), since past it no walk would read the row
-//!   again, until no rule wants it any more (its wallet unfollowed, say). A row whose receipt
-//!   was not found, but whose leg the builder cannot make yet (its rows do not tell its role
-//!   yet, not all its fills are in, or it has no chain cursor to reference yet), stays held
-//!   without asking its receipt again. When its role is unknown and the taker feed is already
-//!   reconciled past it, no taker walk can tell its role any more: it is settled without a leg
-//!   and counted `reconcile_role_unknown_total`. A restart forgets the rows held this way, so it
-//!   asks and counts `reconcile_api_only_total` for them again.
+//! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker walk
+//!   can still tell a full-feed row's role. Each keeps its holds through a walk that does not read
+//!   it (one that rejects the row, say), since past it no walk would read the row again, until no
+//!   rule wants it any more (its wallet unfollowed, say). One whose receipt found a taker leg S1
+//!   wants stays wanted as a taker's fill before the taker feed shows it. A row whose receipt was
+//!   not found, but whose leg the builder cannot make yet (its rows do not tell its role yet, not
+//!   all its fills are in, or it has no chain cursor to reference yet), stays held without asking
+//!   its receipt again. When its role is unknown and the taker feed is already reconciled past it,
+//!   no taker walk can tell its role any more: it is settled without a leg and counted
+//!   `reconcile_role_unknown_total`. A restart forgets the rows held this way, so it asks and
+//!   counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again, as long as a rule still wants a row and a walk could still read it. The
@@ -241,13 +242,16 @@ struct Held {
     full: bool,
     /// When its receipt was last asked, if it was.
     asked: Option<UtcMillis>,
+    /// Whether its receipt found a covered taker leg a rule wanted: a taker's fill S1 still wants
+    /// even before the taker feed shows it.
+    taker_leg: bool,
 }
 
 impl Held {
     /// Whether it stays held while no walk reads it: a rule still wants it, and its wait has
     /// not ended. A row held for its receipt waits while a walk could still read it.
     fn kept(&self, wallet: Wallet, rows: &Rows, now: UtcMillis) -> bool {
-        rows.wants(wallet, self.taker)
+        rows.wants(wallet, self.taker || self.taker_leg)
             && match self.why {
                 Why::Receipt(_) => now.saturating_duration_since(self.at) < MAX_WALK_BACK,
                 Why::Found => now.saturating_duration_since(self.since) < FOUND_WAIT,
@@ -263,6 +267,7 @@ impl Held {
             taker: !group.taker.is_empty(),
             full: !group.full.is_empty(),
             asked: None,
+            taker_leg: false,
         }
     }
 
@@ -306,7 +311,7 @@ struct Rows {
 }
 
 impl Rows {
-    /// Whether a rule still wants a row of `wallet`, `taker` when the taker feed carried it.
+    /// Whether a rule still wants a row of `wallet`, `taker` when it is known as a taker's fill.
     fn wants(&self, wallet: Wallet, taker: bool) -> bool {
         self.followed.contains(&wallet) || (taker && self.takers)
     }
@@ -326,8 +331,9 @@ enum Verdict {
     /// No receipt was found: its Data API leg is due, or was refused while its rows could not
     /// tell the leg yet.
     Build,
-    /// It waits: a receipt failed, or its found legs are not in `seen_facts` yet.
-    Held,
+    /// It waits: a receipt failed, or its found legs are not in `seen_facts` yet. `taker_leg`: its
+    /// receipt found a covered taker leg a rule wants.
+    Held { taker_leg: bool },
 }
 
 /// What a judgement read its rows from.
@@ -804,7 +810,7 @@ where
                 }
                 Verdict::Build => unfound.push(group.clone()),
                 Verdict::Ask => wanting.push(group),
-                Verdict::Held => {
+                Verdict::Held { .. } => {
                     walk_again = true;
                     holds.extend(self.hold(Why::Found, group, now));
                 }
@@ -830,9 +836,12 @@ where
                     holds.extend(self.hold(Why::Deferred, group, now));
                 }
                 Some(Verdict::Build) => unfound.push(group.clone()),
-                Some(Verdict::Held) => {
+                Some(Verdict::Held { taker_leg }) => {
                     walk_again = true;
                     holds.extend(self.hold(Why::Found, group, now));
+                    if let Some(held) = self.held.get_mut(&group.key) {
+                        held.taker_leg |= taker_leg;
+                    }
                 }
                 Some(Verdict::Ask) | None => {
                     holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
@@ -913,6 +922,7 @@ where
             held.taker |= before.taker;
             held.full |= before.full;
             held.asked = before.asked;
+            held.taker_leg |= before.taker_leg;
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
             }
@@ -965,7 +975,7 @@ where
         }
         if let Some(found) = self.found(&group.key) {
             if now.saturating_duration_since(found.since) < FOUND_WAIT {
-                return Ok(Verdict::Held);
+                return Ok(Verdict::Held { taker_leg: false });
             }
             return Ok(Verdict::Done);
         }
@@ -1056,7 +1066,10 @@ where
                     .any(|leg| leg.covered && rows.accepts(group, leg.role))
                 {
                     self.count(Count::Found);
-                    return Ok(Some(Verdict::Held));
+                    let taker_leg = mine.iter().any(|leg| {
+                        leg.covered && leg.role == Role::Taker && rows.accepts(group, Role::Taker)
+                    });
+                    return Ok(Some(Verdict::Held { taker_leg }));
                 }
                 if provisional.is_empty() && mine.is_empty() && whole {
                     self.count(Count::ApiOnly);

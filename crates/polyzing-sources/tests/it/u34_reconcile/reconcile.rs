@@ -2172,3 +2172,45 @@ async fn more_held_rows_than_one_read_asks_take_turns_so_an_answerable_tail_is_a
     assert_eq!(h.lane.alerts(&tail.leg()), 1, "{:?}", h.stats());
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_found_full_only_rows_taker_leg_keeps_its_hold_when_its_wallet_is_unfollowed_with_s1_on()
+{
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    // The followed wallet took this fill; no taker feed shows it.
+    let fill = Spec::fill(7_501, followed, None, 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("its receipt finds it", 30, |h| h.stats().found == 1)
+        .await;
+    h.past_the_lag(row.at).await;
+    // Only its receipt shows it is a taker's fill, which S1 still wants.
+    h.set_interest(takers_and(&[]));
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    // No walk reads its row now, so its hold lasts until its found wait ends.
+    h.turns(10).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
