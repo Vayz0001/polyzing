@@ -24,7 +24,12 @@
 //! position is `Known` and its kind decided, again (a new revision) when a fill, a late log or a
 //! removal changes it, and retracted when a removal leaves no change. An `Unknown` position makes
 //! no facts (A §5: open and close alerts need `Known`); its changes are folded into its last size.
-//! A settlement's kind waits for its transaction's receipt, holding finality at its block.
+//! A settlement's kind waits for its transaction's receipt, holding finality at its block. A
+//! trade's change waits for the wallet's own fill of it, so that its first draft carries the fill:
+//! until the fill comes, a later block's log is released (the sequencer releases a block only
+//! once no earlier block's group is open), a step's bound reaches its block, or [`FILL_WAIT`]
+//! passes. A fill later still, which a refetch can add, makes a revision that changes only the
+//! fill and the cost; the engine's deduplication does not tell that revision from the first.
 //!
 //! **Downtime reorgs (I8).** A change the engine recorded in a range a sweep read, whose logs did
 //! not reach the tracker in this run, is judged by its transaction's receipt, holding finality at
@@ -108,6 +113,10 @@ pub const CHAIN_DOWN_AFTER: Duration = Duration::from_secs(10);
 /// wallet's OPEN positions. A balance at a past block is tried once, then read at the head.
 pub const MAX_TRIES: u8 = 3;
 
+/// How long a trade's change waits for the wallet's own fill of it before it is drafted without
+/// one: two of the sequencer's fallback closes.
+pub const FILL_WAIT: Duration = Duration::from_secs(2);
+
 /// The ledgers a token can be on.
 const LEDGERS: [ProtocolVersion; 2] = [ProtocolVersion::CtfV1, ProtocolVersion::PmV2];
 
@@ -181,6 +190,11 @@ pub struct PositionTracker<S> {
     probes: BTreeMap<(Wallet, TokenId), Probe>,
     /// The highest block through which every log has reached the tracker.
     complete: Option<BlockNumber>,
+    /// The highest block every log of which the sequencer has released: one below its newest
+    /// release's.
+    released: Option<BlockNumber>,
+    /// Positions whose next change waits for its fill.
+    waiting: BTreeSet<(Wallet, TokenId)>,
     omitted: u64,
     audits: u64,
     now: UtcMillis,
@@ -333,6 +347,8 @@ struct Change {
     parts: Vec<Part>,
     provider: ProviderName,
     delayed: bool,
+    /// When a trade's change stops waiting for its fill.
+    fill_due: UtcMillis,
     /// The change as last drafted, while a draft of it is out and not retracted.
     drafted: Option<PositionChange>,
 }
@@ -532,8 +548,16 @@ impl Pair {
         first_seen && !self.parked && (passed || (!self.stored && self.changes.is_empty()))
     }
 
-    /// Places `part` of `log` in the change of its transaction, which a reorg may have moved.
-    fn place(&mut self, log: &DecodedLog, part: Part, provider: &ProviderName, delayed: bool) {
+    /// Places `part` of `log` in the change of its transaction, which a reorg may have moved; a
+    /// new change waits for its fill until `fill_due`.
+    fn place(
+        &mut self,
+        log: &DecodedLog,
+        part: Part,
+        source: (&ProviderName, bool),
+        fill_due: UtcMillis,
+    ) {
+        let (provider, delayed) = source;
         match self
             .changes
             .iter_mut()
@@ -560,6 +584,7 @@ impl Pair {
                 parts: vec![part],
                 provider: provider.clone(),
                 delayed,
+                fill_due,
                 drafted: None,
             }),
         }
@@ -745,6 +770,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             lapsed: BTreeSet::new(),
             probes: BTreeMap::new(),
             complete: None,
+            released: None,
+            waiting: BTreeSet::new(),
             omitted: 0,
             audits: 0,
             now: UtcMillis::from_millis(0),
@@ -1097,7 +1124,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 }
             }
         }
-        pair.place(log, part, provider, delayed);
+        pair.place(
+            log,
+            part,
+            (provider, delayed),
+            self.now.saturating_add(FILL_WAIT),
+        );
         self.active.insert((wallet, token));
         true
     }
@@ -1188,6 +1220,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     /// known and each change's kind is decided; retracts a sent one that no longer changes it.
     fn draft(&mut self, wallet: Wallet, token: TokenId) {
         let now = self.now;
+        let out = self.released.max(self.complete);
         let Some(Book {
             pairs,
             fills,
@@ -1208,6 +1241,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let (mut size, mut cost) = (pair.size, pair.cost);
         let mut drafts = Vec::new();
         let mut gap = false;
+        let mut waits = false;
         for change in &mut pair.changes {
             let class = change.class();
             let settlement = match (class, receipts.get(&change.tx)) {
@@ -1221,6 +1255,15 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             } else {
                 None
             };
+            if class == Class::Trade
+                && fill.is_none()
+                && change.drafted.is_none()
+                && out.is_none_or(|out| change.block > out)
+                && now < change.fill_due
+            {
+                waits = true;
+                break;
+            }
             let bought = fill
                 .filter(|fill| fill.side == Side::Buy)
                 .map(|fill| fill.amounts.notional.as_micros());
@@ -1267,6 +1310,11 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             self.unasked.insert((wallet, token));
             self.active.insert((wallet, token));
         }
+        if waits {
+            self.waiting.insert((wallet, token));
+        } else {
+            self.waiting.remove(&(wallet, token));
+        }
         for drafted in drafts {
             self.send(drafted);
         }
@@ -1305,6 +1353,13 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             },
         };
         self.out.facts.push(fact);
+    }
+
+    /// Drafts the positions whose changes waited for a fill, as far as they wait no more.
+    fn draft_waiting(&mut self) {
+        for (wallet, token) in std::mem::take(&mut self.waiting) {
+            self.draft(wallet, token);
+        }
     }
 
     // --- answers ---
@@ -2138,6 +2193,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         self.active.retain(|(held, _)| *held != wallet);
         self.lapsed.retain(|pair| pair.wallet != wallet);
         self.probes.retain(|(held, _), _| *held != wallet);
+        self.waiting.retain(|(held, _)| *held != wallet);
         for positions in self.evidence.values_mut() {
             positions.retain(|position| position.wallet != wallet);
         }
@@ -2220,6 +2276,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
                 for release in released {
                     match release {
                         Release::Log(log) => {
+                            self.released = self.released.max(previous(log.log.block));
                             self.take_log(&log.log, &log.provider, log.delayed, &mut redraft);
                         }
                         Release::Removed(log) => self.remove_log(&log.log, &mut redraft),
@@ -2273,6 +2330,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
                 }
             }
         }
+        redraft.extend(std::mem::take(&mut self.waiting));
         for (wallet, token) in redraft {
             self.draft(wallet, token);
         }
@@ -2307,6 +2365,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
     fn recorded(&mut self, recorded: &[RecordedPosition], through: BlockNumber) -> LedgerOutput {
         self.complete = self.complete.max(Some(through));
         self.resolve_complete();
+        self.draft_waiting();
         for position in recorded {
             if self.seen.contains_key(&position.key)
                 || self.judged.contains_key(&position.key)
@@ -2342,6 +2401,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         self.spawn_opens();
         self.start_audits();
         self.ask_retries();
+        self.draft_waiting();
         self.flush()
     }
 

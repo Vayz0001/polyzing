@@ -123,10 +123,9 @@ fn tx_hash(tx: u64) -> TxHash {
     format!("0x{tx:064x}").parse().unwrap()
 }
 
-#[tokio::test]
-async fn the_chain_task_keeps_exact_sizes_through_open_add_reduce_close_and_a_kill() {
-    let followed = wallet(0x11);
-    let other = wallet(0x99);
+/// A chain task following `followed` with the tracker as its ledger, subscribed, over a Data API
+/// with no OPEN positions and the balances the returned map holds.
+async fn started(followed: Wallet) -> (Rig, FakeDataApi, Balances) {
     let mut rig = Rig::new(following(&[followed])).await;
     let api = FakeDataApi::spawn().await.unwrap();
     api.on("/v2/positions", |_| Reply::Body {
@@ -144,6 +143,14 @@ async fn the_chain_task_keeps_exact_sizes_through_open_add_reduce_close_and_a_ki
     rig.start_with_ledger(None, ledger, Seam::default()).await;
     rig.until("the chain task subscribes", 20, Rig::subscribed_logs)
         .await;
+    (rig, api, balances)
+}
+
+#[tokio::test]
+async fn the_chain_task_keeps_exact_sizes_through_open_add_reduce_close_and_a_kill() {
+    let followed = wallet(0x11);
+    let other = wallet(0x99);
+    let (mut rig, api, balances) = started(followed).await;
     for _ in 0..3 {
         rig.block(Vec::new()).await;
     }
@@ -193,4 +200,27 @@ async fn the_chain_task_keeps_exact_sizes_through_open_add_reduce_close_and_a_ki
             "transaction {tx} made a position fact"
         );
     }
+}
+
+#[tokio::test]
+async fn the_engine_takes_a_trades_position_change_once_with_its_fill() {
+    let followed = wallet(0x11);
+    let (mut rig, _api, balances) = started(followed).await;
+    for _ in 0..3 {
+        rig.block(Vec::new()).await;
+    }
+    let next = rig.model().head + 1;
+    credit(&balances, followed, next, 2_000_000);
+    let n = rig
+        .block(vec![
+            Spec::transfer(1, wallet(0x99), followed, TOKEN, 2_000_000),
+            Spec::fill(1, followed, None, TOKEN, 2_000_000),
+        ])
+        .await;
+    rig.until("the trade is final", 40, |rig| rig.cursor() >= n)
+        .await;
+    let fact = FactKey::position_change(followed, token_id(TOKEN), tx_hash(1));
+    assert_eq!(rig.alerts(&fact), 1);
+    // One revision: none that adds only the fill, which the engine could not tell apart.
+    assert_eq!(rig.book().revisions.get(&fact), Some(&0));
 }

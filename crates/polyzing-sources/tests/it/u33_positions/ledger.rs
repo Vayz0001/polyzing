@@ -21,7 +21,7 @@ use polyzing_sources::chain::rpc::BlockTag;
 use polyzing_sources::chain::sequencer::{HeldPair, Release, SequencedLog, Stream, Subscription};
 use polyzing_sources::positions::audit::AUDIT_EVERY;
 use polyzing_sources::positions::classify::{Class, classify};
-use polyzing_sources::positions::tracker::MAX_TRIES;
+use polyzing_sources::positions::tracker::{FILL_WAIT, MAX_TRIES};
 
 use super::harness::{
     CTF_EXCHANGE, Harness, Move, OpenRow, SEED, address, fixture_receipt, held, hot, row, shares,
@@ -166,8 +166,9 @@ async fn a_first_seen_token_is_read_just_before_its_change_while_finality_waits_
     harness.answering = true;
     harness.answer();
     assert_eq!(harness.tracker.held_from(), None);
-    assert_eq!(harness.changes(followed, token(2)), vec![(Add, 2, 7)]);
+    // A trade without its fill is drafted by the step's bound at the latest.
     harness.finalize(SEED + 10);
+    assert_eq!(harness.changes(followed, token(2)), vec![(Add, 2, 7)]);
     assert_eq!(harness.stored(followed, token(2)), Some((shares(7), KNOWN)));
 }
 
@@ -433,6 +434,63 @@ async fn a_bought_position_carries_its_fill_and_cost() {
     assert_eq!(last.fill.unwrap().amounts.notional.as_micros(), 2_000_000);
     assert_eq!(last.cost_before.unwrap().as_micros(), 0);
     assert_eq!(last.cost_after.unwrap().as_micros(), 2_000_000);
+}
+
+#[tokio::test]
+async fn a_trade_waits_for_its_fill_released_after_it_and_is_drafted_once_with_it() {
+    let (mut harness, followed) = resumed(4).await;
+    let sold = harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    let fill = harness.fill(SEED + 10, 1, followed, Side::Sell, token(1), shares(1));
+    harness.release(&sold);
+    assert!(
+        harness.drafts(followed, token(1)).is_empty(),
+        "the trade waits for its fill"
+    );
+    harness.release(&[fill]);
+    let drafts = harness.drafts(followed, token(1));
+    assert_eq!(drafts.len(), 1, "{drafts:?}");
+    assert_eq!(drafts[0].fill.map(|fill| fill.side), Some(Side::Sell));
+}
+
+#[tokio::test]
+async fn a_trade_whose_fill_does_not_come_is_drafted_once_its_block_is_out_or_its_wait_ends() {
+    let (mut harness, followed) = resumed(4).await;
+    let sell = |harness: &mut Harness, block: u64, tx_n: u64| {
+        let sold = harness.mine(
+            block,
+            tx_n,
+            &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+        );
+        harness.release(&sold);
+    };
+    // A later block's log shows every log of the trade's block is out.
+    sell(&mut harness, SEED + 10, 1);
+    let later = harness.mine(
+        SEED + 11,
+        2,
+        &[Move::trade(wallet(0x99), wallet(0x98), token(9), shares(1))],
+    );
+    harness.release(&later);
+    assert_eq!(harness.changes(followed, token(1)), vec![(Reduce, 4, 3)]);
+    // Its wait ends.
+    sell(&mut harness, SEED + 12, 3);
+    assert_eq!(harness.changes(followed, token(1)).len(), 1);
+    harness.now = harness.now.saturating_add(FILL_WAIT);
+    harness.tick();
+    assert_eq!(harness.changes(followed, token(1)).len(), 2);
+    // The step's bound reaches it: drafted before the step.
+    sell(&mut harness, SEED + 14, 4);
+    assert_eq!(harness.changes(followed, token(1)).len(), 2);
+    let out = harness.tracker.recorded(&[], BlockNumber::new(SEED + 14));
+    harness.take(out);
+    assert_eq!(
+        harness.changes(followed, token(1)),
+        vec![(Reduce, 4, 3), (Reduce, 3, 2), (Reduce, 2, 1)]
+    );
 }
 
 #[tokio::test]
