@@ -10,7 +10,9 @@
 //! quiet hours then decide each row. Mutes match the alert's own subjects, read from its facts.
 //!
 //! A confirmation only moves an alert's finality forward (pending, provisional, final): a replay
-//! of an older sighting never downgrades it. A retracted alert seen again is reinstated, and a
+//! of an older sighting never downgrades it. A chain trade leg that confirms the Data API's
+//! provisional leg with the same trade is a confirmation too, though its content hash differs in
+//! block, block hash and exchange (decision D4). A retracted alert seen again is reinstated, and a
 //! retraction is always explicit.
 
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, transition_id};
@@ -74,17 +76,7 @@ impl Planner<'_> {
             return;
         }
         if !reinstated && alert.content_hash == hash {
-            if advances(alert.finality, envelope.finality) {
-                self.push(BatchItem::AlertFinality(AlertFinalityChange {
-                    tenant: alert.tenant,
-                    alert: alert.id,
-                    finality: envelope.finality,
-                }));
-                self.lookups.record_alert(AlertMatch {
-                    finality: envelope.finality,
-                    ..alert.clone()
-                });
-            }
+            self.advance(alert, envelope.finality);
             return;
         }
         if !reinstated && envelope.revision < alert.fact_revision {
@@ -137,6 +129,46 @@ impl Planner<'_> {
                 event,
             },
         );
+    }
+
+    /// Brings an open alert in line with a chain trade leg that confirms the sighting it reflects
+    /// (`Lookups::confirms`): when the leg's revision and trade are the alert's, only its finality
+    /// moves forward, with no transition and no delivery. Returns whether that was all it needed;
+    /// otherwise the leg revises it.
+    pub(crate) fn confirm(
+        &mut self,
+        alert: &AlertMatch,
+        envelope: &Envelope,
+        hash: ContentHash,
+    ) -> bool {
+        if alert.state != AlertState::Open
+            || alert.fact_revision != envelope.revision
+            || alert.content_hash == hash
+        {
+            return false;
+        }
+        // A leg whose facts cannot be made is left to `revise`, which reports it.
+        let same = facts(envelope).is_ok_and(|facts| same_trade(&alert.latest_facts, &facts));
+        if same {
+            self.advance(alert, envelope.finality);
+        }
+        same
+    }
+
+    /// Moves an alert's finality forward to `finality`, without a transition.
+    fn advance(&mut self, alert: &AlertMatch, finality: Finality) {
+        if !advances(alert.finality, finality) {
+            return;
+        }
+        self.push(BatchItem::AlertFinality(AlertFinalityChange {
+            tenant: alert.tenant,
+            alert: alert.id,
+            finality,
+        }));
+        self.lookups.record_alert(AlertMatch {
+            finality,
+            ..alert.clone()
+        });
     }
 
     /// Commits a later transition of `alert` with delivery rows to its firing's destinations.
@@ -372,6 +404,28 @@ impl Planner<'_> {
     }
 }
 
+/// Facts that never tell two sightings of a trade apart: `block`, where the chain put the leg,
+/// which the Data API reports otherwise, and `matches`, which an `updated` transition adds. Block
+/// hash, exchange and protocol are chain location too, and no trade fact carries them.
+const NOT_TRADE: [&str; 2] = ["block", "matches"];
+
+/// Whether an alert's latest facts and a sighting's facts describe the same trade: every fact
+/// but [`NOT_TRADE`] is equal (wallet, role, side, token, price, size, notional, fills, tx and
+/// the market's).
+fn same_trade(alert: &Map<String, Value>, sighting: &Map<String, Value>) -> bool {
+    let traded = |facts: &Map<String, Value>| {
+        facts
+            .iter()
+            .filter(|(key, _)| !NOT_TRADE.contains(&key.as_str()))
+            .count()
+    };
+    traded(alert) == traded(sighting)
+        && sighting
+            .iter()
+            .filter(|(key, _)| !NOT_TRADE.contains(&key.as_str()))
+            .all(|(key, value)| alert.get(key) == Some(value))
+}
+
 /// Whether a confirmation moves finality forward: pending, then provisional, then final. Facts
 /// without finality never change.
 const fn advances(from: Finality, to: Finality) -> bool {
@@ -468,5 +522,32 @@ mod tests {
             TriggerKind::Connector
         );
         assert_eq!(kind("evt:evt_1", none), TriggerKind::System);
+    }
+
+    #[test]
+    fn a_trade_is_the_same_whatever_its_block_and_match() {
+        let facts = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let fired = facts(serde_json::json!({"size": "1", "notional_usd": "2", "block": 100}));
+        let same = [
+            facts(serde_json::json!({"size": "1", "notional_usd": "2", "block": 123})),
+            facts(serde_json::json!({"size": "1", "notional_usd": "2", "block": 100})),
+        ];
+        for sighting in &same {
+            assert!(same_trade(&fired, sighting), "{sighting:?}");
+        }
+        let updated = facts(
+            serde_json::json!({"size": "1", "notional_usd": "2", "block": 100, "matches": false}),
+        );
+        assert!(same_trade(&updated, &same[0]));
+        let other = [
+            facts(serde_json::json!({"size": "1", "notional_usd": "3", "block": 100})),
+            facts(serde_json::json!({"size": "1", "block": 100})),
+            facts(serde_json::json!({"size": "1", "notional_usd": "2", "fills": 2})),
+            facts(serde_json::json!({})),
+        ];
+        for sighting in &other {
+            assert!(!same_trade(&fired, sighting), "{sighting:?}");
+            assert!(!same_trade(sighting, &fired), "{sighting:?}");
+        }
     }
 }
