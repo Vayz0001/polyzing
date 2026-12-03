@@ -13,11 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::clock::{Clock, Interval, Sleep, UtcMillis};
 use polyzing_core::event::envelope::{Finality, SourceRef};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{RetractReason, Role};
-use polyzing_core::ids::{BlockNumber, Wallet};
+use polyzing_core::ids::{BlockNumber, TxHash, Wallet};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
     ChainFilter, FactSink, FactsItem, FinalizedPosition, SourceCursor, StopTrigger, TradeFeed,
@@ -28,10 +28,13 @@ use polyzing_sources::chain::decode::DecodedLog;
 use polyzing_sources::chain::pipeline::{ChainTask, WalletLedger};
 use polyzing_sources::chain::sequencer::LogKey;
 use polyzing_sources::data_api::client::PageLimit;
-use polyzing_sources::data_api::feeds::{Fills, LegBuilder, RowGroup, RowKey, Seen, TradePages};
+use polyzing_sources::data_api::feeds::{
+    Fills, LegBuilder, MAX_WALK_BACK, RowGroup, RowKey, Seen, TradePages,
+};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, ReconcileStats, Reconciler};
 use polyzing_sources::data_api::types::TradeRow;
 use polyzing_store::chain::{ChainStore, Gap, GapReason};
+use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -45,6 +48,28 @@ use crate::u31_pipeline::{
 
 const SECOND: Duration = Duration::from_secs(1);
 const TURN: Duration = Duration::from_secs(15);
+
+/// The reconciler's clock: the rig's, read `back` behind once the host clock steps back. Its
+/// waits end on the rig's time, as a tick that fired before the step would.
+#[derive(Clone, Debug)]
+struct Stepped {
+    clock: ManualClock,
+    back: Arc<Mutex<Duration>>,
+}
+
+impl Clock for Stepped {
+    fn now(&self) -> UtcMillis {
+        self.clock.now().saturating_sub(*lock(&self.back))
+    }
+
+    fn sleep_until(&self, deadline: UtcMillis) -> Sleep {
+        self.clock.sleep_until(deadline)
+    }
+
+    fn interval(&self, period: Duration) -> Interval {
+        Interval::new(Arc::new(self.clone()), period)
+    }
+}
 
 fn tx_hash(tx: u64) -> String {
     format!("0x{tx:064x}")
@@ -146,6 +171,8 @@ struct Harness {
     odd: Arc<Mutex<BTreeSet<String>>>,
     /// While set, every provider refuses receipts.
     refuse: Arc<Mutex<bool>>,
+    /// Transactions whose receipts every provider refuses.
+    refused: Arc<Mutex<BTreeSet<String>>>,
     /// Blocks whose header no provider serves, by number, tag or hash, once `hide_headers` ran.
     hidden: Arc<Mutex<BTreeSet<u64>>>,
     hiding: bool,
@@ -155,6 +182,8 @@ struct Harness {
     next_turn: Option<UtcMillis>,
     /// Log notifications sent to the current chain task.
     sent: u64,
+    /// How far the reconciler's clock reads behind the rig's.
+    back: Arc<Mutex<Duration>>,
 }
 
 impl Harness {
@@ -165,21 +194,23 @@ impl Harness {
         let mined: Mined = Arc::new(Mutex::new(BTreeMap::new()));
         let odd = Arc::new(Mutex::new(BTreeSet::new()));
         let refuse = Arc::new(Mutex::new(false));
+        let refused = Arc::new(Mutex::new(BTreeSet::new()));
         for fake in [&rig.hot, &rig.standby] {
-            let (model, mined, odd, refuse) = (
+            let (model, mined, odd, refuse, refused) = (
                 Arc::clone(&rig.model),
                 Arc::clone(&mined),
                 Arc::clone(&odd),
                 Arc::clone(&refuse),
+                Arc::clone(&refused),
             );
             fake.on("eth_getTransactionReceipt", move |params| {
-                if *lock(&refuse) {
+                let tx = params[0].as_str().unwrap_or_default();
+                if *lock(&refuse) || lock(&refused).contains(tx) {
                     return RpcReply::Error {
                         code: -32_000,
                         message: "receipts unavailable".to_owned(),
                     };
                 }
-                let tx = params[0].as_str().unwrap_or_default();
                 RpcReply::Result(receipt_json(&lock(&model), &lock(&mined), &lock(&odd), tx))
             });
         }
@@ -193,6 +224,7 @@ impl Harness {
             mined,
             odd,
             refuse,
+            refused,
             hidden: Arc::new(Mutex::new(BTreeSet::new())),
             hiding: false,
             late: Arc::new(Mutex::new(Vec::new())),
@@ -200,11 +232,8 @@ impl Harness {
             reconciler: None,
             next_turn: None,
             sent: 0,
+            back: Arc::new(Mutex::new(Duration::ZERO)),
         }
-    }
-
-    fn shared(&self) -> Arc<dyn Clock> {
-        Arc::new(self.rig.clock.clone())
     }
 
     fn now(&self) -> UtcMillis {
@@ -224,7 +253,10 @@ impl Harness {
         let chain = &self.chain.as_ref().unwrap().0;
         let reconciler = reconcile::spawn(
             ReconcileDeps {
-                clock: self.shared(),
+                clock: Arc::new(Stepped {
+                    clock: self.rig.clock.clone(),
+                    back: Arc::clone(&self.back),
+                }),
                 feeds: Arc::clone(&self.feeds) as Arc<dyn TradePages>,
                 limit: PageLimit::MAX,
                 store: Arc::clone(&self.rig.store),
@@ -449,8 +481,9 @@ async fn a_followed_wallets_maker_fill_the_chain_missed_is_found_within_one_turn
         Took::Leg { key, source: SourceRef::Chain { .. }, finality: Finality::Final, delayed: true }
             if *key == fill.leg()
     )));
-    // reconciled_through passes the row only after its leg, once the leg is in seen_facts.
-    h.turn().await;
+    // reconciled_through passes the row only after its leg, once the leg is in seen_facts and
+    // the reads are a publication lag past the row.
+    h.turns(3).await;
     let (leg, cursor) = h.lane.order(&fill.leg(), TradeFeed::Full, row.at);
     assert!(
         leg.is_some() && cursor.is_some() && leg < cursor,
@@ -1144,6 +1177,737 @@ async fn a_row_the_api_publishes_late_within_the_publication_lag_is_still_compar
     h.stop().await;
 }
 
+impl Harness {
+    /// Stamps the blocks mined from here on `seconds` ahead of the clock and mines until the
+    /// cursor's time passes the clock, so only the publication lag keeps reconciled_through
+    /// behind the reads.
+    async fn blocks_ahead(&mut self, seconds: u64) {
+        self.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+            .await;
+        {
+            let mut model = self.rig.model();
+            let head = model.head;
+            let now = u64::try_from(self.now().as_millis() / 1_000).unwrap();
+            model.shift = Some((head + 1, now - Model::time(head) + seconds));
+        }
+        let now = self.now();
+        self.until("the cursor's time passes the clock", 30, |h| {
+            h.cursor_time().is_some_and(|time| time > now)
+        })
+        .await;
+    }
+
+    /// Block `n`'s time, its shift included.
+    fn time_of(&self, n: u64) -> UtcMillis {
+        UtcMillis::from_millis(i64::try_from(self.rig.model().time_of(n)).unwrap() * 1_000)
+    }
+}
+
+#[tokio::test]
+async fn a_chain_legs_row_the_api_publishes_45_s_late_is_still_compared_not_counted_chain_only() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    h.blocks_ahead(60).await;
+    h.turn().await;
+    let fill = Spec::fill(5_801, wallet(0x0c), None, 7, 1_000_000);
+    let n = h.block(vec![fill.clone()], true).await;
+    let mut row = row_of(&fill, n, 1_000_000);
+    row.at = h.time_of(n);
+    // Reads go on while the API has not published the row yet.
+    while h.now() < row.at.saturating_add(Duration::from_secs(45)) {
+        h.block(Vec::new(), true).await;
+    }
+    h.feeds.add(TradeFeed::Taker, row);
+    let published = h.now();
+    while h.now() < published.saturating_add(Duration::from_secs(180)) {
+        h.block(Vec::new(), true).await;
+    }
+    let stats = h.stats();
+    assert_eq!(
+        (stats.confirmed, stats.chain_only),
+        (1, 0),
+        "{stats:?} took {:?}",
+        h.lane.took()
+    );
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn after_a_malformed_receipt_the_other_roles_chain_leg_in_seen_facts_still_retracts_the_provisional_leg()
+ {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    // The followed wallet is the taker on chain; failover inferred a maker. The receipt carries a
+    // log the decoder cannot fit, so it is no evidence against the maker.
+    let fill = Spec::fill(5_901, followed, None, 7, 1_000_000);
+    lock(&h.odd).insert(tx_hash(fill.tx));
+    let n = h.rig.model().head + 1;
+    let row = row_of(&fill, n, 1_000_000);
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    assert_eq!(maker, leg_in(&fill, Role::Maker));
+    assert_eq!(h.missed_unheard(vec![fill.clone()]).await, n);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    assert!(
+        h.lane.retractions(&maker).is_empty(),
+        "no chain leg in the other role yet: {:?}",
+        h.lane.took()
+    );
+    // The taker leg lands in seen_facts.
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    let stats = h.stats();
+    assert_eq!(
+        (stats.role_mismatches, stats.not_on_chain),
+        (1, 0),
+        "{stats:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn while_the_cursor_stands_and_every_held_row_waits_on_its_receipt_no_page_is_read() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    let fill = Spec::fill(6_001, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    // A walk at the stalled cursor holds the row; its receipt fails.
+    h.rig.model().fail_sweeps = true;
+    h.turns(2).await;
+    let stalled = h.cursor_time();
+    let (pages, reads, receipts) = (h.feeds.pages(), h.stats().reads, h.stats().receipts);
+    h.turns(4).await;
+    assert_eq!(h.cursor_time(), stalled, "finality stalled");
+    assert_eq!(
+        (h.feeds.pages(), h.stats().reads),
+        (pages, reads),
+        "no walk: {:?}",
+        h.stats()
+    );
+    assert_eq!(
+        h.stats().receipts,
+        receipts + 4,
+        "its receipt is asked each turn"
+    );
+    // The cursor moves: the walk resumes.
+    h.rig.model().fail_sweeps = false;
+    h.until("finality resumes", 30, |h| h.cursor_time() > stalled)
+        .await;
+    h.turn().await;
+    assert!(h.feeds.pages() > pages, "{:?}", h.stats());
+    // It stalls again, then the receipt answers: the walk resumes at the same cursor.
+    h.rig.model().fail_sweeps = true;
+    h.turns(2).await;
+    let stalled = h.cursor_time();
+    let pages = h.feeds.pages();
+    h.turns(2).await;
+    assert_eq!(h.feeds.pages(), pages, "no walk: {:?}", h.stats());
+    *lock(&h.refuse) = false;
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), stalled, "finality still stalled");
+    assert!(h.feeds.pages() > pages, "{:?}", h.stats());
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    h.stop().await;
+}
+
+impl Harness {
+    /// Stalls finality and lets two turns pass, so the cursor stands from here on. Returns it.
+    async fn stall(&mut self) -> UtcMillis {
+        self.rig.model().fail_sweeps = true;
+        self.turns(2).await;
+        self.cursor_time().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_that_answers_while_another_still_fails_resumes_the_walk() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    // A: missed by the chain; its receipt keeps failing.
+    let pending = Spec::fill(6_102, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(pending.tx));
+    let n = h.missed(vec![pending.clone()]).await;
+    h.feeds.add(TradeFeed::Full, row_of(&pending, n, 1_000_000));
+    // B: not on chain, with failover's provisional leg; its answer settles it.
+    let ghost = Spec::fill(6_101, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let ghost_row = row_of(&ghost, n, 1_000_000);
+    h.seed_provisional(&ghost_row, Role::Maker).await;
+    h.feeds.add(TradeFeed::Full, ghost_row.clone());
+    h.cursor_past(ghost_row.at).await;
+    let stalled = h.stall().await;
+    let (pages, receipts) = (h.feeds.pages(), h.stats().receipts);
+    h.turns(2).await;
+    assert_eq!(
+        (h.feeds.pages(), h.stats().receipts),
+        (pages, receipts + 4),
+        "both wait on receipts, asked each turn: {:?}",
+        h.stats()
+    );
+    *lock(&h.refuse) = false;
+    h.turn().await;
+    assert_eq!(h.stats().api_only, 1, "B answered: {:?}", h.stats());
+    let pages = h.feeds.pages();
+    h.turn().await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert!(
+        h.feeds.pages() > pages,
+        "B answered while A still fails: the walk resumes: {:?}",
+        h.stats()
+    );
+    assert_eq!(h.lane.alerts(&pending.leg()), 0, "A still waits");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_not_found_while_the_walk_is_skipped_goes_out_in_the_role_the_feeds_show_by_then() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    // The followed wallet took this fill; the taker feed has not shown it yet.
+    let ghost = Spec::fill(6_201, followed, None, 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    let stalled = h.stall().await;
+    let pages = h.feeds.pages();
+    h.turns(2).await;
+    assert_eq!(h.feeds.pages(), pages, "its receipt fails: {:?}", h.stats());
+    // The taker feed catches up while the walk is skipped; then the receipt answers.
+    h.feeds.add(TradeFeed::Taker, row.clone());
+    h.turn().await;
+    let receipts = h.stats().receipts;
+    *lock(&h.refuse) = false;
+    h.turns(3).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert_eq!(
+        h.api_legs(),
+        [leg_in(&ghost, Role::Taker)],
+        "{:?}",
+        h.stats()
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.api_only),
+        (receipts + 1, 1),
+        "asked and counted once: {stats:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_found_not_on_chain_while_the_walk_is_skipped_stays_held_through_a_walk_that_rejects_it()
+ {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    // The followed wallet's maker fill, not on chain, in the full feed only.
+    let ghost = Spec::fill(6_401, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    let stalled = h.stall().await;
+    h.turns(2).await;
+    let receipts = h.stats().receipts;
+    // Its receipt answers while the walk is skipped: its leg waits for the walk.
+    *lock(&h.refuse) = false;
+    h.turn().await;
+    assert_eq!(h.stats().api_only, 1, "{:?}", h.stats());
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    // That walk cannot parse the row, once, though the row is past the publication lag.
+    assert!(
+        h.now()
+            > row
+                .at
+                .saturating_add(reconcile::PUBLICATION_LAG)
+                .saturating_add(TURN)
+    );
+    *lock(&h.feeds.rejecting) = Some((TradeFeed::Full, row.tx));
+    let pages = h.feeds.pages();
+    h.turn().await;
+    assert!(h.feeds.pages() > pages, "walked: {:?}", h.stats());
+    *lock(&h.feeds.rejecting) = None;
+    h.turns(3).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert_eq!(
+        h.api_legs(),
+        [leg_in(&ghost, Role::Maker)],
+        "{:?} took {:?}",
+        h.stats(),
+        h.lane.took()
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.api_only, stats.role_unknown),
+        (receipts + 1, 1, 0),
+        "asked and counted once: {stats:?}"
+    );
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&ghost.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+impl Harness {
+    /// Mines empty blocks until the row at `at` is a publication lag and a turn old, so a walk
+    /// that misses it would reconcile past it.
+    async fn past_the_lag(&mut self, at: UtcMillis) {
+        let old = at
+            .saturating_add(reconcile::PUBLICATION_LAG)
+            .saturating_add(TURN);
+        self.until("the row is past the publication lag", 60, |h| h.now() > old)
+            .await;
+    }
+
+    /// One walk of the feeds in which `feed` cannot parse `tx`'s rows, the cursor moving.
+    async fn walk_rejecting(&mut self, feed: TradeFeed, tx: TxHash) {
+        *lock(&self.feeds.rejecting) = Some((feed, tx));
+        let reads = self.stats().reads;
+        self.until("a walk", 30, |h| h.stats().reads > reads).await;
+        *lock(&self.feeds.rejecting) = None;
+    }
+}
+
+#[tokio::test]
+async fn a_row_held_for_its_receipt_stays_held_through_a_walk_that_rejects_it() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(6_501, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(fill.tx));
+    let n = h.missed(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    assert!(h.stats().receipts >= 2, "{:?}", h.stats());
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.refused).clear();
+    let receipts = h.stats().receipts;
+    h.until("its leg", 30, |h| h.lane.alerts(&fill.leg()) > 0)
+        .await;
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.found, stats.api_only),
+        (receipts + 1, 1, 0),
+        "{stats:?}"
+    );
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_stays_held_through_a_walk_that_rejects_it_until_its_leg_lands() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(6_601, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let stats = h.stats();
+    assert_eq!((stats.receipts, stats.found), (1, 1), "{stats:?}");
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rows_of_a_wallet_no_longer_followed_drop_their_holds_at_once() {
+    let kept = wallet(0x0f);
+    let (asking, waiting, deferred) = (wallet(0x1a), wallet(0x1b), wallet(0x1c));
+    let mut h = Harness::new(following(&[kept, asking, waiting, deferred])).await;
+    h.start().await;
+    // The deferred wallet's leg waits on its role: the taker walk cannot tell it.
+    *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+    let refused = Spec::fill(6_701, asking, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(refused.tx));
+    let found = Spec::fill(6_702, waiting, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed_unheard(vec![refused.clone(), found.clone()]).await;
+    let ghost = Spec::fill(6_703, deferred, Some(wallet(0x0e)), 7, 1_000_000);
+    for spec in [&refused, &found, &ghost] {
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    let at = block_time(n);
+    h.cursor_past(at).await;
+    h.turns(2).await;
+    let stats = h.stats();
+    assert_eq!((stats.found, stats.api_only), (1, 1), "{stats:?}");
+    assert_eq!(
+        h.lane.order(&found.leg(), TradeFeed::Full, at).1,
+        None,
+        "held below the rows: {:?}",
+        h.lane.took()
+    );
+    h.interest.send_replace(Arc::new(following(&[kept])));
+    h.turns(2).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert!(
+            h.lane.order(&found.leg(), feed, at).1.is_some(),
+            "{feed:?} no longer held below rows no rule wants: {:?} took {:?}",
+            h.stats(),
+            h.lane.took()
+        );
+    }
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_taker_row_keeps_its_full_hold_through_a_walk_that_rejects_only_its_full_row() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(6_801, followed, None, 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.taker(&row);
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let stats = h.stats();
+    assert_eq!((stats.receipts, stats.found), (1, 1), "{stats:?}");
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+impl Harness {
+    /// The receipt calls the fakes took for `tx`.
+    fn receipts_of(&self, tx: u64) -> usize {
+        let wanted = tx_hash(tx);
+        [&self.rig.hot, &self.rig.standby]
+            .into_iter()
+            .flat_map(FakeRpc::calls)
+            .filter(|call| {
+                call.method == "eth_getTransactionReceipt"
+                    && call.params[0].as_str() == Some(&wanted)
+            })
+            .count()
+    }
+
+    fn set_interest(&self, wanted: SourceInterest) {
+        self.interest.send_replace(Arc::new(wanted));
+    }
+}
+
+fn takers_and(wallets: &[Wallet]) -> SourceInterest {
+    interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        wallets,
+    )
+}
+
+#[tokio::test]
+async fn a_found_row_the_taker_feed_shows_late_stays_wanted_when_its_wallet_is_unfollowed() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    // The followed wallet took this fill; the taker feed has not shown it yet.
+    let fill = Spec::fill(7_201, followed, None, 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("its receipt finds it", 30, |h| h.stats().found == 1)
+        .await;
+    h.feeds.add(TradeFeed::Taker, row.clone());
+    h.past_the_lag(row.at).await;
+    // S1 still wants it as a taker's fill.
+    h.set_interest(takers_and(&[]));
+    h.walk_rejecting(TradeFeed::Taker, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_absent_when_its_wait_ends_is_settled_and_not_asked_again() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // An older row whose receipt keeps failing pins both marks below it.
+    let older = Spec::fill(6_901, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(older.tx));
+    let m = h.missed(vec![older.clone()]).await;
+    h.feeds.add(TradeFeed::Full, row_of(&older, m, 1_000_000));
+    let fill = Spec::fill(6_902, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    // The engine lags: the leg its receipt finds is not in seen_facts while this runs.
+    *lock(&h.lane.lagging) = true;
+    h.cursor_past(row.at).await;
+    h.until("its receipt finds it", 30, |h| h.stats().found == 1)
+        .await;
+    // The walks miss it until its wait is over.
+    *lock(&h.feeds.rejecting) = Some((TradeFeed::Full, row.tx));
+    let found_at = h.now();
+    h.until("its wait ends", 120, |h| {
+        h.now()
+            > found_at
+                .saturating_add(reconcile::FOUND_WAIT)
+                .saturating_add(TURN)
+    })
+    .await;
+    *lock(&h.feeds.rejecting) = None;
+    // The cursor moves on, so the walks read it again.
+    let reads = h.stats().reads;
+    h.until("three more walks", 40, |h| h.stats().reads >= reads + 3)
+        .await;
+    assert_eq!(h.receipts_of(fill.tx), 1, "asked once: {:?}", h.stats());
+    assert_eq!(h.stats().found, 1, "counted once: {:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_held_for_its_receipt_is_no_longer_asked_once_older_than_a_walk_reaches() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    h.stop_reconciler().await;
+    let ghost = Spec::fill(7_001, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(ghost.tx));
+    let n = h.block(Vec::new(), true).await;
+    let mut row = row_of(&ghost, n, 1_000_000);
+    // A minute and a half short of the furthest back a walk reaches.
+    row.at = h
+        .now()
+        .saturating_sub(MAX_WALK_BACK)
+        .saturating_add(Duration::from_secs(90));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    for feed in [TradeFeed::Taker, TradeFeed::Full] {
+        h.lane
+            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+                feed,
+                through: row.at.saturating_sub(SECOND),
+            }))
+            .await
+            .unwrap();
+    }
+    h.rig.model().fail_sweeps = true;
+    h.block(Vec::new(), true).await;
+    let stalled = h.cursor_time();
+    h.start_reconciler();
+    h.turns(2).await;
+    assert!(h.stats().receipts >= 1, "{:?}", h.stats());
+    assert_eq!(h.lane.order(&ghost.leg(), TradeFeed::Full, row.at).1, None);
+    let reads = h.stats().reads;
+    // Past the walk's reach, its receipt is no longer asked and the walk resumes.
+    h.turns(8).await;
+    let receipts = h.stats().receipts;
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), stalled, "finality stalled");
+    assert_eq!(h.stats().receipts, receipts, "{:?}", h.stats());
+    assert!(h.stats().reads > reads, "{:?}", h.stats());
+    assert!(
+        h.lane
+            .order(&ghost.leg(), TradeFeed::Full, row.at)
+            .1
+            .is_some(),
+        "{:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_full_only_row_held_for_its_receipt_lets_go_when_its_wallet_is_unfollowed_with_s1_on() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    let ghost = Spec::fill(7_101, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(ghost.tx));
+    let n = h.missed(vec![ghost.clone()]).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    let stalled = h.stall().await;
+    let pages = h.feeds.pages();
+    h.turns(2).await;
+    assert_eq!(h.feeds.pages(), pages, "its receipt fails: {:?}", h.stats());
+    let reads = h.stats().reads;
+    h.set_interest(takers_and(&[]));
+    h.turns(2).await;
+    let receipts = h.stats().receipts;
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality stalled");
+    assert_eq!(
+        h.stats().receipts,
+        receipts,
+        "no rule wants it: {:?}",
+        h.stats()
+    );
+    assert!(h.stats().reads > reads, "the walk resumes: {:?}", h.stats());
+    assert!(
+        h.lane
+            .order(&ghost.leg(), TradeFeed::Full, row.at)
+            .1
+            .is_some(),
+        "{:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // U: not on chain, and the taker walk cannot tell its role, so its leg waits.
+    *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+    // A: missed by the chain; its receipt keeps failing.
+    let pending = Spec::fill(6_302, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(pending.tx));
+    let n = h.missed(vec![pending.clone()]).await;
+    h.feeds.add(TradeFeed::Full, row_of(&pending, n, 1_000_000));
+    let ghost = Spec::fill(6_301, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    let stalled = h.stall().await;
+    let receipts = h.stats().receipts;
+    let pages = h.feeds.pages();
+    for turn in 1..=3 {
+        h.turn().await;
+        assert!(
+            h.feeds.pages() >= pages + 2 * turn,
+            "turn {turn}: U waits on no receipt, so the walk goes on: {:?}",
+            h.stats()
+        );
+    }
+    assert_eq!(
+        h.stats().receipts,
+        receipts + 3,
+        "only A's receipt is asked again: {:?}",
+        h.stats()
+    );
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn followed_wallets_and_provisional_legs_in_a_recorded_s1_gap_still_ask_their_receipts() {
     let followed = wallet(0x0f);
@@ -1398,5 +2162,182 @@ async fn a_row_whose_role_the_taker_mark_has_passed_is_settled_and_counted_not_h
         "settled, not held: {:?}",
         h.lane.took()
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn more_held_rows_than_one_read_asks_take_turns_so_an_answerable_tail_is_asked() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let n = h.block(Vec::new(), true).await;
+    // The cursor stands before the API publishes the rows, so the walk that first reads them asks
+    // a read's worth and receipts-only turns ask the rest.
+    h.cursor_past(block_time(n)).await;
+    let stalled = h.stall().await;
+    // Twice a read's receipts at one time fail for good; one more, not on chain, answers.
+    let failing: Vec<Spec> = (0..40)
+        .map(|i| Spec::fill(7_301 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    let tail = Spec::fill(7_401, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    for spec in &failing {
+        lock(&h.refused).insert(tx_hash(spec.tx));
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    let row = row_of(&tail, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    assert_eq!(h.stats().receipts, 0, "{:?}", h.stats());
+    h.turn().await;
+    assert_eq!(h.stats().receipts, 20, "{:?}", h.stats());
+    assert_eq!(
+        h.receipts_of(tail.tx),
+        0,
+        "the walk asked the rows it read first"
+    );
+    let (pages, reads) = (h.feeds.pages(), h.stats().reads);
+    for _ in 0..4 {
+        if h.receipts_of(tail.tx) > 0 {
+            break;
+        }
+        h.turn().await;
+    }
+    assert!(h.receipts_of(tail.tx) > 0, "{:?}", h.stats());
+    assert_eq!(
+        (h.feeds.pages(), h.stats().reads),
+        (pages, reads),
+        "the tail was first asked in a receipts-only turn: {:?}",
+        h.stats()
+    );
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality stalled");
+    let unasked: Vec<u64> = failing
+        .iter()
+        .chain([&tail])
+        .map(|spec| spec.tx)
+        .filter(|tx| h.receipts_of(*tx) == 0)
+        .collect();
+    assert!(unasked.is_empty(), "never asked: {unasked:?}");
+    assert_eq!(h.lane.alerts(&tail.leg()), 1, "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_full_only_rows_taker_leg_keeps_its_hold_when_its_wallet_is_unfollowed_with_s1_on()
+{
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    // The followed wallet took this fill; no taker feed shows it.
+    let fill = Spec::fill(7_501, followed, None, 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("its receipt finds it", 30, |h| h.stats().found == 1)
+        .await;
+    h.past_the_lag(row.at).await;
+    // Only its receipt shows it is a taker's fill, which S1 still wants.
+    h.set_interest(takers_and(&[]));
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    // No walk reads its row now, so its hold lasts until its found wait ends.
+    h.turns(10).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_whose_receipt_failed_is_asked_again_ahead_of_rows_read_after_it() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let older = Spec::fill(7_601, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(older.tx));
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&older, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    h.until("its receipt is asked", 30, |h| h.receipts_of(older.tx) > 0)
+        .await;
+    // Its receipt would answer now. Five reads' worth of rows the API publishes late come in
+    // after it, while the cursor keeps moving.
+    lock(&h.refused).clear();
+    let asked = h.receipts_of(older.tx);
+    let later: Vec<Spec> = (0..100)
+        .map(|i| Spec::fill(7_701 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    for spec in &later {
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    h.until("its receipt is asked again", 90, |h| {
+        h.receipts_of(older.tx) > asked
+    })
+    .await;
+    let unasked = later
+        .iter()
+        .filter(|spec| h.receipts_of(spec.tx) == 0)
+        .count();
+    assert!(
+        unasked > 0,
+        "asked again only after every row read after it: {:?}",
+        h.stats()
+    );
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&older.leg()), 1, "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_whose_receipt_failed_is_asked_again_ahead_of_rows_read_after_the_clock_steps_back() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let older = Spec::fill(7_901, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(older.tx));
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&older, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    h.until("its receipt is asked", 30, |h| h.receipts_of(older.tx) > 0)
+        .await;
+    // Its receipt would answer now. Before the next walk the host clock steps back past the time
+    // it was asked, and a read's worth of rows the API publishes late come in.
+    lock(&h.refused).clear();
+    *lock(&h.back) = TURN.saturating_add(SECOND);
+    let asked = h.receipts_of(older.tx);
+    let later: Vec<Spec> = (0..20)
+        .map(|i| Spec::fill(7_911 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    for spec in &later {
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    let reads = h.stats().reads;
+    h.until("a walk", 30, |h| h.stats().reads > reads).await;
+    assert!(
+        h.receipts_of(older.tx) > asked,
+        "the walk gave every receipt to rows read after it: {:?}",
+        h.stats()
+    );
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&older.leg()), 1, "{:?}", h.stats());
     h.stop().await;
 }
