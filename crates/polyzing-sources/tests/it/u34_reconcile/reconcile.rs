@@ -18,6 +18,7 @@ use polyzing_core::event::envelope::{Finality, SourceRef};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{RetractReason, Role};
 use polyzing_core::ids::{BlockNumber, TxHash, Wallet};
+use polyzing_core::money::Shares;
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
     ChainFilter, FactSink, FactsItem, FinalizedPosition, SourceCursor, StopTrigger, TradeFeed,
@@ -2586,5 +2587,25 @@ async fn a_receipt_with_the_provisional_role_too_retracts_nothing_and_brings_in_
     assert!(h.lane.chain_leg(&maker), "{:?}", h.lane.took());
     assert_eq!(h.lane.alerts(&maker), 1, "the chain leg confirms it");
     assert_eq!(h.stats().role_mismatches, 0, "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_role_mismatch_counts_its_chain_leg_confirmed_and_compares_its_shares() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let (_, mut row, maker) = chain_first_race(&mut h, 8_801, followed).await;
+    row.size.value = Shares::from_micros(2_000_000).unwrap();
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    let stats = h.stats();
+    assert_eq!(
+        (stats.role_mismatches, stats.confirmed, stats.mismatched),
+        (1, 1, 1),
+        "{stats:?}"
+    );
     h.stop().await;
 }
