@@ -726,16 +726,7 @@ where
                     .filter(|leg| leg_row(&leg.key) == Some(group.key))
                     .collect();
                 for role in provisional.iter().copied() {
-                    let reason = if mine.iter().any(|leg| leg.role == role) {
-                        None
-                    } else if !mine.is_empty() {
-                        Some(RetractReason::RoleMismatch)
-                    } else if whole {
-                        Some(RetractReason::NotOnChain)
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = reason {
+                    if let Some(reason) = receipt_retraction(role, &mine, whole) {
                         self.retract(leg_key(group, role), reason, now).await?;
                     }
                 }
@@ -904,6 +895,20 @@ fn held(group: &RowGroup) -> Vec<(TradeFeed, UtcMillis)> {
         feeds.push((TradeFeed::Full, at));
     }
     feeds
+}
+
+/// Why a provisional leg in `role` is retracted, given its row's legs `mine` in a receipt
+/// found on chain, `whole` when every log of a decoded event fitted the event.
+fn receipt_retraction(role: Role, mine: &[&ReceiptLeg], whole: bool) -> Option<RetractReason> {
+    if mine.iter().any(|leg| leg.role == role) {
+        None
+    } else if !mine.is_empty() {
+        Some(RetractReason::RoleMismatch)
+    } else if whole {
+        Some(RetractReason::NotOnChain)
+    } else {
+        None
+    }
 }
 
 fn leg_key(group: &RowGroup, role: Role) -> FactKey {

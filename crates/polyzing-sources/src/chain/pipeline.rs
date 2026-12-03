@@ -4135,6 +4135,25 @@ async fn read_balances(
 /// `None` when it does not know the transaction. One behind the block is passed over: it could
 /// still lack a transaction the block holds. Its `finalized` block is read before the receipt,
 /// so the receipt is no older than that.
+async fn read_receipt(
+    providers: &[Arc<Provider>],
+    tx: TxHash,
+    block: BlockNumber,
+) -> Result<(ProviderName, Option<Receipt>), FetchError> {
+    on_first(providers, |provider| async move {
+        let finalized = provider
+            .block(BlockTag::Finalized)
+            .await?
+            .ok_or(FetchError::NoBlock(BlockTag::Finalized))?
+            .number;
+        if finalized < block {
+            return Err(FetchError::NotFinal { block, finalized });
+        }
+        Ok(provider.receipt(tx).await?)
+    })
+    .await
+}
+
 /// The legs the fills among `logs` make, each once, covered when a running filter covers one of
 /// its fills.
 fn receipt_legs(logs: &[DecodedLog], coverage: &Coverage) -> Vec<ReceiptLeg> {
@@ -4154,25 +4173,6 @@ fn receipt_legs(logs: &[DecodedLog], coverage: &Coverage) -> Vec<ReceiptLeg> {
         }
     }
     legs
-}
-
-async fn read_receipt(
-    providers: &[Arc<Provider>],
-    tx: TxHash,
-    block: BlockNumber,
-) -> Result<(ProviderName, Option<Receipt>), FetchError> {
-    on_first(providers, |provider| async move {
-        let finalized = provider
-            .block(BlockTag::Finalized)
-            .await?
-            .ok_or(FetchError::NoBlock(BlockTag::Finalized))?
-            .number;
-        if finalized < block {
-            return Err(FetchError::NotFinal { block, finalized });
-        }
-        Ok(provider.receipt(tx).await?)
-    })
-    .await
 }
 
 /// The source of a fact `provider` served.
