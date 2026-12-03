@@ -1336,6 +1336,8 @@ const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
 const WHALE: Wallet = Wallet::from_bytes([0x11; 20]);
 const OTHER: Wallet = Wallet::from_bytes([0x22; 20]);
 const SOMEONE: Wallet = Wallet::from_bytes([0x33; 20]);
+/// The zero address: shares sent to it are burned by a merge or a redeem, a settlement.
+const BURNED: Wallet = Wallet::from_bytes([0; 20]);
 /// Never asked: a wallet that resumes from its rows makes no OPEN read.
 const NOWHERE: &str = "http://127.0.0.1:9";
 
@@ -1640,6 +1642,35 @@ async fn the_wallet_view_shows_the_tracker_s_pending_changes_and_unknown_reasons
     assert_eq!(
         sized(&status).first(),
         Some(&(position_token(1), 0, PositionState::Known))
+    );
+}
+
+#[tokio::test]
+async fn a_settlement_waiting_for_its_receipt_shows_as_a_pending_change() {
+    let rows = vec![stored(WHALE, position_token(1), micros(10), PositionState::Known).unwrap()];
+    let mut tracked = Tracked::start(rows, NOWHERE).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &[WHALE]).await.unwrap();
+    tracked.follow(WHALE).await.unwrap();
+    // 4 shares burned: a merge or a redeem, whose kind waits for the transaction's receipt, which
+    // stays unanswered.
+    tracked.now = tracked.now.saturating_add(SECOND);
+    tracked
+        .transfer(SEED + 3, (WHALE, BURNED), position_token(1), micros(4))
+        .unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [(position_token(1), micros(6), PositionState::Known)]
+    );
+    // A transfer after it waits behind it, and shows too.
+    tracked
+        .transfer(SEED + 4, (SOMEONE, WHALE), position_token(1), micros(1))
+        .unwrap();
+    let status = tracked.view.wallet_status(tenant, WHALE).await.unwrap();
+    assert_eq!(
+        sized(&status),
+        [(position_token(1), micros(7), PositionState::Known)]
     );
 }
 

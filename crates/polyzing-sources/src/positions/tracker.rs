@@ -628,10 +628,11 @@ impl Pair {
             .sort_by_key(|change| (change.block, change.first_index()));
     }
 
-    /// Its row in a step through `through`, in `state`.
-    /// The position as the wallet page shows it, with its changes not final yet: as last drafted
-    /// while it is known, summed while it is not, and `Unknown(chain_down)` while `down`. `None`
-    /// while its first balance is read.
+    /// The position as the wallet page shows it, with its changes not final yet, and
+    /// `Unknown(chain_down)` while `down`; `None` while its first balance is read. While it is
+    /// known, each change counts as drafted when its draft followed what came before it, and is
+    /// stepped on otherwise: a settlement waiting for its receipt, a trade waiting for its fill,
+    /// and the changes behind them. While it is not, the changes are summed.
     fn position(&self, token: TokenId, down: bool) -> Option<WalletPosition> {
         let known = self.state == PositionState::Known;
         if known && !self.ready() {
@@ -640,14 +641,25 @@ impl Pair {
         let (size, cost) = if known {
             self.changes
                 .iter()
-                .rev()
-                .find_map(|change| change.drafted.as_ref())
-                .map_or((self.size, self.cost), |drafted| {
-                    (
-                        drafted.size_after.as_micros(),
-                        drafted.cost_after.map(Usdc::as_micros),
-                    )
-                })
+                .fold(
+                    (self.size, self.cost),
+                    |(size, cost), change| match &change.drafted {
+                        Some(drafted)
+                            if drafted.size_before.as_micros() == size
+                                && drafted.cost_before.map(Usdc::as_micros) == cost =>
+                        {
+                            (
+                                drafted.size_after.as_micros(),
+                                drafted.cost_after.map(Usdc::as_micros),
+                            )
+                        }
+                        _ => {
+                            let delta = change.delta();
+                            step(size, cost, delta, None)
+                                .unwrap_or((size.saturating_add(delta).max(0), None))
+                        }
+                    },
+                )
         } else {
             let size = self.changes.iter().fold(self.size, |size, change| {
                 size.saturating_add(change.delta()).max(0)
@@ -668,6 +680,7 @@ impl Pair {
         })
     }
 
+    /// Its row in a step through `through`, in `state`.
     fn row(
         &self,
         wallet: Wallet,
