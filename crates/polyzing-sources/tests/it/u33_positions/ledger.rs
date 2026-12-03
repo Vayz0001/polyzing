@@ -996,6 +996,53 @@ async fn a_lapsed_log_the_sweep_redelivers_keeps_the_exact_known_balance() {
 }
 
 #[tokio::test]
+async fn a_wallet_stalled_while_its_rows_cannot_be_read_holds_finality_no_more_and_re_reads_them() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    harness
+        .rows
+        .commit(&[row(followed, token(1), shares(4), SEED + 5)]);
+    harness.chain.credit(followed, token(1), SEED, shares(4));
+    // A change the stall drops with the wallet's pending logs.
+    harness
+        .chain
+        .credit(followed, token(1), SEED + 7, shares(2));
+    harness.chain.head = SEED + 8;
+    harness.rows.fail_reads(true);
+    harness
+        .tracker
+        .covered(followed, BlockNumber::new(SEED + 1));
+    harness
+        .until("a read of its rows fails", |harness| {
+            harness.rows.failed_reads() > 0
+        })
+        .await;
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 1))
+    );
+    harness.tracker.stalled(followed);
+    assert_eq!(harness.tracker.held_from(), None);
+    harness.rows.fail_reads(false);
+    harness.answering = false;
+    harness.wait_retry();
+    harness
+        .until("its rows are read and re-baselined", |harness| {
+            !harness.requests.is_empty()
+        })
+        .await;
+    harness.finalize(SEED + 8);
+    assert_eq!(
+        harness.stored(followed, token(1)),
+        Some((shares(4), unknown(UnknownReason::FinalityStalled)))
+    );
+    harness.answering = true;
+    harness.answer();
+    harness.finalize(SEED + 9);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(6), KNOWN)));
+}
+
+#[tokio::test]
 async fn a_stalled_wallet_is_finality_stalled_until_re_baselined() {
     let (mut harness, followed) = resumed(4).await;
     let sold = harness.mine(

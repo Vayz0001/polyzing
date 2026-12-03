@@ -221,8 +221,11 @@ struct Book {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Its stored rows are being read.
-    Loading,
+    /// Its stored rows are being read. Once finality stalled meanwhile, it no longer holds
+    /// finality at its coverage, and its rows are re-baselined when they come.
+    Loading {
+        stalled: bool,
+    },
     /// Its OPEN positions are being read.
     Opening {
         tries: u8,
@@ -616,7 +619,7 @@ impl Book {
         Self {
             from,
             generation,
-            phase: Phase::Loading,
+            phase: Phase::Loading { stalled: false },
             pairs: BTreeMap::new(),
             fills: BTreeMap::new(),
             conditions: BTreeMap::new(),
@@ -805,7 +808,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             let Some(book) = self.wallets.get(&wallet) else {
                 continue;
             };
-            if book.phase == Phase::Loading {
+            if matches!(book.phase, Phase::Loading { .. }) {
                 keep.insert((wallet, token));
                 continue;
             }
@@ -1079,9 +1082,9 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let Some(book) = self.wallets.get_mut(&wallet) else {
             return false;
         };
-        // A token first seen in a live wallet is read just before its change; one of a wallet
-        // still seeding is read with the seed.
-        let at = if book.phase == Phase::Live {
+        // A token first seen in a live or stalled wallet is read just before its change; one of a
+        // wallet still seeding is read with the seed.
+        let at = if matches!(book.phase, Phase::Live | Phase::Loading { stalled: true }) {
             before(log.block)
         } else {
             book.seed_at()
@@ -1705,7 +1708,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             .into_iter()
             .filter_map(|wallet| {
                 let book = self.wallets.get(&wallet)?;
-                (book.phase == Phase::Loading).then_some((wallet, book.generation))
+                matches!(book.phase, Phase::Loading { .. }).then_some((wallet, book.generation))
             })
             .collect();
         if wallets.is_empty() {
@@ -1729,13 +1732,30 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             by_wallet.entry(row.wallet).or_default().push(row);
         }
         for &(wallet, generation) in wallets {
-            let Some(book) = self
-                .wallets
-                .get_mut(&wallet)
-                .filter(|book| book.generation == generation && book.phase == Phase::Loading)
-            else {
+            let Some(book) = self.wallets.get_mut(&wallet).filter(|book| {
+                book.generation == generation && matches!(book.phase, Phase::Loading { .. })
+            }) else {
                 continue;
             };
+            if book.phase == (Phase::Loading { stalled: true }) {
+                // The stall dropped its changes up to it: every stored position is read again.
+                for row in by_wallet.remove(&wallet).unwrap_or_default() {
+                    let mut pair = Pair::from_row(&row);
+                    if let Some(buffered) = book.pairs.remove(&row.token) {
+                        pair.changes = buffered
+                            .changes
+                            .into_iter()
+                            .filter(|change| change.block > row.applied_through)
+                            .collect();
+                    }
+                    pair.unknown(UnknownReason::FinalityStalled, now);
+                    book.pairs.insert(row.token, pair);
+                    self.unasked.insert((wallet, row.token));
+                    self.active.insert((wallet, row.token));
+                }
+                book.live(now);
+                continue;
+            }
             let seed_at = book.seed_at();
             let (valid, stale): (Vec<_>, Vec<_>) = by_wallet
                 .remove(&wallet)
@@ -2226,10 +2246,15 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         };
         // Its logs come again as late logs; what they change is read anew.
         book.fills.clear();
-        if matches!(book.phase, Phase::Opening { .. } | Phase::Seeding) {
-            book.generation = generation;
-            self.next_generation = self.next_generation.wrapping_add(1);
-            book.live(now);
+        match book.phase {
+            Phase::Opening { .. } | Phase::Seeding => {
+                book.generation = generation;
+                self.next_generation = self.next_generation.wrapping_add(1);
+                book.live(now);
+            }
+            // Its rows are still read, however long that takes.
+            Phase::Loading { .. } => book.phase = Phase::Loading { stalled: true },
+            Phase::Live => {}
         }
         for (token, pair) in &mut book.pairs {
             pair.changes.clear();
@@ -2394,10 +2419,10 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
     }
 
     fn held_from(&self) -> Option<BlockNumber> {
-        let seeding = self
-            .wallets
-            .values()
-            .filter_map(|book| (book.phase != Phase::Live).then_some(book.from));
+        let seeding = self.wallets.values().filter_map(|book| {
+            let holds = !matches!(book.phase, Phase::Live | Phase::Loading { stalled: true });
+            holds.then_some(book.from)
+        });
         let receipts = self.receipts.values().filter_map(|receipt| match receipt {
             Receipt::Asked { block } => Some(*block),
             Receipt::Read { .. } => None,

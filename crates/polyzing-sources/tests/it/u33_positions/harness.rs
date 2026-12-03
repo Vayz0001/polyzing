@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ use polyzing_sources::chain::sequencer::{
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState, RawLog};
 use polyzing_sources::data_api::client::DataApiClient;
 use polyzing_sources::positions::tracker::{PositionTracker, RETRY_AFTER};
-use polyzing_store::error::StoreResult;
+use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::positions::PositionStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
@@ -90,11 +91,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Finalized rows as the store keeps them: each row only moves forward.
 #[derive(Default)]
-pub(crate) struct Rows(Mutex<BTreeMap<(Wallet, TokenId), FinalizedPosition>>);
+pub(crate) struct Rows {
+    stored: Mutex<BTreeMap<(Wallet, TokenId), FinalizedPosition>>,
+    /// Whether reads fail, as they do while the writer's queue is full.
+    failing: AtomicBool,
+    /// The reads that failed.
+    failed: AtomicUsize,
+}
 
 impl Rows {
     pub(crate) fn commit(&self, rows: &[FinalizedPosition]) {
-        let mut stored = lock(&self.0);
+        let mut stored = lock(&self.stored);
         for row in rows {
             let key = (row.wallet, row.token);
             if stored
@@ -107,13 +114,25 @@ impl Rows {
     }
 
     pub(crate) fn get(&self, wallet: Wallet, token: TokenId) -> Option<FinalizedPosition> {
-        lock(&self.0).get(&(wallet, token)).cloned()
+        lock(&self.stored).get(&(wallet, token)).cloned()
+    }
+
+    pub(crate) fn fail_reads(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    pub(crate) fn failed_reads(&self) -> usize {
+        self.failed.load(Ordering::SeqCst)
     }
 }
 
 impl PositionStore for Rows {
     async fn finalized_positions(&self, wallets: &[Wallet]) -> StoreResult<Vec<FinalizedPosition>> {
-        Ok(lock(&self.0)
+        if self.failing.load(Ordering::SeqCst) {
+            self.failed.fetch_add(1, Ordering::SeqCst);
+            return Err(StoreError::Saturated);
+        }
+        Ok(lock(&self.stored)
             .values()
             .filter(|row| wallets.contains(&row.wallet))
             .cloned()
@@ -121,7 +140,7 @@ impl PositionStore for Rows {
     }
 
     async fn forget_wallets(&self, wallets: Vec<Wallet>) -> StoreResult<u64> {
-        let mut stored = lock(&self.0);
+        let mut stored = lock(&self.stored);
         let before = stored.len();
         stored.retain(|(wallet, _), _| !wallets.contains(wallet));
         Ok(u64::try_from(before - stored.len()).unwrap())
