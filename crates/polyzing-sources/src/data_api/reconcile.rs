@@ -831,7 +831,7 @@ where
             let verdict = self.compare(rows, group, &seen, gaps, now).await?;
             match verdict {
                 Verdict::Done => {
-                    if confirmed(rows, group, &seen) {
+                    if sizes(rows, group, &seen) {
                         compared.push(group);
                     }
                     self.settled(group);
@@ -878,7 +878,7 @@ where
                 .collect();
             match self.answered(rows, group, &seen, answer, now).await? {
                 Some(Verdict::Done) => {
-                    if confirmed(rows, group, &seen) {
+                    if sizes(rows, group, &seen) {
                         compared.push(group);
                     }
                     self.settled(group);
@@ -1340,6 +1340,13 @@ fn shows(answer: &ReceiptReply, group: &RowGroup, role: Role) -> bool {
     matches!(answer, ReceiptReply::Found { legs, .. } if legs
         .iter()
         .any(|leg| leg.role == role && leg_row(&leg.key) == Some(group.key)))
+}
+
+/// Whether `group`'s rows are compared with its chain legs' stored shares: a chain leg answers
+/// them, and a walk read them this turn. Kept rows may be stale, their wallet unfollowed since
+/// say: their key and chain legs still decide a retraction, but not a size.
+fn sizes(rows: &Rows, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
+    !rows.kept.contains(&group.key) && confirmed(rows, group, seen)
 }
 
 /// Whether `seen` has a chain leg of `group` in a role that answers its rows.

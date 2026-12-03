@@ -2686,3 +2686,42 @@ async fn a_receipt_that_showed_the_provisional_role_keeps_it_from_retraction_whi
     assert_eq!(h.stats().role_mismatches, 0, "{:?}", h.stats());
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_role_mismatch_asked_from_kept_rows_compares_no_sizes_after_an_unfollow() {
+    let (followed, kept) = (wallet(0x0f), wallet(0x1a));
+    let mut h = Harness::new(takers_and(&[followed, kept])).await;
+    h.start().await;
+    let (fill, mut row, maker) = chain_first_race(&mut h, 9_201, followed).await;
+    let count = u64::try_from(reconcile::RECEIPTS_PER_READ).unwrap();
+    for i in 0..count {
+        let spec = Spec::fill(9_210 + i, kept, Some(wallet(0x0e)), 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(spec.tx));
+        let mut filler = row.clone();
+        filler.tx = tx_hash(spec.tx).parse().unwrap();
+        filler.wallet = kept;
+        h.feeds.add(TradeFeed::Full, filler);
+    }
+    // The followed wallet's row shows other shares than its chain leg.
+    row.size.value = Shares::from_micros(2_000_000).unwrap();
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("a read asks its receipts", 10, |h| h.stats().receipts > 0)
+        .await;
+    assert_eq!(h.receipts_of(fill.tx), 0, "past the read's receipts");
+    h.set_interest(takers_and(&[kept]));
+    for _ in 0..3 {
+        let cursor = h.cursor_time();
+        h.until("the cursor moves", 10, |h| h.cursor_time() > cursor)
+            .await;
+        h.turn().await;
+    }
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    let stats = h.stats();
+    assert_eq!(
+        (stats.role_mismatches, stats.mismatched),
+        (1, 0),
+        "no walk read its row since its wallet was unfollowed: {stats:?}"
+    );
+    h.stop().await;
+}
