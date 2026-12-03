@@ -1427,11 +1427,13 @@ impl Rig {
 
     /// Waits until the chain task read head `n`, which went out to the fakes. A head sent on a
     /// socket the chain task is closing is lost, so one not read soon goes again, and again
-    /// whenever the fakes' subscriptions changed since; left with no heads subscription, the
-    /// fakes hear nothing, as when they had none to begin with. A head read twice changes nothing.
-    async fn until_head_read(&self, n: u64) {
+    /// whenever the fakes' subscriptions changed since. While no fake carries the heads, as after
+    /// a socket closed, seconds pass until one does, for at most a minute. A head read twice
+    /// changes nothing.
+    async fn until_head_read(&mut self, n: u64) {
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut sent = None;
+        let mut seconds = 0;
         let mut waited = Duration::ZERO;
         loop {
             let read = tokio::time::timeout(
@@ -1445,12 +1447,20 @@ impl Rig {
             waited += RECHECK;
             assert!(waited < PATIENCE, "the chain task never read head {n}");
             let now = churn(&[&self.hot, &self.standby], &is_heads);
-            if sent != Some(now) {
-                if self.announce_head(n) == 0 {
-                    return;
-                }
-                sent = Some(now);
+            if sent == Some(now) {
+                continue;
             }
+            if now.1 == 0 {
+                assert!(
+                    seconds < 60,
+                    "head {n} went out, then no fake carried the heads for a minute"
+                );
+                self.tick().await;
+                seconds += 1;
+                continue;
+            }
+            self.announce_head(n);
+            sent = Some(now);
         }
     }
 
@@ -1458,8 +1468,8 @@ impl Rig {
     /// until the chain task's stats show it `read`. A note sent to a subscription the chain task
     /// is letting go, or on a socket it is closing, is lost, so it goes again whenever the fakes'
     /// subscriptions changed meanwhile. While an old and a new subscription overlap it waits for
-    /// the old one to go; while no fake carries one, as after a socket closed, seconds pass until
-    /// one does.
+    /// the old one to go, and fails when two go on carrying it; while no fake carries one, as
+    /// after a socket closed, seconds pass until one does.
     pub(crate) async fn notify_until(
         &mut self,
         what: &str,
@@ -1498,6 +1508,11 @@ impl Rig {
                 return;
             }
             waited += RECHECK;
+            assert!(
+                waited < PATIENCE || now.1 < 2,
+                "{what}: {} live subscriptions carry it at once, never one alone",
+                now.1
+            );
             assert!(waited < PATIENCE, "never: {what}; {:?}", self.stats());
         }
     }
