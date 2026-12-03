@@ -24,8 +24,8 @@ use polyzing_sources::positions::classify::{Class, classify};
 use polyzing_sources::positions::tracker::{FILL_WAIT, MAX_TRIES};
 
 use super::harness::{
-    CTF_EXCHANGE, Harness, Move, OpenRow, SEED, address, block_hash, fixture_receipt, held, hot,
-    row, shares, token, transfers, tx, unknown, wallet,
+    CTF_EXCHANGE, Counted, Harness, Move, OpenRow, SEED, address, block_hash, fixture_receipt,
+    held, hot, row, shares, token, transfers, tx, unknown, wallet,
 };
 
 const KNOWN: PositionState = PositionState::Known;
@@ -1230,6 +1230,9 @@ async fn seeded_then_audited(
     (harness, followed)
 }
 
+/// The counter of audits whose reads ended.
+const AUDITS: &str = "positions_audits_total";
+
 /// Runs `audits` audits, each in its own hour, with a finality step before and after.
 async fn run_audits(harness: &mut Harness, audits: u32) {
     for _ in 0..audits {
@@ -1237,13 +1240,12 @@ async fn run_audits(harness: &mut Harness, audits: u32) {
         harness.now = harness
             .now
             .saturating_add(AUDIT_EVERY.saturating_mul(2) + Duration::from_secs(1));
+        let counted = Counted::default();
+        let _recorder = metrics::set_default_local_recorder(&counted);
         let through = harness.through + 1;
         harness.finalize(through);
-        let before = harness.tracker.audits_read();
         harness
-            .until("the audit reads", |harness| {
-                harness.tracker.audits_read() > before
-            })
+            .until("the audit reads", |_| counted.total(AUDITS) > 0)
             .await;
         let through = harness.through + 1;
         harness.finalize(through);
@@ -1365,7 +1367,8 @@ async fn a_position_that_changes_while_its_audit_reads_is_compared_next_time() {
         harness.now = harness
             .now
             .saturating_add(AUDIT_EVERY.saturating_mul(2) + Duration::from_secs(1));
-        let before = harness.tracker.audits_read();
+        let counted = Counted::default();
+        let _recorder = metrics::set_default_local_recorder(&counted);
         // The audit starts: it holds the size before the trade.
         harness.tick();
         let bought = harness.mine(
@@ -1375,9 +1378,7 @@ async fn a_position_that_changes_while_its_audit_reads_is_compared_next_time() {
         );
         harness.release(&bought);
         harness
-            .until("the audit reads", |harness| {
-                harness.tracker.audits_read() > before
-            })
+            .until("the audit reads", |_| counted.total(AUDITS) > 0)
             .await;
         harness.finalize(block);
     }

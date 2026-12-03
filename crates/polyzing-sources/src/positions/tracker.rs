@@ -199,7 +199,6 @@ pub struct PositionTracker<S> {
     /// Positions whose next change waits for its fill.
     waiting: BTreeSet<(Wallet, TokenId)>,
     omitted: u64,
-    audits: u64,
     now: UtcMillis,
     out: LedgerOutput,
 }
@@ -772,7 +771,6 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             released: None,
             waiting: BTreeSet::new(),
             omitted: 0,
-            audits: 0,
             now: UtcMillis::from_millis(0),
             out: LedgerOutput::default(),
         }
@@ -789,12 +787,6 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     #[must_use]
     pub const fn omitted_transfers(&self) -> u64 {
         self.omitted
-    }
-
-    /// Audits whose read has come back, read or failed.
-    #[must_use]
-    pub const fn audits_read(&self) -> u64 {
-        self.audits
     }
 
     fn request(&mut self, request: LedgerRequest, asked: Asked) -> LedgerRequestId {
@@ -1994,7 +1986,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let Some(snapshot) = book.audit.running.take() else {
             return;
         };
-        self.audits = self.audits.saturating_add(1);
+        let outcome = match &read {
+            Some(read) if read.complete => "complete",
+            Some(_) => "incomplete",
+            None => "failed",
+        };
+        metrics::counter!("positions_audits_total", "outcome" => outcome).increment(1);
         let Some(read) = read else {
             book.audit.next_at = Some(now.saturating_add(AUDIT_EVERY));
             return;

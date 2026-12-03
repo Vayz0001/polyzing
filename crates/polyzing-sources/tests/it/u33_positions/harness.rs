@@ -7,6 +7,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use metrics::{
+    Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+};
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::event::kinds::{PositionChange, PositionChangeKind};
 use polyzing_core::ids::{BlockHash, BlockNumber, ProtocolVersion, TokenId, TxHash, Wallet};
@@ -760,4 +763,51 @@ pub(crate) fn unknown(reason: UnknownReason) -> PositionState {
 
 pub(crate) fn held(pair: HeldPair) -> Release {
     Release::Lapsed(pair)
+}
+
+/// A metrics recorder that totals the counters one thread increments, by name.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Counted(Arc<Mutex<BTreeMap<String, u64>>>);
+
+impl Counted {
+    /// The total of the counters `name`, whatever their labels.
+    pub(crate) fn total(&self, name: &str) -> u64 {
+        lock(&self.0).get(name).copied().unwrap_or(0)
+    }
+}
+
+struct CountedCell {
+    name: String,
+    counted: Counted,
+}
+
+impl CounterFn for CountedCell {
+    fn increment(&self, value: u64) {
+        *lock(&self.counted.0).entry(self.name.clone()).or_default() += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        lock(&self.counted.0).insert(self.name.clone(), value);
+    }
+}
+
+impl Recorder for Counted {
+    fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+        Counter::from_arc(Arc::new(CountedCell {
+            name: key.name().to_owned(),
+            counted: self.clone(),
+        }))
+    }
+
+    fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+        Gauge::noop()
+    }
+
+    fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+        Histogram::noop()
+    }
 }
