@@ -414,7 +414,7 @@ async fn a_cursor_that_does_not_move_fails_the_walk() {
     let walked = bounded(walk(&client, &clock, TradeFeed::Taker, limit(1), None)).await;
     assert!(matches!(
         walked.outcome,
-        WalkOutcome::Failed(WalkError::StuckCursor)
+        WalkOutcome::Failed(WalkError::CursorCycle)
     ));
     assert_eq!(fake.requests().len(), 2);
     fake.shutdown().await.unwrap();
@@ -453,7 +453,7 @@ async fn an_empty_feed_and_rejected_rows_still_cover() {
 /// A walk of `feed` holding `rows` that covered the window in seconds, or failed.
 fn walked(feed: TradeFeed, rows: Vec<TradeRow>, window: Option<(i64, i64)>) -> Walk {
     let outcome = window.map_or(
-        WalkOutcome::Failed(WalkError::StuckCursor),
+        WalkOutcome::Failed(WalkError::CursorCycle),
         |(after, through)| {
             WalkOutcome::Covered(Covered {
                 after: at_secs(after),
@@ -1277,5 +1277,29 @@ async fn rows_differing_in_any_field_are_kept_and_repeats_are_counted() {
         ]
     );
     assert_eq!(walked.merged, 1, "only the exact repeat is merged");
+    fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cursor_cycle_fails_the_walk() {
+    let clock = ManualClock::new(START);
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let now = secs(START);
+    let rows = seconds_back(now, 3);
+    script(
+        &fake,
+        vec![
+            (None, rows_page(&rows[0..1], Some("p2"))),
+            (Some("p2"), rows_page(&rows[1..2], Some("p3"))),
+            (Some("p3"), rows_page(&rows[2..3], Some("p2"))),
+        ],
+    );
+    let (client, _) = client(&clock, &fake.origin());
+    let walked = bounded(walk(&client, &clock, TradeFeed::Taker, limit(1), None)).await;
+    assert!(matches!(
+        walked.outcome,
+        WalkOutcome::Failed(WalkError::CursorCycle)
+    ));
+    assert_eq!(fake.requests().len(), 3, "p2 is never asked twice");
     fake.shutdown().await.unwrap();
 }

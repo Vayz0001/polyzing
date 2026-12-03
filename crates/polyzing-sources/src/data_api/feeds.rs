@@ -27,7 +27,7 @@
 //!   taker feed over the same window a maker.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -228,9 +228,9 @@ pub enum WalkError {
     /// A page could not be read.
     #[error(transparent)]
     Api(#[from] ApiError),
-    /// The API sent back the cursor it was asked with, so the walk would never end.
-    #[error("the API returned the same page cursor again")]
-    StuckCursor,
+    /// The API sent back a cursor the walk had already followed, so it would never end.
+    #[error("the API returned a page cursor the walk had already followed")]
+    CursorCycle,
     /// The walk read [`MAX_WALK_PAGES`] pages without reaching its floor.
     #[error("the walk read its most pages before its floor")]
     PageCap,
@@ -272,6 +272,7 @@ pub async fn walk(
     };
     let mut kept: Kept = HashMap::new();
     let mut cursor: Option<DataCursor> = None;
+    let mut followed: HashSet<DataCursor> = HashSet::new();
     let mut gaps = Gaps {
         newer: through,
         open: None,
@@ -303,8 +304,8 @@ pub async fn walk(
         } else {
             match page.next {
                 None => Reached::FeedEnd,
-                Some(next) if cursor.as_ref() == Some(&next) => {
-                    return walk.failed(WalkError::StuckCursor);
+                Some(next) if !followed.insert(next.clone()) => {
+                    return walk.failed(WalkError::CursorCycle);
                 }
                 Some(next) => {
                     cursor = Some(next);
