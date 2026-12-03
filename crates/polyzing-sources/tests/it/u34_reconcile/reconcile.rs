@@ -1202,6 +1202,51 @@ async fn a_chain_legs_row_the_api_publishes_45_s_late_is_still_compared_not_coun
 }
 
 #[tokio::test]
+async fn after_a_malformed_receipt_the_other_roles_chain_leg_in_seen_facts_still_retracts_the_provisional_leg()
+ {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    // The followed wallet is the taker on chain; failover inferred a maker. The receipt carries a
+    // log the decoder cannot fit, so it is no evidence against the maker.
+    let fill = Spec::fill(5_901, followed, None, 7, 1_000_000);
+    lock(&h.odd).insert(tx_hash(fill.tx));
+    let n = h.rig.model().head + 1;
+    let row = row_of(&fill, n, 1_000_000);
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    assert_eq!(maker, leg_in(&fill, Role::Maker));
+    assert_eq!(h.missed_unheard(vec![fill.clone()]).await, n);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    assert!(
+        h.lane.retractions(&maker).is_empty(),
+        "no chain leg in the other role yet: {:?}",
+        h.lane.took()
+    );
+    // The taker leg lands in seen_facts.
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    let stats = h.stats();
+    assert_eq!(
+        (stats.role_mismatches, stats.not_on_chain),
+        (1, 0),
+        "{stats:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn followed_wallets_and_provisional_legs_in_a_recorded_s1_gap_still_ask_their_receipts() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(interest(
