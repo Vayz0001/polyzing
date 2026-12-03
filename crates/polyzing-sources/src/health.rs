@@ -901,6 +901,8 @@ async fn observe<S: TenantStore>(
     loop {
         let now = tokio::select! {
             () = stop.stopped() => return,
+            // Delivery ended: the engine stopped.
+            () = queue.closed() => return,
             now = interval.tick() => now,
         };
         let needed = needed(&deps.interest.borrow());

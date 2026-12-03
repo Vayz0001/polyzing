@@ -988,19 +988,33 @@ fn the_reconciler_is_degraded_after_five_failed_turns_or_a_minute_without_one() 
     assert_eq!(watch.read(&stats, at(165)).condition, Condition::Healthy);
 }
 
-/// A facts lane that holds every send while it is shut, as a full engine lane would.
+/// How the engine's facts lane takes items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Open,
+    /// Full: every send waits.
+    Shut,
+    /// The engine stopped: every send fails.
+    Stopped,
+}
+
+/// A facts lane behind a [`Gate`].
 struct Gated {
     lane: Arc<Lane>,
-    open: watch::Receiver<bool>,
+    gate: watch::Receiver<Gate>,
 }
 
 impl FactSink for Gated {
     fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
         Box::pin(async move {
-            let mut open = self.open.clone();
-            open.wait_for(|&open| open)
+            let mut gate = self.gate.clone();
+            let gate = *gate
+                .wait_for(|gate| *gate != Gate::Shut)
                 .await
                 .map_err(|_| EngineStopped)?;
+            if gate == Gate::Stopped {
+                return Err(EngineStopped);
+            }
             self.lane.send(item).await
         })
     }
@@ -1010,8 +1024,8 @@ impl FactSink for Gated {
 struct Running {
     clock: ManualClock,
     lane: Arc<Lane>,
-    /// Shut, the facts lane holds every send.
-    gate: watch::Sender<bool>,
+    gate: watch::Sender<Gate>,
+    task: tokio::task::JoinHandle<()>,
     chain: watch::Sender<ChainHealth>,
     board: health::HealthBoard,
     _stats: watch::Sender<ChainStats>,
@@ -1039,10 +1053,10 @@ impl Running {
         let (stats_tx, stats) = watch::channel(start.stats);
         let (interest_tx, interest) = watch::channel(Arc::new(interest(parts)));
         let (reports_tx, reports) = watch::channel(reports);
-        let (gate, open) = watch::channel(true);
+        let (gate, gated) = watch::channel(Gate::Open);
         let facts = Arc::new(Gated {
             lane: Arc::clone(&lane),
-            open,
+            gate: gated,
         });
         let (stop, signal) = stop_signal();
         let task = health::spawn(
@@ -1063,6 +1077,7 @@ impl Running {
             clock,
             lane,
             gate,
+            task: task.task,
             chain,
             board: task.board,
             _stats: stats_tx,
@@ -1227,7 +1242,7 @@ async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_on
         .unwrap();
     running.tick().await.unwrap();
     // The engine's facts lane is full from here on: checks go on, and the board follows.
-    running.gate.send_replace(false);
+    running.gate.send_replace(Gate::Shut);
     let mut raised_at = Vec::new();
     for (condition, state) in [
         (Condition::Stale, PartState::Stale),
@@ -1241,7 +1256,7 @@ async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_on
     }
     assert!(running.events().is_empty(), "the lane took nothing");
     // Once it frees, every transition arrives, in order, stamped when it happened.
-    running.gate.send_replace(true);
+    running.gate.send_replace(Gate::Open);
     assert_eq!(
         kinds(&running.delivered(3).await.unwrap()),
         [
@@ -1261,6 +1276,24 @@ async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_on
     );
     running.tick().await.unwrap();
     assert_eq!(running.events().len(), 3, "each once");
+}
+
+#[tokio::test]
+async fn the_task_ends_once_the_engine_stops_taking_its_events() {
+    let books = |condition| BTreeMap::from([(SourcePart::ClobBooks, Reading::from(condition))]);
+    let mut running = Running::start(&[Needed::BookShards], books(Condition::Healthy))
+        .await
+        .unwrap();
+    running.tick().await.unwrap();
+    running.gate.send_replace(Gate::Stopped);
+    running.reports.send_replace(books(Condition::Stale));
+    running.clock.advance(SECOND);
+    timeout(PATIENCE, &mut running.task).await.unwrap().unwrap();
+    assert_eq!(
+        running.state(SourcePart::ClobBooks).unwrap(),
+        PartState::Stale,
+        "the check that raised the event was published"
+    );
 }
 
 #[tokio::test]
