@@ -469,6 +469,7 @@ fn walked(feed: TradeFeed, rows: Vec<TradeRow>, window: Option<(i64, i64)>) -> W
         rejected: 0,
         truncated_at: None,
         blind: Vec::new(),
+        merged: 0,
         outcome,
     }
 }
@@ -1231,4 +1232,50 @@ async fn pages_of_rejected_rows_stop_at_the_page_cap() {
     ));
     assert_eq!(walked.pages, MAX_WALK_PAGES);
     assert_eq!(walked.rejected, usize::try_from(MAX_WALK_PAGES).unwrap());
+}
+
+#[tokio::test]
+async fn rows_differing_in_any_field_are_kept_and_repeats_are_counted() {
+    let clock = ManualClock::new(START);
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let now = secs(START);
+    let first = row(wallet(0x01), tx(1), at_secs(now));
+    let repeated = row(wallet(0x02), tx(2), at_secs(now - 1));
+    let mut other_market = repeated.clone();
+    other_market.condition = ConditionId::from_bytes([0xab; 32]);
+    let mut other_label = repeated.clone();
+    other_label.title = Some("Another title".to_owned());
+    let last = row(wallet(0x03), tx(3), at_secs(now - 2));
+    let page_one = rows_page(&[first, repeated.clone()], Some("p2"));
+    // The title is not in row_json: the same row with one added. The repeat comes after the
+    // rows that differ from it, so they are not kept only as a second copy on one page.
+    let page_two = vec![
+        row_json(&other_market),
+        row_json(&other_label).replacen('{', r#"{"title":"Another title","#, 1),
+        row_json(&repeated),
+        row_json(&last),
+    ];
+    script(
+        &fake,
+        vec![(None, page_one), (Some("p2"), page(&page_two, None))],
+    );
+    let (client, _) = client(&clock, &fake.origin());
+    let walked = bounded(walk(&client, &clock, TradeFeed::Full, limit(4), None)).await;
+    let kept: Vec<(TxHash, ConditionId, Option<String>)> = walked
+        .rows
+        .iter()
+        .map(|row| (row.tx, row.condition, row.title.clone()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (tx(1), v1_condition(), None),
+            (tx(2), v1_condition(), None),
+            (tx(2), other_market.condition, None),
+            (tx(2), v1_condition(), Some("Another title".to_owned())),
+            (tx(3), v1_condition(), None),
+        ]
+    );
+    assert_eq!(walked.merged, 1, "only the exact repeat is merged");
+    fake.shutdown().await.unwrap();
 }

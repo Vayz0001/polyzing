@@ -12,8 +12,11 @@
 //!   rows of the pages read before a failure are kept, but a transaction at the oldest time read
 //!   may go on in the failed page, so its group is [`Fills::Partial`] and builds no leg.
 //! - **Duplicates.** Rows carry no id, and a feed moving under a keyset walk can serve a row on
-//!   two pages. A row counts as many times as the page holding it most often holds it, so a
-//!   repeat across pages counts once while two identical fills on one page count twice.
+//!   two pages. Rows equal in every field count as many times as the page holding them most often
+//!   holds them, so a repeat across pages counts once while two identical fills on one page count
+//!   twice. Known limit: two identical fills split across a page boundary cannot be told from a
+//!   repeat, and count once; every such merge is counted in `data_api_rows_merged_total{feed}`
+//!   and [`Walk::merged`].
 //! - **Pacing.** Every page is taken from U29's page budget (the `/v2` and `/v2/trades`
 //!   families) before it is sent, so a walk never outruns it: it waits instead. A read is both
 //!   feeds, the full feed first (A §3.4), at the [`Cadence`] of its caller.
@@ -126,6 +129,10 @@ pub struct Walk {
     /// Where rejected rows sat, between the parsed rows around them: a row timed there may have
     /// been among them, so the walk cannot show it absent.
     pub blind: Vec<Blind>,
+    /// Rows dropped as equal to a row an earlier page held, also counted as
+    /// `data_api_rows_merged_total{feed}`: a repeat from a moving feed, or, past telling apart
+    /// without row ids, a second identical fill on the next page.
+    pub merged: usize,
     /// What the walk covered, or why it covered nothing.
     pub outcome: WalkOutcome,
 }
@@ -256,13 +263,14 @@ pub async fn walk(
         rejected: 0,
         truncated_at: None,
         blind: Vec::new(),
+        merged: 0,
         outcome: WalkOutcome::Covered(Covered {
             after,
             through,
             reached: Reached::FeedEnd,
         }),
     };
-    let mut kept: HashMap<RowId, usize> = HashMap::new();
+    let mut kept: Kept = HashMap::new();
     let mut cursor: Option<DataCursor> = None;
     let mut gaps = Gaps {
         newer: through,
@@ -286,7 +294,10 @@ pub async fn walk(
             .into_iter()
             .filter(|row| row.at > after)
             .collect();
-        keep_once(&mut kept, &mut walk.rows, newer);
+        let merged = keep_once(&mut kept, &mut walk.rows, newer);
+        walk.merged = walk.merged.saturating_add(merged);
+        metrics::counter!("data_api_rows_merged_total", "feed" => feed_name(feed))
+            .increment(u64::try_from(merged).unwrap_or(u64::MAX));
         let reached = if oldest.is_some_and(|oldest| oldest <= after) {
             at_floor
         } else {
@@ -350,39 +361,49 @@ impl Gaps {
     }
 }
 
-/// What tells two rows apart: everything a leg is built from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RowId {
-    key: RowKey,
-    size: i64,
-    price: u32,
-    at: UtcMillis,
+/// Rows kept so far by key, each distinct row with the most times one page held it.
+type Kept = HashMap<RowKey, Vec<(TradeRow, usize)>>;
+
+/// Appends the rows of one page to `rows`, each distinct row (equal in every field) as many
+/// times as this page or an earlier one held it at most; returns how many it dropped as repeats.
+fn keep_once(kept: &mut Kept, rows: &mut Vec<TradeRow>, page: Vec<TradeRow>) -> usize {
+    let mut on_page: Kept = HashMap::new();
+    let mut merged = 0_usize;
+    for row in page {
+        let key = RowKey::of(&row);
+        let seen = bump(on_page.entry(key).or_default(), &row);
+        let bucket = kept.entry(key).or_default();
+        match bucket.iter_mut().find(|(known, _)| *known == row) {
+            Some((_, most)) if *most >= seen => merged = merged.saturating_add(1),
+            Some((_, most)) => {
+                *most = seen;
+                rows.push(row);
+            }
+            None => {
+                bucket.push((row.clone(), seen));
+                rows.push(row);
+            }
+        }
+    }
+    merged
 }
 
-impl RowId {
-    fn of(row: &TradeRow) -> Self {
-        Self {
-            key: RowKey::of(row),
-            size: row.size.value.as_micros(),
-            price: row.price.value.as_micros(),
-            at: row.at,
-        }
+/// Counts one more `row` in `bucket`; returns its count.
+fn bump(bucket: &mut Vec<(TradeRow, usize)>, row: &TradeRow) -> usize {
+    if let Some((_, count)) = bucket.iter_mut().find(|(known, _)| known == row) {
+        *count = count.saturating_add(1);
+        *count
+    } else {
+        bucket.push((row.clone(), 1));
+        1
     }
 }
 
-/// Appends the rows of one page to `rows`, each identical row as many times as this page or an
-/// earlier one held it at most.
-fn keep_once(kept: &mut HashMap<RowId, usize>, rows: &mut Vec<TradeRow>, page: Vec<TradeRow>) {
-    let mut on_page: HashMap<RowId, usize> = HashMap::new();
-    for row in page {
-        let id = RowId::of(&row);
-        let seen = on_page.entry(id).or_insert(0);
-        *seen = seen.saturating_add(1);
-        let total = kept.entry(id).or_insert(0);
-        if *seen > *total {
-            *total = *seen;
-            rows.push(row);
-        }
+/// A feed's metric label.
+const fn feed_name(feed: TradeFeed) -> &'static str {
+    match feed {
+        TradeFeed::Taker => "taker",
+        TradeFeed::Full => "full",
     }
 }
 
