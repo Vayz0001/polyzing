@@ -18,11 +18,12 @@
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
 //!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
-//!   walk can still tell a full-feed row's role. A row not found whose leg the builder cannot make
-//!   until its rows tell its role or every fill stays held without asking its receipt again; one
-//!   whose role no taker walk can tell any more, the taker feed reconciled past it, is settled
-//!   without a leg and counted `reconcile_role_unknown_total`. A restart forgets the rows held
-//!   this way, so it asks and counts `reconcile_api_only_total` for them again.
+//!   walk can still tell a full-feed row's role. A row whose receipt was not found, but whose leg
+//!   the builder cannot make yet (its rows do not tell its role yet, or not all its fills are
+//!   in), stays held, and its receipt is not asked again. When its role is unknown and the
+//!   taker feed is already reconciled past it, no taker walk can tell its role any more: it is
+//!   settled without a leg and counted `reconcile_role_unknown_total`. A restart forgets the
+//!   rows held this way, so it asks and counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again. The walk resumes once the cursor moves or a receipt answers, so a chain
