@@ -77,6 +77,8 @@ use tokio::time::timeout;
 mod u13f_hashless;
 #[cfg(test)]
 mod u13g_confirm;
+#[cfg(test)]
+mod u13h_replacement;
 
 /// 2025-11-30T12:00:00Z, the time of the catalog's example events.
 const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);

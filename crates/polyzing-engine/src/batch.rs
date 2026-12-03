@@ -43,7 +43,7 @@ use polyzing_core::rules::compile::{CompiledFrequency, FireMode};
 use polyzing_core::rules::eval::{eval_where, severity};
 use polyzing_core::rules::firing::{
     FLOOD_LATCH, FiringState, FloodTripRecord, FloodTripped, Gate, GateTimes, GroupState, Matched,
-    Overlay, StateDelta, StateKey,
+    Overlay, StateDelta, StateKey, Suppression,
 };
 use polyzing_core::rules::index::{Scratch, SetRule};
 use polyzing_core::rules::interest::SourceInterest;
@@ -74,7 +74,8 @@ use tracing::{error, warn};
 
 use crate::activate::{Activations, Installed, VersionCache, prepare};
 use crate::dedup::{
-    Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, seen_state,
+    Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, other_role_key,
+    seen_state,
 };
 use crate::engine::{EngineError, EngineStore, Reply, Request, Taken};
 
@@ -870,7 +871,9 @@ impl<'a> Planner<'a> {
     }
 
     /// Evaluates `envelope` on the tenant's set: subject lookups, `where`, the gate, then a
-    /// fire or a suppression for each candidate rule without an alert on it.
+    /// fire or a suppression for each candidate rule without an alert on it. A chain trade leg
+    /// that replaces a rule's provisional alert in the other role skips that rule's `max_age`
+    /// and frequency stops ([`Self::replaced_rules`]).
     pub(crate) fn evaluate(
         &mut self,
         tenant: TenantId,
@@ -898,6 +901,7 @@ impl<'a> Planner<'a> {
             now: self.now,
             age_reference,
         };
+        let replaced = self.replaced_rules(tenant, envelope);
         for slot in slots {
             let Some(rule) = installed.set.rules().get(slot) else {
                 continue;
@@ -917,10 +921,35 @@ impl<'a> Planner<'a> {
                 continue;
             };
             self.count(tenant, rule.id, Count::Match);
-            match self
+            let replaces = replaced.contains(&rule.id);
+            let times = if replaces {
+                // Measured at its own time, the leg is never older than `max_age`.
+                GateTimes {
+                    age_reference: envelope.occurred_at,
+                    ..times
+                }
+            } else {
+                times
+            };
+            let gate = match self
                 .firing
                 .gate(&self.overlay, rule, envelope, matched, times)
             {
+                // The provisional alert it replaces consumed the rule's frequency state, so the
+                // replacement neither checks nor consumes any.
+                Gate::Fire { incomplete, .. } if replaces => Gate::Fire {
+                    delta: StateDelta::default(),
+                    incomplete,
+                },
+                Gate::Suppressed(
+                    Suppression::Once | Suppression::MaxFires | Suppression::Cooldown,
+                ) if replaces => Gate::Fire {
+                    delta: StateDelta::default(),
+                    incomplete: matched == Matched::Unknown,
+                },
+                gate => gate,
+            };
+            match gate {
                 Gate::Suppressed(reason) => {
                     self.count(tenant, rule.id, Count::Suppression);
                     self.push(BatchItem::Suppression(NewSuppression {
@@ -957,6 +986,24 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+    }
+
+    /// The tenant's rules whose provisional alert `envelope` replaces: a chain trade leg replaces
+    /// the alert a rule has on the leg's other-role key while that alert still reflects the Data
+    /// API's provisional sighting, retracted as a role mismatch or not yet. Without it the
+    /// retraction could leave no alert for a real trade: by then the chain leg is often past
+    /// `max_age`, and the provisional fire holds the rule's cooldown or `once` (F1). An alert
+    /// the chain has confirmed is a leg of its own, so it replaces nothing.
+    fn replaced_rules(&self, tenant: TenantId, envelope: &Envelope) -> HashSet<RuleId> {
+        let Some(other) = other_role_key(envelope) else {
+            return HashSet::new();
+        };
+        self.lookups
+            .alerts(&other)
+            .into_iter()
+            .filter(|alert| alert.tenant == tenant && alert.finality == Finality::Provisional)
+            .map(|alert| alert.rule)
+            .collect()
     }
 
     /// Stages a passing fire's rule state.
