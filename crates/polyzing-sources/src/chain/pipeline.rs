@@ -2385,23 +2385,24 @@ where
         // step confirms the one, and the other is given up when a reorg orphaned it. Their blocks
         // need not hold a log the sweep reads. A waiting draft holds every step below its block,
         // and the batches behind it, wherever the range is: below it, or short of it while
-        // catching up.
-        let pending = self
-            .positions_pending
-            .values()
-            .map(|pending| pending.block)
-            .filter(|block| (round.from..=round.to.number).contains(block));
-        let drafted = self
-            .unsent
-            .iter()
-            .filter(|batch| batch.made == Made::Answered)
-            .flat_map(Unsent::drafts)
-            .map(|draft| draft.change.block)
-            .filter(|block| *block <= round.finalized);
+        // catching up. Giving one up rests on its block's numbered header alone, also where a
+        // log showed a hash: that is no evidence of which fork is final.
         checks.headers.extend(
-            pending
-                .chain(drafted)
-                .filter(|block| !round.evidence.canonical.contains_key(block)),
+            self.positions_pending
+                .values()
+                .map(|pending| pending.block)
+                .filter(|block| {
+                    (round.from..=round.to.number).contains(block)
+                        && !round.evidence.canonical.contains_key(block)
+                }),
+        );
+        checks.headers.extend(
+            self.unsent
+                .iter()
+                .filter(|batch| batch.made == Made::Answered)
+                .flat_map(Unsent::drafts)
+                .map(|draft| draft.change.block)
+                .filter(|block| *block <= round.finalized),
         );
         if checks.headers.is_empty() && checks.retries.is_empty() {
             return self.finish(round, Checked::default()).await;
@@ -2934,7 +2935,7 @@ where
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         self.store_fills().await;
-        self.give_up_orphaned(canonical);
+        self.give_up_orphaned(headers);
         self.send_unsent().await?;
         // Every log at or below the bound has reached the ledger: it judges the recorded changes
         // there before the step, which a retraction it makes goes out before and a hold it takes
@@ -3069,11 +3070,12 @@ where
         }
     }
 
-    /// Gives up the position drafts of answers whose block the round shows at another hash. No
-    /// provider need serve the header of an orphaned block, and their batch would hold the facts
-    /// lane and finality until one did. Nothing makes a draft of a released log at an orphaned
-    /// hash wait that long: the pending cap drops its batch.
-    fn give_up_orphaned(&mut self, canonical: &BTreeMap<BlockNumber, BlockHash>) {
+    /// Gives up the position drafts of answers whose block's numbered header, from a provider
+    /// final through it, shows another hash; a log's hash never does. No provider need serve the
+    /// header of an orphaned block, and their batch would hold the facts lane and finality until
+    /// one did. Nothing makes a draft of a released log at an orphaned hash wait that long: the
+    /// pending cap drops its batch.
+    fn give_up_orphaned(&mut self, headers: &BTreeMap<BlockNumber, ChainBlock>) {
         let mut orphaned = 0_usize;
         for batch in &mut self.unsent {
             if batch.made != Made::Answered {
@@ -3081,9 +3083,9 @@ where
             }
             let before = batch.positions.len();
             batch.positions.retain(|fact| match fact {
-                PositionFact::Changed(draft) => canonical
+                PositionFact::Changed(draft) => headers
                     .get(&draft.change.block)
-                    .is_none_or(|hash| *hash == draft.block_hash),
+                    .is_none_or(|header| header.hash == draft.block_hash),
                 PositionFact::Retracted { .. } | PositionFact::Ready(_) => true,
             });
             let dropped = before.saturating_sub(batch.positions.len());

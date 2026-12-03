@@ -1912,3 +1912,82 @@ async fn an_answers_draft_at_an_orphaned_hash_past_a_catch_up_round_is_given_up(
     assert_eq!(rig.alerts(&gone), 0);
     assert_eq!(rig.stats().orphaned_drafts, 1);
 }
+
+#[tokio::test]
+async fn a_logs_hash_from_another_fork_never_gives_up_a_draft_its_blocks_final_header_shows() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    let seam = || Seam {
+        standby_first: true,
+        ..Seam::default()
+    };
+    start_live_with(&mut rig, &script, seam()).await;
+    rig.until("a first step", 20, |rig| rig.cursor() > 0).await;
+    rig.kill().await;
+    // While down, block b gets a fill only the standby has, on another fork from b on. The
+    // standby sweeps first, so the round's log hash at b is its fork's.
+    let b = rig.model().head + 5;
+    let fill = Spec::fill(1999, wallet(199), None, 7, 2_000_000);
+    rig.down(
+        (0..20)
+            .map(|i| if i == 4 { vec![fill.clone()] } else { Vec::new() })
+            .collect(),
+    );
+    let canonical = {
+        let mut model = rig.model();
+        model.hot_omit.insert(1999);
+        model.standby_fork = Some(Fork {
+            from: b,
+            finalized: model.finalized(),
+        });
+        assert_ne!(model.hash_on(b, false), model.hash_on(b, true));
+        model.hash_of(b)
+    };
+    // The standby serves no numbered header of b, so the check reads it from the hot provider,
+    // and no provider serves the draft's header by its hash: the draft waits for the round.
+    let model = Arc::clone(&rig.model);
+    rig.standby.on("eth_getBlockByNumber", move |params| {
+        let model = lock(&model);
+        let at = match params[0].as_str() {
+            Some("latest") => model.head,
+            Some("finalized") => model.finalized_on(false),
+            _ if number(&params[0]) == b => return unavailable(),
+            _ => number(&params[0]),
+        };
+        RpcReply::Result(model.block_json_on(at, false))
+    });
+    for (fake, on_hot) in [(&rig.hot, true), (&rig.standby, false)] {
+        let (model, hidden) = (Arc::clone(&rig.model), canonical.clone());
+        fake.on("eth_getBlockByHash", move |params| {
+            let hash = params[0].as_str().unwrap_or_default();
+            if hash == hidden {
+                return unavailable();
+            }
+            RpcReply::Result(lock(&model).block_json_by_hash(hash, on_hot))
+        });
+    }
+    let made = draft(
+        wallet(199),
+        8,
+        1998,
+        b,
+        BlockHash::from_str(&canonical).unwrap(),
+    );
+    let key = made.change.fact_key();
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(made)]));
+    start_live_with(&mut rig, &script, seam()).await;
+    rig.until("the draft goes out", 30, |rig| rig.alerts(&key) == 1)
+        .await;
+    assert_eq!(rig.stats().orphaned_drafts, 0);
+    assert_eq!(
+        rig.book().occurred.get(&key),
+        Some(&block_time(b)),
+        "at its own block's time"
+    );
+    assert!(
+        rig.standby.calls().iter().any(|call| call.method == "eth_getLogs"),
+        "the standby swept"
+    );
+}
