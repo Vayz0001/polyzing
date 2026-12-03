@@ -2433,7 +2433,8 @@ where
     }
 
     /// Where the finality step of `round` may go: through what it delivered whole, below the
-    /// sequencer's lowest held block and below every filter that started since it was planned.
+    /// sequencer's lowest held block, below what the ledger holds and below every filter that
+    /// started since it was planned.
     fn through(
         &self,
         round: &Round,
@@ -2451,6 +2452,7 @@ where
             )
             .chain(self.fills_owed.iter().map(|row| row.block))
             .chain(self.doubtful.values().map(|doubt| doubt.block))
+            .chain(self.ledger.held_from())
             .chain(
                 self.coverage
                     .filters()

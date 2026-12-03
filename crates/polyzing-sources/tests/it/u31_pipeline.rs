@@ -1256,6 +1256,17 @@ impl Rig {
 
     /// Starts a chain task over the store; its engine takes `steps` finality steps, if limited.
     pub(crate) async fn start_with(&mut self, steps: Option<u32>) {
+        let ledger = Box::new(Positions::new(Arc::clone(&self.book)));
+        self.start_with_ledger(steps, ledger).await;
+    }
+
+    /// Starts a chain task over the store that keeps positions with `ledger`; its engine takes
+    /// `steps` finality steps, if limited.
+    pub(crate) async fn start_with_ledger(
+        &mut self,
+        steps: Option<u32>,
+        ledger: Box<dyn WalletLedger>,
+    ) {
         let shared: Arc<dyn Clock> = Arc::new(self.clock.clone());
         let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
         let providers = [
@@ -1285,7 +1296,7 @@ impl Rig {
                     faults: Arc::clone(&self.faults),
                 }),
                 interest: self.interest.subscribe(),
-                ledger: Box::new(Positions::new(Arc::clone(&self.book))),
+                ledger,
                 resolutions: self.resolutions.clone(),
                 feed_capacity: NonZeroUsize::new(4_096).unwrap(),
             },
@@ -3327,6 +3338,8 @@ async fn an_https_head_is_taken_only_more_than_400_blocks_past_the_sockets() {
         "a head 401 blocks past the sockets' is taken"
     );
 }
+
+mod seams;
 
 /// The finality states, by name.
 mod pipeline_state {
