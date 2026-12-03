@@ -2,16 +2,19 @@
 //! a position whose balance is still read, or was read past the step, is stored `Unknown` at
 //! every step until one reaches its settled block.
 
+use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::PositionChangeKind::Reduce;
-use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId};
+use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId, Wallet};
 use polyzing_core::money::Side;
 use polyzing_core::seams::{PositionState, UnknownReason};
 
-use polyzing_sources::chain::pipeline::{LedgerAnswer, LedgerFailure, LedgerRequest, WalletLedger};
+use polyzing_sources::chain::pipeline::{
+    LedgerAnswer, LedgerFailure, LedgerRequest, RecordedPosition, WalletLedger,
+};
 use polyzing_sources::chain::rpc::BlockTag;
 
 use super::harness::{
-    Harness, Move, OpenRow, SEED, block_hash, hot, row, shares, token, unknown, wallet,
+    Harness, Move, OpenRow, SEED, block_hash, hot, row, shares, token, tx, unknown, wallet,
 };
 
 const KNOWN: PositionState = PositionState::Known;
@@ -256,6 +259,42 @@ fn word(amount: i64) -> [u8; 32] {
     word
 }
 
+/// A change the engine recorded of token `token_n` at `block`, in transaction `tx_n`.
+fn recorded(followed: Wallet, token_n: u16, tx_n: u64, block: u64) -> RecordedPosition {
+    RecordedPosition {
+        key: FactKey::position_change(followed, token(token_n), tx(tx_n)),
+        wallet: followed,
+        token: token(token_n),
+        tx: tx(tx_n),
+        block: BlockNumber::new(block),
+    }
+}
+
+/// Answers `followed`'s head read of `token` at `at`, leaving every other request out.
+fn answer_head_read(harness: &mut Harness, followed: Wallet, token: TokenId, at: u64) {
+    let asked = std::mem::take(&mut harness.requests);
+    let (mine, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(_, request)| {
+        matches!(
+            request,
+            LedgerRequest::Balances { holdings, at: BlockTag::Latest, .. }
+                if holdings.as_slice() == [(followed, token)]
+        )
+    });
+    assert_eq!(mine.len(), 1, "the head read is asked");
+    harness.requests = others;
+    let balance = harness.chain.balance(followed, token, at);
+    let out = harness.tracker.answered(
+        mine[0].0,
+        Ok(LedgerAnswer::Balances {
+            provider: hot(),
+            at: BlockNumber::new(at),
+            hash: block_hash(at),
+            balances: vec![word(balance)],
+        }),
+    );
+    harness.take(out);
+}
+
 #[tokio::test]
 async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_step() {
     let mut harness = resumed().await;
@@ -269,44 +308,21 @@ async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_ste
     );
     harness.answering = false;
     harness.tracker.arrived_late(&below[0]);
-    // A first-seen token 2 at 1014 whose point read stays out holds finality there.
-    harness.chain.credit(followed, token(2), 900, shares(1));
-    let other = harness.mine(
-        SEED + 14,
-        3,
-        &[Move::trade(wallet(0x99), followed, token(2), shares(1))],
-    );
-    harness.release(&other);
     let sold = harness.mine(
         SEED + 17,
         2,
         &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
     );
     harness.release(&sold);
-    // Only token 1's re-baseline is answered, at 1018.
-    let asked = std::mem::take(&mut harness.requests);
-    let (mine, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(_, request)| {
-        matches!(
-            request,
-            LedgerRequest::Balances { holdings, at: BlockTag::Latest, .. }
-                if holdings.as_slice() == [(followed, token(1))]
-        )
-    });
-    assert_eq!(mine.len(), 1, "token 1's head read is asked");
-    harness.requests = others;
-    let balance = harness.chain.balance(followed, token(1), SEED + 18);
-    let out = harness.tracker.answered(
-        mine[0].0,
-        Ok(LedgerAnswer::Balances {
-            provider: hot(),
-            at: BlockNumber::new(SEED + 18),
-            hash: block_hash(SEED + 18),
-            balances: vec![word(balance)],
-        }),
+    answer_head_read(&mut harness, followed, token(1), SEED + 18);
+    // A change recorded at 1014 that no log brought in this run: inside recorded(), after the
+    // re-baseline settled at 1018, the read of its receipt, which stays out, holds the step.
+    harness.finalize_with(&[recorded(followed, 7, 77, SEED + 14)], SEED + 20);
+    assert_eq!(
+        harness.through,
+        SEED + 13,
+        "the receipt read holds the step"
     );
-    harness.take(out);
-    harness.finalize(SEED + 20);
-    assert_eq!(harness.through, SEED + 13, "token 2's read holds the step");
     assert_eq!(
         harness.stored(followed, token(1)),
         Some((shares(4), unknown(UnknownReason::LateLog)))
@@ -315,7 +331,6 @@ async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_ste
     harness.restart();
     harness.answering = true;
     harness.follow(followed).await;
-    harness.release(&other);
     harness.release(&sold);
     harness.finalize(SEED + 20);
     assert_eq!(
@@ -378,4 +393,25 @@ async fn a_seed_position_whose_first_balance_stays_out_is_parked_beside_the_seed
     harness.follow(followed).await;
     harness.finalize(SEED + 3);
     assert_eq!(harness.stored(followed, v2), Some((shares(2), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_settled_row_with_only_later_changes_pending_is_not_rewritten_at_a_step() {
+    let mut harness = resumed().await;
+    let followed = wallet(0x11);
+    harness.finalize(SEED + 10);
+    let sold = harness.mine(
+        SEED + 15,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    harness.release(&sold);
+    let rows = harness.finalize(SEED + 12);
+    assert!(
+        rows.is_empty(),
+        "nothing of token 1 changed through the step"
+    );
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
+    harness.finalize(SEED + 15);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
 }
