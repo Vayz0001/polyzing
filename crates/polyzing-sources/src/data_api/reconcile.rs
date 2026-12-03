@@ -44,6 +44,12 @@
 //!   have seen it and stopped it, by a cooldown say, before the provisional leg alerted, and only
 //!   an identical replay of it replaces the retracted alert (U13h). The retraction goes once the
 //!   receipt answers, failed or not; one that failed sends nothing again, and the row is settled.
+//!   A found receipt that also shows the provisional leg's role retracts nothing: the wallet
+//!   filled both ways. A row waiting past a read's receipts keeps its chain taker leg as S1's
+//!   demand. Two limits remain (U34f): a covered leg the chain task handed on late since its last
+//!   finality step (a sweep or an earlier receipt of the transaction) is not sent again, and the
+//!   answer can come while the leg still waits for its block's header, so a crash then loses the
+//!   replay after the retraction and `reconciled_through` went.
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
