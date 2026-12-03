@@ -16,7 +16,7 @@ use polyzing_core::ids::{
     BlockHash, BlockNumber, ConditionId, EventId, ProtocolVersion, TokenId, TxHash, Wallet,
 };
 use polyzing_core::money::Shares;
-use polyzing_core::seams::FinalizedPosition;
+use polyzing_core::seams::{ChainFilter, FinalizedPosition};
 use polyzing_core::severity::Scope;
 use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::backfill::FetchError;
@@ -2134,4 +2134,50 @@ async fn balances_no_provider_has_the_state_of_fail_and_are_never_read_by_number
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert!(asked[0].get("blockHash").is_some(), "{asked:?}");
     }
+}
+
+#[tokio::test]
+async fn a_seed_draft_below_where_coverage_starts_sent_before_the_first_step_is_confirmed_final() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    // No step until the seed draft is out.
+    lock(&script).held_from = Some(BlockNumber::new(rig.model().head));
+    start_live(&mut rig, &script).await;
+    let mut covered = None;
+    for _ in 0..10 {
+        covered = rig.covered_from(ChainFilter::Trades).await;
+        if covered.is_some() {
+            break;
+        }
+        rig.second().await;
+    }
+    let covered = covered.expect("coverage is stored").get();
+    assert_eq!(rig.cursor(), 0, "no step yet");
+    // A balance read right below where coverage starts seeds a position: with no step yet, its
+    // draft goes out pending, at a block no sweep range holds.
+    let seed = covered - 1;
+    let made = draft(
+        wallet(202),
+        7,
+        2020,
+        seed,
+        BlockHash::from_str(&rig.model().hash_of(seed)).unwrap(),
+    );
+    let key = made.change.fact_key();
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(made)]));
+    rig.until("the seed draft goes out", 10, |rig| rig.alerts(&key) == 1)
+        .await;
+    assert!(!rig.book().finals.contains(&key), "pending");
+    lock(&script).held_from = None;
+    rig.until("finality reaches where coverage starts", 30, |rig| {
+        rig.cursor() >= covered
+    })
+    .await;
+    let script = lock(&script);
+    assert!(
+        script.steps[0].finals.contains(&key),
+        "confirmed final before the first step"
+    );
 }

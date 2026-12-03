@@ -2380,20 +2380,21 @@ where
                 .chain(&round.resolutions)
                 .map(|log| log.block),
         );
-        // The headers of the position changes sent pending in the range, and of the drafts of
-        // answers still waiting at a final block, show whether their hashes are canonical: the
-        // step confirms the one, and the other is given up when a reorg orphaned it. Their blocks
-        // need not hold a log the sweep reads. A waiting draft holds every step below its block,
-        // and the batches behind it, wherever the range is: below it, or short of it while
-        // catching up. Giving one up rests on its block's numbered header alone, also where a
-        // log showed a hash: that is no evidence of which fork is final.
+        // The headers of the position changes sent pending up to the range's end, and of the
+        // drafts of answers still waiting at a final block, show whether their hashes are
+        // canonical: the step confirms the one, and the other is given up when a reorg orphaned
+        // it. Their blocks need not hold a log the sweep reads, nor be in the range: a change
+        // sent before the first step can be below where coverage starts, and a waiting draft
+        // holds every step below its block, and the batches behind it, also while the range
+        // catches up short of it. Each holds the step below its block until its header is read.
+        // Giving a draft up rests on its block's numbered header alone, also where a log showed a
+        // hash: that is no evidence of which fork is final.
         checks.headers.extend(
             self.positions_pending
                 .values()
                 .map(|pending| pending.block)
                 .filter(|block| {
-                    (round.from..=round.to.number).contains(block)
-                        && !round.evidence.canonical.contains_key(block)
+                    *block <= round.to.number && !round.evidence.canonical.contains_key(block)
                 }),
         );
         checks.headers.extend(
