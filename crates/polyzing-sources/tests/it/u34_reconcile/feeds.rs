@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
+use polyzing_core::event::envelope::{Finality, SourceRef};
 use polyzing_core::event::fact::ChainId;
 use polyzing_core::event::kinds::{EventKind, MarketLink, Role, TradeLeg};
 use polyzing_core::ids::{
@@ -24,7 +24,7 @@ use polyzing_sources::chain::decode::v2_condition;
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_sources::data_api::client::{ApiError, DataApiClient, PageLimit, TradesQuery};
 use polyzing_sources::data_api::feeds::{
-    Blind, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, MAX_WALK_PAGES,
+    Blind, BuiltLeg, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, MAX_WALK_PAGES,
     NoExchange, Reached, Read, Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk,
     WalkError, WalkOutcome, Watermarks, group, read, walk,
 };
@@ -626,8 +626,8 @@ fn rows_group(rows: Vec<TradeRow>, seen: Seen) -> RowGroup {
     }
 }
 
-fn leg_of(envelope: &Envelope) -> &TradeLeg {
-    match &envelope.kind {
+fn leg_of(built: &BuiltLeg) -> &TradeLeg {
+    match &built.envelope.kind {
         EventKind::TradeLeg(leg) => Some(leg),
         _ => None,
     }
@@ -659,8 +659,9 @@ async fn v1_and_v2_rows_take_their_protocol_exchange_and_reference_block() {
         (ProtocolVersion::CtfV1, ctf, Role::Taker, Side::Buy, &v1),
         (ProtocolVersion::PmV2, v3, Role::Maker, Side::Sell, &v2),
     ];
-    for (envelope, (protocol, exchange, role, side, row)) in built.legs.iter().zip(expected) {
-        let leg = leg_of(envelope);
+    for (built_leg, (protocol, exchange, role, side, row)) in built.legs.iter().zip(expected) {
+        let leg = leg_of(built_leg);
+        let envelope = &built_leg.envelope;
         assert_eq!(leg.protocol, protocol);
         assert_eq!(leg.exchange, exchange);
         assert_eq!(leg.role, role);
@@ -767,7 +768,7 @@ async fn notional_is_rounded_half_even_once_and_price_follows() {
             (3_000_000, 900_000, 300_000, 2),
         ]
     );
-    assert_eq!(built.legs[3].occurred_at, at_secs(now - 1));
+    assert_eq!(built.legs[3].envelope.occurred_at, at_secs(now - 1));
     assert_eq!(leg_of(&built.legs[0]).market, MarketLink::Unknown);
 }
 
@@ -792,7 +793,12 @@ async fn rounded_sizes_and_prices_are_counted() {
         .await
         .unwrap();
     assert_eq!(built.legs.len(), 3);
-    assert_eq!((built.rounded.sizes, built.rounded.prices), (2, 2));
+    let per_leg: Vec<(u64, u64)> = built
+        .legs
+        .iter()
+        .map(|leg| (leg.rounded.sizes, leg.rounded.prices))
+        .collect();
+    assert_eq!(per_leg, [(2, 1), (0, 1), (0, 0)]);
 }
 
 #[tokio::test]
@@ -1302,4 +1308,136 @@ async fn a_cursor_cycle_fails_the_walk() {
     ));
     assert_eq!(fake.requests().len(), 3, "p2 is never asked twice");
     fake.shutdown().await.unwrap();
+}
+
+/// Counters recorded while a test runs `work` on its own current-thread runtime.
+mod counted {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use metrics::{
+        Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+
+    type Totals = Arc<Mutex<BTreeMap<String, u64>>>;
+
+    /// `name{label=value}` of every counter incremented while `work` ran, with its total.
+    pub fn observed<T>(work: impl Future<Output = T>) -> (T, BTreeMap<String, u64>) {
+        let totals = Totals::default();
+        let recorder = Counted(Arc::clone(&totals));
+        let done = metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(work)
+        });
+        let totals = totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (done, totals)
+    }
+
+    struct Counted(Totals);
+
+    struct Cell {
+        name: String,
+        totals: Totals,
+    }
+
+    impl CounterFn for Cell {
+        fn increment(&self, value: u64) {
+            *self
+                .totals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(self.name.clone())
+                .or_default() += value;
+        }
+
+        fn absolute(&self, value: u64) {
+            self.totals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.name.clone(), value);
+        }
+    }
+
+    impl Recorder for Counted {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            let labels: Vec<String> = key
+                .labels()
+                .map(|label| format!("{}={}", label.key(), label.value()))
+                .collect();
+            Counter::from_arc(Arc::new(Cell {
+                name: format!("{}{{{}}}", key.name(), labels.join(",")),
+                totals: Arc::clone(&self.0),
+            }))
+        }
+
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
+}
+
+#[test]
+fn building_counts_no_rounded_metric_so_a_repeated_leg_is_never_counted_twice() {
+    let resolver = Recording::new(MarketLink::Unknown);
+    let mut rounded = row(wallet(0x01), tx(1), START);
+    rounded.size.rounded = Rounded::Yes;
+    rounded.price.rounded = Rounded::Yes;
+    let groups = [rows_group(vec![rounded], Seen::Taker)];
+    let leg_builder = builder(&resolver);
+    let (_, counters) = counted::observed(async {
+        for _ in 0..2 {
+            leg_builder
+                .build(&groups, Some(reference()), START)
+                .await
+                .unwrap();
+        }
+    });
+    assert!(
+        !counters
+            .keys()
+            .any(|name| name.starts_with("data_api_legs_rounded_total")),
+        "{counters:?}"
+    );
+}
+
+#[test]
+fn a_caller_counts_a_new_legs_rounded_rows_once() {
+    let resolver = Recording::new(MarketLink::Unknown);
+    let mut rounded = row(wallet(0x01), tx(1), START);
+    rounded.size.rounded = Rounded::Yes;
+    let mut both = row(wallet(0x01), tx(1), START);
+    both.size.rounded = Rounded::Yes;
+    both.price.rounded = Rounded::Yes;
+    let groups = [rows_group(vec![rounded, both], Seen::Taker)];
+    let leg_builder = builder(&resolver);
+    let (_, counters) = counted::observed(async {
+        let built = leg_builder
+            .build(&groups, Some(reference()), START)
+            .await
+            .unwrap();
+        built.legs[0].rounded.count();
+    });
+    assert_eq!(
+        counters.get("data_api_legs_rounded_total{field=size}"),
+        Some(&2)
+    );
+    assert_eq!(
+        counters.get("data_api_legs_rounded_total{field=price}"),
+        Some(&1)
+    );
 }

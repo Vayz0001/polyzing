@@ -91,7 +91,8 @@ impl Cadence {
 }
 
 /// Where a walk reads its pages: the Data API client, which takes each page from the page budget
-/// before it sends it.
+/// before it sends it. It exists as the test seam for the page-budget proofs, which read an hour
+/// of feeds from memory against the real budget.
 pub trait TradePages: Send + Sync {
     /// One page of a `/v2/trades` feed, continuing from `cursor`.
     fn trades<'a>(
@@ -650,8 +651,9 @@ pub struct Refused {
     pub reason: LegError,
 }
 
-/// How many rows of the legs built had a value rounded to fit, also counted as
-/// `data_api_legs_rounded_total{field}`.
+/// How many rows of a leg had a value rounded to fit. The builder counts nothing, since every
+/// read builds the same rows again: a caller counts a leg's with [`RoundedRows::count`] once,
+/// when it sends the leg as new.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RoundedRows {
     /// Rows whose size was rounded.
@@ -660,15 +662,30 @@ pub struct RoundedRows {
     pub prices: u64,
 }
 
+impl RoundedRows {
+    /// Adds these rows to `data_api_legs_rounded_total{field}`.
+    pub fn count(&self) {
+        metrics::counter!("data_api_legs_rounded_total", "field" => "size").increment(self.sizes);
+        metrics::counter!("data_api_legs_rounded_total", "field" => "price").increment(self.prices);
+    }
+}
+
+/// One leg a build made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltLeg {
+    /// The provisional leg.
+    pub envelope: Envelope,
+    /// Its rows' rounded values, for the caller to count if it sends the leg as new.
+    pub rounded: RoundedRows,
+}
+
 /// What one build made.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Built {
-    /// One provisional leg per group that made one, in the groups' order.
-    pub legs: Vec<Envelope>,
+    /// One leg per group that made one, in the groups' order.
+    pub legs: Vec<BuiltLeg>,
     /// The groups that made none.
     pub refused: Vec<Refused>,
-    /// Rounded values among the rows of the legs.
-    pub rounded: RoundedRows,
 }
 
 impl LegBuilder {
@@ -711,9 +728,9 @@ impl LegBuilder {
     ) -> Result<Built, WaitingForCursor> {
         let reference = reference.ok_or(WaitingForCursor)?;
         let mut built = Built::default();
-        let mut legs: Vec<(TradeLeg, UtcMillis)> = Vec::with_capacity(groups.len());
+        let mut legs: Vec<(TradeLeg, UtcMillis, RoundedRows)> = Vec::with_capacity(groups.len());
         for group in groups {
-            match self.leg(group, reference, &mut built.rounded) {
+            match self.leg(group, reference) {
                 Ok(leg) => legs.push(leg),
                 Err(reason) => built.refused.push(Refused {
                     key: group.key,
@@ -721,14 +738,10 @@ impl LegBuilder {
                 }),
             }
         }
-        metrics::counter!("data_api_legs_rounded_total", "field" => "size")
-            .increment(built.rounded.sizes);
-        metrics::counter!("data_api_legs_rounded_total", "field" => "price")
-            .increment(built.rounded.prices);
         let mut lookups: Vec<TokenId> = legs
             .iter()
-            .filter(|(leg, _)| leg.market == MarketLink::Unknown)
-            .map(|(leg, _)| leg.token)
+            .filter(|(leg, ..)| leg.market == MarketLink::Unknown)
+            .map(|(leg, ..)| leg.token)
             .collect();
         lookups.sort_unstable();
         lookups.dedup();
@@ -740,13 +753,13 @@ impl LegBuilder {
         };
         built.legs = legs
             .into_iter()
-            .map(|(mut leg, occurred_at)| {
+            .map(|(mut leg, occurred_at, rounded)| {
                 if leg.market == MarketLink::Unknown
                     && let Some(link) = markets.get(&leg.token)
                 {
                     leg.market = link.clone();
                 }
-                Envelope {
+                let envelope = Envelope {
                     schema: SchemaVersion::V1,
                     id: EventId::new(now),
                     fact_key: leg.fact_key(ChainId::POLYGON),
@@ -758,19 +771,20 @@ impl LegBuilder {
                     finality: Finality::Provisional,
                     delayed: false,
                     kind: EventKind::TradeLeg(leg),
-                }
+                };
+                BuiltLeg { envelope, rounded }
             })
             .collect();
         Ok(built)
     }
 
-    /// The leg of `group` with its time, its market left `Unknown` when it needs a lookup.
+    /// The leg of `group` with its time and rounded rows, its market left `Unknown` when it
+    /// needs a lookup.
     fn leg(
         &self,
         group: &RowGroup,
         reference: ChainBlock,
-        rounded: &mut RoundedRows,
-    ) -> Result<(TradeLeg, UtcMillis), LegError> {
+    ) -> Result<(TradeLeg, UtcMillis, RoundedRows), LegError> {
         let role = group.seen.role().ok_or(LegError::RoleUnknown)?;
         let (rows, fills) = match role {
             Role::Taker => (&group.taker, group.taker_fills),
@@ -783,8 +797,7 @@ impl LegBuilder {
         let mut shares = Shares::ZERO;
         let mut exact: u128 = 0;
         let mut occurred_at = first.at;
-        let mut sizes = 0_u64;
-        let mut prices = 0_u64;
+        let mut rounded = RoundedRows::default();
         for row in rows {
             shares = shares
                 .checked_add(row.size.value)
@@ -794,8 +807,12 @@ impl LegBuilder {
                 .ok_or(LegError::Overflow)?;
             exact = exact.checked_add(product).ok_or(LegError::Overflow)?;
             occurred_at = occurred_at.max(row.at);
-            sizes = sizes.saturating_add(u64::from(row.size.rounded == Rounded::Yes));
-            prices = prices.saturating_add(u64::from(row.price.rounded == Rounded::Yes));
+            rounded.sizes = rounded
+                .sizes
+                .saturating_add(u64::from(row.size.rounded == Rounded::Yes));
+            rounded.prices = rounded
+                .prices
+                .saturating_add(u64::from(row.price.rounded == Rounded::Yes));
         }
         let notional =
             u64::try_from(div_half_even(exact, MICROS)).map_err(|_| LegError::Overflow)?;
@@ -807,8 +824,6 @@ impl LegBuilder {
         } else {
             (ProtocolVersion::CtfV1, self.ctf_exchange)
         };
-        rounded.sizes = rounded.sizes.saturating_add(sizes);
-        rounded.prices = rounded.prices.saturating_add(prices);
         let leg = TradeLeg {
             protocol,
             exchange,
@@ -826,7 +841,7 @@ impl LegBuilder {
             market: market_link_without_lookup(protocol, &group.key.token)
                 .unwrap_or(MarketLink::Unknown),
         };
-        Ok((leg, occurred_at))
+        Ok((leg, occurred_at, rounded))
     }
 }
 
