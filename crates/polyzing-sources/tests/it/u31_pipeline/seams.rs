@@ -484,6 +484,47 @@ fn answer_receipts_with_odd_logs(rig: &Rig) {
     }
 }
 
+/// Makes both fakes leave out the headers of the blocks in the set it returns, asked for by
+/// their number or their hash; the test changes the set as it goes.
+fn hide_headers(rig: &Rig) -> Arc<Mutex<BTreeSet<u64>>> {
+    let hidden = Arc::new(Mutex::new(BTreeSet::new()));
+    for (fake, on_hot) in [(&rig.hot, true), (&rig.standby, false)] {
+        let (model, hiding) = (Arc::clone(&rig.model), Arc::clone(&hidden));
+        fake.on("eth_getBlockByNumber", move |params| {
+            let model = lock(&model);
+            let (at, numbered) = match params[0].as_str() {
+                Some("latest") => (model.head, false),
+                Some("finalized") => (model.finalized_on(on_hot), false),
+                _ => (number(&params[0]), true),
+            };
+            if numbered && lock(&hiding).contains(&at) {
+                return unavailable();
+            }
+            RpcReply::Result(model.block_json_on(at, on_hot))
+        });
+        let (model, hiding) = (Arc::clone(&rig.model), Arc::clone(&hidden));
+        fake.on("eth_getBlockByHash", move |params| {
+            let model = lock(&model);
+            let block = model.block_json_by_hash(params[0].as_str().unwrap_or_default(), on_hot);
+            if block
+                .get("number")
+                .is_some_and(|at| lock(&hiding).contains(&number(at)))
+            {
+                return unavailable();
+            }
+            RpcReply::Result(block)
+        });
+    }
+    hidden
+}
+
+fn unavailable() -> RpcReply {
+    RpcReply::Error {
+        code: -32_000,
+        message: "header unavailable".to_owned(),
+    }
+}
+
 /// Writes what the real engine records of a position change: its block with no hash, as the
 /// engine keeps it (dedup.rs), retracted after if `retracted`.
 async fn record_position(rig: &Rig, key: &FactKey, n: u64, retracted: bool) {
@@ -636,16 +677,31 @@ async fn a_draft_whose_header_cannot_be_read_holds_the_step_below_its_block() {
     let mut rig = Rig::new(trades()).await;
     let script = Shared::default();
     start_live(&mut rig, &script).await;
-    let n = rig.block(Vec::new()).await;
-    let held = draft(wallet(154), 7, 1540, n, unknown_hash(n));
-    let key = held.change.fact_key();
-    lock(&script)
-        .polls
-        .push_back(sending(vec![PositionFact::Changed(held)]));
+    // Block n comes with no head the task reads, and no provider serves its header, by its hash
+    // or its number. The ledger holds it until the step is right below it.
+    let n = rig.model().head + 1;
+    lock(&hide_headers(&rig)).insert(n);
+    assert_eq!(rig.model().mine(Vec::new()), n);
+    lock(&script).held_from = Some(BlockNumber::new(n));
     rig.until("finality reaches the block below", 30, |rig| {
         rig.cursor() + 1 >= n
     })
     .await;
+    let held = draft(
+        wallet(154),
+        7,
+        1540,
+        n,
+        BlockHash::from_str(&rig.model().hash_of(n)).unwrap(),
+    );
+    let key = held.change.fact_key();
+    {
+        let mut script = lock(&script);
+        script
+            .polls
+            .push_back(sending(vec![PositionFact::Changed(held)]));
+        script.held_from = None;
+    }
     for _ in 0..10 {
         rig.block(Vec::new()).await;
     }
@@ -655,6 +711,41 @@ async fn a_draft_whose_header_cannot_be_read_holds_the_step_below_its_block() {
         "the step stays below the draft's block"
     );
     assert_eq!(rig.alerts(&key), 0);
+}
+
+#[tokio::test]
+async fn an_answers_draft_at_an_orphaned_hash_is_given_up_and_holds_nothing_back() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let n = rig.block(Vec::new()).await;
+    // No provider has a block with the first draft's hash: a reorg orphaned it.
+    let orphaned = draft(wallet(188), 7, 1880, n, unknown_hash(n));
+    let behind = draft(
+        wallet(188),
+        8,
+        1881,
+        n,
+        BlockHash::from_str(&rig.model().hash_of(n)).unwrap(),
+    );
+    let (gone, kept) = (orphaned.change.fact_key(), behind.change.fact_key());
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(orphaned)]));
+    rig.tick().await;
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(behind)]));
+    rig.until("finality passes the orphaned draft's block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    rig.until("the draft behind it goes out", 10, |rig| {
+        rig.alerts(&kept) == 1
+    })
+    .await;
+    assert_eq!(rig.alerts(&gone), 0);
+    assert_eq!(rig.stats().orphaned_drafts, 1);
 }
 
 #[tokio::test]
@@ -1013,11 +1104,8 @@ async fn an_answers_facts_go_out_before_the_step_past_their_block_and_survive_th
     // 450 blocks while down: the restarted task never saw block b's head, and the pending cap
     // passes b while the draft waits for its header.
     rig.down((0..450).map(|_| Vec::new()).collect());
-    {
-        let mut model = rig.model();
-        model.hot_hides.insert(b);
-        model.standby_hides_headers = true;
-    }
+    let hidden = hide_headers(&rig);
+    lock(&hidden).insert(b);
     let made = draft(
         wallet(165),
         7,
@@ -1053,11 +1141,7 @@ async fn an_answers_facts_go_out_before_the_step_past_their_block_and_survive_th
     );
     assert!(rig.cursor() < b);
     assert_eq!(rig.alerts(&key), 0, "the draft waits for its header");
-    {
-        let mut model = rig.model();
-        model.hot_hides.remove(&b);
-        model.standby_hides_headers = false;
-    }
+    lock(&hidden).remove(&b);
     rig.until("finality passes the draft's block", 60, |rig| {
         rig.cursor() >= b
     })

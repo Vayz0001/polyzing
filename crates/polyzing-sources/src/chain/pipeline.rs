@@ -458,6 +458,9 @@ pub struct ChainStats {
     pub block_times: usize,
     /// Wallets marked `Unknown(finality_stalled)` in this stall.
     pub stalled_wallets: usize,
+    /// Position drafts of answers given up because a sweep showed another hash canonical at
+    /// their block.
+    pub orphaned_drafts: u64,
 }
 
 /// Why the chain task ended.
@@ -794,6 +797,7 @@ struct Counters {
     unseen_resubscribes: u64,
     refused_resubscribes: u64,
     store_errors: u64,
+    orphaned_drafts: u64,
 }
 
 struct Chain<S> {
@@ -2369,13 +2373,21 @@ where
                 .chain(&round.resolutions)
                 .map(|log| log.block),
         );
-        // The headers of the position changes sent pending in the range show whether their
-        // hashes are canonical, for the step to confirm them: their blocks need not hold a log
-        // the sweep reads.
+        // The headers of the position changes sent pending in the range, and of the drafts of
+        // answers still waiting there, show whether their hashes are canonical: the step
+        // confirms the one, and the other is given up when a reorg orphaned it. Their blocks need
+        // not hold a log the sweep reads.
+        let drafted = self
+            .unsent
+            .iter()
+            .filter(|batch| batch.made == Made::Answered)
+            .flat_map(Unsent::drafts)
+            .map(|draft| draft.change.block);
         checks.headers.extend(
             self.positions_pending
                 .values()
                 .map(|pending| pending.block)
+                .chain(drafted)
                 .filter(|block| {
                     (round.from..=round.to.number).contains(block)
                         && !round.evidence.canonical.contains_key(block)
@@ -2912,6 +2924,8 @@ where
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         self.store_fills().await;
+        self.give_up_orphaned(canonical);
+        self.send_unsent().await?;
         // Every log at or below the bound has reached the ledger: it judges the recorded changes
         // there before the step, which a retraction it makes goes out before and a hold it takes
         // stops. The step goes no further than the bound, also when the ledger released a hold:
@@ -3020,6 +3034,42 @@ where
             self.stalled.clear();
         }
         Ok(())
+    }
+
+    /// Gives up the position drafts of answers whose block the round shows at another hash. No
+    /// provider need serve the header of an orphaned block, and their batch would hold the facts
+    /// lane and finality until one did. Nothing makes a draft of a released log at an orphaned
+    /// hash wait that long: the pending cap drops its batch.
+    fn give_up_orphaned(&mut self, canonical: &BTreeMap<BlockNumber, BlockHash>) {
+        let mut orphaned = 0_usize;
+        for batch in &mut self.unsent {
+            if batch.made != Made::Answered {
+                continue;
+            }
+            let before = batch.positions.len();
+            batch.positions.retain(|fact| match fact {
+                PositionFact::Changed(draft) => canonical
+                    .get(&draft.change.block)
+                    .is_none_or(|hash| *hash == draft.block_hash),
+                PositionFact::Retracted { .. } | PositionFact::Ready(_) => true,
+            });
+            let dropped = before.saturating_sub(batch.positions.len());
+            if dropped > 0 {
+                orphaned = orphaned.saturating_add(dropped);
+                // An answer's batch holds no logs: its facts are all its blocks.
+                batch.blocks = bounds(batch.positions.iter().filter_map(fact_block));
+            }
+        }
+        if orphaned == 0 {
+            return;
+        }
+        warn!(
+            orphaned,
+            "position drafts at a block hash a reorg orphaned are given up"
+        );
+        let orphaned = u64::try_from(orphaned).unwrap_or(u64::MAX);
+        self.counters.orphaned_drafts = self.counters.orphaned_drafts.saturating_add(orphaned);
+        metrics::counter!("chain_orphaned_drafts_total").increment(orphaned);
     }
 
     /// Publishes a final resolution. A broadcast never waits, so a lifecycle that lags loses its
@@ -3816,6 +3866,7 @@ where
             owed_fills: self.fills_owed.len(),
             block_times: self.times.len(),
             stalled_wallets: self.stalled.len(),
+            orphaned_drafts: self.counters.orphaned_drafts,
         };
         self.stats.send_if_modified(|current| {
             let changed = *current != stats;
