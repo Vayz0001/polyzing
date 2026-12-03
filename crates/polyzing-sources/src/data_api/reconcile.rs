@@ -14,9 +14,9 @@
 //!   `seen_facts`, at most [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's
 //!   builder, counted `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and
 //!   count nothing. At most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
-//! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when the
-//!   chain has the key in the other role, and `NotOnChain` only on a found, wholly decoded
-//!   receipt without it. A receipt not found retracts nothing (positive evidence only).
+//! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
+//!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
+//!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found retracts nothing (positive evidence only).
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
@@ -898,16 +898,15 @@ fn held(group: &RowGroup) -> Vec<(TradeFeed, UtcMillis)> {
 }
 
 /// Why a provisional leg in `role` is retracted, given its row's legs `mine` in a receipt
-/// found on chain, `whole` when every log of a decoded event fitted the event.
+/// found on chain, `whole` when every log of a decoded event fitted the event. A receipt with a
+/// log that did not fit is no evidence: that log may be the leg.
 fn receipt_retraction(role: Role, mine: &[&ReceiptLeg], whole: bool) -> Option<RetractReason> {
-    if mine.iter().any(|leg| leg.role == role) {
+    if !whole || mine.iter().any(|leg| leg.role == role) {
         None
-    } else if !mine.is_empty() {
-        Some(RetractReason::RoleMismatch)
-    } else if whole {
+    } else if mine.is_empty() {
         Some(RetractReason::NotOnChain)
     } else {
-        None
+        Some(RetractReason::RoleMismatch)
     }
 }
 
@@ -956,5 +955,50 @@ fn block_time(cursor: ChainBlock, block: BlockNumber) -> UtcMillis {
         cursor
             .time
             .saturating_add(blocks(cursor.number.get(), block.get()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::ids::{TokenId, TxHash};
+    use polyzing_core::money::Side;
+
+    use super::*;
+
+    fn leg(role: Role) -> ReceiptLeg {
+        ReceiptLeg {
+            key: FactKey::trade_leg(
+                ChainId::POLYGON,
+                TxHash::from_bytes([1; 32]),
+                Wallet::from_bytes([7; 20]),
+                TokenId::from_be_bytes([2; 32]),
+                Side::Buy,
+                role,
+            ),
+            role,
+            covered: true,
+        }
+    }
+
+    #[test]
+    fn judge_role_mismatch_needs_a_wholly_decoded_receipt() {
+        let taker = leg(Role::Taker);
+        let mine = [&taker];
+        assert_eq!(
+            receipt_retraction(Role::Maker, &mine, true),
+            Some(RetractReason::RoleMismatch)
+        );
+        assert_eq!(
+            receipt_retraction(Role::Maker, &mine, false),
+            None,
+            "a log that did not fit may be the maker's fill"
+        );
+        assert_eq!(receipt_retraction(Role::Taker, &mine, true), None);
+        assert_eq!(receipt_retraction(Role::Taker, &mine, false), None);
+        assert_eq!(
+            receipt_retraction(Role::Maker, &[], true),
+            Some(RetractReason::NotOnChain)
+        );
+        assert_eq!(receipt_retraction(Role::Maker, &[], false), None);
     }
 }
