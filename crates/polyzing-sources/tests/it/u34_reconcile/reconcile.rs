@@ -23,7 +23,7 @@ use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role};
 use polyzing_core::ids::{BlockNumber, ConditionId, TokenId, Wallet};
 use polyzing_core::money::{Price, Rounded, Shares};
-use polyzing_core::rules::interest::SourceInterest;
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
     ChainBlock, ChainFilter, EngineStopped, FactSink, FactsItem, FinalizedPosition, SourceCursor,
     StopTrigger, TradeFeed, stop_signal,
@@ -53,7 +53,7 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::u31_pipeline::{
-    FIRST_BLOCK, Model, PATIENCE, Rig, Spec, following, is_logs, matches, trades, wallet,
+    FIRST_BLOCK, Model, PATIENCE, Rig, Spec, following, interest, is_logs, matches, trades, wallet,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -1451,5 +1451,150 @@ async fn an_api_only_row_whose_role_cannot_be_told_yet_holds_reconciled_through_
         (1, 1),
         "asked and counted once: {stats:?}"
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_the_api_publishes_late_within_the_publication_lag_is_still_compared() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    // Blocks from here on are stamped a minute ahead of the clock, so the cursor's time passes
+    // the reads and only the publication lag keeps reconciled_through behind them.
+    {
+        let mut model = h.rig.model();
+        let head = model.head;
+        let now = u64::try_from(h.rig.clock.now().as_millis() / 1_000).unwrap();
+        model.shift = Some((head + 1, now - Model::time(head) + 60));
+    }
+    let now = h.now();
+    h.until("the cursor's time passes the clock", 30, |h| {
+        h.cursor_time().is_some_and(|time| time > now)
+    })
+    .await;
+    h.turn().await;
+    // Ten seconds old when the API first serves it, after a read that did not have it.
+    let ghost = Spec::fill(4_901, wallet(0x0c), None, 7, 1_000_000);
+    let mut row = row_of(&ghost, h.rig.model().head, 1_000_000);
+    row.at = h.now().saturating_sub(Duration::from_secs(10));
+    h.feeds.add(TradeFeed::Taker, row);
+    h.turns(2).await;
+    assert_eq!(h.api_legs(), [ghost.leg()], "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn followed_wallets_and_provisional_legs_in_a_recorded_s1_gap_still_ask_their_receipts() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        &[followed],
+    ))
+    .await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    let n = h.rig.model().head + 1;
+    // A taker leg failover inferred for a wallet not followed, whose transaction holds another
+    // wallet's fill only.
+    let theirs = Spec::fill(5_002, wallet(0x0c), None, 7, 1_000_000);
+    let lacking = Spec::fill(5_002, wallet(0x0d), Some(wallet(0x0e)), 7, 1_000_000);
+    let theirs_row = row_of(&theirs, n, 1_000_000);
+    let provisional = h.seed_provisional(&theirs_row, Role::Taker).await;
+    let mine = Spec::fill(5_001, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    assert_eq!(h.missed(vec![mine.clone(), lacking]).await, n);
+    h.rig
+        .store
+        .record_gap(Gap {
+            filter: ChainFilter::Trades,
+            from: BlockNumber::new(n),
+            through: BlockNumber::new(n),
+            reason: GapReason::BackfillCap,
+            recorded_at: h.now(),
+        })
+        .await
+        .unwrap();
+    h.feeds.add(TradeFeed::Full, row_of(&mine, n, 1_000_000));
+    h.feeds.add(TradeFeed::Taker, theirs_row);
+    h.cursor_past(block_time(n)).await;
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&mine.leg()), 1, "found in the gap");
+    assert_eq!(
+        h.lane.retractions(&provisional),
+        [RetractReason::NotOnChain]
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (
+            stats.in_gap,
+            stats.receipts,
+            stats.found,
+            stats.not_on_chain
+        ),
+        (0, 2, 1, 1),
+        "{stats:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn chain_legs_below_the_cursor_when_the_reconciler_starts_never_count_as_chain_only() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    h.stop_reconciler().await;
+    let before = Spec::fill(5_101, wallet(0x0c), None, 7, 1_000_000);
+    let n = h.block(vec![before], true).await;
+    h.cursor_past(block_time(n)).await;
+    h.start_reconciler();
+    h.turn().await;
+    let after = Spec::fill(5_102, wallet(0x0d), None, 7, 1_000_000);
+    let m = h.block(vec![after], true).await;
+    h.cursor_past(block_time(m)).await;
+    let noted = h.now();
+    while h.now() < noted.saturating_add(Duration::from_secs(180)) {
+        h.block(Vec::new(), true).await;
+    }
+    assert_eq!(
+        h.stats().chain_only,
+        1,
+        "only the leg after the start: {:?}",
+        h.stats()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_leg_counts_as_chain_only_only_once_reconciled_through_passes_it() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    h.turn().await;
+    // A row whose receipt fails holds reconciled_through below it, and below the leg after it.
+    *lock(&h.refuse) = true;
+    let ghost = Spec::fill(5_201, wallet(0x0c), None, 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    h.feeds.add(TradeFeed::Taker, row_of(&ghost, n, 1_000_000));
+    let unshown = Spec::fill(5_202, wallet(0x0d), None, 7, 1_000_000);
+    let m = h.block(vec![unshown], true).await;
+    h.cursor_past(block_time(m)).await;
+    let noted = h.now();
+    while h.now() < noted.saturating_add(Duration::from_secs(180)) {
+        h.block(Vec::new(), true).await;
+    }
+    assert_eq!(h.stats().chain_only, 0, "{:?}", h.stats());
+    *lock(&h.refuse) = false;
+    for _ in 0..20 {
+        h.block(Vec::new(), true).await;
+    }
+    assert_eq!(h.stats().chain_only, 1, "{:?}", h.stats());
+    assert_eq!(h.api_legs(), [ghost.leg()]);
     h.stop().await;
 }
