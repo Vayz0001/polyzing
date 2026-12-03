@@ -18,6 +18,7 @@ use polyzing_core::money::Shares;
 use polyzing_core::seams::FinalizedPosition;
 use polyzing_core::severity::Scope;
 use polyzing_sources::chain::ProviderName;
+use polyzing_sources::chain::backfill::FetchError;
 use polyzing_sources::chain::decode::{ChainEvent, DecodedLog};
 use polyzing_sources::chain::pipeline::{
     LedgerAnswer, LedgerFailure, LedgerLogs, LedgerOutput, LedgerRequest, LedgerRequestId,
@@ -31,8 +32,8 @@ use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 
 use super::{
-    Book, CONDITIONAL_TOKENS, Model, Rig, Spec, following, hex, lock, number, quantity, trades,
-    tx_hash, wallet, word,
+    Book, CONDITIONAL_TOKENS, DEPTH, Model, Rig, Spec, following, hex, lock, number, quantity,
+    trades, tx_hash, wallet, word,
 };
 
 /// A finality step as the ledger saw it.
@@ -412,6 +413,45 @@ fn receipt_json(model: &Model, tx: &str) -> Value {
     Value::Null
 }
 
+/// `fake` counts blocks final only through `through` and knows no transaction: a lagging node.
+fn lagging(rig: &Rig, fake: &FakeRpc, on_hot: bool, through: u64) {
+    let model = Arc::clone(&rig.model);
+    fake.on("eth_getBlockByNumber", move |params| {
+        let model = lock(&model);
+        let n = match params[0].as_str() {
+            Some("latest") => model.head,
+            Some("finalized") => through,
+            _ => number(&params[0]),
+        };
+        RpcReply::Result(model.block_json_on(n, on_hot))
+    });
+    fake.on("eth_getTransactionReceipt", |_| RpcReply::Result(Value::Null));
+}
+
+/// Both fakes answer receipts from the model, each followed by a copy of its first log whose
+/// data does not fit the event and a copy of an event the decoder does not read.
+fn answer_receipts_with_odd_logs(rig: &Rig) {
+    for fake in [&rig.hot, &rig.standby] {
+        let model = Arc::clone(&rig.model);
+        fake.on("eth_getTransactionReceipt", move |params| {
+            let tx = params[0].as_str().unwrap_or_default();
+            let mut receipt = receipt_json(&lock(&model), tx);
+            if let Some(logs) = receipt["logs"].as_array_mut()
+                && let Some(first) = logs.first().cloned()
+            {
+                let mut malformed = first.clone();
+                malformed["data"] = json!("0x00");
+                malformed["logIndex"] = json!(quantity(10));
+                let mut unknown = first;
+                unknown["topics"][0] = json!(format!("0x{}", "11".repeat(32)));
+                unknown["logIndex"] = json!(quantity(11));
+                logs.extend([malformed, unknown]);
+            }
+            RpcReply::Result(receipt)
+        });
+    }
+}
+
 /// Writes what the real engine records of a position change: its block with no hash, as the
 /// engine keeps it (dedup.rs), retracted after if `retracted`.
 async fn record_position(rig: &Rig, key: &FactKey, n: u64, retracted: bool) {
@@ -692,11 +732,28 @@ async fn a_receipt_is_read_standby_first_and_decoded_and_an_unknown_one_is_none(
     start_live(&mut rig, &script).await;
     let transfer = Spec::transfer(1620, wallet(163), followed, 7, 2_000_000);
     let n = rig.block(vec![transfer]).await;
+    // The providers are final through the block.
+    for _ in 0..DEPTH {
+        rig.block(Vec::new()).await;
+    }
+    let block = BlockNumber::new(n);
     lock(&script).polls.push_back(LedgerOutput {
         facts: Vec::new(),
         requests: vec![
-            (LedgerRequestId(1), LedgerRequest::Receipt { tx: tx(1620) }),
-            (LedgerRequestId(2), LedgerRequest::Receipt { tx: tx(1629) }),
+            (
+                LedgerRequestId(1),
+                LedgerRequest::Receipt {
+                    tx: tx(1620),
+                    block,
+                },
+            ),
+            (
+                LedgerRequestId(2),
+                LedgerRequest::Receipt {
+                    tx: tx(1629),
+                    block,
+                },
+            ),
         ],
     });
     rig.until_quiet("the ledger has both answers", 5, |_| {
@@ -744,15 +801,117 @@ async fn a_receipt_is_read_standby_first_and_decoded_and_an_unknown_one_is_none(
 }
 
 #[tokio::test]
+async fn a_receipt_comes_only_from_a_provider_final_through_its_block() {
+    let followed = wallet(180);
+    let mut rig = Rig::new(following(&[followed])).await;
+    answer_receipts(&rig);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let transfer = Spec::transfer(1800, wallet(181), followed, 7, 2_000_000);
+    let n = rig.block(vec![transfer]).await;
+    for _ in 0..DEPTH {
+        rig.block(Vec::new()).await;
+    }
+    let receipt = |id| {
+        asking(
+            id,
+            LedgerRequest::Receipt {
+                tx: tx(1800),
+                block: BlockNumber::new(n),
+            },
+        )
+    };
+    // The standby, asked first, is final only below the block and does not know the
+    // transaction yet: its `null` is lag, not evidence.
+    lagging(&rig, &rig.standby, false, n - 1);
+    lock(&script).polls.push_back(receipt(1));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    assert!(
+        matches!(
+            &lock(&script).answers[..],
+            [(LedgerRequestId(1), Ok(LedgerAnswer::Receipt { provider: from, receipt: Some(receipt) }))]
+                if *from == provider("hot") && receipt.tx == tx(1800)
+        ),
+        "{:?}",
+        answers(&script)
+    );
+
+    lagging(&rig, &rig.hot, true, n - 1);
+    lock(&script).polls.push_back(receipt(2));
+    rig.until_quiet("the ledger has its second answer", 5, |_| {
+        lock(&script).answers.len() == 2
+    })
+    .await;
+    assert!(
+        matches!(
+            &lock(&script).answers[1],
+            (LedgerRequestId(2), Err(LedgerFailure::Fetch(FetchError::NotFinal { block, .. })))
+                if *block == BlockNumber::new(n)
+        ),
+        "no provider is final through the block: {:?}",
+        answers(&script)
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_counts_its_logs_of_a_read_event_that_do_not_fit_and_leaves_out_the_others() {
+    let followed = wallet(182);
+    let mut rig = Rig::new(following(&[followed])).await;
+    answer_receipts_with_odd_logs(&rig);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let transfer = Spec::transfer(1820, wallet(183), followed, 7, 2_000_000);
+    let n = rig.block(vec![transfer]).await;
+    for _ in 0..DEPTH {
+        rig.block(Vec::new()).await;
+    }
+    lock(&script).polls.push_back(asking(
+        1,
+        LedgerRequest::Receipt {
+            tx: tx(1820),
+            block: BlockNumber::new(n),
+        },
+    ));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    let script = lock(&script);
+    let receipt = match &script.answers[..] {
+        [(_, Ok(LedgerAnswer::Receipt { receipt, .. }))] => receipt.as_ref(),
+        _ => None,
+    };
+    assert!(receipt.is_some(), "{:?}", script.answers);
+    let receipt = receipt.unwrap();
+    assert!(
+        matches!(&receipt.logs[..], [log] if matches!(log.event, ChainEvent::Transfer(_))),
+        "only the transfer that fits decodes: {:?}",
+        receipt.logs
+    );
+    assert_eq!(
+        receipt.malformed, 1,
+        "the transfer that does not fit is counted, the unknown event is not"
+    );
+}
+
+#[tokio::test]
 async fn a_request_every_provider_fails_is_answered_once_with_its_failure() {
     let mut rig = Rig::new(trades()).await;
     refuse(&rig.hot, "eth_getTransactionReceipt");
     refuse(&rig.standby, "eth_getTransactionReceipt");
     let script = Shared::default();
     start_live(&mut rig, &script).await;
-    lock(&script)
-        .polls
-        .push_back(asking(1, LedgerRequest::Receipt { tx: tx(1640) }));
+    let block = BlockNumber::new(rig.model().finalized());
+    lock(&script).polls.push_back(asking(
+        1,
+        LedgerRequest::Receipt {
+            tx: tx(1640),
+            block,
+        },
+    ));
     rig.until_quiet("the ledger has its answer", 5, |_| {
         !lock(&script).answers.is_empty()
     })
@@ -799,7 +958,13 @@ async fn an_answers_facts_go_out_before_the_step_past_their_block_and_survive_th
         let mut script = lock(&script);
         script
             .polls
-            .push_back(asking(1, LedgerRequest::Receipt { tx: tx(1650) }));
+            .push_back(asking(
+                1,
+                LedgerRequest::Receipt {
+                    tx: tx(1650),
+                    block: BlockNumber::new(b),
+                },
+            ));
         script
             .on_answer
             .push_back(sending(vec![PositionFact::Changed(made)]));
@@ -847,9 +1012,14 @@ async fn going_idle_delivers_no_answers() {
         .on("eth_getTransactionReceipt", |_| RpcReply::Hang);
     let script = Shared::default();
     start_live(&mut rig, &script).await;
-    lock(&script)
-        .polls
-        .push_back(asking(1, LedgerRequest::Receipt { tx: tx(1660) }));
+    let block = BlockNumber::new(rig.model().finalized());
+    lock(&script).polls.push_back(asking(
+        1,
+        LedgerRequest::Receipt {
+            tx: tx(1660),
+            block,
+        },
+    ));
     rig.tick().await;
     super::eventually("the receipt is asked", || {
         rig.standby

@@ -64,7 +64,7 @@ use crate::chain::backfill::{
 use crate::chain::blocktime::BlockTimes;
 use crate::chain::contracts::{ContractRegistry, ContractRole};
 use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
-use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
+use crate::chain::decode::{ChainEvent, DecodeError, DecodedLog, Decoder};
 use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
 use crate::chain::finality::{
     self, Checked, Checks, Evidence, FinalityState, HeadRead, Lacking, PENDING_CAP_BLOCKS, Pending,
@@ -183,10 +183,15 @@ pub enum LedgerRequest {
         /// The block to read at.
         at: BlockTag,
     },
-    /// The receipt of `tx`, asked of the standby first.
+    /// The receipt of `tx`, asked of the standby first. Only a provider final through `block`
+    /// answers: one behind it could still lack a transaction the block holds, so it is passed
+    /// over. When none answers, the answer is an `Err`: `Fetch(FetchError::NotFinal)` when
+    /// the last provider asked was behind.
     Receipt {
         /// The transaction.
         tx: TxHash,
+        /// The block the ledger has the transaction at.
+        block: BlockNumber,
     },
 }
 
@@ -202,7 +207,8 @@ pub enum LedgerAnswer {
         /// The balances.
         balances: Vec<[u8; 32]>,
     },
-    /// The receipt; `None` when the provider does not know the transaction.
+    /// The receipt from a provider final through the request's block; `None` when that
+    /// provider does not know the transaction.
     Receipt {
         /// The provider that answered.
         provider: ProviderName,
@@ -211,7 +217,8 @@ pub enum LedgerAnswer {
     },
 }
 
-/// A transaction receipt with the logs the decoder reads; it leaves out the others.
+/// A transaction receipt with the logs the decoder reads; it leaves out the others and counts
+/// those of a decoded event that did not fit it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedReceipt {
     /// The transaction.
@@ -224,6 +231,9 @@ pub struct DecodedReceipt {
     pub outcome: TxOutcome,
     /// Its decoded logs, in log index order.
     pub logs: Vec<DecodedLog>,
+    /// Its logs of a decoded event that did not fit the event. While there are any, a transfer
+    /// missing from `logs` is no evidence that the transaction lacks it.
+    pub malformed: usize,
 }
 
 /// Why a [`LedgerRequest`] has no answer.
@@ -1666,10 +1676,10 @@ where
                         Done::Ledger(request, read.map(LedgerRead::Ready))
                     })
                 }
-                LedgerRequest::Receipt { tx } => {
+                LedgerRequest::Receipt { tx, block } => {
                     let providers = self.receipt_providers();
                     self.jobs.spawn(async move {
-                        let read = read_receipt(&providers, tx).await;
+                        let read = read_receipt(&providers, tx, block).await;
                         Done::Ledger(
                             request,
                             read.map(|(provider, receipt)| LedgerRead::Receipt(provider, receipt))
@@ -1699,18 +1709,31 @@ where
         }
     }
 
-    /// `receipt` with the logs the decoder reads; it leaves out the others.
+    /// `receipt` with the logs the decoder reads; it leaves out the others and counts those of
+    /// a decoded event that did not fit it.
     fn decode_receipt(&self, receipt: Receipt) -> DecodedReceipt {
+        let mut logs = Vec::with_capacity(receipt.logs.len());
+        let mut malformed = 0_usize;
+        for raw in &receipt.logs {
+            match self.decoder.decode(raw) {
+                Ok(log) => logs.push(log),
+                Err(DecodeError::Malformed { .. } | DecodeError::Fill(_)) => {
+                    malformed = malformed.saturating_add(1);
+                }
+                Err(
+                    DecodeError::NoTopic
+                    | DecodeError::UnknownTopic
+                    | DecodeError::UnexpectedContract { .. },
+                ) => {}
+            }
+        }
         DecodedReceipt {
-            logs: receipt
-                .logs
-                .iter()
-                .filter_map(|raw| self.decoder.decode(raw).ok())
-                .collect(),
             tx: receipt.tx,
             block: receipt.block,
             block_hash: receipt.block_hash,
             outcome: receipt.outcome,
+            logs,
+            malformed,
         }
     }
 
@@ -3818,13 +3841,24 @@ async fn read_balances(
     })
 }
 
-/// The receipt of `tx` from the first of `providers` that answers; `None` when it does not
-/// know the transaction.
+/// The receipt of `tx` from the first of `providers` final through `block` that answers;
+/// `None` when it does not know the transaction. One behind the block is passed over: it could
+/// still lack a transaction the block holds. Its `finalized` block is read before the receipt,
+/// so the receipt is no older than that.
 async fn read_receipt(
     providers: &[Arc<Provider>],
     tx: TxHash,
+    block: BlockNumber,
 ) -> Result<(ProviderName, Option<Receipt>), FetchError> {
     on_first(providers, |provider| async move {
+        let finalized = provider
+            .block(BlockTag::Finalized)
+            .await?
+            .ok_or(FetchError::NoBlock(BlockTag::Finalized))?
+            .number;
+        if finalized < block {
+            return Err(FetchError::NotFinal { block, finalized });
+        }
         Ok(provider.receipt(tx).await?)
     })
     .await
