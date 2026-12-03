@@ -48,7 +48,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::support::{Feeds, Lane, NoMarkets, leg_in, lock, quantity, row_of, start_chain, waited};
-use crate::u31_pipeline::{PATIENCE, Rig, Spec, following, is_logs, matches, trades, wallet};
+use crate::u31_pipeline::{Down, PATIENCE, Rig, Spec, following, is_logs, matches, trades, wallet};
 
 const SECOND: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_secs(3);
@@ -1688,7 +1688,7 @@ impl Live {
     /// Both providers go down: sockets close, every call fails and every subscription is
     /// refused.
     fn outage(&mut self) {
-        self.rig.model().down = true;
+        self.rig.model().down = Down::Both;
         self.down = true;
         for fake in [&self.rig.hot, &self.rig.standby] {
             fake.drop_connections();
@@ -1700,8 +1700,7 @@ impl Live {
     async fn recover(&mut self) {
         {
             let mut model = self.rig.model();
-            model.down = false;
-            model.standby_down = true;
+            model.down = Down::Standby;
         }
         self.down = false;
         self.until("the hot provider carries the heads again", 60, |h| {
@@ -1713,7 +1712,7 @@ impl Live {
                 && h.chain_head() == Some(BlockNumber::new(h.rig.model().head))
         })
         .await;
-        self.rig.model().standby_down = false;
+        self.rig.model().down = Down::Neither;
     }
 }
 
