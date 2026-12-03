@@ -56,10 +56,17 @@ pub const FAILOVER_EVERY: Duration = Duration::from_secs(3);
 /// How far back a walk reaches at most (A §3.4).
 pub const MAX_WALK_BACK: Duration = Duration::from_secs(2 * 3_600);
 
-/// The most pages one walk reads: 2 h of the full feed at five times its average volume is
-/// about 1,800 pages of 1,000 rows. Pages whose rows all fail to parse carry no time, so without
-/// it such a feed would be walked past the 2 h cap without end.
-pub const MAX_WALK_PAGES: u32 = 2_000;
+/// The most rows one walk pages through: 2 h of the full feed at five times its average volume
+/// (about 250 rows a second) is about 1.8 million, so this leaves more than twice that.
+const MAX_WALK_ROWS: u32 = 4_000_000;
+
+/// The most pages one walk in pages of `limit` rows reads: 4,000 pages of 1,000 rows, more of
+/// smaller pages. Pages whose rows all fail to parse carry no time, so without a cap such a feed
+/// would be walked past the 2 h floor without end.
+#[must_use]
+pub fn max_walk_pages(limit: PageLimit) -> u32 {
+    MAX_WALK_ROWS.div_ceil(u32::from(limit.get()))
+}
 
 /// Micro-units in one whole share or dollar.
 const MICROS: u128 = 1_000_000;
@@ -232,7 +239,7 @@ pub enum WalkError {
     /// The API sent back a cursor the walk had already followed, so it would never end.
     #[error("the API returned a page cursor the walk had already followed")]
     CursorCycle,
-    /// The walk read [`MAX_WALK_PAGES`] pages without reaching its floor.
+    /// The walk read [`max_walk_pages`] pages without reaching its floor.
     #[error("the walk read its most pages before its floor")]
     PageCap,
 }
@@ -271,6 +278,7 @@ pub async fn walk(
             reached: Reached::FeedEnd,
         }),
     };
+    let max_pages = max_walk_pages(limit);
     let mut kept: Kept = HashMap::new();
     let mut cursor: Option<DataCursor> = None;
     let mut followed: HashSet<DataCursor> = HashSet::new();
@@ -279,7 +287,7 @@ pub async fn walk(
         open: None,
     };
     loop {
-        if walk.pages >= MAX_WALK_PAGES {
+        if walk.pages >= max_pages {
             return walk.failed(WalkError::PageCap);
         }
         walk.pages = walk.pages.saturating_add(1);

@@ -24,9 +24,9 @@ use polyzing_sources::chain::decode::v2_condition;
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_sources::data_api::client::{ApiError, DataApiClient, PageLimit, TradesQuery};
 use polyzing_sources::data_api::feeds::{
-    Blind, BuiltLeg, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, MAX_WALK_PAGES,
-    NoExchange, Reached, Read, Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk,
-    WalkError, WalkOutcome, Watermarks, group, read, walk,
+    Blind, BuiltLeg, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, NoExchange,
+    Reached, Read, Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk, WalkError,
+    WalkOutcome, Watermarks, group, max_walk_pages, read, walk,
 };
 use polyzing_sources::data_api::types::{
     DataCursor, Lenient, Page, RejectedRow, RowError, Rows, TradeRow,
@@ -1231,13 +1231,63 @@ impl TradePages for Unreadable {
 #[tokio::test]
 async fn pages_of_rejected_rows_stop_at_the_page_cap() {
     let clock = ManualClock::new(START);
-    let walked = bounded(walk(&Unreadable, &clock, TradeFeed::Taker, limit(10), None)).await;
+    let walked = bounded(walk(
+        &Unreadable,
+        &clock,
+        TradeFeed::Taker,
+        PageLimit::MAX,
+        None,
+    ))
+    .await;
     assert!(matches!(
         walked.outcome,
         WalkOutcome::Failed(WalkError::PageCap)
     ));
-    assert_eq!(walked.pages, MAX_WALK_PAGES);
-    assert_eq!(walked.rejected, usize::try_from(MAX_WALK_PAGES).unwrap());
+    assert_eq!(walked.pages, 4_000);
+    assert_eq!(walked.rejected, 4_000);
+}
+
+#[test]
+fn the_page_cap_scales_inversely_with_the_page_size() {
+    assert_eq!(max_walk_pages(PageLimit::MAX), 4_000);
+    assert_eq!(max_walk_pages(limit(500)), 8_000);
+    assert_eq!(max_walk_pages(limit(10)), 400_000);
+    assert_eq!(max_walk_pages(limit(3)), 1_333_334, "rounded up");
+    assert_eq!(max_walk_pages(limit(1)), 4_000_000);
+}
+
+/// A cold walk reaches back the whole 2 h. At five times the volume that is about 1,800 pages of
+/// the scaled feed, as many as of the real one at 1,000 rows a page, and the cap for real pages
+/// leaves at least twice that.
+#[tokio::test]
+async fn a_cold_walk_at_five_times_volume_reaches_the_cap_with_room_to_spare() {
+    let clock = ManualClock::new(START);
+    let budget =
+        Arc::new(Budget::new(Arc::new(clock.clone()), [DATA_API, DATA_API_TRADES]).unwrap());
+    let feeds = Synthetic {
+        clock: clock.clone(),
+        budget,
+        volume: FIVE_TIMES,
+    };
+    let walking = walk(&feeds, &clock, TradeFeed::Full, limit(SCALED_PAGE), None);
+    // The pages wait on the page budget for minutes of virtual time.
+    let walked = bounded(async {
+        tokio::pin!(walking);
+        loop {
+            tokio::select! {
+                walked = &mut walking => break walked,
+                () = clock.wait_for_sleepers(1) => clock.advance(Duration::from_secs(1)),
+            }
+        }
+    })
+    .await;
+    assert_eq!(covered(&walked).reached, Reached::Cap);
+    assert!((1_800..=1_801).contains(&walked.pages), "{}", walked.pages);
+    assert!(
+        2 * walked.pages <= max_walk_pages(PageLimit::MAX),
+        "{} pages",
+        walked.pages
+    );
 }
 
 #[tokio::test]
