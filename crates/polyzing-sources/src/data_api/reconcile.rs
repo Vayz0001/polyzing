@@ -20,10 +20,11 @@
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
 //!   walk can still tell a full-feed row's role. A row whose receipt was not found, but whose leg
 //!   the builder cannot make yet (its rows do not tell its role yet, not all its fills are in,
-//!   or it has no chain cursor to reference yet), stays held, and its receipt is not asked again. When its role is unknown and the
-//!   taker feed is already reconciled past it, no taker walk can tell its role any more: it is
-//!   settled without a leg and counted `reconcile_role_unknown_total`. A restart forgets the
-//!   rows held this way, so it asks and counts `reconcile_api_only_total` for them again.
+//!   or it has no chain cursor to reference yet), stays held, and its receipt is not asked
+//!   again. When its role is unknown and the taker feed is already reconciled past it, no taker
+//!   walk can tell its role any more: it is settled without a leg and counted
+//!   `reconcile_role_unknown_total`. A restart forgets the rows held this way, so it asks and
+//!   counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
@@ -82,8 +83,8 @@ pub const BELOW_CURSOR: Duration = Duration::from_secs(2);
 
 /// How long after its block the API may publish a row: `reconciled_through` stays this far
 /// behind the read, so the next walk still reads a row published late. The Data API publishes
-/// rows up to about a minute after their block; one later still is not compared, and its chain
-/// leg counts as chain only.
+/// rows up to about a minute after their block; one published later still can be missed, when
+/// a walk has already reconciled past its time, and then its chain leg counts as chain only.
 pub const PUBLICATION_LAG: Duration = Duration::from_secs(60);
 
 /// How long a chain leg may go without its row before it counts as chain only (A §3.8).
