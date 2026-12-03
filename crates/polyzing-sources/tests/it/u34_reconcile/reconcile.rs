@@ -1391,6 +1391,66 @@ async fn a_row_not_found_while_the_walk_is_skipped_goes_out_in_the_role_the_feed
 }
 
 #[tokio::test]
+async fn a_row_found_not_on_chain_while_the_walk_is_skipped_stays_held_through_a_walk_that_rejects_it()
+ {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    // The followed wallet's maker fill, not on chain, in the full feed only.
+    let ghost = Spec::fill(6_401, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    let stalled = h.stall().await;
+    h.turns(2).await;
+    let receipts = h.stats().receipts;
+    // Its receipt answers while the walk is skipped: its leg waits for the walk.
+    *lock(&h.refuse) = false;
+    h.turn().await;
+    assert_eq!(h.stats().api_only, 1, "{:?}", h.stats());
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    // That walk cannot parse the row, once, though the row is past the publication lag.
+    assert!(
+        h.now()
+            > row
+                .at
+                .saturating_add(reconcile::PUBLICATION_LAG)
+                .saturating_add(TURN)
+    );
+    *lock(&h.feeds.rejecting) = Some((TradeFeed::Full, row.tx));
+    let pages = h.feeds.pages();
+    h.turn().await;
+    assert!(h.feeds.pages() > pages, "walked: {:?}", h.stats());
+    *lock(&h.feeds.rejecting) = None;
+    h.turns(3).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert_eq!(
+        h.api_legs(),
+        [leg_in(&ghost, Role::Maker)],
+        "{:?} took {:?}",
+        h.stats(),
+        h.lane.took()
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.api_only, stats.role_unknown),
+        (receipts + 1, 1, 0),
+        "asked and counted once: {stats:?}"
+    );
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&ghost.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(following(&[followed])).await;

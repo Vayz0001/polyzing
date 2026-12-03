@@ -14,7 +14,7 @@ use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role};
-use polyzing_core::ids::{ConditionId, TokenId};
+use polyzing_core::ids::{ConditionId, TokenId, TxHash};
 use polyzing_core::money::{Price, Rounded, Shares};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::seams::{
@@ -338,6 +338,8 @@ pub(super) struct Feeds {
     pub(super) unparsed: Mutex<Option<TradeFeed>>,
     /// While set, every page of this feed fails.
     pub(super) failing: Mutex<Option<TradeFeed>>,
+    /// While set, this feed serves the rows of this transaction as rows that do not parse.
+    pub(super) rejecting: Mutex<Option<(TradeFeed, TxHash)>>,
 }
 
 impl Feeds {
@@ -370,13 +372,24 @@ impl TradePages for Feeds {
                     code: None,
                 });
             }
-            let mut rows = Rows::new();
-            rows.parsed = lock(&self.rows)
+            let mut served: Vec<TradeRow> = lock(&self.rows)
                 .iter()
                 .filter(|(feed, _)| *feed == query.feed)
                 .map(|(_, row)| row.clone())
                 .collect();
-            rows.parsed.sort_by_key(|row| Reverse(row.at));
+            served.sort_by_key(|row| Reverse(row.at));
+            let rejecting = *lock(&self.rejecting);
+            let mut rows = Rows::new();
+            for (index, row) in served.into_iter().enumerate() {
+                if rejecting == Some((query.feed, row.tx)) {
+                    rows.rejected.push(RejectedRow {
+                        index,
+                        error: RowError::Shape("not a row".to_owned()),
+                    });
+                } else {
+                    rows.parsed.push(row);
+                }
+            }
             if *lock(&self.unparsed) == Some(query.feed) {
                 rows.rejected.push(RejectedRow {
                     index: 0,

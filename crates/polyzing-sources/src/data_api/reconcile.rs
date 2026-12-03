@@ -20,11 +20,12 @@
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
 //!   walk can still tell a full-feed row's role. A row whose receipt was not found, but whose leg
 //!   the builder cannot make yet (its rows do not tell its role yet, not all its fills are in,
-//!   or it has no chain cursor to reference yet), stays held, and its receipt is not asked
-//!   again. When its role is unknown and the taker feed is already reconciled past it, no taker
-//!   walk can tell its role any more: it is settled without a leg and counted
-//!   `reconcile_role_unknown_total`. A restart forgets the rows held this way, so it asks and
-//!   counts `reconcile_api_only_total` for them again.
+//!   or it has no chain cursor to reference yet), stays held without asking its receipt again,
+//!   even through a walk that does not read its row (one that rejects the row, say). When its
+//!   role is unknown and the taker feed is already reconciled past it, no taker walk can tell
+//!   its role any more: it is settled without a leg and counted `reconcile_role_unknown_total`.
+//!   A restart forgets the rows held this way, so it asks and counts `reconcile_api_only_total`
+//!   for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
@@ -45,7 +46,8 @@
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
 //!   again. A feed never reconciled starts 60 s before the reconciler first started.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -230,6 +232,15 @@ struct Waiting {
     since: UtcMillis,
 }
 
+/// A row not on chain whose Data API leg waits for a walk to build it.
+#[derive(Debug)]
+struct Deferred {
+    since: UtcMillis,
+    /// The times it holds each feed's `reconciled_through` below, kept so a walk that does not
+    /// read its rows, one that rejects them say, still holds them.
+    holds: Vec<(TradeFeed, UtcMillis)>,
+}
+
 /// A chain leg below the cursor no row has shown yet.
 #[derive(Debug)]
 struct Unmatched {
@@ -314,8 +325,8 @@ struct State<S> {
     judged: HashMap<RowKey, UtcMillis>,
     waiting: HashMap<RowKey, Waiting>,
     /// Rows not on chain whose Data API leg the builder refused until their rows tell it, or
-    /// whose receipt answered while the walk was skipped: since when.
-    unbuilt: HashMap<RowKey, UtcMillis>,
+    /// whose receipt answered while the walk was skipped.
+    unbuilt: HashMap<RowKey, Deferred>,
     /// The highest block whose chain legs were noted.
     scanned: Option<BlockNumber>,
     unmatched: HashMap<FactKey, Unmatched>,
@@ -756,8 +767,7 @@ where
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
                 // walk this answer resumes builds its leg from fresh rows, asking no receipt.
                 Some(Verdict::Build) if pass == Pass::ReceiptsOnly => {
-                    self.unbuilt.entry(group.key).or_insert(now);
-                    holds.extend(held(group));
+                    self.defer(group, now, &mut holds);
                 }
                 Some(Verdict::Build) => unfound.push(group.clone()),
                 Some(Verdict::Held) => {
@@ -786,15 +796,38 @@ where
                     self.settled(group);
                 }
                 Some(_) => {
-                    self.unbuilt.entry(group.key).or_insert(now);
+                    self.defer(group, now, &mut holds);
                     walk_again = true;
-                    holds.extend(held(group));
                 }
                 None => self.settled(group),
             }
         }
+        // A deferred row these rows lack, from a walk that rejected it say, still holds
+        // reconciled_through: past it, no walk would read the row again to build its leg.
+        let judged_now: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
+        for (key, deferred) in &self.unbuilt {
+            if !judged_now.contains(key) {
+                holds.extend(deferred.holds.iter().copied());
+                walk_again = true;
+            }
+        }
         self.receipt_bound = (!walk_again && !self.asking.is_empty()).then_some(cursor);
         Ok(Some(holds))
+    }
+
+    /// Holds `group`, whose Data API leg waits, until a walk builds it.
+    fn defer(&mut self, group: &RowGroup, now: UtcMillis, holds: &mut Vec<(TradeFeed, UtcMillis)>) {
+        let feeds = held(group);
+        holds.extend(feeds.iter().copied());
+        match self.unbuilt.entry(group.key) {
+            Entry::Occupied(mut deferred) => deferred.get_mut().holds = feeds,
+            Entry::Vacant(vacant) => {
+                vacant.insert(Deferred {
+                    since: now,
+                    holds: feeds,
+                });
+            }
+        }
     }
 
     /// Holds `group` until its receipt answers.
@@ -1065,7 +1098,7 @@ where
         self.waiting
             .retain(|_, waiting| now.saturating_duration_since(waiting.since) < MAX_WALK_BACK);
         self.unbuilt
-            .retain(|_, since| now.saturating_duration_since(*since) < MAX_WALK_BACK);
+            .retain(|_, deferred| now.saturating_duration_since(deferred.since) < MAX_WALK_BACK);
         let due: Vec<FactKey> = self
             .unmatched
             .iter()
