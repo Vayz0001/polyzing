@@ -16,8 +16,8 @@
 //!   `reconciled_through` stays below the row until they are in `seen_facts`, at most
 //!   [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's builder, counted
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
-//!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait, and a later read asks
-//!   first the rows not asked or asked longest ago.
+//!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait in one queue with the
+//!   receipts to ask again, each from when it was last asked or first needed asking.
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker walk
 //!   can still tell a full-feed row's role. Each keeps its holds through a walk that does not read
 //!   it (one that rejects the row, say), since past it no walk would read the row again, until no
@@ -817,9 +817,18 @@ where
                 }
             }
         }
-        // A read asks at most RECEIPTS_PER_READ receipts, those not asked or asked longest ago
-        // first, so receipts that keep failing do not take every read's turn from the rest.
-        wanting.sort_by_key(|group| self.held.get(&group.key).and_then(|held| held.asked));
+        // A read asks at most RECEIPTS_PER_READ receipts, first asks and retries in one queue: a
+        // row waits from when its receipt was last asked, or else from when it first needed one,
+        // and one not asked yet goes first at the same time. So neither receipts that keep
+        // failing nor rows read later take every read's turn from the rest.
+        wanting.sort_by_key(|group| {
+            self.held
+                .get(&group.key)
+                .map_or((now, false), |held| match held.asked {
+                    Some(asked) => (asked, true),
+                    None => (held.since, false),
+                })
+        });
         let later = wanting.split_off(wanting.len().min(RECEIPTS_PER_READ));
         let asks = wanting;
         for group in later {

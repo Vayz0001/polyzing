@@ -2214,3 +2214,45 @@ async fn a_found_full_only_rows_taker_leg_keeps_its_hold_when_its_wallet_is_unfo
     }
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_row_whose_receipt_failed_is_asked_again_ahead_of_rows_read_after_it() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let older = Spec::fill(7_601, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(older.tx));
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&older, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    h.until("its receipt is asked", 30, |h| h.receipts_of(older.tx) > 0)
+        .await;
+    // Its receipt would answer now. Five reads' worth of rows the API publishes late come in
+    // after it, while the cursor keeps moving.
+    lock(&h.refused).clear();
+    let asked = h.receipts_of(older.tx);
+    let later: Vec<Spec> = (0..100)
+        .map(|i| Spec::fill(7_701 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    for spec in &later {
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    h.until("its receipt is asked again", 90, |h| {
+        h.receipts_of(older.tx) > asked
+    })
+    .await;
+    let unasked = later
+        .iter()
+        .filter(|spec| h.receipts_of(spec.tx) == 0)
+        .count();
+    assert!(
+        unasked > 0,
+        "asked again only after every row read after it: {:?}",
+        h.stats()
+    );
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&older.leg()), 1, "{:?}", h.stats());
+    h.stop().await;
+}
