@@ -532,12 +532,7 @@ where
         // A row held for its receipt that this walk did not read, its wallet unfollowed while S1
         // still wants it say, takes its turn in the receipt queue from the rows it was held with:
         // while the cursor moves, no receipts-only turn would ask it.
-        let read: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
-        let waiting: Vec<RowGroup> = self
-            .waiting(&rows, now)
-            .into_iter()
-            .filter(|group| !read.contains(&group.key))
-            .collect();
+        let waiting = self.waiting(&rows, now);
         rows.kept = waiting.iter().map(|group| group.key).collect();
         rows.groups.extend(waiting);
         let Some(holds) = self.judge(&rows, &gaps, cursor, marks, now).await? else {
@@ -610,13 +605,15 @@ where
         Ok(())
     }
 
-    /// The rows held for their receipts that the walks would still hold, oldest first: one no rule
-    /// wants, or older than a walk reaches, is dropped by the judgement instead of asked again.
+    /// The rows held for their receipts that the walks would still hold and `rows` lack, oldest
+    /// first: one no rule wants, or older than a walk reaches, is dropped by the judgement instead
+    /// of asked again.
     fn waiting(&self, rows: &Rows, now: UtcMillis) -> Vec<RowGroup> {
+        let read: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
         let mut groups: Vec<RowGroup> = self
             .held
             .iter()
-            .filter(|(key, held)| held.kept(key.wallet, rows, now))
+            .filter(|(key, held)| !read.contains(key) && held.kept(key.wallet, rows, now))
             .filter_map(|(_, held)| match &held.why {
                 Why::Receipt(group) => Some(group.clone()),
                 Why::Found | Why::Deferred => None,
