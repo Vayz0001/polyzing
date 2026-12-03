@@ -15,6 +15,8 @@
 //!   `seen_facts`, at most [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's
 //!   builder, counted `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and
 //!   count nothing. At most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
+//!   A row not found whose leg the builder cannot make until its rows tell its role or every
+//!   fill holds `reconciled_through` below it, without asking its receipt again.
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found retracts nothing (positive evidence only).
@@ -57,8 +59,8 @@ use crate::chain::finality::leg_identity;
 use crate::chain::pipeline::{ChainTask, ReceiptLeg, ReceiptReply, ReceiptRequest, retraction};
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
-    Cadence, Covered, LegBuilder, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey, TradePages, Walk,
-    WalkOutcome, group, walk,
+    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey,
+    TradePages, Walk, WalkOutcome, group, walk,
 };
 
 /// How far below the chain cursor's block time a row must be to be compared (A §3.8).
@@ -166,6 +168,7 @@ where
         marks: None,
         judged: HashMap::new(),
         waiting: HashMap::new(),
+        unbuilt: HashMap::new(),
         scanned: None,
         unmatched: HashMap::new(),
     };
@@ -235,6 +238,9 @@ enum Verdict {
     Done,
     /// It needs a receipt.
     Ask,
+    /// No receipt was found: its Data API leg is due, or was refused while its rows could not
+    /// tell the leg yet.
+    Build,
     /// It waits: a receipt failed, or its found legs are not in `seen_facts` yet.
     Held,
 }
@@ -266,6 +272,9 @@ struct State<S> {
     /// Keys judged, by row time, until `reconciled_through` passes them.
     judged: HashMap<RowKey, UtcMillis>,
     waiting: HashMap<RowKey, Waiting>,
+    /// Rows not on chain whose Data API leg the builder refused until their rows tell it: since
+    /// when.
+    unbuilt: HashMap<RowKey, UtcMillis>,
     /// The highest block whose chain legs were noted.
     scanned: Option<BlockNumber>,
     unmatched: HashMap<FactKey, Unmatched>,
@@ -619,6 +628,7 @@ where
         let mut holds: Vec<(TradeFeed, UtcMillis)> = Vec::new();
         let mut asks: Vec<&RowGroup> = Vec::new();
         let mut confirmed: Vec<&RowGroup> = Vec::new();
+        let mut unfound: Vec<RowGroup> = Vec::new();
         for group in &rows.groups {
             let verdict = self.compare(rows, group, &seen, gaps, now).await?;
             match verdict {
@@ -630,24 +640,32 @@ where
                     }
                     self.settled(group);
                 }
+                Verdict::Build => unfound.push(group.clone()),
                 Verdict::Ask if asks.len() < RECEIPTS_PER_READ => asks.push(group),
                 Verdict::Ask | Verdict::Held => holds.extend(held(group)),
             }
         }
         self.compare_sizes(&confirmed).await;
         let answers = self.receipts(&asks).await;
-        let mut unfound: Vec<RowGroup> = Vec::new();
         for (group, answer) in asks.into_iter().zip(answers) {
             match self.answered(rows, group, &seen, answer, now).await? {
                 Some(Verdict::Done) => self.settled(group),
-                Some(Verdict::Ask) => {
-                    unfound.push(group.clone());
-                    self.settled(group);
-                }
-                Some(Verdict::Held) | None => holds.extend(held(group)),
+                Some(Verdict::Build) => unfound.push(group.clone()),
+                Some(Verdict::Ask | Verdict::Held) | None => holds.extend(held(group)),
             }
         }
-        self.emit_unfound(&unfound, cursor, now).await?;
+        let unbuilt = self.emit_unfound(&unfound, cursor, now).await?;
+        for group in &unfound {
+            if unbuilt.contains(&group.key) {
+                self.unbuilt.entry(group.key).or_insert(now);
+                // The taker feed too: only a taker walk over their time tells a full-feed
+                // row's role.
+                let at = group_at(group);
+                holds.extend([(TradeFeed::Taker, at), (TradeFeed::Full, at)]);
+            } else {
+                self.settled(group);
+            }
+        }
         Ok(Some(holds))
     }
 
@@ -692,6 +710,9 @@ where
             self.waiting.remove(&group.key);
             return Ok(Verdict::Done);
         }
+        if self.unbuilt.contains_key(&group.key) {
+            return Ok(Verdict::Build);
+        }
         let at = group_at(group);
         let provisional_any = provisional(Role::Taker) || provisional(Role::Maker);
         if !provisional_any
@@ -728,7 +749,7 @@ where
         join_all(pending).await
     }
 
-    /// Acts on a receipt for `group`: `Some(Ask)` when it was not found and a Data API leg is
+    /// Acts on a receipt for `group`: `Some(Build)` when it was not found and a Data API leg is
     /// due, `None` when it says nothing yet.
     async fn answered(
         &mut self,
@@ -750,7 +771,7 @@ where
             ReceiptReply::NotFound => {
                 self.count(Count::ApiOnly);
                 if provisional.is_empty() {
-                    Ok(Some(Verdict::Ask))
+                    Ok(Some(Verdict::Build))
                 } else {
                     Ok(Some(Verdict::Done))
                 }
@@ -783,21 +804,32 @@ where
         }
     }
 
-    /// Sends the Data API legs of rows no receipt was found for.
+    /// Sends the Data API legs of rows no receipt was found for. Returns the rows whose leg waits
+    /// for rows that tell it: its role, or every fill.
     async fn emit_unfound(
         &mut self,
         groups: &[RowGroup],
         cursor: ChainBlock,
         now: UtcMillis,
-    ) -> Result<(), EngineStopped> {
+    ) -> Result<Vec<RowKey>, EngineStopped> {
         if groups.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let Ok(built) = self.deps.builder.build(groups, Some(cursor), now).await else {
-            return Ok(());
+        let built = match self.deps.builder.build(groups, Some(cursor), now).await {
+            Ok(built) => built,
+            Err(error) => {
+                warn!(%error, "API-only rows make no legs yet; they wait");
+                return Ok(groups.iter().map(|group| group.key).collect());
+            }
         };
+        let mut unbuilt = Vec::new();
         for refused in &built.refused {
-            warn!(reason = ?refused.reason, "an API-only row makes no leg");
+            match refused.reason {
+                LegError::RoleUnknown | LegError::Incomplete => unbuilt.push(refused.key),
+                LegError::Fill(_) | LegError::Overflow => {
+                    warn!(reason = ?refused.reason, "an API-only row makes no leg");
+                }
+            }
         }
         for leg in built.legs {
             leg.rounded.count();
@@ -806,7 +838,7 @@ where
                 .send(FactsItem::Fact(Box::new(leg.envelope)))
                 .await?;
         }
-        Ok(())
+        Ok(unbuilt)
     }
 
     /// Counts the confirmed followed wallets' legs whose stored shares differ from their rows'.
@@ -878,6 +910,7 @@ where
     }
 
     fn settled(&mut self, group: &RowGroup) {
+        self.unbuilt.remove(&group.key);
         self.judged.insert(group.key, group_at(group));
         self.unmatched
             .retain(|_, unmatched| unmatched.row != group.key);
@@ -891,6 +924,8 @@ where
             .retain(|_, unmatched| now.saturating_duration_since(unmatched.noted) < MAX_WALK_BACK);
         self.waiting
             .retain(|_, waiting| now.saturating_duration_since(waiting.since) < MAX_WALK_BACK);
+        self.unbuilt
+            .retain(|_, since| now.saturating_duration_since(*since) < MAX_WALK_BACK);
         let due: Vec<FactKey> = self
             .unmatched
             .iter()

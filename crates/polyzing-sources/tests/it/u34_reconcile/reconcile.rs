@@ -40,7 +40,9 @@ use polyzing_sources::data_api::MarketResolver;
 use polyzing_sources::data_api::client::{ApiError, PageLimit, TradesQuery};
 use polyzing_sources::data_api::feeds::{Fills, LegBuilder, RowGroup, RowKey, Seen, TradePages};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, ReconcileStats, Reconciler};
-use polyzing_sources::data_api::types::{DataCursor, Lenient, Page, Rows, TradeRow};
+use polyzing_sources::data_api::types::{
+    DataCursor, Lenient, Page, RejectedRow, RowError, Rows, TradeRow,
+};
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::chain::{ChainStore, Gap, GapReason};
 use polyzing_store::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
@@ -323,6 +325,8 @@ struct Feeds {
     rows: Mutex<Vec<(TradeFeed, TradeRow)>>,
     /// Pages served.
     pages: Mutex<u64>,
+    /// While set, this feed's newest row does not parse, so the walk is blind to every row.
+    unparsed: Mutex<Option<TradeFeed>>,
 }
 
 impl Feeds {
@@ -350,6 +354,12 @@ impl TradePages for Feeds {
                 .map(|(_, row)| row.clone())
                 .collect();
             rows.parsed.sort_by_key(|row| Reverse(row.at));
+            if *lock(&self.unparsed) == Some(query.feed) {
+                rows.rejected.push(RejectedRow {
+                    index: 0,
+                    error: RowError::Shape("not a row".to_owned()),
+                });
+            }
             Ok(Page { rows, next: None })
         })
     }
@@ -1398,5 +1408,48 @@ async fn while_finality_stalls_the_feeds_are_not_read_once_reconciled_through_re
         .await;
     h.turns(2).await;
     assert!(h.stats().reads > reads, "read again: {:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_api_only_row_whose_role_cannot_be_told_yet_holds_reconciled_through_until_its_leg_goes()
+{
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // The taker walk cannot show the row absent, so its role is unknown.
+    *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+    let ghost = Spec::fill(4_801, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    assert_eq!(
+        h.lane.order(&ghost.leg(), TradeFeed::Full, row.at).1,
+        None,
+        "held below a row whose leg was never sent: {:?}",
+        h.lane.took()
+    );
+    *lock(&h.feeds.unparsed) = None;
+    h.turns(2).await;
+    assert_eq!(
+        h.api_legs(),
+        [ghost.leg()],
+        "a maker: not in the taker feed"
+    );
+    let (leg, cursor) = h.lane.order(&ghost.leg(), TradeFeed::Full, row.at);
+    assert!(
+        leg.is_some() && cursor.is_some() && leg < cursor,
+        "{:?}",
+        h.lane.took()
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (stats.api_only, stats.receipts),
+        (1, 1),
+        "asked and counted once: {stats:?}"
+    );
     h.stop().await;
 }
