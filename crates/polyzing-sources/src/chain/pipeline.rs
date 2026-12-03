@@ -62,7 +62,7 @@ use crate::chain::backfill::{
     Owing, fetch, on_first,
 };
 use crate::chain::blocktime::BlockTimes;
-use crate::chain::contracts::ContractRegistry;
+use crate::chain::contracts::{ContractRegistry, ContractRole};
 use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
 use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
 use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
@@ -72,7 +72,7 @@ use crate::chain::finality::{
 };
 use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
-use crate::chain::rpc::{BlockTag, LogFilter, RpcError, TxOutcome};
+use crate::chain::rpc::{BlockTag, LogFilter, Receipt, RpcError, TxOutcome};
 use crate::chain::sequencer::{
     Arrival, Fetched, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, SequencedLog, Sequencer,
     Stream, Subscription,
@@ -505,6 +505,13 @@ enum Done {
         Subscription,
         Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
     ),
+    Ledger(LedgerRequestId, Result<LedgerRead, LedgerFailure>),
+}
+
+/// What a ledger request's job read. The task decodes a receipt's logs.
+enum LedgerRead {
+    Ready(LedgerAnswer),
+    Receipt(ProviderName, Option<Receipt>),
 }
 
 /// What woke the task.
@@ -788,6 +795,8 @@ struct Chain<S> {
     sweep_job: Option<Id>,
     probe_job: Option<Id>,
     header_job: Option<Id>,
+    /// The ledger's requests out, by job.
+    ledger_jobs: HashMap<Id, LedgerRequestId>,
     /// The provider that served the last headers read for facts: the next read asks it first.
     headers_from: Option<ProviderName>,
 
@@ -893,6 +902,7 @@ where
             sweep_job: None,
             probe_job: None,
             header_job: None,
+            ledger_jobs: HashMap::new(),
             headers_from: None,
             parts: ChainParts::default(),
             coverage: Coverage::new(),
@@ -966,7 +976,7 @@ where
             match wake {
                 Wake::Stop => return Ok(()),
                 Wake::Job(Ok((id, done))) => self.done(id, done).await?,
-                Wake::Job(Err(error)) => self.job_failed(&error),
+                Wake::Job(Err(error)) => self.job_failed(&error).await?,
                 Wake::Feed(event) => self.on_feed(event).await?,
                 Wake::Fallback => {
                     let refetches = self.sequencer.close_expired();
@@ -1162,6 +1172,7 @@ where
         self.sweep_job = None;
         self.probe_job = None;
         self.header_job = None;
+        self.ledger_jobs.clear();
         self.adding.clear();
         self.chunks.clear();
         self.subscribed.clear();
@@ -1589,11 +1600,18 @@ where
             Done::CrossChecked(key, subscription, answers) => {
                 self.cross_checked(key, subscription, answers).await?;
             }
+            Done::Ledger(request, read) => {
+                self.ledger_jobs.remove(&id);
+                let answer = read.map(|read| self.ledger_answer(read));
+                let out = self.ledger.answered(request, answer);
+                self.take_ledger(out, Made::Answered).await?;
+            }
         }
         Ok(())
     }
 
-    fn job_failed(&mut self, error: &JoinError) {
+    /// A job ended without a result. A ledger request's still gets its one answer.
+    async fn job_failed(&mut self, error: &JoinError) -> Result<(), ChainError> {
         warn!(%error, "a chain job ended without a result");
         if self.sweep_job == Some(error.id()) {
             self.sweep_job = None;
@@ -1606,6 +1624,86 @@ where
         }
         if self.header_job == Some(error.id()) {
             self.header_job = None;
+        }
+        if let Some(request) = self.ledger_jobs.remove(&error.id()) {
+            let out = self.ledger.answered(request, Err(LedgerFailure::JobEnded));
+            self.take_ledger(out, Made::Answered).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs each of the ledger's requests as a job, whose answer goes to
+    /// [`WalletLedger::answered`].
+    fn spawn_ledger_requests(&mut self, requests: Vec<(LedgerRequestId, LedgerRequest)>) {
+        for (request, asked) in requests {
+            let handle = match asked {
+                LedgerRequest::Balances {
+                    ledger,
+                    holdings,
+                    at,
+                } => {
+                    let contract = self
+                        .registry
+                        .contracts()
+                        .iter()
+                        .find(|contract| contract.role == ContractRole::Ledger(ledger))
+                        .map(|contract| contract.address);
+                    let providers = self.providers.clone();
+                    self.jobs.spawn(async move {
+                        let read = match contract {
+                            Some(contract) => read_balances(&providers, contract, &holdings, at)
+                                .await
+                                .map_err(LedgerFailure::from),
+                            None => Err(LedgerFailure::NoLedgerContract(ledger)),
+                        };
+                        Done::Ledger(request, read.map(LedgerRead::Ready))
+                    })
+                }
+                LedgerRequest::Receipt { tx } => {
+                    let providers = self.receipt_providers();
+                    self.jobs.spawn(async move {
+                        let read = read_receipt(&providers, tx).await;
+                        Done::Ledger(
+                            request,
+                            read.map(|(provider, receipt)| LedgerRead::Receipt(provider, receipt))
+                                .map_err(LedgerFailure::from),
+                        )
+                    })
+                }
+            };
+            self.ledger_jobs.insert(handle.id(), request);
+        }
+    }
+
+    /// The providers to ask for a receipt: the standby, which serves receipts, first.
+    fn receipt_providers(&self) -> Vec<Arc<Provider>> {
+        let mut providers = self.providers.clone();
+        providers.sort_by_key(|provider| provider.config().role() != ProviderRole::Standby);
+        providers
+    }
+
+    fn ledger_answer(&self, read: LedgerRead) -> LedgerAnswer {
+        match read {
+            LedgerRead::Ready(answer) => answer,
+            LedgerRead::Receipt(provider, receipt) => LedgerAnswer::Receipt {
+                provider,
+                receipt: receipt.map(|receipt| self.decode_receipt(receipt)),
+            },
+        }
+    }
+
+    /// `receipt` with the logs the decoder reads; it leaves out the others.
+    fn decode_receipt(&self, receipt: Receipt) -> DecodedReceipt {
+        DecodedReceipt {
+            logs: receipt
+                .logs
+                .iter()
+                .filter_map(|raw| self.decoder.decode(raw).ok())
+                .collect(),
+            tx: receipt.tx,
+            block: receipt.block,
+            block_hash: receipt.block_hash,
+            outcome: receipt.outcome,
         }
     }
 
@@ -2316,6 +2414,7 @@ where
             provider,
             logs: &late,
         });
+        self.spawn_ledger_requests(out.requests);
         let blocks = bounds(late.iter().map(|log| log.block));
         self.emit(Made::Swept, updates, out.facts, times, blocks)
             .await
@@ -2829,6 +2928,7 @@ where
         self.pending.track(&released);
         let updates = self.legs.apply(&released);
         let out = self.ledger.apply(LedgerLogs::Released(&released));
+        self.spawn_ledger_requests(out.requests);
         let blocks = bounds(released.iter().map(|release| match release {
             Release::Log(log) | Release::Removed(log) => log.log.block,
             Release::Lapsed(pair) => pair.block,
@@ -2838,9 +2938,10 @@ where
             .await
     }
 
-    /// Queues the facts the ledger handed back as one batch `made` made, after every batch
-    /// before it.
+    /// Runs the requests the ledger handed back and queues its facts as one batch `made` made,
+    /// after every batch before it.
     async fn take_ledger(&mut self, out: LedgerOutput, made: Made) -> Result<(), ChainError> {
+        self.spawn_ledger_requests(out.requests);
         self.emit(made, Vec::new(), out.facts, BTreeMap::new(), None)
             .await
     }
@@ -3615,6 +3716,50 @@ fn gone(round: &Round, checked: &Checked, log: &DecodedLog) -> bool {
             .headers
             .get(&log.block)
             .is_some_and(|header| header.hash != hash)
+}
+
+/// The balances of `holdings` on `ledger` from the first of `providers` that answers, read at
+/// `at` as that provider resolves it.
+async fn read_balances(
+    providers: &[Arc<Provider>],
+    ledger: Wallet,
+    holdings: &[(Wallet, TokenId)],
+    at: BlockTag,
+) -> Result<LedgerAnswer, FetchError> {
+    let (provider, (at, balances)) = on_first(providers, |provider| async move {
+        let at = match at {
+            BlockTag::Number(number) => number,
+            BlockTag::Latest | BlockTag::Finalized => {
+                provider
+                    .block(at)
+                    .await?
+                    .ok_or(FetchError::NoBlock(at))?
+                    .number
+            }
+        };
+        let balances = provider
+            .balance_of_batch(ledger, holdings, BlockTag::Number(at))
+            .await?;
+        Ok((at, balances))
+    })
+    .await?;
+    Ok(LedgerAnswer::Balances {
+        provider,
+        at,
+        balances,
+    })
+}
+
+/// The receipt of `tx` from the first of `providers` that answers; `None` when it does not
+/// know the transaction.
+async fn read_receipt(
+    providers: &[Arc<Provider>],
+    tx: TxHash,
+) -> Result<(ProviderName, Option<Receipt>), FetchError> {
+    on_first(providers, |provider| async move {
+        Ok(provider.receipt(tx).await?)
+    })
+    .await
 }
 
 /// A retraction of the leg `of` after a reorg.

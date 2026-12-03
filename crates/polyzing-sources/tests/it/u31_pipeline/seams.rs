@@ -2,7 +2,7 @@
 //! position facts the ledger makes like legs, holds finality for it, runs its requests and tells
 //! it what the engine recorded.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -11,25 +11,36 @@ use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRe
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, PositionChange, PositionChangeKind};
-use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, EventId, TokenId, TxHash, Wallet};
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, ConditionId, EventId, ProtocolVersion, TokenId, TxHash, Wallet,
+};
 use polyzing_core::money::Shares;
 use polyzing_core::seams::FinalizedPosition;
 use polyzing_core::severity::Scope;
 use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::decode::{ChainEvent, DecodedLog};
 use polyzing_sources::chain::pipeline::{
-    LedgerLogs, LedgerOutput, PositionDraft, PositionFact, WalletLedger,
+    LedgerAnswer, LedgerFailure, LedgerLogs, LedgerOutput, LedgerRequest, LedgerRequestId,
+    PositionDraft, PositionFact, WalletLedger,
 };
+use polyzing_sources::chain::rpc::{BlockTag, TxOutcome};
 use polyzing_sources::chain::sequencer::Release;
 use polyzing_store::seen::SeenFacts;
+use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
+use serde_json::{Value, json};
 
-use super::{Model, Rig, Spec, following, lock, trades, tx_hash, wallet, word};
+use super::{
+    Book, CONDITIONAL_TOKENS, Model, Rig, Spec, following, hex, lock, number, quantity, trades,
+    tx_hash, wallet, word,
+};
 
 /// A finality step as the ledger saw it.
 #[derive(Debug)]
 struct Step {
     /// The step's block.
     through: BlockNumber,
+    /// The facts the engine had alerted on by then.
+    alerted: BTreeSet<FactKey>,
 }
 
 /// What the scripted ledger does and what it was asked: the test changes it while the chain task
@@ -44,6 +55,10 @@ struct Script {
     market: Option<MarketLink>,
     /// What the next polls hand back, one each.
     polls: VecDeque<LedgerOutput>,
+    /// Every answer, in order.
+    answers: Vec<(LedgerRequestId, Result<LedgerAnswer, LedgerFailure>)>,
+    /// What the next answers hand back, one each.
+    on_answer: VecDeque<LedgerOutput>,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -52,13 +67,15 @@ type Shared = Arc<Mutex<Script>>;
 /// receiver's position, at the next revision of its key in this run.
 struct Scripted {
     script: Shared,
+    book: Arc<Mutex<Book>>,
     revisions: BTreeMap<FactKey, u16>,
 }
 
 impl Scripted {
-    fn new(script: &Shared) -> Box<Self> {
+    fn new(script: &Shared, rig: &Rig) -> Box<Self> {
         Box::new(Self {
             script: Arc::clone(script),
+            book: Arc::clone(&rig.book),
             revisions: BTreeMap::new(),
         })
     }
@@ -115,7 +132,11 @@ impl WalletLedger for Scripted {
     fn stalled(&mut self, _wallet: Wallet) {}
 
     fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition> {
-        lock(&self.script).steps.push(Step { through });
+        let book = lock(&self.book);
+        lock(&self.script).steps.push(Step {
+            through,
+            alerted: book.alerts.keys().cloned().collect(),
+        });
         Vec::new()
     }
 
@@ -141,6 +162,16 @@ impl WalletLedger for Scripted {
         lock(&self.script).polls.pop_front().unwrap_or_default()
     }
 
+    fn answered(
+        &mut self,
+        id: LedgerRequestId,
+        answer: Result<LedgerAnswer, LedgerFailure>,
+    ) -> LedgerOutput {
+        let mut script = lock(&self.script);
+        script.answers.push((id, answer));
+        script.on_answer.pop_front().unwrap_or_default()
+    }
+
     fn held_from(&self) -> Option<BlockNumber> {
         lock(&self.script).held_from
     }
@@ -149,7 +180,7 @@ impl WalletLedger for Scripted {
 /// Starts the chain task with a scripted ledger and lets it subscribe and finish its first
 /// backfills, as `Rig::start_live` does.
 async fn start_live(rig: &mut Rig, script: &Shared) {
-    let ledger = Scripted::new(script);
+    let ledger = Scripted::new(script, rig);
     rig.start_with_ledger(None, ledger).await;
     rig.until("the chain task subscribes", 20, Rig::subscribed_logs)
         .await;
@@ -259,6 +290,93 @@ async fn recorded_content(rig: &Rig, key: &FactKey) -> Option<ContentHash> {
         .into_iter()
         .next()
         .map(|fact| fact.state.content_hash)
+}
+
+/// What a poll hands back to ask `request` as `id`.
+fn asking(id: u64, request: LedgerRequest) -> LedgerOutput {
+    LedgerOutput {
+        facts: Vec::new(),
+        requests: vec![(LedgerRequestId(id), request)],
+    }
+}
+
+/// The answers the ledger got so far.
+fn answers(script: &Shared) -> Vec<String> {
+    lock(script)
+        .answers
+        .iter()
+        .map(|answer| format!("{answer:?}"))
+        .collect()
+}
+
+/// `fake` answers every `eth_call` with `values`, as `balanceOfBatch` returns them.
+fn answer_balances(fake: &FakeRpc, values: &'static [u64]) {
+    fake.on("eth_call", move |_| {
+        let length = u64::try_from(values.len()).unwrap();
+        let data: Vec<u8> = [32, length]
+            .into_iter()
+            .chain(values.iter().copied())
+            .flat_map(word)
+            .collect();
+        RpcReply::Result(Value::String(hex(&data)))
+    });
+}
+
+/// `fake` fails every call of `method`.
+fn refuse(fake: &FakeRpc, method: &str) {
+    fake.on(method, |_| RpcReply::Error {
+        code: -32_000,
+        message: "unavailable".to_owned(),
+    });
+}
+
+/// The standby's newest block is the one before the head.
+fn lag_standby(rig: &Rig) {
+    let model = Arc::clone(&rig.model);
+    rig.standby.on("eth_getBlockByNumber", move |params| {
+        let model = lock(&model);
+        let n = match params[0].as_str() {
+            Some("latest") => model.head - 1,
+            Some("finalized") => model.finalized(),
+            _ => number(&params[0]),
+        };
+        RpcReply::Result(model.block_json_on(n, false))
+    });
+}
+
+/// Both fakes answer `eth_getTransactionReceipt` from the model: a mined transaction with its
+/// logs, `null` for one never mined.
+fn answer_receipts(rig: &Rig) {
+    for fake in [&rig.hot, &rig.standby] {
+        let model = Arc::clone(&rig.model);
+        fake.on("eth_getTransactionReceipt", move |params| {
+            let tx = params[0].as_str().unwrap_or_default();
+            RpcReply::Result(receipt_json(&lock(&model), tx))
+        });
+    }
+}
+
+fn receipt_json(model: &Model, tx: &str) -> Value {
+    for (n, mined) in &model.blocks {
+        let hash = model.hash_of(*n);
+        let logs: Vec<Value> = mined
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| tx_hash(spec.tx) == tx)
+            .map(|(index, spec)| model.log_json(*n, index, spec, false, &hash))
+            .collect();
+        if !logs.is_empty() {
+            return json!({
+                "transactionHash": tx,
+                "blockNumber": quantity(*n),
+                "blockHash": hash,
+                "status": "0x1",
+                "logs": logs,
+            });
+        }
+    }
+    Value::Null
 }
 
 #[tokio::test]
@@ -424,4 +542,262 @@ async fn after_a_restart_a_draft_goes_out_at_the_revision_after_the_recorded_one
     assert_eq!(book.revisions.get(&key), Some(&1));
     assert!(book.stale.is_empty(), "{:?}", book.stale);
     assert_eq!(book.alerts.get(&key), Some(&1));
+}
+
+#[tokio::test]
+async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_over_to_the_next() {
+    let mut rig = Rig::new(trades()).await;
+    answer_balances(&rig.hot, &[5, 6]);
+    answer_balances(&rig.standby, &[7, 8]);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let holdings = vec![(wallet(160), token(7)), (wallet(161), token(8))];
+    let balances = |id| {
+        asking(
+            id,
+            LedgerRequest::Balances {
+                ledger: ProtocolVersion::CtfV1,
+                holdings: holdings.clone(),
+                at: BlockTag::Latest,
+            },
+        )
+    };
+    let head = rig.model().head;
+    lock(&script).polls.push_back(balances(1));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    let expected = (
+        LedgerRequestId(1),
+        LedgerAnswer::Balances {
+            provider: provider("hot"),
+            at: BlockNumber::new(head),
+            balances: vec![word(5), word(6)],
+        },
+    );
+    assert!(
+        matches!(&lock(&script).answers[..], [(id, Ok(answer))] if (*id, answer.clone()) == expected),
+        "{:?}",
+        answers(&script)
+    );
+    let calls = rig.hot.calls();
+    let call = calls.iter().find(|call| call.method == "eth_call").unwrap();
+    assert_eq!(call.params[0]["to"], CONDITIONAL_TOKENS);
+    assert_eq!(call.params[1], quantity(head).as_str());
+    assert!(
+        rig.standby
+            .calls()
+            .iter()
+            .all(|call| call.method != "eth_call")
+    );
+
+    refuse(&rig.hot, "eth_call");
+    lag_standby(&rig);
+    let head = rig.model().head;
+    lock(&script).polls.push_back(balances(2));
+    rig.until_quiet("the ledger has its second answer", 5, |_| {
+        lock(&script).answers.len() == 2
+    })
+    .await;
+    let expected = (
+        LedgerRequestId(2),
+        LedgerAnswer::Balances {
+            provider: provider("standby"),
+            at: BlockNumber::new(head - 1),
+            balances: vec![word(7), word(8)],
+        },
+    );
+    assert!(
+        matches!(&lock(&script).answers[1], (id, Ok(answer)) if (*id, answer.clone()) == expected),
+        "{:?}",
+        answers(&script)
+    );
+    let calls = rig.standby.calls();
+    let call = calls.iter().find(|call| call.method == "eth_call").unwrap();
+    assert_eq!(call.params[1], quantity(head - 1).as_str());
+}
+
+#[tokio::test]
+async fn a_receipt_is_read_standby_first_and_decoded_and_an_unknown_one_is_none() {
+    let followed = wallet(162);
+    let mut rig = Rig::new(following(&[followed])).await;
+    answer_receipts(&rig);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let transfer = Spec::transfer(1620, wallet(163), followed, 7, 2_000_000);
+    let n = rig.block(vec![transfer]).await;
+    lock(&script).polls.push_back(LedgerOutput {
+        facts: Vec::new(),
+        requests: vec![
+            (LedgerRequestId(1), LedgerRequest::Receipt { tx: tx(1620) }),
+            (LedgerRequestId(2), LedgerRequest::Receipt { tx: tx(1629) }),
+        ],
+    });
+    rig.until_quiet("the ledger has both answers", 5, |_| {
+        lock(&script).answers.len() == 2
+    })
+    .await;
+    let script = lock(&script);
+    let answer = |wanted: u64| {
+        script
+            .answers
+            .iter()
+            .find(|(id, _)| *id == LedgerRequestId(wanted))
+            .map(|(_, answer)| answer)
+            .unwrap()
+    };
+    let receipt = match answer(1) {
+        Ok(LedgerAnswer::Receipt {
+            provider: from,
+            receipt,
+        }) if *from == provider("standby") => receipt.as_ref(),
+        Ok(LedgerAnswer::Receipt { .. } | LedgerAnswer::Balances { .. }) | Err(_) => None,
+    };
+    assert!(receipt.is_some(), "{:?}", answer(1));
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.tx, tx(1620));
+    assert_eq!(receipt.block, BlockNumber::new(n));
+    assert_eq!(receipt.block_hash.to_string(), rig.model().hash_of(n));
+    assert_eq!(receipt.outcome, TxOutcome::Succeeded);
+    assert!(
+        matches!(&receipt.logs[..], [log] if matches!(&log.event, ChainEvent::Transfer(transfer) if transfer.to == followed)),
+        "{:?}",
+        receipt.logs
+    );
+    assert!(
+        matches!(answer(2), Ok(LedgerAnswer::Receipt { provider: from, receipt: None }) if *from == provider("standby")),
+        "{:?}",
+        answer(2)
+    );
+    assert!(
+        rig.hot
+            .calls()
+            .iter()
+            .all(|call| call.method != "eth_getTransactionReceipt")
+    );
+}
+
+#[tokio::test]
+async fn a_request_every_provider_fails_is_answered_once_with_its_failure() {
+    let mut rig = Rig::new(trades()).await;
+    refuse(&rig.hot, "eth_getTransactionReceipt");
+    refuse(&rig.standby, "eth_getTransactionReceipt");
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    lock(&script)
+        .polls
+        .push_back(asking(1, LedgerRequest::Receipt { tx: tx(1640) }));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    for _ in 0..5 {
+        rig.second().await;
+    }
+    assert!(
+        matches!(
+            &lock(&script).answers[..],
+            [(LedgerRequestId(1), Err(LedgerFailure::Fetch(_)))]
+        ),
+        "{:?}",
+        answers(&script)
+    );
+}
+
+#[tokio::test]
+async fn an_answers_facts_go_out_before_the_step_past_their_block_and_survive_the_pending_cap() {
+    let mut rig = Rig::new(trades()).await;
+    answer_receipts(&rig);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let b = rig.model().head - 1;
+    rig.kill().await;
+    assert!(rig.cursor() < b, "block b is not final yet");
+    // 450 blocks while down: the restarted task never saw block b's head, and the pending cap
+    // passes b while the draft waits for its header.
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        model.hot_hides.insert(b);
+        model.standby_hides_headers = true;
+    }
+    let made = draft(
+        wallet(165),
+        7,
+        1650,
+        b,
+        BlockHash::from_str(&rig.model().hash_of(b)).unwrap(),
+    );
+    let key = made.change.fact_key();
+    {
+        let mut script = lock(&script);
+        script
+            .polls
+            .push_back(asking(1, LedgerRequest::Receipt { tx: tx(1650) }));
+        script
+            .on_answer
+            .push_back(sending(vec![PositionFact::Changed(made)]));
+    }
+    start_live(&mut rig, &script).await;
+    rig.until("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    for _ in 0..5 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.model().head > b + 400,
+        "the cap is past the draft's block"
+    );
+    assert!(rig.cursor() < b);
+    assert_eq!(rig.alerts(&key), 0, "the draft waits for its header");
+    {
+        let mut model = rig.model();
+        model.hot_hides.remove(&b);
+        model.standby_hides_headers = false;
+    }
+    rig.until("finality passes the draft's block", 60, |rig| {
+        rig.cursor() >= b
+    })
+    .await;
+    assert_eq!(rig.alerts(&key), 1);
+    let script = lock(&script);
+    let step = script
+        .steps
+        .iter()
+        .find(|step| step.through.get() >= b)
+        .unwrap();
+    assert!(
+        step.alerted.contains(&key),
+        "the draft went out before the step past its block"
+    );
+}
+
+#[tokio::test]
+async fn going_idle_delivers_no_answers() {
+    let mut rig = Rig::new(trades()).await;
+    rig.standby
+        .on("eth_getTransactionReceipt", |_| RpcReply::Hang);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    lock(&script)
+        .polls
+        .push_back(asking(1, LedgerRequest::Receipt { tx: tx(1660) }));
+    rig.tick().await;
+    super::eventually("the receipt is asked", || {
+        rig.standby
+            .calls()
+            .iter()
+            .any(|call| call.method == "eth_getTransactionReceipt")
+    })
+    .await;
+    rig.set_interest(super::SourceInterest::default());
+    rig.until_quiet("the chain goes idle", 10, |rig| !rig.stats().connected)
+        .await;
+    for _ in 0..30 {
+        rig.second().await;
+    }
+    assert!(lock(&script).answers.is_empty(), "{:?}", answers(&script));
 }
