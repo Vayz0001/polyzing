@@ -730,9 +730,8 @@ where
                         self.retract(leg_key(group, role), reason, now).await?;
                     }
                 }
-                if !provisional.is_empty() {
-                    return Ok(Some(Verdict::Done));
-                }
+                // Held even after a retraction: the leg that replaces it is not in `seen_facts`
+                // yet, and a crash before it is would lose it below `reconciled_through`.
                 if mine
                     .iter()
                     .any(|leg| leg.covered && rows.accepts(group, leg.role))
@@ -741,7 +740,7 @@ where
                     self.waiting.insert(group.key, Waiting { since: now });
                     return Ok(Some(Verdict::Held));
                 }
-                if mine.is_empty() && whole {
+                if provisional.is_empty() && mine.is_empty() && whole {
                     self.count(Count::ApiOnly);
                 }
                 Ok(Some(Verdict::Done))

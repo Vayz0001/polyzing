@@ -51,7 +51,7 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::u31_pipeline::{
-    Model, PATIENCE, Rig, Spec, following, is_logs, matches, trades, wallet,
+    FIRST_BLOCK, Model, PATIENCE, Rig, Spec, following, is_logs, matches, trades, wallet,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -387,6 +387,35 @@ fn receipt_json(
     Value::Null
 }
 
+fn number_of(value: &Value) -> Option<u64> {
+    u64::from_str_radix(value.as_str()?.trim_start_matches("0x"), 16).ok()
+}
+
+/// Block `n`'s header as the model has it, `null` past the head.
+fn header_json(model: &Model, n: u64) -> Value {
+    if n > model.head || n < FIRST_BLOCK {
+        return Value::Null;
+    }
+    let parent = if n > FIRST_BLOCK {
+        model.hash_of(n - 1)
+    } else {
+        format!("0x{:064x}", 0)
+    };
+    json!({
+        "number": quantity(n),
+        "hash": model.hash_of(n),
+        "parentHash": parent,
+        "timestamp": quantity(model.time_of(n)),
+    })
+}
+
+fn header_unavailable() -> RpcReply {
+    RpcReply::Error {
+        code: -32_000,
+        message: "header unavailable".to_owned(),
+    }
+}
+
 fn config(name: &str, role: ProviderRole, fake: &FakeRpc) -> ProviderConfig {
     ProviderConfig::new(
         ProviderName::new(name).unwrap(),
@@ -407,6 +436,9 @@ struct Harness {
     odd: Arc<Mutex<BTreeSet<String>>>,
     /// While set, every provider refuses receipts.
     refuse: Arc<Mutex<bool>>,
+    /// Blocks whose header no provider serves, by number, tag or hash, once `hide_headers` ran.
+    hidden: Arc<Mutex<BTreeSet<u64>>>,
+    hiding: bool,
     late: Arc<Mutex<Vec<LogKey>>>,
     chain: Option<(ChainTask, StopTrigger)>,
     reconciler: Option<(Reconciler, StopTrigger)>,
@@ -455,6 +487,8 @@ impl Harness {
             mined,
             odd,
             refuse,
+            hidden: Arc::new(Mutex::new(BTreeSet::new())),
+            hiding: false,
             late: Arc::new(Mutex::new(Vec::new())),
             chain: None,
             reconciler: None,
@@ -782,6 +816,65 @@ impl Harness {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Makes both fakes serve block headers from the model, leaving out those of `hidden`.
+    fn hide_headers(&mut self) {
+        if self.hiding {
+            return;
+        }
+        self.hiding = true;
+        for fake in [&self.rig.hot, &self.rig.standby] {
+            let (model, hidden) = (Arc::clone(&self.rig.model), Arc::clone(&self.hidden));
+            fake.on("eth_getBlockByNumber", move |params| {
+                let model = lock(&model);
+                let n = match params[0].as_str() {
+                    Some("latest") => Some(model.head),
+                    Some("finalized") => Some(model.finalized()),
+                    _ => number_of(&params[0]),
+                };
+                match n {
+                    Some(n) if lock(&hidden).contains(&n) => header_unavailable(),
+                    Some(n) => RpcReply::Result(header_json(&model, n)),
+                    None => RpcReply::Result(Value::Null),
+                }
+            });
+            let (model, hidden) = (Arc::clone(&self.rig.model), Arc::clone(&self.hidden));
+            fake.on("eth_getBlockByHash", move |params| {
+                let model = lock(&model);
+                let hash = params[0].as_str().unwrap_or_default();
+                let n = hash
+                    .trim_start_matches("0x")
+                    .get(48..)
+                    .and_then(|n| u64::from_str_radix(n, 16).ok());
+                match n {
+                    Some(n) if lock(&hidden).contains(&n) => header_unavailable(),
+                    Some(n) if n <= model.head && model.hash_of(n) == hash => {
+                        RpcReply::Result(header_json(&model, n))
+                    }
+                    Some(_) | None => RpcReply::Result(Value::Null),
+                }
+            });
+        }
+    }
+
+    /// Mines a block holding `logs` that no provider's `eth_getLogs` or subscription shows and
+    /// whose header no provider serves: only its receipt has the logs, and a leg it makes waits
+    /// for the header.
+    async fn missed_unheard(&mut self, logs: Vec<Spec>) -> u64 {
+        self.hide_headers();
+        let n = {
+            let mut model = self.rig.model();
+            lock(&self.hidden).insert(model.head + 1);
+            for spec in &logs {
+                model.omit.insert(spec.tx);
+            }
+            model.mine(logs.clone())
+        };
+        lock(&self.mined).insert(n, logs);
+        self.second().await;
+        self.second().await;
+        n
     }
 
     /// Sends a provisional Data API leg of `row` in `role`, as failover would, at the cursor.
@@ -1155,5 +1248,116 @@ async fn a_row_whose_receipt_fails_holds_reconciled_through_below_it_until_it_is
         "{:?}",
         h.lane.took()
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_holds_reconciled_through_until_its_delayed_leg_is_in_seen_facts() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(4_601, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    let stats = h.stats();
+    assert_eq!((stats.found, stats.receipts), (1, 1), "{stats:?}");
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    assert_eq!(
+        h.lane.order(&fill.leg(), TradeFeed::Full, row.at).1,
+        None,
+        "held below the row while its leg waits: {:?}",
+        h.lane.took()
+    );
+    lock(&h.hidden).clear();
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let (leg, cursor) = h.lane.order(&fill.leg(), TradeFeed::Full, row.at);
+    assert!(
+        leg.is_some() && cursor.is_some() && leg < cursor,
+        "{:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_whose_leg_never_lands_holds_reconciled_through_for_found_wait_only() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(4_651, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(4).await;
+    assert_eq!(
+        h.lane.order(&fill.leg(), TradeFeed::Full, row.at).1,
+        None,
+        "{:?}",
+        h.lane.took()
+    );
+    // Two minutes more, past FOUND_WAIT since the receipt was found.
+    h.turns(8).await;
+    assert!(
+        h.lane
+            .order(&fill.leg(), TradeFeed::Full, row.at)
+            .1
+            .is_some(),
+        "moved on after FOUND_WAIT: {:?}",
+        h.lane.took()
+    );
+    assert_eq!(h.lane.alerts(&fill.leg()), 0, "the leg never landed");
+    let stats = h.stats();
+    assert_eq!((stats.found, stats.receipts), (1, 1), "{stats:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_found_row_with_a_provisional_leg_in_the_other_role_holds_until_the_chain_leg_lands() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    // The followed wallet is the maker on chain; failover inferred a taker.
+    let fill = Spec::fill(4_701, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.rig.model().head + 1;
+    let row = row_of(&fill, n, 1_000_000);
+    let taker = h.seed_provisional(&row, Role::Taker).await;
+    assert_eq!(taker, leg_in(&fill, Role::Taker));
+    assert_eq!(h.missed_unheard(vec![fill.clone()]).await, n);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert_eq!(h.lane.retractions(&taker), [RetractReason::RoleMismatch]);
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    assert_eq!(
+        h.lane.order(&fill.leg(), TradeFeed::Full, row.at).1,
+        None,
+        "a crash now must not lose the maker leg: {:?}",
+        h.lane.took()
+    );
+    lock(&h.hidden).clear();
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let (leg, cursor) = h.lane.order(&fill.leg(), TradeFeed::Full, row.at);
+    assert!(
+        leg.is_some() && cursor.is_some() && leg < cursor,
+        "{:?}",
+        h.lane.took()
+    );
+    assert_eq!(h.lane.retractions(&taker), [RetractReason::RoleMismatch]);
     h.stop().await;
 }
