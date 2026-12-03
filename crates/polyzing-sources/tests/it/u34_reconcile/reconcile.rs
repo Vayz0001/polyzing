@@ -449,8 +449,9 @@ async fn a_followed_wallets_maker_fill_the_chain_missed_is_found_within_one_turn
         Took::Leg { key, source: SourceRef::Chain { .. }, finality: Finality::Final, delayed: true }
             if *key == fill.leg()
     )));
-    // reconciled_through passes the row only after its leg, once the leg is in seen_facts.
-    h.turn().await;
+    // reconciled_through passes the row only after its leg, once the leg is in seen_facts and
+    // the reads are a publication lag past the row.
+    h.turns(3).await;
     let (leg, cursor) = h.lane.order(&fill.leg(), TradeFeed::Full, row.at);
     assert!(
         leg.is_some() && cursor.is_some() && leg < cursor,
@@ -1141,6 +1142,62 @@ async fn a_row_the_api_publishes_late_within_the_publication_lag_is_still_compar
     h.feeds.add(TradeFeed::Taker, row);
     h.turns(2).await;
     assert_eq!(h.api_legs(), [ghost.leg()], "{:?}", h.stats());
+    h.stop().await;
+}
+
+impl Harness {
+    /// Stamps the blocks mined from here on `seconds` ahead of the clock and mines until the
+    /// cursor's time passes the clock, so only the publication lag keeps reconciled_through
+    /// behind the reads.
+    async fn blocks_ahead(&mut self, seconds: u64) {
+        self.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+            .await;
+        {
+            let mut model = self.rig.model();
+            let head = model.head;
+            let now = u64::try_from(self.now().as_millis() / 1_000).unwrap();
+            model.shift = Some((head + 1, now - Model::time(head) + seconds));
+        }
+        let now = self.now();
+        self.until("the cursor's time passes the clock", 30, |h| {
+            h.cursor_time().is_some_and(|time| time > now)
+        })
+        .await;
+    }
+
+    /// Block `n`'s time, its shift included.
+    fn time_of(&self, n: u64) -> UtcMillis {
+        UtcMillis::from_millis(i64::try_from(self.rig.model().time_of(n)).unwrap() * 1_000)
+    }
+}
+
+#[tokio::test]
+async fn a_chain_legs_row_the_api_publishes_45_s_late_is_still_compared_not_counted_chain_only() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    h.blocks_ahead(60).await;
+    h.turn().await;
+    let fill = Spec::fill(5_801, wallet(0x0c), None, 7, 1_000_000);
+    let n = h.block(vec![fill.clone()], true).await;
+    let mut row = row_of(&fill, n, 1_000_000);
+    row.at = h.time_of(n);
+    // Reads go on while the API has not published the row yet.
+    while h.now() < row.at.saturating_add(Duration::from_secs(45)) {
+        h.block(Vec::new(), true).await;
+    }
+    h.feeds.add(TradeFeed::Taker, row);
+    let published = h.now();
+    while h.now() < published.saturating_add(Duration::from_secs(180)) {
+        h.block(Vec::new(), true).await;
+    }
+    let stats = h.stats();
+    assert_eq!(
+        (stats.confirmed, stats.chain_only),
+        (1, 0),
+        "{stats:?} took {:?}",
+        h.lane.took()
+    );
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
     h.stop().await;
 }
 

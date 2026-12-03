@@ -31,11 +31,11 @@
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
 //!   restart counts none.
-//! - **`reconciled_through`** of each feed advances to `min(read - 30 s, block_time(cursor) -
+//! - **`reconciled_through`** of each feed advances to `min(read - 60 s, block_time(cursor) -
 //!   2 s)`, held below every row still owed an answer, and goes out as a `FactsItem::Cursor`
-//!   after the facts it covers. The 30 s publication lag lets a row the API publishes late be
+//!   after the facts it covers. The 60 s publication lag lets a row the API publishes late be
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
-//!   again. A feed never reconciled starts 30 s before the reconciler first started.
+//!   again. A feed never reconciled starts 60 s before the reconciler first started.
 
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
@@ -74,8 +74,10 @@ use crate::data_api::feeds::{
 pub const BELOW_CURSOR: Duration = Duration::from_secs(2);
 
 /// How long after its block the API may publish a row: `reconciled_through` stays this far
-/// behind the read, so the next walk still reads a row published late.
-pub const PUBLICATION_LAG: Duration = Duration::from_secs(30);
+/// behind the read, so the next walk still reads a row published late. The Data API publishes
+/// rows up to about a minute after their block; one later still is not compared, and its chain
+/// leg counts as chain only.
+pub const PUBLICATION_LAG: Duration = Duration::from_secs(60);
 
 /// How long a chain leg may go without its row before it counts as chain only (A §3.8).
 pub const CHAIN_ONLY_AFTER: Duration = Duration::from_secs(120);
