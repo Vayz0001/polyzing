@@ -1011,6 +1011,30 @@ async fn a_lapsed_fill_the_sweep_redelivers_leaves_its_released_transfer_known()
 }
 
 #[tokio::test]
+async fn a_lapsed_fill_redelivered_without_its_transfer_leaves_the_position_finality_stalled() {
+    let (mut harness, followed) = resumed(4).await;
+    let sold = harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    let fill = harness.fill(SEED + 10, 1, followed, Side::Sell, token(1), shares(1));
+    harness.apply_released(&[held(HeldPair {
+        block: BlockNumber::new(SEED + 10),
+        wallet: followed,
+        token: token(1),
+    })]);
+    harness.late(&[fill]);
+    harness.answering = false;
+    harness.finalize(SEED + 10);
+    assert_eq!(
+        harness.stored(followed, token(1)),
+        Some((shares(4), unknown(UnknownReason::FinalityStalled)))
+    );
+    drop(sold);
+}
+
+#[tokio::test]
 async fn a_lapsed_log_the_sweep_redelivers_keeps_the_exact_known_balance() {
     let (mut harness, followed) = resumed(4).await;
     let sold = harness.mine(

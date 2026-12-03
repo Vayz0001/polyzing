@@ -604,10 +604,21 @@ impl Harness {
         recorded: &[RecordedPosition],
         through: u64,
     ) -> Vec<FinalizedPosition> {
-        let out = self.tracker.recorded(recorded, BlockNumber::new(through));
+        // The bound is capped by the ledger's hold before the recorded changes are judged, and
+        // again after, as the pipeline caps it.
+        let capped = |harness: &Self, through: u64| {
+            let held = harness.tracker.held_from().map(|held| held.get() - 1);
+            held.map_or(through, |held| held.min(through))
+        };
+        let bound = capped(self, through);
+        let recorded: Vec<RecordedPosition> = recorded
+            .iter()
+            .filter(|position| position.block.get() <= bound)
+            .cloned()
+            .collect();
+        let out = self.tracker.recorded(&recorded, BlockNumber::new(bound));
         self.take(out);
-        let held = self.tracker.held_from().map(|held| held.get() - 1);
-        let through = held.map_or(through, |held| held.min(through));
+        let through = capped(self, bound);
         let rows = self.tracker.finalize(BlockNumber::new(through));
         self.rows.commit(&rows);
         self.through = self.through.max(through);
