@@ -47,7 +47,6 @@
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
 //!   again. A feed never reconciled starts 60 s before the reconciler first started.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -190,11 +189,9 @@ where
         started,
         marks: None,
         judged: HashMap::new(),
-        waiting: HashMap::new(),
-        unbuilt: HashMap::new(),
+        held: HashMap::new(),
         scanned: None,
         unmatched: HashMap::new(),
-        asking: HashMap::new(),
         receipt_bound: None,
     };
     Reconciler {
@@ -227,26 +224,51 @@ impl Marks {
     }
 }
 
-/// A row a receipt found on chain, whose legs the chain task sends.
+/// A row held below `reconciled_through`, kept so a walk that does not read it, one that
+/// rejects it say, still holds it.
 #[derive(Debug)]
-struct Waiting {
+struct Held {
+    why: Why,
+    /// When it was first held for this reason.
     since: UtcMillis,
+    /// Its rows' time.
+    at: UtcMillis,
     /// Whether the taker feed carried it.
     taker: bool,
-    /// The times it holds each feed's `reconciled_through` below, kept so a walk that does not
-    /// read its rows still holds them.
-    holds: Vec<(TradeFeed, UtcMillis)>,
+    /// Whether the full feed carried it.
+    full: bool,
 }
 
-/// A row not on chain whose Data API leg waits for a walk to build it.
+impl Held {
+    fn of(why: Why, group: &RowGroup, since: UtcMillis) -> Self {
+        Self {
+            why,
+            since,
+            at: group_at(group),
+            taker: !group.taker.is_empty(),
+            full: !group.full.is_empty(),
+        }
+    }
+
+    /// The times it holds each feed's `reconciled_through` below: the taker feed's always, as
+    /// [`held`] does.
+    fn holds(&self) -> impl Iterator<Item = (TradeFeed, UtcMillis)> {
+        let full = self.full.then_some((TradeFeed::Full, self.at));
+        std::iter::once((TradeFeed::Taker, self.at)).chain(full)
+    }
+}
+
+/// Why a row is held.
 #[derive(Debug)]
-struct Deferred {
-    since: UtcMillis,
-    /// Whether the taker feed carried it.
-    taker: bool,
-    /// The times it holds each feed's `reconciled_through` below, kept so a walk that does not
-    /// read its rows, one that rejects them say, still holds them.
-    holds: Vec<(TradeFeed, UtcMillis)>,
+enum Why {
+    /// Its receipt has not answered: one failed, or was past a read's limit. Its rows, to ask it
+    /// again from while the walk is skipped.
+    Receipt(RowGroup),
+    /// A receipt found it on chain; the legs the chain task sends are not in `seen_facts` yet.
+    Found,
+    /// Not on chain; its Data API leg waits for a walk to build it: the builder refused it until
+    /// its rows tell it, or its receipt answered while the walk was skipped.
+    Deferred,
 }
 
 /// A chain leg below the cursor no row has shown yet.
@@ -336,17 +358,12 @@ struct State<S> {
     marks: Option<Marks>,
     /// Keys judged, by row time, until `reconciled_through` passes them.
     judged: HashMap<RowKey, UtcMillis>,
-    waiting: HashMap<RowKey, Waiting>,
-    /// Rows not on chain whose Data API leg the builder refused until their rows tell it, or
-    /// whose receipt answered while the walk was skipped.
-    unbuilt: HashMap<RowKey, Deferred>,
+    /// The rows held below `reconciled_through`, and why. One a walk does not read stays until
+    /// it is settled, no rule wants it any more, or its wait ends.
+    held: HashMap<RowKey, Held>,
     /// The highest block whose chain legs were noted.
     scanned: Option<BlockNumber>,
     unmatched: HashMap<FactKey, Unmatched>,
-    /// The rows held only for their receipts: one failed, or was past the read's limit. One a
-    /// walk does not read, one it rejects say, stays here until a walk reads it again or it is
-    /// older than a walk reaches.
-    asking: HashMap<RowKey, RowGroup>,
     /// The cursor of the last judgement when it held rows, every one waiting on its receipt, and
     /// no receipt answered.
     receipt_bound: Option<ChainBlock>,
@@ -525,8 +542,12 @@ where
         now: UtcMillis,
     ) -> Result<(), EngineStopped> {
         let mut groups: Vec<RowGroup> = self
-            .asking
+            .held
             .values()
+            .filter_map(|held| match &held.why {
+                Why::Receipt(group) => Some(group),
+                Why::Found | Why::Deferred => None,
+            })
             .filter(|group| takers || followed.contains(&group.key.wallet))
             .cloned()
             .collect();
@@ -745,7 +766,6 @@ where
             }
         };
         let mut holds: Vec<(TradeFeed, UtcMillis)> = Vec::new();
-        let asked_before = std::mem::take(&mut self.asking);
         // Whether the next turn walks even at this cursor: a receipt answered, or a row is held
         // for something other than its receipt.
         let mut walk_again = false;
@@ -765,7 +785,7 @@ where
                 }
                 Verdict::Build => unfound.push(group.clone()),
                 Verdict::Ask if asks.len() < RECEIPTS_PER_READ => asks.push(group),
-                Verdict::Ask => self.ask_later(group, &mut holds),
+                Verdict::Ask => self.ask_later(group, now, &mut holds),
                 Verdict::Held => {
                     walk_again = true;
                     holds.extend(held(group));
@@ -788,7 +808,7 @@ where
                     walk_again = true;
                     holds.extend(held(group));
                 }
-                Some(Verdict::Ask) | None => self.ask_later(group, &mut holds),
+                Some(Verdict::Ask) | None => self.ask_later(group, now, &mut holds),
             }
         }
         let unbuilt = self.emit_unfound(&unfound, cursor, now).await?;
@@ -818,68 +838,60 @@ where
         }
         // A held row these rows lack, from a walk that rejected it say, still holds
         // reconciled_through: past it, no walk would read the row again. One no rule wants any
-        // more, its wallet unfollowed say, lets go at once.
+        // more, its wallet unfollowed say, lets go at once. Every row these rows have was held
+        // again or settled above.
         let judged_now: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
-        let lacked = |key: &RowKey| !judged_now.contains(key);
-        for (key, group) in asked_before {
-            if lacked(&key)
-                && rows.wants(key.wallet, !group.taker.is_empty())
-                && now.saturating_duration_since(group_at(&group)) < MAX_WALK_BACK
-            {
-                self.ask_later(&group, &mut holds);
-            }
-        }
-        self.waiting.retain(|key, waiting| {
-            !lacked(key)
-                || (rows.wants(key.wallet, waiting.taker)
-                    && now.saturating_duration_since(waiting.since) < FOUND_WAIT)
+        self.held.retain(|key, held| {
+            judged_now.contains(key)
+                || (rows.wants(key.wallet, held.taker)
+                    && match held.why {
+                        Why::Receipt(_) => now.saturating_duration_since(held.at) < MAX_WALK_BACK,
+                        Why::Found => now.saturating_duration_since(held.since) < FOUND_WAIT,
+                        Why::Deferred => true,
+                    })
         });
-        self.unbuilt
-            .retain(|key, deferred| !lacked(key) || rows.wants(key.wallet, deferred.taker));
-        let kept = self
-            .waiting
-            .iter()
-            .map(|(key, waiting)| (key, &waiting.holds))
-            .chain(
-                self.unbuilt
-                    .iter()
-                    .map(|(key, deferred)| (key, &deferred.holds)),
-            );
-        for (key, kept_holds) in kept {
-            if lacked(key) {
-                holds.extend(kept_holds.iter().copied());
-                walk_again = true;
+        for (key, held) in &self.held {
+            if !judged_now.contains(key) {
+                holds.extend(held.holds());
+                walk_again |= !matches!(held.why, Why::Receipt(_));
             }
         }
-        self.receipt_bound = (!walk_again && !self.asking.is_empty()).then_some(cursor);
+        let asking = self
+            .held
+            .values()
+            .any(|held| matches!(held.why, Why::Receipt(_)));
+        self.receipt_bound = (!walk_again && asking).then_some(cursor);
         Ok(Some(holds))
     }
 
     /// Holds `group`, whose Data API leg waits, until a walk builds it.
     fn defer(&mut self, group: &RowGroup, now: UtcMillis, holds: &mut Vec<(TradeFeed, UtcMillis)>) {
-        let feeds = held(group);
-        let taker = !group.taker.is_empty();
-        holds.extend(feeds.iter().copied());
-        match self.unbuilt.entry(group.key) {
-            Entry::Occupied(mut deferred) => {
-                let deferred = deferred.get_mut();
-                deferred.taker = taker;
-                deferred.holds = feeds;
-            }
-            Entry::Vacant(vacant) => {
-                vacant.insert(Deferred {
-                    since: now,
-                    taker,
-                    holds: feeds,
-                });
-            }
-        }
+        holds.extend(held(group));
+        let since = match self.held.get(&group.key) {
+            Some(held) if matches!(held.why, Why::Deferred) => held.since,
+            _ => now,
+        };
+        self.held
+            .insert(group.key, Held::of(Why::Deferred, group, since));
     }
 
     /// Holds `group` until its receipt answers.
-    fn ask_later(&mut self, group: &RowGroup, holds: &mut Vec<(TradeFeed, UtcMillis)>) {
+    fn ask_later(
+        &mut self,
+        group: &RowGroup,
+        now: UtcMillis,
+        holds: &mut Vec<(TradeFeed, UtcMillis)>,
+    ) {
         holds.extend(held(group));
-        self.asking.insert(group.key, group.clone());
+        self.held
+            .insert(group.key, Held::of(Why::Receipt(group.clone()), group, now));
+    }
+
+    /// The hold of `key` while it waits for the legs a receipt found.
+    fn found(&self, key: &RowKey) -> Option<&Held> {
+        self.held
+            .get(key)
+            .filter(|held| matches!(held.why, Why::Found))
     }
 
     /// Compares one group with the chain legs `seen_facts` holds of its key.
@@ -908,7 +920,7 @@ where
             .into_iter()
             .any(|role| rows.accepts(group, role) && chain(role))
         {
-            if self.waiting.remove(&group.key).is_none() {
+            if self.found(&group.key).is_none() {
                 self.count(Count::Confirmed);
             }
             return Ok(Verdict::Done);
@@ -916,14 +928,17 @@ where
         if retracted {
             return Ok(Verdict::Done);
         }
-        if let Some(waiting) = self.waiting.get(&group.key) {
-            if now.saturating_duration_since(waiting.since) < FOUND_WAIT {
+        if let Some(found) = self.found(&group.key) {
+            if now.saturating_duration_since(found.since) < FOUND_WAIT {
                 return Ok(Verdict::Held);
             }
-            self.waiting.remove(&group.key);
             return Ok(Verdict::Done);
         }
-        if self.unbuilt.contains_key(&group.key) {
+        if self
+            .held
+            .get(&group.key)
+            .is_some_and(|held| matches!(held.why, Why::Deferred))
+        {
             return Ok(Verdict::Build);
         }
         let at = group_at(group);
@@ -1006,14 +1021,8 @@ where
                     .any(|leg| leg.covered && rows.accepts(group, leg.role))
                 {
                     self.count(Count::Found);
-                    self.waiting.insert(
-                        group.key,
-                        Waiting {
-                            since: now,
-                            taker: !group.taker.is_empty(),
-                            holds: held(group),
-                        },
-                    );
+                    self.held
+                        .insert(group.key, Held::of(Why::Found, group, now));
                     return Ok(Some(Verdict::Held));
                 }
                 if provisional.is_empty() && mine.is_empty() && whole {
@@ -1136,8 +1145,7 @@ where
     }
 
     fn settled(&mut self, group: &RowGroup) {
-        self.unbuilt.remove(&group.key);
-        self.waiting.remove(&group.key);
+        self.held.remove(&group.key);
         self.judged.insert(group.key, group_at(group));
         self.unmatched
             .retain(|_, unmatched| unmatched.row != group.key);
@@ -1149,10 +1157,10 @@ where
     fn settle_chain_only(&mut self, marks: Marks, now: UtcMillis) {
         self.unmatched
             .retain(|_, unmatched| now.saturating_duration_since(unmatched.noted) < MAX_WALK_BACK);
-        self.waiting
-            .retain(|_, waiting| now.saturating_duration_since(waiting.since) < MAX_WALK_BACK);
-        self.unbuilt
-            .retain(|_, deferred| now.saturating_duration_since(deferred.since) < MAX_WALK_BACK);
+        self.held.retain(|_, held| {
+            matches!(held.why, Why::Receipt(_))
+                || now.saturating_duration_since(held.since) < MAX_WALK_BACK
+        });
         let due: Vec<FactKey> = self
             .unmatched
             .iter()
