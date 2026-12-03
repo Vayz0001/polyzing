@@ -11,16 +11,22 @@
 //!   no store field. A followed wallet's leg whose stored shares differ from its rows' also
 //!   counts `reconcile_mismatch_total` and keeps the chain's values; S1 legs store no shares.
 //! - **API only.** The chain task reads the receipt, standby first, from a provider final
-//!   through the cursor; one in a block above the cursor is no evidence yet and is asked again. Found: it sends the covered legs as delayed final legs, their role
-//!   from the logs, and `reconciled_through` stays below the row until they are in
-//!   `seen_facts`, at most [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's
-//!   builder, counted `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and
-//!   count nothing. At most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
-//!   A row not found whose leg the builder cannot make until its rows tell its role or every
-//!   fill holds `reconciled_through` below it, without asking its receipt again.
+//!   through the cursor; one in a block above the cursor is no evidence yet and is asked again.
+//!   Found: it sends the covered legs as delayed final legs, their role from the logs, and
+//!   `reconciled_through` stays below the row until they are in `seen_facts`, at most
+//!   [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's builder, counted
+//!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
+//!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
+//! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
+//!   walk can still tell a full-feed row's role. A row not found whose leg the builder cannot make
+//!   until its rows tell its role or every fill stays held without asking its receipt again; one
+//!   whose role no taker walk can tell any more, the taker feed reconciled past it, is settled
+//!   without a leg and counted `reconcile_role_unknown_total`. A restart forgets the rows held
+//!   this way, so it asks and counts `reconcile_api_only_total` for them again.
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
-//!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found retracts nothing (positive evidence only).
+//!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
+//!   retracts nothing (positive evidence only).
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
@@ -139,6 +145,9 @@ pub struct ReconcileStats {
     pub role_mismatches: u64,
     /// Provisional legs retracted as `NotOnChain`.
     pub not_on_chain: u64,
+    /// Rows not on chain whose role no walk can tell any more, settled without a leg
+    /// (`reconcile_role_unknown_total`).
+    pub role_unknown: u64,
 }
 
 /// The running reconciler.
@@ -246,6 +255,15 @@ enum Verdict {
     Held,
 }
 
+/// Why a row not on chain made no leg yet.
+#[derive(Clone, Copy)]
+enum Unbuilt {
+    /// The feeds cannot tell its role.
+    RoleUnknown,
+    /// It waits for every fill, or for a chain cursor to reference.
+    Waiting,
+}
+
 /// Which counter to bump.
 #[derive(Clone, Copy)]
 enum Count {
@@ -258,6 +276,7 @@ enum Count {
     ApiOnly,
     ChainOnly,
     InGap,
+    RoleUnknown,
     Retracted(RetractReason),
 }
 
@@ -317,6 +336,7 @@ where
             Count::ApiOnly => (&mut counts.api_only, "reconcile_api_only_total"),
             Count::ChainOnly => (&mut counts.chain_only, "reconcile_chain_only_total"),
             Count::InGap => (&mut counts.in_gap, "reconcile_in_gap_total"),
+            Count::RoleUnknown => (&mut counts.role_unknown, "reconcile_role_unknown_total"),
             Count::Retracted(reason) => {
                 let field = if reason == RetractReason::RoleMismatch {
                     &mut counts.role_mismatches
@@ -390,7 +410,7 @@ where
             takers,
             followed,
         };
-        let Some(holds) = self.judge(&rows, &gaps, cursor, now).await? else {
+        let Some(holds) = self.judge(&rows, &gaps, cursor, marks, now).await? else {
             self.count(Count::FailedRead);
             return Ok(());
         };
@@ -608,6 +628,7 @@ where
         rows: &Rows,
         gaps: &[(UtcMillis, UtcMillis)],
         cursor: ChainBlock,
+        marks: Marks,
         now: UtcMillis,
     ) -> Result<Option<Vec<(TradeFeed, UtcMillis)>>, EngineStopped> {
         let keys: Vec<FactKey> = rows
@@ -657,14 +678,23 @@ where
         }
         let unbuilt = self.emit_unfound(&unfound, cursor, now).await?;
         for group in &unfound {
-            if unbuilt.contains(&group.key) {
-                self.unbuilt.entry(group.key).or_insert(now);
-                // The taker feed too: only a taker walk over their time tells a full-feed
-                // row's role.
-                let at = group_at(group);
-                holds.extend([(TradeFeed::Taker, at), (TradeFeed::Full, at)]);
-            } else {
-                self.settled(group);
+            let why = unbuilt
+                .iter()
+                .find(|(key, _)| *key == group.key)
+                .map(|(_, why)| *why);
+            match why {
+                // No later walk of the taker feed reads back to its time: the role stays
+                // unknown, and holding it would hold reconciled_through until the walk cap.
+                Some(Unbuilt::RoleUnknown) if marks.taker >= group_at(group) => {
+                    warn!("an API-only row's role can no longer be told; it makes no leg");
+                    self.count(Count::RoleUnknown);
+                    self.settled(group);
+                }
+                Some(_) => {
+                    self.unbuilt.entry(group.key).or_insert(now);
+                    holds.extend(held(group));
+                }
+                None => self.settled(group),
             }
         }
         Ok(Some(holds))
@@ -805,14 +835,14 @@ where
         }
     }
 
-    /// Sends the Data API legs of rows no receipt was found for. Returns the rows whose leg waits
-    /// for rows that tell it: its role, or every fill.
+    /// Sends the Data API legs of rows no receipt was found for. Returns the rows whose leg waits,
+    /// and why.
     async fn emit_unfound(
         &mut self,
         groups: &[RowGroup],
         cursor: ChainBlock,
         now: UtcMillis,
-    ) -> Result<Vec<RowKey>, EngineStopped> {
+    ) -> Result<Vec<(RowKey, Unbuilt)>, EngineStopped> {
         if groups.is_empty() {
             return Ok(Vec::new());
         }
@@ -820,13 +850,19 @@ where
             Ok(built) => built,
             Err(error) => {
                 warn!(%error, "API-only rows make no legs yet; they wait");
-                return Ok(groups.iter().map(|group| group.key).collect());
+                return Ok(groups
+                    .iter()
+                    .map(|group| (group.key, Unbuilt::Waiting))
+                    .collect());
             }
         };
         let mut unbuilt = Vec::new();
         for refused in &built.refused {
             match refused.reason {
-                LegError::RoleUnknown | LegError::Incomplete => unbuilt.push(refused.key),
+                LegError::RoleUnknown => unbuilt.push((refused.key, Unbuilt::RoleUnknown)),
+                // Never comes here: a walk with a failed page fails the whole read before any
+                // row is judged.
+                LegError::Incomplete => unbuilt.push((refused.key, Unbuilt::Waiting)),
                 LegError::Fill(_) | LegError::Overflow => {
                     warn!(reason = ?refused.reason, "an API-only row makes no leg");
                 }
@@ -954,13 +990,12 @@ fn group_at(group: &RowGroup) -> UtcMillis {
         .unwrap_or(UtcMillis::from_millis(0))
 }
 
-/// The feeds whose `reconciled_through` must stay below `group`'s rows.
+/// The feeds whose `reconciled_through` must stay below `group`'s rows: the taker feed always,
+/// since only a taker walk over a full-feed row's time can later tell its role.
 fn held(group: &RowGroup) -> Vec<(TradeFeed, UtcMillis)> {
     let at = group_at(group);
     let mut feeds = Vec::with_capacity(2);
-    if !group.taker.is_empty() {
-        feeds.push((TradeFeed::Taker, at));
-    }
+    feeds.push((TradeFeed::Taker, at));
     if !group.full.is_empty() {
         feeds.push((TradeFeed::Full, at));
     }

@@ -1631,3 +1631,112 @@ async fn a_receipt_above_the_chain_cursor_retracts_nothing_until_the_cursor_pass
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_followed_full_only_row_whose_receipt_fails_for_a_while_still_goes_out_as_a_maker() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    let ghost = Spec::fill(5_401, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(4).await;
+    assert!(h.stats().receipts >= 2, "{:?}", h.stats());
+    *lock(&h.refuse) = false;
+    h.turns(3).await;
+    assert_eq!(h.api_legs(), [ghost.leg()], "{:?}", h.stats());
+    let (leg, cursor) = h.lane.order(&ghost.leg(), TradeFeed::Full, row.at);
+    assert!(
+        leg.is_some() && cursor.is_some() && leg < cursor,
+        "{:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn followed_full_only_rows_past_the_receipts_one_read_asks_still_go_out_as_makers() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // Eligible only a minute after they were published, so the publication lag no longer keeps
+    // the taker feed below them.
+    h.rig.model().fail_sweeps = true;
+    let n = h.block(Vec::new(), true).await;
+    for _ in 0..30 {
+        h.block(Vec::new(), true).await;
+    }
+    h.rig.model().fail_sweeps = false;
+    let count = u64::try_from(reconcile::RECEIPTS_PER_READ).unwrap() + 2;
+    let ghosts: Vec<Spec> = (0..count)
+        .map(|i| Spec::fill(5_500 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    for ghost in &ghosts {
+        h.feeds.add(TradeFeed::Full, row_of(ghost, n, 1_000_000));
+    }
+    h.cursor_past(block_time(n)).await;
+    h.turns(3).await;
+    let mut sent = h.api_legs();
+    sent.sort();
+    let mut wanted: Vec<FactKey> = ghosts.iter().map(Spec::leg).collect();
+    wanted.sort();
+    assert_eq!(sent, wanted, "{:?}", h.stats());
+    assert_eq!(h.stats().receipts, count, "each asked once");
+    assert!(
+        h.lane
+            .order(&ghosts[0].leg(), TradeFeed::Full, block_time(n))
+            .1
+            .is_some(),
+        "{:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_whose_role_the_taker_mark_has_passed_is_settled_and_counted_not_held() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.stop_reconciler().await;
+    let ghost = Spec::fill(5_601, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    // A crash between the two cursors left the taker feed reconciled past the row and the full
+    // feed below it: no taker walk can show the row absent any more.
+    for (feed, through) in [
+        (TradeFeed::Taker, row.at),
+        (TradeFeed::Full, row.at.saturating_sub(SECOND)),
+    ] {
+        h.lane
+            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+                feed,
+                through,
+            }))
+            .await
+            .unwrap();
+    }
+    h.start_reconciler();
+    h.turns(3).await;
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    let stats = h.stats();
+    assert_eq!(
+        (stats.role_unknown, stats.api_only, stats.receipts),
+        (1, 1, 1),
+        "{stats:?}"
+    );
+    assert!(
+        h.lane
+            .order(&ghost.leg(), TradeFeed::Full, row.at)
+            .1
+            .is_some(),
+        "settled, not held: {:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
