@@ -146,6 +146,8 @@ struct Harness {
     odd: Arc<Mutex<BTreeSet<String>>>,
     /// While set, every provider refuses receipts.
     refuse: Arc<Mutex<bool>>,
+    /// Transactions whose receipts every provider refuses.
+    refused: Arc<Mutex<BTreeSet<String>>>,
     /// Blocks whose header no provider serves, by number, tag or hash, once `hide_headers` ran.
     hidden: Arc<Mutex<BTreeSet<u64>>>,
     hiding: bool,
@@ -165,21 +167,23 @@ impl Harness {
         let mined: Mined = Arc::new(Mutex::new(BTreeMap::new()));
         let odd = Arc::new(Mutex::new(BTreeSet::new()));
         let refuse = Arc::new(Mutex::new(false));
+        let refused = Arc::new(Mutex::new(BTreeSet::new()));
         for fake in [&rig.hot, &rig.standby] {
-            let (model, mined, odd, refuse) = (
+            let (model, mined, odd, refuse, refused) = (
                 Arc::clone(&rig.model),
                 Arc::clone(&mined),
                 Arc::clone(&odd),
                 Arc::clone(&refuse),
+                Arc::clone(&refused),
             );
             fake.on("eth_getTransactionReceipt", move |params| {
-                if *lock(&refuse) {
+                let tx = params[0].as_str().unwrap_or_default();
+                if *lock(&refuse) || lock(&refused).contains(tx) {
                     return RpcReply::Error {
                         code: -32_000,
                         message: "receipts unavailable".to_owned(),
                     };
                 }
-                let tx = params[0].as_str().unwrap_or_default();
                 RpcReply::Result(receipt_json(&lock(&model), &lock(&mined), &lock(&odd), tx))
             });
         }
@@ -193,6 +197,7 @@ impl Harness {
             mined,
             odd,
             refuse,
+            refused,
             hidden: Arc::new(Mutex::new(BTreeSet::new())),
             hiding: false,
             late: Arc::new(Mutex::new(Vec::new())),
@@ -1294,6 +1299,53 @@ async fn while_the_cursor_stands_and_every_held_row_waits_on_its_receipt_no_page
     assert!(h.feeds.pages() > pages, "{:?}", h.stats());
     assert_eq!(h.lane.alerts(&fill.leg()), 1);
     assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    h.stop().await;
+}
+
+impl Harness {
+    /// Stalls finality and lets two turns pass, so the cursor stands from here on. Returns it.
+    async fn stall(&mut self) -> UtcMillis {
+        self.rig.model().fail_sweeps = true;
+        self.turns(2).await;
+        self.cursor_time().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // U: not on chain, and the taker walk cannot tell its role, so its leg waits.
+    *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+    // A: missed by the chain; its receipt keeps failing.
+    let pending = Spec::fill(6_302, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(pending.tx));
+    let n = h.missed(vec![pending.clone()]).await;
+    h.feeds.add(TradeFeed::Full, row_of(&pending, n, 1_000_000));
+    let ghost = Spec::fill(6_301, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    let stalled = h.stall().await;
+    let receipts = h.stats().receipts;
+    let pages = h.feeds.pages();
+    for turn in 1..=3 {
+        h.turn().await;
+        assert!(
+            h.feeds.pages() >= pages + 2 * turn,
+            "turn {turn}: U waits on no receipt, so the walk goes on: {:?}",
+            h.stats()
+        );
+    }
+    assert_eq!(
+        h.stats().receipts,
+        receipts + 3,
+        "only A's receipt is asked again: {:?}",
+        h.stats()
+    );
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
     h.stop().await;
 }
 
