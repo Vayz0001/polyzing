@@ -240,7 +240,12 @@ impl Lookups {
 
     /// The alerts on `key`, as the batch has left them so far.
     pub(crate) fn alerts(&self, key: &FactKey) -> Vec<AlertMatch> {
-        self.alerts.get(key).cloned().unwrap_or_default()
+        self.alerts_of(key).to_vec()
+    }
+
+    /// [`Self::alerts`], borrowed, for a caller that only reads them.
+    pub(crate) fn alerts_of(&self, key: &FactKey) -> &[AlertMatch] {
+        self.alerts.get(key).map_or(&[], Vec::as_slice)
     }
 
     /// Records a new alert of the batch, or the state a correction left an alert in; its

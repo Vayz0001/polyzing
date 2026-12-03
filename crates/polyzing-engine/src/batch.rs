@@ -999,8 +999,8 @@ impl<'a> Planner<'a> {
             return HashSet::new();
         };
         self.lookups
-            .alerts(&other)
-            .into_iter()
+            .alerts_of(&other)
+            .iter()
             .filter(|alert| alert.tenant == tenant && alert.finality == Finality::Provisional)
             .map(|alert| alert.rule)
             .collect()
