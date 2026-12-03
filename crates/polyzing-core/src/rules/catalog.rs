@@ -28,9 +28,9 @@ use crate::ids::{
     BlockHash, BlockNumber, ConditionId, DestinationId, EventId, ProtocolVersion, RuleId,
     RuleVersion, SourceId, TenantId, TokenId, TxHash, Wallet,
 };
-use crate::money::{Bps, Price, Shares, Side, Usdc};
+use crate::money::{Price, Shares, Side, Usdc};
 use crate::rules::ast::GroupBy;
-use crate::rules::eval::change_bps;
+use crate::rules::eval::change_pct;
 use crate::severity::{Scope, Severity};
 use crate::time::format_rfc3339;
 
@@ -928,15 +928,11 @@ pub fn facts(envelope: &Envelope) -> Result<Map<String, Value>, FactsError> {
                 "cost_usd",
                 change.cost_after.map(|cost| cost.to_string()),
             );
-            // The percentage where-eval compares; one past what a percentage fact can write is
-            // Unknown, as from a zero size.
-            let pct = change_bps(
+            let pct = change_pct(
                 change.size_before.as_micros(),
                 change.size_after.as_micros(),
-            )
-            .and_then(|bps| i32::try_from(bps).ok())
-            .map(|bps| Bps::from_bps(bps).to_string());
-            put(&mut facts, "change_pct", pct);
+            );
+            put(&mut facts, "change_pct", pct.map(|pct| pct.to_string()));
             // No source tracks first-seen wallets yet: Unknown.
             put(&mut facts, "wallet_is_new", Value::Null);
             market_facts(&mut facts, &change.market, None, true)?;

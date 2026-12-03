@@ -12,6 +12,7 @@ use crate::clock::UtcMillis;
 use crate::event::envelope::{Envelope, SourceRef};
 use crate::event::kinds::{EventKind, MarketLink, MarketRef, Tag, side_name};
 use crate::ids::{ConditionId, TokenId, Wallet};
+use crate::money::Bps;
 use crate::rules::catalog::{FieldId, FieldType, stage_name};
 use crate::rules::compile::{
     CompiledRule, CompiledSeverity, EnumTest, FieldTest, IdTest, IdValue, NumberTest, Predicate,
@@ -273,12 +274,12 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
         }),
         FieldId::PositionChangePct => position
             .and_then(|change| {
-                change_bps(
+                change_pct(
                     change.size_before.as_micros(),
                     change.size_after.as_micros(),
                 )
             })
-            .map(FieldValue::Number),
+            .map(|pct| FieldValue::Number(i64::from(pct.as_bps()))),
         FieldId::FillNotionalUsd => position
             .and_then(|change| change.fill)
             .map(|fill| FieldValue::Number(fill.amounts.notional.as_micros())),
@@ -291,9 +292,17 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
         FieldId::FillSide => position
             .and_then(|change| change.fill)
             .and_then(|fill| named(field, side_name(fill.side))),
-        FieldId::PositionCostUsd => position
-            .and_then(|change| change.cost_after)
-            .map(|cost| FieldValue::Number(cost.as_micros())),
+        FieldId::PositionCostUsd => position.and_then(|change| {
+            let after = change.cost_after?.as_micros();
+            Some(
+                change
+                    .cost_before
+                    .map_or(FieldValue::Number(after), |before| FieldValue::Crossing {
+                        before: before.as_micros(),
+                        after,
+                    }),
+            )
+        }),
         // No source reports these yet; the facts carry them as null too. The two flags are the
         // only boolean fields, so no boolean value exists yet and `is_true` and `is_false` are
         // always Unknown.
@@ -334,10 +343,18 @@ fn value<'a>(field: &FieldId, event: &'a Envelope) -> Option<FieldValue<'a>> {
     }
 }
 
-/// The signed change from `before` to `after` in basis points of `before` (`position.change_pct`),
-/// rounded half to even. `None` from a zero baseline, which has no percentage, and for a change
-/// past the `i64` range.
-pub(crate) fn change_bps(before: i64, after: i64) -> Option<i64> {
+/// `position.change_pct`, as facts write it and where-eval compares it: the signed change from
+/// `before` to `after` in basis points of `before`, rounded half to even. `None` from a zero
+/// baseline, which has no percentage, and past what a percentage holds.
+pub(crate) fn change_pct(before: i64, after: i64) -> Option<Bps> {
+    change_bps(before, after)
+        .and_then(|bps| i32::try_from(bps).ok())
+        .map(Bps::from_bps)
+}
+
+/// The signed change from `before` to `after` in basis points of `before`, rounded half to
+/// even; `None` from a zero baseline and past the `i64` range.
+fn change_bps(before: i64, after: i64) -> Option<i64> {
     if before == 0 {
         return None;
     }

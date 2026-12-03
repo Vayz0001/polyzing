@@ -177,3 +177,54 @@ fn a_change_without_a_fill_or_from_zero_has_no_fill_cost_or_percentage() {
     assert_eq!(facts(&huge).unwrap()["change_pct"], Value::Null);
     assert_eq!(holds("position.change_pct", "gt", "0", &huge), Tri::Unknown);
 }
+
+#[test]
+fn a_percentage_past_what_a_fact_writes_is_unknown_in_facts_and_where_eval_alike() {
+    // 0.01 to 2,200 shares and 1 to 1,000,000 shares: past what a percentage fact holds.
+    for (before, after) in [(10_000, 2_200_000_000), (1_000_000, 1_000_000_000_000)] {
+        let grown = changed(before, after, None, None);
+        assert_eq!(
+            facts(&grown).unwrap()["change_pct"],
+            Value::Null,
+            "{before} to {after}"
+        );
+        assert_eq!(
+            holds("position.change_pct", "gt", "0", &grown),
+            Tri::Unknown,
+            "{before} to {after}"
+        );
+    }
+    // 1 to 214,748 shares is the largest whole-share growth a fact still writes: both agree.
+    let largest = changed(1_000_000, 214_748_000_000, None, None);
+    assert_eq!(
+        facts(&largest).unwrap()["change_pct"],
+        Value::from("21474700.00")
+    );
+    assert_eq!(
+        holds("position.change_pct", "eq", "21474700", &largest),
+        Tri::True
+    );
+}
+
+#[test]
+fn the_cost_crosses_above_and_below_from_its_cost_before() {
+    let grew = changed(2_000_000, 6_000_000, None, Some((1_000_000, 3_000_000)));
+    assert_eq!(
+        holds("position.cost_usd", "crosses_above", "2", &grew),
+        Tri::True
+    );
+    assert_eq!(
+        holds("position.cost_usd", "crosses_below", "2", &grew),
+        Tri::False
+    );
+    let shrank = changed(9_000_000, 6_000_000, None, Some((4_500_000, 3_000_000)));
+    assert_eq!(
+        holds("position.cost_usd", "crosses_below", "4", &shrank),
+        Tri::True
+    );
+    assert_eq!(
+        holds("position.cost_usd", "crosses_above", "4", &shrank),
+        Tri::False
+    );
+    assert_eq!(holds("position.cost_usd", "eq", "3", &shrank), Tri::True);
+}
