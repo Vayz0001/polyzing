@@ -197,6 +197,7 @@ where
         scanned: None,
         unmatched: HashMap::new(),
         receipt_bound: None,
+        judgements: 0,
     };
     Reconciler {
         stats,
@@ -241,8 +242,10 @@ struct Held {
     taker: bool,
     /// Whether the full feed carried it.
     full: bool,
-    /// When its receipt was last asked, if it was.
-    asked: Option<UtcMillis>,
+    /// The judgement it was first held for this reason in.
+    queued: u64,
+    /// The judgement its receipt was last asked in, if it was.
+    asked: Option<u64>,
     /// Whether its receipt found a covered taker leg a rule wanted: a taker's fill S1 still wants
     /// even before the taker feed shows it.
     taker_leg: bool,
@@ -260,10 +263,11 @@ impl Held {
             }
     }
 
-    fn of(why: Why, group: &RowGroup, since: UtcMillis) -> Self {
+    fn of(why: Why, group: &RowGroup, since: UtcMillis, queued: u64) -> Self {
         Self {
             why,
             since,
+            queued,
             at: group_at(group),
             taker: !group.taker.is_empty(),
             full: !group.full.is_empty(),
@@ -391,6 +395,8 @@ struct State<S> {
     /// The cursor of the last judgement when it held rows, every one waiting on its receipt, and
     /// no receipt answered.
     receipt_bound: Option<ChainBlock>,
+    /// Judgements so far. It orders the receipt queue, since the wall clock can step back.
+    judgements: u64,
 }
 
 impl<S> State<S>
@@ -775,6 +781,7 @@ where
         now: UtcMillis,
         pass: Pass,
     ) -> Result<Option<Vec<(TradeFeed, UtcMillis)>>, EngineStopped> {
+        self.judgements = self.judgements.saturating_add(1);
         let keys: Vec<FactKey> = rows
             .groups
             .iter()
@@ -818,15 +825,16 @@ where
             }
         }
         // A read asks at most RECEIPTS_PER_READ receipts, first asks and retries in one queue: a
-        // row waits from when its receipt was last asked, or else from when it first needed one,
-        // and one not asked yet goes first at the same time. So neither receipts that keep
-        // failing nor rows read later take every read's turn from the rest.
+        // row waits from the judgement its receipt was last asked in, or else the one it first
+        // needed one in, and one not asked yet goes first at the same judgement. So neither
+        // receipts that keep failing nor rows read later take every read's turn from the rest.
+        let judgement = self.judgements;
         wanting.sort_by_key(|group| {
             self.held
                 .get(&group.key)
-                .map_or((now, false), |held| match held.asked {
+                .map_or((judgement, false), |held| match held.asked {
                     Some(asked) => (asked, true),
-                    None => (held.since, false),
+                    None => (held.queued, false),
                 })
         });
         let later = wanting.split_off(wanting.len().min(RECEIPTS_PER_READ));
@@ -856,7 +864,7 @@ where
                 Some(Verdict::Ask) | None => {
                     holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
                     if let Some(held) = self.held.get_mut(&group.key) {
-                        held.asked = Some(now);
+                        held.asked = Some(judgement);
                     }
                 }
             }
@@ -927,7 +935,7 @@ where
     /// reads it in the other does not let the first pass it. Its wait counts from when it was
     /// first held for this reason.
     fn hold(&mut self, why: Why, group: &RowGroup, now: UtcMillis) -> Vec<(TradeFeed, UtcMillis)> {
-        let mut held = Held::of(why, group, now);
+        let mut held = Held::of(why, group, now, self.judgements);
         if let Some(before) = self.held.get(&group.key) {
             held.taker |= before.taker;
             held.full |= before.full;
@@ -935,6 +943,7 @@ where
             held.taker_leg |= before.taker_leg;
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
+                held.queued = before.queued;
             }
         }
         let holds = held.holds().collect();

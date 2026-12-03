@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::clock::{Clock, Interval, Sleep, UtcMillis};
 use polyzing_core::event::envelope::{Finality, SourceRef};
 use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{RetractReason, Role};
@@ -34,6 +34,7 @@ use polyzing_sources::data_api::feeds::{
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, ReconcileStats, Reconciler};
 use polyzing_sources::data_api::types::TradeRow;
 use polyzing_store::chain::{ChainStore, Gap, GapReason};
+use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -47,6 +48,28 @@ use crate::u31_pipeline::{
 
 const SECOND: Duration = Duration::from_secs(1);
 const TURN: Duration = Duration::from_secs(15);
+
+/// The reconciler's clock: the rig's, read `back` behind once the host clock steps back. Its
+/// waits end on the rig's time, as a tick that fired before the step would.
+#[derive(Clone, Debug)]
+struct Stepped {
+    clock: ManualClock,
+    back: Arc<Mutex<Duration>>,
+}
+
+impl Clock for Stepped {
+    fn now(&self) -> UtcMillis {
+        self.clock.now().saturating_sub(*lock(&self.back))
+    }
+
+    fn sleep_until(&self, deadline: UtcMillis) -> Sleep {
+        self.clock.sleep_until(deadline)
+    }
+
+    fn interval(&self, period: Duration) -> Interval {
+        Interval::new(Arc::new(self.clone()), period)
+    }
+}
 
 fn tx_hash(tx: u64) -> String {
     format!("0x{tx:064x}")
@@ -159,6 +182,8 @@ struct Harness {
     next_turn: Option<UtcMillis>,
     /// Log notifications sent to the current chain task.
     sent: u64,
+    /// How far the reconciler's clock reads behind the rig's.
+    back: Arc<Mutex<Duration>>,
 }
 
 impl Harness {
@@ -207,11 +232,8 @@ impl Harness {
             reconciler: None,
             next_turn: None,
             sent: 0,
+            back: Arc::new(Mutex::new(Duration::ZERO)),
         }
-    }
-
-    fn shared(&self) -> Arc<dyn Clock> {
-        Arc::new(self.rig.clock.clone())
     }
 
     fn now(&self) -> UtcMillis {
@@ -231,7 +253,10 @@ impl Harness {
         let chain = &self.chain.as_ref().unwrap().0;
         let reconciler = reconcile::spawn(
             ReconcileDeps {
-                clock: self.shared(),
+                clock: Arc::new(Stepped {
+                    clock: self.rig.clock.clone(),
+                    back: Arc::clone(&self.back),
+                }),
                 feeds: Arc::clone(&self.feeds) as Arc<dyn TradePages>,
                 limit: PageLimit::MAX,
                 store: Arc::clone(&self.rig.store),
@@ -2273,6 +2298,43 @@ async fn a_row_whose_receipt_failed_is_asked_again_ahead_of_rows_read_after_it()
     assert!(
         unasked > 0,
         "asked again only after every row read after it: {:?}",
+        h.stats()
+    );
+    h.turns(2).await;
+    assert_eq!(h.lane.alerts(&older.leg()), 1, "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_whose_receipt_failed_is_asked_again_ahead_of_rows_read_after_the_clock_steps_back() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let older = Spec::fill(7_901, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(older.tx));
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&older, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    h.until("its receipt is asked", 30, |h| h.receipts_of(older.tx) > 0)
+        .await;
+    // Its receipt would answer now. Before the next walk the host clock steps back past the time
+    // it was asked, and a read's worth of rows the API publishes late come in.
+    lock(&h.refused).clear();
+    *lock(&h.back) = TURN.saturating_add(SECOND);
+    let asked = h.receipts_of(older.tx);
+    let later: Vec<Spec> = (0..20)
+        .map(|i| Spec::fill(7_911 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    for spec in &later {
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    let reads = h.stats().reads;
+    h.until("a walk", 30, |h| h.stats().reads > reads).await;
+    assert!(
+        h.receipts_of(older.tx) > asked,
+        "the walk gave every receipt to rows read after it: {:?}",
         h.stats()
     );
     h.turns(2).await;
