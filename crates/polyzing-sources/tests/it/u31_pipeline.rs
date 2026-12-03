@@ -1360,6 +1360,15 @@ impl Rig {
         self.clock.advance(2 * SECOND * count);
     }
 
+    /// As [`Rig::tick`], once the fakes sent the current head again: while the chain stands
+    /// still, a socket that hears no head for 30 seconds closes, and what is sent to its
+    /// subscriptions until another carries them is lost.
+    pub(crate) async fn tick_alive(&mut self) {
+        let head = self.model().head;
+        self.announce_head(head);
+        self.tick().await;
+    }
+
     /// Advances one virtual second and waits only until the chain task has checked at it.
     pub(crate) async fn tick(&mut self) {
         self.clock.advance(SECOND);
@@ -2726,26 +2735,16 @@ async fn stale_reorg(rig: &mut Rig, fill: &Spec, n: u64, moves: bool) {
         model.reorg(n, &dropped);
     }
     let removal = rig.model().log_json(n, 0, fill, true, &old);
-    // The fills subscription may move to the standby while the hot provider hangs.
-    let carries = |fake: &FakeRpc| {
-        fake.subscriptions()
-            .iter()
-            .any(|params| is_logs(params) && matches(&params[1], fill))
-    };
-    eventually("a provider carries the fills subscription", || {
-        carries(&rig.hot) || carries(&rig.standby)
-    })
+    let read = rig.stats().logs_read;
+    // The fills subscription may move to the standby while the hot provider hangs, and a socket
+    // that hears no head closes now and then.
+    rig.notify_until(
+        "the removal is read",
+        |params| is_logs(params) && matches(&params[1], fill),
+        &removal,
+        |stats| stats.logs_read > read,
+    )
     .await;
-    let sent = [&rig.hot, &rig.standby]
-        .iter()
-        .map(|fake| {
-            fake.notify(
-                |params| is_logs(params) && matches(&params[1], fill),
-                removal.clone(),
-            )
-        })
-        .sum::<usize>();
-    assert_eq!(sent, 1);
     eventually("the removal retracts the leg", || {
         rig.retractions(&fill.leg()) == 1
     })

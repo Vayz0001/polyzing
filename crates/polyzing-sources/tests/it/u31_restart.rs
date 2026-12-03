@@ -1319,8 +1319,11 @@ async fn a_late_round_with_its_check_out(
         model.fail_sweeps = true;
     }
     rig.start_live().await;
+    // The fakes keep sending the head, so no socket closes while the round's check is out: what
+    // is sent to its subscriptions meanwhile would be lost, and time passing until another
+    // carries them lets the hung check time out on both providers.
     for _ in 0..30 {
-        rig.tick().await;
+        rig.tick_alive().await;
     }
     let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
     rig.model().fail_sweeps = false;
@@ -1331,7 +1334,7 @@ async fn a_late_round_with_its_check_out(
         if asked(rig) {
             break;
         }
-        rig.tick().await;
+        rig.tick_alive().await;
     }
     assert!(asked(rig), "the round's check of block {gated} is out");
     // The sweeps after this round fail until the test lets them run.
@@ -1370,8 +1373,7 @@ async fn a_removal_while_a_rounds_checks_are_out_keeps_its_late_logs_out_and_fin
     rig.model().reorg(b, &[]);
     let read = rig.stats().logs_read;
     let removal = rig.model().log_json(b, 0, &transfer, true, &old_b);
-    // The restart's subscriptions may not all be in place yet, and the provider carrying them,
-    // without heads, closes its socket now and then.
+    // The restart's subscriptions may not all be in place yet.
     rig.notify_until(
         "the removal is read",
         |params| is_logs(params) && matches(&params[1], &transfer),
