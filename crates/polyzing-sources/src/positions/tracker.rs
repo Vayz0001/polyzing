@@ -11,7 +11,11 @@
 //! is the same at any block from `from - 1` on. A point read that fails (a provider keeps about
 //! 95 blocks of state) falls back to a balance at the provider's head `R` less the transfers
 //! logged in `[n, R]`, without a hold, settled once every log through `R` has arrived (the bound
-//! of [`WalletLedger::recorded`] or a finality step). A re-baseline, the only way back from
+//! of [`WalletLedger::recorded`] or a finality step). Until then a step that passes one of its
+//! changes, or any step for a seed that nothing else would read again, stores it as
+//! `Unknown(baseline_failed)`: a restart re-baselines it instead of losing what the step passed.
+//! A step through `T` writes rows applied through `T`, every log through `T` having arrived; a
+//! balance read at a later block waits for the step that reaches it. A re-baseline, the only way back from
 //! `Unknown`, reads the same way and keeps only the transfers after `R`. A read given up after
 //! bounded retries leaves the position `Unknown(baseline_failed)`; the next audit tries again.
 //!
@@ -254,6 +258,11 @@ struct Pair {
     changes: Vec<Change>,
     /// A row is owed.
     dirty: bool,
+    /// The store has a row of it, which a restart resumes from or re-reads.
+    stored: bool,
+    /// A row stands for it as `Unknown(baseline_failed)` while its first balance is read at the
+    /// head.
+    parked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +413,8 @@ impl Pair {
             base: Base::Point { at, request: None },
             changes: Vec::new(),
             dirty: false,
+            stored: false,
+            parked: false,
         }
     }
 
@@ -421,6 +432,8 @@ impl Pair {
             base: Base::Ready,
             changes: Vec::new(),
             dirty: false,
+            stored: true,
+            parked: false,
         }
     }
 
@@ -466,6 +479,28 @@ impl Pair {
         self.state = PositionState::Known;
         self.base = Base::Ready;
         self.dirty = true;
+        self.parked = false;
+    }
+
+    /// Whether a step through `through` stores it as `Unknown(baseline_failed)` while its first
+    /// balance is read at the head: the step passes one of its changes, which a restart would not
+    /// replay, or nothing would make a restart read it again.
+    fn parks(&self, through: BlockNumber) -> bool {
+        let first_seen = matches!(
+            self.base,
+            Base::Latest {
+                mode: Mode::FirstSeen,
+                ..
+            } | Base::Resolving {
+                mode: Mode::FirstSeen,
+                ..
+            }
+        );
+        let passed = self
+            .changes
+            .first()
+            .is_some_and(|change| change.block <= through);
+        first_seen && !self.parked && (passed || (!self.stored && self.changes.is_empty()))
     }
 
     /// Places `part` of `log` in the change of its transaction, which a reorg may have moved.
@@ -503,7 +538,14 @@ impl Pair {
             .sort_by_key(|change| (change.block, change.first_index()));
     }
 
-    fn row(&self, wallet: Wallet, token: TokenId) -> Option<FinalizedPosition> {
+    /// Its row in a step through `through`, in `state`.
+    fn row(
+        &self,
+        wallet: Wallet,
+        token: TokenId,
+        through: BlockNumber,
+        state: PositionState,
+    ) -> Option<FinalizedPosition> {
         Some(FinalizedPosition {
             wallet,
             token,
@@ -511,8 +553,8 @@ impl Pair {
             size: Shares::from_micros(self.size)?,
             cost_basis: Usdc::from_micros(self.cost.unwrap_or(0))?,
             baseline_block: self.baseline_block,
-            applied_through: self.applied_through,
-            state: self.state,
+            applied_through: through,
+            state,
         })
     }
 }
@@ -1879,9 +1921,21 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 }
             }
             let writable = pair.ready() || matches!(pair.state, PositionState::Unknown(_));
-            if pair.dirty && writable && book.phase == Phase::Live {
-                rows.extend(pair.row(wallet, token));
+            let live = book.phase == Phase::Live;
+            // Every log through `through` has arrived, so a row written by this step holds
+            // through it; one read at a later block waits for the step that reaches its block.
+            if pair.dirty && writable && live && pair.applied_through <= through {
+                if pair.ready() {
+                    pair.applied_through = through;
+                }
+                rows.extend(pair.row(wallet, token, through, pair.state));
                 pair.dirty = false;
+                pair.stored = true;
+            } else if live && pair.parks(through) {
+                let parked = PositionState::Unknown(UnknownReason::BaselineFailed);
+                rows.extend(pair.row(wallet, token, through, parked));
+                pair.parked = true;
+                pair.stored = true;
             }
             if !pair.ready() || pair.dirty || !pair.changes.is_empty() {
                 self.active.insert((wallet, token));
@@ -1890,16 +1944,24 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         rows
     }
 
-    /// Forgets what finality passed.
+    /// Forgets what finality passed and no change still waiting needs.
     fn prune(&mut self, through: BlockNumber) {
         for book in self.wallets.values_mut() {
-            book.fills.retain(|_, fills| {
-                fills.retain(|fill| fill.block > through);
+            let waiting: BTreeSet<(TxHash, TokenId)> = book
+                .pairs
+                .iter()
+                .flat_map(|(token, pair)| pair.changes.iter().map(|change| (change.tx, *token)))
+                .collect();
+            book.fills.retain(|(tx, token), fills| {
+                let needed = waiting.contains(&(*tx, *token));
+                fills.retain(|fill| needed || fill.block > through);
                 !fills.is_empty()
             });
-            book.receipts.retain(|_, receipt| match receipt {
+            book.receipts.retain(|tx, receipt| match receipt {
                 Receipt::Asked { .. } => true,
-                Receipt::Read { block, .. } => *block > through,
+                Receipt::Read { block, .. } => {
+                    *block > through || waiting.iter().any(|(waits, _)| waits == tx)
+                }
             });
         }
         self.seen.retain(|_, block| *block > through);

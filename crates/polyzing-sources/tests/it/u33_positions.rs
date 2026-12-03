@@ -9,6 +9,7 @@ use polyzing_sources::chain::provider::ProviderRole;
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState};
 use polyzing_sources::positions::tracker::{CHAIN_DOWN_AFTER, chain_down};
 
+mod durable;
 mod facts;
 mod harness;
 mod ledger;

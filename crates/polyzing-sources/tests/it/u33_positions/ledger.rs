@@ -1032,15 +1032,9 @@ async fn a_present_but_wrong_size_flips_after_two_audits_and_returns_to_known_af
         "one mismatch is not enough"
     );
     let (mut harness, followed) = audited(0, wrong, 2).await;
-    let stored = harness.stored(followed, token(1));
-    // The re-baseline reads the chain, which holds 4: Known again at once, or after the next step.
-    if stored.map(|(_, state)| state) != Some(KNOWN) {
-        assert_eq!(
-            stored,
-            Some((shares(4), unknown(UnknownReason::AuditMismatch)))
-        );
-        harness.finalize(harness.through + 1);
-    }
+    // The re-baseline reads the chain, which holds 4, at its head: the step that reaches that
+    // block writes it.
+    harness.finalize(harness.chain.head.max(harness.through + 1));
     assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
     let flipped = harness.rows.get(followed, token(1)).unwrap();
     assert!(
