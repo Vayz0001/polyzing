@@ -21,11 +21,12 @@ use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::decode::{ChainEvent, DecodedLog};
 use polyzing_sources::chain::pipeline::{
     LedgerAnswer, LedgerFailure, LedgerLogs, LedgerOutput, LedgerRequest, LedgerRequestId,
-    PositionDraft, PositionFact, WalletLedger,
+    PositionDraft, PositionFact, RecordedPosition, WalletLedger,
 };
 use polyzing_sources::chain::rpc::{BlockTag, TxOutcome};
 use polyzing_sources::chain::sequencer::Release;
-use polyzing_store::seen::SeenFacts;
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 
@@ -41,6 +42,8 @@ struct Step {
     through: BlockNumber,
     /// The facts the engine had alerted on by then.
     alerted: BTreeSet<FactKey>,
+    /// The facts the engine had retracted by then.
+    retracted: Vec<FactKey>,
 }
 
 /// What the scripted ledger does and what it was asked: the test changes it while the chain task
@@ -59,6 +62,10 @@ struct Script {
     answers: Vec<(LedgerRequestId, Result<LedgerAnswer, LedgerFailure>)>,
     /// What the next answers hand back, one each.
     on_answer: VecDeque<LedgerOutput>,
+    /// Every `recorded` call: its keys and its bound.
+    recorded: Vec<(Vec<FactKey>, BlockNumber)>,
+    /// Whether `recorded` retracts the keys it gets.
+    retract_recorded: bool,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -136,6 +143,7 @@ impl WalletLedger for Scripted {
         lock(&self.script).steps.push(Step {
             through,
             alerted: book.alerts.keys().cloned().collect(),
+            retracted: book.retracted.clone(),
         });
         Vec::new()
     }
@@ -170,6 +178,31 @@ impl WalletLedger for Scripted {
         let mut script = lock(&self.script);
         script.answers.push((id, answer));
         script.on_answer.pop_front().unwrap_or_default()
+    }
+
+    fn recorded(&mut self, recorded: &[RecordedPosition], through: BlockNumber) -> LedgerOutput {
+        let mut script = lock(&self.script);
+        script.recorded.push((
+            recorded
+                .iter()
+                .map(|position| position.key.clone())
+                .collect(),
+            through,
+        ));
+        if !script.retract_recorded {
+            return LedgerOutput::default();
+        }
+        LedgerOutput {
+            facts: recorded
+                .iter()
+                .map(|position| PositionFact::Retracted {
+                    key: position.key.clone(),
+                    block: position.block,
+                    provider: provider("hot"),
+                })
+                .collect(),
+            requests: Vec::new(),
+        }
     }
 
     fn held_from(&self) -> Option<BlockNumber> {
@@ -377,6 +410,38 @@ fn receipt_json(model: &Model, tx: &str) -> Value {
         }
     }
     Value::Null
+}
+
+/// Writes what the real engine records of a position change: its block with no hash, as the
+/// engine keeps it (dedup.rs), retracted after if `retracted`.
+async fn record_position(rig: &Rig, key: &FactKey, n: u64, retracted: bool) {
+    let at = rig.clock.now();
+    let state = SeenState {
+        revision: 0,
+        content_hash: ContentHash::of_json(&json!({ "key": key.as_str() })),
+        block: Some(SeenBlock {
+            number: BlockNumber::new(n),
+            hash: None,
+        }),
+    };
+    let mut changes = vec![SeenChange::First(state)];
+    if retracted {
+        changes.push(SeenChange::Retract);
+    }
+    for change in changes {
+        let write = SeenFactWrite {
+            fact_key: key.clone(),
+            at,
+            change,
+        };
+        rig.store
+            .commit_batch(Batch {
+                items: vec![BatchItem::SeenFact(write)],
+                lane: BatchLane::Facts,
+            })
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -800,4 +865,123 @@ async fn going_idle_delivers_no_answers() {
         rig.second().await;
     }
     assert!(lock(&script).answers.is_empty(), "{:?}", answers(&script));
+}
+
+#[tokio::test]
+async fn a_recorded_position_reaches_the_ledger_once_with_a_bound_at_or_above_its_block() {
+    let followed = wallet(170);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let fill = Spec::fill(1702, followed, Some(wallet(171)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    // 20 blocks pass while down, so the first sweep after the restart reaches past the block
+    // the ledger holds and past the recorded changes' block: its bound is below them.
+    let held = rig.model().head + 6;
+    let b = held + 3;
+    rig.down((0..20).map(|_| Vec::new()).collect());
+    let kept = position_key(followed, 7, 1700);
+    let retracted = position_key(followed, 7, 1701);
+    record_position(&rig, &kept, b, false).await;
+    record_position(&rig, &retracted, b, true).await;
+    lock(&script).held_from = Some(BlockNumber::new(held));
+    start_live(&mut rig, &script).await;
+    rig.until("finality reaches the held block", 30, |rig| {
+        rig.cursor() + 1 >= held
+    })
+    .await;
+    let early = lock(&script).recorded.clone();
+    assert!(
+        early.iter().any(|(_, bound)| bound.get() + 1 == held),
+        "a sweep stepped to the held block: {early:?}"
+    );
+    assert!(
+        early.iter().all(|(keys, _)| keys.is_empty()),
+        "nothing above the bound, and never a leg or a retracted key: {early:?}"
+    );
+    lock(&script).held_from = None;
+    rig.until("finality passes the recorded block", 30, |rig| {
+        rig.cursor() >= b
+    })
+    .await;
+    let recorded = lock(&script).recorded.clone();
+    let with_kept: Vec<u64> = recorded
+        .iter()
+        .filter(|(keys, _)| keys.contains(&kept))
+        .map(|(_, bound)| bound.get())
+        .collect();
+    assert!(
+        matches!(&with_kept[..], [bound] if *bound >= b),
+        "{recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|(keys, _)| keys.iter().all(|key| *key == kept)),
+        "never a retracted or a leg key: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retraction_of_a_recorded_position_goes_out_before_the_step() {
+    let followed = wallet(172);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let script = Shared::default();
+    lock(&script).retract_recorded = true;
+    start_live(&mut rig, &script).await;
+    let b = rig.model().head + 1;
+    let gone = position_key(followed, 7, 1720);
+    record_position(&rig, &gone, b, false).await;
+    assert_eq!(rig.block(Vec::new()).await, b);
+    rig.until("finality passes the block", 30, |rig| rig.cursor() >= b)
+        .await;
+    assert_eq!(rig.retractions(&gone), 1);
+    let script = lock(&script);
+    let step = script
+        .steps
+        .iter()
+        .find(|step| step.through.get() >= b)
+        .unwrap();
+    assert!(step.retracted.contains(&gone), "retracted before the step");
+}
+
+#[tokio::test]
+async fn a_pending_position_is_confirmed_final_at_the_step_but_not_after_its_retraction() {
+    let followed = wallet(174);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let confirmed = Spec::transfer(1740, wallet(175), followed, 7, 2_000_000);
+    let withdrawn = Spec::transfer(1741, wallet(175), followed, 8, 2_000_000);
+    let n = rig.block(vec![confirmed, withdrawn]).await;
+    rig.block(Vec::new()).await;
+    let kept = position_key(followed, 7, 1740);
+    let gone = position_key(followed, 8, 1741);
+    assert_eq!(rig.alerts(&kept), 1);
+    assert_eq!(rig.alerts(&gone), 1);
+    assert!(rig.cursor() < n);
+    assert!(!rig.book().finals.contains(&kept), "pending");
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Retracted {
+            key: gone.clone(),
+            block: BlockNumber::new(n),
+            provider: provider("hot"),
+        }]));
+    rig.until("finality passes the block", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.retractions(&gone), 1);
+    let book = rig.book();
+    assert!(book.finals.contains(&kept), "confirmed final at the step");
+    assert!(!book.finals.contains(&gone), "not after its retraction");
+    assert_eq!(
+        book.alerts.get(&gone),
+        Some(&1),
+        "a confirmation never brings it back"
+    );
 }

@@ -753,6 +753,8 @@ struct Round {
     reinclude: Vec<(Subscription, DecodedLog)>,
     /// The first block whose logs were dropped as removed during the first phase.
     dropped: Option<BlockNumber>,
+    /// The position changes `seen_facts` holds in the range, not retracted.
+    positions: Vec<RecordedPosition>,
 }
 
 #[derive(Debug)]
@@ -848,6 +850,9 @@ struct Chain<S> {
     /// block hash and content hash of each.
     recorded: HashMap<FactKey, Recorded>,
     doubtful: BTreeMap<FactKey, Doubt>,
+    /// The newest pending envelope of each position change sent, with its block and hash: the
+    /// finality step past its block confirms it final when the hash is canonical there.
+    positions_pending: HashMap<FactKey, (BlockNumber, BlockHash, Envelope)>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
@@ -932,6 +937,7 @@ where
             fills_owed: Vec::new(),
             recorded: HashMap::new(),
             doubtful: BTreeMap::new(),
+            positions_pending: HashMap::new(),
             final_through: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
@@ -1191,6 +1197,7 @@ where
         self.unsent.clear();
         self.recorded.clear();
         self.doubtful.clear();
+        self.positions_pending.clear();
         self.final_through = None;
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
@@ -2258,6 +2265,22 @@ where
         self.final_through = None;
         let late = delivered?;
         let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
+        let positions = swept
+            .seen
+            .iter()
+            .filter(|fact| !fact.retracted)
+            .filter_map(|fact| {
+                let block = fact.state.block?.number;
+                let (wallet, token, tx) = position_identity(&fact.fact_key)?;
+                (swept.from <= block && block <= swept.to.number).then(|| RecordedPosition {
+                    key: fact.fact_key.clone(),
+                    wallet,
+                    token,
+                    tx,
+                    block,
+                })
+            })
+            .collect();
         let round = Round {
             provider: swept.provider,
             from: swept.from,
@@ -2270,6 +2293,7 @@ where
             late,
             reinclude,
             dropped,
+            positions,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
@@ -2591,7 +2615,8 @@ where
     }
 
     /// Settles a checked round: retracts what a reorg took, counts what a provider left out,
-    /// confirms the range's pending legs, sends its resolutions and then its finality step.
+    /// hands the ledger the position changes the engine recorded, confirms the range's pending
+    /// legs and position changes, sends its resolutions and then its finality step.
     async fn finish(&mut self, mut round: Round, checked: Checked) -> Result<(), ChainError> {
         let now = self.clock.now();
         for header in checked.headers.values() {
@@ -2832,6 +2857,19 @@ where
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         self.store_fills().await;
+        // Every log at or below the bound has reached the ledger: it judges the recorded changes
+        // there before the step, which a retraction it makes goes out before and a hold it takes
+        // stops.
+        if let Some(bound) = self.through(round, canonical) {
+            let recorded: Vec<RecordedPosition> = round
+                .positions
+                .iter()
+                .filter(|position| position.block <= bound)
+                .cloned()
+                .collect();
+            let out = self.ledger.recorded(&recorded, bound);
+            self.take_ledger(out, Made::Answered).await?;
+        }
         let through = self.through(round, canonical);
         let through_block = through.and_then(|through| {
             if through == round.to.number {
@@ -2850,6 +2888,25 @@ where
                 _ => None,
             };
             if hash.is_some() && hash == canonical.get(&block).copied() {
+                let confirmed = Envelope {
+                    id: EventId::new(now),
+                    observed_at: now,
+                    finality: Finality::Final,
+                    ..envelope
+                };
+                self.send(FactsItem::Fact(Box::new(confirmed))).await?;
+            }
+        }
+        let mut positions: Vec<(BlockNumber, BlockHash, Envelope)> = self
+            .positions_pending
+            .extract_if(|_, (block, ..)| *block <= through)
+            .map(|(_, pending)| pending)
+            .collect();
+        positions.sort_unstable_by(|(left, _, first), (right, _, second)| {
+            (left, &first.fact_key).cmp(&(right, &second.fact_key))
+        });
+        for (block, hash, envelope) in positions {
+            if canonical.get(&block) == Some(&hash) {
                 let confirmed = Envelope {
                     id: EventId::new(now),
                     observed_at: now,
@@ -3208,14 +3265,23 @@ where
         }
         for fact in positions {
             match fact {
-                PositionFact::Changed(draft) => envelopes.extend(self.position_envelope(
-                    draft,
-                    &times,
-                    &markets,
-                    final_through,
-                    now,
-                )),
+                PositionFact::Changed(draft) => {
+                    let (block, hash) = (draft.change.block, draft.block_hash);
+                    let Some(envelope) =
+                        self.position_envelope(draft, &times, &markets, final_through, now)
+                    else {
+                        continue;
+                    };
+                    if envelope.finality == Finality::Pending {
+                        self.positions_pending
+                            .insert(envelope.fact_key.clone(), (block, hash, envelope.clone()));
+                    } else {
+                        self.positions_pending.remove(&envelope.fact_key);
+                    }
+                    envelopes.push(envelope);
+                }
                 PositionFact::Retracted { key, provider, .. } => {
+                    self.positions_pending.remove(&key);
                     envelopes.push(retraction(now, &provider, key, retracted));
                 }
                 PositionFact::Ready(envelope) => envelopes.push(envelope),
@@ -3603,6 +3669,8 @@ where
             matches!(batch.made, Made::Swept | Made::Answered)
                 || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
         });
+        self.positions_pending
+            .retain(|_, (block, ..)| *block >= floor);
         self.doubtful.retain(|key, doubt| {
             let held = doubt.since.get().saturating_add(PENDING_CAP_BLOCKS) >= head.number.get();
             if !held {
@@ -3819,6 +3887,16 @@ fn retraction_mark(key: &FactKey, block: BlockNumber, hash: BlockHash) -> Option
         condition_id: None,
         state: FillState::Retracted,
     })
+}
+
+/// The wallet, token and transaction of a position change's fact key,
+/// `pos:<wallet>:<token>:<tx>`.
+fn position_identity(key: &FactKey) -> Option<(Wallet, TokenId, TxHash)> {
+    let parts: Vec<&str> = key.as_str().split(':').collect();
+    let ["pos", wallet, token, tx] = parts.as_slice() else {
+        return None;
+    };
+    Some((wallet.parse().ok()?, token.parse().ok()?, tx.parse().ok()?))
 }
 
 /// The block of a position fact the ledger made itself.
