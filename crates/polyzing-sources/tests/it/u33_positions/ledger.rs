@@ -557,8 +557,18 @@ async fn a_transfer_by_a_non_exchange_operator_to_an_unknown_wallet_is_a_transfe
 /// Follows `wallet` with a row of each of its tokens in `receipt` holding what it sends,
 /// releases the receipt's logs, and answers its receipt request with the receipt.
 async fn replay_receipt(name: &str, followed: &[Wallet]) -> Harness {
+    replay_receipt_final_through(name, followed, None).await
+}
+
+/// [`replay_receipt`], with receipts answered only by a provider final through `final_through`.
+async fn replay_receipt_final_through(
+    name: &str,
+    followed: &[Wallet],
+    final_through: Option<u64>,
+) -> Harness {
     let receipt = fixture_receipt(name);
     let mut harness = Harness::new().await;
+    harness.chain.final_through = final_through;
     let block = receipt.block.get();
     for (_, transfer) in transfers(&receipt) {
         for item in &transfer.items {
@@ -688,6 +698,30 @@ async fn a_settlement_of_two_followed_wallets_reads_its_receipt_once() {
             .map(|draft| (draft.change, draft.size_after.as_micros()))
             .collect();
         assert_eq!(drafts, [(TransferOut, shares(after))]);
+    }
+}
+
+#[tokio::test]
+async fn a_settlement_whose_receipt_is_not_final_for_every_try_is_still_its_kind() {
+    let name = "receipt_negrisk_redeem.json";
+    let adapter = address("0xada2005600dec949baf300f4c6120000bdb6eaab");
+    let receipt = fixture_receipt(name);
+    let (_, sent) = transfers(&receipt)
+        .into_iter()
+        .find(|(_, transfer)| transfer.to == adapter)
+        .unwrap();
+    let followed = sent.from;
+    let lagging = Some(receipt.block.get() - 1);
+    let mut harness = replay_receipt_final_through(name, &[followed], lagging).await;
+    for _ in 1..MAX_TRIES {
+        harness.wait_retry();
+    }
+    // Finality reaches the block only after every try a failing read would get.
+    harness.chain.final_through = None;
+    harness.wait_retry();
+    for item in &sent.items {
+        let drafts = harness.drafts(followed, item.token);
+        assert_eq!(drafts.last().map(|draft| draft.change), Some(Redeem));
     }
 }
 

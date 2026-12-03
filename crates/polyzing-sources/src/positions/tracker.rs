@@ -86,6 +86,7 @@ use tokio::sync::watch;
 use tokio::task::{Id, JoinSet};
 use tracing::warn;
 
+use crate::chain::backfill::FetchError;
 use crate::chain::contracts::ContractRegistry;
 use crate::chain::coverage::{next, previous};
 use crate::chain::decode::{
@@ -1544,6 +1545,13 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 ..
             }) if receipt.tx == tx => Some(settled(&receipt)),
             Ok(_) => None,
+            // No provider is final through the block yet, which is usual for a live log. The
+            // read holds finality there, so waiting for one costs nothing: it is no try.
+            Err(LedgerFailure::Fetch(FetchError::NotFinal { .. })) => {
+                self.retries
+                    .push((retry_at(self.now), Asked::Settlement { tx, block, tries }));
+                return;
+            }
             Err(error) => {
                 warn!(%error, %tx, "a settlement's receipt read failed");
                 None
