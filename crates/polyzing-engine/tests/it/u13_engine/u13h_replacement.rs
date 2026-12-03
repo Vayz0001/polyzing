@@ -552,3 +552,58 @@ async fn each_tenant_replaces_only_its_own_provisional_alerts() {
     );
     running.stop().await;
 }
+
+/// The chain-first race (G1): the chain's taker leg is seen first and stopped by a cooldown,
+/// then the Data API's maker leg of it fires once the cooldown ends, and the reconciler retracts
+/// it. A replay of the identical chain leg then replaces the maker alert, once, across a restart;
+/// a rule without a provisional alert stays a no-op on the replay, though its cooldown is over.
+#[tokio::test]
+async fn a_replayed_chain_taker_suppressed_before_its_provisional_maker_fired_replaces_it() {
+    let world = World::new().await;
+    let running = world.start();
+    let rule = watch(&world, &running, cooldown()).await;
+    let mut takers = takers_only();
+    takers["frequency"] = cooldown();
+    let gated = watch_in(&world, &running, world.tenant, takers).await;
+    let earlier = world.leg(2, 70_000, 0);
+    send_apart(&world, &running, &[&earlier]).await;
+    world.clock.advance(Duration::from_secs(299));
+    let trade = Trade::new(&world);
+    send_apart(&world, &running, &[&trade.taker]).await;
+    assert!(
+        history(&world, rule, &trade.taker.fact_key)
+            .await
+            .is_empty()
+    );
+    world.clock.advance(Duration::from_secs(2));
+    send_apart(&world, &running, &[&trade.maker, &trade.mismatch]).await;
+    assert_eq!(
+        history(&world, rule, &trade.maker.fact_key).await,
+        vec![TransitionKind::Fired, TransitionKind::Retracted]
+    );
+
+    send_apart(&world, &running, &[&trade.taker]).await;
+    running.stop().await;
+    let running = world.start();
+    send_apart(&world, &running, &[&trade.taker]).await;
+
+    assert_eq!(
+        history(&world, rule, &trade.maker.fact_key).await,
+        vec![TransitionKind::Fired, TransitionKind::Retracted]
+    );
+    let taker = alert(&world, rule, &trade.taker.fact_key)
+        .await
+        .expect("the replayed chain taker leg replaces the retracted maker alert");
+    assert_eq!(transitions(&taker), vec![TransitionKind::Fired]);
+    assert_eq!(taker.deliveries.len(), 1);
+    assert_eq!(
+        suppressions(&world, world.tenant, rule, &trade.taker.fact_key).await,
+        vec![Suppression::Cooldown]
+    );
+    assert!(alert(&world, gated, &trade.taker.fact_key).await.is_none());
+    assert_eq!(
+        suppressions(&world, world.tenant, gated, &trade.taker.fact_key).await,
+        vec![Suppression::Cooldown]
+    );
+    running.stop().await;
+}

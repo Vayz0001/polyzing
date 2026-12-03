@@ -652,6 +652,15 @@ pub(crate) struct Planner<'a> {
     lane_writes: &'a [BatchItem],
 }
 
+/// Which rules a sighting is evaluated on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidates {
+    /// Every candidate rule without an alert on the fact.
+    Every,
+    /// Only those whose provisional alert in the other role the fact replaces: a replay.
+    Replacements,
+}
+
 /// Which counter of a rule to add to.
 #[derive(Clone, Copy)]
 enum Count {
@@ -821,14 +830,45 @@ impl<'a> Planner<'a> {
     }
 
     /// A public fact: a no-op replay, a revision of its alerts, or a new fact for every tenant's
-    /// rules without an alert on it (A §6.7).
+    /// rules without an alert on it (A §6.7). A replay of a chain trade leg can still replace a
+    /// provisional alert in the other role ([`Self::replace_on_replay`]).
     fn public_fact(&mut self, envelope: &Envelope, hash: ContentHash) {
-        let Some(with_alert) = self.sight(envelope, hash) else {
-            return;
-        };
+        // Read before `sight` records this sighting.
+        let replay = self.lookups.sighting(envelope, hash) == Sighting::Same;
+        let tenants = self.tenants;
+        match self.sight(envelope, hash) {
+            Some(with_alert) => {
+                for tenant in tenants.keys() {
+                    self.evaluate(*tenant, envelope, hash, Row::Public, &with_alert);
+                }
+            }
+            None if replay => self.replace_on_replay(envelope, hash),
+            None => {}
+        }
+    }
+
+    /// An identical replay of a chain trade leg fires only as the replacement of a provisional
+    /// alert in the other role, for a rule without an alert on the leg. The leg can be seen
+    /// first and stopped, by a cooldown say, before the Data API's leg of the same trade fires
+    /// in the other role; once that is retracted as a role mismatch, only a replay of the chain
+    /// leg is left to alert (F1). Every other rule leaves the replay a no-op.
+    fn replace_on_replay(&mut self, envelope: &Envelope, hash: ContentHash) {
+        let with_alert: HashSet<(TenantId, RuleId)> = self
+            .lookups
+            .alerts_of(&envelope.fact_key)
+            .iter()
+            .map(|alert| (alert.tenant, alert.rule))
+            .collect();
         let tenants = self.tenants;
         for tenant in tenants.keys() {
-            self.evaluate(*tenant, envelope, hash, Row::Public, &with_alert);
+            self.evaluate_rules(
+                *tenant,
+                envelope,
+                hash,
+                Row::Public,
+                &with_alert,
+                Candidates::Replacements,
+            );
         }
     }
 
@@ -882,10 +922,27 @@ impl<'a> Planner<'a> {
         row: Row,
         with_alert: &HashSet<(TenantId, RuleId)>,
     ) {
+        self.evaluate_rules(tenant, envelope, hash, row, with_alert, Candidates::Every);
+    }
+
+    /// [`Self::evaluate`] on the `candidates` rules.
+    fn evaluate_rules(
+        &mut self,
+        tenant: TenantId,
+        envelope: &Envelope,
+        hash: ContentHash,
+        row: Row,
+        with_alert: &HashSet<(TenantId, RuleId)>,
+        candidates: Candidates,
+    ) {
         let tenants = self.tenants;
         let Some(installed) = tenants.get(&tenant) else {
             return;
         };
+        let replaced = self.replaced_rules(tenant, envelope);
+        if candidates == Candidates::Replacements && replaced.is_empty() {
+            return;
+        }
         let slots = installed.set.candidates(envelope, self.scratch).to_vec();
         let chain_time = block_time(envelope);
         // A chain fact is aged against the newest block time, so a lagging feed never ages its
@@ -901,12 +958,14 @@ impl<'a> Planner<'a> {
             now: self.now,
             age_reference,
         };
-        let replaced = self.replaced_rules(tenant, envelope);
         for slot in slots {
             let Some(rule) = installed.set.rules().get(slot) else {
                 continue;
             };
-            if with_alert.contains(&(tenant, rule.id)) {
+            let replaces = replaced.contains(&rule.id);
+            if with_alert.contains(&(tenant, rule.id))
+                || (candidates == Candidates::Replacements && !replaces)
+            {
                 continue;
             }
             // Chain facts older than the version's first activation are recorded, not
@@ -920,8 +979,6 @@ impl<'a> Planner<'a> {
             let Some(matched) = Matched::of(eval_where(&rule.rule, envelope)) else {
                 continue;
             };
-            self.count(tenant, rule.id, Count::Match);
-            let replaces = replaced.contains(&rule.id);
             let times = if replaces {
                 // Measured at its own time, the leg is never older than `max_age`.
                 GateTimes {
@@ -949,6 +1006,11 @@ impl<'a> Planner<'a> {
                 },
                 gate => gate,
             };
+            // A replay the gate still stops was counted and recorded when it was first seen.
+            if candidates == Candidates::Replacements && matches!(gate, Gate::Suppressed(_)) {
+                continue;
+            }
+            self.count(tenant, rule.id, Count::Match);
             match gate {
                 Gate::Suppressed(reason) => {
                     self.count(tenant, rule.id, Count::Suppression);
