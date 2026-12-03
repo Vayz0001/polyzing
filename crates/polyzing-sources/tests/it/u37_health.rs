@@ -1099,14 +1099,30 @@ impl Running {
         self.clock.now()
     }
 
-    /// The events, once the lane holds at least `count`: delivery runs beside the checks, so a
-    /// tick does not wait for it.
-    async fn delivered(&self, count: usize) -> TestResult<Vec<SystemEvent>> {
+    /// Every event in the lane once delivery has caught up, which a tick does not wait for: raises
+    /// a `feed_degraded` on `sentinel`, a needed part the test leaves alone otherwise, ticks, and
+    /// waits until that event is in the lane. The queue is first in, first out, so every event
+    /// raised before it is there too, and nothing is raised after it.
+    async fn settled(&self, sentinel: SourcePart) -> TestResult<Vec<SystemEvent>> {
+        self.reports.send_modify(|reports| {
+            reports.insert(sentinel, Reading::from(Condition::Degraded));
+        });
+        self.tick().await?;
         let mut items = self.lane.items.subscribe();
-        timeout(PATIENCE, items.wait_for(|items| items.len() >= count))
-            .await?
-            .map(|_| ())?;
-        Ok(self.events())
+        let raised = |event: &SystemEvent| {
+            let (kind, _, _, parts) = summary(event);
+            kind == SystemKind::FeedDegraded && parts == [sentinel.as_str()]
+        };
+        timeout(PATIENCE, async {
+            loop {
+                let events = self.events();
+                if events.iter().any(raised) {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(events);
+                }
+                items.changed().await?;
+            }
+        })
+        .await?
     }
 
     fn events(&self) -> Vec<SystemEvent> {
@@ -1201,7 +1217,8 @@ async fn under_a_manual_clock_a_30_s_stall_raises_one_feed_stale_one_recovery_an
         running.state(SourcePart::ChainTrades).unwrap(),
         PartState::Healthy
     );
-    let events = running.delivered(3).await.unwrap();
+    // The reconciler, reported healthy all along, is the sentinel.
+    let events = running.settled(SourcePart::Reconciler).await.unwrap();
     let stale = names(&[SourcePart::ChainTrades, SourcePart::ChainHeads]);
     let failover = names(&[SourcePart::Failover]);
     assert_eq!(
@@ -1229,6 +1246,12 @@ async fn under_a_manual_clock_a_30_s_stall_raises_one_feed_stale_one_recovery_an
                     SourcePart::Failover
                 ])
             ),
+            (
+                SystemKind::FeedDegraded,
+                Severity::Warn,
+                "degraded".to_owned(),
+                names(&[SourcePart::Reconciler])
+            ),
         ]
     );
 }
@@ -1236,9 +1259,13 @@ async fn under_a_manual_clock_a_30_s_stall_raises_one_feed_stale_one_recovery_an
 #[tokio::test]
 async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_once_it_frees() {
     let books = |condition| BTreeMap::from([(SourcePart::ClobBooks, Reading::from(condition))]);
-    let running = Running::start(&[Needed::BookShards], books(Condition::Healthy))
-        .await
-        .unwrap();
+    // The lifecycle part, needed and starting, is the sentinel.
+    let running = Running::start(
+        &[Needed::BookShards, Needed::Lifecycle],
+        books(Condition::Healthy),
+    )
+    .await
+    .unwrap();
     running.tick().await.unwrap();
     // The engine's facts lane is full from here on: checks go on, and the board follows.
     running.gate.send_replace(Gate::Shut);
@@ -1254,14 +1281,38 @@ async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_on
         raised_at.push(running.now());
     }
     assert!(running.events().is_empty(), "the lane took nothing");
-    // Once it frees, every transition arrives, in order, stamped when it happened.
+    // Once it frees, every transition arrives once, in order, stamped when it happened.
     running.gate.send_replace(Gate::Open);
+    let events = running.settled(SourcePart::ClobLifecycle).await.unwrap();
+    raised_at.push(running.now());
+    let books = names(&[SourcePart::ClobBooks]);
     assert_eq!(
-        kinds(&running.delivered(3).await.unwrap()),
+        events.iter().map(summary).collect::<Vec<_>>(),
         [
-            (SystemKind::FeedStale, "stale".to_owned()),
-            (SystemKind::FeedRecovered, "recovered".to_owned()),
-            (SystemKind::FeedDegraded, "degraded".to_owned()),
+            (
+                SystemKind::FeedStale,
+                Severity::Warn,
+                "stale".to_owned(),
+                books.clone()
+            ),
+            (
+                SystemKind::FeedRecovered,
+                Severity::Info,
+                "recovered".to_owned(),
+                books.clone()
+            ),
+            (
+                SystemKind::FeedDegraded,
+                Severity::Warn,
+                "degraded".to_owned(),
+                books
+            ),
+            (
+                SystemKind::FeedDegraded,
+                Severity::Warn,
+                "degraded".to_owned(),
+                names(&[SourcePart::ClobLifecycle])
+            ),
         ]
     );
     assert_eq!(
@@ -1273,8 +1324,6 @@ async fn a_blocked_facts_lane_holds_no_check_up_and_gets_every_event_in_order_on
             .collect::<Vec<_>>(),
         raised_at
     );
-    running.tick().await.unwrap();
-    assert_eq!(running.events().len(), 3, "each once");
 }
 
 #[tokio::test]
