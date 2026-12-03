@@ -185,6 +185,8 @@ pub struct PositionTracker<S> {
     judged: HashMap<FactKey, BlockNumber>,
     /// Recorded changes waiting for their transaction's receipt.
     evidence: BTreeMap<TxHash, Vec<RecordedPosition>>,
+    /// Settlement receipts by transaction: one read serves every followed wallet in it.
+    receipts: BTreeMap<TxHash, Receipt>,
     lapsed: BTreeSet<HeldPair>,
     /// Lapsed tokens not seen before, whose ledger is being read.
     probes: BTreeMap<(Wallet, TokenId), Probe>,
@@ -212,8 +214,6 @@ struct Book {
     pairs: BTreeMap<TokenId, Pair>,
     /// Its own fills, by transaction and token.
     fills: BTreeMap<(TxHash, TokenId), Vec<OwnFill>>,
-    /// The receipts of its settlements.
-    receipts: BTreeMap<TxHash, Receipt>,
     /// The markets of its CTF tokens, from OPEN rows, for the audit's lookups.
     conditions: BTreeMap<TokenId, ConditionId>,
     audit: Audit,
@@ -369,8 +369,6 @@ enum Asked {
         holdings: Vec<(Wallet, TokenId)>,
     },
     Settlement {
-        wallet: Wallet,
-        generation: u64,
         tx: TxHash,
         block: BlockNumber,
         tries: u8,
@@ -621,7 +619,6 @@ impl Book {
             phase: Phase::Loading,
             pairs: BTreeMap::new(),
             fills: BTreeMap::new(),
-            receipts: BTreeMap::new(),
             conditions: BTreeMap::new(),
             audit: Audit::default(),
         }
@@ -769,6 +766,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             evidence: BTreeMap::new(),
             lapsed: BTreeSet::new(),
             probes: BTreeMap::new(),
+            receipts: BTreeMap::new(),
             complete: None,
             released: None,
             waiting: BTreeSet::new(),
@@ -1065,7 +1063,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 }
             }
             if taken && class == Class::Settlement {
-                self.ask_settlement(wallet, log.key.tx, log.block);
+                self.ask_settlement(log.key.tx, log.block);
             }
         }
     }
@@ -1134,20 +1132,14 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         true
     }
 
-    fn ask_settlement(&mut self, wallet: Wallet, tx: TxHash, block: BlockNumber) {
-        let Some(book) = self.wallets.get_mut(&wallet) else {
-            return;
-        };
-        if book.receipts.contains_key(&tx) {
+    fn ask_settlement(&mut self, tx: TxHash, block: BlockNumber) {
+        if self.receipts.contains_key(&tx) {
             return;
         }
-        book.receipts.insert(tx, Receipt::Asked { block });
-        let generation = book.generation;
+        self.receipts.insert(tx, Receipt::Asked { block });
         self.request(
             LedgerRequest::Receipt { tx, block },
             Asked::Settlement {
-                wallet,
-                generation,
                 tx,
                 block,
                 tries: 0,
@@ -1221,13 +1213,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     fn draft(&mut self, wallet: Wallet, token: TokenId) {
         let now = self.now;
         let out = self.released.max(self.complete);
-        let Some(Book {
-            pairs,
-            fills,
-            receipts,
-            ..
-        }) = self.wallets.get_mut(&wallet)
-        else {
+        let receipts = &self.receipts;
+        let Some(Book { pairs, fills, .. }) = self.wallets.get_mut(&wallet) else {
             return;
         };
         let Some(pair) = pairs.get_mut(&token) else {
@@ -1539,23 +1526,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         }
     }
 
-    fn settlement(
-        &mut self,
-        wallet: Wallet,
-        generation: u64,
-        tx: TxHash,
-        tries: u8,
-        answer: Result<LedgerAnswer, LedgerFailure>,
-    ) {
-        let now = self.now;
-        let Some(book) = self
-            .wallets
-            .get_mut(&wallet)
-            .filter(|book| book.generation == generation)
-        else {
-            return;
-        };
-        let Some(Receipt::Asked { block }) = book.receipts.get(&tx).copied() else {
+    fn settlement(&mut self, tx: TxHash, tries: u8, answer: Result<LedgerAnswer, LedgerFailure>) {
+        let Some(Receipt::Asked { block }) = self.receipts.get(&tx).copied() else {
             return;
         };
         let kind = match answer {
@@ -1573,10 +1545,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             Some(kind) => kind,
             None if tries.saturating_add(1) < MAX_TRIES => {
                 self.retries.push((
-                    retry_at(now),
+                    retry_at(self.now),
                     Asked::Settlement {
-                        wallet,
-                        generation,
                         tx,
                         block,
                         tries: tries.saturating_add(1),
@@ -1589,14 +1559,18 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 None
             }
         };
-        book.receipts.insert(tx, Receipt::Read { block, kind });
-        let tokens: Vec<TokenId> = book
-            .pairs
+        self.receipts.insert(tx, Receipt::Read { block, kind });
+        let pairs: Vec<(Wallet, TokenId)> = self
+            .wallets
             .iter()
-            .filter(|(_, pair)| pair.changes.iter().any(|change| change.tx == tx))
-            .map(|(token, _)| *token)
+            .flat_map(|(wallet, book)| {
+                book.pairs
+                    .iter()
+                    .filter(|(_, pair)| pair.changes.iter().any(|change| change.tx == tx))
+                    .map(|(token, _)| (*wallet, *token))
+            })
             .collect();
-        for token in tokens {
+        for (wallet, token) in pairs {
             self.draft(wallet, token);
         }
     }
@@ -2155,6 +2129,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
 
     /// Forgets what finality passed and no change still waiting needs.
     fn prune(&mut self, through: BlockNumber) {
+        let mut needed = BTreeSet::new();
         for book in self.wallets.values_mut() {
             let waiting: BTreeSet<(TxHash, TokenId)> = book
                 .pairs
@@ -2166,16 +2141,30 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 fills.retain(|fill| needed || fill.block > through);
                 !fills.is_empty()
             });
-            book.receipts.retain(|tx, receipt| match receipt {
-                Receipt::Asked { .. } => true,
-                Receipt::Read { block, .. } => {
-                    *block > through || waiting.iter().any(|(waits, _)| waits == tx)
-                }
-            });
+            needed.extend(waiting.into_iter().map(|(tx, _)| tx));
         }
+        self.receipts.retain(|tx, receipt| match receipt {
+            Receipt::Asked { .. } => true,
+            Receipt::Read { block, .. } => *block > through || needed.contains(tx),
+        });
         self.seen.retain(|_, block| *block > through);
         self.judged.retain(|_, block| *block > through);
         self.revisions.retain(|_, (_, block)| *block > through);
+    }
+
+    /// Forgets the settlement receipts no change waits for any more, with their reads.
+    fn forget_receipts(&mut self) {
+        let needed: BTreeSet<TxHash> = self
+            .wallets
+            .values()
+            .flat_map(|book| book.pairs.values())
+            .flat_map(|pair| pair.changes.iter().map(|change| change.tx))
+            .collect();
+        let unneeded =
+            |asked: &Asked| matches!(asked, Asked::Settlement { tx, .. } if !needed.contains(tx));
+        self.receipts.retain(|tx, _| needed.contains(tx));
+        self.asked.retain(|_, asked| !unneeded(asked));
+        self.retries.retain(|(_, asked)| !unneeded(asked));
     }
 }
 
@@ -2202,17 +2191,14 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         // Its requests may go unanswered now.
         self.asked.retain(|_, asked| match asked {
             Asked::Balances { holdings } => holdings.iter().any(|(held, _)| *held != wallet),
-            Asked::Settlement { wallet: held, .. } | Asked::Probe { wallet: held, .. } => {
-                *held != wallet
-            }
-            Asked::Evidence { .. } => true,
+            Asked::Probe { wallet: held, .. } => *held != wallet,
+            Asked::Settlement { .. } | Asked::Evidence { .. } => true,
         });
         self.retries.retain(|(_, asked)| match asked {
-            Asked::Settlement { wallet: held, .. } | Asked::Probe { wallet: held, .. } => {
-                *held != wallet
-            }
-            Asked::Balances { .. } | Asked::Evidence { .. } => true,
+            Asked::Probe { wallet: held, .. } => *held != wallet,
+            Asked::Balances { .. } | Asked::Settlement { .. } | Asked::Evidence { .. } => true,
         });
+        self.forget_receipts();
     }
 
     fn arrived_late(&mut self, log: &DecodedLog) {
@@ -2234,7 +2220,6 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         };
         // Its logs come again as late logs; what they change is read anew.
         book.fills.clear();
-        book.receipts.clear();
         if matches!(book.phase, Phase::Opening { .. } | Phase::Seeding) {
             book.generation = generation;
             self.next_generation = self.next_generation.wrapping_add(1);
@@ -2246,6 +2231,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
             self.unasked.insert((wallet, *token));
             self.active.insert((wallet, *token));
         }
+        self.forget_receipts();
     }
 
     fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition> {
@@ -2346,13 +2332,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
     ) -> LedgerOutput {
         match self.asked.remove(&id) {
             Some(Asked::Balances { holdings }) => self.balances(id, &holdings, answer),
-            Some(Asked::Settlement {
-                wallet,
-                generation,
-                tx,
-                tries,
-                ..
-            }) => self.settlement(wallet, generation, tx, tries, answer),
+            Some(Asked::Settlement { tx, tries, .. }) => self.settlement(tx, tries, answer),
             Some(Asked::Evidence { tx, block, tries }) => self.evidence(tx, block, tries, answer),
             Some(Asked::Probe {
                 wallet,
@@ -2408,13 +2388,13 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
     }
 
     fn held_from(&self) -> Option<BlockNumber> {
-        let books = self.wallets.values().flat_map(|book| {
-            let seeding = (book.phase != Phase::Live).then_some(book.from);
-            let receipts = book.receipts.values().filter_map(|receipt| match receipt {
-                Receipt::Asked { block } => Some(*block),
-                Receipt::Read { .. } => None,
-            });
-            seeding.into_iter().chain(receipts)
+        let seeding = self
+            .wallets
+            .values()
+            .filter_map(|book| (book.phase != Phase::Live).then_some(book.from));
+        let receipts = self.receipts.values().filter_map(|receipt| match receipt {
+            Receipt::Asked { block } => Some(*block),
+            Receipt::Read { .. } => None,
         });
         let points = self.active.iter().filter_map(|(wallet, token)| {
             match self.wallets.get(wallet)?.pairs.get(token)?.base {
@@ -2432,6 +2412,11 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
             .values()
             .filter(|probe| probe.out > 0)
             .map(|probe| probe.block);
-        books.chain(points).chain(evidence).chain(probes).min()
+        seeding
+            .chain(receipts)
+            .chain(points)
+            .chain(evidence)
+            .chain(probes)
+            .min()
     }
 }

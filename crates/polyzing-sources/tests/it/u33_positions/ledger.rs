@@ -15,17 +15,17 @@ use polyzing_sources::chain::ProviderState;
 use polyzing_sources::chain::contracts::{ContractRegistry, ContractRole};
 use polyzing_sources::chain::decode::DecodedLog;
 use polyzing_sources::chain::pipeline::{
-    LedgerRequest, PositionFact, RecordedPosition, WalletLedger,
+    DecodedReceipt, LedgerRequest, PositionFact, RecordedPosition, WalletLedger,
 };
-use polyzing_sources::chain::rpc::BlockTag;
+use polyzing_sources::chain::rpc::{BlockTag, TxOutcome};
 use polyzing_sources::chain::sequencer::{HeldPair, Release, SequencedLog, Stream, Subscription};
 use polyzing_sources::positions::audit::AUDIT_EVERY;
 use polyzing_sources::positions::classify::{Class, classify};
 use polyzing_sources::positions::tracker::{FILL_WAIT, MAX_TRIES};
 
 use super::harness::{
-    CTF_EXCHANGE, Harness, Move, OpenRow, SEED, address, fixture_receipt, held, hot, row, shares,
-    token, transfers, tx, unknown, wallet,
+    CTF_EXCHANGE, Harness, Move, OpenRow, SEED, address, block_hash, fixture_receipt, held, hot,
+    row, shares, token, transfers, tx, unknown, wallet,
 };
 
 const KNOWN: PositionState = PositionState::Known;
@@ -607,6 +607,58 @@ async fn the_neg_risk_redeem_and_merge_shapes_are_a_redeem_and_a_merge() {
             );
             assert_eq!(drafts.last().unwrap().size_after.as_micros(), 0, "{name}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_settlement_of_two_followed_wallets_reads_its_receipt_once() {
+    let (mut harness, first) = resumed(4).await;
+    let second = wallet(0x12);
+    harness
+        .rows
+        .commit(&[row(second, token(1), shares(3), SEED + 5)]);
+    harness.chain.credit(second, token(1), SEED, shares(3));
+    harness.follow(second).await;
+    let zero = address("0x0000000000000000000000000000000000000000");
+    let burnt = harness.mine(
+        SEED + 8,
+        1,
+        &[first, second].map(|from| Move {
+            operator: from,
+            from,
+            to: zero,
+            token: token(1),
+            amount: shares(1),
+        }),
+    );
+    harness.chain.receipts.insert(
+        tx(1),
+        DecodedReceipt {
+            tx: tx(1),
+            block: BlockNumber::new(SEED + 8),
+            block_hash: block_hash(SEED + 8),
+            outcome: TxOutcome::Succeeded,
+            logs: burnt.clone(),
+            malformed: 0,
+        },
+    );
+    harness.answering = false;
+    harness.release(&burnt);
+    let receipts = harness
+        .requests
+        .iter()
+        .filter(|(_, request)| matches!(request, LedgerRequest::Receipt { .. }))
+        .count();
+    assert_eq!(receipts, 1);
+    harness.answering = true;
+    harness.answer();
+    for (followed, after) in [(first, 3), (second, 2)] {
+        let drafts: Vec<_> = harness
+            .drafts(followed, token(1))
+            .iter()
+            .map(|draft| (draft.change, draft.size_after.as_micros()))
+            .collect();
+        assert_eq!(drafts, [(TransferOut, shares(after))]);
     }
 }
 
