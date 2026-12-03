@@ -1,0 +1,56 @@
+{#- The health page (U37): every Polymarket source part, idle and switched-off ones included, with
+    its state, since when, lag, latest note and numbers, then storage. Notes come from the sources
+    and are escaped by default; no filter turns that off. -#}
+{%- extends "base.html" -%}
+{%- block title %}Health · PolyZing{% endblock -%}
+{%- block content %}
+<h1>Health</h1>
+<h2>Polymarket sources</h2>
+{%- match sources %}
+{%- when None %}
+<p>No Polymarket source runs in this process: only connector events arrive.</p>
+{%- when Some with (rows) %}
+  {%- if ready %}
+<p role="status">Every part a rule needs is serving.</p>
+  {%- else %}
+<p role="alert">A part a rule needs is not serving yet, so <code>/readyz</code> fails.</p>
+  {%- endif %}
+<table class="health">
+  <thead>
+    <tr><th scope="col">Part</th><th scope="col">State</th><th scope="col">Since</th><th scope="col">Lag</th><th scope="col">Details</th></tr>
+  </thead>
+  <tbody>
+  {%- for row in rows %}
+    <tr>
+      <th scope="row"><code>{{ row.name }}</code><br><small>{{ row.about }}</small></th>
+      <td>{{ row.state }}</td>
+      <td>{{ row.since }}</td>
+      <td>{% if let Some(lag) = row.lag %}{{ lag }}{% endif %}</td>
+      <td>
+        {%- if let Some(note) = row.note %}
+        <p>{{ note }}</p>
+        {%- endif %}
+        {%- if !row.numbers.is_empty() %}
+        <dl>
+          {%- for number in row.numbers %}
+          <dt>{% if !number.label.is_empty() %}{{ number.label }} {% endif %}<code>{{ number.name }}</code></dt>
+          <dd>{{ number.value }}</dd>
+          {%- endfor %}
+        </dl>
+        {%- endif %}
+        {%- if row.audits %}
+        <p><small>Combo positions are not audited: <code>/v2/positions</code> does not list them, so they are checked against the chain only (v1).</small></p>
+        {%- endif %}
+      </td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- endmatch %}
+<h2>Storage</h2>
+<dl>
+  <dt>Writer</dt><dd>{{ writer }}</dd>
+  <dt>Database size</dt><dd>{{ database }}</dd>
+  <dt>Latest backup</dt><dd>{% if let Some(at) = last_backup %}{{ at }}{% else %}none yet{% endif %}</dd>
+</dl>
+{%- endblock %}

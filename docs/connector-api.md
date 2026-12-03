@@ -66,3 +66,4 @@ These are the implemented API and operations endpoints, not browser form routes.
 | `/v1/tenant` | GET, PATCH | Read or change tenant settings |
 | `/v1/schedules` | GET, POST | List or create quiet-hour schedules |
 | `/v1/schedules/{id}` | GET, PUT, DELETE | Inspect, replace or delete a schedule |
+| `/v1/markets` | GET | Search the market catalogue |

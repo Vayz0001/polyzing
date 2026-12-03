@@ -1479,7 +1479,10 @@ paths:
     get:
       operationId: searchMarkets
       summary: 'Search the market catalogue'
-      description: 'Any session or API key.'
+      description: |-
+        Any session or API key. `q` is trimmed first. While the catalogue syncs or Gamma fails
+        the answer is 503 `/unavailable` with `Retry-After`; without a Polymarket source in
+        the process it is 503 without `Retry-After`.
       tags: [markets]
       x-polyzing-unit: U37
       x-polyzing-milestone: 2
@@ -3077,7 +3080,49 @@ components:
               description: The whole key, `pzk_<key id>_<secret>`; no later response shows it.
     MarketList:
       type: object
-      description: Defined by U37 when it builds the endpoint.
+      description: |-
+        Markets of the Gamma catalogue whose question or slug matches `q`, best match first, at
+        most `limit` (U37). Text is Gamma's as it is: a page that shows it escapes it.
+      required: [markets]
+      properties:
+        markets:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketHit'
+    MarketHit:
+      type: object
+      description: A market found in the catalogue (U37).
+      required: [condition_id, question, slug, outcomes, tags, closed, end_date]
+      properties:
+        condition_id:
+          type: string
+          pattern: '^0x[0-9a-f]{64}$'
+        question:
+          type: string
+        slug:
+          type: [string, 'null']
+          description: The slug of `polymarket.com/event/<slug>`; null when Gamma gives none.
+        outcomes:
+          type: array
+          items:
+            type: object
+            required: [label, token_id]
+            properties:
+              label:
+                type: string
+              token_id:
+                type: string
+                pattern: '^[0-9]+$'
+                description: The outcome token's id in decimal.
+        tags:
+          type: array
+          items:
+            type: string
+        closed:
+          type: boolean
+        end_date:
+          type: [string, 'null']
+          format: date-time
     DiscordBotStatus:
       type: object
       description: Defined by U17b when it builds the endpoint.

@@ -65,9 +65,16 @@
 //!
 //! **Pruning.** A dropped wallet's state leaves memory at once; its stored rows are global and go
 //! by the pruner's last-reference rule through `PositionStore::forget_wallets` (A §10.4).
+//!
+//! **The wallet board.** Each [`WalletLedger::poll`] ends by publishing every followed wallet as
+//! the wallet page shows it ([`WalletBoard`]): its seeding stage, coverage, when and how its last
+//! audit ended, and positions with the changes not final yet, `Unknown(chain_down)` while the
+//! chain is down. Beyond noting each audit's outcome it only reads the tracker's state, so the
+//! tracker works the same with or without a reader.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem::discriminant;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -79,7 +86,10 @@ use polyzing_core::ids::{
     BlockHash, BlockNumber, ConditionId, ProtocolVersion, TokenId, TxHash, Wallet,
 };
 use polyzing_core::money::{Shares, Side, Usdc, notional_and_price};
-use polyzing_core::seams::{ChainBlock, FinalizedPosition, PositionState, UnknownReason};
+use polyzing_core::seams::{
+    AuditOutcome, ChainBlock, FinalizedPosition, PositionState, Seeding, UnknownReason,
+    WalletPosition, WalletStatus,
+};
 use polyzing_store::error::StoreResult;
 use polyzing_store::positions::PositionStore;
 use tokio::sync::watch;
@@ -155,6 +165,26 @@ impl HealthLink {
     fn cursor(&self) -> Option<ChainBlock> {
         self.0.get().and_then(|health| health.borrow().cursor)
     }
+
+    /// Whether the chain is down for positions at `now`; never before the health is attached.
+    fn chain_down(&self, now: UtcMillis) -> bool {
+        self.0
+            .get()
+            .is_some_and(|health| chain_down(&health.borrow(), now))
+    }
+}
+
+/// The followed wallets as the wallet page shows them (A §5, §9), published at the end of each
+/// [`WalletLedger::poll`]: see the module doc. Each wallet is its own `Arc`, so a reader clones
+/// one pointer under the borrow and holds no publication up while it copies the positions.
+pub type WalletBoard = watch::Receiver<Arc<BTreeMap<Wallet, Arc<WalletStatus>>>>;
+
+/// What the board last showed of one coverage of a wallet: a seeding stage keeps the time it was
+/// first seen.
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    generation: u64,
+    seeding: Seeding,
 }
 
 /// The followed wallets' positions (A §5), kept inside the chain task: see the module doc.
@@ -202,6 +232,8 @@ pub struct PositionTracker<S> {
     omitted: u64,
     now: UtcMillis,
     out: LedgerOutput,
+    board: watch::Sender<Arc<BTreeMap<Wallet, Arc<WalletStatus>>>>,
+    shown: BTreeMap<Wallet, Shown>,
 }
 
 /// One followed wallet.
@@ -263,6 +295,8 @@ struct Audit {
     next_at: Option<UtcMillis>,
     running: Option<Snapshot>,
     misses: BTreeMap<TokenId, u8>,
+    /// When and how the last one ended, for the board.
+    last: Option<(UtcMillis, AuditOutcome)>,
 }
 
 /// What an audit compares with: the positions held when it started.
@@ -596,6 +630,64 @@ impl Pair {
             .sort_by_key(|change| (change.block, change.first_index()));
     }
 
+    /// The position as the wallet page shows it, with its changes not final yet, and
+    /// `Unknown(chain_down)` while `down`; `None` while its first balance is read. While it is
+    /// known, each change counts as drafted when its draft followed what came before it and still
+    /// moves the size by the change's own delta, and is stepped on otherwise: a settlement waiting
+    /// for its receipt, a trade waiting for its fill, a change a late part joined, and the changes
+    /// behind them. While it is not, the changes are summed.
+    fn position(&self, token: TokenId, down: bool) -> Option<WalletPosition> {
+        let known = self.state == PositionState::Known;
+        if known && !self.ready() {
+            return None;
+        }
+        let (size, cost) = if known {
+            self.changes
+                .iter()
+                .fold(
+                    (self.size, self.cost),
+                    |(size, cost), change| match &change.drafted {
+                        Some(drafted)
+                            if drafted.size_before.as_micros() == size
+                                && drafted.cost_before.map(Usdc::as_micros) == cost
+                                && drafted
+                                    .size_after
+                                    .as_micros()
+                                    .saturating_sub(drafted.size_before.as_micros())
+                                    == change.delta() =>
+                        {
+                            (
+                                drafted.size_after.as_micros(),
+                                drafted.cost_after.map(Usdc::as_micros),
+                            )
+                        }
+                        _ => {
+                            let delta = change.delta();
+                            step(size, cost, delta, None)
+                                .unwrap_or((size.saturating_add(delta).max(0), None))
+                        }
+                    },
+                )
+        } else {
+            let size = self.changes.iter().fold(self.size, |size, change| {
+                size.saturating_add(change.delta()).max(0)
+            });
+            (size, self.cost)
+        };
+        Some(WalletPosition {
+            token,
+            market: market_link_without_lookup(self.protocol, &token)
+                .unwrap_or(MarketLink::Unknown),
+            size: Shares::from_micros(size)?,
+            cost_basis: Usdc::from_micros(cost.unwrap_or(0))?,
+            state: if down {
+                PositionState::Unknown(UnknownReason::ChainDown)
+            } else {
+                self.state
+            },
+        })
+    }
+
     /// Its row in a step through `through`, in `state`.
     fn row(
         &self,
@@ -649,6 +741,50 @@ impl Book {
     fn live(&mut self, now: UtcMillis) {
         self.phase = Phase::Live;
         self.audit.next_at = Some(now.saturating_add(AUDIT_EVERY));
+    }
+
+    /// Its seeding stage at `now`, after `before`, what the board showed of it last.
+    fn shown(&self, before: Option<Shown>, now: UtcMillis) -> Shown {
+        let seeding = match self.phase {
+            Phase::Loading { .. }
+            | Phase::Opening {
+                tries: 0,
+                reading: false,
+                ..
+            } => Seeding::Queued,
+            Phase::Opening { reading: false, .. } => Seeding::Failed { at: now },
+            Phase::Opening { reading: true, .. } | Phase::Seeding => {
+                Seeding::Running { since: now }
+            }
+            Phase::Live => Seeding::Done {
+                at: now,
+                block: self.seed_at(),
+            },
+        };
+        let before = before.filter(|before| before.generation == self.generation);
+        Shown {
+            generation: self.generation,
+            seeding: before
+                .map(|before| before.seeding)
+                .filter(|seen| discriminant(seen) == discriminant(&seeding))
+                .unwrap_or(seeding),
+        }
+    }
+
+    /// The wallet as the board shows it.
+    fn status(&self, wallet: Wallet, shown: &Shown, down: bool) -> WalletStatus {
+        WalletStatus {
+            wallet,
+            seeding: shown.seeding,
+            covered_from: Some(self.from),
+            positions: self
+                .pairs
+                .iter()
+                .filter_map(|(token, pair)| pair.position(*token, down))
+                .collect(),
+            last_audit: self.audit.last.map(|(at, _)| at),
+            last_audit_outcome: self.audit.last.map(|(_, outcome)| outcome),
+        }
     }
 }
 
@@ -779,6 +915,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             omitted: 0,
             now: UtcMillis::from_millis(0),
             out: LedgerOutput::default(),
+            board: watch::Sender::new(Arc::default()),
+            shown: BTreeMap::new(),
         }
     }
 
@@ -786,6 +924,27 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     #[must_use]
     pub fn health_link(&self) -> HealthLink {
         self.health.clone()
+    }
+
+    /// The followed wallets as the wallet page shows them, updated at every poll.
+    #[must_use]
+    pub fn wallet_board(&self) -> WalletBoard {
+        self.board.subscribe()
+    }
+
+    /// Publishes every followed wallet on the board. It only reads the tracker's state.
+    fn publish(&mut self) {
+        let now = self.now;
+        let down = self.health.chain_down(now);
+        let mut board = BTreeMap::new();
+        let mut shown = BTreeMap::new();
+        for (wallet, book) in &self.wallets {
+            let seen = book.shown(self.shown.get(wallet).copied(), now);
+            board.insert(*wallet, Arc::new(book.status(*wallet, &seen, down)));
+            shown.insert(*wallet, seen);
+        }
+        self.shown = shown;
+        self.board.send_replace(Arc::new(board));
     }
 
     /// Recorded changes whose receipt showed the transfer that no log brought: a provider left
@@ -2035,11 +2194,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             return;
         };
         let outcome = match &read {
-            Some(read) if read.complete => "complete",
-            Some(_) => "incomplete",
-            None => "failed",
+            Some(read) if read.complete => AuditOutcome::Complete,
+            Some(_) => AuditOutcome::Incomplete,
+            None => AuditOutcome::Failed,
         };
-        metrics::counter!("positions_audits_total", "outcome" => outcome).increment(1);
+        metrics::counter!("positions_audits_total", "outcome" => outcome.as_str()).increment(1);
+        book.audit.last = Some((now, outcome));
         let Some(read) = read else {
             book.audit.next_at = Some(now.saturating_add(AUDIT_EVERY));
             return;
@@ -2441,7 +2601,9 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         self.start_audits();
         self.ask_retries();
         self.draft_waiting();
-        self.flush()
+        let out = self.flush();
+        self.publish();
+        out
     }
 
     fn held_from(&self) -> Option<BlockNumber> {

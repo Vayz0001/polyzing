@@ -142,9 +142,10 @@ pub const POSITION_ACTIONS: [PositionChangeKind; 10] = [
 ];
 
 /// Every `system.*` kind, in the order of [`SystemKind`].
-pub const SYSTEM_KINDS: [SystemKind; 8] = [
+pub const SYSTEM_KINDS: [SystemKind; 9] = [
     SystemKind::FeedStale,
     SystemKind::FeedDegraded,
+    SystemKind::FeedRecovered,
     SystemKind::ClockSkew,
     SystemKind::DestinationDisabled,
     SystemKind::DeliveriesExpired,
@@ -1307,5 +1308,19 @@ fn object(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(fields) => fields,
         _ => Map::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn every_system_kind_is_listed_once_with_feed_recovered() {
+        let names: BTreeSet<&str> = SYSTEM_KINDS.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(names.len(), SYSTEM_KINDS.len());
+        assert!(names.contains("system.feed_recovered"), "{names:?}");
     }
 }
