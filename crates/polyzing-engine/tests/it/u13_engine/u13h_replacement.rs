@@ -607,3 +607,32 @@ async fn a_replayed_chain_taker_suppressed_before_its_provisional_maker_fired_re
     );
     running.stop().await;
 }
+
+/// The provisional fire's cooldown is over when the chain leg replaces it, so the gate passes:
+/// the replacement still starts no new cooldown, and the wallet's next trade right after it
+/// fires too (O1).
+#[tokio::test]
+async fn a_replacement_past_the_cooldown_starts_no_new_one() {
+    let world = World::new().await;
+    let running = world.start();
+    let rule = watch(&world, &running, cooldown()).await;
+    let trade = Trade::new(&world);
+    send_apart(&world, &running, &[&trade.maker, &trade.mismatch]).await;
+    world.clock.advance(Duration::from_secs(310));
+    send_apart(&world, &running, &[&trade.taker]).await;
+    world.clock.advance(Duration::from_secs(10));
+    let next = world.leg(2, 70_000, 0);
+    send_apart(&world, &running, &[&next]).await;
+
+    assert_replaced(&world, rule, &trade).await;
+    assert_eq!(
+        history(&world, rule, &next.fact_key).await,
+        vec![TransitionKind::Fired]
+    );
+    assert!(
+        suppressions(&world, world.tenant, rule, &next.fact_key)
+            .await
+            .is_empty()
+    );
+    running.stop().await;
+}
