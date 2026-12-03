@@ -2,4 +2,3385 @@
 //! tracking and the facts lane, awaiting when it is full; never emits a finality step past the
 //! lowest held block (A §3.3).
 //!
-//! Stub: U31 (milestone 2).
+//! One task owns every piece of chain state and reads the feed (U27), so nothing here is shared
+//! or locked. Network work (probes, backfills, refetches, sweeps) runs in jobs beside it, and
+//! the task applies each job's result when it lands, re-checking what changed meanwhile.
+//!
+//! - **Parts follow the interest.** With no chain part wanted there is no feed, so no
+//!   connection and no subscription. A filter that starts gets its `covered_from` persisted
+//!   before it is subscribed: S1 and S4 from the head (a gap row, written first, records what an
+//!   idle S1 or S4 left uncovered after the cursor), a wallet from the block after `finalized`,
+//!   where its positions are seeded. A filter resumed after a restart keeps its stored coverage.
+//!   A store failure is never taken for "no coverage": a read, a delete or a gap that fails is
+//!   tried again, and what depends on it waits.
+//! - **Backfills** run once a new subscription or a feed gap's subscription is live again, up to
+//!   the feed's current head; the wallets they concern are paused in the sequencer meanwhile.
+//! - **Sweeps** (`finality.rs`) deliver what the live feed missed, retract on positive evidence
+//!   and send the finality step after the range's facts, capped below the sequencer's lowest
+//!   held block and below every filter that started while the sweep was out.
+//! - **Facts** carry their block's time as `occurred_at`, so the engine records, and does not
+//!   deliver, a fact from before a rule version's activation.
+//! - **Memory** stays bounded when finality stalls: the sequencer and legs keep 400 blocks, and
+//!   pending state below the head's 400-block cap is dropped, its wallets' positions marked
+//!   `Unknown(finality_stalled)` through the [`WalletLedger`].
+//! - **Watchdogs:** S1 silent for 5 s while heads advance is resubscribed, as is a subscription
+//!   two sweeps in a row found logs it missed after it went live, and one a provider refused.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::FutureExt as _;
+use polyzing_core::clock::{Clock, Sleep, UtcMillis};
+use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
+use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
+use polyzing_core::event::json::event_v1;
+use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
+use polyzing_core::ids::{BlockHash, BlockNumber, EventId, ProtocolVersion, TokenId, Wallet};
+use polyzing_core::money::{Price, Shares, Usdc};
+use polyzing_core::rules::interest::SourceInterest;
+use polyzing_core::seams::{
+    ChainBlock, ChainFilter, CursorKey, FactSink, FactsItem, FinalityCommit, FinalizedPosition,
+    StopSignal,
+};
+use polyzing_core::severity::Scope;
+use polyzing_store::chain::{ChainStore, Fill as StoredFill, FillState, Gap, GapReason};
+use polyzing_store::error::StoreError;
+use polyzing_store::markets::SourceCursors;
+use polyzing_store::seen::{SeenBlock, SeenFact, SeenFacts};
+use tokio::sync::{broadcast, watch};
+use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
+use tracing::{error, warn};
+
+use crate::chain::backfill::{
+    self, BACKFILL_RETRY, BACKFILL_TRIES, BACKFILL_WINDOW, Backfill, BackfillLogs, FetchError,
+    Owing, fetch, on_first,
+};
+use crate::chain::blocktime::BlockTimes;
+use crate::chain::contracts::ContractRegistry;
+use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
+use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
+use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
+use crate::chain::finality::{
+    self, Checked, Checks, Evidence, FinalityState, HeadRead, Lacking, PENDING_CAP_BLOCKS, Pending,
+    SWEEP_EVERY, SweepPlan, Swept, leg_identity, leg_key, leg_parts,
+};
+use crate::chain::legs::{LegAggregator, LegUpdate};
+use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
+use crate::chain::rpc::{BlockTag, LogFilter, RpcError};
+use crate::chain::sequencer::{
+    Arrival, Fetched, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, SequencedLog, Sequencer,
+    Stream, Subscription,
+};
+use crate::chain::subscriptions::{
+    Carried, ChainParts, Filters, REFUSED_RETRY, SilenceWatch, UnseenWatch, WalletChunks,
+    fetch_subscription, wanted,
+};
+use crate::chain::{ChainHealth, ChainResolution, ProviderName, RawLog};
+use crate::data_api::MarketResolver;
+
+/// How often the task checks its watchdogs, retries and the sweep schedule.
+pub const TICK: Duration = Duration::from_secs(1);
+
+/// How long past the sequencer's fallback a group waits for its provider's next head before its
+/// block is refetched: most groups close on that head, and each refetch costs a request.
+pub const REFETCH_GRACE: Duration = Duration::from_millis(1_500);
+
+/// How long a started filter's backfill waits at most for its subscriptions' live marks.
+pub const LIVE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a failed probe of the head waits before it is tried again.
+pub const PROBE_RETRY: Duration = Duration::from_secs(5);
+
+/// Whether fetched logs may include a log the sequencer holds as removed again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fetch {
+    /// A backfill, or a sweep's first phase: a lagging provider can still serve a block a reorg
+    /// removed, so a removed log never comes back from it (U28: a fetch never re-includes).
+    Unchecked,
+    /// Logs of a block whose header a provider final through it showed at their hash: a removed
+    /// log among them was removed spuriously and is included again.
+    Checked,
+}
+
+/// Fetched logs by block, each with the subscription it goes in under.
+type FetchedBlocks = BTreeMap<(BlockNumber, BlockHash), Vec<(Subscription, DecodedLog)>>;
+
+const TRADES: Subscription = Subscription {
+    stream: Stream::Trades,
+    chunk: 0,
+};
+
+/// The positions of followed wallets, kept by the tracker (U33) inside the chain task: it sees
+/// every S2/S3 log in release order and answers with the position facts to send and, at each
+/// finality step, the rows to commit with it.
+///
+/// Each log reaches the ledger once, and a followed wallet's logs reach it in block and log
+/// index order, released and late together: a recovering wallet stays paused until the sweeps
+/// have delivered the blocks its backfill left to them. Every log at or below a finality step's
+/// block arrives before [`WalletLedger::finalize`] of that step.
+pub trait WalletLedger: Send {
+    /// `wallet` is covered from `from` on: resumed from its stored coverage, or new and seeded
+    /// at the block before `from`.
+    fn covered(&mut self, wallet: Wallet, from: BlockNumber);
+
+    /// `wallet` is no longer followed.
+    fn dropped(&mut self, wallet: Wallet);
+
+    /// What the sequencer released, in order; returns the position facts it makes.
+    fn released(&mut self, released: &[Release]) -> Vec<Envelope>;
+
+    /// Final logs the sequencer had already forgotten (finality ran more than 400 blocks behind,
+    /// or the process was down), each once and in block order; returns the position facts.
+    fn late(&mut self, logs: &[DecodedLog]) -> Vec<Envelope>;
+
+    /// A live S2/S3 log the sequencer could not place ([`Arrival::Late`]): below the keys it
+    /// retains, so it cannot be told from a replay, or an S3 log of a block whose refetch was
+    /// given up. The ledger marks the wallets it touches `Unknown(late_log)` until they are
+    /// re-baselined (A §3.3). A sweep that reaches its block before finality passes it hands
+    /// it to [`WalletLedger::late`] too, if it is new.
+    fn arrived_late(&mut self, log: &DecodedLog);
+
+    /// `wallet`'s pending state fell below the 400-block cap and was dropped: its positions are
+    /// `Unknown(finality_stalled)` until they are re-baselined.
+    fn stalled(&mut self, wallet: Wallet);
+
+    /// Finality reached `through`: the position rows to commit with the step.
+    fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition>;
+}
+
+/// A ledger that tracks nothing, while no positions are wanted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoLedger;
+
+impl WalletLedger for NoLedger {
+    fn covered(&mut self, _wallet: Wallet, _from: BlockNumber) {}
+
+    fn dropped(&mut self, _wallet: Wallet) {}
+
+    fn released(&mut self, _released: &[Release]) -> Vec<Envelope> {
+        Vec::new()
+    }
+
+    fn late(&mut self, _logs: &[DecodedLog]) -> Vec<Envelope> {
+        Vec::new()
+    }
+
+    fn arrived_late(&mut self, _log: &DecodedLog) {}
+
+    fn stalled(&mut self, _wallet: Wallet) {}
+
+    fn finalize(&mut self, _through: BlockNumber) -> Vec<FinalizedPosition> {
+        Vec::new()
+    }
+}
+
+/// What the chain task runs on.
+pub struct ChainDeps<S> {
+    /// The clock.
+    pub clock: Arc<dyn Clock>,
+    /// The providers, in configuration order: at least one hot, at most one standby.
+    pub providers: Vec<Arc<Provider>>,
+    /// The contracts.
+    pub registry: ContractRegistry,
+    /// Enriches legs with their markets.
+    pub resolver: Arc<dyn MarketResolver>,
+    /// The facts lane into the engine.
+    pub facts: Arc<dyn FactSink>,
+    /// The store: the cursor, gaps, fills, coverage and seen facts.
+    pub store: Arc<S>,
+    /// What the rules need.
+    pub interest: watch::Receiver<Arc<SourceInterest>>,
+    /// The followed wallets' positions.
+    pub ledger: Box<dyn WalletLedger>,
+    /// Where final resolutions go (lifecycle, U36), if anywhere: the app's
+    /// `SourceLinks::chain_resolutions`.
+    pub resolutions: Option<broadcast::Sender<ChainResolution>>,
+    /// The feed queue's capacity.
+    pub feed_capacity: NonZeroUsize,
+}
+
+/// Counters and sizes of the chain task, for the health page and tests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainStats {
+    /// Blocks between the head and the chain cursor (or the earliest coverage before one).
+    pub finality_lag_blocks: Option<u64>,
+    /// What that lag means.
+    pub finality: FinalityState,
+    /// Whether the feed runs: false while no rule needs the chain.
+    pub connected: bool,
+    /// The newest head read from the feed.
+    pub head: Option<BlockNumber>,
+    /// Logs read from the feed.
+    pub logs_read: u64,
+    /// Probes, backfills, refetches and sweep phases running.
+    pub jobs: usize,
+    /// When the task last ran its once-a-second checks.
+    pub checked_at: Option<UtcMillis>,
+    /// The live log subscriptions wanted.
+    pub subscriptions: usize,
+    /// Logs a sweep found missing under a canonical hash, retracting nothing.
+    pub sweep_missing_total: u64,
+    /// Sweeps that found logs a live subscription missed.
+    pub sweep_found_unseen_total: u64,
+    /// S1 resubscribed after a silence while heads advanced.
+    pub s1_resubscribes: u64,
+    /// Subscriptions resubscribed after two sweeps in a row found logs they missed.
+    pub unseen_resubscribes: u64,
+    /// Subscriptions resubscribed after a provider refused them.
+    pub refused_resubscribes: u64,
+    /// Store writes and reads that failed and are tried again.
+    pub store_errors: u64,
+    /// Log keys the sequencer retains.
+    pub retained_keys: usize,
+    /// Blocks the sequencer remembers as seen, orphaned or given up.
+    pub retained_markers: usize,
+    /// Legs the aggregator keeps.
+    pub retained_legs: usize,
+    /// Blocks with pending logs or legs.
+    pub pending_blocks: usize,
+    /// Pending logs and legs.
+    pub pending_facts: usize,
+    /// Leg updates and position facts waiting to be sent.
+    pub unsent_facts: usize,
+    /// Fill rows and retraction marks waiting to be stored.
+    pub owed_fills: usize,
+    /// Block headers remembered.
+    pub block_times: usize,
+    /// Wallets marked `Unknown(finality_stalled)` in this stall.
+    pub stalled_wallets: usize,
+}
+
+/// Why the chain task ended.
+#[derive(Debug, thiserror::Error)]
+pub enum ChainError {
+    /// The providers make no feed.
+    #[error(transparent)]
+    Feed(#[from] FeedError),
+    /// The store failed: reading the cursor at start, or the revisions the engine recorded.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The engine stopped taking facts.
+    #[error("the engine stopped")]
+    EngineStopped,
+}
+
+/// The running chain task.
+#[derive(Debug)]
+pub struct ChainTask {
+    /// Its health.
+    pub health: watch::Receiver<ChainHealth>,
+    /// Its counters and sizes.
+    pub stats: watch::Receiver<ChainStats>,
+    /// The task, which ends on stop or when the engine stops.
+    pub task: JoinHandle<Result<(), ChainError>>,
+}
+
+/// Starts the chain task.
+pub fn spawn<S>(deps: ChainDeps<S>, stop: StopSignal) -> ChainTask
+where
+    S: ChainStore + SourceCursors + SeenFacts + 'static,
+{
+    let (health_tx, health) = watch::channel(ChainHealth::default());
+    let (stats_tx, stats) = watch::channel(ChainStats::default());
+    let chain = Chain::new(deps, health_tx, stats_tx);
+    ChainTask {
+        health,
+        stats,
+        task: tokio::spawn(chain.run(stop)),
+    }
+}
+
+/// A job's result.
+enum Done {
+    Probe(Result<(ChainBlock, ChainBlock), FetchError>),
+    Backfill(Box<Backfill>, Result<BackfillLogs, FetchError>),
+    Refetch(
+        Refetch,
+        Result<(ProviderName, Vec<(Subscription, RawLog)>), FetchError>,
+    ),
+    Swept(Result<Option<Swept>, FetchError>),
+    Checked(Result<Checked, FetchError>),
+    Headers(Result<(ProviderName, Vec<ChainBlock>), FetchError>),
+    CrossChecked(
+        FactKey,
+        Subscription,
+        Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
+    ),
+}
+
+/// What woke the task.
+enum Wake {
+    Stop,
+    Job(Result<(Id, Done), JoinError>),
+    Feed(FeedEvent),
+    Fallback,
+    Interest(bool),
+    Tick,
+}
+
+/// A backfill to dispatch, built afresh from the head and cursor each time it is tried.
+#[derive(Clone, Debug)]
+struct Request {
+    owing: Owing,
+    /// A gap's first block; `None` from the coverage start.
+    from: Option<BlockNumber>,
+    wallets: Vec<Wallet>,
+    tries: u32,
+}
+
+/// What made a batch of facts, which says whether the pending cap may drop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    /// Logs the sequencer released: once it has forgotten their block, the sweep hands the block
+    /// again as late logs, so what the cap drops comes back.
+    Released,
+    /// Late logs: nothing makes them again. The batch holds finality below it, so the sweep range
+    /// bounds it.
+    Swept,
+}
+
+/// Facts made but not sent yet. A batch waits for its legs' block headers, so a leg's
+/// `occurred_at` is its own block's time, never an estimate: the engine records, and does not
+/// deliver, a fact from before a rule version's activation, comparing the two exactly.
+#[derive(Debug)]
+struct Unsent {
+    made: Made,
+    updates: Vec<LegUpdate>,
+    positions: Vec<Envelope>,
+    /// Legs at or below this block are final: the range a sweep applies, or the cursor.
+    final_through: Option<BlockNumber>,
+    /// Made by a sweep, whose retractions are final.
+    in_sweep: bool,
+    /// Block times already known for it, by block and hash, such as the headers its sweep read.
+    times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+    /// The lowest and the highest block of the logs that made it, whatever it holds: legs,
+    /// retractions or positions. Finality stays below the lowest while it waits, and the pending
+    /// cap drops it, when released logs made it, once the highest is below the cap.
+    blocks: Option<(BlockNumber, BlockNumber)>,
+}
+
+impl Unsent {
+    fn has_leg_at(&self, header: &ChainBlock) -> bool {
+        self.updates.iter().any(|update| match update {
+            LegUpdate::Revised { leg, .. } => {
+                leg.block == header.number && leg.block_hash == Some(header.hash)
+            }
+            LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => false,
+        })
+    }
+
+    /// The blocks of its legs, each with the hash the leg is at: a block's time is its own
+    /// fork's.
+    fn leg_blocks(&self) -> BTreeSet<(BlockNumber, BlockHash)> {
+        self.updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } => Some((leg.block, leg.block_hash?)),
+                LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
+            })
+            .collect()
+    }
+}
+
+/// What the engine recorded of a leg this run has not built yet: its block hash, content hash
+/// and revision.
+#[derive(Clone, Debug)]
+struct Recorded {
+    hash: BlockHash,
+    content: ContentHash,
+    revision: u16,
+}
+
+/// A leg in doubt is compared whole when it has more fills than this; up to it, every part of
+/// its fills is too, to tell a replay that adds fills from one that lacks some.
+const DOUBT_PARTS_UP_TO: usize = 10;
+
+/// A replayed leg whose content differs from what the engine recorded of it at the same block
+/// hash: a provider may have left one of its fills out. It is held, and finality below it,
+/// until the providers were asked for the leg's logs in that block, so an incomplete replay
+/// never replaces the complete leg. It is given up, keeping the recorded leg, once no filter
+/// carries the leg or the head is [`PENDING_CAP_BLOCKS`] past where it was when the leg went in
+/// doubt: a provider staying down never holds finality longer than the pending cap does.
+#[derive(Debug)]
+struct Doubt {
+    block: BlockNumber,
+    hash: BlockHash,
+    /// The head when the leg went in doubt.
+    since: BlockNumber,
+    /// The newest envelope of the leg, not sent yet.
+    envelope: Envelope,
+    recorded: Recorded,
+    checking: bool,
+}
+
+impl Doubt {
+    /// What to send of the leg, given every fill of it the providers returned in its block: at
+    /// the recorded revision when they make the recorded leg, at the next one when a part of
+    /// them does (the replay adds fills), and nothing otherwise: the recorded leg may have a fill
+    /// they all left out, so it is kept.
+    fn resolve(&self, fills: &[SequencedLog]) -> Option<Envelope> {
+        let all = self.envelope_of(fills, self.recorded.revision)?;
+        if content_hash(&all).as_ref() == Some(&self.recorded.content) {
+            return Some(all);
+        }
+        if fills.len() > DOUBT_PARTS_UP_TO {
+            return None;
+        }
+        let whole = (1_u32 << fills.len()).saturating_sub(1);
+        let recorded_part = (1..whole).any(|mask| {
+            let part: Vec<SequencedLog> = fills
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1_u32 << index) != 0)
+                .map(|(_, fill)| fill.clone())
+                .collect();
+            self.envelope_of(&part, 0)
+                .and_then(|envelope| content_hash(&envelope))
+                .as_ref()
+                == Some(&self.recorded.content)
+        });
+        recorded_part.then(|| Envelope {
+            revision: self.recorded.revision.saturating_add(1),
+            ..all
+        })
+    }
+
+    /// The held envelope with the leg `fills` make, at `revision`.
+    fn envelope_of(&self, fills: &[SequencedLog], revision: u16) -> Option<Envelope> {
+        let EventKind::TradeLeg(held) = &self.envelope.kind else {
+            return None;
+        };
+        let released: Vec<Release> = fills.iter().cloned().map(Release::Log).collect();
+        let leg = LegAggregator::new()
+            .apply(&released)
+            .into_iter()
+            .rev()
+            .find_map(|update| match update {
+                LegUpdate::Revised { leg, .. }
+                    if leg.fact_key(ChainId::POLYGON) == self.envelope.fact_key =>
+                {
+                    Some(*leg)
+                }
+                LegUpdate::Revised { .. }
+                | LegUpdate::Retracted { .. }
+                | LegUpdate::Invalid { .. } => None,
+            })?;
+        Some(Envelope {
+            revision,
+            kind: EventKind::TradeLeg(TradeLeg {
+                market: held.market.clone(),
+                ..leg
+            }),
+            ..self.envelope.clone()
+        })
+    }
+}
+
+/// A started filter waiting for its subscriptions' live marks before its backfill.
+#[derive(Debug)]
+struct Awaiting {
+    filter: ChainFilter,
+    carried: BTreeSet<Carried>,
+    since: UtcMillis,
+}
+
+/// A feed gap waiting for its subscription's live mark.
+#[derive(Debug)]
+struct OpenGap {
+    from: Option<BlockNumber>,
+    wallets: Vec<Wallet>,
+}
+
+/// S1 was not read live, from a resume from stored coverage or a feed gap, and no sweep has
+/// judged its cap since.
+#[derive(Clone, Copy, Debug)]
+struct Missed {
+    /// The first block it may have missed; `None`: its coverage start.
+    from: Option<BlockNumber>,
+}
+
+/// A sweep out in its first phase.
+#[derive(Debug, Default)]
+struct Flight {
+    /// The filters running when it was planned.
+    started: BTreeSet<ChainFilter>,
+    /// Blocks seen removed live meanwhile.
+    removed: BTreeMap<BlockHash, BlockNumber>,
+}
+
+/// A swept range in its second phase.
+#[derive(Debug)]
+struct Round {
+    provider: ProviderName,
+    from: BlockNumber,
+    to: ChainBlock,
+    finalized: BlockNumber,
+    flight: Flight,
+    evidence: Evidence,
+    lacking: Vec<Lacking>,
+    resolutions: Vec<DecodedLog>,
+    /// Logs the sequencer had forgotten, handed on once the headers of their blocks are read.
+    late: Vec<DecodedLog>,
+    /// Swept logs the sequencer holds as removed: included again once their block's checked
+    /// header shows their hash.
+    reinclude: Vec<(Subscription, DecodedLog)>,
+    /// The first block whose logs were dropped as removed during the first phase.
+    dropped: Option<BlockNumber>,
+}
+
+#[derive(Debug)]
+enum SweepPhase {
+    Idle { next_at: UtcMillis },
+    Fetching(Flight),
+    Checking(Box<Round>),
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    sweep_missing_total: u64,
+    sweep_found_unseen_total: u64,
+    s1_resubscribes: u64,
+    unseen_resubscribes: u64,
+    refused_resubscribes: u64,
+    store_errors: u64,
+}
+
+struct Chain<S> {
+    clock: Arc<dyn Clock>,
+    providers: Vec<Arc<Provider>>,
+    registry: ContractRegistry,
+    filters: Filters,
+    decoder: Decoder,
+    resolver: Arc<dyn MarketResolver>,
+    facts: Arc<dyn FactSink>,
+    store: Arc<S>,
+    interest: watch::Receiver<Arc<SourceInterest>>,
+    interest_closed: bool,
+    ledger: Box<dyn WalletLedger>,
+    resolutions: Option<broadcast::Sender<ChainResolution>>,
+    feed_capacity: NonZeroUsize,
+    health: watch::Sender<ChainHealth>,
+    stats: watch::Sender<ChainStats>,
+
+    feed: Option<Feed>,
+    status: Option<watch::Receiver<FeedStatus>>,
+    jobs: JoinSet<Done>,
+    sweep_job: Option<Id>,
+    probe_job: Option<Id>,
+    header_job: Option<Id>,
+    /// The provider that served the last headers read for facts: the next read asks it first.
+    headers_from: Option<ProviderName>,
+
+    parts: ChainParts,
+    coverage: Coverage,
+    /// Wanted filters whose stored coverage is still to be read.
+    unread: BTreeSet<ChainFilter>,
+    adding: BTreeSet<ChainFilter>,
+    /// Stopped filters whose stored coverage is still to be deleted.
+    stale: BTreeSet<ChainFilter>,
+    probe_at: UtcMillis,
+    chunks: WalletChunks,
+    subscribed: BTreeMap<Carried, LogFilter>,
+    /// The first block each subscription delivered live from, once the head after its live mark
+    /// is known.
+    live_from: BTreeMap<Carried, Option<BlockNumber>>,
+    awaiting: Vec<Awaiting>,
+    /// Wallets kept paused after a backfill, one pause each, until a sweep has delivered every
+    /// block through the one given: those below a clamped backfill's range, or a given-up one's
+    /// whole range. Their logs then go out in block order with the sweeps' older ones.
+    recovering: Vec<(Wallet, BlockNumber)>,
+    gaps: BTreeMap<Carried, OpenGap>,
+    retries: Vec<(UtcMillis, Request)>,
+    refused_at: BTreeMap<SubscriptionId, UtcMillis>,
+
+    sequencer: Sequencer,
+    legs: LegAggregator,
+    /// Where the revisions of legs the engine had recorded before this aggregator first built
+    /// them start, with the leg's block: a fresh aggregator (a restart, a late leg) counts from
+    /// 0, and the engine rejects a revision below the one it recorded.
+    bases: HashMap<FactKey, (BlockNumber, u16)>,
+    pending: Pending,
+    times: BlockTimes,
+    cursor: Option<ChainBlock>,
+    head: Option<ChainBlock>,
+    head_received_at: Option<UtcMillis>,
+    finalized: Option<BlockNumber>,
+    last_trade_log_at: Option<UtcMillis>,
+    sweep: SweepPhase,
+    /// Facts waiting for their block times, in the order they were made.
+    unsent: VecDeque<Unsent>,
+    /// Fill rows, current or retracted, the store has not taken yet, in the order they were made,
+    /// one per leg and block hash. Finality stays below their blocks until it has. The pending
+    /// cap never drops them: their legs went out, and a provider may leave a log out of every
+    /// later answer under its block's own hash, so nothing would make the row again. A crash
+    /// loses them, and the replay or the sweep makes them again.
+    fills_owed: Vec<StoredFill>,
+    /// What the engine recorded of the legs first built here since their last batch: the
+    /// block hash and content hash of each.
+    recorded: HashMap<FactKey, Recorded>,
+    doubtful: BTreeMap<FactKey, Doubt>,
+    /// Facts released at or below this block are final: the range a sweep is applying.
+    final_through: Option<BlockNumber>,
+    /// Late logs handed on already, by key with their block, until finality passes it: a log
+    /// two subscriptions matched, or a range swept again, is handed on once.
+    late_handed: HashMap<LogKey, BlockNumber>,
+    silence: SilenceWatch,
+    unseen: UnseenWatch,
+    stalled: BTreeSet<Wallet>,
+    /// What S1 missed live and no sweep judged yet: the next sweep that succeeds caps it at an
+    /// hour below the head it read, if it missed more. Kept while its feed gap is open, which may
+    /// go on missing logs, such as through an outage the gap absorbs.
+    trades_missed: Option<Missed>,
+    /// The head S1's cap was last judged at, by a sweep that succeeded: what S1 missed below it,
+    /// that cap judged. A later gap from further back, such as one a provider opens before its
+    /// first head after an outage, is not capped again.
+    trades_judged: Option<BlockNumber>,
+    counters: Counters,
+    logs_read: u64,
+    checked_at: Option<UtcMillis>,
+}
+
+impl<S> Chain<S>
+where
+    S: ChainStore + SourceCursors + SeenFacts + 'static,
+{
+    fn new(
+        deps: ChainDeps<S>,
+        health: watch::Sender<ChainHealth>,
+        stats: watch::Sender<ChainStats>,
+    ) -> Self {
+        let now = deps.clock.now();
+        Self {
+            sequencer: Sequencer::new(Arc::clone(&deps.clock), &deps.registry),
+            filters: Filters::new(&deps.registry),
+            decoder: Decoder::new(deps.registry.clone()),
+            registry: deps.registry,
+            clock: deps.clock,
+            providers: deps.providers,
+            resolver: deps.resolver,
+            facts: deps.facts,
+            store: deps.store,
+            interest: deps.interest,
+            interest_closed: false,
+            ledger: deps.ledger,
+            resolutions: deps.resolutions,
+            feed_capacity: deps.feed_capacity,
+            health,
+            stats,
+            feed: None,
+            status: None,
+            jobs: JoinSet::new(),
+            sweep_job: None,
+            probe_job: None,
+            header_job: None,
+            headers_from: None,
+            parts: ChainParts::default(),
+            coverage: Coverage::new(),
+            unread: BTreeSet::new(),
+            adding: BTreeSet::new(),
+            stale: BTreeSet::new(),
+            probe_at: now,
+            chunks: WalletChunks::new(),
+            subscribed: BTreeMap::new(),
+            live_from: BTreeMap::new(),
+            awaiting: Vec::new(),
+            recovering: Vec::new(),
+            gaps: BTreeMap::new(),
+            retries: Vec::new(),
+            refused_at: BTreeMap::new(),
+            legs: LegAggregator::new(),
+            bases: HashMap::new(),
+            pending: Pending::new(),
+            times: BlockTimes::new(),
+            cursor: None,
+            head: None,
+            head_received_at: None,
+            finalized: None,
+            last_trade_log_at: None,
+            sweep: SweepPhase::Idle { next_at: now },
+            unsent: VecDeque::new(),
+            fills_owed: Vec::new(),
+            recorded: HashMap::new(),
+            doubtful: BTreeMap::new(),
+            final_through: None,
+            late_handed: HashMap::new(),
+            silence: SilenceWatch::new(now),
+            unseen: UnseenWatch::new(),
+            stalled: BTreeSet::new(),
+            trades_missed: None,
+            trades_judged: None,
+            counters: Counters::default(),
+            logs_read: 0,
+            checked_at: None,
+        }
+    }
+
+    async fn run(mut self, stop: StopSignal) -> Result<(), ChainError> {
+        self.cursor = self.store.chain_cursor().await?;
+        self.floor_at_cursor();
+        self.apply_interest().await?;
+        let mut tick_at = self.clock.now();
+        loop {
+            let fallback: Sleep = match self.sequencer.next_fallback() {
+                Some(at) => self.clock.sleep_until(at.saturating_add(REFETCH_GRACE)),
+                None => Box::pin(std::future::pending()),
+            };
+            let tick = self.clock.sleep_until(tick_at);
+            let stopped = stop.stopped();
+            let feed = self.feed.as_ref();
+            let next_event = async move {
+                match feed {
+                    Some(feed) => feed.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let interest_open = !self.interest_closed;
+            let wake = tokio::select! {
+                () = stopped => Wake::Stop,
+                Some(done) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => Wake::Job(done),
+                event = next_event => Wake::Feed(event),
+                () = fallback => Wake::Fallback,
+                changed = self.interest.changed(), if interest_open => Wake::Interest(changed.is_ok()),
+                () = tick => Wake::Tick,
+            };
+            match wake {
+                Wake::Stop => return Ok(()),
+                Wake::Job(Ok((id, done))) => self.done(id, done).await?,
+                Wake::Job(Err(error)) => self.job_failed(&error),
+                Wake::Feed(event) => self.on_feed(event).await?,
+                Wake::Fallback => {
+                    let refetches = self.sequencer.close_expired();
+                    self.release().await?;
+                    for refetch in refetches {
+                        self.spawn_refetch(refetch);
+                    }
+                    self.release().await?;
+                }
+                Wake::Interest(true) => self.apply_interest().await?,
+                Wake::Interest(false) => self.interest_closed = true,
+                Wake::Tick => {
+                    let now = self.clock.now();
+                    tick_at = tick_at.saturating_add(TICK).max(now.saturating_add(TICK));
+                    self.tick(now).await?;
+                    self.checked_at = Some(now);
+                }
+            }
+            self.publish();
+        }
+    }
+
+    // --- interest and subscriptions ---
+
+    async fn apply_interest(&mut self) -> Result<(), ChainError> {
+        let interest = Arc::clone(&*self.interest.borrow_and_update());
+        let parts = ChainParts::of(&interest);
+        if parts.is_idle() {
+            self.go_idle().await;
+            self.parts = parts;
+            return Ok(());
+        }
+        if self.feed.is_none() {
+            let feed = Feed::spawn(
+                Arc::clone(&self.clock),
+                self.providers.clone(),
+                self.feed_capacity,
+            )?;
+            self.status = Some(feed.status());
+            self.feed = Some(feed);
+        }
+        let wanted = parts.filters();
+        self.parts = parts;
+        let removed: Vec<ChainFilter> = self
+            .coverage
+            .filters()
+            .filter(|filter| !wanted.contains(filter))
+            .collect();
+        self.stop_filters(&removed).await;
+        self.adding.retain(|filter| wanted.contains(filter));
+        self.unread.retain(|filter| wanted.contains(filter));
+        let new: Vec<ChainFilter> = wanted
+            .iter()
+            .filter(|filter| {
+                self.coverage.get(**filter).is_none()
+                    && !self.adding.contains(filter)
+                    && !self.unread.contains(filter)
+            })
+            .copied()
+            .collect();
+        for filter in new {
+            // A filter stopped here whose stored coverage is not deleted yet starts afresh; the
+            // coverage it is started with replaces the stale one.
+            if self.stale.remove(&filter) {
+                self.adding.insert(filter);
+            } else {
+                self.unread.insert(filter);
+            }
+        }
+        let resumed = self.read_coverage().await;
+        self.resubscribe();
+        self.started(resumed);
+        self.spawn_probe();
+        Ok(())
+    }
+
+    /// Reads the stored coverage of the filters waiting for it: a stored one resumes, one with
+    /// none starts at the head. A failed read leaves them waiting for the next tick: an error is
+    /// not "no coverage", and a filter started at the head would skip what its stored coverage
+    /// still owes. Returns the resumed filters.
+    async fn read_coverage(&mut self) -> Vec<ChainFilter> {
+        if self.unread.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<CursorKey> = self
+            .unread
+            .iter()
+            .map(|filter| CursorKey::CoveredFrom(*filter))
+            .collect();
+        let stored = match self.store.source_cursors(&keys).await {
+            Ok(cursors) => Coverage::stored(&cursors),
+            Err(error) => {
+                warn!(%error, "stored chain coverage could not be read; it is read again");
+                self.store_failed();
+                return Vec::new();
+            }
+        };
+        let mut resumed = Vec::new();
+        for filter in std::mem::take(&mut self.unread) {
+            match stored.get(&filter) {
+                Some(from) => {
+                    self.cover(filter, *from);
+                    if filter == ChainFilter::Trades {
+                        self.note_trades_missed(None);
+                    }
+                    resumed.push(filter);
+                }
+                None => {
+                    self.adding.insert(filter);
+                }
+            }
+        }
+        resumed
+    }
+
+    /// Deletes the stored coverage of stopped filters. A failed delete is tried again at the
+    /// next tick: a filter followed again later must never resume from coverage with a hole.
+    async fn delete_coverage(&mut self) {
+        if self.stale.is_empty() {
+            return;
+        }
+        let keys = self
+            .stale
+            .iter()
+            .map(|filter| CursorKey::CoveredFrom(*filter))
+            .collect();
+        match self.store.delete_source_cursors(keys).await {
+            Ok(_) => self.stale.clear(),
+            Err(error) => {
+                warn!(%error, "stopped chain filters' coverage could not be deleted; it is tried again");
+                self.store_failed();
+            }
+        }
+    }
+
+    fn store_failed(&mut self) {
+        self.counters.store_errors = self.counters.store_errors.saturating_add(1);
+    }
+
+    /// Covers `filter` from `from` in memory; its coverage is already stored.
+    fn cover(&mut self, filter: ChainFilter, from: BlockNumber) {
+        self.coverage.set(filter, from);
+        if let ChainFilter::Wallet(wallet) = filter {
+            self.ledger.covered(wallet, from);
+        }
+    }
+
+    /// Stops `filters` and forgets their stored coverage, so a later start begins afresh.
+    async fn stop_filters(&mut self, filters: &[ChainFilter]) {
+        if filters.is_empty() {
+            return;
+        }
+        for filter in filters {
+            self.coverage.remove(*filter);
+            if let ChainFilter::Wallet(wallet) = filter {
+                self.ledger.dropped(*wallet);
+            }
+        }
+        let stopped: Vec<Awaiting> = self
+            .awaiting
+            .extract_if(.., |waiting| filters.contains(&waiting.filter))
+            .collect();
+        for waiting in stopped {
+            if let ChainFilter::Wallet(wallet) = waiting.filter {
+                self.sequencer.resume_wallet(wallet);
+            }
+        }
+        let recovering: Vec<(Wallet, BlockNumber)> = self
+            .recovering
+            .extract_if(.., |(wallet, _)| {
+                filters.contains(&ChainFilter::Wallet(*wallet))
+            })
+            .collect();
+        for (wallet, _) in recovering {
+            self.sequencer.resume_wallet(wallet);
+        }
+        self.stale.extend(filters.iter().copied());
+        self.delete_coverage().await;
+    }
+
+    /// Closes the feed and forgets every filter: no rule needs the chain.
+    async fn go_idle(&mut self) {
+        let running: Vec<ChainFilter> = self.coverage.filters().collect();
+        if self.feed.is_none() && running.is_empty() && self.adding.is_empty() {
+            return;
+        }
+        self.stop_filters(&running).await;
+        let now = self.clock.now();
+        self.unread.clear();
+        self.feed = None;
+        self.status = None;
+        self.jobs = JoinSet::new();
+        self.sweep_job = None;
+        self.probe_job = None;
+        self.header_job = None;
+        self.adding.clear();
+        self.chunks.clear();
+        self.subscribed.clear();
+        self.live_from.clear();
+        self.awaiting.clear();
+        self.recovering.clear();
+        self.gaps.clear();
+        self.retries.clear();
+        self.refused_at.clear();
+        self.sequencer = Sequencer::new(Arc::clone(&self.clock), &self.registry);
+        self.floor_at_cursor();
+        self.legs = LegAggregator::new();
+        self.bases.clear();
+        self.pending.clear();
+        self.sweep = SweepPhase::Idle { next_at: now };
+        self.unsent.clear();
+        self.recorded.clear();
+        self.doubtful.clear();
+        self.final_through = None;
+        self.late_handed.clear();
+        self.unseen = UnseenWatch::new();
+        self.stalled.clear();
+    }
+
+    /// Puts a new sequencer's late floor above the durable cursor. A log at or below it is final
+    /// and was handed on, before a restart or before the chain went idle: it arrives late, as it
+    /// would have had the sequencer stayed, and a removal of it retracts nothing.
+    fn floor_at_cursor(&mut self) {
+        if let Some(cursor) = self.cursor {
+            self.sequencer.prune_through(cursor.number);
+        }
+    }
+
+    /// Asks the providers for the head and `finalized`, to start the filters being added.
+    fn spawn_probe(&mut self) {
+        if self.adding.is_empty() || self.probe_job.is_some() || self.clock.now() < self.probe_at {
+            return;
+        }
+        let providers = self.providers.clone();
+        let handle = self.jobs.spawn(async move {
+            let probed = on_first(&providers, |provider| async move {
+                let head = provider
+                    .block(BlockTag::Latest)
+                    .await?
+                    .ok_or(FetchError::NoBlock(BlockTag::Latest))?;
+                let finalized = provider
+                    .block(BlockTag::Finalized)
+                    .await?
+                    .ok_or(FetchError::NoBlock(BlockTag::Finalized))?;
+                Ok((head, finalized))
+            })
+            .await;
+            Done::Probe(probed.map(|(_, blocks)| blocks))
+        });
+        self.probe_job = Some(handle.id());
+    }
+
+    /// Starts the filters being added: S1 and S4 at the head, a wallet after `finalized`; their
+    /// coverage is stored before they are subscribed.
+    async fn probed(&mut self, probed: Result<(ChainBlock, ChainBlock), FetchError>) {
+        let now = self.clock.now();
+        let (head, finalized) = match probed {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                warn!(%error, "the chain head could not be read to start a filter");
+                self.probe_at = now.saturating_add(PROBE_RETRY);
+                return;
+            }
+        };
+        self.times.record(head);
+        self.times.record(finalized);
+        self.note_finalized(finalized.number);
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let wanted = self.parts.filters();
+        let mut starts = Vec::new();
+        let mut gaps = Vec::new();
+        for filter in std::mem::take(&mut self.adding) {
+            if !wanted.contains(&filter) {
+                continue;
+            }
+            let start = match filter {
+                ChainFilter::Trades | ChainFilter::Resolutions => head.number,
+                ChainFilter::Wallet(_) => next(finalized.number),
+            };
+            let from = cursor.map_or(start, |cursor| start.max(next(cursor)));
+            if !matches!(filter, ChainFilter::Wallet(_))
+                && let Some((first, last)) = idle_gap(cursor, from)
+            {
+                gaps.push(Gap {
+                    filter,
+                    from: first,
+                    through: last,
+                    reason: GapReason::IdleStart,
+                    recorded_at: now,
+                });
+            }
+            starts.push((filter, from));
+        }
+        if starts.is_empty() {
+            return;
+        }
+        // The gap goes first: a crash before the coverage leaves the filter to start again,
+        // recording another gap, but never covered with its gap unrecorded.
+        for gap in gaps {
+            if let Err(error) = self.store.record_gap(gap).await {
+                warn!(%error, "an idle start's gap could not be recorded; the filters start later");
+                self.store_failed();
+                self.adding.extend(starts.iter().map(|(filter, _)| *filter));
+                self.probe_at = now.saturating_add(PROBE_RETRY);
+                return;
+            }
+        }
+        if let Err(error) = self.store.set_coverage(starts.clone()).await {
+            warn!(%error, "chain coverage could not be stored; the filters start later");
+            self.store_failed();
+            self.adding.extend(starts.iter().map(|(filter, _)| *filter));
+            self.probe_at = now.saturating_add(PROBE_RETRY);
+            return;
+        }
+        for (filter, from) in &starts {
+            self.cover(*filter, *from);
+        }
+        self.resubscribe();
+        self.started(starts.into_iter().map(|(filter, _)| filter).collect());
+    }
+
+    /// Subscribes what the covered filters need and unsubscribes the rest.
+    fn resubscribe(&mut self) {
+        let wallets: BTreeSet<Wallet> = self
+            .parts
+            .wallets
+            .iter()
+            .filter(|wallet| self.coverage.get(ChainFilter::Wallet(**wallet)).is_some())
+            .copied()
+            .collect();
+        self.chunks.set(&wallets);
+        let covered = ChainParts {
+            trades: self.parts.trades && self.coverage.get(ChainFilter::Trades).is_some(),
+            // S4 has no live subscription: resolutions are published only once final, so the
+            // sweep that reads them by range as finality advances is all they need, and a live
+            // log would only wait for that sweep.
+            resolutions: false,
+            wallets,
+        };
+        let wanted = wanted(&covered, &self.chunks, &self.filters);
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        let now = self.clock.now();
+        for (carried, filter) in &wanted {
+            if self.subscribed.get(carried) != Some(filter) {
+                feed.subscribe(carried.id(), filter.clone());
+                self.live_from.remove(carried);
+                if *carried == Carried::Trades {
+                    self.silence.heard(now);
+                }
+            }
+        }
+        for carried in self.subscribed.keys() {
+            if !wanted.contains_key(carried) {
+                feed.unsubscribe(carried.id());
+            }
+        }
+        self.live_from
+            .retain(|carried, _| wanted.contains_key(carried));
+        let closed: Vec<Carried> = self
+            .gaps
+            .keys()
+            .filter(|carried| !wanted.contains_key(carried))
+            .copied()
+            .collect();
+        self.subscribed = wanted;
+        for carried in closed {
+            if let Some(gap) = self.gaps.remove(&carried) {
+                self.resume(&gap.wallets);
+            }
+        }
+    }
+
+    /// Queues the backfill of each started filter until its subscriptions are live; a wallet
+    /// is paused meanwhile, so its live logs wait for the older ones.
+    fn started(&mut self, filters: Vec<ChainFilter>) {
+        let now = self.clock.now();
+        for filter in filters {
+            let carried = match filter {
+                ChainFilter::Trades => BTreeSet::from([Carried::Trades]),
+                ChainFilter::Resolutions => continue,
+                ChainFilter::Wallet(wallet) => {
+                    let Some(chunk) = self.chunks.chunk_of(&wallet) else {
+                        continue;
+                    };
+                    self.sequencer.pause_wallet(wallet);
+                    BTreeSet::from([
+                        Carried::Fills(chunk),
+                        Carried::TransfersFrom(chunk),
+                        Carried::TransfersTo(chunk),
+                    ])
+                }
+            };
+            self.awaiting.push(Awaiting {
+                filter,
+                carried,
+                since: now,
+            });
+        }
+    }
+
+    fn resume(&mut self, wallets: &[Wallet]) {
+        for wallet in wallets {
+            self.sequencer.resume_wallet(*wallet);
+        }
+    }
+
+    /// Keeps `wallets` paused until a sweep has delivered every block through `through`; at
+    /// once resumes them if finality already passed it.
+    fn recover(&mut self, wallets: &[Wallet], through: BlockNumber) {
+        if self.cursor.is_some_and(|cursor| cursor.number >= through) {
+            self.resume(wallets);
+            return;
+        }
+        self.recovering
+            .extend(wallets.iter().map(|wallet| (*wallet, through)));
+    }
+
+    /// Resumes each recovering wallet `round` delivered whole through its block, planned with
+    /// the wallet followed. Called after the round's late logs reached the ledger, so the
+    /// wallet's held logs follow them.
+    fn recovered(&mut self, round: &Round, canonical: &BTreeMap<BlockNumber, BlockHash>) {
+        let Some(delivered) = self.delivered(round, canonical) else {
+            return;
+        };
+        let started = &round.flight.started;
+        let resumed: Vec<(Wallet, BlockNumber)> = self
+            .recovering
+            .extract_if(.., |(wallet, through)| {
+                *through <= delivered && started.contains(&ChainFilter::Wallet(*wallet))
+            })
+            .collect();
+        for (wallet, _) in resumed {
+            self.sequencer.resume_wallet(wallet);
+        }
+    }
+
+    // --- the feed ---
+
+    async fn on_feed(&mut self, event: FeedEvent) -> Result<(), ChainError> {
+        match event {
+            FeedEvent::Head {
+                provider,
+                head,
+                received_at,
+            } => self.on_head(&provider, head, received_at).await?,
+            FeedEvent::Log {
+                provider,
+                subscription,
+                log,
+                received_at,
+            } => {
+                self.logs_read = self.logs_read.saturating_add(1);
+                self.on_log(&provider, subscription, &log, received_at)
+                    .await?;
+            }
+            FeedEvent::Live { subscription, .. } => self.on_live(Carried::of(subscription)),
+            FeedEvent::Gap { subscription, from } => self.on_gap(Carried::of(subscription), from),
+        }
+        Ok(())
+    }
+
+    /// A head `provider`'s socket brought, received at `received_at`: it closes that provider's
+    /// groups of earlier blocks.
+    async fn on_head(
+        &mut self,
+        provider: &ProviderName,
+        head: ChainBlock,
+        received_at: UtcMillis,
+    ) -> Result<(), ChainError> {
+        self.sequencer.on_head(provider, head.number);
+        self.take_head(head, received_at).await
+    }
+
+    /// Where the chain is: a socket's head, or one a sweep read far past the sockets' stale one
+    /// (see [`Self::swept`]).
+    async fn take_head(
+        &mut self,
+        head: ChainBlock,
+        received_at: UtcMillis,
+    ) -> Result<(), ChainError> {
+        self.times.record(head);
+        if self.head.is_none_or(|known| head.number > known.number) {
+            for from in self.live_from.values_mut() {
+                from.get_or_insert(next(head.number));
+            }
+            self.head = Some(head);
+            self.head_received_at = Some(received_at);
+            self.silence.head();
+        }
+        self.release().await?;
+        self.cap_pending();
+        Ok(())
+    }
+
+    async fn on_log(
+        &mut self,
+        provider: &ProviderName,
+        id: SubscriptionId,
+        raw: &RawLog,
+        received_at: UtcMillis,
+    ) -> Result<(), ChainError> {
+        let carried = Carried::of(id);
+        let (Some(subscription), true) = (
+            carried.subscription(),
+            self.subscribed.contains_key(&carried),
+        ) else {
+            return Ok(());
+        };
+        if carried == Carried::Trades {
+            self.silence.heard(received_at);
+            self.last_trade_log_at = Some(received_at);
+        }
+        // A log that does not decode is counted by the decoder; it is not a fact.
+        let Ok(log) = self.decoder.decode(raw) else {
+            return Ok(());
+        };
+        if log.removed {
+            if let SweepPhase::Fetching(Flight { removed, .. }) = &mut self.sweep {
+                removed.insert(raw.block_hash, raw.block);
+            }
+            if let SweepPhase::Checking(round) = &mut self.sweep {
+                round.flight.removed.insert(raw.block_hash, raw.block);
+            }
+        } else if !self.coverage.covers(&log) {
+            return Ok(());
+        }
+        let wallet_log = (subscription.stream != Stream::Trades).then(|| log.clone());
+        let arrival = self.sequencer.on_log(provider, subscription, log);
+        if arrival == Arrival::Late
+            && let Some(log) = wallet_log
+        {
+            self.ledger.arrived_late(&log);
+        }
+        self.release().await
+    }
+
+    fn on_live(&mut self, carried: Carried) {
+        if !self.subscribed.contains_key(&carried) {
+            return;
+        }
+        // A resubscribe confirms its new generation before the old one goes, so the stream stays
+        // whole: only a gap or a new filter moves where it is live from.
+        let head = self.status_head();
+        self.live_from
+            .entry(carried)
+            .or_insert_with(|| head.map(next));
+        for waiting in &mut self.awaiting {
+            waiting.carried.remove(&carried);
+        }
+        let ready: Vec<Awaiting> = self
+            .awaiting
+            .extract_if(.., |waiting| waiting.carried.is_empty())
+            .collect();
+        for waiting in ready {
+            self.dispatch(Request::filter(waiting.filter));
+        }
+        if let Some(gap) = self.gaps.remove(&carried) {
+            self.dispatch(Request {
+                owing: Owing::Gap(carried),
+                from: gap.from,
+                wallets: gap.wallets,
+                tries: 0,
+            });
+        }
+    }
+
+    fn on_gap(&mut self, carried: Carried, from: Option<BlockNumber>) {
+        if !self.subscribed.contains_key(&carried) {
+            return;
+        }
+        self.live_from.remove(&carried);
+        if carried == Carried::Trades {
+            self.note_trades_missed(from);
+        }
+        if let Some(gap) = self.gaps.get_mut(&carried) {
+            gap.from = gap.from.zip(from).map(|(open, new)| open.min(new));
+            return;
+        }
+        let wallets = carried
+            .chunk()
+            .map(|chunk| self.chunks.wallets(chunk))
+            .unwrap_or_default();
+        for wallet in &wallets {
+            self.sequencer.pause_wallet(*wallet);
+        }
+        self.gaps.insert(carried, OpenGap { from, wallets });
+    }
+
+    // --- jobs ---
+
+    async fn done(&mut self, id: Id, done: Done) -> Result<(), ChainError> {
+        match done {
+            Done::Probe(probed) => {
+                self.probe_job = None;
+                self.probed(probed).await;
+                self.spawn_probe();
+            }
+            Done::Backfill(backfill, fetched) => self.backfilled(*backfill, fetched).await?,
+            Done::Refetch(refetch, fetched) => self.refetched(&refetch, fetched).await?,
+            Done::Swept(swept) => {
+                if self.sweep_job == Some(id) {
+                    self.sweep_job = None;
+                    self.swept(swept).await?;
+                }
+            }
+            Done::Checked(checked) => {
+                if self.sweep_job == Some(id) {
+                    self.sweep_job = None;
+                    self.checked(checked).await?;
+                }
+            }
+            Done::Headers(read) => {
+                if self.header_job == Some(id) {
+                    self.header_job = None;
+                }
+                self.headers_read(read).await?;
+            }
+            Done::CrossChecked(key, subscription, answers) => {
+                self.cross_checked(key, subscription, answers).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn job_failed(&mut self, error: &JoinError) {
+        warn!(%error, "a chain job ended without a result");
+        if self.sweep_job == Some(error.id()) {
+            self.sweep_job = None;
+            self.sweep = SweepPhase::Idle {
+                next_at: self.clock.now().saturating_add(SWEEP_EVERY),
+            };
+        }
+        if self.probe_job == Some(error.id()) {
+            self.probe_job = None;
+        }
+        if self.header_job == Some(error.id()) {
+            self.header_job = None;
+        }
+    }
+
+    fn status_head(&self) -> Option<BlockNumber> {
+        let status = self
+            .status
+            .as_ref()
+            .and_then(|status| status.borrow().head.map(|head| head.number));
+        status.max(self.head.map(|head| head.number))
+    }
+
+    /// The first block the filters of `carried` cover after the cursor.
+    fn carried_start(&self, carried: Carried) -> Option<BlockNumber> {
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        match carried.chunk() {
+            None => self.coverage.start(ChainFilter::Trades, cursor),
+            Some(chunk) => self
+                .chunks
+                .wallets(chunk)
+                .into_iter()
+                .filter_map(|wallet| self.coverage.start(ChainFilter::Wallet(wallet), cursor))
+                .min(),
+        }
+    }
+
+    /// Starts `request`'s backfill from its start, the cursor and the backfill window up to the
+    /// feed's current head; with nothing to fetch its wallets resume at once.
+    fn dispatch(&mut self, request: Request) {
+        let Some(head) = self.status_head() else {
+            let at = self.clock.now().saturating_add(BACKFILL_RETRY);
+            self.retries.push((at, request));
+            return;
+        };
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let found: Option<(BlockNumber, Vec<(Subscription, LogFilter)>)> = match request.owing {
+            Owing::Filter(ChainFilter::Trades) => self
+                .coverage
+                .start(ChainFilter::Trades, cursor)
+                .zip(self.filters.trades())
+                .map(|(start, filter)| (start, vec![(TRADES, filter)])),
+            Owing::Filter(filter @ ChainFilter::Wallet(wallet)) => {
+                self.coverage.start(filter, cursor).map(|start| {
+                    let filters = self
+                        .filters
+                        .wallet(wallet)
+                        .into_iter()
+                        .map(|(stream, filter)| (fetch_subscription(stream), filter))
+                        .collect();
+                    (start, filters)
+                })
+            }
+            Owing::Filter(ChainFilter::Resolutions) => None,
+            Owing::Gap(carried) => carried
+                .subscription()
+                .zip(self.subscribed.get(&carried).cloned())
+                .zip(request.from.or_else(|| self.carried_start(carried)))
+                .map(|((subscription, filter), start)| (start, vec![(subscription, filter)])),
+        };
+        let floor = BlockNumber::new(head.get().saturating_sub(BACKFILL_WINDOW));
+        let Some((start, filters)) = found else {
+            self.resume(&request.wallets);
+            return;
+        };
+        let from = start.max(floor).max(cursor.map_or(start, next));
+        if from > head {
+            self.resume(&request.wallets);
+            return;
+        }
+        let backfill = Backfill {
+            owing: request.owing,
+            filters,
+            start,
+            from,
+            to: head,
+            wallets: request.wallets,
+            tries: request.tries,
+        };
+        let providers = self.providers.clone();
+        self.jobs.spawn(async move {
+            let fetched = fetch(&providers, &backfill).await;
+            Done::Backfill(Box::new(backfill), fetched)
+        });
+    }
+
+    async fn backfilled(
+        &mut self,
+        backfill: Backfill,
+        fetched: Result<BackfillLogs, FetchError>,
+    ) -> Result<(), ChainError> {
+        match fetched {
+            Ok((provider, logs)) => {
+                let cursor = self.cursor.map(|cursor| cursor.number);
+                let mut keys = HashSet::new();
+                let mut blocks = FetchedBlocks::new();
+                for (subscription, raws) in logs {
+                    for log in raws.iter().filter_map(|raw| self.decoder.decode(raw).ok()) {
+                        let swept = cursor.is_some_and(|cursor| log.block <= cursor);
+                        if log.removed || swept || !self.coverage.covers(&log) {
+                            continue;
+                        }
+                        if keys.insert((subscription, log.key)) {
+                            blocks
+                                .entry((log.block, log.key.block_hash))
+                                .or_default()
+                                .push((subscription, log));
+                        }
+                    }
+                }
+                // A log the sequencer finds late is below its floor, in a block the sweep
+                // delivers once final.
+                let _fetched = self.deliver_blocks(&provider, blocks, Fetch::Unchecked);
+                match previous(backfill.from).filter(|_| backfill.from > backfill.start) {
+                    Some(below) => self.recover(&backfill.wallets, below),
+                    None => self.resume(&backfill.wallets),
+                }
+            }
+            Err(error) => {
+                let tries = backfill.tries.saturating_add(1);
+                if tries < BACKFILL_TRIES {
+                    let at = self.clock.now().saturating_add(BACKFILL_RETRY);
+                    // The first block owed, not the window's: a retry clamps again, and its
+                    // wallets recover through the sweeps below what it fetches.
+                    let from = matches!(backfill.owing, Owing::Gap(_)).then_some(backfill.start);
+                    self.retries.push((
+                        at,
+                        Request {
+                            owing: backfill.owing,
+                            from,
+                            wallets: backfill.wallets,
+                            tries,
+                        },
+                    ));
+                } else {
+                    warn!(%error, owing = ?backfill.owing, "a backfill is given up; sweeps deliver its blocks once final");
+                    self.recover(&backfill.wallets, backfill.to);
+                }
+            }
+        }
+        self.release().await
+    }
+
+    /// Refetches a block the fallback timer closed a group of, on its provider first.
+    fn spawn_refetch(&mut self, refetch: Refetch) {
+        let subscription = refetch.subscription;
+        let filters: Vec<(Subscription, LogFilter)> = match subscription.stream {
+            Stream::Trades => Vec::new(),
+            Stream::WalletFills => self
+                .filters
+                .fills(&self.chunks.wallets(subscription.chunk))
+                .map(|filter| (subscription, filter))
+                .into_iter()
+                .collect(),
+            Stream::WalletTransfers => self
+                .chunks
+                .chunks()
+                .flat_map(|chunk| {
+                    let wallets = self.chunks.wallets(chunk);
+                    let transfers = Subscription {
+                        stream: Stream::WalletTransfers,
+                        chunk,
+                    };
+                    [
+                        self.filters.transfers_from(&wallets),
+                        self.filters.transfers_to(&wallets),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(move |filter| (transfers, filter))
+                })
+                .collect(),
+        };
+        if filters.is_empty() {
+            self.sequencer.give_up(&refetch);
+            return;
+        }
+        let mut providers = self.providers.clone();
+        providers.sort_by_key(|provider| provider.config().name() != &refetch.provider);
+        self.jobs.spawn(async move {
+            let hash = refetch.block_hash;
+            let fetched = on_first(&providers, |provider| {
+                let filters = &filters;
+                async move {
+                    let mut logs = Vec::new();
+                    for (subscription, filter) in filters {
+                        for raw in provider.get_logs_at(filter, hash).await? {
+                            logs.push((*subscription, raw));
+                        }
+                    }
+                    Ok(logs)
+                }
+            })
+            .await;
+            Done::Refetch(refetch, fetched)
+        });
+    }
+
+    async fn refetched(
+        &mut self,
+        refetch: &Refetch,
+        fetched: Result<(ProviderName, Vec<(Subscription, RawLog)>), FetchError>,
+    ) -> Result<(), ChainError> {
+        match fetched {
+            Ok((provider, raws)) => {
+                let mut keys = HashSet::new();
+                let logs: Vec<(Subscription, DecodedLog)> = raws
+                    .iter()
+                    .filter_map(|(subscription, raw)| {
+                        let log = self.decoder.decode(raw).ok()?;
+                        let fresh =
+                            self.coverage.covers(&log) && keys.insert((*subscription, log.key));
+                        fresh.then_some((*subscription, log))
+                    })
+                    .collect();
+                // A refetched block is recent: a late log here is one the sweep delivers.
+                let _fetched = self.sequencer.on_refetched(&provider, refetch, logs);
+            }
+            Err(error) => {
+                warn!(%error, block = refetch.block.get(), "a held block could not be refetched; it is given up");
+                self.sequencer.give_up(refetch);
+            }
+        }
+        self.release().await
+    }
+
+    // --- the tick ---
+
+    async fn tick(&mut self, now: UtcMillis) -> Result<(), ChainError> {
+        let due: Vec<Awaiting> = self
+            .awaiting
+            .extract_if(.., |waiting| {
+                now.saturating_duration_since(waiting.since) >= LIVE_WAIT
+            })
+            .collect();
+        for waiting in due {
+            self.dispatch(Request::filter(waiting.filter));
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retries)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.retries = later;
+        for (_, request) in due {
+            self.dispatch(request);
+        }
+        let resumed = self.read_coverage().await;
+        if !resumed.is_empty() {
+            self.resubscribe();
+            self.started(resumed);
+        }
+        self.delete_coverage().await;
+        self.send_unsent().await?;
+        self.store_fills().await;
+        self.spawn_cross_checks();
+        self.spawn_probe();
+        self.watchdogs(now);
+        if matches!(self.sweep, SweepPhase::Idle { next_at } if now >= next_at) {
+            self.start_sweep(now);
+        }
+        Ok(())
+    }
+
+    fn watchdogs(&mut self, now: UtcMillis) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        if self.subscribed.contains_key(&Carried::Trades) && self.silence.due(now) {
+            feed.resubscribe(SubscriptionId::Trades);
+            self.counters.s1_resubscribes = self.counters.s1_resubscribes.saturating_add(1);
+        }
+        let refused: BTreeSet<SubscriptionId> =
+            self.status.as_ref().map_or_else(BTreeSet::new, |status| {
+                status
+                    .borrow()
+                    .providers
+                    .iter()
+                    .flat_map(|provider| provider.refused.iter().copied())
+                    .collect()
+            });
+        self.refused_at.retain(|id, _| refused.contains(id));
+        for id in refused {
+            let due = self
+                .refused_at
+                .get(&id)
+                .is_none_or(|at| now.saturating_duration_since(*at) >= REFUSED_RETRY);
+            if due && self.subscribed.contains_key(&Carried::of(id)) {
+                feed.resubscribe(id);
+                self.refused_at.insert(id, now);
+                self.counters.refused_resubscribes =
+                    self.counters.refused_resubscribes.saturating_add(1);
+            }
+        }
+    }
+
+    // --- sweeps ---
+
+    /// S1 may have missed logs live from `from` on (`None`: its coverage start).
+    fn note_trades_missed(&mut self, from: Option<BlockNumber>) {
+        // `None`, the coverage start, sorts before every block.
+        let from = self
+            .trades_missed
+            .map_or(from, |missed| missed.from.min(from));
+        self.trades_missed = Some(Missed { from });
+    }
+
+    /// Judges S1's cap at `head`, read by a sweep that succeeded: a failed one judges nothing, so
+    /// what S1 missed meanwhile is still judged once a sweep succeeds. Returns false when the
+    /// cap's gap could not be recorded: the sweep's range is then dropped, so finality never
+    /// passes S1 the cap leaves out before its gap is recorded.
+    async fn judge_trades(&mut self, head: BlockNumber, missed: Missed) -> bool {
+        if self.coverage.get(ChainFilter::Trades).is_some() {
+            if !self.cap_trades(head, missed.from).await {
+                return false;
+            }
+            self.trades_judged = Some(head);
+        }
+        if !self.gaps.contains_key(&Carried::Trades) {
+            self.trades_missed = None;
+        }
+        true
+    }
+
+    /// Caps S1's coverage at an hour below `head`, recording what it leaves out as a gap, when S1
+    /// missed logs live from more than an hour below it: from `missed` on (`None`: its coverage
+    /// start), above the head an earlier cap was judged at. Only an S1 that was not read live is
+    /// capped (a resume, a feed gap): one read live all along was delivered as it happened,
+    /// however far its sweep lags.
+    /// Returns false when the gap could not be recorded, so nothing was capped.
+    async fn cap_trades(&mut self, head: BlockNumber, missed: Option<BlockNumber>) -> bool {
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let Some(start) = self.coverage.start(ChainFilter::Trades, cursor) else {
+            return true;
+        };
+        let first_missed = [missed, self.trades_judged]
+            .into_iter()
+            .flatten()
+            .fold(start, BlockNumber::max);
+        if capped_start(first_missed, head).1.is_none() {
+            return true;
+        }
+        let (capped, Some((from, through))) = capped_start(start, head) else {
+            return true;
+        };
+        let gap = Gap {
+            filter: ChainFilter::Trades,
+            from,
+            through,
+            reason: GapReason::BackfillCap,
+            recorded_at: self.clock.now(),
+        };
+        if let Err(error) = self.store.record_gap(gap).await {
+            warn!(%error, "S1's backfill cap gap could not be recorded; the sweep waits");
+            self.store_failed();
+            return false;
+        }
+        self.coverage.set(ChainFilter::Trades, capped);
+        if let Err(error) = self
+            .store
+            .set_coverage(vec![(ChainFilter::Trades, capped)])
+            .await
+        {
+            // The gap is recorded: a restart from the older coverage caps it again, recording an
+            // overlapping gap, which hides nothing.
+            warn!(%error, "S1's capped coverage could not be stored; it is capped again after a restart");
+            self.store_failed();
+        }
+        true
+    }
+
+    fn start_sweep(&mut self, now: UtcMillis) {
+        if self.status_head().is_none() {
+            return;
+        }
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut filters = Vec::new();
+        for (carried, filter, built) in [
+            (Carried::Trades, ChainFilter::Trades, self.filters.trades()),
+            (
+                Carried::Resolutions,
+                ChainFilter::Resolutions,
+                self.filters.resolutions(),
+            ),
+        ] {
+            if let (Some(start), Some(built)) = (self.coverage.start(filter, cursor), built) {
+                filters.push((carried, built, start));
+            }
+        }
+        for chunk in self.chunks.chunks() {
+            let Some(start) = self.carried_start(Carried::Fills(chunk)) else {
+                continue;
+            };
+            for carried in [
+                Carried::Fills(chunk),
+                Carried::TransfersFrom(chunk),
+                Carried::TransfersTo(chunk),
+            ] {
+                if let Some(built) = self.filters.of(carried, &self.chunks) {
+                    filters.push((carried, built, start));
+                }
+            }
+        }
+        let Some(from) = filters.iter().map(|(_, _, start)| *start).min() else {
+            self.sweep = SweepPhase::Idle {
+                next_at: now.saturating_add(SWEEP_EVERY),
+            };
+            return;
+        };
+        // The sweep reads the head S1's cap is judged at itself: one from the sockets may be from
+        // before an outage, and waiting for a fresher one would hold every filter's sweeps.
+        let head = if self.trades_missed.is_some() {
+            HeadRead::Read
+        } else {
+            HeadRead::Skip
+        };
+        let plan = SweepPlan {
+            from,
+            filters,
+            head,
+        };
+        let providers = self.sweep_providers();
+        let store = Arc::clone(&self.store);
+        let handle = self
+            .jobs
+            .spawn(async move { Done::Swept(finality::sweep(&providers, &*store, &plan).await) });
+        self.sweep_job = Some(handle.id());
+        self.sweep = SweepPhase::Fetching(Flight {
+            started: self.coverage.filters().collect(),
+            removed: BTreeMap::new(),
+        });
+    }
+
+    /// The providers in sweep order: the standby first while finality is far behind.
+    fn sweep_providers(&self) -> Vec<Arc<Provider>> {
+        let mut providers = self.providers.clone();
+        if self.finality_state() == FinalityState::OtherProvider {
+            providers.sort_by_key(|provider| provider.config().role() == ProviderRole::Hot);
+        }
+        providers
+    }
+
+    fn lag(&self) -> Option<u64> {
+        let head = self.status_head()?;
+        let base = match self.cursor {
+            Some(cursor) => cursor.number,
+            None => previous(
+                self.coverage
+                    .filters()
+                    .filter_map(|filter| self.coverage.get(filter))
+                    .min()?,
+            )?,
+        };
+        Some(head.get().saturating_sub(base.get()))
+    }
+
+    fn finality_state(&self) -> FinalityState {
+        self.lag().map_or(FinalityState::Healthy, FinalityState::of)
+    }
+
+    fn note_finalized(&mut self, finalized: BlockNumber) {
+        self.finalized = self.finalized.max(Some(finalized));
+    }
+
+    async fn swept(&mut self, swept: Result<Option<Swept>, FetchError>) -> Result<(), ChainError> {
+        let now = self.clock.now();
+        let idle = SweepPhase::Idle {
+            next_at: now.saturating_add(SWEEP_EVERY),
+        };
+        let flight = match std::mem::replace(&mut self.sweep, idle) {
+            SweepPhase::Fetching(flight) => flight,
+            other => {
+                self.sweep = other;
+                return Ok(());
+            }
+        };
+        let swept = match swept {
+            Ok(Some(swept)) => swept,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                warn!(%error, "a finality sweep failed; it runs again");
+                return Ok(());
+            }
+        };
+        if let Some(head) = swept.head
+            && self
+                .status_head()
+                .is_none_or(|known| head.number.get() > known.get().saturating_add(RETAINED_BLOCKS))
+        {
+            // The sockets' head is that stale only after an outage they have not caught up
+            // with: taken as a head, it makes what the sweeps hand from that far back late, as
+            // it is once their heads come. Read over HTTPS, it closes no group, since the socket
+            // under the sweep's provider name may still be sending those blocks' logs; it only
+            // raises the late floor, as a socket's head would. A nearer one is left to the
+            // sockets.
+            self.sequencer.raise_floor(head.number);
+            self.take_head(head, now).await?;
+        }
+        if let (Some(head), Some(missed)) = (swept.head, self.trades_missed)
+            && !self.judge_trades(head.number, missed).await
+        {
+            return Ok(());
+        }
+        self.times.record(swept.to);
+        self.note_finalized(swept.finalized);
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut dropped: Option<BlockNumber> = None;
+        let mut keys = HashSet::new();
+        let mut kept: Vec<(Carried, DecodedLog)> = Vec::new();
+        for (carried, raws) in swept.logs {
+            for raw in raws {
+                if raw.removed {
+                    continue;
+                }
+                if flight.removed.contains_key(&raw.block_hash) {
+                    dropped = Some(dropped.map_or(raw.block, |block| block.min(raw.block)));
+                    continue;
+                }
+                let Ok(log) = self.decoder.decode(&raw) else {
+                    continue;
+                };
+                let behind = cursor.is_some_and(|cursor| log.block <= cursor);
+                if behind
+                    || !self.coverage.covers(&log)
+                    || !keys.insert((carried.subscription(), log.key))
+                {
+                    continue;
+                }
+                kept.push((carried, log));
+            }
+        }
+        let evidence = Evidence::of(kept.iter().map(|(_, log)| log));
+        let mut resolutions = Vec::new();
+        let mut blocks: BTreeMap<(BlockNumber, BlockHash), Vec<(Carried, DecodedLog)>> =
+            BTreeMap::new();
+        for (carried, log) in kept {
+            if carried.subscription().is_none() {
+                resolutions.push(log);
+            } else {
+                blocks
+                    .entry((log.block, log.key.block_hash))
+                    .or_default()
+                    .push((carried, log));
+            }
+        }
+        let reinclude: Vec<(Subscription, DecodedLog)> = blocks
+            .values()
+            .flatten()
+            .filter(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed))
+            .filter_map(|(carried, log)| Some((carried.subscription()?, log.clone())))
+            .collect();
+        self.final_through = Some(swept.to.number);
+        let delivered = self.deliver_swept(&swept.provider, blocks).await;
+        self.final_through = None;
+        let late = delivered?;
+        let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
+        let round = Round {
+            provider: swept.provider,
+            from: swept.from,
+            to: swept.to,
+            finalized: swept.finalized,
+            flight,
+            evidence,
+            lacking,
+            resolutions,
+            late,
+            reinclude,
+            dropped,
+        };
+        // Every lacking block gets its numbered header: a hash a log showed is no evidence of
+        // which fork is final.
+        let mut checks = Checks::default();
+        let mut retries = HashSet::new();
+        for lacking in &round.lacking {
+            checks.headers.insert(lacking.block());
+            if let Some((subscription, filter)) = self.retry_filter(lacking)
+                && retries.insert((lacking.hash(), filter.clone()))
+            {
+                checks
+                    .retries
+                    .push((lacking.block(), lacking.hash(), subscription, filter));
+            }
+        }
+        if let Some(through) = self.through(&round, &round.evidence.canonical)
+            && through < round.to.number
+        {
+            checks.headers.insert(through);
+        }
+        checks
+            .headers
+            .extend(round.reinclude.iter().map(|(_, log)| log.block));
+        // The headers of late fills and of resolutions carry the times they are sent with.
+        checks.headers.extend(
+            round
+                .late
+                .iter()
+                .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
+                .chain(&round.resolutions)
+                .map(|log| log.block),
+        );
+        if checks.headers.is_empty() && checks.retries.is_empty() {
+            return self.finish(round, Checked::default()).await;
+        }
+        let providers = self.sweep_providers();
+        let swept_by = round.provider.clone();
+        let handle = self.jobs.spawn(async move {
+            Done::Checked(finality::check(&providers, &swept_by, &checks).await)
+        });
+        self.sweep_job = Some(handle.id());
+        self.sweep = SweepPhase::Checking(Box::new(round));
+        Ok(())
+    }
+
+    /// Hands a sweep's logs to the sequencer: a log missed live goes out `delayed`, one the
+    /// sequencer holds as removed waits for its block's checked header in the second phase, and
+    /// one it had forgotten goes on as late, also in the second phase. Counts the subscriptions that missed a log after they went
+    /// live, and returns the late logs.
+    async fn deliver_swept(
+        &mut self,
+        provider: &ProviderName,
+        blocks: BTreeMap<(BlockNumber, BlockHash), Vec<(Carried, DecodedLog)>>,
+    ) -> Result<Vec<DecodedLog>, ChainError> {
+        let mut missed: Vec<(Carried, LogKey)> = Vec::new();
+        let mut fetched: FetchedBlocks = BTreeMap::new();
+        // Below the sequencer's floor a key is forgotten, so a log there was not missed live.
+        let floor = self
+            .status_head()
+            .map(|head| BlockNumber::new(head.get().saturating_sub(RETAINED_BLOCKS)));
+        for ((block, hash), logs) in blocks {
+            for (carried, log) in logs {
+                let Some(subscription) = carried.subscription() else {
+                    continue;
+                };
+                let live_from = self.live_from.get(&carried).copied().flatten();
+                if self.sequencer.state(&log.key).is_none()
+                    && live_from.is_some_and(|from| block >= from)
+                    && floor.is_none_or(|floor| block >= floor)
+                {
+                    missed.push((carried, log.key));
+                }
+                fetched
+                    .entry((block, hash))
+                    .or_default()
+                    .push((subscription, log));
+            }
+        }
+        let late = self
+            .deliver_blocks(provider, fetched, Fetch::Unchecked)
+            .late;
+        // A log the sequencer had forgotten was not missed live: its block is past its floor.
+        let forgotten: HashSet<LogKey> = late.iter().map(|log| log.key).collect();
+        let unseen: BTreeSet<Carried> = missed
+            .into_iter()
+            .filter(|(_, key)| !forgotten.contains(key))
+            .map(|(carried, _)| carried)
+            .collect();
+        self.release().await?;
+        if !unseen.is_empty() {
+            self.counters.sweep_found_unseen_total =
+                self.counters.sweep_found_unseen_total.saturating_add(1);
+            metrics::counter!("sweep_found_unseen_total").increment(1);
+        }
+        let again = self.unseen.sweep(unseen);
+        if let Some(feed) = &self.feed {
+            for carried in again {
+                if self.subscribed.contains_key(&carried) {
+                    feed.resubscribe(carried.id());
+                    self.counters.unseen_resubscribes =
+                        self.counters.unseen_resubscribes.saturating_add(1);
+                }
+            }
+        }
+        Ok(late)
+    }
+
+    /// Hands on final logs the sequencer had forgotten, each once by key whichever subscriptions
+    /// matched it or however often its range is swept: their legs as delayed final facts, their
+    /// transfers to the ledger, in block and log index order. `times` holds the headers the
+    /// sweep read for their blocks.
+    async fn apply_late(
+        &mut self,
+        mut late: Vec<DecodedLog>,
+        provider: &ProviderName,
+        times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+    ) -> Result<(), ChainError> {
+        late.retain(|log| !log.removed && !self.late_handed.contains_key(&log.key));
+        late.sort_by_key(|log| (log.block, log.key.log_index));
+        late.dedup_by_key(|log| log.key);
+        if late.is_empty() {
+            return Ok(());
+        }
+        for log in &late {
+            self.late_handed.insert(log.key, log.block);
+        }
+        let fills: Vec<Release> = late
+            .iter()
+            .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
+            .map(|log| {
+                Release::Log(SequencedLog {
+                    provider: provider.clone(),
+                    subscription: TRADES,
+                    log: log.clone(),
+                    delayed: true,
+                    observed: 0,
+                })
+            })
+            .collect();
+        let updates = LegAggregator::new().apply(&fills);
+        let positions = self.ledger.late(&late);
+        let blocks = bounds(late.iter().map(|log| log.block));
+        self.emit(Made::Swept, updates, positions, times, blocks)
+            .await
+    }
+
+    /// What the swept range `from..=to` lacks: released logs still pending, and legs
+    /// `seen_facts` holds, current or retracted, that are not pending here.
+    fn lacking(
+        &self,
+        from: BlockNumber,
+        to: BlockNumber,
+        evidence: &Evidence,
+        seen: &[SeenFact],
+    ) -> Vec<Lacking> {
+        let mut lacking = Vec::new();
+        let mut held = HashSet::new();
+        for log in self.pending.logs_between(from, to) {
+            if log.log.removed || !self.coverage.covers(&log.log) {
+                continue;
+            }
+            held.extend(leg_key(&log.log));
+            if !evidence.keys.contains(&log.log.key) {
+                lacking.push(Lacking::Held(log.clone()));
+            }
+        }
+        for fact in seen {
+            let Some(SeenBlock {
+                number: block,
+                hash: Some(hash),
+            }) = fact.state.block
+            else {
+                continue;
+            };
+            let Some((wallet, role)) = leg_parts(&fact.fact_key) else {
+                continue;
+            };
+            let key = fact.fact_key.clone();
+            if block < from
+                || block > to
+                || held.contains(&key)
+                || evidence.legs.contains(&(key.clone(), hash))
+            {
+                continue;
+            }
+            if !fact.retracted {
+                if self.coverage.covers_leg(wallet, role, block) {
+                    lacking.push(Lacking::Seen { key, block, hash });
+                }
+            } else if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
+                lacking.push(Lacking::Retracted { key, block, hash });
+            }
+        }
+        lacking
+    }
+
+    /// The subscription and filter to ask another provider for a lacking fact with.
+    fn retry_filter(&self, lacking: &Lacking) -> Option<(Subscription, LogFilter)> {
+        let trades = self.coverage.get(ChainFilter::Trades).is_some();
+        match lacking {
+            Lacking::Held(log) => match &log.log.event {
+                ChainEvent::Fill(_) if trades && log.subscription.stream == Stream::Trades => {
+                    self.filters.trades()
+                }
+                ChainEvent::Fill(fill) => self.filters.fills(&[fill.maker]),
+                ChainEvent::Transfer(transfer) => {
+                    if self
+                        .coverage
+                        .get(ChainFilter::Wallet(transfer.from))
+                        .is_some()
+                    {
+                        self.filters.transfers_from(&[transfer.from])
+                    } else {
+                        self.filters.transfers_to(&[transfer.to])
+                    }
+                }
+                ChainEvent::Resolution(_) | ChainEvent::Settlement(_) => None,
+            }
+            .map(|filter| (log.subscription, filter)),
+            Lacking::Retracted { .. } => None,
+            Lacking::Seen { key, .. } => {
+                let (wallet, role) = leg_parts(key)?;
+                if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
+                    let fills = fetch_subscription(Stream::WalletFills);
+                    self.filters.fills(&[wallet]).map(|filter| (fills, filter))
+                } else if trades && role == Role::Taker {
+                    self.filters.trades().map(|filter| (TRADES, filter))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    async fn checked(&mut self, checked: Result<Checked, FetchError>) -> Result<(), ChainError> {
+        let now = self.clock.now();
+        let idle = SweepPhase::Idle {
+            next_at: now.saturating_add(SWEEP_EVERY),
+        };
+        let round = match std::mem::replace(&mut self.sweep, idle) {
+            SweepPhase::Checking(round) => round,
+            other => {
+                self.sweep = other;
+                return Ok(());
+            }
+        };
+        match checked {
+            Ok(checked) => self.finish(*round, checked).await,
+            Err(error) => {
+                warn!(%error, "a sweep's blocks could not be checked; it runs again");
+                Ok(())
+            }
+        }
+    }
+
+    /// The last block `round` delivered whole: its last block, below a block whose swept logs a
+    /// removal dropped, one removed while it was out, and one answered from another fork.
+    fn delivered(
+        &self,
+        round: &Round,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+    ) -> Option<BlockNumber> {
+        let removed = round
+            .flight
+            .removed
+            .iter()
+            .filter(|(hash, block)| canonical.get(block) == Some(hash))
+            .map(|(_, block)| *block);
+        // A checked header that shows another hash than the swept logs did means the provider
+        // answered from another fork there: what the final block holds is not known yet.
+        let off_fork = round
+            .evidence
+            .canonical
+            .iter()
+            .filter(|(block, hash)| canonical.get(block) != Some(hash))
+            .map(|(block, _)| *block);
+        let mut delivered = round.to.number;
+        for cap in round.dropped.into_iter().chain(removed).chain(off_fork) {
+            delivered = delivered.min(previous(cap)?);
+        }
+        Some(delivered)
+    }
+
+    /// Where the finality step of `round` may go: through what it delivered whole, below the
+    /// sequencer's lowest held block and below every filter that started since it was planned.
+    fn through(
+        &self,
+        round: &Round,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+    ) -> Option<BlockNumber> {
+        let mut through = self.delivered(round, canonical)?;
+        let caps = self
+            .sequencer
+            .lowest_held_block()
+            .into_iter()
+            .chain(
+                self.unsent
+                    .iter()
+                    .filter_map(|batch| batch.blocks.map(|(lowest, _)| lowest)),
+            )
+            .chain(self.fills_owed.iter().map(|row| row.block))
+            .chain(self.doubtful.values().map(|doubt| doubt.block))
+            .chain(
+                self.coverage
+                    .filters()
+                    .filter(|filter| !round.flight.started.contains(filter))
+                    .filter_map(|filter| self.coverage.get(filter)),
+            );
+        for cap in caps {
+            through = through.min(previous(cap)?);
+        }
+        (through >= round.from).then_some(through)
+    }
+
+    /// Settles a checked round: retracts what a reorg took, counts what a provider left out,
+    /// confirms the range's pending legs, sends its resolutions and then its finality step.
+    async fn finish(&mut self, mut round: Round, checked: Checked) -> Result<(), ChainError> {
+        let now = self.clock.now();
+        for header in checked.headers.values() {
+            self.times.record(*header);
+        }
+        let headers: BTreeMap<BlockNumber, BlockHash> = checked
+            .headers
+            .iter()
+            .map(|(number, header)| (*number, header.hash))
+            .collect();
+        let mut canonical = round.evidence.canonical.clone();
+        canonical.extend(headers.iter().map(|(number, hash)| (*number, *hash)));
+        let refetched: Vec<(ProviderName, Subscription, DecodedLog)> = checked
+            .refetched
+            .iter()
+            .filter_map(|(provider, subscription, raw)| {
+                Some((
+                    provider.clone(),
+                    *subscription,
+                    self.decoder.decode(raw).ok()?,
+                ))
+            })
+            .collect();
+        let found = Evidence::of(refetched.iter().map(|(_, _, log)| log));
+        let mut missing = 0_u64;
+        let mut retracted = Vec::new();
+        for lacking in &round.lacking {
+            let Some(canonical_hash) = headers.get(&lacking.block()) else {
+                continue;
+            };
+            let reorged = *canonical_hash != lacking.hash();
+            match lacking {
+                Lacking::Held(log) => {
+                    if !self.pending.holds(log.log.block, &log.log.key) {
+                        continue;
+                    }
+                    if reorged {
+                        let mut removed = log.log.clone();
+                        removed.removed = true;
+                        let _arrival =
+                            self.sequencer
+                                .on_log(&log.provider, log.subscription, removed);
+                    } else if !found.keys.contains(&log.log.key) {
+                        missing = missing.saturating_add(1);
+                    }
+                }
+                Lacking::Seen { key, block, hash } => {
+                    if reorged {
+                        if !round.evidence.leg_keys.contains(key) {
+                            retracted.push((key.clone(), *block, *hash));
+                        }
+                    } else if !found.legs.contains(&(key.clone(), *hash)) {
+                        missing = missing.saturating_add(1);
+                    }
+                }
+                // The engine holds the leg retracted already; its stored row goes too, also when
+                // its retraction was still owed when the process stopped.
+                Lacking::Retracted { key, block, hash } => {
+                    if reorged {
+                        self.owe_retraction(key, *block, *hash);
+                    }
+                }
+            }
+        }
+        if missing > 0 {
+            warn!(
+                missing,
+                "a sweep lacks logs under canonical hashes; nothing is retracted"
+            );
+            self.counters.sweep_missing_total =
+                self.counters.sweep_missing_total.saturating_add(missing);
+            metrics::counter!("sweep_missing_total").increment(missing);
+        }
+        self.final_through = Some(round.to.number);
+        let mut settled = match self.redeliver(&round, refetched).await {
+            Ok(refetched_late) => {
+                let mut late = std::mem::take(&mut round.late);
+                late.extend(refetched_late);
+                let reinclude = std::mem::take(&mut round.reinclude);
+                late.extend(self.reinclude(&round, &checked, reinclude).await?);
+                // Not final after all: such a log waits for a sweep of its canonical block, which
+                // finality stays below (`delivered`).
+                late.retain(|log| !gone(&round, &checked, log));
+                let times = checked
+                    .headers
+                    .iter()
+                    .map(|(number, header)| ((*number, header.hash), header.time))
+                    .collect();
+                self.apply_late(late, &round.provider, times).await
+            }
+            Err(error) => Err(error),
+        };
+        if settled.is_ok() {
+            settled = self
+                .settle(&round, retracted, &canonical, &checked.headers, now)
+                .await;
+        }
+        self.final_through = None;
+        settled
+    }
+
+    /// Includes again the swept logs the sequencer held as removed whose block's checked header
+    /// shows their hash, unless a removal orphaned the hash while the round was out. Returns
+    /// the logs the sequencer had forgotten.
+    async fn reinclude(
+        &mut self,
+        round: &Round,
+        checked: &Checked,
+        logs: Vec<(Subscription, DecodedLog)>,
+    ) -> Result<Vec<DecodedLog>, ChainError> {
+        let mut blocks = FetchedBlocks::new();
+        for (subscription, log) in logs {
+            let hash = log.key.block_hash;
+            let canonical = checked.headers.get(&log.block).map(|header| header.hash);
+            if canonical == Some(hash) && !round.flight.removed.contains_key(&hash) {
+                blocks
+                    .entry((log.block, hash))
+                    .or_default()
+                    .push((subscription, log));
+            }
+        }
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let late = self
+            .deliver_blocks(&round.provider, blocks, Fetch::Checked)
+            .late;
+        self.release().await?;
+        Ok(late)
+    }
+
+    /// Hands what another provider returned for a lacking block to the sequencer like the
+    /// sweep's own logs: a log the swept provider left out is present, so a recorded fact only
+    /// the other provider had is confirmed, and reaches the ledger, before the step. Returns the
+    /// logs the sequencer had forgotten, which go on with the sweep's own late logs.
+    async fn redeliver(
+        &mut self,
+        round: &Round,
+        refetched: Vec<(ProviderName, Subscription, DecodedLog)>,
+    ) -> Result<Vec<DecodedLog>, ChainError> {
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut keys = HashSet::new();
+        let mut blocks: BTreeMap<ProviderName, FetchedBlocks> = BTreeMap::new();
+        for (provider, subscription, log) in refetched {
+            let behind = cursor.is_some_and(|cursor| log.block <= cursor);
+            // A block a removal orphaned while the round was out is not taken from anyone.
+            let orphaned = round.flight.removed.contains_key(&log.key.block_hash);
+            if log.removed
+                || orphaned
+                || behind
+                || log.block > round.to.number
+                || !self.coverage.covers(&log)
+                || !keys.insert((subscription, log.key))
+            {
+                continue;
+            }
+            blocks
+                .entry(provider)
+                .or_default()
+                .entry((log.block, log.key.block_hash))
+                .or_default()
+                .push((subscription, log));
+        }
+        let mut late = Vec::new();
+        if blocks.is_empty() {
+            return Ok(late);
+        }
+        for (provider, blocks) in blocks {
+            late.extend(self.deliver_blocks(&provider, blocks, Fetch::Checked).late);
+        }
+        self.release().await?;
+        Ok(late)
+    }
+
+    /// Hands fetched logs to the sequencer block by block and, within a block, in log index
+    /// order across subscriptions, so a wallet's fills and transfers go in as they happened:
+    /// the sequencer releases what is ready as it arrives.
+    fn deliver_blocks(
+        &mut self,
+        provider: &ProviderName,
+        blocks: FetchedBlocks,
+        fetch: Fetch,
+    ) -> Fetched {
+        let mut all = Fetched::default();
+        for ((_, hash), mut logs) in blocks {
+            logs.sort_by_key(|(_, log)| log.key.log_index);
+            let mut runs: Vec<(Subscription, Vec<DecodedLog>)> = Vec::new();
+            for (subscription, log) in logs {
+                match runs.last_mut() {
+                    Some((last, run)) if *last == subscription => run.push(log),
+                    _ => runs.push((subscription, vec![log])),
+                }
+            }
+            for (subscription, run) in runs {
+                let fetched = self.fetched_block(provider, subscription, hash, run, fetch);
+                all.new = all.new.saturating_add(fetched.new);
+                all.late.extend(fetched.late);
+            }
+        }
+        all
+    }
+
+    /// Hands one block's fetched logs of `subscription` to the sequencer. A checked fetch includes
+    /// a log the sequencer holds as removed again first; an unchecked one never does.
+    fn fetched_block(
+        &mut self,
+        provider: &ProviderName,
+        subscription: Subscription,
+        hash: BlockHash,
+        logs: Vec<DecodedLog>,
+        fetch: Fetch,
+    ) -> Fetched {
+        if fetch == Fetch::Checked {
+            for log in &logs {
+                if self.sequencer.state(&log.key) == Some(LogState::Removed) {
+                    let _arrival = self.sequencer.on_log(provider, subscription, log.clone());
+                }
+            }
+        }
+        self.sequencer
+            .on_fetched(provider, subscription, hash, logs)
+    }
+
+    async fn settle(
+        &mut self,
+        round: &Round,
+        retracted: Vec<(FactKey, BlockNumber, BlockHash)>,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+        headers: &BTreeMap<BlockNumber, ChainBlock>,
+        now: UtcMillis,
+    ) -> Result<(), ChainError> {
+        self.recovered(round, canonical);
+        self.release().await?;
+        for (key, block, hash) in retracted {
+            self.pending.forget_leg(&key);
+            self.owe_retraction(&key, block, hash);
+            let envelope = retraction(now, &round.provider, key, Finality::Final);
+            self.send(FactsItem::Fact(Box::new(envelope))).await?;
+        }
+        self.store_fills().await;
+        let through = self.through(round, canonical);
+        let through_block = through.and_then(|through| {
+            if through == round.to.number {
+                Some(round.to)
+            } else {
+                headers.get(&through).copied()
+            }
+        });
+        let Some(through_block) = through_block else {
+            return Ok(());
+        };
+        let through = through_block.number;
+        for (block, envelope) in self.pending.take_legs_through(through) {
+            let hash = match &envelope.kind {
+                EventKind::TradeLeg(leg) => leg.block_hash,
+                _ => None,
+            };
+            if hash.is_some() && hash == canonical.get(&block).copied() {
+                let confirmed = Envelope {
+                    id: EventId::new(now),
+                    observed_at: now,
+                    finality: Finality::Final,
+                    ..envelope
+                };
+                self.send(FactsItem::Fact(Box::new(confirmed))).await?;
+            }
+        }
+        for log in round.resolutions.iter().filter(|log| log.block <= through) {
+            if let ChainEvent::Resolution(resolution) = &log.event {
+                // The sweep read the header of every resolution's block.
+                let Some(header) = headers.get(&log.block) else {
+                    error!(
+                        block = log.block.get(),
+                        "a resolution's block header is unknown; it is not sent"
+                    );
+                    continue;
+                };
+                let block = ChainBlock {
+                    number: log.block,
+                    hash: log.key.block_hash,
+                    time: header.time,
+                };
+                self.resolve(resolution.clone().at(log.key.tx, block));
+            }
+        }
+        let positions = self.ledger.finalize(through);
+        self.send(FactsItem::Finality(FinalityCommit {
+            through_block,
+            positions,
+        }))
+        .await?;
+        self.cursor = Some(through_block);
+        self.sequencer.prune_through(through);
+        self.legs.prune_through(through);
+        self.bases.retain(|_, (block, _)| *block > through);
+        self.late_handed.retain(|_, block| *block > through);
+        self.pending.prune_through(through);
+        let caught_up = through == round.to.number && round.to.number < round.finalized;
+        self.sweep = SweepPhase::Idle {
+            next_at: if caught_up {
+                now
+            } else {
+                now.saturating_add(SWEEP_EVERY)
+            },
+        };
+        if self
+            .status_head()
+            .is_some_and(|head| head.get().saturating_sub(through.get()) <= PENDING_CAP_BLOCKS)
+        {
+            self.stalled.clear();
+        }
+        Ok(())
+    }
+
+    /// Publishes a final resolution. A broadcast never waits, so a lifecycle that lags loses its
+    /// oldest resolutions rather than holding back the chain task, and a receiver that
+    /// subscribes later still gets the next ones.
+    fn resolve(&self, resolution: ChainResolution) {
+        let Some(sender) = &self.resolutions else {
+            return;
+        };
+        if sender.send(resolution).is_err() {
+            warn!("no lifecycle receiver took a chain resolution");
+        }
+    }
+
+    // --- releases and facts ---
+
+    async fn release(&mut self) -> Result<(), ChainError> {
+        let released = self.sequencer.drain();
+        if released.is_empty() {
+            return Ok(());
+        }
+        self.pending.track(&released);
+        let updates = self.legs.apply(&released);
+        let positions = self.ledger.released(&released);
+        let blocks = bounds(released.iter().map(|release| match release {
+            Release::Log(log) | Release::Removed(log) => log.log.block,
+            Release::Lapsed(pair) => pair.block,
+            Release::GaveUp(refetch) => refetch.block,
+        }));
+        self.emit(Made::Released, updates, positions, BTreeMap::new(), blocks)
+            .await
+    }
+
+    /// Queues leg updates and `positions` as one batch, with the block times already known for
+    /// it, and sends what can go.
+    async fn emit(
+        &mut self,
+        made: Made,
+        updates: Vec<LegUpdate>,
+        positions: Vec<Envelope>,
+        times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+        blocks: Option<(BlockNumber, BlockNumber)>,
+    ) -> Result<(), ChainError> {
+        if updates.is_empty() && positions.is_empty() {
+            return Ok(());
+        }
+        self.unsent.push_back(Unsent {
+            made,
+            updates,
+            positions,
+            final_through: self
+                .final_through
+                .or(self.cursor.map(|cursor| cursor.number)),
+            in_sweep: self.final_through.is_some(),
+            times,
+            blocks,
+        });
+        self.send_unsent().await
+    }
+
+    /// Sends the waiting batches in order, each once its legs' block headers are known. Headers
+    /// not remembered are read by a job, so a slow or rate-limited provider never holds the task
+    /// back; the batch, and every later one, waits for it, and finality stays below their legs.
+    async fn send_unsent(&mut self) -> Result<(), ChainError> {
+        while let Some(front) = self.unsent.front_mut() {
+            let mut missing = BTreeSet::new();
+            for (block, hash) in front.leg_blocks() {
+                if front.times.contains_key(&(block, hash)) {
+                    continue;
+                }
+                match self.times.get(block).filter(|header| header.hash == hash) {
+                    Some(header) => {
+                        front.times.insert((block, hash), header.time);
+                    }
+                    None => {
+                        missing.insert(hash);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                self.spawn_headers(missing);
+                return Ok(());
+            }
+            let Some(batch) = self.unsent.pop_front() else {
+                break;
+            };
+            if let Err(error) = self.seed_revisions(&batch.updates).await {
+                warn!(%error, "recorded revisions could not be read; the facts wait");
+                self.store_failed();
+                self.unsent.push_front(batch);
+                return Ok(());
+            }
+            self.send_batch(batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the headers of the `missing` block hashes, first from the provider that served the
+    /// last ones, unless a read is already out. A header is read by hash, since the block at a
+    /// leg's height may since be another fork's, with another time.
+    fn spawn_headers(&mut self, missing: BTreeSet<BlockHash>) {
+        if self.header_job.is_some() {
+            return;
+        }
+        let mut providers = self.providers.clone();
+        if let Some(served) = &self.headers_from {
+            providers.sort_by_key(|provider| provider.config().name() != served);
+        }
+        let handle = self.jobs.spawn(async move {
+            let read = on_first(&providers, |provider| {
+                let missing = &missing;
+                async move {
+                    let mut headers = Vec::with_capacity(missing.len());
+                    for hash in missing {
+                        headers.push(backfill::header(&provider, *hash).await?);
+                    }
+                    Ok(headers)
+                }
+            })
+            .await;
+            Done::Headers(read)
+        });
+        self.header_job = Some(handle.id());
+    }
+
+    /// Remembers the headers a job read and sends what can go. A read that failed leaves the
+    /// batches waiting for the next tick.
+    async fn headers_read(
+        &mut self,
+        read: Result<(ProviderName, Vec<ChainBlock>), FetchError>,
+    ) -> Result<(), ChainError> {
+        match read {
+            Ok((provider, headers)) => {
+                self.headers_from = Some(provider);
+                // A batch keeps its headers itself: one far below the head is not remembered.
+                for header in headers {
+                    for batch in &mut self.unsent {
+                        if batch.has_leg_at(&header) {
+                            batch
+                                .times
+                                .entry((header.number, header.hash))
+                                .or_insert(header.time);
+                        }
+                    }
+                    self.times.record(header);
+                }
+                self.send_unsent().await
+            }
+            Err(error) => {
+                warn!(%error, "block headers for facts could not be read; the facts wait");
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends one batch's leg updates, enriched with their markets in one lookup, then its
+    /// position facts; stores the fills of followed wallets. Every leg's block time is in
+    /// `batch.times`.
+    async fn send_batch(&mut self, batch: Unsent) -> Result<(), ChainError> {
+        let Unsent {
+            updates,
+            positions,
+            final_through,
+            in_sweep,
+            times,
+            ..
+        } = batch;
+        let now = self.clock.now();
+        let mut tokens: Vec<TokenId> = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } if leg.market == MarketLink::Unknown => {
+                    Some(leg.token)
+                }
+                LegUpdate::Revised { .. }
+                | LegUpdate::Retracted { .. }
+                | LegUpdate::Invalid { .. } => None,
+            })
+            .collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        let markets: HashMap<TokenId, MarketLink> = if tokens.is_empty() {
+            HashMap::new()
+        } else {
+            let links = self.resolver.markets(&tokens).await;
+            tokens.into_iter().zip(links).collect()
+        };
+        let mut envelopes = Vec::with_capacity(updates.len() + positions.len());
+        let mut fills = Vec::new();
+        for update in updates {
+            match update {
+                LegUpdate::Revised {
+                    leg,
+                    revision,
+                    provider,
+                    delayed,
+                } => {
+                    let mut leg = *leg;
+                    let at = leg.block_hash.map(|hash| (leg.block, hash));
+                    let Some(occurred_at) = at.and_then(|at| times.get(&at).copied()) else {
+                        // send_unsent reads every leg's header before it sends a batch.
+                        error!(
+                            block = leg.block.get(),
+                            "a leg's block time is unknown; it is not sent"
+                        );
+                        continue;
+                    };
+                    let fact_key = leg.fact_key(ChainId::POLYGON);
+                    let revision = self
+                        .bases
+                        .get(&fact_key)
+                        .map_or(revision, |(_, base)| base.saturating_add(revision));
+                    if leg.market == MarketLink::Unknown
+                        && let Some(link) = markets.get(&leg.token)
+                    {
+                        leg.market = link.clone();
+                    }
+                    let finality = if final_through.is_some_and(|through| leg.block <= through) {
+                        Finality::Final
+                    } else {
+                        Finality::Pending
+                    };
+                    let row = if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
+                        fill_row(&leg, revision, occurred_at, FillState::Current)
+                    } else {
+                        None
+                    };
+                    let block = leg.block;
+                    let hash = leg.block_hash;
+                    let envelope = Envelope {
+                        schema: SchemaVersion::V1,
+                        id: EventId::new(now),
+                        fact_key,
+                        revision,
+                        scope: Scope::Public,
+                        source: SourceRef::Chain {
+                            provider: provider.to_string(),
+                        },
+                        occurred_at,
+                        observed_at: now,
+                        finality,
+                        delayed,
+                        kind: EventKind::TradeLeg(leg),
+                    };
+                    let Some(envelope) = self.doubt(envelope, block, hash) else {
+                        continue;
+                    };
+                    fills.extend(row);
+                    self.pending.leg(&envelope, block);
+                    envelopes.push(envelope);
+                }
+                LegUpdate::Retracted { id, provider } => {
+                    let key = id.fact_key(ChainId::POLYGON);
+                    self.doubtful.remove(&key);
+                    self.recorded.remove(&key);
+                    if let Some(envelope) = self.pending.forget_leg(&key)
+                        && let EventKind::TradeLeg(leg) = &envelope.kind
+                        && self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some()
+                    {
+                        fills.extend(fill_row(
+                            leg,
+                            ANY_REVISION,
+                            envelope.occurred_at,
+                            FillState::Retracted,
+                        ));
+                    }
+                    let finality = if in_sweep {
+                        Finality::Final
+                    } else {
+                        Finality::Pending
+                    };
+                    envelopes.push(retraction(now, &provider, key, finality));
+                }
+                LegUpdate::Invalid { id, error } => {
+                    warn!(%error, leg = %id.fact_key(ChainId::POLYGON), "a leg's fills make no leg");
+                }
+            }
+        }
+        envelopes.extend(positions);
+        for row in fills {
+            self.owe_fill(row);
+        }
+        self.store_fills().await;
+        for envelope in envelopes {
+            self.send(FactsItem::Fact(Box::new(envelope))).await?;
+        }
+        Ok(())
+    }
+
+    /// Holds `envelope` while its leg is in doubt, or puts it in doubt when it is the first build
+    /// here of a leg the engine recorded at the same block hash with other content; hands it
+    /// back to be sent otherwise.
+    fn doubt(
+        &mut self,
+        envelope: Envelope,
+        block: BlockNumber,
+        hash: Option<BlockHash>,
+    ) -> Option<Envelope> {
+        if let Some(doubt) = self.doubtful.get_mut(&envelope.fact_key) {
+            doubt.envelope = envelope;
+            return None;
+        }
+        let Some(recorded) = self.recorded.remove(&envelope.fact_key) else {
+            return Some(envelope);
+        };
+        let Some(hash) = hash.filter(|hash| *hash == recorded.hash) else {
+            return Some(envelope);
+        };
+        if content_hash(&envelope).as_ref() == Some(&recorded.content) {
+            return Some(envelope);
+        }
+        self.doubtful.insert(
+            envelope.fact_key.clone(),
+            Doubt {
+                block,
+                hash,
+                since: self.head.map_or(block, |head| head.number),
+                envelope,
+                recorded,
+                checking: false,
+            },
+        );
+        self.spawn_cross_checks();
+        None
+    }
+
+    /// Asks every provider for the logs in its block of each leg in doubt that no job is
+    /// asking for yet.
+    fn spawn_cross_checks(&mut self) {
+        let due: Vec<(FactKey, BlockNumber, BlockHash)> = self
+            .doubtful
+            .iter()
+            .filter(|(_, doubt)| !doubt.checking)
+            .map(|(key, doubt)| (key.clone(), doubt.block, doubt.hash))
+            .collect();
+        for (key, block, hash) in due {
+            let lacking = Lacking::Seen {
+                key: key.clone(),
+                block,
+                hash,
+            };
+            let Some((subscription, filter)) = self.retry_filter(&lacking) else {
+                self.doubtful.remove(&key);
+                warn!(leg = %key, "no filter carries a replayed leg in doubt any more; the recorded leg is kept");
+                continue;
+            };
+            let providers = self.providers.clone();
+            let asked = key.clone();
+            self.jobs.spawn(async move {
+                let mut answers = Vec::with_capacity(providers.len());
+                for provider in &providers {
+                    let logs = provider.get_logs_at(&filter, hash).await;
+                    answers.push((provider.config().name().clone(), logs));
+                }
+                Done::CrossChecked(asked, subscription, answers)
+            });
+            if let Some(doubt) = self.doubtful.get_mut(&key) {
+                doubt.checking = true;
+            }
+        }
+    }
+
+    /// Settles a leg in doubt with every fill of it the providers returned in its block (see
+    /// [`Doubt::resolve`]), late ones included; they also go to the sequencer, so the live legs
+    /// stay whole. Unless every provider, or at least two, answered, the leg stays in doubt for
+    /// the next tick, up to the cap (see [`Doubt`]).
+    async fn cross_checked(
+        &mut self,
+        key: FactKey,
+        subscription: Subscription,
+        answers: Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
+    ) -> Result<(), ChainError> {
+        let Some(doubt) = self.doubtful.get_mut(&key) else {
+            return Ok(());
+        };
+        doubt.checking = false;
+        let (block, hash) = (doubt.block, doubt.hash);
+        let answered = answers.iter().filter(|(_, logs)| logs.is_ok()).count();
+        if answered < self.providers.len().min(2) {
+            warn!(leg = %key, "a replayed leg could not be checked with the providers; it waits");
+            return Ok(());
+        }
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let mut fills: Vec<SequencedLog> = Vec::new();
+        let mut taken = HashSet::new();
+        for (provider, logs) in answers {
+            let Ok(raws) = logs else {
+                continue;
+            };
+            let logs: Vec<(Subscription, DecodedLog)> = raws
+                .iter()
+                .filter_map(|raw| self.decoder.decode(raw).ok())
+                .filter(|log| {
+                    !log.removed
+                        && log.key.block_hash == hash
+                        && cursor.is_none_or(|cursor| log.block > cursor)
+                        && self.coverage.covers(log)
+                })
+                .map(|log| (subscription, log))
+                .collect();
+            for (_, log) in &logs {
+                if leg_key(log).as_ref() == Some(&key) && taken.insert(log.key) {
+                    fills.push(SequencedLog {
+                        provider: provider.clone(),
+                        subscription,
+                        log: log.clone(),
+                        delayed: true,
+                        observed: 0,
+                    });
+                }
+            }
+            if !logs.is_empty() {
+                let blocks = FetchedBlocks::from([((block, hash), logs)]);
+                let _late = self.deliver_blocks(&provider, blocks, Fetch::Unchecked);
+            }
+        }
+        self.release().await?;
+        let Some(doubt) = self.doubtful.remove(&key) else {
+            return Ok(());
+        };
+        fills.sort_by_key(|fill| fill.log.key.log_index);
+        let Some(envelope) = doubt.resolve(&fills) else {
+            warn!(leg = %key, "the providers' fills of a replayed leg make neither the recorded leg nor more of it; the recorded leg is kept");
+            return Ok(());
+        };
+        if let EventKind::TradeLeg(leg) = &envelope.kind
+            && self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some()
+        {
+            let row = fill_row(
+                leg,
+                envelope.revision,
+                envelope.occurred_at,
+                FillState::Current,
+            );
+            if let Some(row) = row {
+                self.owe_fill(row);
+            }
+        }
+        self.store_fills().await;
+        self.pending.leg(&envelope, doubt.block);
+        self.send(FactsItem::Fact(Box::new(envelope))).await
+    }
+
+    /// Stores the fill rows owed. What fails stays owed, holding finality below it, and is tried
+    /// again at the next tick.
+    async fn store_fills(&mut self) {
+        if self.fills_owed.is_empty() {
+            return;
+        }
+        let owed = std::mem::take(&mut self.fills_owed);
+        if let Err(error) = self.store.record_fills(owed.clone()).await {
+            warn!(%error, "followed wallets' fills could not be stored; finality waits for them");
+            self.store_failed();
+            self.fills_owed = owed;
+        }
+    }
+
+    /// Owes the retraction of the stored row of the leg `key` at `hash` when the leg is a
+    /// followed wallet's. It names the row by leg and hash, so it needs nothing read back, and
+    /// repeating it changes nothing.
+    fn owe_retraction(&mut self, key: &FactKey, block: BlockNumber, hash: BlockHash) {
+        let Some(mark) = retraction_mark(key, block, hash) else {
+            return;
+        };
+        if self
+            .coverage
+            .get(ChainFilter::Wallet(mark.wallet))
+            .is_some()
+        {
+            self.owe_fill(mark);
+        }
+    }
+
+    /// Owes `row`. It takes the place of a row of its leg at its block hash owed already, unless
+    /// that one is a newer revision: the store would end with `row` either way.
+    fn owe_fill(&mut self, row: StoredFill) {
+        self.fills_owed.retain(|owed| {
+            (
+                owed.tx,
+                owed.wallet,
+                owed.token,
+                owed.side,
+                owed.role,
+                owed.block_hash,
+            ) != (
+                row.tx,
+                row.wallet,
+                row.token,
+                row.side,
+                row.role,
+                row.block_hash,
+            ) || owed.revision > row.revision
+        });
+        self.fills_owed.push(row);
+    }
+
+    /// Reads the revision the engine recorded of each leg `updates` builds for the first time
+    /// here, so its revisions go on from the one after it. A read that fails leaves the batch
+    /// waiting, and finality below it, for the next try.
+    async fn seed_revisions(&mut self, updates: &[LegUpdate]) -> Result<(), StoreError> {
+        let now = self.clock.now();
+        let first: HashMap<FactKey, BlockNumber> = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised {
+                    leg, revision: 0, ..
+                } => Some((leg.fact_key(ChainId::POLYGON), leg.block)),
+                LegUpdate::Revised { .. }
+                | LegUpdate::Retracted { .. }
+                | LegUpdate::Invalid { .. } => None,
+            })
+            .collect();
+        if first.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<FactKey> = first.keys().cloned().collect();
+        let recorded = self.store.lookup(&keys, now).await?;
+        for key in &keys {
+            self.bases.remove(key);
+            self.recorded.remove(key);
+        }
+        for fact in recorded {
+            if let Some(block) = first.get(&fact.fact_key) {
+                let base = fact.state.revision.saturating_add(1);
+                if let (
+                    Some(SeenBlock {
+                        hash: Some(hash), ..
+                    }),
+                    false,
+                ) = (fact.state.block, fact.retracted)
+                {
+                    self.recorded.insert(
+                        fact.fact_key.clone(),
+                        Recorded {
+                            hash,
+                            content: fact.state.content_hash,
+                            revision: fact.state.revision,
+                        },
+                    );
+                }
+                self.bases.insert(fact.fact_key, (*block, base));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends `item` on the facts lane, waiting while it is full (`engine_backpressure`).
+    async fn send(&mut self, item: FactsItem) -> Result<(), ChainError> {
+        let facts = Arc::clone(&self.facts);
+        let mut sending = facts.send(item);
+        let sent = match (&mut sending).now_or_never() {
+            Some(sent) => sent,
+            None => {
+                self.health
+                    .send_modify(|health| health.engine_backpressure = true);
+                let sent = sending.await;
+                self.health
+                    .send_modify(|health| health.engine_backpressure = false);
+                sent
+            }
+        };
+        sent.map_err(|_| ChainError::EngineStopped)
+    }
+
+    /// Drops pending state below the head's 400-block cap; its wallets' positions become
+    /// `Unknown(finality_stalled)`. Facts not sent that released logs made go with it: those logs
+    /// were pending too, so their wallets are among these, and the sweep hands their blocks again
+    /// as late logs. Fill rows owed stay (`fills_owed`). A leg in doubt that long is given up (see
+    /// [`Doubt`]).
+    fn cap_pending(&mut self) {
+        let Some(head) = self.head else {
+            return;
+        };
+        let floor = BlockNumber::new(head.number.get().saturating_sub(PENDING_CAP_BLOCKS));
+        for wallet in self.pending.drop_below(floor) {
+            if self.coverage.get(ChainFilter::Wallet(wallet)).is_some()
+                && self.stalled.insert(wallet)
+            {
+                self.ledger.stalled(wallet);
+            }
+        }
+        self.unsent.retain(|batch| {
+            batch.made == Made::Swept || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
+        });
+        self.doubtful.retain(|key, doubt| {
+            let held = doubt.since.get().saturating_add(PENDING_CAP_BLOCKS) >= head.number.get();
+            if !held {
+                warn!(leg = %key, "a replayed leg stayed in doubt past the cap; the recorded leg is kept");
+            }
+            held
+        });
+    }
+
+    fn publish(&self) {
+        let status = self.status.as_ref().map(|status| status.borrow().clone());
+        let (head, head_received_at) = match status
+            .as_ref()
+            .and_then(|status| status.head.zip(status.head_received_at))
+        {
+            Some((head, at)) if self.head.is_none_or(|known| head.number >= known.number) => {
+                (Some(head), Some(at))
+            }
+            _ => (self.head, self.head_received_at),
+        };
+        let providers = status
+            .map(|status| {
+                status
+                    .providers
+                    .into_iter()
+                    .map(|provider| provider.health)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.health.send_if_modified(|health| {
+            let next = ChainHealth {
+                head,
+                head_received_at,
+                finalized: self.finalized,
+                cursor: self.cursor,
+                providers,
+                oldest_open_group: self.sequencer.oldest_open_group(),
+                last_trade_log_at: self.last_trade_log_at,
+                engine_backpressure: health.engine_backpressure,
+                sweep_found_unseen_total: self.counters.sweep_found_unseen_total,
+            };
+            let changed = *health != next;
+            *health = next;
+            changed
+        });
+        let lag = self.lag();
+        if let Some(lag) = lag {
+            // Saturates: u32::MAX blocks is centuries of Polygon, and f64 holds every u32 exactly.
+            let blocks = u32::try_from(lag).unwrap_or(u32::MAX);
+            metrics::gauge!("finality_lag_blocks").set(f64::from(blocks));
+        }
+        let stats = ChainStats {
+            finality_lag_blocks: lag,
+            finality: lag.map_or(FinalityState::Healthy, FinalityState::of),
+            connected: self.feed.is_some(),
+            head: self.head.map(|head| head.number),
+            logs_read: self.logs_read,
+            jobs: self.jobs.len(),
+            checked_at: self.checked_at,
+            subscriptions: self.subscribed.len(),
+            sweep_missing_total: self.counters.sweep_missing_total,
+            sweep_found_unseen_total: self.counters.sweep_found_unseen_total,
+            s1_resubscribes: self.counters.s1_resubscribes,
+            unseen_resubscribes: self.counters.unseen_resubscribes,
+            refused_resubscribes: self.counters.refused_resubscribes,
+            store_errors: self.counters.store_errors,
+            retained_keys: self.sequencer.retained_keys(),
+            retained_markers: self.sequencer.retained_markers(),
+            retained_legs: self.legs.retained_legs(),
+            pending_blocks: self.pending.blocks(),
+            pending_facts: self.pending.facts(),
+            unsent_facts: self
+                .unsent
+                .iter()
+                .map(|batch| batch.updates.len().saturating_add(batch.positions.len()))
+                .sum(),
+            owed_fills: self.fills_owed.len(),
+            block_times: self.times.len(),
+            stalled_wallets: self.stalled.len(),
+        };
+        self.stats.send_if_modified(|current| {
+            let changed = *current != stats;
+            *current = stats;
+            changed
+        });
+    }
+}
+
+impl Request {
+    /// The backfill of a started filter; a wallet resumes when it ends.
+    fn filter(filter: ChainFilter) -> Self {
+        let wallets = match filter {
+            ChainFilter::Wallet(wallet) => vec![wallet],
+            ChainFilter::Trades | ChainFilter::Resolutions => Vec::new(),
+        };
+        Self {
+            owing: Owing::Filter(filter),
+            from: None,
+            wallets,
+            tries: 0,
+        }
+    }
+}
+
+/// Whether `log`'s hash is gone by what `round` learnt while it was out: a removal orphaned it,
+/// or its block's checked header shows another hash.
+fn gone(round: &Round, checked: &Checked, log: &DecodedLog) -> bool {
+    let hash = log.key.block_hash;
+    round.flight.removed.contains_key(&hash)
+        || checked
+            .headers
+            .get(&log.block)
+            .is_some_and(|header| header.hash != hash)
+}
+
+/// A retraction of the leg `of` after a reorg.
+fn retraction(
+    now: UtcMillis,
+    provider: &ProviderName,
+    of: FactKey,
+    finality: Finality,
+) -> Envelope {
+    Envelope {
+        schema: SchemaVersion::V1,
+        id: EventId::new(now),
+        fact_key: of.clone(),
+        revision: 0,
+        scope: Scope::Public,
+        source: SourceRef::Chain {
+            provider: provider.to_string(),
+        },
+        occurred_at: now,
+        observed_at: now,
+        finality,
+        delayed: false,
+        kind: EventKind::Retraction {
+            of,
+            reason: RetractReason::Reorg,
+        },
+    }
+}
+
+/// The content hash the engine keeps of `envelope`: its payload's, without the envelope.
+fn content_hash(envelope: &Envelope) -> Option<ContentHash> {
+    let event = event_v1(envelope).ok()?;
+    Some(ContentHash::of_json(event.get("payload")?))
+}
+
+/// The retraction of the stored row of the leg `key` at `hash`, at any revision.
+/// `record_fills` reads nothing else of a retraction: the row's content is not known here and
+/// is left empty.
+fn retraction_mark(key: &FactKey, block: BlockNumber, hash: BlockHash) -> Option<StoredFill> {
+    let (tx, wallet, token, side, role) = leg_identity(key)?;
+    Some(StoredFill {
+        tx,
+        wallet,
+        token,
+        side,
+        role,
+        revision: ANY_REVISION,
+        protocol: ProtocolVersion::CtfV1,
+        exchange: Wallet::from_bytes([0; 20]),
+        block,
+        block_hash: hash,
+        occurred_at: UtcMillis::from_millis(0),
+        shares: Shares::ZERO,
+        notional: Usdc::ZERO,
+        price: Price::from_micros(0)?,
+        fill_count: 0,
+        condition_id: None,
+        state: FillState::Retracted,
+    })
+}
+
+/// The lowest and the highest of `blocks`.
+fn bounds(blocks: impl IntoIterator<Item = BlockNumber>) -> Option<(BlockNumber, BlockNumber)> {
+    blocks.into_iter().fold(None, |bounds, block| match bounds {
+        None => Some((block, block)),
+        Some((lowest, highest)) => Some((lowest.min(block), highest.max(block))),
+    })
+}
+
+/// The revision of every retraction mark: the highest, so the mark retracts the stored row at
+/// its hash whatever revision it is at. A replay of identical content stores a revision the
+/// engine never took, and a crash can leave a row the engine never committed; neither is current
+/// at a hash a removal or a checked header took. A reinstatement at that hash stores its row
+/// after the mark.
+const ANY_REVISION: u16 = u16::MAX;
+
+/// The stored row of a followed wallet's leg.
+fn fill_row(
+    leg: &TradeLeg,
+    revision: u16,
+    occurred_at: UtcMillis,
+    state: FillState,
+) -> Option<StoredFill> {
+    Some(StoredFill {
+        tx: leg.tx,
+        wallet: leg.wallet,
+        token: leg.token,
+        side: leg.side,
+        role: leg.role,
+        revision,
+        protocol: leg.protocol,
+        exchange: leg.exchange,
+        block: leg.block,
+        block_hash: leg.block_hash?,
+        occurred_at,
+        shares: leg.shares,
+        notional: leg.notional,
+        price: leg.price,
+        fill_count: leg.fills,
+        condition_id: match &leg.market {
+            MarketLink::Known(market) => Some(market.condition_id),
+            MarketLink::Combo { condition_id } => Some(*condition_id),
+            MarketLink::Unknown => None,
+        },
+        state,
+    })
+}

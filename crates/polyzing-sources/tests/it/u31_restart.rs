@@ -1,2 +1,1887 @@
 //! U31 (milestone 2): restarts and crashes: replay from the cursor, kill -9 during a backfill, a
-//! reorg while down, bounded memory under stalled finality.
+//! reorg while down, a long outage, and a wallet added while a sweep is out.
+//!
+//! Every restart opens SQLite again from disk (see the rig's docs); the positions the ledger
+//! restarts from are the rows the finality steps carried, as the durability of non-empty
+//! position rows is U33's gate.
+#![cfg(test)]
+
+use std::collections::BTreeMap;
+
+use polyzing_core::clock::Clock as _;
+use polyzing_core::ids::{BlockNumber, TokenId};
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
+use polyzing_core::seams::{ChainFilter, PositionState};
+use polyzing_store::chain::{Fill, FillState, GapReason};
+use polyzing_testkit::fake_rpc::FakeRpc;
+
+use crate::u31_pipeline::{
+    DEPTH, Down, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_heads,
+    is_logs, matches, ranges_of, trades, wallet,
+};
+
+fn token(n: u64) -> TokenId {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&n.to_be_bytes());
+    TokenId::from_be_bytes(word)
+}
+
+fn size(rig: &Rig, holder: polyzing_core::ids::Wallet, token_id: u64) -> i64 {
+    rig.book()
+        .positions
+        .get(&(holder, token(token_id)))
+        .map_or(0, |position| position.size.as_micros())
+}
+
+async fn covered_from(rig: &Rig, filter: ChainFilter) -> Option<BlockNumber> {
+    rig.covered_from(filter).await
+}
+
+#[tokio::test]
+async fn a_restart_replays_from_the_cursor_with_no_new_alerts() {
+    let followed = wallet(20);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    let mut fills = Vec::new();
+    for tx in 200_u64..206 {
+        let fill = if tx.is_multiple_of(2) {
+            Spec::fill(tx, wallet(21), None, 7, 2_000_000)
+        } else {
+            Spec::fill(tx, followed, Some(wallet(22)), 7, 2_000_000)
+        };
+        fills.push(fill.clone());
+        rig.block(vec![fill]).await;
+    }
+    let last = rig.block(Vec::new()).await;
+    assert!(fills.iter().all(|fill| rig.alerts(&fill.leg()) == 1));
+    rig.stop().await;
+    let cursor = rig.cursor();
+    assert!(cursor < last, "some blocks are still pending at the stop");
+    let alerts = rig.book().alerts.clone();
+    rig.down(vec![Vec::new(); 5]);
+
+    let restarted = rig.clock.now();
+    rig.start_live().await;
+    rig.until("finality catches up", 30, |rig| rig.cursor() >= last)
+        .await;
+    assert_eq!(rig.book().alerts, alerts, "a replay alerts nothing new");
+    assert!(
+        fills
+            .iter()
+            .all(|fill| rig.book().finals.contains(&fill.leg()))
+    );
+    let replayed = rig
+        .hot
+        .calls()
+        .iter()
+        .chain(rig.standby.calls().iter())
+        .any(|call| {
+            call.at >= restarted
+                && call.method == "eth_getLogs"
+                && call.params[0]["fromBlock"] == format!("{:#x}", cursor + 1)
+        });
+    assert!(replayed, "the sweep starts after the cursor");
+}
+
+#[tokio::test]
+async fn a_restart_replays_a_revised_leg_at_a_revision_the_engine_takes() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Two fills of one taker leg: S1 releases each at once, so the second makes revision 1.
+    let first = Spec::fill(700, wallet(70), None, 7, 2_000_000);
+    let second = Spec::fill(700, wallet(70), None, 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().revisions.get(&leg), Some(&1));
+    assert_eq!(rig.alerts(&leg), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    rig.start_live().await;
+    rig.until("finality passes the leg", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(
+        rig.book().finals.contains(&leg),
+        "the replay confirms it final"
+    );
+    assert_eq!(rig.alerts(&leg), 1);
+}
+
+#[tokio::test]
+async fn a_recorded_fill_only_another_provider_returns_is_confirmed_and_reaches_the_ledger() {
+    let followed = wallet(71);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let fill = Spec::fill(710, followed, Some(wallet(72)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The wallet's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the fill is still pending");
+
+    // After the restart the hot provider's backfill and sweep leave the fill out; the standby,
+    // asked for its block again, has it.
+    rig.model().hot_omit.insert(710);
+    rig.book().ledger_legs.clear();
+    rig.start_live().await;
+    rig.until("finality passes the fill", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert!(rig.book().finals.contains(&fill.leg()), "confirmed final");
+    assert!(
+        rig.book().ledger_legs.contains(&fill.leg()),
+        "the ledger gets it before the step"
+    );
+    assert_eq!(rig.stats().sweep_missing_total, 0);
+    assert_eq!(rig.retractions(&fill.leg()), 0);
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+}
+
+#[tokio::test]
+async fn overlapping_wallet_recovery_is_ordered_counts_each_transfer_once_and_is_exact() {
+    // 110 wallets make two chunks: the first and the last are in different ones, so a transfer
+    // between them matches two transfer subscriptions.
+    let wallets: Vec<_> = (1..=110).map(wallet).collect();
+    let (a, b) = (wallets[0], wallets[109]);
+    let outside = wallet(200);
+    let mut rig = Rig::new(following(&wallets)).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+
+    // 500 blocks while down: transfers between the two below the sequencer's 400-block floor at
+    // the restart, then fills and transfers interleaved in the range only the sweep delivers
+    // (below the restart backfill's 200 blocks) and in the backfill's own range.
+    let mut expected: BTreeMap<_, i64> = BTreeMap::new();
+    let mut tx = 800;
+    let blocks: Vec<Vec<Spec>> = (1..=500_u64)
+        .map(|offset| {
+            tx += 3;
+            let amount = 1_000 + offset;
+            let signed = i64::try_from(amount).unwrap();
+            match offset {
+                1 => {
+                    *expected.entry(a).or_default() += 1_000_000;
+                    vec![Spec::transfer(tx, outside, a, 14, 1_000_000)]
+                }
+                1..=40 if offset.is_multiple_of(4) => {
+                    *expected.entry(a).or_default() -= signed;
+                    *expected.entry(b).or_default() += signed;
+                    vec![Spec::transfer(tx, a, b, 14, amount)]
+                }
+                150 | 170 | 400 | 420 => {
+                    *expected.entry(a).or_default() += signed;
+                    vec![
+                        Spec::transfer(tx, outside, a, 14, amount),
+                        Spec::fill(tx + 1, a, Some(outside), 14, 2_000_000),
+                    ]
+                }
+                160 | 410 => vec![Spec::fill(tx + 1, a, Some(outside), 14, 2_000_000)],
+                _ => Vec::new(),
+            }
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    rig.start_live().await;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    for (holder, size_of) in &expected {
+        assert_eq!(size(&rig, *holder, 14), *size_of, "exact for {holder:?}");
+    }
+    assert!(
+        rig.book().unordered.is_empty(),
+        "{:?}",
+        rig.book().unordered
+    );
+    assert!(
+        rig.book().after_final.is_empty(),
+        "{:?}",
+        rig.book().after_final
+    );
+}
+
+#[tokio::test]
+async fn a_crash_between_two_batches_of_a_range_leaves_cursor_and_positions_consistent() {
+    let followed = wallet(23);
+    let mut rig = Rig::new(following(&[followed])).await;
+    // The engine takes the facts of every range but only one finality step: the crash falls
+    // between a range's facts and its step.
+    rig.start_with(Some(1)).await;
+    rig.until("the chain task subscribes", 20, Rig::subscribed_logs)
+        .await;
+    let mut tx = 300;
+    let mut minted = Vec::new();
+    while !rig.task_ended() {
+        tx += 1;
+        let amount = tx * 1_000;
+        // The engine stops after one finality step and the task ends, maybe in this block.
+        let n = rig
+            .block_or_end(vec![Spec::transfer(tx, wallet(24), followed, 11, amount)])
+            .await;
+        minted.push((n, i64::try_from(amount).unwrap()));
+        assert!(tx < 400, "the engine never stopped");
+    }
+    rig.ended().await;
+    let first = rig.cursor();
+    let at_first: i64 = minted
+        .iter()
+        .filter(|(n, _)| *n <= first)
+        .map(|(_, amount)| amount)
+        .sum();
+    assert_eq!(
+        size(&rig, followed, 11),
+        at_first,
+        "positions match the cursor after the crash"
+    );
+    let last = minted.last().unwrap().0;
+
+    rig.start_live().await;
+    rig.until("finality passes every transfer", 30, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    let total: i64 = minted.iter().map(|(_, amount)| amount).sum();
+    assert_eq!(size(&rig, followed, 11), total, "as an uninterrupted run");
+}
+
+#[tokio::test]
+async fn kill_during_a_new_wallets_backfill_with_a_sweep_between_alerts_each_held_fact_once() {
+    let kept = wallet(30);
+    let added = wallet(31);
+    let mut rig = Rig::new(following(&[kept])).await;
+    rig.start_live().await;
+    rig.model().fail_backfill_of = Some(added);
+    rig.set_interest(following(&[kept, added]));
+    rig.until("the new wallet is covered", 10, |rig| {
+        rig.stats().subscriptions == 3
+    })
+    .await;
+    let cursor_at_add = rig.cursor();
+    let mut fills = Vec::new();
+    let mut received = 0;
+    for tx in (400..416).step_by(2) {
+        let fill = Spec::fill(tx, added, Some(wallet(32)), 12, 2_000_000);
+        fills.push(fill.clone());
+        received += i64::try_from(tx).unwrap() * 1_000;
+        let transfer = Spec::transfer(tx + 1, wallet(32), added, 12, tx * 1_000);
+        rig.block(vec![fill, transfer]).await;
+    }
+    assert!(
+        rig.cursor() > cursor_at_add,
+        "a sweep ran while the backfill failed"
+    );
+    assert!(
+        fills.iter().all(|fill| rig.alerts(&fill.leg()) == 0),
+        "held while the backfill runs"
+    );
+    rig.kill().await;
+
+    rig.model().fail_backfill_of = None;
+    rig.start_live().await;
+    let last = rig.model().head;
+    rig.until("finality passes the wallet's blocks", 30, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    for fill in &fills {
+        assert_eq!(rig.alerts(&fill.leg()), 1, "{fill:?}");
+    }
+    assert_eq!(size(&rig, added, 12), received, "sizes are exact");
+}
+
+#[tokio::test]
+async fn a_reorg_while_down_without_a_removed_notification_retracts_after_restart() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let fill = Spec::fill(500, wallet(40), None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the alert is still pending");
+
+    rig.model().reorg(n, &[500]);
+    rig.down(vec![Vec::new(); 3]);
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_followed_leg_reorged_while_down_is_no_stored_fill_after_restart() {
+    let followed = wallet(41);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(501, followed, Some(wallet(42)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await.len(), 1);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    rig.model().reorg(n, &[501]);
+    rig.down(vec![Vec::new(); 3]);
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_three_hour_outage_backfills_s1_for_an_hour_and_records_a_gap_while_s2_is_complete() {
+    let followed = wallet(41);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let cursor = rig.cursor();
+    let start = rig.model().head;
+
+    // Three hours of blocks: a taker trade every 100 blocks, the wallet's fill between them.
+    let mut taker = Vec::new();
+    let mut wallet_fills = Vec::new();
+    let blocks: Vec<Vec<Spec>> = (1..=5_400_u64)
+        .map(|offset| {
+            let n = start + offset;
+            if offset.is_multiple_of(100) {
+                let fill = Spec::fill(10_000 + offset, wallet(42), None, 7, 2_000_000);
+                taker.push((n, fill.clone()));
+                vec![fill]
+            } else if offset % 100 == 50 {
+                let fill = Spec::fill(10_000 + offset, followed, Some(wallet(43)), 7, 2_000_000);
+                wallet_fills.push(fill.clone());
+                vec![fill]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    rig.down(blocks);
+
+    rig.start_live().await;
+    let last = start + 5_400;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    let (_, from, through) = *capped[0];
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (last - 1_801..=last - 1_780).contains(&through),
+        "an hour back from the head at the restart: {through} for {last}"
+    );
+    for (n, fill) in &taker {
+        let expected = u32::from(*n > through);
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            expected,
+            "S1 at {n}, gap through {through}"
+        );
+    }
+    assert!(
+        wallet_fills.iter().all(|fill| rig.alerts(&fill.leg()) == 1),
+        "S2 is complete"
+    );
+    let covered = covered_from(&rig, ChainFilter::Trades).await.unwrap();
+    assert_eq!(covered.get(), through + 1);
+}
+
+/// How the providers come back after an in-process outage.
+#[derive(Clone, Copy, Debug)]
+enum Recovery {
+    /// Both at once.
+    Together,
+    /// The hot provider first: its heads come before it takes any log subscription, and a sweep
+    /// runs in between.
+    HotFirst,
+    /// The standby first, taking the feed over while the hot provider stays down; the hot one
+    /// then comes back and takes the feed back.
+    StandbyFirst,
+    /// The standby alone: the hot provider never comes back.
+    StandbyOnly,
+    /// The hot provider first, carrying every subscription before its socket brings any head,
+    /// while sweeps run, reading the head over HTTPS.
+    LiveAtAStaleHead,
+}
+
+/// Whether `fake` carries the heads and every log subscription the chain task wants.
+fn carries_all(rig: &Rig, fake: &FakeRpc) -> bool {
+    let live = fake.subscriptions();
+    live.iter().any(is_heads)
+        && live.iter().filter(|params| is_logs(params)).count() >= rig.stats().subscriptions
+}
+
+/// Brings the providers back after [`Rig::outage`] as `recovery` says.
+async fn recover(rig: &mut Rig, recovery: Recovery) {
+    match recovery {
+        Recovery::Together => {}
+        Recovery::HotFirst => {
+            {
+                let mut model = rig.model();
+                model.down = Down::Standby;
+                model.refuse_logs = true;
+            }
+            rig.until("the hot provider's heads are read", 60, |rig| {
+                rig.hot.subscriptions().iter().any(is_heads)
+                    && rig.stats().head == Some(BlockNumber::new(rig.model().head))
+            })
+            .await;
+            for _ in 0..6 {
+                rig.block(Vec::new()).await;
+            }
+            rig.model().refuse_logs = false;
+            rig.until("the hot provider carries the feed", 60, |rig| {
+                carries_all(rig, &rig.hot)
+            })
+            .await;
+            rig.model().down = Down::Neither;
+        }
+        Recovery::StandbyFirst | Recovery::StandbyOnly => {
+            rig.model().down = Down::Hot;
+            rig.until("the standby carries the feed", 60, |rig| {
+                carries_all(rig, &rig.standby)
+            })
+            .await;
+            if matches!(recovery, Recovery::StandbyFirst) {
+                for _ in 0..6 {
+                    rig.block(Vec::new()).await;
+                }
+                rig.model().down = Down::Neither;
+                rig.until("the hot provider carries the feed again", 60, |rig| {
+                    carries_all(rig, &rig.hot) && !rig.standby.subscriptions().iter().any(is_logs)
+                })
+                .await;
+            }
+        }
+        Recovery::LiveAtAStaleHead => {
+            rig.model().down = Down::Standby;
+            rig.until_quiet("the hot provider carries the feed", 60, |rig| {
+                carries_all(rig, &rig.hot)
+            })
+            .await;
+            for _ in 0..22 {
+                rig.second().await;
+            }
+            // No socket sent a head: only a sweep's HTTPS read tells the chain task where it is.
+            assert_eq!(
+                rig.stats().head,
+                Some(BlockNumber::new(rig.model().head)),
+                "the sweeps read the head"
+            );
+            rig.model().down = Down::Neither;
+        }
+    }
+}
+
+/// Three hours of blocks while both providers are down, with the chain task running; they come
+/// back as `recovery` says. S1 is capped once, at an hour below a head from after the outage, and
+/// S2 is complete and exact.
+async fn a_three_hour_outage_in_process(recovery: Recovery) {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let start = rig.model().head;
+
+    // Three hours: a taker trade every 100 blocks, the wallet's fill and a transfer to it between.
+    let mut taker = Vec::new();
+    let mut wallet_fills = Vec::new();
+    let mut received = 0;
+    let blocks: Vec<Vec<Spec>> = (1..=5_400_u64)
+        .map(|offset| {
+            let n = start + offset;
+            if offset.is_multiple_of(100) {
+                let fill = Spec::fill(20_000 + offset, wallet(46), None, 7, 2_000_000);
+                taker.push((n, fill.clone()));
+                vec![fill]
+            } else if offset % 100 == 50 {
+                let fill = Spec::fill(20_000 + offset, followed, Some(wallet(47)), 7, 2_000_000);
+                wallet_fills.push(fill.clone());
+                received += i64::try_from(offset).unwrap();
+                let transfer = Spec::transfer(30_000 + offset, wallet(47), followed, 13, offset);
+                vec![fill, transfer]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    rig.outage(blocks).await;
+    let cursor = rig.cursor();
+    assert!(
+        cursor <= start,
+        "no sweep ran while the providers were down"
+    );
+    recover(&mut rig, recovery).await;
+
+    let last = start + 5_400;
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    let (_, from, through) = *capped[0];
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (last - 1_801..=last - 1_780).contains(&through),
+        "an hour back from the head S1 came back at: {through} for {last}"
+    );
+    for (n, fill) in &taker {
+        let expected = u32::from(*n > through);
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            expected,
+            "S1 at {n}, gap through {through}"
+        );
+    }
+    assert!(
+        wallet_fills.iter().all(|fill| rig.alerts(&fill.leg()) == 1),
+        "S2 is complete"
+    );
+    assert_eq!(size(&rig, followed, 13), received, "sizes are exact");
+    assert!(
+        rig.book().after_final.is_empty(),
+        "{:?}",
+        rig.book().after_final
+    );
+    let covered = covered_from(&rig, ChainFilter::Trades).await.unwrap();
+    assert_eq!(covered.get(), through + 1);
+}
+
+#[tokio::test]
+async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete_and_exact() {
+    a_three_hour_outage_in_process(Recovery::Together).await;
+}
+
+#[tokio::test]
+async fn an_outage_the_hot_provider_recovers_from_first_caps_s1_once() {
+    a_three_hour_outage_in_process(Recovery::HotFirst).await;
+}
+
+#[tokio::test]
+async fn an_outage_the_standby_recovers_from_first_caps_s1_once_also_across_the_fail_back() {
+    a_three_hour_outage_in_process(Recovery::StandbyFirst).await;
+}
+
+#[tokio::test]
+async fn an_outage_the_hot_provider_never_recovers_from_caps_s1_once() {
+    a_three_hour_outage_in_process(Recovery::StandbyOnly).await;
+}
+
+#[tokio::test]
+async fn an_outage_whose_s1_is_live_again_before_any_new_head_caps_s1_once_at_a_new_head() {
+    a_three_hour_outage_in_process(Recovery::LiveAtAStaleHead).await;
+}
+
+/// The one S1 cap row: its first and last block.
+async fn the_one_cap(rig: &Rig) -> (u64, u64) {
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    (capped[0].1, capped[0].2)
+}
+
+/// S1 is refused live while every sweep fails for two hours, with fresh heads all along: the
+/// first sweep that succeeds caps S1 once, at an hour below the head, and no older S1 trade
+/// alerts.
+#[tokio::test]
+async fn two_hours_of_failing_sweeps_while_s1_is_refused_cap_s1_once() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_logs = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut taker = Vec::new();
+    for offset in 1..=3_600_u64 {
+        if offset.is_multiple_of(100) {
+            let fill = Spec::fill(40_000 + offset, wallet(46), None, 7, 2_000_000);
+            let n = rig.block(vec![fill.clone()]).await;
+            taker.push((n, fill));
+        } else {
+            rig.block(Vec::new()).await;
+        }
+    }
+    let cursor = rig.cursor();
+    let last = rig.model().head;
+    assert!(cursor + 3_000 < last, "the sweeps failed all along");
+    {
+        let mut model = rig.model();
+        model.refuse_logs = false;
+        model.fail_sweeps = false;
+    }
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    let (from, through) = the_one_cap(&rig).await;
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (last - 1_801..=last - 1_780).contains(&through),
+        "an hour back from the head the sweeps came back at: {through} for {last}"
+    );
+    for (n, fill) in &taker {
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            u32::from(*n > through),
+            "S1 at {n}, gap through {through}"
+        );
+    }
+}
+
+/// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the
+/// outage, and S1 is still capped once, at an hour below the head after it.
+#[tokio::test]
+async fn an_outage_an_open_s1_gap_absorbs_caps_s1_once() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    let start = rig.model().head;
+    let mut taker = Vec::new();
+    let blocks: Vec<Vec<Spec>> = (1..=5_400_u64)
+        .map(|offset| {
+            if offset.is_multiple_of(100) {
+                let fill = Spec::fill(20_000 + offset, wallet(46), None, 7, 2_000_000);
+                taker.push((start + offset, fill.clone()));
+                vec![fill]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    rig.outage(blocks).await;
+    let cursor = rig.cursor();
+    let back = start + 5_400;
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().refuse_logs = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    let (from, through) = the_one_cap(&rig).await;
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (back - 1_801..=back - 1_780).contains(&through),
+        "an hour back from the head after the outage: {through} for {back}"
+    );
+    for (n, fill) in &taker {
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            u32::from(*n > through),
+            "S1 at {n}, gap through {through}"
+        );
+    }
+}
+
+/// Heads stop reaching the chain task for ten minutes, its sockets dropped once, while HTTPS
+/// answers: the sweeps go on, so finality follows the HTTPS `finalized` block and a followed
+/// wallet's fill nobody sent live alerts.
+#[tokio::test]
+async fn ten_minutes_without_heads_hold_back_neither_the_sweeps_nor_finality() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let fill = Spec::fill(777, followed, Some(wallet(47)), 7, 2_000_000);
+    for block in 0..300 {
+        let logs = if block == 30 {
+            vec![fill.clone()]
+        } else {
+            Vec::new()
+        };
+        rig.model().mine(logs);
+        rig.tick().await;
+        rig.tick().await;
+    }
+    let (cursor, finalized) = (rig.cursor(), rig.model().finalized());
+    assert!(
+        cursor + 100 >= finalized,
+        "finality follows the HTTPS finalized block: {cursor} for {finalized}"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1, "the sweeps deliver the fill");
+}
+
+/// Heads stop reaching the chain task for 600 blocks while a followed wallet's logs still arrive
+/// live, some lost on sockets that close for want of heads, and HTTPS answers: finality follows
+/// the HTTPS `finalized` block, and every fill it passes alerted once.
+#[tokio::test]
+async fn live_logs_without_heads_reach_finality_over_https() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let mut fills = Vec::new();
+    for block in 0..600_u64 {
+        if block.is_multiple_of(10) {
+            let fill = Spec::fill(
+                50_000 + block,
+                followed,
+                Some(wallet(47)),
+                7,
+                1_000_000 + block,
+            );
+            let n = rig.block_without_head(vec![fill.clone()]).await;
+            fills.push((n, fill));
+        } else {
+            rig.block_without_head(Vec::new()).await;
+        }
+    }
+    let (cursor, finalized) = (rig.cursor(), rig.model().finalized());
+    assert!(
+        cursor + 100 >= finalized,
+        "finality follows the HTTPS finalized block: {cursor} for {finalized}"
+    );
+    for (n, fill) in fills.iter().filter(|(n, _)| *n <= cursor) {
+        assert_eq!(rig.alerts(&fill.leg()), 1, "the fill at {n}");
+    }
+}
+
+#[tokio::test]
+async fn a_wallet_added_during_a_sweep_and_restarted_before_resubscription_alerts_nothing_older() {
+    let kept = wallet(50);
+    let added = wallet(51);
+    let mut rig = Rig::new(following(&[kept])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    // The wallet trades before it is followed, and those blocks become final.
+    let mut older = Vec::new();
+    for tx in 600..603 {
+        let fill = Spec::fill(tx, added, Some(wallet(52)), 7, 2_000_000);
+        older.push(fill.clone());
+        rig.block(vec![fill]).await;
+    }
+    for _ in 0..DEPTH {
+        rig.block(Vec::new()).await;
+    }
+    // A sweep goes out and hangs on frozen providers; the wallet is added meanwhile.
+    for fake in [&rig.hot, &rig.standby] {
+        fake.freeze();
+    }
+    for _ in 0..12 {
+        if rig.stats().jobs > 0 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert_eq!(rig.stats().jobs, 1, "a sweep is out");
+    rig.set_interest(following(&[kept, added]));
+    rig.tick().await;
+    // The sweep then fails, so finality stays behind the older trades.
+    rig.model().fail_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.thaw();
+    }
+    let seeded = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(from) = covered_from(&rig, ChainFilter::Wallet(added)).await {
+                return from;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the added wallet's coverage is stored");
+    rig.kill().await;
+    assert!(rig.cursor() < seeded.get());
+
+    rig.model().fail_logs = false;
+    rig.start_live().await;
+    let newer = Spec::fill(610, added, Some(wallet(52)), 7, 2_000_000);
+    let n = rig.block(vec![newer.clone()]).await;
+    rig.until("finality passes the new trade", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        covered_from(&rig, ChainFilter::Wallet(added)).await,
+        Some(seeded)
+    );
+    for fill in &older {
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            0,
+            "older than the seeding block: {fill:?}"
+        );
+    }
+    assert_eq!(rig.alerts(&newer.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_final_transfer_replayed_live_right_after_a_restart_arrives_late() {
+    let followed = wallet(90);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let transfer = Spec::transfer(900, wallet(91), followed, 9, 3_000_000);
+    let m = rig.block(vec![transfer.clone()]).await;
+    rig.until("finality reaches the finalized block", 30, |rig| {
+        rig.cursor() >= m && rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+    let hash = rig.model().hash_of(m);
+    let traced = |rig: &Rig| {
+        rig.book()
+            .ledger_trace
+            .iter()
+            .filter(|key| key.block_hash.to_string() == hash)
+            .count()
+    };
+    assert_eq!(traced(&rig), 1);
+    rig.stop().await;
+    assert_eq!(
+        rig.cursor(),
+        rig.model().finalized(),
+        "SQLite kept the cursor"
+    );
+
+    // No block is mined, so the restarted task takes no finality step before the replay.
+    let cursor = rig.cursor();
+    rig.start().await;
+    let carries = |rig: &Rig| {
+        rig.hot
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], &transfer))
+    };
+    rig.until_quiet("the wallet's transfers are subscribed", 20, carries)
+        .await;
+    let note = rig.model().log_json(m, 0, &transfer, false, &hash);
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &transfer),
+        note,
+    );
+    assert_eq!(sent, 1);
+    for _ in 0..5 {
+        rig.second().await;
+    }
+    assert_eq!(rig.cursor(), cursor, "no finality step yet");
+    for _ in 0..DEPTH + 2 {
+        rig.block(Vec::new()).await;
+    }
+    rig.until("finality passes the new blocks", 30, |rig| {
+        rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    assert_eq!(traced(&rig), 1, "the ledger took the transfer once");
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+    assert_eq!(rig.book().late_arrivals, vec![(m, 0)]);
+}
+
+#[tokio::test]
+async fn a_fill_retraction_the_store_refused_before_a_crash_is_stored_after_restart() {
+    let followed = wallet(92);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(920, followed, Some(wallet(93)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    // The block's group closes on the next head.
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.stored_fills(followed).await.len(), 1);
+    // A reorg drops the fill: the engine commits its retraction, the store refuses the row's.
+    rig.faults().record_fills = true;
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[920]);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await.len(), 1, "refused");
+    rig.kill().await;
+    assert!(rig.cursor() < n, "finality stayed below the refused row");
+
+    rig.faults().record_fills = false;
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 30, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_replay_that_lacks_one_fill_of_a_recorded_leg_never_replaces_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Two fills of one taker leg: the engine records it with one fill, then with both.
+    let first = Spec::fill(940, wallet(94), None, 7, 2_000_000);
+    let second = Spec::fill(940, wallet(94), None, 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![1, 2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    // The hot provider, asked first, now leaves the second fill out.
+    rig.model().hot_omit_logs.insert((n, 1));
+    rig.start_live().await;
+    rig.until("finality passes the leg", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.book().leg_fills.get(&leg),
+        Some(&vec![1, 2]),
+        "the complete leg is never replaced"
+    );
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(rig.book().finals.contains(&leg));
+    assert_eq!(rig.alerts(&leg), 1);
+}
+
+#[tokio::test]
+async fn a_recovering_wallet_takes_its_transfers_in_block_order_across_late_and_released_logs() {
+    let followed = wallet(96);
+    let outside = wallet(97);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let start = rig.model().head;
+
+    // 460 blocks while down. At the restart the sequencer's floor is 400 blocks back and the
+    // backfill reaches 200: the transfer in is late, the first transfer out only a sweep
+    // delivers, and the second one is the backfill's. Out of order the balance goes negative.
+    let blocks: Vec<Vec<Spec>> = (1..=460_u64)
+        .map(|offset| match offset {
+            10 => vec![Spec::transfer(960, outside, followed, 16, 1_000_000)],
+            100 => vec![Spec::transfer(961, followed, outside, 16, 600_000)],
+            300 => vec![Spec::transfer(962, followed, outside, 16, 400_000)],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    // The sweeps fail at first, so the backfill delivers before them.
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let trace = rig.book().pair_trace[&(followed, token(16))].clone();
+    let order: Vec<(u64, u64)> = trace
+        .iter()
+        .map(|(block, index, _)| (*block, *index))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(start + 10, 0), (start + 100, 0), (start + 300, 0)],
+        "{trace:?}"
+    );
+    assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
+    assert_eq!(size(&rig, followed, 16), 0);
+}
+
+#[tokio::test]
+async fn a_wallet_whose_backfill_is_given_up_waits_for_the_sweeps_before_its_live_logs() {
+    let followed = wallet(98);
+    let outside = wallet(99);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let start = rig.model().head;
+    let blocks: Vec<Vec<Spec>> = (1..=100_u64)
+        .map(|offset| match offset {
+            10 => vec![Spec::transfer(980, outside, followed, 17, 1_000_000)],
+            90 => vec![Spec::transfer(981, followed, outside, 17, 600_000)],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+
+    // The wallet's backfill fails until it is given up, and the sweeps fail meanwhile: the
+    // transfers while down come only from the sweeps, after a newer live one.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    rig.start_live().await;
+    for _ in 0..40 {
+        rig.second().await;
+    }
+    let live = Spec::transfer(982, followed, outside, 17, 400_000);
+    let n = rig.block(vec![live]).await;
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = false;
+        model.fail_backfill_of = None;
+    }
+    rig.until("finality passes the live transfer", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    let trace = rig.book().pair_trace[&(followed, token(17))].clone();
+    let order: Vec<(u64, u64)> = trace
+        .iter()
+        .map(|(block, index, _)| (*block, *index))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(start + 10, 0), (start + 90, 0), (n, 0)],
+        "{trace:?}"
+    );
+    assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
+    assert_eq!(size(&rig, followed, 17), 0);
+}
+
+#[tokio::test]
+async fn late_transfers_between_chunks_reach_the_ledger_once_also_when_their_range_is_swept_again()
+{
+    // 110 wallets make two chunks: a transfer between the first and the last matches a transfer
+    // subscription of each.
+    let wallets: Vec<_> = (1..=110).map(wallet).collect();
+    let (a, b) = (wallets[0], wallets[109]);
+    let outside = wallet(200);
+    let mut rig = Rig::new(following(&wallets)).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let start = rig.model().head;
+
+    // 500 blocks while down: a fill of a's, then transfers to a and from a to b, all below the
+    // floor of a sequencer that has heard the head.
+    let blocks: Vec<Vec<Spec>> = (1..=500_u64)
+        .map(|offset| match offset {
+            2 => vec![Spec::fill(990, a, Some(outside), 18, 2_000_000)],
+            4 => vec![Spec::transfer(991, outside, a, 18, 1_000_000)],
+            6 | 8 | 10 => vec![Spec::transfer(990 + offset, a, b, 18, 100_000)],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    // The sweeps wait until the feed's heads are in, so what they bring is late; the store
+    // refuses the fill's row, so the finality step stops below it and the next sweeps bring the
+    // range again.
+    rig.model().fail_sweeps = true;
+    rig.faults().record_fills = true;
+    rig.start_live().await;
+    rig.model().fail_sweeps = false;
+    let again = |rig: &Rig| {
+        rig.model()
+            .swept
+            .iter()
+            .any(|(from, to)| *from == start + 2 && *to >= start + 10)
+    };
+    rig.until_quiet("a sweep brings the late range again", 60, again)
+        .await;
+    rig.settle().await;
+    assert_eq!(rig.cursor(), start + 1, "below the refused row");
+    let took = |rig: &Rig, holder| {
+        rig.book()
+            .pair_trace
+            .get(&(holder, token(18)))
+            .map_or(0, Vec::len)
+    };
+    assert_eq!(took(&rig, a), 4, "{:?}", rig.book().pair_trace);
+    assert_eq!(took(&rig, b), 3, "{:?}", rig.book().pair_trace);
+
+    rig.faults().record_fills = false;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    assert_eq!(took(&rig, a), 4);
+    assert_eq!(took(&rig, b), 3);
+    assert_eq!(size(&rig, a, 18), 700_000);
+    assert_eq!(size(&rig, b, 18), 300_000);
+}
+
+#[tokio::test]
+async fn s1_is_not_capped_while_its_gap_cannot_be_recorded() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let cursor = rig.cursor();
+    let start = rig.model().head;
+
+    // 2,000 blocks while down: a taker trade more than an hour back from the head, one within.
+    let old = Spec::fill(995, wallet(95), None, 7, 2_000_000);
+    let recent = Spec::fill(996, wallet(95), None, 7, 2_000_000);
+    let blocks: Vec<Vec<Spec>> = (1..=2_000_u64)
+        .map(|offset| match offset {
+            100 => vec![old.clone()],
+            1_900 => vec![recent.clone()],
+            _ => Vec::new(),
+        })
+        .collect();
+    rig.down(blocks);
+    let last = rig.model().head;
+
+    rig.faults().record_gap = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.second().await;
+    }
+    assert!(rig.gap_reasons().await.is_empty());
+    assert_eq!(rig.cursor(), cursor, "no sweep without the cap's gap");
+    assert_eq!(rig.alerts(&old.leg()), 0);
+
+    rig.faults().record_gap = false;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    assert_eq!(capped[0].1, cursor + 1);
+    assert!(capped[0].2 > start + 100, "{gaps:?}");
+    assert_eq!(rig.alerts(&old.leg()), 0, "in the gap");
+    assert_eq!(rig.alerts(&recent.leg()), 1);
+}
+
+/// Records a followed wallet's two-fill leg, kills the task before finality reaches it and keeps
+/// it down 450 blocks, so the restart's sweep hands the leg's block as late logs; `omit` shapes
+/// what the providers return. Returns the leg's block and key.
+async fn replay_a_recorded_leg_below_the_floor(
+    rig: &mut Rig,
+    followed: polyzing_core::ids::Wallet,
+    omit: impl FnOnce(&mut crate::u31_pipeline::Model, u64),
+) -> (u64, polyzing_core::event::fact::FactKey) {
+    rig.start_live().await;
+    let first = Spec::fill(970, followed, Some(wallet(71)), 7, 2_000_000);
+    let second = Spec::fill(970, followed, Some(wallet(71)), 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    // The block's group closes on the next head, with both fills.
+    rig.block(Vec::new()).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        omit(&mut model, n);
+        // The sweeps wait for the feed's heads, so the leg's block is below the floor.
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the leg", 60, |rig| rig.cursor() >= n)
+        .await;
+    (n, leg)
+}
+
+/// The followed wallet's stored row: its shares, fill count and revision.
+async fn stored_leg(rig: &Rig, followed: polyzing_core::ids::Wallet) -> Vec<(i64, u16, u16)> {
+    rig.stored_fills(followed)
+        .await
+        .into_iter()
+        .map(|fill| (fill.shares.as_micros(), fill.fill_count, fill.revision))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_late_replay_that_lacks_one_fill_of_a_recorded_leg_never_replaces_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    let first = Spec::fill(940, wallet(94), None, 7, 2_000_000);
+    let second = Spec::fill(940, wallet(94), None, 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![1, 2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    // 450 blocks while down: block n is more than 400 below the head at the restart, so the
+    // sweep hands its logs as late ones.
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        model.range_omit_logs.insert((n, 1));
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the leg", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.book().leg_fills.get(&leg),
+        Some(&vec![1, 2]),
+        "the complete leg is never replaced"
+    );
+}
+
+#[tokio::test]
+async fn a_late_replay_both_providers_leave_a_fill_out_of_keeps_the_recorded_leg() {
+    let followed = wallet(72);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let (_, leg) = replay_a_recorded_leg_below_the_floor(&mut rig, followed, |model, n| {
+        model.omit_logs.insert((n, 1));
+    })
+    .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_late_replay_the_standby_answers_whole_keeps_the_recorded_leg_at_its_revision() {
+    let followed = wallet(73);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let (_, leg) = replay_a_recorded_leg_below_the_floor(&mut rig, followed, |model, n| {
+        // Every sweep lacks the fill; only the standby has it by block hash.
+        model.range_omit_logs.insert((n, 1));
+        model.hot_omit_logs.insert((n, 1));
+    })
+    .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(rig.book().finals.contains(&leg));
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_late_replay_that_adds_a_fill_to_a_recorded_leg_revises_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    // Two fills of one taker leg, of which the feed delivers only the first.
+    let first = Spec::fill(941, wallet(95), None, 7, 2_000_000);
+    let second = Spec::fill(941, wallet(95), None, 7, 4_000_000);
+    let n = rig.block_with(vec![first.clone(), second], false).await;
+    let note = {
+        let model = rig.model();
+        model.log_json(n, 0, &first, false, &model.hash_of(n))
+    };
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &first),
+        note,
+    );
+    assert_eq!(sent, 1);
+    let leg = first.leg();
+    rig.until_quiet("the first fill is recorded", 10, |rig| {
+        rig.book().leg_fills.contains_key(&leg)
+    })
+    .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![1]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the leg", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.book().leg_fills.get(&leg),
+        Some(&vec![1, 2]),
+        "the replay revises the leg with the fill it adds"
+    );
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert!(rig.book().finals.contains(&leg));
+}
+
+#[tokio::test]
+async fn a_row_an_identical_replay_rewrote_is_retracted_by_a_reorg_while_down() {
+    let followed = wallet(74);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(974, followed, Some(wallet(75)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(stored_leg(&rig, followed).await, vec![(2_000_000, 1, 0)]);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+
+    // The restart's backfill replays the leg as it was; the sweeps wait, so finality stays
+    // below it until the next stop.
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.second().await;
+    }
+    assert!(rig.cursor() < n);
+    let replayed: Vec<(i64, u16)> = stored_leg(&rig, followed)
+        .await
+        .into_iter()
+        .map(|(shares, fills, _)| (shares, fills))
+        .collect();
+    assert_eq!(replayed, vec![(2_000_000, 1)]);
+    rig.kill().await;
+
+    // A reorg drops the fill while the task is down.
+    rig.model().reorg(n, &[974]);
+    rig.model().fail_sweeps = false;
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}
+
+/// Stores `row` again, current at `revision`, as a write the engine never committed before a
+/// crash would have left it.
+async fn store_uncommitted(rig: &Rig, row: Fill, revision: u16) {
+    use polyzing_store::chain::ChainStore as _;
+    let row = Fill {
+        revision,
+        state: FillState::Current,
+        ..row
+    };
+    rig.store.record_fills(vec![row]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_row_newer_than_the_engines_record_is_retracted_by_a_reorg_while_down() {
+    let followed = wallet(76);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(976, followed, Some(wallet(77)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    let row = rig.stored_fills(followed).await.remove(0);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    store_uncommitted(&rig, row, 3).await;
+
+    rig.model().reorg(n, &[976]);
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_row_back_at_a_hash_the_engine_holds_retracted_is_retracted_once_that_hash_is_gone() {
+    let followed = wallet(78);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(978, followed, Some(wallet(79)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    let row = rig.stored_fills(followed).await.remove(0);
+    // A removal the engine records, then a reinstatement of the row at the same hash that it
+    // never committed, and a reorg while the task is down.
+    let old = rig.model().hash_of(n);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg's block is not final yet");
+    store_uncommitted(&rig, row, 2).await;
+    rig.model().reorg(n, &[978]);
+
+    rig.start_live().await;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_live_removal_after_a_restart_retracts_a_row_newer_than_the_replay() {
+    let followed = wallet(80);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let fill = Spec::fill(980, followed, Some(wallet(81)), 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    rig.block(Vec::new()).await;
+    let row = rig.stored_fills(followed).await.remove(0);
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    store_uncommitted(&rig, row, 3).await;
+
+    // The restart replays the leg; the sweeps wait, so it stays pending until its block is
+    // removed live.
+    rig.model().fail_sweeps = true;
+    rig.start_live().await;
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[980]);
+    rig.removed(n, &old, std::slice::from_ref(&fill)).await;
+    assert_eq!(rig.retractions(&fill.leg()), 1);
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+}
+
+/// Kills the task once finality has stepped, mines `blocks` and then 450 empty ones while it is
+/// down, and starts it again, so the restart's first sweep hands the logs of `blocks` on as late
+/// ones. Block `gated`'s header, which the sweep's second phase reads, stays out until the test
+/// releases it. Returns the first of `blocks` once that read is out.
+async fn a_late_round_with_its_check_out(
+    rig: &mut Rig,
+    blocks: Vec<Vec<Spec>>,
+    gated: usize,
+) -> u64 {
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.kill().await;
+    let first = rig.model().head + 1;
+    let gated = first + u64::try_from(gated).unwrap();
+    let mut blocks = blocks;
+    blocks.extend((0..450).map(|_| Vec::new()));
+    rig.down(blocks);
+    {
+        let mut model = rig.model();
+        model.hang_headers.insert(gated);
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    // The fakes keep sending the head, so no socket closes while the round's check is out: what
+    // is sent to its subscriptions meanwhile would be lost, and time passing until another
+    // carries them lets the hung check time out on both providers.
+    for _ in 0..30 {
+        rig.tick_alive().await;
+    }
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().fail_sweeps = false;
+    let asked = |rig: &Rig| {
+        asked_header(&rig.hot, hot_from, gated) || asked_header(&rig.standby, standby_from, gated)
+    };
+    for _ in 0..60 {
+        if asked(rig) {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert!(asked(rig), "the round's check of block {gated} is out");
+    // The sweeps after this round fail until the test lets them run.
+    rig.model().fail_sweeps = true;
+    first
+}
+
+/// How many logs the ledger took at `hash`.
+fn ledger_at(rig: &Rig, hash: &str) -> usize {
+    rig.book()
+        .ledger_trace
+        .iter()
+        .filter(|key| key.block_hash.to_string() == hash)
+        .count()
+}
+
+#[tokio::test]
+async fn a_removal_while_a_rounds_checks_are_out_keeps_its_late_logs_out_and_finality_below() {
+    let followed = wallet(82);
+    let mut rig = Rig::new(following(&[followed])).await;
+    // A fill of the followed wallet in block c, whose header the round reads, and a transfer to
+    // it in block b after it, whose header it does not.
+    let fill = Spec::fill(983, followed, Some(wallet(83)), 7, 2_000_000);
+    let transfer = Spec::transfer(982, wallet(83), followed, 9, 3_000_000);
+    let c = a_late_round_with_its_check_out(
+        &mut rig,
+        vec![vec![fill.clone()], vec![transfer.clone()]],
+        0,
+    )
+    .await;
+    let b = c + 1;
+
+    // While the check is out, a reorg moves block b's transfer to a new hash, and its removal
+    // arrives.
+    let old_b = rig.model().hash_of(b);
+    rig.model().reorg(b, &[]);
+    let read = rig.stats().logs_read;
+    let removal = rig.model().log_json(b, 0, &transfer, true, &old_b);
+    // The restart's subscriptions may not all be in place yet.
+    rig.notify_until(
+        "the removal is read",
+        |params| is_logs(params) && matches(&params[1], &transfer),
+        &removal,
+        |stats| stats.logs_read > read,
+    )
+    .await;
+    // Released, the check's hung request times out, the other provider answers, and the round
+    // ends with a finality step.
+    rig.model().hang_headers.clear();
+    let before = rig.cursor();
+    for _ in 0..120 {
+        if rig.cursor() > before {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert_eq!(rig.cursor(), c, "finality stays below the removed block");
+    assert_eq!(
+        ledger_at(&rig, &old_b),
+        0,
+        "the ledger took nothing at the removed hash"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1, "block c's fill is final");
+    assert_eq!(size(&rig, followed, 9), 0);
+
+    // A canonical sweep takes the transfer once, at its new hash.
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes block b", 60, |rig| rig.cursor() >= b)
+        .await;
+    let new_b = rig.model().hash_of(b);
+    assert_eq!((ledger_at(&rig, &old_b), ledger_at(&rig, &new_b)), (0, 1));
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}
+
+#[tokio::test]
+async fn a_late_log_whose_checked_header_shows_another_hash_waits_for_a_canonical_sweep() {
+    let followed = wallet(84);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let fill = Spec::fill(984, followed, Some(wallet(85)), 7, 2_000_000);
+    let transfer = Spec::transfer(985, wallet(85), followed, 9, 3_000_000);
+    let d = a_late_round_with_its_check_out(&mut rig, vec![vec![fill.clone(), transfer]], 0).await;
+    // While the check is out, a reorg moves block d's logs to a new hash; no removal arrives,
+    // and the header the round reads shows the new hash.
+    let old = rig.model().hash_of(d);
+    rig.model().reorg(d, &[]);
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().hang_headers.clear();
+    for _ in 0..120 {
+        if asked_header(&rig.hot, hot_from, d) || asked_header(&rig.standby, standby_from, d) {
+            break;
+        }
+        rig.tick().await;
+    }
+    rig.settle().await;
+    assert_eq!(
+        ledger_at(&rig, &old),
+        0,
+        "the ledger took nothing at the old hash"
+    );
+    assert_eq!(rig.book().leg_fills.get(&fill.leg()), None, "no envelope");
+    assert_eq!(rig.stored_fills(followed).await, Vec::new());
+    assert!(rig.cursor() < d, "finality stays below the block");
+
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the block", 60, |rig| rig.cursor() >= d)
+        .await;
+    let new = rig.model().hash_of(d);
+    assert_eq!((ledger_at(&rig, &old), ledger_at(&rig, &new)), (0, 2));
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let stored = rig.stored_fills(followed).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].block_hash.to_string(), new);
+    assert_eq!(size(&rig, followed, 9), 3_000_000);
+}
+
+#[tokio::test]
+async fn a_retried_gap_backfill_keeps_the_start_it_owes_so_the_sweeps_deliver_first() {
+    let followed = wallet(86);
+    let outside = wallet(87);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let start = rig.model().head;
+    // The log subscriptions drop and are refused for 300 blocks while the heads come in. The
+    // gap's backfill then reaches 200 blocks back: the first two transfers are the sweeps' to
+    // deliver, the third is the backfill's. Out of order the balance goes negative. The sweeps
+    // wait throughout, and the gap's first backfill fails.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.refuse_logs = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for offset in 1..=300_u64 {
+        let logs = match offset {
+            10 => vec![Spec::transfer(986, outside, followed, 19, 1_000_000)],
+            50 => vec![Spec::transfer(987, followed, outside, 19, 600_000)],
+            250 => vec![Spec::transfer(988, followed, outside, 19, 400_000)],
+            _ => Vec::new(),
+        };
+        rig.block_with(logs, false).await;
+    }
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    rig.model().refuse_logs = false;
+    // The backfill of each of the three subscriptions, clamped to the window, fails on one
+    // provider and then the other.
+    let failed = |rig: &Rig| {
+        ranges_of(&rig.hot, hot_from, followed, start + 50) >= 3
+            && ranges_of(&rig.standby, standby_from, followed, start + 50) >= 3
+    };
+    for _ in 0..60 {
+        if failed(&rig) {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(failed(&rig), "the gap's backfill failed");
+    rig.tick().await;
+    rig.model().fail_backfill_of = None;
+    // Its retry succeeds while the sweeps still wait.
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 60, |rig| rig.cursor() >= last)
+        .await;
+    let trace = rig.book().pair_trace[&(followed, token(19))].clone();
+    let order: Vec<(u64, u64)> = trace
+        .iter()
+        .map(|(block, index, _)| (*block, *index))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(start + 10, 0), (start + 50, 0), (start + 250, 0)],
+        "{trace:?}"
+    );
+    assert!(trace.iter().all(|(.., balance)| *balance >= 0), "{trace:?}");
+    assert_eq!(size(&rig, followed, 19), 0);
+}
+
+/// Records a followed wallet's two-fill leg and replays it 450 blocks later, below the floor,
+/// with every sweep lacking its second fill and the standby failing every read by block hash:
+/// the leg is in doubt, and only one provider can check it. Returns the leg's block and key.
+async fn a_leg_in_doubt_one_provider_cannot_check(
+    rig: &mut Rig,
+    followed: polyzing_core::ids::Wallet,
+) -> (u64, polyzing_core::event::fact::FactKey) {
+    rig.start_live().await;
+    let first = Spec::fill(974, followed, Some(wallet(71)), 7, 2_000_000);
+    let second = Spec::fill(974, followed, Some(wallet(71)), 7, 4_000_000);
+    let n = rig.block(vec![first.clone(), second]).await;
+    rig.block(Vec::new()).await;
+    let leg = first.leg();
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    rig.kill().await;
+    assert!(rig.cursor() < n, "the leg is still pending");
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        model.range_omit_logs.insert((n, 1));
+        model.standby_fails_logs_at = true;
+        model.fail_sweeps = true;
+    }
+    rig.start_live().await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "finality waits below the leg in doubt");
+    (n, leg)
+}
+
+#[tokio::test]
+async fn a_leg_in_doubt_one_provider_cannot_check_holds_finality_only_up_to_the_cap() {
+    let followed = wallet(74);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let (n, leg) = a_leg_in_doubt_one_provider_cannot_check(&mut rig, followed).await;
+    // 400 blocks of the head after the leg went in doubt, at the restart, it is given up.
+    let from = rig.model().head;
+    rig.until("finality passes the leg", 420, |rig| rig.cursor() >= n)
+        .await;
+    let held = rig.model().head - from;
+    assert!((340..=400).contains(&held), "held {held} more blocks");
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_leg_in_doubt_whose_wallet_is_no_longer_followed_stops_holding_finality() {
+    let followed = wallet(75);
+    let kept = wallet(76);
+    let mut rig = Rig::new(following(&[followed, kept])).await;
+    let (n, leg) = a_leg_in_doubt_one_provider_cannot_check(&mut rig, followed).await;
+    rig.set_interest(following(&[kept]));
+    rig.until("finality passes the leg", 30, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.book().leg_fills.get(&leg), Some(&vec![2]));
+    assert!(rig.book().stale.is_empty(), "{:?}", rig.book().stale);
+    assert_eq!(stored_leg(&rig, followed).await, vec![(6_000_000, 2, 0)]);
+}
+
+#[tokio::test]
+async fn a_final_logs_removal_replayed_after_the_chain_went_idle_arrives_late() {
+    let followed = wallet(78);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let transfer = Spec::transfer(978, wallet(79), followed, 19, 3_000_000);
+    let m = rig.block(vec![transfer.clone()]).await;
+    rig.until("finality reaches the finalized block", 30, |rig| {
+        rig.cursor() >= m && rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 19), 3_000_000);
+    let hash = rig.model().hash_of(m);
+    // No rule needs the chain for a while, so the task drops its sequencer, then a rule needs
+    // the wallet again.
+    rig.set_interest(SourceInterest::default());
+    rig.until_quiet("the feed closes", 10, |rig| !rig.stats().connected)
+        .await;
+    eventually("the sockets close", || rig.hot.subscriptions().is_empty()).await;
+    rig.set_interest(following(&[followed]));
+    let carries = |rig: &Rig| {
+        rig.hot
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && matches(&params[1], &transfer))
+    };
+    rig.until_quiet("the wallet's transfers are subscribed", 20, carries)
+        .await;
+    // A provider replays the final log's removal: it is late, never a reorg of a final block.
+    let note = rig.model().log_json(m, 0, &transfer, true, &hash);
+    let sent = rig.hot.notify(
+        |params| is_logs(params) && matches(&params[1], &transfer),
+        note,
+    );
+    assert_eq!(sent, 1);
+    rig.until("the removal arrives", 10, |rig| {
+        !rig.book().late_arrivals.is_empty()
+    })
+    .await;
+    assert_eq!(rig.book().late_arrivals, vec![(m, 0)]);
+    assert_eq!(size(&rig, followed, 19), 3_000_000);
+}
+
+#[tokio::test]
+async fn a_wallet_whose_held_log_lapses_stays_exact_as_the_sweep_hands_the_log_late() {
+    let followed = wallet(86);
+    let outside = wallet(87);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    let earlier = Spec::transfer(986, outside, followed, 18, 1_000_000);
+    let m = rig.block(vec![earlier]).await;
+    rig.until("finality passes the first transfer", 30, |rig| {
+        rig.cursor() >= m
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 18), 1_000_000);
+    rig.kill().await;
+    rig.down((0..100).map(|_| Vec::new()).collect());
+    // The wallet's backfill fails until it is given up, and the sweeps fail: the wallet waits
+    // for them, its live logs held and none released.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    rig.start_live().await;
+    for _ in 0..40 {
+        rig.second().await;
+    }
+    let held = Spec::transfer(987, followed, outside, 18, 400_000);
+    let n = rig.block(vec![held]).await;
+    // 400 blocks on, the sequencer lets the held log lapse.
+    for _ in 0..410 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "finality waited for the sweeps");
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = false;
+        model.fail_backfill_of = None;
+    }
+    rig.until("finality passes the held transfer", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    // The sweep that finality waited for handed the lapsed log to the ledger as a late one, once
+    // and in order: the position is exact, not `Unknown(finality_stalled)`.
+    assert_eq!(size(&rig, followed, 18), 600_000);
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(18)))
+            .map(|position| &position.state),
+        Some(&PositionState::Known)
+    );
+    assert_eq!(
+        book.pair_trace.get(&(followed, token(18))),
+        Some(&vec![(m, 0, 1_000_000), (n, 0, 600_000)])
+    );
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
