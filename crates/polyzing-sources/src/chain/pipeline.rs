@@ -53,7 +53,7 @@ use polyzing_store::chain::{ChainStore, Fill as StoredFill, FillState, Gap, GapR
 use polyzing_store::error::StoreError;
 use polyzing_store::markets::SourceCursors;
 use polyzing_store::seen::{SeenBlock, SeenFact, SeenFacts};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tracing::{error, warn};
 
@@ -267,6 +267,48 @@ pub struct LedgerOutput {
     pub requests: Vec<(LedgerRequestId, LedgerRequest)>,
 }
 
+/// How many receipt requests of the reconciler wait for the chain task at most.
+const RECEIPT_REQUESTS: usize = 64;
+
+/// The reconciler's ask for the receipt of `tx` (U34b, A §3.8), answered once on `reply`; a
+/// reply sender dropped unanswered means [`ReceiptReply::Failed`].
+#[derive(Debug)]
+pub(crate) struct ReceiptRequest {
+    /// The transaction.
+    pub(crate) tx: TxHash,
+    /// Where the answer goes.
+    pub(crate) reply: oneshot::Sender<ReceiptReply>,
+}
+
+/// What the chain task read of a receipt the reconciler asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptReply {
+    /// A provider final through the chain cursor has the transaction. Its fills and transfers
+    /// that a running filter covers went on as late logs.
+    Found {
+        /// Every leg its fills make, covered or not.
+        legs: Vec<ReceiptLeg>,
+        /// Whether every log of a decoded event fitted the event: only then is a leg missing
+        /// from `legs` evidence that the transaction lacks it.
+        whole: bool,
+    },
+    /// No provider final through the cursor knows the transaction.
+    NotFound,
+    /// No provider answered, or there is no chain cursor yet: no evidence either way.
+    Failed,
+}
+
+/// A leg a receipt's fills make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReceiptLeg {
+    /// Its fact key.
+    pub(crate) key: FactKey,
+    /// The wallet's role.
+    pub(crate) role: Role,
+    /// Whether a running filter covers it, so the chain task sent it.
+    pub(crate) covered: bool,
+}
+
 /// A position change the engine recorded, in a range a finality sweep read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedPosition {
@@ -313,7 +355,9 @@ pub trait WalletLedger: Send {
     /// retains, so it cannot be told from a replay, or an S3 log of a block whose refetch was
     /// given up. The ledger marks the wallets it touches `Unknown(late_log)` until they are
     /// re-baselined (A §3.3). A sweep that reaches its block before finality passes it hands
-    /// it to [`WalletLedger::late`] too, if it is new.
+    /// it to [`WalletLedger::late`] too, if it is new. A transfer in a receipt the reconciler
+    /// asked for (U34b), at or below the chain cursor, comes here as well: the ledger has
+    /// finalized past its block.
     fn arrived_late(&mut self, log: &DecodedLog);
 
     /// `wallet`'s pending state fell below the 400-block cap and was dropped: its positions are
@@ -493,6 +537,8 @@ pub struct ChainTask {
     pub stats: watch::Receiver<ChainStats>,
     /// The task, which ends on stop or when the engine stops.
     pub task: JoinHandle<Result<(), ChainError>>,
+    /// Where the reconciler asks for receipts.
+    pub(crate) receipts: mpsc::Sender<ReceiptRequest>,
 }
 
 /// Starts the chain task.
@@ -502,11 +548,13 @@ where
 {
     let (health_tx, health) = watch::channel(ChainHealth::default());
     let (stats_tx, stats) = watch::channel(ChainStats::default());
-    let chain = Chain::new(deps, health_tx, stats_tx);
+    let (receipts, asked) = mpsc::channel(RECEIPT_REQUESTS);
+    let chain = Chain::new(deps, health_tx, stats_tx, asked);
     ChainTask {
         health,
         stats,
         task: tokio::spawn(chain.run(stop)),
+        receipts,
     }
 }
 
@@ -527,6 +575,10 @@ enum Done {
         Vec<(ProviderName, Result<Vec<RawLog>, RpcError>)>,
     ),
     Ledger(LedgerRequestId, Result<LedgerRead, LedgerFailure>),
+    Receipt(
+        oneshot::Sender<ReceiptReply>,
+        Result<(ProviderName, Option<Receipt>), FetchError>,
+    ),
 }
 
 /// What a ledger request's job read. The task decodes a receipt's logs.
@@ -542,6 +594,7 @@ enum Wake {
     Feed(FeedEvent),
     Fallback,
     Interest(bool),
+    Receipt(Option<ReceiptRequest>),
     Tick,
 }
 
@@ -818,6 +871,8 @@ struct Chain<S> {
     store: Arc<S>,
     interest: watch::Receiver<Arc<SourceInterest>>,
     interest_closed: bool,
+    receipts: mpsc::Receiver<ReceiptRequest>,
+    receipts_closed: bool,
     ledger: Box<dyn WalletLedger>,
     resolutions: Option<broadcast::Sender<ChainResolution>>,
     feed_capacity: NonZeroUsize,
@@ -915,6 +970,7 @@ where
         deps: ChainDeps<S>,
         health: watch::Sender<ChainHealth>,
         stats: watch::Sender<ChainStats>,
+        receipts: mpsc::Receiver<ReceiptRequest>,
     ) -> Self {
         let now = deps.clock.now();
         Self {
@@ -929,6 +985,8 @@ where
             store: deps.store,
             interest: deps.interest,
             interest_closed: false,
+            receipts,
+            receipts_closed: false,
             ledger: deps.ledger,
             resolutions: deps.resolutions,
             feed_capacity: deps.feed_capacity,
@@ -1004,12 +1062,14 @@ where
                 }
             };
             let interest_open = !self.interest_closed;
+            let receipts_open = !self.receipts_closed;
             let wake = tokio::select! {
                 () = stopped => Wake::Stop,
                 Some(done) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => Wake::Job(done),
                 event = next_event => Wake::Feed(event),
                 () = fallback => Wake::Fallback,
                 changed = self.interest.changed(), if interest_open => Wake::Interest(changed.is_ok()),
+                asked = self.receipts.recv(), if receipts_open => Wake::Receipt(asked),
                 () = tick => Wake::Tick,
             };
             match wake {
@@ -1027,6 +1087,8 @@ where
                 }
                 Wake::Interest(true) => self.apply_interest().await?,
                 Wake::Interest(false) => self.interest_closed = true,
+                Wake::Receipt(Some(asked)) => self.spawn_receipt(asked),
+                Wake::Receipt(None) => self.receipts_closed = true,
                 Wake::Tick => {
                     let now = self.clock.now();
                     tick_at = tick_at.saturating_add(TICK).max(now.saturating_add(TICK));
@@ -1646,6 +1708,7 @@ where
                 let out = self.ledger.answered(request, answer);
                 self.take_ledger(out, Made::Answered).await?;
             }
+            Done::Receipt(reply, read) => self.receipt_read(reply, read).await?,
         }
         Ok(())
     }
@@ -1728,6 +1791,86 @@ where
         let mut providers = self.providers.clone();
         providers.sort_by_key(|provider| provider.config().role() != ProviderRole::Standby);
         providers
+    }
+
+    /// Reads the receipt the reconciler asked for as a job, like a ledger's: the standby first,
+    /// and only from a provider final through the cursor, since the reconciler asks only about
+    /// rows timed at or below it.
+    fn spawn_receipt(&mut self, asked: ReceiptRequest) {
+        let ReceiptRequest { tx, reply } = asked;
+        let Some(cursor) = self.cursor else {
+            let _unheard = reply.send(ReceiptReply::Failed);
+            return;
+        };
+        let providers = self.receipt_providers();
+        self.jobs.spawn(async move {
+            let read = read_receipt(&providers, tx, cursor.number).await;
+            Done::Receipt(reply, read)
+        });
+    }
+
+    /// A receipt the reconciler asked for landed. Only its logs a running filter covers go on,
+    /// so other wallets' logs drop out here. Those at or below the cursor go on as late logs
+    /// do: fills as delayed final legs, transfers to the ledger as arrived late, since it has
+    /// finalized past them (A §3.3). Those above it are left to the sweeps, which read their
+    /// blocks anyway.
+    async fn receipt_read(
+        &mut self,
+        reply: oneshot::Sender<ReceiptReply>,
+        read: Result<(ProviderName, Option<Receipt>), FetchError>,
+    ) -> Result<(), ChainError> {
+        let (provider, receipt) = match read {
+            Ok((provider, Some(receipt))) => (provider, self.decode_receipt(receipt)),
+            Ok((_, None)) => {
+                let _unheard = reply.send(ReceiptReply::NotFound);
+                return Ok(());
+            }
+            Err(error) => {
+                warn!(%error, "a receipt the reconciler asked for could not be read");
+                let _unheard = reply.send(ReceiptReply::Failed);
+                return Ok(());
+            }
+        };
+        let found = ReceiptReply::Found {
+            legs: receipt_legs(&receipt.logs, &self.coverage),
+            whole: receipt.malformed == 0,
+        };
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let late: Vec<DecodedLog> = receipt
+            .logs
+            .into_iter()
+            .filter(|log| {
+                !log.removed
+                    && cursor.is_some_and(|cursor| log.block <= cursor)
+                    && self.coverage.covers(log)
+                    && !self.late_handed.contains_key(&log.key)
+            })
+            .collect();
+        for log in &late {
+            self.late_handed.insert(log.key, log.block);
+            if matches!(log.event, ChainEvent::Transfer(_)) {
+                self.ledger.arrived_late(log);
+            }
+        }
+        let fills: Vec<Release> = late
+            .iter()
+            .filter(|log| matches!(log.event, ChainEvent::Fill(_)))
+            .map(|log| {
+                Release::Log(SequencedLog {
+                    provider: provider.clone(),
+                    subscription: TRADES,
+                    log: log.clone(),
+                    delayed: true,
+                    observed: 0,
+                })
+            })
+            .collect();
+        let updates = LegAggregator::new().apply(&fills);
+        let blocks = bounds(late.iter().map(|log| log.block));
+        self.emit(Made::Swept, updates, Vec::new(), BTreeMap::new(), blocks)
+            .await?;
+        let _unheard = reply.send(found);
+        Ok(())
     }
 
     fn ledger_answer(&self, read: LedgerRead) -> LedgerAnswer {
@@ -3992,6 +4135,27 @@ async fn read_balances(
 /// `None` when it does not know the transaction. One behind the block is passed over: it could
 /// still lack a transaction the block holds. Its `finalized` block is read before the receipt,
 /// so the receipt is no older than that.
+/// The legs the fills among `logs` make, each once, covered when a running filter covers one of
+/// its fills.
+fn receipt_legs(logs: &[DecodedLog], coverage: &Coverage) -> Vec<ReceiptLeg> {
+    let mut legs: Vec<ReceiptLeg> = Vec::new();
+    for log in logs {
+        let (ChainEvent::Fill(fill), Some(key)) = (&log.event, leg_key(log)) else {
+            continue;
+        };
+        let covered = coverage.covers(log);
+        match legs.iter_mut().find(|leg| leg.key == key) {
+            Some(leg) => leg.covered |= covered,
+            None => legs.push(ReceiptLeg {
+                key,
+                role: fill.role(),
+                covered,
+            }),
+        }
+    }
+    legs
+}
+
 async fn read_receipt(
     providers: &[Arc<Provider>],
     tx: TxHash,
