@@ -28,7 +28,9 @@ use polyzing_sources::chain::decode::DecodedLog;
 use polyzing_sources::chain::pipeline::{ChainTask, WalletLedger};
 use polyzing_sources::chain::sequencer::LogKey;
 use polyzing_sources::data_api::client::PageLimit;
-use polyzing_sources::data_api::feeds::{Fills, LegBuilder, RowGroup, RowKey, Seen, TradePages};
+use polyzing_sources::data_api::feeds::{
+    Fills, LegBuilder, MAX_WALK_BACK, RowGroup, RowKey, Seen, TradePages,
+};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, ReconcileStats, Reconciler};
 use polyzing_sources::data_api::types::TradeRow;
 use polyzing_store::chain::{ChainStore, Gap, GapReason};
@@ -1747,6 +1749,99 @@ async fn a_found_row_absent_when_its_wait_ends_is_settled_and_not_asked_again() 
         .await;
     assert_eq!(h.receipts_of(fill.tx), 1, "asked once: {:?}", h.stats());
     assert_eq!(h.stats().found, 1, "counted once: {:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_held_for_its_receipt_is_no_longer_asked_once_older_than_a_walk_reaches() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    h.stop_reconciler().await;
+    let ghost = Spec::fill(7_001, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(ghost.tx));
+    let n = h.block(Vec::new(), true).await;
+    let mut row = row_of(&ghost, n, 1_000_000);
+    // A minute and a half short of the furthest back a walk reaches.
+    row.at = h
+        .now()
+        .saturating_sub(MAX_WALK_BACK)
+        .saturating_add(Duration::from_secs(90));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    for feed in [TradeFeed::Taker, TradeFeed::Full] {
+        h.lane
+            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+                feed,
+                through: row.at.saturating_sub(SECOND),
+            }))
+            .await
+            .unwrap();
+    }
+    h.rig.model().fail_sweeps = true;
+    h.block(Vec::new(), true).await;
+    let stalled = h.cursor_time();
+    h.start_reconciler();
+    h.turns(2).await;
+    assert!(h.stats().receipts >= 1, "{:?}", h.stats());
+    assert_eq!(h.lane.order(&ghost.leg(), TradeFeed::Full, row.at).1, None);
+    let reads = h.stats().reads;
+    // Past the walk's reach, its receipt is no longer asked and the walk resumes.
+    h.turns(8).await;
+    let receipts = h.stats().receipts;
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), stalled, "finality stalled");
+    assert_eq!(h.stats().receipts, receipts, "{:?}", h.stats());
+    assert!(h.stats().reads > reads, "{:?}", h.stats());
+    assert!(
+        h.lane
+            .order(&ghost.leg(), TradeFeed::Full, row.at)
+            .1
+            .is_some(),
+        "{:?}",
+        h.lane.took()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_full_only_row_held_for_its_receipt_lets_go_when_its_wallet_is_unfollowed_with_s1_on() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    let ghost = Spec::fill(7_101, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(ghost.tx));
+    let n = h.missed(vec![ghost.clone()]).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    let stalled = h.stall().await;
+    let pages = h.feeds.pages();
+    h.turns(2).await;
+    assert_eq!(h.feeds.pages(), pages, "its receipt fails: {:?}", h.stats());
+    let reads = h.stats().reads;
+    h.set_interest(takers_and(&[]));
+    h.turns(2).await;
+    let receipts = h.stats().receipts;
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality stalled");
+    assert_eq!(
+        h.stats().receipts,
+        receipts,
+        "no rule wants it: {:?}",
+        h.stats()
+    );
+    assert!(h.stats().reads > reads, "the walk resumes: {:?}", h.stats());
+    assert!(
+        h.lane
+            .order(&ghost.leg(), TradeFeed::Full, row.at)
+            .1
+            .is_some(),
+        "{:?}",
+        h.lane.took()
+    );
     h.stop().await;
 }
 

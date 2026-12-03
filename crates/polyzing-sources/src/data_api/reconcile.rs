@@ -29,10 +29,11 @@
 //!   asks and counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
-//!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
-//!   others still fail, so a chain outage leaves the Data API's budget to the failover poller.
-//!   A row such a turn finds not on chain gets its leg from the walk that resumes, built from
-//!   fresh rows, since the taker feed may have shown its role meanwhile.
+//!   receipts again, as long as a rule still wants a row and a walk could still read it. The
+//!   walk resumes once the cursor moves or any receipt answers, even while others still fail, so
+//!   a chain outage leaves the Data API's budget to the failover poller. A row such a turn finds
+//!   not on chain gets its leg from the walk that resumes, built from fresh rows, since the taker
+//!   feed may have shown its role meanwhile.
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
@@ -241,6 +242,17 @@ struct Held {
 }
 
 impl Held {
+    /// Whether it stays held while no walk reads it: a rule still wants it, and its wait has
+    /// not ended. A row held for its receipt waits while a walk could still read it.
+    fn kept(&self, wallet: Wallet, rows: &Rows, now: UtcMillis) -> bool {
+        rows.wants(wallet, self.taker)
+            && match self.why {
+                Why::Receipt(_) => now.saturating_duration_since(self.at) < MAX_WALK_BACK,
+                Why::Found => now.saturating_duration_since(self.since) < FOUND_WAIT,
+                Why::Deferred => true,
+            }
+    }
+
     fn of(why: Why, group: &RowGroup, since: UtcMillis) -> Self {
         Self {
             why,
@@ -543,22 +555,24 @@ where
         marks: Marks,
         now: UtcMillis,
     ) -> Result<(), EngineStopped> {
-        let mut groups: Vec<RowGroup> = self
-            .held
-            .values()
-            .filter_map(|held| match &held.why {
-                Why::Receipt(group) => Some(group),
-                Why::Found | Why::Deferred => None,
-            })
-            .filter(|group| takers || followed.contains(&group.key.wallet))
-            .cloned()
-            .collect();
-        groups.sort_by_key(group_at);
-        let rows = Rows {
-            groups,
+        let mut rows = Rows {
+            groups: Vec::new(),
             takers,
             followed,
         };
+        // Only rows the walks would still hold: one no rule wants, or older than a walk reaches,
+        // is dropped below instead of asked again.
+        let mut groups: Vec<RowGroup> = self
+            .held
+            .iter()
+            .filter(|(key, held)| held.kept(key.wallet, &rows, now))
+            .filter_map(|(_, held)| match &held.why {
+                Why::Receipt(group) => Some(group.clone()),
+                Why::Found | Why::Deferred => None,
+            })
+            .collect();
+        groups.sort_by_key(group_at);
+        rows.groups = groups;
         let judged = self
             .judge(&rows, gaps, cursor, marks, now, Pass::ReceiptsOnly)
             .await?;
@@ -860,15 +874,8 @@ where
         for (key, at) in waited {
             self.settle(key, at);
         }
-        self.held.retain(|key, held| {
-            judged_now.contains(key)
-                || (rows.wants(key.wallet, held.taker)
-                    && match held.why {
-                        Why::Receipt(_) => now.saturating_duration_since(held.at) < MAX_WALK_BACK,
-                        Why::Found => now.saturating_duration_since(held.since) < FOUND_WAIT,
-                        Why::Deferred => true,
-                    })
-        });
+        self.held
+            .retain(|key, held| judged_now.contains(key) || held.kept(key.wallet, rows, now));
         for (key, held) in &self.held {
             if !judged_now.contains(key) {
                 holds.extend(held.holds());
