@@ -484,7 +484,7 @@ impl<S: EngineStore> Core<S> {
             counters: Vec::new(),
             usage: Vec::new(),
             signals: HashMap::new(),
-            published: HashSet::new(),
+            published: HashMap::new(),
             trips: Vec::new(),
             delivered,
             lane_writes,
@@ -642,8 +642,9 @@ pub(crate) struct Planner<'a> {
     counters: Vec<((TenantId, RuleId), [u32; 3])>,
     usage: Vec<((TenantId, UsageMetric), u32)>,
     pub(crate) signals: HashMap<SignalKey, Option<OpenSignal>>,
-    /// The public facts whose event row the batch inserts, by key and revision.
-    published: HashSet<(FactKey, u16)>,
+    /// The event row the batch inserts for a public fact, by key and revision: the id of the
+    /// envelope that first carried that revision in the batch.
+    published: HashMap<(FactKey, u16), EventId>,
     pub(crate) trips: Vec<(TenantId, FloodTripped)>,
     delivered: HashMap<TenantId, u32>,
     /// The finality steps and source cursors the batch commits after everything else.
@@ -983,11 +984,12 @@ impl<'a> Planner<'a> {
 
     /// Inserts the public fact's event row once per revision. A revision an alert already
     /// reflects has its row from an earlier batch, under the id of the envelope that first
-    /// carried it, which the batch does not know: the new alert then names no event.
+    /// carried it, which the batch does not know: the new alert then names no event. A later
+    /// envelope of a revision the batch inserted names that row, not its own id, which has none.
     fn public_event(&mut self, envelope: &Envelope) -> Option<EventId> {
         let key = (envelope.fact_key.clone(), envelope.revision);
-        if self.published.contains(&key) {
-            return Some(envelope.id);
+        if let Some(event) = self.published.get(&key) {
+            return Some(*event);
         }
         let stored = self
             .lookups
@@ -1016,7 +1018,7 @@ impl<'a> Planner<'a> {
             payload,
             content_hash: hash,
         }));
-        self.published.insert(key);
+        self.published.insert(key, envelope.id);
         Some(envelope.id)
     }
 
