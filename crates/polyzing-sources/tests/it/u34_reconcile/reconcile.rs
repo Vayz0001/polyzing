@@ -2353,16 +2353,7 @@ async fn chain_first_race(h: &mut Harness, tx: u64, followed: Wallet) -> (Spec, 
     let n = h.block(vec![fill.clone()], true).await;
     // Final before the maker alerts: a pending leg's final sighting is a replay that could
     // replace the maker by itself.
-    h.until("the chain's taker leg is final", 60, |h| {
-        h.lane.took().iter().any(|took| {
-            matches!(
-                took,
-                Took::Leg { key, source: SourceRef::Chain { .. }, finality: Finality::Final, .. }
-                    if *key == fill.leg()
-            )
-        })
-    })
-    .await;
+    h.until_final(&fill.leg()).await;
     assert_eq!(h.lane.alerts(&fill.leg()), 0, "a cooldown stopped it");
     let row = row_of(&fill, n, 1_000_000);
     let maker = h.seed_provisional(&row, Role::Maker).await;
@@ -2371,6 +2362,20 @@ async fn chain_first_race(h: &mut Harness, tx: u64, followed: Wallet) -> (Spec, 
 }
 
 impl Harness {
+    /// Empty blocks until the chain has sent its leg of `key` as final.
+    async fn until_final(&mut self, key: &FactKey) {
+        self.until("the chain's leg is final", 60, |h| {
+            h.lane.took().iter().any(|took| {
+                matches!(
+                    took,
+                    Took::Leg { key: taken, source: SourceRef::Chain { .. }, finality: Finality::Final, .. }
+                        if taken == key
+                )
+            })
+        })
+        .await;
+    }
+
     /// The chain's legs of `key` taken from a receipt, delayed.
     fn delayed_chain_legs(&self, key: &FactKey) -> usize {
         self.lane
@@ -2512,5 +2517,42 @@ async fn a_role_mismatch_of_a_wallet_unfollowed_meanwhile_sends_nothing() {
     assert_eq!(h.delayed_chain_legs(&fill.leg()), 0);
     assert_eq!(h.lane.alerts(&fill.leg()), 0);
     assert_eq!(h.stats().receipts, 0, "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_role_mismatch_past_a_reads_receipts_keeps_its_taker_demand_when_its_wallet_is_unfollowed_with_s1_on()
+ {
+    let (followed, kept) = (wallet(0x0f), wallet(0x1a));
+    let mut h = Harness::new(takers_and(&[followed, kept])).await;
+    h.start().await;
+    let (fill, row, maker) = chain_first_race(&mut h, 8_601, followed).await;
+    // A read's worth of rows at the same time go first, and their receipts fail.
+    let count = u64::try_from(reconcile::RECEIPTS_PER_READ).unwrap();
+    for i in 0..count {
+        let spec = Spec::fill(8_610 + i, kept, Some(wallet(0x0e)), 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(spec.tx));
+        let mut filler = row.clone();
+        filler.tx = tx_hash(spec.tx).parse().unwrap();
+        filler.wallet = kept;
+        h.feeds.add(TradeFeed::Full, filler);
+    }
+    // Only the full feed shows it: only seen_facts tells it is a taker's fill.
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("a read asks its receipts", 10, |h| h.stats().receipts > 0)
+        .await;
+    assert_eq!(h.stats().receipts, count, "{:?}", h.stats());
+    assert_eq!(h.receipts_of(fill.tx), 0, "past the read's receipts");
+    h.set_interest(takers_and(&[kept]));
+    h.turns(3).await;
+    assert_eq!(
+        h.lane.retractions(&maker),
+        [RetractReason::RoleMismatch],
+        "S1 still wants the taker's fill: {:?}",
+        h.stats()
+    );
+    assert_eq!(h.delayed_chain_legs(&fill.leg()), 1, "{:?}", h.lane.took());
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
     h.stop().await;
 }

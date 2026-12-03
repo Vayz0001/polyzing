@@ -250,8 +250,8 @@ struct Held {
     queued: u64,
     /// The judgement its receipt was last asked in, if it was.
     asked: Option<u64>,
-    /// Whether its receipt found a covered taker leg a rule wanted: a taker's fill S1 still wants
-    /// even before the taker feed shows it.
+    /// Whether its receipt found a covered taker leg a rule wanted, or `seen_facts` has its chain
+    /// taker leg: a taker's fill S1 still wants even before the taker feed shows it.
     taker_leg: bool,
 }
 
@@ -843,6 +843,13 @@ where
         let asks = wanting;
         for group in later {
             holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
+            // A chain taker leg in seen_facts, of a role mismatch say, is a taker's fill S1 still
+            // wants while it waits, even if no taker feed has shown it.
+            if hashed(seen.get(&leg_key(group, Role::Taker)))
+                && let Some(held) = self.held.get_mut(&group.key)
+            {
+                held.taker_leg = true;
+            }
         }
         let answers = self.receipts(&asks).await;
         for (group, answer) in asks.into_iter().zip(answers) {
