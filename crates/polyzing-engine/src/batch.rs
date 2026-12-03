@@ -43,7 +43,7 @@ use polyzing_core::rules::compile::{CompiledFrequency, FireMode};
 use polyzing_core::rules::eval::{eval_where, severity};
 use polyzing_core::rules::firing::{
     FLOOD_LATCH, FiringState, FloodTripRecord, FloodTripped, Gate, GateTimes, GroupState, Matched,
-    Overlay, StateDelta, StateKey,
+    Overlay, StateDelta, StateKey, Suppression,
 };
 use polyzing_core::rules::index::{Scratch, SetRule};
 use polyzing_core::rules::interest::SourceInterest;
@@ -74,7 +74,8 @@ use tracing::{error, warn};
 
 use crate::activate::{Activations, Installed, VersionCache, prepare};
 use crate::dedup::{
-    Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, seen_state,
+    Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, other_role_key,
+    seen_state,
 };
 use crate::engine::{EngineError, EngineStore, Reply, Request, Taken};
 
@@ -651,6 +652,15 @@ pub(crate) struct Planner<'a> {
     lane_writes: &'a [BatchItem],
 }
 
+/// Which rules a sighting is evaluated on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidates {
+    /// Every candidate rule without an alert on the fact.
+    Every,
+    /// Only those whose provisional alert in the other role the fact replaces: a replay.
+    Replacements,
+}
+
 /// Which counter of a rule to add to.
 #[derive(Clone, Copy)]
 enum Count {
@@ -820,14 +830,45 @@ impl<'a> Planner<'a> {
     }
 
     /// A public fact: a no-op replay, a revision of its alerts, or a new fact for every tenant's
-    /// rules without an alert on it (A §6.7).
+    /// rules without an alert on it (A §6.7). A replay of a chain trade leg can still replace a
+    /// provisional alert in the other role ([`Self::replace_on_replay`]).
     fn public_fact(&mut self, envelope: &Envelope, hash: ContentHash) {
-        let Some(with_alert) = self.sight(envelope, hash) else {
-            return;
-        };
+        // Read before `sight` records this sighting.
+        let replay = self.lookups.sighting(envelope, hash) == Sighting::Same;
+        let tenants = self.tenants;
+        match self.sight(envelope, hash) {
+            Some(with_alert) => {
+                for tenant in tenants.keys() {
+                    self.evaluate(*tenant, envelope, hash, Row::Public, &with_alert);
+                }
+            }
+            None if replay => self.replace_on_replay(envelope, hash),
+            None => {}
+        }
+    }
+
+    /// An identical replay of a chain trade leg fires only as the replacement of a provisional
+    /// alert in the other role, for a rule without an alert on the leg. The leg can be seen
+    /// first and stopped, by a cooldown say, before the Data API's leg of the same trade fires
+    /// in the other role; once that is retracted as a role mismatch, only a replay of the chain
+    /// leg is left to alert (F1). Every other rule leaves the replay a no-op.
+    fn replace_on_replay(&mut self, envelope: &Envelope, hash: ContentHash) {
+        let with_alert: HashSet<(TenantId, RuleId)> = self
+            .lookups
+            .alerts_of(&envelope.fact_key)
+            .iter()
+            .map(|alert| (alert.tenant, alert.rule))
+            .collect();
         let tenants = self.tenants;
         for tenant in tenants.keys() {
-            self.evaluate(*tenant, envelope, hash, Row::Public, &with_alert);
+            self.evaluate_rules(
+                *tenant,
+                envelope,
+                hash,
+                Row::Public,
+                &with_alert,
+                Candidates::Replacements,
+            );
         }
     }
 
@@ -870,7 +911,9 @@ impl<'a> Planner<'a> {
     }
 
     /// Evaluates `envelope` on the tenant's set: subject lookups, `where`, the gate, then a
-    /// fire or a suppression for each candidate rule without an alert on it.
+    /// fire or a suppression for each candidate rule without an alert on it. A chain trade leg
+    /// that replaces a rule's provisional alert in the other role skips that rule's `max_age`
+    /// and frequency stops ([`Self::replaced_rules`]).
     pub(crate) fn evaluate(
         &mut self,
         tenant: TenantId,
@@ -879,10 +922,27 @@ impl<'a> Planner<'a> {
         row: Row,
         with_alert: &HashSet<(TenantId, RuleId)>,
     ) {
+        self.evaluate_rules(tenant, envelope, hash, row, with_alert, Candidates::Every);
+    }
+
+    /// [`Self::evaluate`] on the `candidates` rules.
+    fn evaluate_rules(
+        &mut self,
+        tenant: TenantId,
+        envelope: &Envelope,
+        hash: ContentHash,
+        row: Row,
+        with_alert: &HashSet<(TenantId, RuleId)>,
+        candidates: Candidates,
+    ) {
         let tenants = self.tenants;
         let Some(installed) = tenants.get(&tenant) else {
             return;
         };
+        let replaced = self.replaced_rules(tenant, envelope);
+        if candidates == Candidates::Replacements && replaced.is_empty() {
+            return;
+        }
         let slots = installed.set.candidates(envelope, self.scratch).to_vec();
         let chain_time = block_time(envelope);
         // A chain fact is aged against the newest block time, so a lagging feed never ages its
@@ -902,7 +962,10 @@ impl<'a> Planner<'a> {
             let Some(rule) = installed.set.rules().get(slot) else {
                 continue;
             };
-            if with_alert.contains(&(tenant, rule.id)) {
+            let replaces = replaced.contains(&rule.id);
+            if with_alert.contains(&(tenant, rule.id))
+                || (candidates == Candidates::Replacements && !replaces)
+            {
                 continue;
             }
             // Chain facts older than the version's first activation are recorded, not
@@ -916,11 +979,39 @@ impl<'a> Planner<'a> {
             let Some(matched) = Matched::of(eval_where(&rule.rule, envelope)) else {
                 continue;
             };
-            self.count(tenant, rule.id, Count::Match);
-            match self
+            let times = if replaces {
+                // Measured at its own time, the leg is never older than `max_age`.
+                GateTimes {
+                    age_reference: envelope.occurred_at,
+                    ..times
+                }
+            } else {
+                times
+            };
+            let gate = match self
                 .firing
                 .gate(&self.overlay, rule, envelope, matched, times)
             {
+                // The provisional alert it replaces consumed the rule's frequency state, so the
+                // replacement neither checks nor consumes any.
+                Gate::Fire { incomplete, .. } if replaces => Gate::Fire {
+                    delta: StateDelta::default(),
+                    incomplete,
+                },
+                Gate::Suppressed(
+                    Suppression::Once | Suppression::MaxFires | Suppression::Cooldown,
+                ) if replaces => Gate::Fire {
+                    delta: StateDelta::default(),
+                    incomplete: matched == Matched::Unknown,
+                },
+                gate => gate,
+            };
+            // A replay the gate still stops was counted and recorded when it was first seen.
+            if candidates == Candidates::Replacements && matches!(gate, Gate::Suppressed(_)) {
+                continue;
+            }
+            self.count(tenant, rule.id, Count::Match);
+            match gate {
                 Gate::Suppressed(reason) => {
                     self.count(tenant, rule.id, Count::Suppression);
                     self.push(BatchItem::Suppression(NewSuppression {
@@ -957,6 +1048,24 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+    }
+
+    /// The tenant's rules whose provisional alert `envelope` replaces: a chain trade leg replaces
+    /// the alert a rule has on the leg's other-role key while that alert still reflects the Data
+    /// API's provisional sighting, retracted as a role mismatch or not yet. Without it the
+    /// retraction could leave no alert for a real trade: by then the chain leg is often past
+    /// `max_age`, and the provisional fire holds the rule's cooldown or `once` (F1). An alert
+    /// the chain has confirmed is a leg of its own, so it replaces nothing.
+    fn replaced_rules(&self, tenant: TenantId, envelope: &Envelope) -> HashSet<RuleId> {
+        let Some(other) = other_role_key(envelope) else {
+            return HashSet::new();
+        };
+        self.lookups
+            .alerts_of(&other)
+            .iter()
+            .filter(|alert| alert.tenant == tenant && alert.finality == Finality::Provisional)
+            .map(|alert| alert.rule)
+            .collect()
     }
 
     /// Stages a passing fire's rule state.

@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::connector::DedupKey;
 use polyzing_core::event::envelope::Envelope;
-use polyzing_core::event::fact::{ContentHash, FactKey};
+use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
 use polyzing_core::event::json::{JsonError, event_v1};
-use polyzing_core::event::kinds::{EventKind, GroupKey};
+use polyzing_core::event::kinds::{EventKind, GroupKey, Role};
 use polyzing_core::ids::{EventId, RuleId, SourceId, TenantId};
 use polyzing_core::severity::Scope;
 use polyzing_store::alerts::AlertMatch;
@@ -80,7 +80,8 @@ pub(crate) struct Lookups {
 impl Lookups {
     /// Reads what the batch's items need, on the engine's reader: seen facts and dedup keys,
     /// then the alerts of every public fact key, retraction target and open detector alert the
-    /// batch's edges may clear.
+    /// batch's edges may clear, and of the other-role key of every chain trade leg, whose
+    /// provisional alerts it may replace ([`other_role_key`]).
     pub(crate) async fn load<S: EngineStore>(
         store: &S,
         items: &[(usize, Item)],
@@ -88,6 +89,7 @@ impl Lookups {
         now: UtcMillis,
     ) -> StoreResult<Self> {
         let mut keys = Vec::new();
+        let mut other_roles = Vec::new();
         let mut dedup = Vec::new();
         for (_, item) in items {
             match item {
@@ -111,7 +113,10 @@ impl Lookups {
                         let open = signals.get(&(edge.rule_id, edge.group.clone()));
                         keys.extend(open.map(|open| open.fact_key.clone()));
                     }
-                    _ => keys.push(envelope.fact_key.clone()),
+                    _ => {
+                        keys.push(envelope.fact_key.clone());
+                        other_roles.extend(other_role_key(envelope));
+                    }
                 },
                 Item::Retire(key) => {
                     keys.extend(signals.get(key).map(|open| open.fact_key.clone()));
@@ -121,6 +126,10 @@ impl Lookups {
         }
         keys.sort_unstable();
         keys.dedup();
+        let mut alert_keys = keys.clone();
+        alert_keys.extend(other_roles);
+        alert_keys.sort_unstable();
+        alert_keys.dedup();
         let mut lookups = Self::default();
         if !keys.is_empty() {
             let seen = store.lookup(&keys, now).await?;
@@ -145,8 +154,8 @@ impl Lookups {
                 .map(|hit| (hit.lookup, (hit.event, hit.content_hash)))
                 .collect();
         }
-        if !keys.is_empty() {
-            for alert in store.alerts_for_facts(&keys).await? {
+        if !alert_keys.is_empty() {
+            for alert in store.alerts_for_facts(&alert_keys).await? {
                 lookups
                     .alerts
                     .entry(alert.fact_key.clone())
@@ -231,7 +240,12 @@ impl Lookups {
 
     /// The alerts on `key`, as the batch has left them so far.
     pub(crate) fn alerts(&self, key: &FactKey) -> Vec<AlertMatch> {
-        self.alerts.get(key).cloned().unwrap_or_default()
+        self.alerts_of(key).to_vec()
+    }
+
+    /// [`Self::alerts`], borrowed, for a caller that only reads them.
+    pub(crate) fn alerts_of(&self, key: &FactKey) -> &[AlertMatch] {
+        self.alerts.get(key).map_or(&[], Vec::as_slice)
     }
 
     /// Records a new alert of the batch, or the state a correction left an alert in; its
@@ -244,6 +258,29 @@ impl Lookups {
             None => alerts.push(alert),
         }
     }
+}
+
+/// The fact key of a chain trade leg's other role: the same trade with the wallet as maker
+/// instead of taker, or the other way round. The Data API can infer the wrong role, so its
+/// provisional alert sits there when the chain shows this leg (F1). None for any other fact,
+/// and for a leg without a block hash, which is the Data API's own.
+pub(crate) fn other_role_key(envelope: &Envelope) -> Option<FactKey> {
+    let EventKind::TradeLeg(leg) = &envelope.kind else {
+        return None;
+    };
+    leg.block_hash?;
+    let role = match leg.role {
+        Role::Taker => Role::Maker,
+        Role::Maker => Role::Taker,
+    };
+    Some(FactKey::trade_leg(
+        ChainId::POLYGON,
+        leg.tx,
+        leg.wallet,
+        leg.token,
+        leg.side,
+        role,
+    ))
 }
 
 /// Whether `envelope` is a trade leg without a block hash yet: the Data API's provisional leg.
