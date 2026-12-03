@@ -9,49 +9,36 @@
 //! in memory, one page each.
 #![cfg(test)]
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
-use polyzing_core::event::fact::{ContentHash, FactKey};
-use polyzing_core::event::json::event_v1;
-use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role};
-use polyzing_core::ids::{BlockNumber, ConditionId, TokenId, Wallet};
-use polyzing_core::money::{Price, Rounded, Shares};
+use polyzing_core::event::envelope::{Finality, SourceRef};
+use polyzing_core::event::fact::FactKey;
+use polyzing_core::event::kinds::{RetractReason, Role};
+use polyzing_core::ids::{BlockNumber, Wallet};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
-    ChainBlock, ChainFilter, EngineStopped, FactSink, FactsItem, FinalizedPosition, SourceCursor,
-    StopTrigger, TradeFeed, stop_signal,
+    ChainFilter, FactSink, FactsItem, FinalizedPosition, SourceCursor, StopTrigger, TradeFeed,
+    stop_signal,
 };
-use polyzing_net::ws::WsConnector;
-use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::DecodedLog;
-use polyzing_sources::chain::finality::leg_identity;
-use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainTask, WalletLedger};
-use polyzing_sources::chain::provider::{Provider, ProviderConfig, ProviderRole};
+use polyzing_sources::chain::pipeline::{ChainTask, WalletLedger};
 use polyzing_sources::chain::sequencer::LogKey;
-use polyzing_sources::data_api::MarketResolver;
-use polyzing_sources::data_api::client::{ApiError, PageLimit, TradesQuery};
+use polyzing_sources::data_api::client::PageLimit;
 use polyzing_sources::data_api::feeds::{Fills, LegBuilder, RowGroup, RowKey, Seen, TradePages};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, ReconcileStats, Reconciler};
-use polyzing_sources::data_api::types::{
-    DataCursor, Lenient, Page, RejectedRow, RowError, Rows, TradeRow,
-};
-use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_sources::data_api::types::TradeRow;
 use polyzing_store::chain::{ChainStore, Gap, GapReason};
-use polyzing_store::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
-use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use url::Url;
 
+use super::support::{
+    Feeds, Lane, NoMarkets, Took, block_time, leg_in, lock, quantity, row_of, start_chain,
+};
 use crate::u31_pipeline::{
     FIRST_BLOCK, Model, PATIENCE, Rig, Spec, following, interest, is_logs, matches, trades, wallet,
 };
@@ -59,245 +46,8 @@ use crate::u31_pipeline::{
 const SECOND: Duration = Duration::from_secs(1);
 const TURN: Duration = Duration::from_secs(15);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn quantity(value: u64) -> String {
-    format!("{value:#x}")
-}
-
-/// Block `n`'s time in the model.
-fn block_time(n: u64) -> UtcMillis {
-    UtcMillis::from_millis(i64::try_from(Model::time(n)).unwrap() * 1_000)
-}
-
 fn tx_hash(tx: u64) -> String {
     format!("0x{tx:064x}")
-}
-
-/// The API row of `spec`, a fill of `shares` micro-shares mined in block `n`.
-fn row_of(spec: &Spec, n: u64, shares: i64) -> TradeRow {
-    let (tx, wallet, token, side, _) = leg_identity(&spec.leg()).unwrap();
-    TradeRow {
-        wallet,
-        side,
-        token,
-        condition: ConditionId::from_bytes([7; 32]),
-        size: Lenient {
-            value: Shares::from_micros(shares).unwrap(),
-            rounded: Rounded::No,
-        },
-        price: Lenient {
-            value: Price::from_micros(500_000).unwrap(),
-            rounded: Rounded::No,
-        },
-        at: block_time(n),
-        tx,
-        outcome: None,
-        outcome_index: None,
-        slug: None,
-        title: None,
-    }
-}
-
-/// `spec`'s leg key in `role`.
-fn leg_in(spec: &Spec, role: Role) -> FactKey {
-    let (tx, wallet, token, side, _) = leg_identity(&spec.leg()).unwrap();
-    FactKey::trade_leg(
-        polyzing_core::event::fact::ChainId::POLYGON,
-        tx,
-        wallet,
-        token,
-        side,
-        role,
-    )
-}
-
-struct NoMarkets;
-
-impl MarketResolver for NoMarkets {
-    fn markets<'a>(&'a self, tokens: &'a [TokenId]) -> BoxFuture<'a, Vec<MarketLink>> {
-        Box::pin(async move { vec![MarketLink::Unknown; tokens.len()] })
-    }
-}
-
-/// What the fake engine took, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Took {
-    Leg {
-        key: FactKey,
-        source: SourceRef,
-        finality: Finality,
-        delayed: bool,
-    },
-    Retraction {
-        of: FactKey,
-        reason: RetractReason,
-        source: SourceRef,
-    },
-    Cursor(SourceCursor),
-    Other,
-}
-
-#[derive(Debug, Default)]
-struct Book {
-    alerts: BTreeMap<FactKey, u32>,
-    took: Vec<Took>,
-    cursor: Option<ChainBlock>,
-}
-
-/// A fact sink that commits like the engine: seen facts, finality steps and source cursors.
-struct Lane {
-    store: Arc<SqliteStore>,
-    clock: Arc<dyn Clock>,
-    book: Mutex<Book>,
-}
-
-impl Lane {
-    async fn take(&self, item: FactsItem) -> Result<(), EngineStopped> {
-        let now = self.clock.now();
-        match item {
-            FactsItem::Fact(envelope) => self.fact(*envelope, now).await,
-            FactsItem::Finality(commit) => {
-                self.commit(BatchItem::FinalityCommit {
-                    through_block: commit.through_block,
-                    positions: Arc::from(Vec::new()),
-                })
-                .await;
-                lock(&self.book).cursor = Some(commit.through_block);
-            }
-            FactsItem::Cursor(cursor) => {
-                self.commit(BatchItem::SourceCursor(cursor)).await;
-                lock(&self.book).took.push(Took::Cursor(cursor));
-            }
-        }
-        Ok(())
-    }
-
-    async fn fact(&self, envelope: Envelope, now: UtcMillis) {
-        if let EventKind::Retraction { of, reason } = &envelope.kind {
-            lock(&self.book).took.push(Took::Retraction {
-                of: of.clone(),
-                reason: *reason,
-                source: envelope.source.clone(),
-            });
-            let seen = self
-                .store
-                .lookup(std::slice::from_ref(of), now)
-                .await
-                .unwrap();
-            if seen.iter().any(|fact| !fact.retracted) {
-                self.seen(of, SeenChange::Retract, now).await;
-            }
-            return;
-        }
-        let key = envelope.fact_key.clone();
-        let payload = event_v1(&envelope).unwrap();
-        let hash = ContentHash::of_json(&payload["payload"]);
-        let block = match &envelope.kind {
-            EventKind::TradeLeg(leg) => Some(SeenBlock {
-                number: leg.block,
-                hash: leg.block_hash,
-            }),
-            _ => None,
-        };
-        let state = SeenState {
-            revision: envelope.revision,
-            content_hash: hash,
-            block,
-        };
-        let seen = self
-            .store
-            .lookup(std::slice::from_ref(&key), now)
-            .await
-            .unwrap();
-        let (change, alert) = match seen.first() {
-            None => (Some(SeenChange::First(state)), true),
-            Some(fact) if fact.retracted => (Some(SeenChange::Update(state)), true),
-            Some(fact) if envelope.revision < fact.state.revision => (None, false),
-            Some(fact) if fact.state.content_hash == hash => (None, false),
-            Some(_) => (Some(SeenChange::Update(state)), false),
-        };
-        if let Some(change) = change {
-            self.seen(&key, change, now).await;
-        }
-        let mut book = lock(&self.book);
-        if alert {
-            *book.alerts.entry(key.clone()).or_default() += 1;
-        }
-        let took = match &envelope.kind {
-            EventKind::TradeLeg(_) => Took::Leg {
-                key,
-                source: envelope.source.clone(),
-                finality: envelope.finality,
-                delayed: envelope.delayed,
-            },
-            _ => Took::Other,
-        };
-        book.took.push(took);
-    }
-
-    async fn seen(&self, key: &FactKey, change: SeenChange, now: UtcMillis) {
-        self.commit(BatchItem::SeenFact(SeenFactWrite {
-            fact_key: key.clone(),
-            at: now,
-            change,
-        }))
-        .await;
-    }
-
-    async fn commit(&self, item: BatchItem) {
-        self.store
-            .commit_batch(Batch {
-                items: vec![item],
-                lane: BatchLane::Facts,
-            })
-            .await
-            .unwrap();
-    }
-
-    fn alerts(&self, key: &FactKey) -> u32 {
-        lock(&self.book).alerts.get(key).copied().unwrap_or(0)
-    }
-
-    fn took(&self) -> Vec<Took> {
-        lock(&self.book).took.clone()
-    }
-
-    fn retractions(&self, key: &FactKey) -> Vec<RetractReason> {
-        self.took()
-            .into_iter()
-            .filter_map(|took| match took {
-                Took::Retraction { of, reason, .. } if of == *key => Some(reason),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Where the leg `key` was first taken and the first `reconciled_through` of `feed` at or
-    /// past `at`, in the order the lane took them.
-    fn order(
-        &self,
-        key: &FactKey,
-        feed: TradeFeed,
-        at: UtcMillis,
-    ) -> (Option<usize>, Option<usize>) {
-        let took = self.took();
-        let leg = took
-            .iter()
-            .position(|took| matches!(took, Took::Leg { key: taken, .. } if taken == key));
-        let cursor = took.iter().position(|took| {
-            matches!(took, Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through }) if *of == feed && *through >= at)
-        });
-        (leg, cursor)
-    }
-}
-
-impl FactSink for Lane {
-    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        Box::pin(self.take(item))
-    }
 }
 
 /// A ledger that records the logs that reached it as arrived late.
@@ -316,52 +66,6 @@ impl WalletLedger for LateLogs {
 
     fn finalize(&mut self, _through: BlockNumber) -> Vec<FinalizedPosition> {
         Vec::new()
-    }
-}
-
-/// Both trade feeds in memory, each served whole on one page, newest first.
-#[derive(Default)]
-struct Feeds {
-    rows: Mutex<Vec<(TradeFeed, TradeRow)>>,
-    /// Pages served.
-    pages: Mutex<u64>,
-    /// While set, this feed's newest row does not parse, so the walk is blind to every row.
-    unparsed: Mutex<Option<TradeFeed>>,
-}
-
-impl Feeds {
-    fn add(&self, feed: TradeFeed, row: TradeRow) {
-        lock(&self.rows).push((feed, row));
-    }
-
-    fn pages(&self) -> u64 {
-        *lock(&self.pages)
-    }
-}
-
-impl TradePages for Feeds {
-    fn trades<'a>(
-        &'a self,
-        query: &'a TradesQuery,
-        _cursor: Option<&'a DataCursor>,
-    ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
-        Box::pin(async move {
-            *lock(&self.pages) += 1;
-            let mut rows = Rows::new();
-            rows.parsed = lock(&self.rows)
-                .iter()
-                .filter(|(feed, _)| *feed == query.feed)
-                .map(|(_, row)| row.clone())
-                .collect();
-            rows.parsed.sort_by_key(|row| Reverse(row.at));
-            if *lock(&self.unparsed) == Some(query.feed) {
-                rows.rejected.push(RejectedRow {
-                    index: 0,
-                    error: RowError::Shape("not a row".to_owned()),
-                });
-            }
-            Ok(Page { rows, next: None })
-        })
     }
 }
 
@@ -433,17 +137,6 @@ fn header_unavailable() -> RpcReply {
     }
 }
 
-fn config(name: &str, role: ProviderRole, fake: &FakeRpc) -> ProviderConfig {
-    ProviderConfig::new(
-        ProviderName::new(name).unwrap(),
-        role,
-        Url::parse(&fake.ws_url()).unwrap(),
-        Url::parse(&fake.http_url()).unwrap(),
-    )
-    .unwrap()
-    .with_requests_per_second(NonZeroU32::new(100_000).unwrap())
-}
-
 struct Harness {
     rig: Rig,
     interest: watch::Sender<Arc<SourceInterest>>,
@@ -491,11 +184,7 @@ impl Harness {
             });
         }
         let shared: Arc<dyn Clock> = Arc::new(rig.clock.clone());
-        let lane = Arc::new(Lane {
-            store: Arc::clone(&rig.store),
-            clock: shared,
-            book: Mutex::default(),
-        });
+        let lane = Arc::new(Lane::new(Arc::clone(&rig.store), shared));
         Self {
             rig,
             interest: watch::Sender::new(Arc::new(wanted)),
@@ -523,39 +212,10 @@ impl Harness {
     }
 
     async fn start_chain(&mut self) {
-        let shared = self.shared();
-        let sockets = Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap());
-        let providers = [
-            config("hot", ProviderRole::Hot, &self.rig.hot),
-            config("standby", ProviderRole::Standby, &self.rig.standby),
-        ]
-        .map(|config| {
-            Arc::new(Provider::new(config, Arc::clone(&shared), Arc::clone(&sockets)).unwrap())
-        })
-        .to_vec();
-        let (stop, signal) = stop_signal();
-        let task = pipeline::spawn(
-            ChainDeps {
-                clock: shared,
-                providers,
-                registry: ContractRegistry::polygon(),
-                resolver: Arc::new(NoMarkets),
-                facts: Arc::clone(&self.lane) as Arc<dyn FactSink>,
-                store: Arc::clone(&self.rig.store),
-                interest: self.interest.subscribe(),
-                ledger: Box::new(LateLogs(Arc::clone(&self.late))),
-                resolutions: None,
-                feed_capacity: NonZeroUsize::new(4_096).unwrap(),
-            },
-            signal,
-        );
+        let ledger = Box::new(LateLogs(Arc::clone(&self.late)));
+        let chain = start_chain(&self.rig, &self.lane, self.interest.subscribe(), ledger).await;
         self.sent = 0;
-        let mut stats = task.stats.clone();
-        self.chain = Some((task, stop));
-        let started =
-            tokio::time::timeout(PATIENCE, stats.wait_for(|stats| stats.checked_at.is_some()))
-                .await;
-        assert!(matches!(started, Ok(Ok(_))), "the chain task never started");
+        self.chain = Some(chain);
     }
 
     fn start_reconciler(&mut self) {
