@@ -19,9 +19,10 @@ use polyzing_core::money::{Shares, Usdc};
 use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Needed};
 use polyzing_core::seams::{
-    ChainBlock, EngineStopped, FactSink, FactsItem, FinalizedPosition, MarketQuery, MarketSearch,
-    MarketSearchError, MarketSlug, PartHealth, PartState, PositionState, Seeding, SourceHealth,
-    SourcePart, UnknownReason, WalletStatus, WalletStatusError, WalletStatusView, stop_signal,
+    AuditOutcome, ChainBlock, EngineStopped, FactSink, FactsItem, FinalizedPosition, MarketQuery,
+    MarketSearch, MarketSearchError, MarketSlug, PartHealth, PartState, PositionState, Seeding,
+    SourceHealth, SourcePart, UnknownReason, WalletStatus, WalletStatusError, WalletStatusView,
+    stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
@@ -44,9 +45,7 @@ use polyzing_sources::health::{
     SWEEP_FOUND_UNSEEN_TOTAL, TRADES_MOVED_OFF, TRADES_SILENT_SECONDS, TrackedWallets, needed,
 };
 use polyzing_sources::positions::audit::AUDIT_EVERY;
-use polyzing_sources::positions::tracker::{
-    AuditOutcome, LastAudit, PositionTracker, RETRY_AFTER, WalletBoard,
-};
+use polyzing_sources::positions::tracker::{PositionTracker, RETRY_AFTER, WalletBoard};
 use polyzing_store::error::StoreResult;
 use polyzing_store::positions::PositionStore;
 use polyzing_store::rules::ListStore;
@@ -1479,20 +1478,12 @@ impl Tracked {
     async fn until(
         &mut self,
         what: &str,
-        check: impl Fn(&BTreeMap<Wallet, &WalletStatus>) -> bool,
+        check: impl Fn(&BTreeMap<Wallet, Arc<WalletStatus>>) -> bool,
     ) -> TestResult {
         let polled = timeout(PATIENCE, async {
             loop {
                 self.poll();
-                let holds = {
-                    let board = self.board.borrow();
-                    let statuses = board
-                        .iter()
-                        .map(|(wallet, tracked)| (*wallet, &tracked.status))
-                        .collect();
-                    check(&statuses)
-                };
-                if holds {
+                if check(&self.board.borrow()) {
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -1807,6 +1798,7 @@ async fn a_wallet_outside_the_tenant_s_lists_is_not_followed_and_two_tenants_see
             covered_from: None,
             positions: Vec::new(),
             last_audit: None,
+            last_audit_outcome: None,
         })
     );
     // A tenant without lists follows nothing.
@@ -1864,10 +1856,10 @@ async fn the_board_shows_when_and_how_each_wallet_s_last_audit_ended() {
                 .board
                 .borrow()
                 .get(&wallet)
-                .and_then(|entry| entry.last_audit)
+                .map(|status| (status.last_audit, status.last_audit_outcome))
         })
     };
-    assert_eq!(audits(&tracked), [None; 3]);
+    assert_eq!(audits(&tracked), [Some((None, None)); 3]);
     // An hour on, with the chain cursor known, every wallet is audited.
     let cursor = block(SEED + 1, tracked.now);
     tracked
@@ -1892,10 +1884,13 @@ async fn the_board_shows_when_and_how_each_wallet_s_last_audit_ended() {
             AuditOutcome::Incomplete,
             AuditOutcome::Failed
         ]
-        .map(|outcome| Some(LastAudit { at, outcome }))
+        .map(|outcome| Some((Some(at), Some(outcome))))
     );
     let status = tracked.view.wallet_status(tenant, OTHER).await.unwrap();
-    assert_eq!(status.last_audit, Some(at));
+    assert_eq!(
+        (status.last_audit, status.last_audit_outcome),
+        (Some(at), Some(AuditOutcome::Incomplete))
+    );
 }
 
 #[tokio::test]
@@ -1954,7 +1949,7 @@ async fn the_wallet_view_follows_each_seeding_stage() {
             .board
             .borrow()
             .get(&OTHER)
-            .map(|tracked| tracked.status.seeding),
+            .map(|status| status.seeding),
         Some(Seeding::Running { since: first })
     );
     // The third failure gives the OPEN read up: only tokens that move are seeded.

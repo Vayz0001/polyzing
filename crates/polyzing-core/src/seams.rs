@@ -947,6 +947,31 @@ pub struct WalletStatus {
     pub positions: Vec<WalletPosition>,
     /// When its last hourly audit against `/v2/positions` finished.
     pub last_audit: Option<UtcMillis>,
+    /// How that audit ended; `None` until one has.
+    pub last_audit_outcome: Option<AuditOutcome>,
+}
+
+/// How an hourly audit against `/v2/positions` ended (A §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuditOutcome {
+    /// It read every OPEN page and parsed every row.
+    Complete,
+    /// It read only some pages or rows and compared those; the next audit waits twice as long.
+    Incomplete,
+    /// Its read failed, so nothing was compared.
+    Failed,
+}
+
+impl AuditOutcome {
+    /// Its name: `complete`, `incomplete` or `failed`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// Where seeding a followed wallet's positions stands (A §5).

@@ -1,8 +1,8 @@
 //! The wallet page (A §5, §9, milestone 2): where seeding a followed wallet's positions stands,
-//! the block its chain filters cover from, its last audit, and its positions as the position
-//! tracker holds them in memory, pending changes included. Each position is Known or Unknown with
-//! its reason; a combo is marked as left out of the v1 audit. Market text comes from Gamma and is
-//! escaped like all text.
+//! the block its chain filters cover from, when and how its last audit ended, and its positions
+//! as the position tracker holds them in memory, pending changes included. Each position is Known
+//! or Unknown with its reason; a combo is marked as left out of the v1 audit. Market text comes
+//! from Gamma and is escaped like all text.
 //!
 //! Text that is no wallet address, and a wallet none of the tenant's lists follows, are 404, so
 //! the page never tells what other tenants follow.
@@ -19,7 +19,8 @@ use polyzing_core::event::kinds::MarketLink;
 use polyzing_core::ids::Wallet;
 use polyzing_core::render::format::{shares, usd};
 use polyzing_core::seams::{
-    PositionState, Seeding, UnknownReason, WalletPosition, WalletStatus, WalletStatusError,
+    AuditOutcome, PositionState, Seeding, UnknownReason, WalletPosition, WalletStatus,
+    WalletStatusError,
 };
 
 use super::inbox::time_text;
@@ -142,6 +143,16 @@ const fn reason_text(reason: UnknownReason) -> &'static str {
     }
 }
 
+const fn outcome_text(outcome: AuditOutcome) -> &'static str {
+    match outcome {
+        AuditOutcome::Complete => "complete, every OPEN page read and parsed",
+        AuditOutcome::Incomplete => {
+            "incomplete, some OPEN pages or rows were not read; the next audit waits twice as long"
+        }
+        AuditOutcome::Failed => "failed, its read did not come back, so nothing was compared",
+    }
+}
+
 fn market_cell(market: &MarketLink) -> MarketCell {
     match market {
         MarketLink::Known(market) => MarketCell::Known {
@@ -177,7 +188,10 @@ fn status_view(status: &WalletStatus) -> StatusView {
     StatusView {
         seeding: seeding_text(status.seeding),
         covered_from: status.covered_from.map(|block| block.get()),
-        last_audit: status.last_audit.map(time_text),
+        last_audit: status.last_audit.map(|at| match status.last_audit_outcome {
+            Some(outcome) => format!("{}: {}", time_text(at), outcome_text(outcome)),
+            None => time_text(at),
+        }),
         positions: status.positions.iter().map(position_row).collect(),
         unknown: status
             .positions

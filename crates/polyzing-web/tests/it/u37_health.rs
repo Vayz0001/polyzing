@@ -19,9 +19,9 @@ use polyzing_core::event::kinds::{MarketLink, MarketRef};
 use polyzing_core::ids::{BlockNumber, ConditionId, ProtocolVersion, TenantId, TokenId, Wallet};
 use polyzing_core::money::{Shares, Usdc};
 use polyzing_core::seams::{
-    HealthView, MarketHit, MarketQuery, MarketSearch, MarketSearchError, MarketSlug, Measurement,
-    OutcomeHit, PartHealth, PartState, PositionState, Seeding, SourceHealth, SourcePart,
-    UnknownReason, WalletPosition, WalletStatus, WalletStatusError, WalletStatusView,
+    AuditOutcome, HealthView, MarketHit, MarketQuery, MarketSearch, MarketSearchError, MarketSlug,
+    Measurement, OutcomeHit, PartHealth, PartState, PositionState, Seeding, SourceHealth,
+    SourcePart, UnknownReason, WalletPosition, WalletStatus, WalletStatusError, WalletStatusView,
 };
 use polyzing_store::auth::{
     ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey, UserStore,
@@ -406,6 +406,7 @@ fn status() -> TestResult<WalletStatus> {
             },
         ],
         last_audit: Some(NOW),
+        last_audit_outcome: Some(AuditOutcome::Complete),
     })
 }
 
@@ -568,6 +569,48 @@ async fn the_wallet_page_shows_seeding_and_every_unknown_reason_from_the_tracker
 }
 
 #[tokio::test]
+async fn the_wallet_page_shows_when_and_how_the_last_audit_ended() {
+    for (last_audit, last_audit_outcome, text) in [
+        (
+            Some(NOW),
+            Some(AuditOutcome::Complete),
+            "2025-11-24T16:00:00.000Z: complete, every OPEN page read and parsed",
+        ),
+        (
+            Some(NOW),
+            Some(AuditOutcome::Incomplete),
+            "2025-11-24T16:00:00.000Z: incomplete, some OPEN pages or rows were not read; the next audit waits twice as long",
+        ),
+        (
+            Some(NOW),
+            Some(AuditOutcome::Failed),
+            "2025-11-24T16:00:00.000Z: failed, its read did not come back, so nothing was compared",
+        ),
+        (None, None, "none yet"),
+    ] {
+        let parts = Parts {
+            wallet: Ok(WalletStatus {
+                last_audit,
+                last_audit_outcome,
+                ..status().unwrap()
+            }),
+            ..Parts::default()
+        };
+        let harness = harness(parts).await.unwrap();
+        let page = harness.get(&format!("/wallets/{WALLET}")).await.unwrap();
+        assert_eq!(page.status, StatusCode::OK);
+        let html = &page.html;
+        assert!(html.contains(&format!("<dd>{text}</dd>")), "{text}: {html}");
+        // The Gamma text beside it is still escaped.
+        assert!(
+            html.contains(ESCAPED) && html.contains(LABEL_ESCAPED),
+            "{html}"
+        );
+        assert!(!html.contains(SCRIPT) && !html.contains("<img"), "{html}");
+    }
+}
+
+#[tokio::test]
 async fn the_wallet_page_shows_each_seeding_stage() {
     for (seeding, text) in [
         (Seeding::Queued, "queued"),
@@ -586,6 +629,7 @@ async fn the_wallet_page_shows_each_seeding_stage() {
                 covered_from: None,
                 positions: Vec::new(),
                 last_audit: None,
+                last_audit_outcome: None,
                 ..status().unwrap()
             }),
             ..Parts::default()
