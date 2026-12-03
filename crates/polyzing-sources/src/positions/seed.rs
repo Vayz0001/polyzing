@@ -5,6 +5,7 @@
 //!
 //! The Data API reads here run on the tracker's own tasks; balances are chain-task requests.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use polyzing_core::ids::{ConditionId, ProtocolVersion, TokenId, Wallet};
@@ -22,8 +23,18 @@ pub const SEED_PAGES: NonZeroU32 = NonZeroU32::MIN.saturating_add(9);
 pub struct OpenRows {
     /// The rows of the wallet, in the API's order.
     pub rows: Vec<PositionRow>,
-    /// Whether every page was read.
+    /// Whether every page was read and every row parsed: a rejected row may be any token's.
     pub complete: bool,
+}
+
+/// A wallet's OPEN rows in some markets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InMarkets {
+    /// The rows of the wallet.
+    pub rows: Vec<PositionRow>,
+    /// The markets whose rows were all read and parsed: only there does a missing token show
+    /// that the wallet holds none of it.
+    pub searched: BTreeSet<ConditionId>,
 }
 
 /// The ledger an OPEN row's token lives on: a V2 position id carries its condition in its top 31
@@ -61,12 +72,13 @@ pub async fn read_open(
         .positions(&PositionsQuery::Open(wallet), None, pages)
         .await?;
     Ok(OpenRows {
+        complete: page.next.is_none() && page.rows.rejected.is_empty(),
         rows: own_rows(page.rows.parsed, wallet),
-        complete: page.next.is_none(),
     })
 }
 
-/// `wallet`'s OPEN positions in the markets of `conditions`, asked 20 markets at a time.
+/// `wallet`'s OPEN positions in the markets of `conditions`, asked 20 markets at a time, up to
+/// `pages` pages each.
 ///
 /// # Errors
 ///
@@ -75,17 +87,24 @@ pub async fn read_in_markets(
     api: &DataApiClient,
     wallet: Wallet,
     conditions: &[ConditionId],
-) -> Result<Vec<PositionRow>, ApiError> {
-    let mut rows = Vec::new();
+    pages: NonZeroU32,
+) -> Result<InMarkets, ApiError> {
+    let mut found = InMarkets::default();
     for chunk in conditions.chunks(ConditionBatch::MAX) {
-        let Ok(conditions) = ConditionBatch::new(chunk.iter().copied()) else {
+        let Ok(batch) = ConditionBatch::new(chunk.iter().copied()) else {
             continue;
         };
-        let query = PositionsQuery::InMarkets { wallet, conditions };
-        let page = api.positions(&query, None, NonZeroU32::MIN).await?;
-        rows.extend(own_rows(page.rows.parsed, wallet));
+        let query = PositionsQuery::InMarkets {
+            wallet,
+            conditions: batch,
+        };
+        let page = api.positions(&query, None, pages).await?;
+        if page.next.is_none() && page.rows.rejected.is_empty() {
+            found.searched.extend(chunk.iter().copied());
+        }
+        found.rows.extend(own_rows(page.rows.parsed, wallet));
     }
-    Ok(rows)
+    Ok(found)
 }
 
 /// The rows attributed to `wallet`; the API attributes rows by `proxy_wallet`.

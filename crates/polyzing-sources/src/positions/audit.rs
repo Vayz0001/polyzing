@@ -2,7 +2,9 @@
 //! `last_event_at` is at or before `block_time(chain_cursor) - 5 s` and its position has no
 //! pending transfer, sizes equal within dust, a chain-non-zero token missing from OPEN looked up
 //! by its market, combos excluded; two consecutive mismatches make the position
-//! `Unknown(audit_mismatch)` until it is re-baselined.
+//! `Unknown(audit_mismatch)` until it is re-baselined. A missing token is a mismatch only when
+//! the OPEN walk and its market's lookup both read every page and parsed every row; one whose
+//! market is not known (a CTF token not listed since a restart) is inconclusive.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -50,8 +52,11 @@ pub struct Held {
 pub struct AuditRead {
     /// The OPEN rows, then the rows the market lookups found.
     pub rows: Vec<PositionRow>,
-    /// Whether the OPEN walk reached its end: only then is a missing token a mismatch.
+    /// Whether the OPEN walk read every page and parsed every row.
     pub complete: bool,
+    /// The non-zero tokens OPEN left out whose markets were searched to the end, after a
+    /// complete walk: only their absence is a mismatch.
+    pub searched: BTreeSet<TokenId>,
 }
 
 /// Whether the Data API agrees with the tracker about one token.
@@ -92,12 +97,23 @@ pub async fn read(
     conditions.sort_unstable();
     conditions.dedup();
     let mut rows = open.rows;
+    let mut searched = BTreeSet::new();
     if open.complete && !conditions.is_empty() {
-        rows.extend(read_in_markets(api, wallet, &conditions).await?);
+        let found = read_in_markets(api, wallet, &conditions, AUDIT_PAGES).await?;
+        rows.extend(found.rows);
+        searched = nonzero
+            .iter()
+            .filter(|(token, condition)| {
+                !listed.contains(token)
+                    && condition.is_some_and(|condition| found.searched.contains(&condition))
+            })
+            .map(|(token, _)| *token)
+            .collect();
     }
     Ok(AuditRead {
         rows,
         complete: open.complete,
+        searched,
     })
 }
 
@@ -137,8 +153,10 @@ pub fn judge(
         }
     }
     if read.complete {
+        // A token missing from OPEN whose market was not searched to the end, or is not known,
+        // is inconclusive: no verdict.
         for (token, (protocol, held)) in held {
-            if held.size > DUST_MICROS && !listed.contains(token) {
+            if held.size > DUST_MICROS && !listed.contains(token) && read.searched.contains(token) {
                 verdicts.push(Verdict {
                     token: *token,
                     protocol: *protocol,

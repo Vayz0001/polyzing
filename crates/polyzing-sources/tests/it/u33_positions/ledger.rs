@@ -1095,10 +1095,39 @@ async fn audited(
     harness.restart();
     harness.follow(followed).await;
     *harness.open.lock().unwrap() = open(followed);
+    run_audits(&mut harness, audits).await;
+    (harness, followed)
+}
+
+/// A wallet seeded from OPEN rows that list its 4 shares of token 1, so the token's market is
+/// known, audited `audits` times against the rows `open` makes.
+async fn seeded_then_audited(
+    open: impl Fn(Wallet) -> Vec<OpenRow>,
+    audits: u32,
+) -> (Harness, Wallet) {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    harness.chain.credit(followed, token(1), 900, shares(4));
+    harness
+        .open
+        .lock()
+        .unwrap()
+        .push(OpenRow::ctf(followed, token(1), shares(4)));
+    harness.follow(followed).await;
+    harness.finalize(SEED + 1);
+    harness.chain.head = SEED + 20;
+    *harness.open.lock().unwrap() = open(followed);
+    run_audits(&mut harness, audits).await;
+    (harness, followed)
+}
+
+/// Runs `audits` audits, each in its own hour, with a finality step before and after.
+async fn run_audits(harness: &mut Harness, audits: u32) {
     for _ in 0..audits {
+        // An audit whose read was not whole waits twice as long.
         harness.now = harness
             .now
-            .saturating_add(AUDIT_EVERY + Duration::from_secs(1));
+            .saturating_add(AUDIT_EVERY.saturating_mul(2) + Duration::from_secs(1));
         let through = harness.through + 1;
         harness.finalize(through);
         let before = harness.tracker.audits_read();
@@ -1110,7 +1139,6 @@ async fn audited(
         let through = harness.through + 1;
         harness.finalize(through);
     }
-    (harness, followed)
 }
 
 #[tokio::test]
@@ -1180,4 +1208,64 @@ async fn a_trade_racing_the_audit_does_not_flip() {
     };
     let (harness, followed) = audited(0, racing, 3).await;
     assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
+}
+
+/// The stored size, state and baseline block of `wallet`'s token 1.
+fn token_one(harness: &Harness, wallet: Wallet) -> (i64, PositionState, u64) {
+    let row = harness.rows.get(wallet, token(1)).unwrap();
+    (row.size.as_micros(), row.state, row.baseline_block.get())
+}
+
+#[tokio::test]
+async fn a_held_token_missing_from_open_without_a_known_market_is_never_a_mismatch() {
+    // Resumed from its rows, the tracker knows no market of token 1 to look it up by.
+    let (harness, followed) = audited(0, |_| Vec::new(), 3).await;
+    assert_eq!(token_one(&harness, followed), (shares(4), KNOWN, SEED));
+}
+
+#[tokio::test]
+async fn a_held_token_missing_from_open_and_from_its_market_flips_after_two_audits() {
+    let (mut harness, followed) = seeded_then_audited(|_| Vec::new(), 2).await;
+    harness.finalize(harness.chain.head.max(harness.through + 1));
+    let (size, state, baseline) = token_one(&harness, followed);
+    assert_eq!((size, state), (shares(4), KNOWN));
+    assert!(baseline > SEED, "re-baselined");
+}
+
+#[tokio::test]
+async fn an_open_walk_with_a_rejected_row_is_no_evidence_of_a_missing_token() {
+    let broken = |followed| {
+        let mut row = OpenRow::ctf(followed, token(7), shares(1));
+        row.broken = true;
+        vec![row]
+    };
+    let (harness, followed) = seeded_then_audited(broken, 3).await;
+    assert_eq!(token_one(&harness, followed).1, KNOWN);
+    assert_eq!(token_one(&harness, followed).2, SEED);
+}
+
+/// OPEN leaves token 1 out; its market's lookup lists it at `size` on its second page.
+fn on_the_second_page(size: i64) -> impl Fn(Wallet) -> Vec<OpenRow> {
+    move |followed| {
+        (100..1_100)
+            .map(|n| OpenRow::ctf(followed, token(n), 0))
+            .chain([OpenRow::ctf(followed, token(1), size)])
+            .map(|mut row| {
+                row.hidden = true;
+                row
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_market_lookup_reads_on_past_its_first_page() {
+    let (harness, followed) = seeded_then_audited(on_the_second_page(shares(4)), 3).await;
+    assert_eq!(token_one(&harness, followed), (shares(4), KNOWN, SEED));
+    // Only the second page shows the size is wrong.
+    let (mut harness, followed) = seeded_then_audited(on_the_second_page(shares(9)), 2).await;
+    harness.finalize(harness.chain.head.max(harness.through + 1));
+    let (size, state, baseline) = token_one(&harness, followed);
+    assert_eq!((size, state), (shares(4), KNOWN));
+    assert!(baseline > SEED, "re-baselined");
 }

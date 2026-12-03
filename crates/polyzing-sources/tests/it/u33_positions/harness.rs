@@ -135,6 +135,10 @@ pub(crate) struct OpenRow {
     pub(crate) size: i64,
     /// When it last changed, in seconds.
     pub(crate) last_event_at: i64,
+    /// Listed with a token id that does not parse, so the client rejects the row.
+    pub(crate) broken: bool,
+    /// Left out of the OPEN walk, and listed only by a lookup of its market.
+    pub(crate) hidden: bool,
 }
 
 impl OpenRow {
@@ -145,6 +149,8 @@ impl OpenRow {
             condition: [0xcd; 32],
             size,
             last_event_at: START.as_millis() / 1_000 - 86_400,
+            broken: false,
+            hidden: false,
         }
     }
 }
@@ -179,9 +185,10 @@ fn pages(rows: &[OpenRow], request: &Request) -> Reply {
         .find(|(key, _)| key == "user")
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
+    let lookup = request.query.iter().any(|(key, _)| key == "condition");
     let mine: Vec<&OpenRow> = rows
         .iter()
-        .filter(|open| open.wallet.to_string() == user)
+        .filter(|open| open.wallet.to_string() == user && (lookup || !open.hidden))
         .collect();
     let chunk: Vec<Value> = mine
         .iter()
@@ -190,7 +197,11 @@ fn pages(rows: &[OpenRow], request: &Request) -> Reply {
         .map(|open| {
             let mut row = row.clone();
             row["proxy_wallet"] = json!(open.wallet.to_string());
-            row["token_id"] = json!(open.token.to_string());
+            row["token_id"] = if open.broken {
+                json!("not a token")
+            } else {
+                json!(open.token.to_string())
+            };
             row["condition_id"] = json!(hex(&open.condition));
             row["current_size"] =
                 json!(f64::from(u32::try_from(open.size / 10_000).unwrap()) / 100.0);
