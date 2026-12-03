@@ -48,6 +48,7 @@
 //!   again. A feed never reconciled starts 60 s before the reconciler first started.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::mem;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -250,8 +251,9 @@ impl Held {
         }
     }
 
-    /// The times it holds each feed's `reconciled_through` below: the taker feed's always, as
-    /// [`held`] does.
+    /// The times it holds each feed's `reconciled_through` below: the taker feed's always, since
+    /// only a taker walk over a full-feed row's time can later tell its role, and the full
+    /// feed's once that feed carried it.
     fn holds(&self) -> impl Iterator<Item = (TradeFeed, UtcMillis)> {
         let full = self.full.then_some((TradeFeed::Full, self.at));
         std::iter::once((TradeFeed::Taker, self.at)).chain(full)
@@ -785,10 +787,10 @@ where
                 }
                 Verdict::Build => unfound.push(group.clone()),
                 Verdict::Ask if asks.len() < RECEIPTS_PER_READ => asks.push(group),
-                Verdict::Ask => self.ask_later(group, now, &mut holds),
+                Verdict::Ask => holds.extend(self.hold(Why::Receipt(group.clone()), group, now)),
                 Verdict::Held => {
                     walk_again = true;
-                    holds.extend(held(group));
+                    holds.extend(self.hold(Why::Found, group, now));
                 }
             }
         }
@@ -801,14 +803,16 @@ where
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
                 // walk this answer resumes builds its leg from fresh rows, asking no receipt.
                 Some(Verdict::Build) if pass == Pass::ReceiptsOnly => {
-                    self.defer(group, now, &mut holds);
+                    holds.extend(self.hold(Why::Deferred, group, now));
                 }
                 Some(Verdict::Build) => unfound.push(group.clone()),
                 Some(Verdict::Held) => {
                     walk_again = true;
-                    holds.extend(held(group));
+                    holds.extend(self.hold(Why::Found, group, now));
                 }
-                Some(Verdict::Ask) | None => self.ask_later(group, now, &mut holds),
+                Some(Verdict::Ask) | None => {
+                    holds.extend(self.hold(Why::Receipt(group.clone()), group, now))
+                }
             }
         }
         let unbuilt = self.emit_unfound(&unfound, cursor, now).await?;
@@ -830,7 +834,7 @@ where
                     self.settled(group);
                 }
                 Some(_) => {
-                    self.defer(group, now, &mut holds);
+                    holds.extend(self.hold(Why::Deferred, group, now));
                     walk_again = true;
                 }
                 None => self.settled(group),
@@ -864,27 +868,22 @@ where
         Ok(Some(holds))
     }
 
-    /// Holds `group`, whose Data API leg waits, until a walk builds it.
-    fn defer(&mut self, group: &RowGroup, now: UtcMillis, holds: &mut Vec<(TradeFeed, UtcMillis)>) {
-        holds.extend(held(group));
-        let since = match self.held.get(&group.key) {
-            Some(held) if matches!(held.why, Why::Deferred) => held.since,
-            _ => now,
-        };
-        self.held
-            .insert(group.key, Held::of(Why::Deferred, group, since));
-    }
-
-    /// Holds `group` until its receipt answers.
-    fn ask_later(
-        &mut self,
-        group: &RowGroup,
-        now: UtcMillis,
-        holds: &mut Vec<(TradeFeed, UtcMillis)>,
-    ) {
-        holds.extend(held(group));
-        self.held
-            .insert(group.key, Held::of(Why::Receipt(group.clone()), group, now));
+    /// Holds `group` for `why`, and returns the times it holds each feed below. A feed that
+    /// carried it while it was held stays held, so a walk that rejects its row in one feed and
+    /// reads it in the other does not let the first pass it. Its wait counts from when it was
+    /// first held for this reason.
+    fn hold(&mut self, why: Why, group: &RowGroup, now: UtcMillis) -> Vec<(TradeFeed, UtcMillis)> {
+        let mut held = Held::of(why, group, now);
+        if let Some(before) = self.held.get(&group.key) {
+            held.taker |= before.taker;
+            held.full |= before.full;
+            if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
+                held.since = before.since;
+            }
+        }
+        let holds = held.holds().collect();
+        self.held.insert(group.key, held);
+        holds
     }
 
     /// The hold of `key` while it waits for the legs a receipt found.
@@ -1021,8 +1020,6 @@ where
                     .any(|leg| leg.covered && rows.accepts(group, leg.role))
                 {
                     self.count(Count::Found);
-                    self.held
-                        .insert(group.key, Held::of(Why::Found, group, now));
                     return Ok(Some(Verdict::Held));
                 }
                 if provisional.is_empty() && mine.is_empty() && whole {
@@ -1186,18 +1183,6 @@ fn group_at(group: &RowGroup) -> UtcMillis {
         .map(|row| row.at)
         .max()
         .unwrap_or(UtcMillis::from_millis(0))
-}
-
-/// The feeds whose `reconciled_through` must stay below `group`'s rows: the taker feed always,
-/// since only a taker walk over a full-feed row's time can later tell its role.
-fn held(group: &RowGroup) -> Vec<(TradeFeed, UtcMillis)> {
-    let at = group_at(group);
-    let mut feeds = Vec::with_capacity(2);
-    feeds.push((TradeFeed::Taker, at));
-    if !group.full.is_empty() {
-        feeds.push((TradeFeed::Full, at));
-    }
-    feeds
 }
 
 /// Why a provisional leg in `role` is retracted, given its row's legs `mine` in a receipt
