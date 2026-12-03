@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::{ContentHash, FactKey};
@@ -26,6 +27,7 @@ use polyzing_sources::chain::pipeline::{
 };
 use polyzing_sources::chain::rpc::{BlockTag, TxOutcome};
 use polyzing_sources::chain::sequencer::Release;
+use polyzing_sources::data_api::MarketResolver;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::seen::{SeenBlock, SeenChange, SeenFactWrite, SeenFacts, SeenState};
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
@@ -75,11 +77,22 @@ struct Script {
     judged_late: Vec<FactKey>,
     /// Whether `recorded` asks the receipt of each key it gets.
     ask_recorded: bool,
+    /// Whether `apply` asks the balance of each draft's position.
+    ask_on_apply: bool,
+    /// The requests `apply` made, with the logs it made them of.
+    asked: Vec<(LedgerRequestId, Origin)>,
     /// The id of the next request the ledger makes itself.
     next_request: u64,
 }
 
 type Shared = Arc<Mutex<Script>>;
+
+/// The logs a request of the ledger was made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Released,
+    Late,
+}
 
 /// A ledger that does what its script says. Each transfer it takes makes a draft of the
 /// receiver's position, at the next revision of its key in this run.
@@ -160,21 +173,37 @@ impl WalletLedger for Scripted {
     }
 
     fn apply(&mut self, logs: LedgerLogs<'_>) -> LedgerOutput {
-        let facts = match logs {
-            LedgerLogs::Released(released) => {
+        let (facts, origin) = match logs {
+            LedgerLogs::Released(released) => (
                 self.drafts(released.iter().filter_map(|release| match release {
                     Release::Log(log) => Some((&log.log, &log.provider, log.delayed)),
                     Release::Removed(_) | Release::Lapsed(_) | Release::GaveUp(_) => None,
-                }))
-            }
-            LedgerLogs::Late { provider, logs } => {
-                self.drafts(logs.iter().map(|log| (log, provider, true)))
-            }
+                })),
+                Origin::Released,
+            ),
+            LedgerLogs::Late { provider, logs } => (
+                self.drafts(logs.iter().map(|log| (log, provider, true))),
+                Origin::Late,
+            ),
         };
-        LedgerOutput {
-            facts,
-            requests: Vec::new(),
+        let mut script = lock(&self.script);
+        let mut requests = Vec::new();
+        if script.ask_on_apply {
+            for fact in &facts {
+                if let PositionFact::Changed(draft) = fact {
+                    script.next_request += 1;
+                    let id = LedgerRequestId(script.next_request);
+                    script.asked.push((id, origin));
+                    let request = LedgerRequest::Balances {
+                        ledger: ProtocolVersion::CtfV1,
+                        holdings: vec![(draft.change.wallet, draft.change.token)],
+                        at: BlockTag::Latest,
+                    };
+                    requests.push((id, request));
+                }
+            }
         }
+        LedgerOutput { facts, requests }
     }
 
     fn poll(&mut self, _now: UtcMillis) -> LedgerOutput {
@@ -252,6 +281,27 @@ impl WalletLedger for Scripted {
 
     fn held_from(&self) -> Option<BlockNumber> {
         lock(&self.script).held_from
+    }
+}
+
+/// A resolver that knows the market of every token, `market()`, and keeps every lookup.
+#[derive(Default)]
+struct Markets {
+    lookups: Mutex<Vec<Vec<TokenId>>>,
+}
+
+impl MarketResolver for Markets {
+    fn markets<'a>(&'a self, tokens: &'a [TokenId]) -> BoxFuture<'a, Vec<MarketLink>> {
+        lock(&self.lookups).push(tokens.to_vec());
+        let links = tokens.iter().map(|_| market()).collect();
+        Box::pin(async move { links })
+    }
+}
+
+/// The market `Markets` knows for every token.
+fn market() -> MarketLink {
+    MarketLink::Combo {
+        condition_id: ConditionId::from_bytes(word(99)),
     }
 }
 
@@ -1223,6 +1273,157 @@ async fn an_answers_pending_position_is_confirmed_final_after_a_head_past_the_pe
         "confirmed final at the step"
     );
     assert_eq!(rig.alerts(&key), 1);
+}
+
+#[tokio::test]
+async fn the_requests_the_ledger_makes_of_released_and_late_logs_are_run() {
+    let followed = wallet(190);
+    let mut rig = Rig::new(following(&[followed])).await;
+    answer_balances(&rig.hot, &[1]);
+    let script = Shared::default();
+    lock(&script).ask_on_apply = true;
+    start_live(&mut rig, &script).await;
+    let live = Spec::transfer(1900, wallet(191), followed, 7, 2_000_000);
+    rig.block(vec![live]).await;
+    rig.block(Vec::new()).await;
+    let late = Spec::transfer(1901, wallet(191), followed, 8, 2_000_000);
+    let n = rig.block_with(vec![late], false).await;
+    rig.kill().await;
+    // As for a late draft: block n is more than 400 below the head at the restart, so the sweep
+    // hands its logs on as late ones.
+    rig.down((0..450).map(|_| Vec::new()).collect());
+    rig.model().fail_sweeps = true;
+    start_live(&mut rig, &script).await;
+    for _ in 0..30 {
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until("finality passes the late transfer", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    let answered = |script: &Script, origin: Origin| {
+        script.asked.iter().any(|(asked, made)| {
+            *made == origin
+                && script
+                    .answers
+                    .iter()
+                    .any(|(id, answer)| id == asked && answer.is_ok())
+        })
+    };
+    rig.until_quiet("a late log's request is answered", 5, |_| {
+        answered(&lock(&script), Origin::Late)
+    })
+    .await;
+    let script = lock(&script);
+    assert!(
+        answered(&script, Origin::Released),
+        "{:?} {:?}",
+        script.asked,
+        script.answers
+    );
+}
+
+#[tokio::test]
+async fn a_drafts_unknown_market_comes_from_its_batchs_one_lookup_and_it_goes_out_after_the_legs() {
+    let followed = wallet(192);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let markets = Arc::new(Markets::default());
+    let resolver: Arc<dyn MarketResolver> = markets.clone();
+    let script = Shared::default();
+    let seam = Seam {
+        resolver: Some(resolver),
+        ..Seam::default()
+    };
+    start_live_with(&mut rig, &script, seam).await;
+    let fill = Spec::fill(1920, followed, Some(wallet(193)), 7, 2_000_000);
+    let transfer = Spec::transfer(1921, wallet(193), followed, 8, 2_000_000);
+    let n = rig.block(vec![fill.clone(), transfer]).await;
+    let key = position_key(followed, 8, 1921);
+    rig.until("the block's facts go out", 5, |rig| rig.alerts(&key) == 1)
+        .await;
+    let lookups = lock(&markets.lookups).clone();
+    let with_draft: Vec<&Vec<TokenId>> = lookups
+        .iter()
+        .filter(|tokens| tokens.contains(&token(8)))
+        .collect();
+    assert!(
+        matches!(&with_draft[..], [tokens] if tokens.contains(&token(7))),
+        "one lookup, with the leg's token: {lookups:?}"
+    );
+    assert_eq!(
+        recorded_content(&rig, &key).await,
+        Some(content_of(change(followed, 8, 1921, n, market()))),
+        "the draft goes out in the market looked up"
+    );
+    let taken = rig.book().taken.clone();
+    let leg = taken.iter().position(|taken| *taken == fill.leg());
+    let draft = taken.iter().position(|taken| *taken == key);
+    assert!(
+        leg.is_some() && draft.is_some() && leg < draft,
+        "the leg, then the draft: {taken:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_position_whose_block_a_reorg_replaced_is_never_confirmed() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let b = rig.block(Vec::new()).await;
+    lock(&script).held_from = Some(BlockNumber::new(b));
+    let made = draft(
+        wallet(194),
+        7,
+        1940,
+        b,
+        BlockHash::from_str(&rig.model().hash_of(b)).unwrap(),
+    );
+    let key = made.change.fact_key();
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(made)]));
+    rig.until("the draft goes out", 10, |rig| rig.alerts(&key) == 1)
+        .await;
+    rig.model().reorg(b, &[]);
+    rig.block(Vec::new()).await;
+    lock(&script).held_from = None;
+    rig.until("finality passes the block", 30, |rig| rig.cursor() >= b)
+        .await;
+    assert!(
+        !rig.book().finals.contains(&key),
+        "its hash is no longer canonical"
+    );
+}
+
+#[tokio::test]
+async fn a_draft_whose_header_is_no_longer_remembered_goes_out_at_its_header_time() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let b = rig.block(Vec::new()).await;
+    // Finality stays below block b while 2,100 blocks pass, more than the task remembers the
+    // headers of: the header read by hash is kept by the draft's batch alone.
+    lock(&script).held_from = Some(BlockNumber::new(b));
+    for _ in 0..2_100 {
+        rig.model().mine(Vec::new());
+    }
+    rig.block(Vec::new()).await;
+    let made = draft(
+        wallet(195),
+        7,
+        1950,
+        b,
+        BlockHash::from_str(&rig.model().hash_of(b)).unwrap(),
+    );
+    let key = made.change.fact_key();
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(made)]));
+    rig.until("the draft goes out", 10, |rig| rig.alerts(&key) == 1)
+        .await;
+    assert_eq!(rig.book().occurred.get(&key), Some(&block_time(b)));
+    assert!(read_by_hash(&rig, b));
 }
 
 #[tokio::test]
