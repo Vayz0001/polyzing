@@ -69,6 +69,9 @@ pub(crate) const FIRST_BLOCK: u64 = 98_000_000;
 /// `finalized` is this many blocks behind the head.
 pub(crate) const DEPTH: u64 = 4;
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
+/// How often a wait for a notification to be read looks whether the fakes' subscriptions changed,
+/// which may have lost it.
+const RECHECK: Duration = Duration::from_millis(50);
 const SECOND: Duration = Duration::from_secs(1);
 
 pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
@@ -231,6 +234,8 @@ pub(crate) struct Model {
     pub(crate) omit: HashSet<u64>,
     /// Every call fails and every subscription is refused while set: both providers are down.
     pub(crate) down: bool,
+    /// As `down`, for the standby alone.
+    pub(crate) standby_down: bool,
     /// Transactions only the hot provider's `eth_getLogs` leaves out.
     pub(crate) hot_omit: HashSet<u64>,
     /// Blocks whose header the hot provider fails to serve by number.
@@ -281,6 +286,11 @@ pub(crate) struct Fork {
 impl Model {
     pub(crate) fn finalized(&self) -> u64 {
         self.head - DEPTH
+    }
+
+    /// Whether the hot provider (`hot`) or the standby is down.
+    fn down_on(&self, hot: bool) -> bool {
+        self.down || (!hot && self.standby_down)
     }
 
     fn hash(&self, n: u64) -> Option<String> {
@@ -441,7 +451,7 @@ impl Model {
         if hot && self.hot_hangs_ranges && filter.get("blockHash").is_none() {
             return RpcReply::Hang;
         }
-        if self.fail_logs || self.down {
+        if self.fail_logs || self.down_on(hot) {
             return RpcReply::Error {
                 code: -32_000,
                 message: "logs unavailable".to_owned(),
@@ -1061,7 +1071,7 @@ impl Rig {
             let blocks = Arc::clone(&model);
             fake.on("eth_getBlockByNumber", move |params| {
                 let model = lock(&blocks);
-                if model.down {
+                if model.down_on(on_hot) {
                     return RpcReply::Error {
                         code: -32_000,
                         message: "down".to_owned(),
@@ -1093,7 +1103,7 @@ impl Rig {
             let by_hash = Arc::clone(&model);
             fake.on("eth_getBlockByHash", move |params| {
                 let model = lock(&by_hash);
-                if model.down {
+                if model.down_on(on_hot) {
                     return RpcReply::Error {
                         code: -32_000,
                         message: "down".to_owned(),
@@ -1129,7 +1139,7 @@ impl Rig {
             let subscribe = Arc::clone(&model);
             fake.on("eth_subscribe", move |params| {
                 let model = lock(&subscribe);
-                if model.down || (model.refuse_logs && is_logs(params)) {
+                if model.down_on(on_hot) || (model.refuse_logs && is_logs(params)) {
                     RpcReply::Error {
                         code: -32_000,
                         message: "down".to_owned(),
@@ -1309,7 +1319,7 @@ impl Rig {
 
     /// Both providers go down for as long as `blocks` take, with the chain task running: their
     /// sockets close, every call fails and every subscription is refused, while time passes a
-    /// minute at a time; then they come back.
+    /// minute at a time; then the hot one comes back, and the standby with [`Rig::standby_back`].
     pub(crate) async fn outage(&mut self, blocks: Vec<Vec<Spec>>) {
         self.model().down = true;
         for fake in [&self.hot, &self.standby] {
@@ -1323,7 +1333,26 @@ impl Rig {
             self.clock.advance(60 * SECOND);
             self.tick().await;
         }
-        self.model().down = false;
+        let mut model = self.model();
+        model.down = false;
+        model.standby_down = true;
+    }
+
+    /// The standby comes back once the hot provider carries the feed again, while blocks go on: it
+    /// took the heads and every wanted log subscription, and the newest head reached the chain
+    /// task through it. Back first, the standby would take the subscriptions over from a hot
+    /// provider still waiting out its reconnect backoff, and the handovers would open gaps of
+    /// their own.
+    pub(crate) async fn standby_back(&mut self) {
+        self.until("the hot provider carries the feed again", 60, |rig| {
+            let live = rig.hot.subscriptions();
+            let head = rig.model().head;
+            live.iter().any(is_heads)
+                && live.iter().filter(|params| is_logs(params)).count() >= rig.stats().subscriptions
+                && rig.stats().head == Some(BlockNumber::new(head))
+        })
+        .await;
+        self.model().standby_down = false;
     }
 
     /// Blocks pass while the chain task is down: mined, but nobody hears them.
@@ -1385,6 +1414,83 @@ impl Rig {
         );
     }
 
+    /// Waits until the chain task read head `n`, which the hot fake sent. A head sent on a socket
+    /// the chain task is closing is lost, so one not read soon goes again, and again whenever the
+    /// hot fake's subscriptions changed since; left with no heads subscription, the hot fake hears
+    /// nothing, as when it had none to begin with. A head read twice changes nothing.
+    async fn until_head_read(&self, n: u64, head: &Value) {
+        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+        let mut sent = None;
+        let mut waited = Duration::ZERO;
+        loop {
+            let read = tokio::time::timeout(
+                RECHECK,
+                stats.wait_for(|stats| stats.head >= Some(BlockNumber::new(n))),
+            )
+            .await;
+            if read.is_ok() {
+                return;
+            }
+            waited += RECHECK;
+            assert!(waited < PATIENCE, "the chain task never read head {n}");
+            let now = churn(&[&self.hot], &is_heads);
+            if sent != Some(now) {
+                if self.hot.notify(is_heads, head.clone()) == 0 {
+                    return;
+                }
+                sent = Some(now);
+            }
+        }
+    }
+
+    /// Sends `note` to the one live subscription of the fakes that `accepts` picks, and waits
+    /// until the chain task's stats show it `read`. A note sent to a subscription the chain task
+    /// is letting go, or on a socket it is closing, is lost, so it goes again whenever the fakes'
+    /// subscriptions changed meanwhile. While an old and a new subscription overlap it waits for
+    /// the old one to go; while no fake carries one, as after a socket closed, seconds pass until
+    /// one does.
+    pub(crate) async fn notify_until(
+        &mut self,
+        what: &str,
+        accepts: impl Fn(&Value) -> bool,
+        note: &Value,
+        read: impl Fn(&ChainStats) -> bool,
+    ) {
+        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+        let mut sent = None;
+        let mut seconds = 0;
+        let mut waited = Duration::ZERO;
+        loop {
+            if read(&self.stats()) {
+                return;
+            }
+            let now = churn(&[&self.hot, &self.standby], &accepts);
+            if sent != Some(now) {
+                match now.1 {
+                    0 => {
+                        assert!(seconds < 60, "never: a provider carries what {what}");
+                        self.tick().await;
+                        seconds += 1;
+                        continue;
+                    }
+                    1 => {
+                        let delivered = self.hot.notify(&accepts, note.clone())
+                            + self.standby.notify(&accepts, note.clone());
+                        assert_eq!(delivered, 1, "{what}");
+                        sent = Some(now);
+                    }
+                    _ => {}
+                }
+            }
+            let done = tokio::time::timeout(RECHECK, stats.wait_for(&read)).await;
+            if done.is_ok() {
+                return;
+            }
+            waited += RECHECK;
+            assert!(waited < PATIENCE, "never: {what}; {:?}", self.stats());
+        }
+    }
+
     /// Mines a block with `logs`, announces it and its logs (unless `live` is false) to the
     /// fakes' subscribers, and lets two seconds pass.
     pub(crate) async fn block_with(&mut self, logs: Vec<Spec>, live: bool) -> u64 {
@@ -1399,15 +1505,8 @@ impl Rig {
                 .collect();
             (n, model.block_json(n), notes)
         };
-        let heard = self.hot.notify(is_heads, head.clone()) > 0;
-        if heard {
-            let mut stats = self.run.as_ref().unwrap().task.stats.clone();
-            let read = tokio::time::timeout(
-                PATIENCE,
-                stats.wait_for(|stats| stats.head >= Some(BlockNumber::new(n))),
-            )
-            .await;
-            assert!(read.is_ok(), "the chain task never read head {n}");
+        if self.hot.notify(is_heads, head.clone()) > 0 {
+            self.until_head_read(n, &head).await;
         }
         if live {
             for (spec, note) in notes {
@@ -1555,6 +1654,23 @@ impl Rig {
             .map(|gap| (gap.reason, gap.from.get(), gap.through.get()))
             .collect()
     }
+}
+
+/// How many subscribe and unsubscribe calls `fakes` took, and how many of their live
+/// subscriptions `accepts` picks. A change means a notification sent before it may have gone to
+/// a subscription the chain task let go, or on a socket it closed, and been lost.
+fn churn(fakes: &[&FakeRpc], accepts: &impl Fn(&Value) -> bool) -> (usize, usize) {
+    let calls = fakes
+        .iter()
+        .flat_map(|fake| fake.calls())
+        .filter(|call| call.method == "eth_subscribe" || call.method == "eth_unsubscribe")
+        .count();
+    let live = fakes
+        .iter()
+        .flat_map(|fake| fake.subscriptions())
+        .filter(|params| accepts(params))
+        .count();
+    (calls, live)
 }
 
 /// Waits, in real time, until `check` holds.

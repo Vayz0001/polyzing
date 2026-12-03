@@ -13,7 +13,6 @@ use polyzing_core::ids::{BlockNumber, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{ChainFilter, PositionState};
 use polyzing_store::chain::{Fill, FillState, GapReason};
-use polyzing_testkit::fake_rpc::FakeRpc;
 
 use crate::u31_pipeline::{
     DEPTH, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_logs, matches,
@@ -452,6 +451,7 @@ async fn a_three_hour_outage_in_process_caps_s1_at_an_hour_and_keeps_s2_complete
         cursor <= start,
         "no sweep ran while the providers were down"
     );
+    rig.standby_back().await;
 
     let last = start + 5_400;
     rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
@@ -1259,27 +1259,15 @@ async fn a_removal_while_a_rounds_checks_are_out_keeps_its_late_logs_out_and_fin
     rig.model().reorg(b, &[]);
     let read = rig.stats().logs_read;
     let removal = rig.model().log_json(b, 0, &transfer, true, &old_b);
-    // The restart's subscriptions may not all be in place yet.
-    let carries = |fake: &FakeRpc| {
-        fake.subscriptions()
-            .iter()
-            .any(|params| is_logs(params) && matches(&params[1], &transfer))
-    };
-    eventually("a provider carries the transfer subscription", || {
-        carries(&rig.hot) || carries(&rig.standby)
-    })
+    // The restart's subscriptions may not all be in place yet, and the provider carrying them,
+    // without heads, closes its socket now and then.
+    rig.notify_until(
+        "the removal is read",
+        |params| is_logs(params) && matches(&params[1], &transfer),
+        &removal,
+        |stats| stats.logs_read > read,
+    )
     .await;
-    let sent = [&rig.hot, &rig.standby]
-        .iter()
-        .map(|fake| {
-            fake.notify(
-                |params| is_logs(params) && matches(&params[1], &transfer),
-                removal.clone(),
-            )
-        })
-        .sum::<usize>();
-    assert_eq!(sent, 1);
-    eventually("the removal is read", || rig.stats().logs_read > read).await;
     // Released, the check's hung request times out, the other provider answers, and the round
     // ends with a finality step.
     rig.model().hang_headers.clear();
