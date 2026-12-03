@@ -73,6 +73,10 @@ struct Script {
     hold_recorded: bool,
     /// Keys `recorded` got only after a step had passed their block.
     judged_late: Vec<FactKey>,
+    /// Whether `recorded` asks the receipt of each key it gets.
+    ask_recorded: bool,
+    /// The id of the next request the ledger makes itself.
+    next_request: u64,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -215,6 +219,21 @@ impl WalletLedger for Scripted {
                 .collect(),
             through,
         ));
+        if script.ask_recorded {
+            let mut requests = Vec::new();
+            for position in recorded {
+                script.next_request += 1;
+                let request = LedgerRequest::Receipt {
+                    tx: position.tx,
+                    block: position.block,
+                };
+                requests.push((LedgerRequestId(script.next_request), request));
+            }
+            return LedgerOutput {
+                facts: Vec::new(),
+                requests,
+            };
+        }
         if !script.retract_recorded {
             return LedgerOutput::default();
         }
@@ -1386,6 +1405,58 @@ async fn a_hold_taken_in_recorded_stops_the_same_step() {
     let script = lock(&script);
     let steps: Vec<u64> = script.steps.iter().map(|step| step.through.get()).collect();
     assert!(steps.iter().all(|through| *through < b), "{steps:?}");
+}
+
+#[tokio::test]
+async fn a_ledger_retraction_goes_out_final_from_a_sweep_and_from_a_receipts_answer() {
+    let followed = wallet(189);
+    let mut rig = Rig::new(following(&[followed])).await;
+    answer_receipts(&rig);
+    let script = Shared::default();
+    lock(&script).retract_recorded = true;
+    start_live(&mut rig, &script).await;
+    // In the sweep: `recorded` retracts the key it gets.
+    let b = rig.model().head + 1;
+    let swept = position_key(followed, 7, 1890);
+    record_position(&rig, &swept, b, false).await;
+    assert_eq!(rig.block(Vec::new()).await, b);
+    rig.until("finality passes the first block", 30, |rig| {
+        rig.cursor() >= b
+    })
+    .await;
+    // After it: `recorded` asks the receipt, which no provider has, and the answer retracts.
+    let c = rig.model().head + 1;
+    let answered = position_key(followed, 7, 1891);
+    {
+        let mut script = lock(&script);
+        script.retract_recorded = false;
+        script.ask_recorded = true;
+        script
+            .on_answer
+            .push_back(sending(vec![PositionFact::Retracted {
+                key: answered.clone(),
+                block: BlockNumber::new(c),
+                provider: provider("standby"),
+            }]));
+    }
+    record_position(&rig, &answered, c, false).await;
+    assert_eq!(rig.block(Vec::new()).await, c);
+    rig.until("the answer's retraction goes out", 30, |rig| {
+        rig.retractions(&answered) == 1
+    })
+    .await;
+    assert!(
+        matches!(
+            &lock(&script).answers[..],
+            [(_, Ok(LedgerAnswer::Receipt { receipt: None, .. }))]
+        ),
+        "{:?}",
+        answers(&script)
+    );
+    assert_eq!(
+        rig.book().retraction_finality,
+        vec![(swept, Finality::Final), (answered, Finality::Final)]
+    );
 }
 
 #[tokio::test]

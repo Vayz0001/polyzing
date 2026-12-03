@@ -152,7 +152,10 @@ pub struct PositionDraft {
 pub enum PositionFact {
     /// A change to complete and send.
     Changed(PositionDraft),
-    /// A change sent before that positive evidence took back.
+    /// A change sent before that positive evidence took back. It goes out `Final` unless
+    /// released logs made it outside a sweep, as a live removal that a later block may undo: from
+    /// an answer, recorded positions or a poll it rests on final evidence, a receipt from a
+    /// provider final through its block.
     Retracted {
         /// The change's key.
         key: FactKey,
@@ -3398,7 +3401,12 @@ where
                 }
                 PositionFact::Retracted { key, provider, .. } => {
                     self.positions_pending.remove(&key);
-                    envelopes.push(retraction(now, &provider, key, retracted));
+                    let finality = if made == Made::Answered {
+                        Finality::Final
+                    } else {
+                        retracted
+                    };
+                    envelopes.push(retraction(now, &provider, key, finality));
                 }
                 PositionFact::Ready(envelope) => envelopes.push(envelope),
             }

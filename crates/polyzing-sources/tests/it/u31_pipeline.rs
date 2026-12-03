@@ -626,6 +626,10 @@ pub(crate) struct Book {
     /// Per followed wallet and token, the transfers the ledger took, released or late, in the
     /// order it took them.
     pub(crate) pair_trace: BTreeMap<(Wallet, TokenId), Vec<Took>>,
+    /// Every fact the engine took, in order: a retraction by the fact it retracts.
+    pub(crate) taken: Vec<FactKey>,
+    /// The finality of every retraction the engine took, by the fact it retracts, in order.
+    pub(crate) retraction_finality: Vec<(FactKey, Finality)>,
 }
 
 /// A transfer the ledger took: its block, its log index and the balance after it, from 0.
@@ -673,7 +677,17 @@ impl Engine {
     }
 
     async fn fact(&self, envelope: &Envelope, now: UtcMillis) {
-        lock(&self.book).facts += 1;
+        {
+            let mut book = lock(&self.book);
+            book.facts += 1;
+            if let EventKind::Retraction { of, .. } = &envelope.kind {
+                book.taken.push(of.clone());
+                book.retraction_finality
+                    .push((of.clone(), envelope.finality));
+            } else {
+                book.taken.push(envelope.fact_key.clone());
+            }
+        }
         if let EventKind::Retraction { of, .. } = &envelope.kind {
             let seen = self
                 .store
