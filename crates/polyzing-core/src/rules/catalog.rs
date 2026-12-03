@@ -1087,6 +1087,7 @@ pub fn example_envelope(kind: TriggerKind) -> Result<Envelope, FactsError> {
             stage: MarketStageKind::ResolutionProposed,
             revision: 0,
             outcome: Some("Yes".to_owned()),
+            tags: Vec::new(),
         }),
         TriggerKind::Connector => return example_connector(),
         TriggerKind::System => EventKind::System(SystemEvent {

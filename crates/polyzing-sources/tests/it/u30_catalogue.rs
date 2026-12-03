@@ -16,8 +16,8 @@ use polyzing_core::event::fact::FactKey;
 use polyzing_core::event::kinds::{EventKind, MarketLink, MarketRef};
 use polyzing_core::ids::{ConditionId, EventId, ProtocolVersion, TokenId};
 use polyzing_core::seams::{
-    EngineStopped, FactSink, FactsItem, GammaOrder, MarketQuery, MarketSearchError, MarketSlug,
-    OutcomeHit, SourceCursor, stop_signal,
+    FactsItem, GammaOrder, MarketQuery, MarketSearchError, MarketSlug, OutcomeHit, SourceCursor,
+    stop_signal,
 };
 use polyzing_core::severity::Scope;
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS};
@@ -38,8 +38,9 @@ use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::watch;
 use url::Url;
+
+use crate::common::Lane;
 
 const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
 const GAMMA_P1: &[u8] = include_bytes!(concat!(
@@ -132,66 +133,6 @@ fn page(markets: Vec<Value>) -> Vec<u8> {
 /// What a listing request asks for: the `order` parameter, or `open` for the sync walk.
 fn listing(request: &Request) -> String {
     param(request, "order").unwrap_or("open").to_owned()
-}
-
-/// A facts lane that commits each cursor as the engine would once the facts before it are
-/// committed, and keeps every item, in order.
-#[derive(Debug)]
-struct Lane {
-    store: Arc<SqliteStore>,
-    items: watch::Sender<Vec<FactsItem>>,
-}
-
-impl Lane {
-    fn new(store: Arc<SqliteStore>) -> Arc<Self> {
-        Arc::new(Self {
-            store,
-            items: watch::channel(Vec::new()).0,
-        })
-    }
-
-    fn fact_keys(&self) -> Vec<FactKey> {
-        self.items
-            .borrow()
-            .iter()
-            .filter_map(|item| match item {
-                FactsItem::Fact(envelope) => Some(envelope.fact_key.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn watermarks(&self) -> Vec<(GammaOrder, UtcMillis)> {
-        self.items
-            .borrow()
-            .iter()
-            .filter_map(|item| match item {
-                FactsItem::Cursor(SourceCursor::GammaWatermark { order, newest }) => {
-                    Some((*order, *newest))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-impl FactSink for Lane {
-    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        Box::pin(async move {
-            if let FactsItem::Cursor(cursor) = &item {
-                let batch = Batch {
-                    items: vec![BatchItem::SourceCursor(*cursor)],
-                    lane: BatchLane::Facts,
-                };
-                self.store
-                    .commit_batch(batch)
-                    .await
-                    .map_err(|_| EngineStopped)?;
-            }
-            self.items.send_modify(|items| items.push(item));
-            Ok(())
-        })
-    }
 }
 
 /// Lists every market `createdAt` hands it, as lifecycle confirms new markets.

@@ -348,8 +348,8 @@ impl CompiledSet {
     /// still queued when a new version activates never fires the new one.
     ///
     /// Trade subjects `markets` and `tags` match resolved markets only, never a combo leg or
-    /// an unresolved one, unless they are `any`; resolution events carry no tags, so a
-    /// resolution rule that selects tags waits for enrichment that v1 lacks.
+    /// an unresolved one, unless they are `any`; resolution events match `tags` against the
+    /// catalogue tags their stage carries.
     #[must_use]
     pub fn matches(&self, slot: usize, event: &Envelope) -> bool {
         let Some(rule) = self.rules.get(slot) else {
@@ -407,7 +407,7 @@ impl CompiledSet {
                 EventKind::MarketLifecycle(stage),
             ) => {
                 self.has(markets.as_ref(), Some(&stage.condition_id))
-                    && self.has_any(tags.as_ref(), &[])
+                    && self.has_any(tags.as_ref(), &stage.tags)
                     && resolution_stage(stage.stage).is_some_and(|stage| stages.contains(&stage))
             }
             (

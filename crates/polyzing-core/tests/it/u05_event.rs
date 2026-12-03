@@ -1004,6 +1004,7 @@ fn market_stage() -> MarketStage {
         stage: MarketStageKind::Resolved,
         revision: 0,
         outcome: Some("Yes".to_owned()),
+        tags: Vec::new(),
     }
 }
 

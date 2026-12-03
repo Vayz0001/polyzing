@@ -261,6 +261,13 @@ impl TokenResolver {
         Arc::clone(&self.inner.store)
     }
 
+    /// The Data API client it asks, shared with pollers that read the same API, such as the
+    /// resolutions poller.
+    #[must_use]
+    pub fn api(&self) -> &DataApiClient {
+        &self.inner.api
+    }
+
     /// What the resolver has counted so far.
     #[must_use]
     pub fn stats(&self) -> ResolverStats {
