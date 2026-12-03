@@ -2381,24 +2381,27 @@ where
                 .map(|log| log.block),
         );
         // The headers of the position changes sent pending in the range, and of the drafts of
-        // answers still waiting there, show whether their hashes are canonical: the step
-        // confirms the one, and the other is given up when a reorg orphaned it. Their blocks need
-        // not hold a log the sweep reads.
+        // answers still waiting at a final block, show whether their hashes are canonical: the
+        // step confirms the one, and the other is given up when a reorg orphaned it. Their blocks
+        // need not hold a log the sweep reads. A waiting draft holds every step below its block,
+        // and the batches behind it, wherever the range is: below it, or short of it while
+        // catching up.
+        let pending = self
+            .positions_pending
+            .values()
+            .map(|pending| pending.block)
+            .filter(|block| (round.from..=round.to.number).contains(block));
         let drafted = self
             .unsent
             .iter()
             .filter(|batch| batch.made == Made::Answered)
             .flat_map(Unsent::drafts)
-            .map(|draft| draft.change.block);
+            .map(|draft| draft.change.block)
+            .filter(|block| *block <= round.finalized);
         checks.headers.extend(
-            self.positions_pending
-                .values()
-                .map(|pending| pending.block)
+            pending
                 .chain(drafted)
-                .filter(|block| {
-                    (round.from..=round.to.number).contains(block)
-                        && !round.evidence.canonical.contains_key(block)
-                }),
+                .filter(|block| !round.evidence.canonical.contains_key(block)),
         );
         if checks.headers.is_empty() && checks.retries.is_empty() {
             return self.finish(round, Checked::default()).await;

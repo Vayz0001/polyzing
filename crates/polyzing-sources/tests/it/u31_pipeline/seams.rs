@@ -1832,3 +1832,83 @@ async fn a_draft_sent_pending_while_a_sweep_is_checked_is_confirmed_final_before
         "confirmed final before the step past its block"
     );
 }
+
+#[tokio::test]
+async fn an_answers_draft_at_an_orphaned_hash_below_the_sweep_is_given_up_and_holds_nothing_back() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    rig.until("a first step", 20, |rig| rig.cursor() > 0).await;
+    // Both drafts are at a block the step has passed, such as a balance read's below where a
+    // wallet's coverage starts: no sweep reaches it again. A reorg orphaned the first one's
+    // hash.
+    let c = rig.cursor();
+    let orphaned = draft(wallet(198), 7, 1980, c, unknown_hash(c));
+    let behind = draft(
+        wallet(198),
+        8,
+        1981,
+        c,
+        BlockHash::from_str(&rig.model().hash_of(c)).unwrap(),
+    );
+    let (gone, kept) = (orphaned.change.fact_key(), behind.change.fact_key());
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(orphaned)]));
+    rig.tick().await;
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(behind)]));
+    rig.until("finality goes on", 30, |rig| rig.cursor() > c + 5)
+        .await;
+    rig.until("the draft behind it goes out", 10, |rig| {
+        rig.alerts(&kept) == 1
+    })
+    .await;
+    assert!(rig.book().finals.contains(&kept), "final, below the step");
+    assert_eq!(rig.alerts(&gone), 0);
+    assert_eq!(rig.stats().orphaned_drafts, 1);
+}
+
+#[tokio::test]
+async fn an_answers_draft_at_an_orphaned_hash_past_a_catch_up_round_is_given_up() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    rig.until("a first step", 20, |rig| rig.cursor() > 0).await;
+    rig.kill().await;
+    let c = rig.cursor();
+    // 700 blocks pass while down, so the restarted task catches up in rounds of 300 blocks. The
+    // orphaned draft is first in line, at a final block past the first rounds; the one behind
+    // it is in the first round and holds every step below its block while it waits.
+    rig.down((0..700).map(|_| Vec::new()).collect());
+    let (near, far) = (c + 10, c + 500);
+    assert!(far <= rig.model().finalized());
+    let orphaned = draft(wallet(199), 7, 1990, far, unknown_hash(far));
+    let behind = draft(
+        wallet(199),
+        8,
+        1991,
+        near,
+        BlockHash::from_str(&rig.model().hash_of(near)).unwrap(),
+    );
+    let (gone, kept) = (orphaned.change.fact_key(), behind.change.fact_key());
+    {
+        let mut script = lock(&script);
+        script
+            .polls
+            .push_back(sending(vec![PositionFact::Changed(orphaned)]));
+        script
+            .polls
+            .push_back(sending(vec![PositionFact::Changed(behind)]));
+    }
+    start_live(&mut rig, &script).await;
+    rig.until("finality passes the orphaned draft's block", 30, |rig| {
+        rig.cursor() >= far
+    })
+    .await;
+    assert_eq!(rig.alerts(&kept), 1);
+    assert!(rig.book().finals.contains(&kept), "final");
+    assert_eq!(rig.alerts(&gone), 0);
+    assert_eq!(rig.stats().orphaned_drafts, 1);
+}
