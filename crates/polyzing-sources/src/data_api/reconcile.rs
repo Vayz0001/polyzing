@@ -239,6 +239,8 @@ struct Held {
     taker: bool,
     /// Whether the full feed carried it.
     full: bool,
+    /// When its receipt was last asked, if it was.
+    asked: Option<UtcMillis>,
 }
 
 impl Held {
@@ -260,6 +262,7 @@ impl Held {
             at: group_at(group),
             taker: !group.taker.is_empty(),
             full: !group.full.is_empty(),
+            asked: None,
         }
     }
 
@@ -785,7 +788,7 @@ where
         // Whether the next turn walks even at this cursor: a receipt answered, or a row is held
         // for something other than its receipt.
         let mut walk_again = false;
-        let mut asks: Vec<&RowGroup> = Vec::new();
+        let mut wanting: Vec<&RowGroup> = Vec::new();
         let mut confirmed: Vec<&RowGroup> = Vec::new();
         let mut unfound: Vec<RowGroup> = Vec::new();
         for group in &rows.groups {
@@ -800,13 +803,20 @@ where
                     self.settled(group);
                 }
                 Verdict::Build => unfound.push(group.clone()),
-                Verdict::Ask if asks.len() < RECEIPTS_PER_READ => asks.push(group),
-                Verdict::Ask => holds.extend(self.hold(Why::Receipt(group.clone()), group, now)),
+                Verdict::Ask => wanting.push(group),
                 Verdict::Held => {
                     walk_again = true;
                     holds.extend(self.hold(Why::Found, group, now));
                 }
             }
+        }
+        // A read asks at most RECEIPTS_PER_READ receipts, those not asked or asked longest ago
+        // first, so receipts that keep failing do not take every read's turn from the rest.
+        wanting.sort_by_key(|group| self.held.get(&group.key).and_then(|held| held.asked));
+        let later = wanting.split_off(wanting.len().min(RECEIPTS_PER_READ));
+        let asks = wanting;
+        for group in later {
+            holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
         }
         self.compare_sizes(&confirmed).await;
         let answers = self.receipts(&asks).await;
@@ -825,7 +835,10 @@ where
                     holds.extend(self.hold(Why::Found, group, now));
                 }
                 Some(Verdict::Ask) | None => {
-                    holds.extend(self.hold(Why::Receipt(group.clone()), group, now))
+                    holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
+                    if let Some(held) = self.held.get_mut(&group.key) {
+                        held.asked = Some(now);
+                    }
                 }
             }
         }
@@ -899,6 +912,7 @@ where
         if let Some(before) = self.held.get(&group.key) {
             held.taker |= before.taker;
             held.full |= before.full;
+            held.asked = before.asked;
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
             }

@@ -2139,3 +2139,36 @@ async fn a_row_whose_role_the_taker_mark_has_passed_is_settled_and_counted_not_h
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn more_held_rows_than_one_read_asks_take_turns_so_an_answerable_tail_is_asked() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let n = h.block(Vec::new(), true).await;
+    // Twice a read's receipts at one time fail for good; one more, not on chain, answers.
+    let failing: Vec<Spec> = (0..40)
+        .map(|i| Spec::fill(7_301 + i, followed, Some(wallet(0x0e)), 7, 1_000_000))
+        .collect();
+    let tail = Spec::fill(7_401, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    for spec in &failing {
+        lock(&h.refused).insert(tx_hash(spec.tx));
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    let row = row_of(&tail, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    let stalled = h.stall().await;
+    h.turns(4).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality stalled");
+    let unasked: Vec<u64> = failing
+        .iter()
+        .chain([&tail])
+        .map(|spec| spec.tx)
+        .filter(|tx| h.receipts_of(*tx) == 0)
+        .collect();
+    assert!(unasked.is_empty(), "never asked: {unasked:?}");
+    assert_eq!(h.lane.alerts(&tail.leg()), 1, "{:?}", h.stats());
+    h.stop().await;
+}
