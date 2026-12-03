@@ -748,7 +748,11 @@ where
                 // No later walk of the taker feed reads back to its time: the role stays
                 // unknown, and holding it would hold reconciled_through until the walk cap.
                 Some(Unbuilt::RoleUnknown) if marks.taker >= group_at(group) => {
-                    warn!("an API-only row's role can no longer be told; it makes no leg");
+                    warn!(
+                        tx = %group.key.tx,
+                        wallet = %group.key.wallet,
+                        "an API-only row's role can no longer be told; it makes no leg"
+                    );
                     self.count(Count::RoleUnknown);
                     self.settled(group);
                 }
