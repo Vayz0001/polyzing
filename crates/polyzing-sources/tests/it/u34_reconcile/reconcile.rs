@@ -1247,6 +1247,57 @@ async fn after_a_malformed_receipt_the_other_roles_chain_leg_in_seen_facts_still
 }
 
 #[tokio::test]
+async fn while_the_cursor_stands_and_every_held_row_waits_on_its_receipt_no_page_is_read() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    *lock(&h.refuse) = true;
+    let fill = Spec::fill(6_001, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    // A walk at the stalled cursor holds the row; its receipt fails.
+    h.rig.model().fail_sweeps = true;
+    h.turns(2).await;
+    let stalled = h.cursor_time();
+    let (pages, reads, receipts) = (h.feeds.pages(), h.stats().reads, h.stats().receipts);
+    h.turns(4).await;
+    assert_eq!(h.cursor_time(), stalled, "finality stalled");
+    assert_eq!(
+        (h.feeds.pages(), h.stats().reads),
+        (pages, reads),
+        "no walk: {:?}",
+        h.stats()
+    );
+    assert_eq!(
+        h.stats().receipts,
+        receipts + 4,
+        "its receipt is asked each turn"
+    );
+    // The cursor moves: the walk resumes.
+    h.rig.model().fail_sweeps = false;
+    h.until("finality resumes", 30, |h| h.cursor_time() > stalled)
+        .await;
+    h.turn().await;
+    assert!(h.feeds.pages() > pages, "{:?}", h.stats());
+    // It stalls again, then the receipt answers: the walk resumes at the same cursor.
+    h.rig.model().fail_sweeps = true;
+    h.turns(2).await;
+    let stalled = h.cursor_time();
+    let pages = h.feeds.pages();
+    h.turns(2).await;
+    assert_eq!(h.feeds.pages(), pages, "no walk: {:?}", h.stats());
+    *lock(&h.refuse) = false;
+    h.turns(2).await;
+    assert_eq!(h.cursor_time(), stalled, "finality still stalled");
+    assert!(h.feeds.pages() > pages, "{:?}", h.stats());
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn followed_wallets_and_provisional_legs_in_a_recorded_s1_gap_still_ask_their_receipts() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(interest(
