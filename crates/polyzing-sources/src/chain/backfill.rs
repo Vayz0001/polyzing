@@ -12,14 +12,18 @@
 //! before each sweep, recorded as a gap.
 //!
 //! A held log the sequencer lets lapse, its block [`RETAINED_BLOCKS`] below the head while its
-//! wallet waited ([`Release::Lapsed`]), leaves the wallet's position exact, not
-//! `Unknown(finality_stalled)`: it was never released, so nothing of it reached the ledger, and
-//! finality stayed below its block while it was held. Its key forgotten, the sweep finality waits
-//! for takes it as a late log, once and in block order with the other late logs, as any log below
-//! the floor. Pending state the cap drops is different: those logs were released, so a late copy
-//! could not be told from them, and their wallets are stalled.
+//! wallet waited ([`Release::Lapsed`]), was never released, so nothing of it reached the ledger,
+//! and finality stayed below its block while it was held. Its key forgotten, the sweep finality
+//! waits for takes it as a late log, once and in block order with the other late logs, as any log
+//! below the floor, and the position stays exact. The ledger records each lapsed wallet, token and
+//! block, and clears it when [`LedgerLogs::Late`] hands that pair's log at that block; a finality
+//! step at or past the block that still finds it makes the position `Unknown(finality_stalled)`,
+//! so a sweep that missed the log never leaves a wrong size `Known`. Pending state the cap drops
+//! is different: those logs were released, so a late copy could not be told from them, and their
+//! wallets are stalled.
 //!
 //! [`Release::Lapsed`]: crate::chain::sequencer::Release::Lapsed
+//! [`LedgerLogs::Late`]: crate::chain::pipeline::LedgerLogs::Late
 
 use std::future::Future;
 use std::sync::Arc;
