@@ -405,7 +405,8 @@ impl Harness {
         }
     }
 
-    fn read(&self, request: &LedgerRequest) -> Result<LedgerAnswer, LedgerFailure> {
+    /// The answer the fake chain gives `request`.
+    pub(crate) fn read(&self, request: &LedgerRequest) -> Result<LedgerAnswer, LedgerFailure> {
         match request {
             LedgerRequest::Balances {
                 ledger,

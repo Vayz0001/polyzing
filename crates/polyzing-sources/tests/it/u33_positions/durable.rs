@@ -3,11 +3,11 @@
 //! every step until one reaches its settled block.
 
 use polyzing_core::event::kinds::PositionChangeKind::Reduce;
-use polyzing_core::ids::BlockNumber;
+use polyzing_core::ids::{BlockNumber, ProtocolVersion, TokenId};
 use polyzing_core::money::Side;
 use polyzing_core::seams::{PositionState, UnknownReason};
 
-use polyzing_sources::chain::pipeline::{LedgerAnswer, LedgerRequest, WalletLedger};
+use polyzing_sources::chain::pipeline::{LedgerAnswer, LedgerFailure, LedgerRequest, WalletLedger};
 use polyzing_sources::chain::rpc::BlockTag;
 
 use super::harness::{
@@ -323,4 +323,59 @@ async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_ste
         shares(4)
     );
     assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_seed_position_whose_first_balance_stays_out_is_parked_beside_the_seeded_rows() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    // A V2 token, whose condition is its top 31 bytes: the seed reads it in its own request.
+    let mut bytes = [0x0a_u8; 32];
+    bytes[31] = 1;
+    let v2 = TokenId::from_be_bytes(bytes);
+    bytes[31] = 0;
+    harness.chain.credit(followed, token(1), 900, shares(3));
+    harness.chain.credit(followed, v2, 900, shares(2));
+    *harness.open.lock().unwrap() = vec![
+        OpenRow::ctf(followed, token(1), shares(3)),
+        OpenRow {
+            condition: bytes,
+            ..OpenRow::ctf(followed, v2, shares(2))
+        },
+    ];
+    harness.answering = false;
+    harness
+        .tracker
+        .covered(followed, BlockNumber::new(SEED + 1));
+    harness
+        .until("the seed is asked on both ledgers", |harness| {
+            harness.requests.len() == 2
+        })
+        .await;
+    // The V2 seed read fails, and so does its fallback at the head.
+    for (id, request) in std::mem::take(&mut harness.requests) {
+        let answer = match &request {
+            LedgerRequest::Balances {
+                ledger: ProtocolVersion::PmV2,
+                ..
+            } => Err(LedgerFailure::JobEnded),
+            _ => harness.read(&request),
+        };
+        let out = harness.tracker.answered(id, answer);
+        harness.take(out);
+    }
+    harness.finalize(SEED + 2);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
+    assert_eq!(
+        harness.stored(followed, v2),
+        Some((0, unknown(UnknownReason::BaselineFailed)))
+    );
+    // Killed here: the restart resumes from token 1's row, and reads token 2 again only
+    // because a row stands for it.
+    harness.restart();
+    harness.chain.head = SEED + 3;
+    harness.answering = true;
+    harness.follow(followed).await;
+    harness.finalize(SEED + 3);
+    assert_eq!(harness.stored(followed, v2), Some((shares(2), KNOWN)));
 }
