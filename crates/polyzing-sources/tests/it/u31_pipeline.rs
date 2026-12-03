@@ -49,7 +49,7 @@ use polyzing_sources::chain::finality::leg_key;
 use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainStats, ChainTask, WalletLedger};
 use polyzing_sources::chain::provider::{Provider, ProviderConfig, ProviderRole};
 use polyzing_sources::chain::sequencer::{LogKey, Release};
-use polyzing_sources::chain::{ChainResolution, ProviderName};
+use polyzing_sources::chain::{ChainHealth, ChainResolution, ProviderName};
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::chain::{ChainStore, Fill, Gap, GapReason};
@@ -642,10 +642,16 @@ pub(crate) struct Engine {
     book: Arc<Mutex<Book>>,
     /// Finality steps it takes before it stops, if limited.
     steps_left: Mutex<Option<u32>>,
+    /// Whether it takes items: while not, each waits, as on a full facts lane.
+    open: watch::Receiver<bool>,
 }
 
 impl Engine {
     async fn take(&self, item: FactsItem) -> Result<(), EngineStopped> {
+        // The rig keeps the gate's sender for as long as any run lives.
+        if self.open.clone().wait_for(|open| *open).await.is_err() {
+            return Err(EngineStopped);
+        }
         let now = self.clock.now();
         match &item {
             FactsItem::Fact(envelope) => self.fact(envelope, now).await,
@@ -1091,6 +1097,8 @@ pub(crate) struct Rig {
     pub(crate) book: Arc<Mutex<Book>>,
     faults: Arc<Mutex<Faults>>,
     interest: watch::Sender<Arc<SourceInterest>>,
+    /// Whether the engine takes facts: see [`Rig::hold_facts`].
+    facts_open: watch::Sender<bool>,
     run: Option<Run>,
     /// Where the next start sends final resolutions, if anywhere.
     pub(crate) resolutions: Option<broadcast::Sender<ChainResolution>>,
@@ -1222,6 +1230,7 @@ impl Rig {
             book: Arc::new(Mutex::new(Book::default())),
             faults: Arc::new(Mutex::new(Faults::default())),
             interest: watch::Sender::new(Arc::new(interest)),
+            facts_open: watch::Sender::new(true),
             run: None,
             resolutions: None,
             sent: 0,
@@ -1313,6 +1322,7 @@ impl Rig {
             clock: self.clock.clone(),
             book: Arc::clone(&self.book),
             steps_left: Mutex::new(steps),
+            open: self.facts_open.subscribe(),
         });
         let (stop, signal) = stop_signal();
         let task = pipeline::spawn(
@@ -1460,6 +1470,17 @@ impl Rig {
 
     pub(crate) fn stats(&self) -> ChainStats {
         self.run.as_ref().unwrap().task.stats.borrow().clone()
+    }
+
+    /// The health the chain task publishes.
+    pub(crate) fn health(&self) -> ChainHealth {
+        self.run.as_ref().unwrap().task.health.borrow().clone()
+    }
+
+    /// Holds every item the engine is sent until released, as an engine behind on its facts
+    /// lane does: the chain task waits on its send meanwhile.
+    pub(crate) fn hold_facts(&self, held: bool) {
+        self.facts_open.send_replace(!held);
     }
 
     pub(crate) fn set_interest(&self, interest: SourceInterest) {
@@ -3370,6 +3391,7 @@ async fn an_https_head_is_taken_only_more_than_400_blocks_past_the_sockets() {
     );
 }
 
+mod health;
 mod seams;
 
 /// The finality states, by name.

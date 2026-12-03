@@ -81,7 +81,7 @@ use crate::chain::subscriptions::{
     Carried, ChainParts, Filters, REFUSED_RETRY, SilenceWatch, UnseenWatch, WalletChunks,
     fetch_subscription, wanted,
 };
-use crate::chain::{ChainHealth, ChainResolution, ProviderName, RawLog};
+use crate::chain::{ChainHealth, ChainResolution, ProviderHealth, ProviderName, RawLog};
 use crate::data_api::MarketResolver;
 
 /// How often the task checks its watchdogs, retries and the sweep schedule.
@@ -923,7 +923,13 @@ struct Chain<S> {
     times: BlockTimes,
     cursor: Option<ChainBlock>,
     head: Option<ChainBlock>,
-    head_received_at: Option<UtcMillis>,
+    /// The newest head a socket brought, with when it arrived: the head the health shows, since
+    /// staleness is measured on the sockets' receipt time. A head a sweep read over HTTPS is not
+    /// one, though it may be `head`.
+    socket_head: Option<(ChainBlock, UtcMillis)>,
+    /// The newest head a sweep read over HTTPS: finality lag counts from it too, since the
+    /// sockets' head may be stale.
+    swept_head: Option<BlockNumber>,
     finalized: Option<BlockNumber>,
     last_trade_log_at: Option<UtcMillis>,
     sweep: SweepPhase,
@@ -1021,7 +1027,8 @@ where
             times: BlockTimes::new(),
             cursor: None,
             head: None,
-            head_received_at: None,
+            socket_head: None,
+            swept_head: None,
             finalized: None,
             last_trade_log_at: None,
             sweep: SweepPhase::Idle { next_at: now },
@@ -1552,24 +1559,25 @@ where
         head: ChainBlock,
         received_at: UtcMillis,
     ) -> Result<(), ChainError> {
+        if self
+            .socket_head
+            .is_none_or(|(known, _)| head.number > known.number)
+        {
+            self.socket_head = Some((head, received_at));
+        }
         self.sequencer.on_head(provider, head.number);
-        self.take_head(head, received_at).await
+        self.take_head(head).await
     }
 
     /// Where the chain is: a socket's head, or one a sweep read far past the sockets' stale one
     /// (see [`Self::swept`]).
-    async fn take_head(
-        &mut self,
-        head: ChainBlock,
-        received_at: UtcMillis,
-    ) -> Result<(), ChainError> {
+    async fn take_head(&mut self, head: ChainBlock) -> Result<(), ChainError> {
         self.times.record(head);
         if self.head.is_none_or(|known| head.number > known.number) {
             for from in self.live_from.values_mut() {
                 from.get_or_insert(next(head.number));
             }
             self.head = Some(head);
-            self.head_received_at = Some(received_at);
             self.silence.head();
         }
         self.release().await?;
@@ -2354,8 +2362,14 @@ where
         providers
     }
 
+    /// Blocks between the newest head known and the cursor (or the block before the earliest
+    /// coverage, before there is one). The newest of the sockets' head, the head a sweep read
+    /// over HTTPS and `finalized`: sockets stale since an outage would hide a cursor far behind.
     fn lag(&self) -> Option<u64> {
-        let head = self.status_head()?;
+        let head = self
+            .status_head()
+            .max(self.swept_head)
+            .max(self.finalized)?;
         let base = match self.cursor {
             Some(cursor) => cursor.number,
             None => previous(
@@ -2396,6 +2410,7 @@ where
                 return Ok(());
             }
         };
+        self.swept_head = self.swept_head.max(swept.head.map(|head| head.number));
         if let Some(head) = swept.head
             && self
                 .status_head()
@@ -2408,7 +2423,7 @@ where
             // raises the late floor, as a socket's head would. A nearer one is left to the
             // sockets.
             self.sequencer.raise_floor(head.number);
-            self.take_head(head, now).await?;
+            self.take_head(head).await?;
         }
         if let (Some(head), Some(missed)) = (swept.head, self.trades_missed)
             && !self.judge_trades(head.number, missed).await
@@ -3963,7 +3978,7 @@ where
             None => {
                 self.health
                     .send_modify(|health| health.engine_backpressure = true);
-                let sent = sending.await;
+                let sent = self.wait_sent(sending).await;
                 self.health
                     .send_modify(|health| health.engine_backpressure = false);
                 sent
@@ -4004,16 +4019,46 @@ where
         });
     }
 
-    fn publish(&self) {
+    /// Waits for `sending`, publishing the heads and providers again on every change of the
+    /// feed's status meanwhile: the providers go on delivering heads while the engine is behind,
+    /// and a wait on the engine is no stale chain (A §3.9). It takes `&mut self` only to stay
+    /// `Send`: the chain is not `Sync`.
+    async fn wait_sent<F: Future + Unpin>(&mut self, mut sending: F) -> F::Output {
+        let Some(mut status) = self.status.clone() else {
+            return sending.await;
+        };
+        loop {
+            tokio::select! {
+                biased;
+                sent = &mut sending => return sent,
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        // The feed is gone: no head comes until the send ends.
+                        return sending.await;
+                    }
+                    self.publish_heads();
+                }
+            }
+        }
+    }
+
+    /// The newest head a socket brought, when it arrived, and every provider's health, from the
+    /// feed's status. A head a sweep read over HTTPS is left out: published as just received, it
+    /// would hide sockets gone stale.
+    fn heads(&self) -> (Option<ChainBlock>, Option<UtcMillis>, Vec<ProviderHealth>) {
         let status = self.status.as_ref().map(|status| status.borrow().clone());
         let (head, head_received_at) = match status
             .as_ref()
             .and_then(|status| status.head.zip(status.head_received_at))
         {
-            Some((head, at)) if self.head.is_none_or(|known| head.number >= known.number) => {
+            Some((head, at))
+                if self
+                    .socket_head
+                    .is_none_or(|(known, _)| head.number >= known.number) =>
+            {
                 (Some(head), Some(at))
             }
-            _ => (self.head, self.head_received_at),
+            _ => self.socket_head.unzip(),
         };
         let providers = status
             .map(|status| {
@@ -4024,6 +4069,25 @@ where
                     .collect()
             })
             .unwrap_or_default();
+        (head, head_received_at, providers)
+    }
+
+    /// Publishes the heads and providers alone, as [`Self::heads`] reads them.
+    fn publish_heads(&self) {
+        let (head, head_received_at, providers) = self.heads();
+        self.health.send_if_modified(|health| {
+            let changed = health.head != head
+                || health.head_received_at != head_received_at
+                || health.providers != providers;
+            health.head = head;
+            health.head_received_at = head_received_at;
+            health.providers = providers;
+            changed
+        });
+    }
+
+    fn publish(&self) {
+        let (head, head_received_at, providers) = self.heads();
         self.health.send_if_modified(|health| {
             let next = ChainHealth {
                 head,
