@@ -67,6 +67,12 @@ struct Script {
     recorded: Vec<(Vec<FactKey>, BlockNumber)>,
     /// Whether `recorded` retracts the keys it gets.
     retract_recorded: bool,
+    /// Whether `recorded` releases the hold when it is what capped the bound.
+    release_on_recorded: bool,
+    /// Whether `recorded` holds from the lowest block of the keys it gets.
+    hold_recorded: bool,
+    /// Keys `recorded` got only after a step had passed their block.
+    judged_late: Vec<FactKey>,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -183,6 +189,25 @@ impl WalletLedger for Scripted {
 
     fn recorded(&mut self, recorded: &[RecordedPosition], through: BlockNumber) -> LedgerOutput {
         let mut script = lock(&self.script);
+        let passed = script.steps.iter().map(|step| step.through).max();
+        let late: Vec<FactKey> = recorded
+            .iter()
+            .filter(|position| passed.is_some_and(|passed| passed >= position.block))
+            .map(|position| position.key.clone())
+            .collect();
+        script.judged_late.extend(late);
+        if script.release_on_recorded
+            && script
+                .held_from
+                .is_some_and(|held| held.get() == through.get() + 1)
+        {
+            script.held_from = None;
+        }
+        if script.hold_recorded
+            && let Some(lowest) = recorded.iter().map(|position| position.block).min()
+        {
+            script.held_from = Some(lowest);
+        }
         script.recorded.push((
             recorded
                 .iter()
@@ -425,7 +450,9 @@ fn lagging(rig: &Rig, fake: &FakeRpc, on_hot: bool, through: u64) {
         };
         RpcReply::Result(model.block_json_on(n, on_hot))
     });
-    fake.on("eth_getTransactionReceipt", |_| RpcReply::Result(Value::Null));
+    fake.on("eth_getTransactionReceipt", |_| {
+        RpcReply::Result(Value::Null)
+    });
 }
 
 /// Both fakes answer receipts from the model, each followed by a copy of its first log whose
@@ -956,15 +983,13 @@ async fn an_answers_facts_go_out_before_the_step_past_their_block_and_survive_th
     let key = made.change.fact_key();
     {
         let mut script = lock(&script);
-        script
-            .polls
-            .push_back(asking(
-                1,
-                LedgerRequest::Receipt {
-                    tx: tx(1650),
-                    block: BlockNumber::new(b),
-                },
-            ));
+        script.polls.push_back(asking(
+            1,
+            LedgerRequest::Receipt {
+                tx: tx(1650),
+                block: BlockNumber::new(b),
+            },
+        ));
         script
             .on_answer
             .push_back(sending(vec![PositionFact::Changed(made)]));
@@ -1118,6 +1143,73 @@ async fn a_retraction_of_a_recorded_position_goes_out_before_the_step() {
         .find(|step| step.through.get() >= b)
         .unwrap();
     assert!(step.retracted.contains(&gone), "retracted before the step");
+}
+
+#[tokio::test]
+async fn a_hold_released_in_recorded_never_lets_the_step_pass_a_key_above_its_bound() {
+    let followed = wallet(184);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    rig.kill().await;
+    // 20 blocks pass while down, so the first sweep after the restart reaches past the held
+    // block: `recorded` gets the bound right below it, the key is at it, and the ledger
+    // releases its hold there.
+    let held = rig.model().head + 6;
+    rig.down((0..20).map(|_| Vec::new()).collect());
+    let key = position_key(followed, 7, 1840);
+    record_position(&rig, &key, held, false).await;
+    {
+        let mut script = lock(&script);
+        script.held_from = Some(BlockNumber::new(held));
+        script.release_on_recorded = true;
+    }
+    start_live(&mut rig, &script).await;
+    rig.until("finality passes the key's block", 30, |rig| {
+        rig.cursor() >= held
+    })
+    .await;
+    let script = lock(&script);
+    assert!(
+        script
+            .recorded
+            .iter()
+            .any(|(keys, bound)| keys.contains(&key) && bound.get() >= held),
+        "the key is judged: {:?}",
+        script.recorded
+    );
+    assert!(
+        script.judged_late.is_empty(),
+        "judged only after the step passed it: {:?}",
+        script.judged_late
+    );
+}
+
+#[tokio::test]
+async fn a_hold_taken_in_recorded_stops_the_same_step() {
+    let followed = wallet(185);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let script = Shared::default();
+    lock(&script).hold_recorded = true;
+    start_live(&mut rig, &script).await;
+    let b = rig.model().head + 1;
+    let key = position_key(followed, 7, 1850);
+    record_position(&rig, &key, b, false).await;
+    assert_eq!(rig.block(Vec::new()).await, b);
+    rig.until("recorded() gets the key", 30, |_| {
+        lock(&script)
+            .recorded
+            .iter()
+            .any(|(keys, _)| keys.contains(&key))
+    })
+    .await;
+    for _ in 0..10 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < b, "the hold stopped the step");
+    let script = lock(&script);
+    let steps: Vec<u64> = script.steps.iter().map(|step| step.through.get()).collect();
+    assert!(steps.iter().all(|through| *through < b), "{steps:?}");
 }
 
 #[tokio::test]

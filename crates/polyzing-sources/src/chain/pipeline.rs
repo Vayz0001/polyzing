@@ -2882,18 +2882,22 @@ where
         self.store_fills().await;
         // Every log at or below the bound has reached the ledger: it judges the recorded changes
         // there before the step, which a retraction it makes goes out before and a hold it takes
-        // stops.
-        if let Some(bound) = self.through(round, canonical) {
-            let recorded: Vec<RecordedPosition> = round
-                .positions
-                .iter()
-                .filter(|position| position.block <= bound)
-                .cloned()
-                .collect();
-            let out = self.ledger.recorded(&recorded, bound);
-            self.take_ledger(out, Made::Answered).await?;
-        }
-        let through = self.through(round, canonical);
+        // stops. The step goes no further than the bound, also when the ledger released a hold:
+        // a key above the bound comes in a later round, before the step passes it.
+        let Some(bound) = self.through(round, canonical) else {
+            return Ok(());
+        };
+        let recorded: Vec<RecordedPosition> = round
+            .positions
+            .iter()
+            .filter(|position| position.block <= bound)
+            .cloned()
+            .collect();
+        let out = self.ledger.recorded(&recorded, bound);
+        self.take_ledger(out, Made::Answered).await?;
+        let through = self
+            .through(round, canonical)
+            .map(|through| through.min(bound));
         let through_block = through.and_then(|through| {
             if through == round.to.number {
                 Some(round.to)
