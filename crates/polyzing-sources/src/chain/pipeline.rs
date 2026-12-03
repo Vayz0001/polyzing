@@ -36,8 +36,12 @@ use polyzing_core::clock::{Clock, Sleep, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
-use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
-use polyzing_core::ids::{BlockHash, BlockNumber, EventId, ProtocolVersion, TokenId, Wallet};
+use polyzing_core::event::kinds::{
+    EventKind, MarketLink, PositionChange, RetractReason, Role, TradeLeg,
+};
+use polyzing_core::ids::{
+    BlockHash, BlockNumber, EventId, ProtocolVersion, TokenId, TxHash, Wallet,
+};
 use polyzing_core::money::{Price, Shares, Usdc};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::seams::{
@@ -68,7 +72,7 @@ use crate::chain::finality::{
 };
 use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
-use crate::chain::rpc::{BlockTag, LogFilter, RpcError};
+use crate::chain::rpc::{BlockTag, LogFilter, RpcError, TxOutcome};
 use crate::chain::sequencer::{
     Arrival, Fetched, LogKey, LogState, RETAINED_BLOCKS, Refetch, Release, SequencedLog, Sequencer,
     Stream, Subscription,
@@ -112,6 +116,154 @@ const TRADES: Subscription = Subscription {
     chunk: 0,
 };
 
+/// Logs for the [`WalletLedger`], in the order it must take them.
+#[derive(Clone, Copy, Debug)]
+pub enum LedgerLogs<'a> {
+    /// What the sequencer released, in order.
+    Released(&'a [Release]),
+    /// Final logs the sequencer had already forgotten, each once and in block order.
+    Late {
+        /// The provider that served them.
+        provider: &'a ProviderName,
+        /// The logs.
+        logs: &'a [DecodedLog],
+    },
+}
+
+/// A position change the ledger made, for the chain task to complete and send like a leg: its
+/// `occurred_at` is the header time of its block read by `block_hash`, an `Unknown` market is
+/// looked up with the batch's legs, and its revision goes on from the one the engine recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PositionDraft {
+    /// The change; its market is `Unknown` unless the ledger knows it, such as a combo's.
+    pub change: PositionChange,
+    /// The hash of the change's block.
+    pub block_hash: BlockHash,
+    /// The change's revision, counted from 0 per key in this run.
+    pub revision: u16,
+    /// The provider that served the logs that made it.
+    pub provider: ProviderName,
+    /// Whether those logs were missed live.
+    pub delayed: bool,
+}
+
+/// A position fact the ledger hands the chain task to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PositionFact {
+    /// A change to complete and send.
+    Changed(PositionDraft),
+    /// A change sent before that positive evidence took back.
+    Retracted {
+        /// The change's key.
+        key: FactKey,
+        /// The change's block.
+        block: BlockNumber,
+        /// The provider that showed the evidence.
+        provider: ProviderName,
+    },
+    /// An envelope a v1 ledger made whole: sent as it is.
+    Ready(Envelope),
+}
+
+/// The ledger's name for one of its requests, unique among those it has out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LedgerRequestId(pub u64);
+
+/// A read the ledger needs from the chain. The chain task runs it as a job and hands the answer
+/// to [`WalletLedger::answered`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LedgerRequest {
+    /// The ERC-1155 balances of `holdings` on the ledger contract of `ledger` at `at`. A
+    /// `Latest` or `Finalized` tag is resolved to a number on the provider that answers.
+    Balances {
+        /// The generation whose ledger contract holds the tokens.
+        ledger: ProtocolVersion,
+        /// The wallets and tokens, in the order of the answer's balances.
+        holdings: Vec<(Wallet, TokenId)>,
+        /// The block to read at.
+        at: BlockTag,
+    },
+    /// The receipt of `tx`, asked of the standby first.
+    Receipt {
+        /// The transaction.
+        tx: TxHash,
+    },
+}
+
+/// What a [`LedgerRequest`] read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LedgerAnswer {
+    /// The balances, as big-endian uint256 words in the holdings' order.
+    Balances {
+        /// The provider that answered.
+        provider: ProviderName,
+        /// The block they were read at.
+        at: BlockNumber,
+        /// The balances.
+        balances: Vec<[u8; 32]>,
+    },
+    /// The receipt; `None` when the provider does not know the transaction.
+    Receipt {
+        /// The provider that answered.
+        provider: ProviderName,
+        /// The receipt.
+        receipt: Option<DecodedReceipt>,
+    },
+}
+
+/// A transaction receipt with the logs the decoder reads; it leaves out the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedReceipt {
+    /// The transaction.
+    pub tx: TxHash,
+    /// Its block.
+    pub block: BlockNumber,
+    /// Its block's hash.
+    pub block_hash: BlockHash,
+    /// Whether it succeeded.
+    pub outcome: TxOutcome,
+    /// Its decoded logs, in log index order.
+    pub logs: Vec<DecodedLog>,
+}
+
+/// Why a [`LedgerRequest`] has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum LedgerFailure {
+    /// Every provider failed.
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    /// The registry has no ledger contract of this generation.
+    #[error("no ledger contract of {0:?} is registered")]
+    NoLedgerContract(ProtocolVersion),
+    /// The request's job ended without a result.
+    #[error("the request's job ended without a result")]
+    JobEnded,
+}
+
+/// What a ledger call hands back: facts to send and requests to run.
+#[derive(Debug, Default)]
+pub struct LedgerOutput {
+    /// The facts, sent in this order.
+    pub facts: Vec<PositionFact>,
+    /// The requests, each answered once through [`WalletLedger::answered`].
+    pub requests: Vec<(LedgerRequestId, LedgerRequest)>,
+}
+
+/// A position change the engine recorded, in a range a finality sweep read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedPosition {
+    /// Its key.
+    pub key: FactKey,
+    /// The wallet.
+    pub wallet: Wallet,
+    /// The token.
+    pub token: TokenId,
+    /// The transaction.
+    pub tx: TxHash,
+    /// The block it was recorded at.
+    pub block: BlockNumber,
+}
+
 /// The positions of followed wallets, kept by the tracker (U33) inside the chain task: it sees
 /// every S2/S3 log in release order and answers with the position facts to send and, at each
 /// finality step, the rows to commit with it.
@@ -129,11 +281,15 @@ pub trait WalletLedger: Send {
     fn dropped(&mut self, wallet: Wallet);
 
     /// What the sequencer released, in order; returns the position facts it makes.
-    fn released(&mut self, released: &[Release]) -> Vec<Envelope>;
+    fn released(&mut self, _released: &[Release]) -> Vec<Envelope> {
+        Vec::new()
+    }
 
     /// Final logs the sequencer had already forgotten (finality ran more than 400 blocks behind,
     /// or the process was down), each once and in block order; returns the position facts.
-    fn late(&mut self, logs: &[DecodedLog]) -> Vec<Envelope>;
+    fn late(&mut self, _logs: &[DecodedLog]) -> Vec<Envelope> {
+        Vec::new()
+    }
 
     /// A live S2/S3 log the sequencer could not place ([`Arrival::Late`]): below the keys it
     /// retains, so it cannot be told from a replay, or an S3 log of a block whose refetch was
@@ -148,6 +304,47 @@ pub trait WalletLedger: Send {
 
     /// Finality reached `through`: the position rows to commit with the step.
     fn finalize(&mut self, through: BlockNumber) -> Vec<FinalizedPosition>;
+
+    /// The logs to take, released or late; returns the facts they make and the reads they need.
+    /// A v1 ledger's [`WalletLedger::released`] and [`WalletLedger::late`] envelopes go out as
+    /// they are.
+    fn apply(&mut self, logs: LedgerLogs<'_>) -> LedgerOutput {
+        let envelopes = match logs {
+            LedgerLogs::Released(released) => self.released(released),
+            LedgerLogs::Late { logs, .. } => self.late(logs),
+        };
+        LedgerOutput {
+            facts: envelopes.into_iter().map(PositionFact::Ready).collect(),
+            requests: Vec::new(),
+        }
+    }
+
+    /// The answer to request `id`: exactly one per request, unless the wallets it was for were
+    /// dropped first.
+    fn answered(
+        &mut self,
+        _id: LedgerRequestId,
+        _answer: Result<LedgerAnswer, LedgerFailure>,
+    ) -> LedgerOutput {
+        LedgerOutput::default()
+    }
+
+    /// The position changes the engine recorded at or below `through`, in a sweep's range, before
+    /// the step there is computed: every log at or below `through` has reached the ledger. A key
+    /// the step does not pass comes again with the next sweep.
+    fn recorded(&mut self, _recorded: &[RecordedPosition], _through: BlockNumber) -> LedgerOutput {
+        LedgerOutput::default()
+    }
+
+    /// Called once a tick, for what the ledger makes of its own reads.
+    fn poll(&mut self, _now: UtcMillis) -> LedgerOutput {
+        LedgerOutput::default()
+    }
+
+    /// The lowest block the ledger cannot finalize yet: no finality step reaches it.
+    fn held_from(&self) -> Option<BlockNumber> {
+        None
+    }
 }
 
 /// A ledger that tracks nothing, while no positions are wanted.
