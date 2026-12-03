@@ -1072,7 +1072,7 @@ impl<S: ListStore + 'static> WalletStatusView for TrackedWallets<S> {
                     positions: Vec::new(),
                     last_audit: None,
                 },
-                |status| WalletStatus::clone(&status),
+                |tracked| tracked.status.clone(),
             ))
         })
     }

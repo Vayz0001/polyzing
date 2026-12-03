@@ -43,7 +43,10 @@ use polyzing_sources::health::{
     FINALITY_LAG_BLOCKS, HealthDeps, Monitor, Reading, ReconcileWatch, STALLED_WALLETS,
     SWEEP_FOUND_UNSEEN_TOTAL, TRADES_MOVED_OFF, TRADES_SILENT_SECONDS, TrackedWallets, needed,
 };
-use polyzing_sources::positions::tracker::{PositionTracker, RETRY_AFTER, WalletBoard};
+use polyzing_sources::positions::audit::AUDIT_EVERY;
+use polyzing_sources::positions::tracker::{
+    AuditOutcome, LastAudit, PositionTracker, RETRY_AFTER, WalletBoard,
+};
 use polyzing_store::error::StoreResult;
 use polyzing_store::positions::PositionStore;
 use polyzing_store::rules::ListStore;
@@ -1443,12 +1446,20 @@ impl Tracked {
     async fn until(
         &mut self,
         what: &str,
-        check: impl Fn(&BTreeMap<Wallet, Arc<WalletStatus>>) -> bool,
+        check: impl Fn(&BTreeMap<Wallet, &WalletStatus>) -> bool,
     ) -> TestResult {
         let polled = timeout(PATIENCE, async {
             loop {
                 self.poll();
-                if check(&self.board.borrow()) {
+                let holds = {
+                    let board = self.board.borrow();
+                    let statuses = board
+                        .iter()
+                        .map(|(wallet, tracked)| (*wallet, &tracked.status))
+                        .collect();
+                    check(&statuses)
+                };
+                if holds {
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -1778,6 +1789,83 @@ async fn a_wallet_outside_the_tenant_s_lists_is_not_followed_and_two_tenants_see
 }
 
 #[tokio::test]
+async fn the_board_shows_when_and_how_each_wallet_s_last_audit_ended() {
+    let api = FakeDataApi::spawn().await.unwrap();
+    // WHALE's OPEN read is whole, OTHER's has a row that does not parse, SOMEONE's fails.
+    let (whole, partial) = (WHALE.to_string(), OTHER.to_string());
+    api.on("/v2/positions", move |request| {
+        let user = request
+            .query
+            .iter()
+            .find_map(|(key, value)| (key == "user").then_some(value));
+        let (status, body): (u16, &[u8]) = match user {
+            Some(user) if *user == whole => {
+                (200, br#"{"data":[],"pagination":{"has_more":false}}"#)
+            }
+            Some(user) if *user == partial => {
+                (200, br#"{"data":[{}],"pagination":{"has_more":false}}"#)
+            }
+            _ => (404, b""),
+        };
+        Reply::Body {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        }
+    });
+    let wallets = [WHALE, OTHER, SOMEONE];
+    let rows = wallets
+        .iter()
+        .map(|wallet| stored(*wallet, position_token(1), micros(1), PositionState::Known))
+        .collect::<TestResult<Vec<_>>>()
+        .unwrap();
+    let mut tracked = Tracked::start(rows, &api.origin()).await.unwrap();
+    let tenant = tracked.store.ensure_default_tenant(START).await.unwrap();
+    tracked.list(tenant, &wallets).await.unwrap();
+    for wallet in wallets {
+        tracked.follow(wallet).await.unwrap();
+    }
+    let audits = |tracked: &Tracked| {
+        wallets.map(|wallet| {
+            tracked
+                .board
+                .borrow()
+                .get(&wallet)
+                .and_then(|entry| entry.last_audit)
+        })
+    };
+    assert_eq!(audits(&tracked), [None; 3]);
+    // An hour on, with the chain cursor known, every wallet is audited.
+    let cursor = block(SEED + 1, tracked.now);
+    tracked
+        .health
+        .send_modify(|health| health.cursor = Some(cursor));
+    tracked.now = tracked.now.saturating_add(AUDIT_EVERY);
+    let at = tracked.now;
+    tracked
+        .until("every audit ended", |board| {
+            wallets.iter().all(|wallet| {
+                board
+                    .get(wallet)
+                    .is_some_and(|status| status.last_audit.is_some())
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        audits(&tracked),
+        [
+            AuditOutcome::Complete,
+            AuditOutcome::Incomplete,
+            AuditOutcome::Failed
+        ]
+        .map(|outcome| Some(LastAudit { at, outcome }))
+    );
+    let status = tracked.view.wallet_status(tenant, OTHER).await.unwrap();
+    assert_eq!(status.last_audit, Some(at));
+}
+
+#[tokio::test]
 async fn the_wallet_view_follows_each_seeding_stage() {
     let api = FakeDataApi::spawn().await.unwrap();
     // OTHER's OPEN read never answers; SOMEONE's fails at once.
@@ -1833,7 +1921,7 @@ async fn the_wallet_view_follows_each_seeding_stage() {
             .board
             .borrow()
             .get(&OTHER)
-            .map(|status| status.seeding),
+            .map(|tracked| tracked.status.seeding),
         Some(Seeding::Running { since: first })
     );
     // The third failure gives the OPEN read up: only tokens that move are seeded.

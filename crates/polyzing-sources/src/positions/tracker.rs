@@ -67,9 +67,10 @@
 //! by the pruner's last-reference rule through `PositionStore::forget_wallets` (A §10.4).
 //!
 //! **The wallet board.** Each [`WalletLedger::poll`] ends by publishing every followed wallet as
-//! the wallet page shows it ([`WalletBoard`]): its seeding stage, coverage, last audit and
-//! positions with the changes not final yet, `Unknown(chain_down)` while the chain is down. It
-//! only reads the tracker's state, so the tracker works the same with or without a reader.
+//! the wallet page shows it ([`WalletBoard`]): its seeding stage, coverage, when and how its last
+//! audit ended, and positions with the changes not final yet, `Unknown(chain_down)` while the
+//! chain is down. Beyond noting each audit's outcome it only reads the tracker's state, so the
+//! tracker works the same with or without a reader.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -176,16 +177,56 @@ impl HealthLink {
 /// The followed wallets as the wallet page shows them (A §5, §9), published at the end of each
 /// [`WalletLedger::poll`]: see the module doc. Each wallet is its own `Arc`, so a reader clones
 /// one pointer under the borrow and holds no publication up while it copies the positions.
-pub type WalletBoard = watch::Receiver<Arc<BTreeMap<Wallet, Arc<WalletStatus>>>>;
+pub type WalletBoard = watch::Receiver<Arc<BTreeMap<Wallet, Arc<BoardWallet>>>>;
+
+/// One followed wallet on the [`WalletBoard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardWallet {
+    /// The wallet as the wallet page shows it; its `last_audit` is `last_audit`'s time.
+    pub status: WalletStatus,
+    /// How its last audit against `/v2/positions` ended, since its coverage started.
+    pub last_audit: Option<LastAudit>,
+}
+
+/// When and how an audit against `/v2/positions` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LastAudit {
+    /// When its read came back.
+    pub at: UtcMillis,
+    /// How it ended.
+    pub outcome: AuditOutcome,
+}
+
+/// How an audit's read ended (`positions_audits_total{outcome}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuditOutcome {
+    /// It read every OPEN page and parsed every row.
+    Complete,
+    /// It read some pages or rows, and is compared on those; the next audit comes after twice the
+    /// interval.
+    Incomplete,
+    /// Its read failed, so nothing was compared.
+    Failed,
+}
+
+impl AuditOutcome {
+    /// Its `outcome` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+        }
+    }
+}
 
 /// What the board last showed of one coverage of a wallet: a seeding stage keeps the time it was
-/// first seen, and an audit that stops running has finished.
+/// first seen.
 #[derive(Clone, Copy, Debug)]
 struct Shown {
     generation: u64,
     seeding: Seeding,
-    auditing: bool,
-    last_audit: Option<UtcMillis>,
 }
 
 /// The followed wallets' positions (A §5), kept inside the chain task: see the module doc.
@@ -233,7 +274,7 @@ pub struct PositionTracker<S> {
     omitted: u64,
     now: UtcMillis,
     out: LedgerOutput,
-    board: watch::Sender<Arc<BTreeMap<Wallet, Arc<WalletStatus>>>>,
+    board: watch::Sender<Arc<BTreeMap<Wallet, Arc<BoardWallet>>>>,
     shown: BTreeMap<Wallet, Shown>,
 }
 
@@ -296,6 +337,8 @@ struct Audit {
     next_at: Option<UtcMillis>,
     running: Option<Snapshot>,
     misses: BTreeMap<TokenId, u8>,
+    /// How the last one ended, for the board.
+    last: Option<LastAudit>,
 }
 
 /// What an audit compares with: the positions held when it started.
@@ -736,7 +779,7 @@ impl Book {
         self.audit.next_at = Some(now.saturating_add(AUDIT_EVERY));
     }
 
-    /// Its seeding stage and audits at `now`, after `before`, what the board showed of it last.
+    /// Its seeding stage at `now`, after `before`, what the board showed of it last.
     fn shown(&self, before: Option<Shown>, now: UtcMillis) -> Shown {
         let seeding = match self.phase {
             Phase::Loading { .. }
@@ -754,7 +797,6 @@ impl Book {
                 block: self.seed_at(),
             },
         };
-        let auditing = self.audit.running.is_some();
         let before = before.filter(|before| before.generation == self.generation);
         Shown {
             generation: self.generation,
@@ -762,27 +804,24 @@ impl Book {
                 .map(|before| before.seeding)
                 .filter(|seen| discriminant(seen) == discriminant(&seeding))
                 .unwrap_or(seeding),
-            auditing,
-            last_audit: match before {
-                Some(before) if before.auditing && !auditing => Some(now),
-                Some(before) => before.last_audit,
-                None => None,
-            },
         }
     }
 
-    /// The wallet as the wallet page shows it.
-    fn status(&self, wallet: Wallet, shown: &Shown, down: bool) -> WalletStatus {
-        WalletStatus {
-            wallet,
-            seeding: shown.seeding,
-            covered_from: Some(self.from),
-            positions: self
-                .pairs
-                .iter()
-                .filter_map(|(token, pair)| pair.position(*token, down))
-                .collect(),
-            last_audit: shown.last_audit,
+    /// The wallet as the board shows it.
+    fn on_board(&self, wallet: Wallet, shown: &Shown, down: bool) -> BoardWallet {
+        BoardWallet {
+            status: WalletStatus {
+                wallet,
+                seeding: shown.seeding,
+                covered_from: Some(self.from),
+                positions: self
+                    .pairs
+                    .iter()
+                    .filter_map(|(token, pair)| pair.position(*token, down))
+                    .collect(),
+                last_audit: self.audit.last.map(|last| last.at),
+            },
+            last_audit: self.audit.last,
         }
     }
 }
@@ -939,7 +978,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let mut shown = BTreeMap::new();
         for (wallet, book) in &self.wallets {
             let seen = book.shown(self.shown.get(wallet).copied(), now);
-            board.insert(*wallet, Arc::new(book.status(*wallet, &seen, down)));
+            board.insert(*wallet, Arc::new(book.on_board(*wallet, &seen, down)));
             shown.insert(*wallet, seen);
         }
         self.shown = shown;
@@ -2193,11 +2232,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             return;
         };
         let outcome = match &read {
-            Some(read) if read.complete => "complete",
-            Some(_) => "incomplete",
-            None => "failed",
+            Some(read) if read.complete => AuditOutcome::Complete,
+            Some(_) => AuditOutcome::Incomplete,
+            None => AuditOutcome::Failed,
         };
-        metrics::counter!("positions_audits_total", "outcome" => outcome).increment(1);
+        metrics::counter!("positions_audits_total", "outcome" => outcome.as_str()).increment(1);
+        book.audit.last = Some(LastAudit { at: now, outcome });
         let Some(read) = read else {
             book.audit.next_at = Some(now.saturating_add(AUDIT_EVERY));
             return;
