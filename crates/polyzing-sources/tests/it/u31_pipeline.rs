@@ -1529,7 +1529,7 @@ impl Rig {
         // A closed watch means the task ended, such as after its engine stopped.
         assert!(
             settled.is_ok(),
-            "the chain task never settled at {now:?}: {:?}",
+            "the chain task never settled at {now:?}, {sent} logs sent: {:?}",
             self.stats()
         );
     }

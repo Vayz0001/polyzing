@@ -68,7 +68,7 @@ use crate::chain::decode::{ChainEvent, DecodeError, DecodedLog, Decoder};
 use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
 use crate::chain::finality::{
     self, Checked, Checks, Evidence, FinalityState, HeadRead, Lacking, PENDING_CAP_BLOCKS, Pending,
-    SWEEP_EVERY, SweepPlan, Swept, TradesCap, leg_identity, leg_key, leg_parts,
+    SWEEP_EVERY, SweepPlan, Swept, TradesCap, TradesJudged, leg_identity, leg_key, leg_parts,
 };
 use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
@@ -841,6 +841,18 @@ struct Round {
     dropped: Option<BlockNumber>,
     /// The position changes `seen_facts` holds in the range, not retracted.
     positions: Vec<RecordedPosition>,
+    /// Through where what S1 missed is judged once the round delivered it: the sweep fetched it
+    /// within an hour of the head it read, or its cap left it out.
+    trades_through: Option<BlockNumber>,
+}
+
+/// What judging S1's cap left a sweep to do.
+#[derive(Clone, Copy, Debug)]
+enum TradesJudging {
+    /// Go on; what S1 missed is judged through the block given once the round delivered it.
+    Go(Option<BlockNumber>),
+    /// Drop the range: it is swept again.
+    Drop,
 }
 
 #[derive(Debug)]
@@ -956,15 +968,18 @@ struct Chain<S> {
     silence: SilenceWatch,
     unseen: UnseenWatch,
     stalled: BTreeSet<Wallet>,
-    /// What S1 missed live and no sweep judged yet: the next sweep that succeeds with its range
-    /// reaching it caps it at an hour below the head it read, if it missed more. Kept while its
-    /// feed gap is open, which may go on missing logs, such as through an outage the gap absorbs.
+    /// What S1 missed live and no sweep judged yet: each sweep that succeeds caps it at an hour
+    /// below the head it read, if it missed more, and delivers what the cap keeps of it, also
+    /// past the other filters' range. Kept while its feed gap is open, which may go on missing
+    /// logs, such as through an outage the gap absorbs, and until it is judged up to where S1 is
+    /// live again.
     trades_missed: Option<Missed>,
-    /// Through where what S1 missed is judged, by sweeps that succeeded: the head a cap was
-    /// recorded at, or the last block a sweep delivered S1 through within an hour of the head it
-    /// read. Never a head a sweep only read: with finality held, S1 above what was delivered
-    /// would otherwise go out more than an hour late. A later gap from further back, such as one
-    /// a provider opens before its first head after an outage, is not capped again.
+    /// Through where what S1 missed is judged: the last block of it a round delivered, fetched
+    /// within an hour of the head its sweep read, the cap leaving out what was older. Never a
+    /// head a sweep only read, nor one a cap was judged at: S1 above what was delivered would
+    /// otherwise go out more than an hour late once finality is held. A later gap from further
+    /// back, such as one a provider opens before its first head after an outage, is not capped
+    /// again.
     trades_judged: Option<BlockNumber>,
     counters: Counters,
     logs_read: u64,
@@ -2243,47 +2258,54 @@ where
     }
 
     /// Judges S1's cap where a sweep that succeeded judged it (`judged`): at `head`, the head it
-    /// read, once its range, through `to`, reached what S1 missed. A failed sweep judges nothing,
-    /// so what S1 missed meanwhile is still judged once a sweep succeeds, and one whose range is
-    /// short of it leaves it to the sweep that delivers it. Only an S1 that was not read live is
+    /// read, once what S1 missed was final. A failed sweep judges nothing, so what S1 missed
+    /// meanwhile is still judged once a sweep succeeds. Only an S1 that was not read live is
     /// capped (a resume, a feed gap): one read live all along was delivered as it happened,
     /// however far its sweep lags.
-    /// Returns false when the sweep's range is to be dropped: the cap's gap could not be recorded,
-    /// so finality never passes S1 the cap leaves out before its gap is recorded; or S1's coverage
-    /// or what it missed changed while the sweep was out, so S1 was swept from a stale start.
+    /// Drops the sweep's range when the cap's gap could not be recorded, so finality never
+    /// passes S1 the cap leaves out before its gap is recorded, or when S1's coverage or what it
+    /// missed changed while the sweep was out, so S1 was swept from a stale start.
     async fn judge_trades(
         &mut self,
         head: BlockNumber,
-        judged: Option<TradesCap>,
-        to: BlockNumber,
-    ) -> bool {
-        if self.coverage.get(ChainFilter::Trades).is_some() {
-            let Some(cap) = judged else {
-                return true;
-            };
-            if self.trades_cap() != Some(cap) {
-                warn!(
-                    "S1's coverage or what it missed changed while a sweep was out; its range is \
-                     swept again"
-                );
-                return false;
+        judged: Option<TradesJudged>,
+    ) -> TradesJudging {
+        if self.coverage.get(ChainFilter::Trades).is_none() {
+            if !self.gaps.contains_key(&Carried::Trades) {
+                self.trades_missed = None;
             }
-            let (capped, left_out) = cap.at(head);
-            let through = match left_out {
-                Some(left_out) => {
-                    if !self.cap_trades(capped, left_out).await {
-                        return false;
-                    }
-                    head
-                }
-                None => to,
-            };
-            self.trades_judged = self.trades_judged.max(Some(through));
+            return TradesJudging::Go(None);
         }
-        if !self.gaps.contains_key(&Carried::Trades) {
+        let Some(judged) = judged else {
+            return TradesJudging::Go(None);
+        };
+        if self.trades_cap() != Some(judged.cap) {
+            warn!(
+                "S1's coverage or what it missed changed while a sweep was out; its range is \
+                 swept again"
+            );
+            return TradesJudging::Drop;
+        }
+        if let (capped, Some(left_out)) = judged.cap.at(head)
+            && !self.cap_trades(capped, left_out).await
+        {
+            return TradesJudging::Drop;
+        }
+        TradesJudging::Go(Some(judged.through))
+    }
+
+    /// A round delivered what S1 missed through `through`: it is judged up to there. Once S1 is
+    /// live again from no later than the block after, with its feed gap closed, nothing it missed
+    /// is left to judge.
+    fn trades_delivered(&mut self, through: BlockNumber) {
+        self.trades_judged = self.trades_judged.max(Some(through));
+        let live_from = self.live_from.get(&Carried::Trades).copied().flatten();
+        let judged = self.trades_judged.map(next);
+        if !self.gaps.contains_key(&Carried::Trades)
+            && live_from.is_some_and(|from| judged.is_some_and(|judged| from <= judged))
+        {
             self.trades_missed = None;
         }
-        true
     }
 
     /// Caps S1's coverage at `capped`, recording `left_out`, what the cap leaves out, as a gap.
@@ -2453,14 +2475,15 @@ where
             self.sequencer.raise_floor(head.number);
             self.take_head(head).await?;
         }
-        if let Some(head) = swept.head
-            && self.trades_missed.is_some()
-            && !self
-                .judge_trades(head.number, swept.judged, swept.to.number)
-                .await
-        {
-            return Ok(());
-        }
+        let trades_through = match swept.head {
+            Some(head) if self.trades_missed.is_some() => {
+                match self.judge_trades(head.number, swept.judged).await {
+                    TradesJudging::Go(through) => through,
+                    TradesJudging::Drop => return Ok(()),
+                }
+            }
+            _ => None,
+        };
         self.times.record(swept.to);
         self.note_finalized(swept.finalized);
         let cursor = self.cursor.map(|cursor| cursor.number);
@@ -2489,7 +2512,13 @@ where
                 kept.push((carried, log));
             }
         }
-        let evidence = Evidence::of(kept.iter().map(|(_, log)| log));
+        // S1 fetched past the range, through what its cap judged, is delivered now; it is
+        // evidence only for the later round that sweeps its blocks.
+        let evidence = Evidence::of(
+            kept.iter()
+                .map(|(_, log)| log)
+                .filter(|log| log.block <= swept.to.number),
+        );
         let mut resolutions = Vec::new();
         let mut blocks: BTreeMap<(BlockNumber, BlockHash), Vec<(Carried, DecodedLog)>> =
             BTreeMap::new();
@@ -2543,6 +2572,7 @@ where
             reinclude,
             dropped,
             positions,
+            trades_through,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
@@ -2979,7 +3009,13 @@ where
                     .iter()
                     .map(|(number, header)| ((*number, header.hash), header.time))
                     .collect();
-                self.apply_late(late, &round.provider, times).await
+                let applied = self.apply_late(late, &round.provider, times).await;
+                if applied.is_ok()
+                    && let Some(through) = round.trades_through
+                {
+                    self.trades_delivered(through);
+                }
+                applied
             }
             Err(error) => Err(error),
         };

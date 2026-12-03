@@ -373,8 +373,8 @@ pub enum HeadRead {
     Skip,
     /// It does, after `finalized`, with no S1 cap to judge at it: S1 does not run.
     Read,
-    /// It does, after `finalized`, and judges S1's cap at it when the range reaches what S1
-    /// missed: S1 is then swept from where [`TradesCap::at`] puts it.
+    /// It does, after `finalized`, and judges S1's cap at it when what S1 missed is final: S1 is
+    /// then swept from where [`TradesCap::at`] puts it.
     Judge(TradesCap),
 }
 
@@ -399,6 +399,29 @@ impl TradesCap {
         }
         capped_start(self.start, head)
     }
+
+    /// The blocks of what S1 missed that a sweep judging the cap at `head` delivers, up to
+    /// `finalized`: from the first one the cap keeps, at most [`MAX_SWEEP_BLOCKS`]. `None` when
+    /// none of it is final yet.
+    #[must_use]
+    pub fn window(
+        self,
+        head: BlockNumber,
+        finalized: BlockNumber,
+    ) -> Option<(BlockNumber, BlockNumber)> {
+        let first = self.missed.max(self.at(head).0);
+        (first <= finalized).then(|| (first, last_swept(first, finalized)))
+    }
+}
+
+/// S1's cap as a sweep judged it, at the head it read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradesJudged {
+    /// What it was judged on.
+    pub cap: TradesCap,
+    /// The last block of what S1 missed that the sweep fetched, from the first one the cap keeps:
+    /// what S1 missed is judged through it once its round delivered it.
+    pub through: BlockNumber,
 }
 
 /// One range as the first phase fetched it.
@@ -414,10 +437,9 @@ pub struct Swept {
     pub finalized: BlockNumber,
     /// The provider's head, when the plan asked for it.
     pub head: Option<ChainBlock>,
-    /// S1's cap, judged at `head`, when the plan asked for it and the range reached what S1
-    /// missed: S1 was swept from where [`TradesCap::at`] puts it.
-    pub judged: Option<TradesCap>,
-    /// Every filter's logs.
+    /// S1's cap, judged at `head`, when the plan asked for it and what S1 missed is final.
+    pub judged: Option<TradesJudged>,
+    /// Every filter's logs: S1's also past `to`, through what its cap judged.
     pub logs: Vec<(Carried, Vec<RawLog>)>,
     /// The facts `seen_facts` holds in the range.
     pub seen: Vec<SeenFact>,
@@ -427,11 +449,13 @@ pub struct Swept {
 /// (at most [`MAX_SWEEP_BLOCKS`]), its logs and seen facts. `None` when nothing past `plan.from`
 /// is final yet.
 ///
-/// When the plan judges S1's cap and the range reaches what S1 missed, S1 is swept from the start
-/// the cap sets at the head read, and the range from the first block any filter is then swept
-/// from: a provider that refuses S1's older history, which the cap leaves out anyway, fails no
-/// sweep. A filter's failed `eth_getLogs` fails the sweep on that provider, so every filter's
-/// finality waits for it; it is logged with the filter.
+/// When the plan judges S1's cap and what S1 missed is final, S1 is swept from the start the cap
+/// sets at the head read, and the range from the first block any filter is then swept from: a
+/// provider that refuses S1's older history, which the cap leaves out anyway, fails no sweep.
+/// S1 is also fetched past the range, through [`TradesCap::window`]: what it missed goes out
+/// within an hour of the head, however far the other filters' range lags. A filter's failed
+/// `eth_getLogs` fails the sweep on that provider, so every filter's finality waits for it; it
+/// is logged with the filter.
 ///
 /// # Errors
 ///
@@ -441,6 +465,11 @@ pub async fn sweep<S: SeenFacts>(
     store: &S,
     plan: &SweepPlan,
 ) -> Result<Option<Swept>, FetchError> {
+    let trades = plan
+        .filters
+        .iter()
+        .find(|(carried, ..)| *carried == Carried::Trades)
+        .map(|(_, filter, _)| filter);
     let (provider, found) = on_first(providers, |provider| async move {
         let finalized = provider
             .block(BlockTag::Finalized)
@@ -458,19 +487,17 @@ pub async fn sweep<S: SeenFacts>(
                     .ok_or(FetchError::NoBlock(BlockTag::Latest))?,
             ),
         };
-        let judged = match (plan.head, head) {
-            (HeadRead::Judge(cap), Some(head))
-                if cap.missed <= last_swept(plan.from, finalized.number) =>
-            {
-                Some((cap, cap.at(head.number).0))
-            }
+        let judged = match (plan.head, head, trades) {
+            (HeadRead::Judge(cap), Some(head), Some(trades)) => cap
+                .window(head.number, finalized.number)
+                .map(|window| (cap, cap.at(head.number).0, window, trades)),
             _ => None,
         };
         let starts: Vec<(Carried, &LogFilter, BlockNumber)> = plan
             .filters
             .iter()
             .map(|(carried, filter, start)| match judged {
-                Some((_, trades)) if *carried == Carried::Trades => (*carried, filter, trades),
+                Some((_, trades, ..)) if *carried == Carried::Trades => (*carried, filter, trades),
                 _ => (*carried, filter, *start),
             })
             .collect();
@@ -493,35 +520,27 @@ pub async fn sweep<S: SeenFacts>(
             let tag = BlockTag::Number(last);
             provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?
         };
-        let mut logs = Vec::with_capacity(starts.len());
+        let mut logs = Vec::with_capacity(starts.len().saturating_add(1));
         for (carried, filter, start) in starts {
             let first = from.max(start);
             if first <= to.number {
-                let found = provider
-                    .get_logs(filter, first, to.number)
-                    .await
-                    .inspect_err(|error| {
-                        warn!(
-                            %error,
-                            filter = ?carried,
-                            provider = %provider.config().name(),
-                            from = first.get(),
-                            to = to.number.get(),
-                            "a sweep's eth_getLogs failed: the sweep fails on this provider, and \
-                             every filter's finality waits for it"
-                        );
-                    })?;
-                logs.push((carried, found));
+                logs.push((
+                    carried,
+                    logs_of(&provider, carried, filter, first, to.number).await?,
+                ));
             }
         }
-        Ok(Some((
-            from,
-            finalized.number,
-            to,
-            head,
-            judged.map(|(cap, _)| cap),
-            logs,
-        )))
+        if let Some((_, _, (first, through), filter)) = judged {
+            let past = first.max(next(to.number));
+            if past <= through {
+                logs.push((
+                    Carried::Trades,
+                    logs_of(&provider, Carried::Trades, filter, past, through).await?,
+                ));
+            }
+        }
+        let judged = judged.map(|(cap, _, (_, through), _)| TradesJudged { cap, through });
+        Ok(Some((from, finalized.number, to, head, judged, logs)))
     })
     .await?;
     let Some((from, finalized, to, head, judged, logs)) = found else {
@@ -538,6 +557,31 @@ pub async fn sweep<S: SeenFacts>(
         logs,
         seen,
     }))
+}
+
+/// `filter`'s logs from `from` to `to` on `provider`; a failure is logged with the filter.
+async fn logs_of(
+    provider: &Provider,
+    carried: Carried,
+    filter: &LogFilter,
+    from: BlockNumber,
+    to: BlockNumber,
+) -> Result<Vec<RawLog>, FetchError> {
+    let logs = provider
+        .get_logs(filter, from, to)
+        .await
+        .inspect_err(|error| {
+            warn!(
+                %error,
+                filter = ?carried,
+                provider = %provider.config().name(),
+                from = from.get(),
+                to = to.get(),
+                "a sweep's eth_getLogs failed: the sweep fails on this provider, and every \
+                 filter's finality waits for it"
+            );
+        })?;
+    Ok(logs)
 }
 
 /// The last block a sweep from `from` covers: `finalized`, at most [`MAX_SWEEP_BLOCKS`] on.
@@ -681,6 +725,28 @@ mod tests {
         assert_eq!(cap(0, 0).at(n(100)), (n(0), None));
         assert_eq!(cap(0, 0).at(n(0)), (n(0), None));
         assert_eq!(cap(0, 0).at(n(1_801)), (n(1), Some((n(0), n(0)))));
+    }
+
+    #[test]
+    fn what_s1_missed_is_delivered_from_where_its_cap_keeps_it_up_to_finalized() {
+        let head = n(10_000);
+        // Nothing of it final yet.
+        assert_eq!(cap(4_600, 9_997).window(head, n(9_996)), None);
+        // Within the hour: from what it missed, at most a sweep's blocks.
+        assert_eq!(
+            cap(4_600, 9_000).window(head, n(9_996)),
+            Some((n(9_000), n(9_299)))
+        );
+        assert_eq!(
+            cap(4_600, 9_900).window(head, n(9_996)),
+            Some((n(9_900), n(9_996)))
+        );
+        // Over an hour old: from where the cap starts it, never below.
+        assert_eq!(
+            cap(1_000, 1_400).window(head, n(9_996)),
+            Some((n(8_200), n(8_499)))
+        );
+        assert_eq!(cap(0, 0).window(n(0), n(0)), Some((n(0), n(0))));
     }
 
     #[test]
