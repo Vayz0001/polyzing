@@ -424,8 +424,8 @@ enum Recovery {
     StandbyFirst,
     /// The standby alone: the hot provider never comes back.
     StandbyOnly,
-    /// The hot provider first, carrying every subscription before any head comes, while sweeps
-    /// run at the head from before the outage.
+    /// The hot provider first, carrying every subscription before its socket brings any head,
+    /// while sweeps run, reading the head over HTTPS.
     LiveAtAStaleHead,
 }
 
@@ -484,11 +484,15 @@ async fn recover(rig: &mut Rig, recovery: Recovery) {
                 carries_all(rig, &rig.hot)
             })
             .await;
-            let stale = rig.stats().head;
             for _ in 0..22 {
                 rig.second().await;
             }
-            assert_eq!(rig.stats().head, stale, "no head came");
+            // No socket sent a head: only a sweep's HTTPS read tells the chain task where it is.
+            assert_eq!(
+                rig.stats().head,
+                Some(BlockNumber::new(rig.model().head)),
+                "the sweeps read the head"
+            );
             rig.model().down = Down::Neither;
         }
     }
@@ -599,6 +603,198 @@ async fn an_outage_the_hot_provider_never_recovers_from_caps_s1_once() {
 #[tokio::test]
 async fn an_outage_whose_s1_is_live_again_before_any_new_head_caps_s1_once_at_a_new_head() {
     a_three_hour_outage_in_process(Recovery::LiveAtAStaleHead).await;
+}
+
+/// The one S1 cap row: its first and last block.
+async fn the_one_cap(rig: &Rig) -> (u64, u64) {
+    let gaps = rig.gap_reasons().await;
+    let capped: Vec<_> = gaps
+        .iter()
+        .filter(|(reason, ..)| *reason == GapReason::BackfillCap)
+        .collect();
+    assert_eq!(capped.len(), 1, "{gaps:?}");
+    (capped[0].1, capped[0].2)
+}
+
+/// S1 is refused live while every sweep fails for two hours, with fresh heads all along: the
+/// first sweep that succeeds caps S1 once, at an hour below the head, and no older S1 trade
+/// alerts.
+#[tokio::test]
+async fn two_hours_of_failing_sweeps_while_s1_is_refused_cap_s1_once() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_logs = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut taker = Vec::new();
+    for offset in 1..=3_600_u64 {
+        if offset.is_multiple_of(100) {
+            let fill = Spec::fill(40_000 + offset, wallet(46), None, 7, 2_000_000);
+            let n = rig.block(vec![fill.clone()]).await;
+            taker.push((n, fill));
+        } else {
+            rig.block(Vec::new()).await;
+        }
+    }
+    let cursor = rig.cursor();
+    let last = rig.model().head;
+    assert!(cursor + 3_000 < last, "the sweeps failed all along");
+    {
+        let mut model = rig.model();
+        model.refuse_logs = false;
+        model.fail_sweeps = false;
+    }
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    let (from, through) = the_one_cap(&rig).await;
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (last - 1_801..=last - 1_780).contains(&through),
+        "an hour back from the head the sweeps came back at: {through} for {last}"
+    );
+    for (n, fill) in &taker {
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            u32::from(*n > through),
+            "S1 at {n}, gap through {through}"
+        );
+    }
+}
+
+/// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the
+/// outage, and S1 is still capped once, at an hour below the head after it.
+#[tokio::test]
+async fn an_outage_an_open_s1_gap_absorbs_caps_s1_once() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    let start = rig.model().head;
+    let mut taker = Vec::new();
+    let blocks: Vec<Vec<Spec>> = (1..=5_400_u64)
+        .map(|offset| {
+            if offset.is_multiple_of(100) {
+                let fill = Spec::fill(20_000 + offset, wallet(46), None, 7, 2_000_000);
+                taker.push((start + offset, fill.clone()));
+                vec![fill]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    rig.outage(blocks).await;
+    let cursor = rig.cursor();
+    let back = start + 5_400;
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().refuse_logs = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    let (from, through) = the_one_cap(&rig).await;
+    assert_eq!(from, cursor + 1);
+    assert!(
+        (back - 1_801..=back - 1_780).contains(&through),
+        "an hour back from the head after the outage: {through} for {back}"
+    );
+    for (n, fill) in &taker {
+        assert_eq!(
+            rig.alerts(&fill.leg()),
+            u32::from(*n > through),
+            "S1 at {n}, gap through {through}"
+        );
+    }
+}
+
+/// Heads stop reaching the chain task for ten minutes, its sockets dropped once, while HTTPS
+/// answers: the sweeps go on, so finality follows the HTTPS `finalized` block and a followed
+/// wallet's fill nobody sent live alerts.
+#[tokio::test]
+async fn ten_minutes_without_heads_hold_back_neither_the_sweeps_nor_finality() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let fill = Spec::fill(777, followed, Some(wallet(47)), 7, 2_000_000);
+    for block in 0..300 {
+        let logs = if block == 30 {
+            vec![fill.clone()]
+        } else {
+            Vec::new()
+        };
+        rig.model().mine(logs);
+        rig.tick().await;
+        rig.tick().await;
+    }
+    let (cursor, finalized) = (rig.cursor(), rig.model().finalized());
+    assert!(
+        cursor + 100 >= finalized,
+        "finality follows the HTTPS finalized block: {cursor} for {finalized}"
+    );
+    assert_eq!(rig.alerts(&fill.leg()), 1, "the sweeps deliver the fill");
+}
+
+/// Heads stop reaching the chain task for 600 blocks while a followed wallet's logs still arrive
+/// live, some lost on sockets that close for want of heads, and HTTPS answers: finality follows
+/// the HTTPS `finalized` block, and every fill it passes alerted once.
+#[tokio::test]
+async fn live_logs_without_heads_reach_finality_over_https() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let mut fills = Vec::new();
+    for block in 0..600_u64 {
+        if block.is_multiple_of(10) {
+            let fill = Spec::fill(
+                50_000 + block,
+                followed,
+                Some(wallet(47)),
+                7,
+                1_000_000 + block,
+            );
+            let n = rig.block_without_head(vec![fill.clone()]).await;
+            fills.push((n, fill));
+        } else {
+            rig.block_without_head(Vec::new()).await;
+        }
+    }
+    let (cursor, finalized) = (rig.cursor(), rig.model().finalized());
+    assert!(
+        cursor + 100 >= finalized,
+        "finality follows the HTTPS finalized block: {cursor} for {finalized}"
+    );
+    for (n, fill) in fills.iter().filter(|(n, _)| *n <= cursor) {
+        assert_eq!(rig.alerts(&fill.leg()), 1, "the fill at {n}");
+    }
 }
 
 #[tokio::test]

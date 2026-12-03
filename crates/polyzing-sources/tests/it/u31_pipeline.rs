@@ -1529,17 +1529,7 @@ impl Rig {
     /// Mines a block with `logs`, announces it and its logs (unless `live` is false) to the
     /// subscribers of both fakes, and lets two seconds pass.
     pub(crate) async fn block_with(&mut self, logs: Vec<Spec>, live: bool) -> u64 {
-        let (n, notes) = {
-            let mut model = self.model();
-            let n = model.mine(logs.clone());
-            let hash = model.hash_of(n);
-            let notes: Vec<(Spec, Value)> = logs
-                .iter()
-                .enumerate()
-                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, false, &hash)))
-                .collect();
-            (n, notes)
-        };
+        let (n, notes) = self.mine_notes(&logs);
         if self.announce_head(n) > 0 {
             self.until_head_read(n).await;
         }
@@ -1560,6 +1550,34 @@ impl Rig {
         self.block_with(logs, true).await
     }
 
+    /// Mines a block with `logs`, and says its number and each log's notification.
+    fn mine_notes(&self, logs: &[Spec]) -> (u64, Vec<(Spec, Value)>) {
+        let mut model = self.model();
+        let n = model.mine(logs.to_vec());
+        let hash = model.hash_of(n);
+        let notes = logs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, false, &hash)))
+            .collect();
+        (n, notes)
+    }
+
+    /// Mines a block with `logs` and sends them to whichever fake carries each, but not its head,
+    /// as while heads are lost; then lets two seconds pass without waiting for jobs. A log sent on
+    /// a socket that is closing is lost, as live.
+    pub(crate) async fn block_without_head(&mut self, logs: Vec<Spec>) -> u64 {
+        let (n, notes) = self.mine_notes(&logs);
+        for (spec, note) in notes {
+            let carries = |params: &Value| is_logs(params) && matches(&params[1], &spec);
+            self.hot.notify(carries, note.clone());
+            self.standby.notify(carries, note);
+        }
+        self.tick().await;
+        self.tick().await;
+        n
+    }
+
     /// Mines an empty block and announces its head to whichever fake carries the heads, then
     /// lets two seconds pass without waiting for jobs, which may be held up on purpose.
     pub(crate) async fn block_quietly(&mut self) -> u64 {
@@ -1578,17 +1596,8 @@ impl Rig {
     /// Mines a block with `logs` and sends its logs before its head, as a provider may, then
     /// lets two seconds pass.
     pub(crate) async fn block_logs_first(&mut self, logs: Vec<Spec>) -> u64 {
-        let (n, head, notes) = {
-            let mut model = self.model();
-            let n = model.mine(logs.clone());
-            let hash = model.hash_of(n);
-            let notes: Vec<(Spec, Value)> = logs
-                .iter()
-                .enumerate()
-                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, false, &hash)))
-                .collect();
-            (n, model.block_json(n), notes)
-        };
+        let (n, notes) = self.mine_notes(&logs);
+        let head = self.model().block_json(n);
         for (spec, note) in notes {
             self.sent += u64::try_from(
                 self.hot

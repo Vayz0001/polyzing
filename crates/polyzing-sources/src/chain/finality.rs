@@ -3,14 +3,14 @@
 //! step after each swept range (A §3.3, §3.9).
 //!
 //! A sweep runs in two phases off the chain task, which keeps reading the feed meanwhile. The
-//! first reads `finalized`, the range's last header and every running filter's logs over the
-//! range, and the facts `seen_facts` holds in it. The chain task then hands the logs to the
-//! sequencer, so a log missed live goes out `delayed`, and lists what it released or the engine
-//! recorded in the range that the sweep lacks. The second phase reads the canonical header of each
-//! such block: another hash is positive evidence of a reorg, and the fact is retracted; the same
-//! hash means a provider left a log out, so another provider is asked for the block and a log
-//! still missing is counted, never retracted. Only then does the finality step go out, never past
-//! the sequencer's lowest held block.
+//! first reads `finalized`, the head while S1's cap waits to be judged, the range's last header
+//! and every running filter's logs over the range, and the facts `seen_facts` holds in it. The
+//! chain task then hands the logs to the sequencer, so a log missed live goes out `delayed`, and
+//! lists what it released or the engine recorded in the range that the sweep lacks. The second
+//! phase reads the canonical header of each such block: another hash is positive evidence of a
+//! reorg, and the fact is retracted; the same hash means a provider left a log out, so another
+//! provider is asked for the block and a log still missing is counted, never retracted. Only then
+//! does the finality step go out, never past the sequencer's lowest held block.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
@@ -353,13 +353,25 @@ impl Lacking {
     }
 }
 
-/// What to sweep: from where, and every running filter with its first block.
+/// What to sweep: from where, every running filter with its first block, and whether to read the
+/// head too.
 #[derive(Clone, Debug)]
 pub struct SweepPlan {
     /// The first block: after the cursor, or the earliest coverage before the first cursor.
     pub from: BlockNumber,
     /// The filters, each with the subscription it stands for and its first covered block.
     pub filters: Vec<(Carried, LogFilter, BlockNumber)>,
+    /// Whether the sweep reads the provider's head too.
+    pub head: HeadRead,
+}
+
+/// Whether a sweep reads the provider's head too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadRead {
+    /// It does not.
+    Skip,
+    /// It does, after `finalized`: S1's cap is judged at it.
+    Read,
 }
 
 /// One range as the first phase fetched it.
@@ -373,14 +385,17 @@ pub struct Swept {
     pub to: ChainBlock,
     /// The provider's `finalized` block.
     pub finalized: BlockNumber,
+    /// The provider's head, when the plan asked for it.
+    pub head: Option<ChainBlock>,
     /// Every filter's logs.
     pub logs: Vec<(Carried, Vec<RawLog>)>,
     /// The facts `seen_facts` holds in the range.
     pub seen: Vec<SeenFact>,
 }
 
-/// The first phase: `finalized`, the range up to it (at most [`MAX_SWEEP_BLOCKS`]), its logs and
-/// seen facts. `None` when nothing past `plan.from` is final yet.
+/// The first phase: `finalized`, the head when the plan asks for it, the range up to `finalized`
+/// (at most [`MAX_SWEEP_BLOCKS`]), its logs and seen facts. `None` when nothing past `plan.from`
+/// is final yet.
 ///
 /// # Errors
 ///
@@ -398,6 +413,15 @@ pub async fn sweep<S: SeenFacts>(
         if finalized.number < plan.from {
             return Ok(None);
         }
+        let head = match plan.head {
+            HeadRead::Skip => None,
+            HeadRead::Read => Some(
+                provider
+                    .block(BlockTag::Latest)
+                    .await?
+                    .ok_or(FetchError::NoBlock(BlockTag::Latest))?,
+            ),
+        };
         let last = BlockNumber::new(
             finalized
                 .number
@@ -417,10 +441,10 @@ pub async fn sweep<S: SeenFacts>(
                 logs.push((*carried, provider.get_logs(filter, from, to.number).await?));
             }
         }
-        Ok(Some((finalized.number, to, logs)))
+        Ok(Some((finalized.number, to, head, logs)))
     })
     .await?;
-    let Some((finalized, to, logs)) = found else {
+    let Some((finalized, to, head, logs)) = found else {
         return Ok(None);
     };
     let seen = store.in_blocks(plan.from, to.number).await?;
@@ -429,6 +453,7 @@ pub async fn sweep<S: SeenFacts>(
         from: plan.from,
         to,
         finalized,
+        head,
         logs,
         seen,
     }))
