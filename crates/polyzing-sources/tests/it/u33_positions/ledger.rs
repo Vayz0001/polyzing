@@ -773,6 +773,34 @@ async fn a_log_below_the_cursor_makes_its_position_unknown_late_log_never_a_delt
 }
 
 #[tokio::test]
+async fn a_sale_of_more_than_was_held_is_a_gap_re_baselined_keeping_the_changes_after_its_read() {
+    let (mut harness, followed) = resumed(4).await;
+    // A transfer in that no log brought, then a sale of more than the tracker holds.
+    harness
+        .chain
+        .credit(followed, token(1), SEED + 10, shares(2));
+    let sold = harness.mine(
+        SEED + 12,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(5))],
+    );
+    harness.answering = false;
+    harness.release(&sold);
+    harness.finalize(SEED + 12);
+    assert_eq!(
+        harness.stored(followed, token(1)),
+        Some((shares(4), unknown(UnknownReason::Gap)))
+    );
+    assert!(harness.drafts(followed, token(1)).is_empty());
+    // A lagging provider answers the re-baseline at a head before the sale.
+    harness.chain.head = SEED + 11;
+    harness.answering = true;
+    harness.tick();
+    harness.finalize(SEED + 13);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(1), KNOWN)));
+}
+
+#[tokio::test]
 async fn a_lapsed_log_the_sweep_omits_leaves_its_position_finality_stalled() {
     let (mut harness, followed) = resumed(4).await;
     let sold = harness.mine(

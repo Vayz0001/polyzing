@@ -2100,9 +2100,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     .changes
                     .partition_point(|change| change.block <= through);
                 let folded: Vec<Change> = pair.changes.drain(..count).collect();
+                let mut gap = false;
                 for change in &folded {
                     let delta = change.delta();
-                    if pair.state == PositionState::Known {
+                    if pair.state == PositionState::Known && !gap {
                         let bought = (change.class() == Class::Trade)
                             .then(|| own_fill(&book.fills, change.tx, token, delta))
                             .flatten()
@@ -2113,8 +2114,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                             continue;
                         }
                         // More left than was held: a transfer was missed.
-                        pair.unknown(UnknownReason::Gap, now);
-                        self.unasked.insert((wallet, token));
+                        gap = true;
                     }
                     pair.size = pair.size.saturating_add(delta).max(0);
                     pair.cost = None;
@@ -2123,8 +2123,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     pair.applied_through = pair.applied_through.max(through);
                     pair.dirty = true;
                 }
-                if let Base::Latest { since, .. } = &mut pair.base {
-                    *since = (*since).max(pair.applied_through);
+                if gap {
+                    // After the fold, so its re-baseline reads past every change folded here.
+                    pair.unknown(UnknownReason::Gap, now);
+                    self.unasked.insert((wallet, token));
                 }
             }
             let writable = pair.ready() || matches!(pair.state, PositionState::Unknown(_));
