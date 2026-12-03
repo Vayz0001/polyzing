@@ -2932,7 +2932,13 @@ where
         for (key, block, hash) in retracted {
             self.pending.forget_leg(&key);
             self.owe_retraction(&key, block, hash);
-            let envelope = retraction(now, &round.provider, key, Finality::Final);
+            let envelope = retraction(
+                now,
+                chain_source(&round.provider),
+                key,
+                RetractReason::Reorg,
+                Finality::Final,
+            );
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
         }
         self.store_fills().await;
@@ -3402,7 +3408,13 @@ where
                             FillState::Retracted,
                         ));
                     }
-                    envelopes.push(retraction(now, &provider, key, retracted));
+                    envelopes.push(retraction(
+                        now,
+                        chain_source(&provider),
+                        key,
+                        RetractReason::Reorg,
+                        retracted,
+                    ));
                 }
                 LegUpdate::Invalid { id, error } => {
                     warn!(%error, leg = %id.fact_key(ChainId::POLYGON), "a leg's fills make no leg");
@@ -3439,7 +3451,13 @@ where
                     } else {
                         retracted
                     };
-                    envelopes.push(retraction(now, &provider, key, finality));
+                    envelopes.push(retraction(
+                        now,
+                        chain_source(&provider),
+                        key,
+                        RetractReason::Reorg,
+                        finality,
+                    ));
                 }
                 PositionFact::Ready(envelope) => envelopes.push(envelope),
             }
@@ -3993,11 +4011,20 @@ async fn read_receipt(
     .await
 }
 
-/// A retraction of the leg `of` after a reorg.
-fn retraction(
+/// The source of a fact `provider` served.
+fn chain_source(provider: &ProviderName) -> SourceRef {
+    SourceRef::Chain {
+        provider: provider.to_string(),
+    }
+}
+
+/// A retraction of the fact `of` for `reason`: a chain leg's after a reorg, or a provisional
+/// Data API leg the reconciler found on chain in the other role, or not at all.
+pub(crate) fn retraction(
     now: UtcMillis,
-    provider: &ProviderName,
+    source: SourceRef,
     of: FactKey,
+    reason: RetractReason,
     finality: Finality,
 ) -> Envelope {
     Envelope {
@@ -4006,17 +4033,12 @@ fn retraction(
         fact_key: of.clone(),
         revision: 0,
         scope: Scope::Public,
-        source: SourceRef::Chain {
-            provider: provider.to_string(),
-        },
+        source,
         occurred_at: now,
         observed_at: now,
         finality,
         delayed: false,
-        kind: EventKind::Retraction {
-            of,
-            reason: RetractReason::Reorg,
-        },
+        kind: EventKind::Retraction { of, reason },
     }
 }
 
