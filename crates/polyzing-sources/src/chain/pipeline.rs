@@ -3945,7 +3945,8 @@ fn gone(round: &Round, checked: &Checked, log: &DecodedLog) -> bool {
 
 /// The balances of `holdings` on `ledger` from the first of `providers` that answers, read at
 /// `at` as that provider resolves it: the header it serves for `at`, a number too, names the
-/// block and its hash there.
+/// block and its hash there. Every call reads the state of that hash, never of what is at its
+/// number later: a provider that lacks it fails, and the next one is asked.
 async fn read_balances(
     providers: &[Arc<Provider>],
     ledger: Wallet,
@@ -3955,7 +3956,7 @@ async fn read_balances(
     let (provider, (header, balances)) = on_first(providers, |provider| async move {
         let header = provider.block(at).await?.ok_or(FetchError::NoBlock(at))?;
         let balances = provider
-            .balance_of_batch(ledger, holdings, BlockTag::Number(header.number))
+            .balance_of_batch_at_hash(ledger, holdings, header.hash)
             .await?;
         Ok((header, balances))
     })

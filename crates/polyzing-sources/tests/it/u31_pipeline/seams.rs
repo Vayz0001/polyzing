@@ -25,7 +25,7 @@ use polyzing_sources::chain::pipeline::{
     LedgerAnswer, LedgerFailure, LedgerLogs, LedgerOutput, LedgerRequest, LedgerRequestId,
     PositionDraft, PositionFact, RecordedPosition, WalletLedger,
 };
-use polyzing_sources::chain::rpc::{BlockTag, TxOutcome};
+use polyzing_sources::chain::rpc::{BlockTag, MAX_BALANCES_PER_CALL, TxOutcome};
 use polyzing_sources::chain::sequencer::Release;
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
@@ -458,6 +458,32 @@ fn answer_balances(fake: &FakeRpc, values: &'static [u64]) {
     });
 }
 
+/// The hot provider answers each `eth_call` after a reorg replaced its head: the fork switches
+/// between the read of the head's header and each call. Each balance it answers is the salt of
+/// the block whose state the call reads: the one with the hash it names, or the one at the number
+/// it names by then.
+fn answer_balances_across_reorgs(rig: &Rig) {
+    let model = Arc::clone(&rig.model);
+    rig.hot.on("eth_call", move |params| {
+        let mut model = lock(&model);
+        let head = model.head;
+        model.reorg(head, &[]);
+        let salt = match params[1].get("blockHash").and_then(Value::as_str) {
+            Some(hash) => u64::from_str_radix(&hash[2..18], 16).unwrap(),
+            None => model.blocks[&number(&params[1])].salt,
+        };
+        // The data: a selector and two offsets, then the number of holders in its last word.
+        let data = params[0]["data"].as_str().unwrap();
+        let count = u64::from_str_radix(&data[186..202], 16).unwrap();
+        let words: Vec<u8> = [32, count]
+            .into_iter()
+            .chain((0..count).map(|_| salt))
+            .flat_map(word)
+            .collect();
+        RpcReply::Result(Value::String(hex(&words)))
+    });
+}
+
 /// `fake` fails every call of `method`.
 fn refuse(fake: &FakeRpc, method: &str) {
     fake.on(method, |_| RpcReply::Error {
@@ -885,7 +911,10 @@ async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_ove
     let calls = rig.hot.calls();
     let call = calls.iter().find(|call| call.method == "eth_call").unwrap();
     assert_eq!(call.params[0]["to"], CONDITIONAL_TOKENS);
-    assert_eq!(call.params[1], quantity(head).as_str());
+    assert_eq!(
+        call.params[1],
+        json!({ "blockHash": rig.model().hash_of(head) })
+    );
     assert!(
         rig.standby
             .calls()
@@ -917,7 +946,10 @@ async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_ove
     );
     let calls = rig.standby.calls();
     let call = calls.iter().find(|call| call.method == "eth_call").unwrap();
-    assert_eq!(call.params[1], quantity(head - 1).as_str());
+    assert_eq!(
+        call.params[1],
+        json!({ "blockHash": rig.model().hash_of(head - 1) })
+    );
 }
 
 #[tokio::test]
@@ -2000,4 +2032,106 @@ async fn a_logs_hash_from_another_fork_never_gives_up_a_draft_its_blocks_final_h
             .any(|call| call.method == "eth_getLogs"),
         "the standby swept"
     );
+}
+
+#[tokio::test]
+async fn balances_are_read_at_the_hash_they_name_whatever_fork_comes_between_their_calls() {
+    let mut rig = Rig::new(trades()).await;
+    answer_balances_across_reorgs(&rig);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    // More holdings than one call takes: two calls, each after another reorg.
+    let holdings: Vec<(Wallet, TokenId)> = (0..=u64::try_from(MAX_BALANCES_PER_CALL).unwrap())
+        .map(|n| (wallet(200), token(n)))
+        .collect();
+    let (head, read) = {
+        let model = rig.model();
+        (model.head, model.hash_of(model.head))
+    };
+    lock(&script).polls.push_back(asking(
+        1,
+        LedgerRequest::Balances {
+            ledger: ProtocolVersion::CtfV1,
+            holdings: holdings.clone(),
+            at: BlockTag::Latest,
+        },
+    ));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    assert_ne!(rig.model().hash_of(head), read, "reorgs replaced the block");
+    let salt = u64::from_str_radix(&read[2..18], 16).unwrap();
+    let expected = LedgerAnswer::Balances {
+        provider: provider("hot"),
+        at: BlockNumber::new(head),
+        hash: BlockHash::from_str(&read).unwrap(),
+        balances: vec![word(salt); holdings.len()],
+    };
+    assert!(
+        matches!(&lock(&script).answers[..], [(LedgerRequestId(1), Ok(answer))] if *answer == expected),
+        "{:?}",
+        answers(&script)
+    );
+    let pinned: Vec<Value> = rig
+        .hot
+        .calls()
+        .iter()
+        .filter(|call| call.method == "eth_call")
+        .map(|call| call.params[1].clone())
+        .collect();
+    assert_eq!(pinned, vec![json!({ "blockHash": read }); 2]);
+}
+
+#[tokio::test]
+async fn balances_no_provider_has_the_state_of_fail_and_are_never_read_by_number() {
+    let mut rig = Rig::new(trades()).await;
+    // Neither provider has the state of a block by its hash any more; by its number, both
+    // would answer.
+    for fake in [&rig.hot, &rig.standby] {
+        fake.on("eth_call", |params| {
+            if params[1].get("blockHash").is_some() {
+                return RpcReply::Error {
+                    code: -32_000,
+                    message: "header not found".to_owned(),
+                };
+            }
+            RpcReply::Result(Value::String(hex(&[32, 1, 5]
+                .into_iter()
+                .flat_map(word)
+                .collect::<Vec<u8>>())))
+        });
+    }
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    lock(&script).polls.push_back(asking(
+        1,
+        LedgerRequest::Balances {
+            ledger: ProtocolVersion::CtfV1,
+            holdings: vec![(wallet(201), token(7))],
+            at: BlockTag::Latest,
+        },
+    ));
+    rig.until_quiet("the ledger has its answer", 5, |_| {
+        !lock(&script).answers.is_empty()
+    })
+    .await;
+    assert!(
+        matches!(
+            &lock(&script).answers[..],
+            [(LedgerRequestId(1), Err(LedgerFailure::Fetch(_)))]
+        ),
+        "{:?}",
+        answers(&script)
+    );
+    for fake in [&rig.hot, &rig.standby] {
+        let calls = fake.calls();
+        let asked: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call.method == "eth_call")
+            .map(|call| &call.params[1])
+            .collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].get("blockHash").is_some(), "{asked:?}");
+    }
 }
