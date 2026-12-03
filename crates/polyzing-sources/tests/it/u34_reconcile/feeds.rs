@@ -24,11 +24,13 @@ use polyzing_sources::chain::decode::v2_condition;
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_sources::data_api::client::{ApiError, DataApiClient, PageLimit, TradesQuery};
 use polyzing_sources::data_api::feeds::{
-    Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, NoExchange, Reached, Read,
-    Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk, WalkError, WalkOutcome,
-    Watermarks, group, read, walk,
+    Blind, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, MAX_WALK_PAGES,
+    NoExchange, Reached, Read, Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk,
+    WalkError, WalkOutcome, Watermarks, group, read, walk,
 };
-use polyzing_sources::data_api::types::{DataCursor, Lenient, Page, Rows, TradeRow};
+use polyzing_sources::data_api::types::{
+    DataCursor, Lenient, Page, RejectedRow, RowError, Rows, TradeRow,
+};
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
 use url::Url;
@@ -466,6 +468,7 @@ fn walked(feed: TradeFeed, rows: Vec<TradeRow>, window: Option<(i64, i64)>) -> W
         pages: 1,
         rejected: 0,
         truncated_at: None,
+        blind: Vec::new(),
         outcome,
     }
 }
@@ -1092,4 +1095,140 @@ async fn a_transaction_split_across_a_failed_continuation_builds_no_leg_until_re
         .expect("the split transaction's leg");
     assert_eq!((split.fills, split.shares), (2, shares(3_000_000)));
     fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_taker_row_proves_no_full_feed_row_absent() {
+    let clock = ManualClock::new(START);
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let now = secs(START);
+    let followed = wallet(0x0f);
+    let taker_row = |at: i64| {
+        row_json(&row(
+            wallet(0x01),
+            tx(u64::try_from(at).unwrap()),
+            at_secs(at),
+        ))
+    };
+    let garbled = taker_row(now - 2).replace(r#""side":"BUY""#, r#""side":"HOLD""#);
+    // Page 1: parsed, rejected, parsed, rejected; page 2 starts at now - 6.
+    let taker_first = page(
+        &[
+            taker_row(now - 1),
+            garbled.clone(),
+            taker_row(now - 3),
+            garbled,
+        ],
+        Some("p2"),
+    );
+    let taker_second = page(&[taker_row(now - 6), taker_row(now - 20)], None);
+    let in_first_gap = row(followed, tx(100), at_secs(now - 2));
+    let in_second_gap = row(followed, tx(101), at_secs(now - 5));
+    let clear = row(followed, tx(102), at_secs(now - 10));
+    let full_page = rows_page(
+        &[in_first_gap.clone(), in_second_gap.clone(), clear.clone()],
+        None,
+    );
+    fake.on("/v2/trades", move |request| {
+        match (param(request, "taker_only"), param(request, "cursor")) {
+            (Some("true"), None) => taker_first.clone(),
+            (Some("true"), Some("p2")) => taker_second.clone(),
+            (Some("false"), None) => full_page.clone(),
+            _ => page_error(500),
+        }
+    });
+    let (client, _) = client(&clock, &fake.origin());
+    let floor = Some(at_secs(now - 30));
+    let both = bounded(read(
+        &client,
+        &clock,
+        limit(4),
+        Watermarks {
+            full: floor,
+            taker: floor,
+        },
+    ))
+    .await;
+    assert_eq!(both.taker.rejected, 2);
+    assert_eq!(covered(&both.taker).reached, Reached::FeedEnd);
+    assert_eq!(
+        both.taker.blind,
+        [
+            Blind {
+                from: at_secs(now - 3),
+                through: at_secs(now - 1),
+            },
+            Blind {
+                from: at_secs(now - 6),
+                through: at_secs(now - 3),
+            },
+        ]
+    );
+    let groups = group(&both, &[followed].into_iter().collect());
+    let seen: Vec<(RowKey, Seen)> = groups
+        .iter()
+        .filter(|group| group.key.wallet == followed)
+        .map(|group| (group.key, group.seen))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (RowKey::of(&in_first_gap), Seen::FullUnchecked),
+            (RowKey::of(&in_second_gap), Seen::FullUnchecked),
+            (RowKey::of(&clear), Seen::FullOnly),
+        ]
+    );
+    let resolver = Recording::new(MarketLink::Unknown);
+    let built = builder(&resolver)
+        .build(&groups, Some(reference()), START)
+        .await
+        .unwrap();
+    let unknown: Vec<RowKey> = built
+        .refused
+        .iter()
+        .filter(|refused| refused.reason == LegError::RoleUnknown)
+        .map(|refused| refused.key)
+        .collect();
+    assert_eq!(
+        unknown,
+        [RowKey::of(&in_first_gap), RowKey::of(&in_second_gap)]
+    );
+    fake.shutdown().await.unwrap();
+}
+
+/// A feed whose every page holds only rows that did not parse, without end.
+struct Unreadable;
+
+impl TradePages for Unreadable {
+    fn trades<'a>(
+        &'a self,
+        _query: &'a TradesQuery,
+        cursor: Option<&'a DataCursor>,
+    ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            let at: u64 = cursor.map_or(0, |cursor| cursor.as_str().parse().unwrap());
+            let mut rows = Rows::new();
+            rows.rejected.push(RejectedRow {
+                index: 0,
+                error: RowError::Shape("not a row".to_owned()),
+            });
+            Ok(Page {
+                rows,
+                next: DataCursor::new(&(at + 1).to_string()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn pages_of_rejected_rows_stop_at_the_page_cap() {
+    let clock = ManualClock::new(START);
+    let walked = bounded(walk(&Unreadable, &clock, TradeFeed::Taker, limit(10), None)).await;
+    assert!(matches!(
+        walked.outcome,
+        WalkOutcome::Failed(WalkError::PageCap)
+    ));
+    assert_eq!(walked.pages, MAX_WALK_PAGES);
+    assert_eq!(walked.rejected, usize::try_from(MAX_WALK_PAGES).unwrap());
 }

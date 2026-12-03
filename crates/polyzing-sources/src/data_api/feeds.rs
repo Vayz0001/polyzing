@@ -42,7 +42,7 @@ use crate::chain::contracts::{ContractRegistry, ContractRole};
 use crate::chain::decode::{market_link_without_lookup, v2_condition};
 use crate::data_api::MarketResolver;
 use crate::data_api::client::{ApiError, DataApiClient, PageLimit, TradesQuery};
-use crate::data_api::types::{DataCursor, Page, TradeRow};
+use crate::data_api::types::{DataCursor, Page, Rows, TradeRow};
 
 /// The reconciler's cadence (A §3.8).
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(15);
@@ -52,6 +52,11 @@ pub const FAILOVER_EVERY: Duration = Duration::from_secs(3);
 
 /// How far back a walk reaches at most (A §3.4).
 pub const MAX_WALK_BACK: Duration = Duration::from_secs(2 * 3_600);
+
+/// The most pages one walk reads: 2 h of the full feed at five times its average volume is
+/// about 1,800 pages of 1,000 rows. Pages whose rows all fail to parse carry no time, so without
+/// it such a feed would be walked past the 2 h cap without end.
+pub const MAX_WALK_PAGES: u32 = 2_000;
 
 /// Micro-units in one whole share or dollar.
 const MICROS: u128 = 1_000_000;
@@ -118,6 +123,9 @@ pub struct Walk {
     /// After a page failed: the oldest time read. A transaction's rows share its time, so a row
     /// timed at or before it may have fills on the page that failed; newer rows are whole.
     pub truncated_at: Option<UtcMillis>,
+    /// Where rejected rows sat, between the parsed rows around them: a row timed there may have
+    /// been among them, so the walk cannot show it absent.
+    pub blind: Vec<Blind>,
     /// What the walk covered, or why it covered nothing.
     pub outcome: WalkOutcome,
 }
@@ -177,6 +185,24 @@ impl Covered {
     }
 }
 
+/// The times between the parsed rows around one or more rejected rows, both ends included:
+/// rows tie on whole seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Blind {
+    /// The older end: the parsed row after them, or the floor.
+    pub from: UtcMillis,
+    /// The newer end: the parsed row before them, or the read's time.
+    pub through: UtcMillis,
+}
+
+impl Blind {
+    /// Whether a row timed `at` may have been one of the rejected rows.
+    #[must_use]
+    pub fn contains(&self, at: UtcMillis) -> bool {
+        self.from <= at && at <= self.through
+    }
+}
+
 /// What ended a complete walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reached {
@@ -198,6 +224,9 @@ pub enum WalkError {
     /// The API sent back the cursor it was asked with, so the walk would never end.
     #[error("the API returned the same page cursor again")]
     StuckCursor,
+    /// The walk read [`MAX_WALK_PAGES`] pages without reaching its floor.
+    #[error("the walk read its most pages before its floor")]
+    PageCap,
 }
 
 /// Walks `feed` newest first in pages of `limit` rows, back to `watermark` (exclusive) or 2 h
@@ -226,6 +255,7 @@ pub async fn walk(
         pages: 0,
         rejected: 0,
         truncated_at: None,
+        blind: Vec::new(),
         outcome: WalkOutcome::Covered(Covered {
             after,
             through,
@@ -234,13 +264,21 @@ pub async fn walk(
     };
     let mut kept: HashMap<RowId, usize> = HashMap::new();
     let mut cursor: Option<DataCursor> = None;
+    let mut gaps = Gaps {
+        newer: through,
+        open: None,
+    };
     loop {
+        if walk.pages >= MAX_WALK_PAGES {
+            return walk.failed(WalkError::PageCap);
+        }
         walk.pages = walk.pages.saturating_add(1);
         let page = match client.trades(&query, cursor.as_ref()).await {
             Ok(page) => page,
             Err(error) => return walk.failed(WalkError::Api(error)),
         };
         walk.rejected = walk.rejected.saturating_add(page.rows.rejected.len());
+        gaps.page(&page.rows, &mut walk.blind);
         let oldest = page.rows.parsed.iter().map(|row| row.at).min();
         let newer: Vec<TradeRow> = page
             .rows
@@ -263,12 +301,52 @@ pub async fn walk(
                 }
             }
         };
+        gaps.close(after, &mut walk.blind);
         walk.outcome = WalkOutcome::Covered(Covered {
             after,
             through,
             reached,
         });
         return walk;
+    }
+}
+
+/// Where a walk's rejected rows sat, page after page.
+struct Gaps {
+    /// The time of the last parsed row, or the read's time before the first.
+    newer: UtcMillis,
+    /// The newer end of a gap of rejected rows whose older end is the next parsed row.
+    open: Option<UtcMillis>,
+}
+
+impl Gaps {
+    /// Notes the gaps of one page's rows, in the response's order (newest first).
+    fn page(&mut self, rows: &Rows<TradeRow>, blind: &mut Vec<Blind>) {
+        let rejected: BTreeSet<usize> = rows.rejected.iter().map(|row| row.index).collect();
+        let mut parsed = rows.parsed.iter();
+        for position in 0..rows.parsed.len().saturating_add(rows.rejected.len()) {
+            if rejected.contains(&position) {
+                self.open.get_or_insert(self.newer);
+            } else if let Some(row) = parsed.next() {
+                if let Some(through) = self.open.take() {
+                    blind.push(Blind {
+                        from: row.at,
+                        through,
+                    });
+                }
+                self.newer = row.at;
+            }
+        }
+    }
+
+    /// Ends a gap still open at the walk's floor.
+    fn close(&mut self, floor: UtcMillis, blind: &mut Vec<Blind>) {
+        if let Some(through) = self.open.take() {
+            blind.push(Blind {
+                from: floor,
+                through,
+            });
+        }
     }
 }
 
@@ -400,8 +478,8 @@ pub enum Seen {
     TakerAndFull,
     /// The full feed only, at a time the taker walk covered.
     FullOnly,
-    /// The full feed only, at a time the taker walk did not cover (or after it failed), so its
-    /// absence there says nothing.
+    /// The full feed only, at a time the taker walk did not cover (after it failed, or where it
+    /// rejected rows), so its absence there says nothing.
     FullUnchecked,
 }
 
@@ -475,8 +553,12 @@ pub fn group(read: &Read, followed: &BTreeSet<Wallet>) -> Vec<RowGroup> {
             (false, true) => Seen::Taker,
             (false, false) => Seen::TakerAndFull,
             (true, _) => {
-                let checked = taker_window
-                    .is_some_and(|window| group.full.iter().all(|row| window.contains(row.at)));
+                let checked = taker_window.is_some_and(|window| {
+                    group.full.iter().all(|row| {
+                        window.contains(row.at)
+                            && !read.taker.blind.iter().any(|gap| gap.contains(row.at))
+                    })
+                });
                 if checked {
                     Seen::FullOnly
                 } else {
