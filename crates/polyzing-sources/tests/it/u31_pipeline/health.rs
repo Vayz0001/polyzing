@@ -28,23 +28,25 @@ fn head_out(rig: &Rig) -> u64 {
     n
 }
 
-/// One virtual second, then waits, in real time, until the chain task checked at it or waits on
-/// the facts lane.
+/// One virtual second, then waits, in real time, until the chain task checked at it and finished
+/// its jobs, as [`Rig::settle`] does, or waits on the facts lane. A check alone is not enough: the
+/// tick that starts a sweep publishes its check at once, while the sweep is still out.
 async fn second_or_held(rig: &Rig) {
     rig.clock.advance(SECOND);
     let now = rig.clock.now();
     let task = &rig.run.as_ref().unwrap().task;
     let (mut stats, mut health) = (task.stats.clone(), task.health.clone());
+    // Each branch says whether its watch held; a closed watch means the chain task ended.
     let done = tokio::time::timeout(PATIENCE, async {
         tokio::select! {
-            _ = stats.wait_for(|stats| stats.checked_at >= Some(now)) => {}
-            _ = health.wait_for(|health| health.engine_backpressure) => {}
+            settled = stats.wait_for(|stats| stats.checked_at >= Some(now) && stats.jobs == 0) => settled.is_ok(),
+            held = health.wait_for(|health| health.engine_backpressure) => held.is_ok(),
         }
     })
     .await;
     assert!(
-        done.is_ok(),
-        "the chain task neither checked at {now:?} nor waits on the engine"
+        matches!(done, Ok(true)),
+        "the chain task neither settled at {now:?} nor waits on the engine: {done:?}"
     );
 }
 
@@ -96,9 +98,8 @@ async fn heads_reach_the_health_page_while_the_engine_holds_the_facts_lane() {
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
     rig.hold_facts(true);
-    // Each sweep sends a finality step, 10 s apart: the first after the hold waits. A minute of
-    // heads, six sweeps, leaves room for sweeps that finish late in real time.
-    for _ in 0..30 {
+    // Each sweep sends a finality step, 10 s apart: the first after the hold waits.
+    for _ in 0..15 {
         if rig.health().engine_backpressure {
             break;
         }
@@ -350,11 +351,11 @@ async fn a_socket_head_below_a_taken_https_head_still_reaches_the_health() {
         Some(BlockNumber::new(taken)),
         "precondition: a sweep took the head it read over HTTPS"
     );
-    // One more block, unannounced, gives the next sweep a finality step to send; sweeps run every
-    // 10 s, and 30 s leaves room for one that finishes late in real time.
+    // One more block, unannounced, gives the next sweep, at most 10 s away, a finality step to
+    // send.
     rig.hold_facts(true);
     rig.model().mine(Vec::new());
-    for _ in 0..30 {
+    for _ in 0..15 {
         if rig.health().engine_backpressure {
             break;
         }
