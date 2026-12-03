@@ -39,9 +39,9 @@ use polyzing_sources::data_api::tokens::TokenResolver;
 use polyzing_sources::gamma::catalogue::Catalogue;
 use polyzing_sources::gamma::client::GammaClient;
 use polyzing_sources::health::{
-    self, CU_DAYS_LEFT, ChainWatches, Condition, ENGINE_BACKPRESSURE, FINALITY_LAG_BLOCKS,
-    HealthDeps, Monitor, Reading, ReconcileWatch, STALLED_WALLETS, SWEEP_FOUND_UNSEEN_TOTAL,
-    TRADES_MOVED_OFF, TRADES_SILENT_SECONDS, TrackedWallets, chain_readings, needed,
+    self, CU_DAYS_LEFT, ChainWatch, ChainWatches, Condition, ENGINE_BACKPRESSURE,
+    FINALITY_LAG_BLOCKS, HealthDeps, Monitor, Reading, ReconcileWatch, STALLED_WALLETS,
+    SWEEP_FOUND_UNSEEN_TOTAL, TRADES_MOVED_OFF, TRADES_SILENT_SECONDS, TrackedWallets, needed,
 };
 use polyzing_sources::positions::tracker::{PositionTracker, RETRY_AFTER, WalletBoard};
 use polyzing_store::error::StoreResult;
@@ -137,15 +137,12 @@ impl Chain {
             provider.state = state;
         }
     }
-
-    fn readings(&self, now: UtcMillis) -> BTreeMap<SourcePart, Reading> {
-        chain_readings(&self.health, &self.stats, now)
-    }
 }
 
 /// A monitor checked against a chain as the health task would.
 struct Probe {
     monitor: Monitor,
+    watch: ChainWatch,
     needed: BTreeSet<SourcePart>,
     off: BTreeSet<SourcePart>,
 }
@@ -154,13 +151,18 @@ impl Probe {
     fn new(parts: &[Needed]) -> Self {
         Self {
             monitor: Monitor::new(START),
+            watch: ChainWatch::default(),
             needed: needed(&interest(parts)),
             off: BTreeSet::new(),
         }
     }
 
     fn check(&mut self, now: UtcMillis, chain: &Chain) -> Vec<SystemEvent> {
-        let readings = chain.readings(now);
+        let trades_wanted = self.needed.contains(&SourcePart::ChainTrades)
+            && !self.off.contains(&SourcePart::ChainTrades);
+        let readings = self
+            .watch
+            .read(&chain.health, &chain.stats, trades_wanted, now);
         let mut events = self.monitor.check(now, &self.needed, &self.off, &readings);
         events.extend(self.monitor.head(now, &chain.health));
         events
@@ -732,6 +734,49 @@ fn s1_silent_over_30_s_while_heads_arrive_degrades_trades() {
     events.extend(probe.check(at_ms(31_001), &chain));
     assert_eq!(
         events.iter().map(summary).collect::<Vec<_>>(),
+        [(
+            SystemKind::FeedDegraded,
+            Severity::Warn,
+            "degraded".to_owned(),
+            names(&[SourcePart::ChainTrades])
+        )]
+    );
+    assert_eq!(
+        probe.part(SourcePart::ChainHeads).unwrap().state,
+        PartState::Healthy
+    );
+}
+
+#[test]
+fn an_s1_that_never_delivers_is_silent_from_when_a_rule_wanted_it_while_heads_arrive() {
+    // Heads every 2 s; S1 never delivers a log.
+    let heads_only = |probe: &mut Probe, chain: &mut Chain, seconds: std::ops::Range<u64>| {
+        let mut events = Vec::new();
+        for second in seconds {
+            let now = at(second);
+            if second % 2 == 0 {
+                chain.health.head = Some(block(100 + second, now.saturating_sub(SECOND)));
+                chain.health.head_received_at = Some(now);
+            }
+            events.extend(probe.check(now, chain));
+        }
+        events
+    };
+    let mut probe = Probe::new(&[Needed::WalletActivity]);
+    let mut chain = Chain::new().unwrap();
+    // Only wallet rules: no S1, however long heads arrive.
+    let wallets = heads_only(&mut probe, &mut chain, 0..60);
+    assert!(wallets.is_empty(), "{wallets:?}");
+    // A trade rule arrives at 60 s, and the chain task subscribes S1.
+    probe.needed = needed(&interest(&[Needed::WalletActivity, Needed::TakerTrades]));
+    let quiet = heads_only(&mut probe, &mut chain, 60..91);
+    assert!(quiet.is_empty(), "30 s is not over the limit: {quiet:?}");
+    let trades = probe.part(SourcePart::ChainTrades).unwrap();
+    assert_eq!(trades.state, PartState::Healthy);
+    assert_eq!(measured(&trades, TRADES_SILENT_SECONDS), Some(30));
+    let silent = probe.check(at_ms(90_001), &chain);
+    assert_eq!(
+        silent.iter().map(summary).collect::<Vec<_>>(),
         [(
             SystemKind::FeedDegraded,
             Severity::Warn,

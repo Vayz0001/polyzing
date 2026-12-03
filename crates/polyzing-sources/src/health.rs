@@ -3,7 +3,7 @@
 //!
 //! [`Monitor`] keeps the state of every [`SourcePart`]: `Off` when `POLYZING_SOURCES` switched
 //! it off, `Idle` while no compiled rule needs it (A §3.12), and otherwise what its source reports
-//! as a [`Reading`]: [`chain_readings`] from the chain task's health and counters,
+//! as a [`Reading`]: [`ChainWatch`] from the chain task's health and counters,
 //! [`ReconcileWatch`] from the reconciler's, and readings the wiring reports for the parts that
 //! publish none of their own (the CLOB sockets, the catalogue, the resolutions poller). A needed
 //! part nothing reports on stays `Starting`, so `/readyz` never passes on a part no one watches.
@@ -289,15 +289,43 @@ fn feed(health: &ChainHealth, now: UtcMillis) -> Reading {
     }
 }
 
-/// The chain parts' readings at `now`, from the chain task's health and counters: heads, the
-/// four log subscriptions, positions, and the failover standing by.
-#[must_use]
-pub fn chain_readings(
+/// The chain parts' readings, check after check. It remembers since when a rule has wanted S1
+/// while heads arrive: the chain task subscribes S1 as soon as a rule needs it, so an S1 that has
+/// delivered nothing since is silent from then (A §3.9).
+#[derive(Clone, Debug, Default)]
+pub struct ChainWatch {
+    /// The first check of an unbroken run at which S1 was wanted and heads arrived.
+    listening_since: Option<UtcMillis>,
+}
+
+impl ChainWatch {
+    /// The chain parts' readings at `now`, from the chain task's health and counters: heads, the
+    /// four log subscriptions, positions, and the failover standing by. `trades_wanted` says
+    /// whether the chain trades part is needed and not switched off.
+    pub fn read(
+        &mut self,
+        health: &ChainHealth,
+        stats: &ChainStats,
+        trades_wanted: bool,
+        now: UtcMillis,
+    ) -> BTreeMap<SourcePart, Reading> {
+        let feed = feed(health, now);
+        let since = self.listening_since.unwrap_or(now);
+        self.listening_since =
+            (trades_wanted && feed.condition == Condition::Healthy).then_some(since);
+        chain_readings(health, stats, feed, self.listening_since, now)
+    }
+}
+
+/// The chain parts' readings at `now` from `feed`; S1 has been listened to while heads arrive
+/// since `listening_since`.
+fn chain_readings(
     health: &ChainHealth,
     stats: &ChainStats,
+    feed: Reading,
+    listening_since: Option<UtcMillis>,
     now: UtcMillis,
 ) -> BTreeMap<SourcePart, Reading> {
-    let feed = feed(health, now);
     let flowing = feed.condition == Condition::Healthy;
     let mut readings = BTreeMap::new();
 
@@ -353,9 +381,12 @@ pub fn chain_readings(
     trades
         .measurements
         .push(measure(TRADES_MOVED_OFF, flag(moved_off.is_some())));
-    let silent = health
-        .last_trade_log_at
-        .map(|at| now.saturating_duration_since(at));
+    // From S1's last log, or from when it was wanted while heads arrive if that is later.
+    let heard = match (health.last_trade_log_at, listening_since) {
+        (Some(log), Some(since)) => Some(log.max(since)),
+        (log, since) => log.or(since),
+    };
+    let silent = heard.map(|at| now.saturating_duration_since(at));
     if let Some(silent) = silent {
         trades
             .measurements
@@ -865,25 +896,28 @@ async fn observe<S: TenantStore>(
     queue: mpsc::Sender<Raised>,
 ) {
     let mut interval = deps.clock.interval(CHECK_EVERY);
+    let mut chain_watch = ChainWatch::default();
     let mut reconcile = ReconcileWatch::default();
     loop {
         let now = tokio::select! {
             () = stop.stopped() => return,
             now = interval.tick() => now,
         };
+        let needed = needed(&deps.interest.borrow());
         let mut readings = deps.reports.borrow().clone();
         let mut skew = None;
         if let Some(chain) = &deps.chain {
             let health = chain.health.borrow().clone();
             let stats = chain.stats.borrow().clone();
-            readings.extend(chain_readings(&health, &stats, now));
+            let trades_wanted = needed.contains(&SourcePart::ChainTrades)
+                && !deps.off.contains(&SourcePart::ChainTrades);
+            readings.extend(chain_watch.read(&health, &stats, trades_wanted, now));
             skew = monitor.head(now, &health);
         }
         if let Some(stats) = &deps.reconciler {
             let stats = *stats.borrow();
             readings.insert(SourcePart::Reconciler, reconcile.read(&stats, now));
         }
-        let needed = needed(&deps.interest.borrow());
         let events = monitor.check(now, &needed, &deps.off, &readings);
         board.send_replace(monitor.health());
         for event in events.into_iter().chain(skew) {
