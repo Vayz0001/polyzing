@@ -336,6 +336,8 @@ pub(super) struct Feeds {
     pages: Mutex<u64>,
     /// While set, this feed's newest row does not parse, so the walk is blind to every row.
     pub(super) unparsed: Mutex<Option<TradeFeed>>,
+    /// While set, every page of this feed fails.
+    pub(super) failing: Mutex<Option<TradeFeed>>,
 }
 
 impl Feeds {
@@ -362,6 +364,12 @@ impl TradePages for Feeds {
     ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
         Box::pin(async move {
             *lock(&self.pages) += 1;
+            if *lock(&self.failing) == Some(query.feed) {
+                return Err(ApiError::Status {
+                    status: 500,
+                    code: None,
+                });
+            }
             let mut rows = Rows::new();
             rows.parsed = lock(&self.rows)
                 .iter()

@@ -8,14 +8,16 @@
 #![cfg(test)]
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::future::Future;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::event::envelope::{Envelope, Finality};
 use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
-use polyzing_core::event::kinds::{EventKind, RetractReason, Role, TradeLeg};
+use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
 use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, TokenId, TxHash, Wallet};
 use polyzing_core::money::{Price, Rounded, Shares, Side};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
@@ -28,6 +30,7 @@ use polyzing_sources::chain::decode::DecodedLog;
 use polyzing_sources::chain::pipeline::{ChainTask, WalletLedger};
 use polyzing_sources::chain::provider::ProviderRole;
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState};
+use polyzing_sources::data_api::MarketResolver;
 use polyzing_sources::data_api::client::{ApiError, PageLimit, TradesQuery};
 use polyzing_sources::data_api::failover::{
     self, Episode, Failover, FailoverDeps, FailoverState, FailoverStats, STALE_FOR,
@@ -35,7 +38,9 @@ use polyzing_sources::data_api::failover::{
 use polyzing_sources::data_api::feeds::{LegBuilder, MAX_WALK_BACK, TradePages};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, Reconciler};
 use polyzing_sources::data_api::types::{DataCursor, Lenient, Page, Rows, TradeRow};
-use polyzing_store::seen::{SeenChange, SeenState};
+use polyzing_store::chain::{ChainStore, Fill, Gap};
+use polyzing_store::error::{StoreError, StoreResult};
+use polyzing_store::seen::{SeenBlock, SeenChange, SeenFact, SeenFacts, SeenState};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
@@ -195,6 +200,88 @@ fn down(cursor: Option<ChainBlock>) -> ChainHealth {
     )
 }
 
+/// The SQLite store, whose `seen_facts` lookups fail while `failing` is set.
+struct Flaky {
+    store: Arc<SqliteStore>,
+    failing: Mutex<bool>,
+}
+
+impl SeenFacts for Flaky {
+    async fn lookup(&self, keys: &[FactKey], now: UtcMillis) -> StoreResult<Vec<SeenFact>> {
+        if *lock(&self.failing) {
+            return Err(StoreError::TimedOut);
+        }
+        self.store.lookup(keys, now).await
+    }
+
+    fn in_blocks(
+        &self,
+        from: BlockNumber,
+        through: BlockNumber,
+    ) -> impl Future<Output = StoreResult<Vec<SeenFact>>> + Send {
+        self.store.in_blocks(from, through)
+    }
+}
+
+impl ChainStore for Flaky {
+    fn chain_cursor(&self) -> impl Future<Output = StoreResult<Option<ChainBlock>>> + Send {
+        self.store.chain_cursor()
+    }
+
+    fn record_gap(&self, gap: Gap) -> impl Future<Output = StoreResult<()>> + Send {
+        self.store.record_gap(gap)
+    }
+
+    fn gaps_since(
+        &self,
+        since: UtcMillis,
+        limit: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<Vec<Gap>>> + Send {
+        self.store.gaps_since(since, limit)
+    }
+
+    fn record_fills(&self, fills: Vec<Fill>) -> impl Future<Output = StoreResult<()>> + Send {
+        self.store.record_fills(fills)
+    }
+
+    fn fills_between(
+        &self,
+        wallets: &[Wallet],
+        from: UtcMillis,
+        to: UtcMillis,
+        limit: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<Vec<Fill>>> + Send {
+        self.store.fills_between(wallets, from, to, limit)
+    }
+}
+
+/// A market resolver that holds every build until `open` lets it go, telling `entered` when
+/// one waits.
+struct Gate {
+    entered: watch::Sender<bool>,
+    open: tokio::sync::Semaphore,
+}
+
+impl MarketResolver for Gate {
+    fn markets<'a>(&'a self, tokens: &'a [TokenId]) -> BoxFuture<'a, Vec<MarketLink>> {
+        Box::pin(async move {
+            self.entered.send_replace(true);
+            let _permit = self.open.acquire().await.unwrap();
+            vec![MarketLink::Unknown; tokens.len()]
+        })
+    }
+}
+
+/// Whether the leg of `key` the lane took went out delayed.
+fn delayed(lane: &Lane, key: &FactKey) -> bool {
+    lock(&lane.book)
+        .legs
+        .iter()
+        .find(|leg| leg.fact_key == *key)
+        .unwrap()
+        .delayed
+}
+
 /// The poller alone, on a chain health set by hand.
 struct Bench {
     clock: ManualClock,
@@ -204,6 +291,8 @@ struct Bench {
     lane: Arc<Lane>,
     feeds: Arc<dyn TradePages>,
     rows: Arc<Feeds>,
+    /// The store the poller reads, which fails `seen_facts` lookups on demand.
+    flaky: Arc<Flaky>,
     poller: Option<(Failover, StopTrigger)>,
     next_poll: Option<UtcMillis>,
     _dir: TempDir,
@@ -218,11 +307,16 @@ impl Bench {
         let store = Arc::new(SqliteStore::open(&path, Arc::clone(&shared)).await.unwrap());
         let lane = Arc::new(Lane::new(Arc::clone(&store), shared));
         let rows = Arc::new(Feeds::default());
+        let flaky = Arc::new(Flaky {
+            store: Arc::clone(&store),
+            failing: Mutex::new(false),
+        });
         Self {
             clock,
             health: watch::Sender::new(health),
             interest: watch::Sender::new(Arc::new(wanted)),
             store,
+            flaky,
             lane,
             feeds: Arc::clone(&rows) as Arc<dyn TradePages>,
             rows,
@@ -237,6 +331,10 @@ impl Bench {
     }
 
     fn start(&mut self) {
+        self.start_with(builder());
+    }
+
+    fn start_with(&mut self, builder: LegBuilder) {
         let (stop, signal) = stop_signal();
         let poller = failover::spawn(
             FailoverDeps {
@@ -244,10 +342,10 @@ impl Bench {
                 health: self.health.subscribe(),
                 feeds: Arc::clone(&self.feeds),
                 limit: PageLimit::MAX,
-                store: Arc::clone(&self.store),
+                store: Arc::clone(&self.flaky),
                 facts: Arc::clone(&self.lane) as Arc<dyn FactSink>,
                 interest: self.interest.subscribe(),
-                builder: builder(),
+                builder,
             },
             signal,
         );
@@ -722,7 +820,8 @@ async fn the_watermark_trails_the_newest_row_by_a_minute() {
     b.poll().await;
     let newer = row(wallet(0x0f), 4, START.saturating_add(seconds(20)));
     b.rows.taker(&newer);
-    b.poll().await;
+    // Read until the reads are past it: a row dated after a read never moves the watermark.
+    b.polls(5).await;
     // The newest row is now 20 s later, so the watermark is 40 s before START.
     b.rows.taker(&too_late);
     b.polls(2).await;
@@ -750,6 +849,244 @@ async fn a_full_only_row_the_taker_walk_cannot_see_waits_for_its_role() {
     *lock(&b.rows.unparsed) = None;
     b.polls(2).await;
     assert_eq!(b.lane.api_legs(), [key(&made, Role::Maker)]);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn with_no_cursor_reads_start_a_minute_before_the_episode() {
+    let mut b = Bench::new(trades(), down(None)).await;
+    // The episode starts at the first turn, 3 s after START.
+    let started = START.saturating_add(POLL);
+    let before = row(wallet(0x0c), 1, started.saturating_sub(seconds(61)));
+    let within = row(wallet(0x0d), 2, started.saturating_sub(seconds(50)));
+    b.rows.taker(&before);
+    b.rows.taker(&within);
+    b.start();
+    b.polls(3).await;
+    assert_eq!(b.state().episode.unwrap().started_at, started);
+    let stats = b.stats();
+    assert_eq!(
+        (stats.waiting, stats.legs),
+        (1, 0),
+        "only the row after the episode's start minus a minute: {stats:?}"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_leg_that_waited_for_the_cursor_goes_out_after_newer_rows_moved_the_watermark() {
+    let mut b = Bench::new(trades(), down(None)).await;
+    let first = row(wallet(0x0c), 1, START);
+    b.rows.taker(&first);
+    b.start();
+    b.polls(32).await;
+    let later = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert!(b.lane.api_legs().is_empty());
+    assert_eq!(b.stats().waiting, 2);
+    let known = block(70_000_000, START.saturating_sub(seconds(10)));
+    b.set_health(down(Some(known)));
+    b.polls(2).await;
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![key(&first, Role::Taker), key(&later, Role::Taker)];
+    wanted.sort();
+    assert_eq!(sent, wanted, "{:?}", b.stats());
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_cursor_found_mid_episode_leaves_rows_at_or_before_it_to_the_reconciler() {
+    let mut b = Bench::new(trades(), down(None)).await;
+    let below = row(wallet(0x0c), 1, START.saturating_sub(seconds(20)));
+    let above = row(wallet(0x0d), 2, START);
+    b.rows.taker(&below);
+    b.rows.taker(&above);
+    b.start();
+    b.polls(2).await;
+    assert_eq!(b.stats().waiting, 2);
+    let known = block(70_000_000, START.saturating_sub(seconds(10)));
+    b.set_health(down(Some(known)));
+    b.polls(3).await;
+    assert_eq!(b.lane.api_legs(), [key(&above, Role::Taker)]);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_row_dated_after_the_read_never_moves_the_watermark() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let tomorrow = row(wallet(0x0c), 1, START.saturating_add(seconds(86_400)));
+    b.rows.add(TradeFeed::Full, tomorrow);
+    b.start();
+    b.polls(2).await;
+    let fresh = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&fresh);
+    b.polls(3).await;
+    assert_eq!(b.lane.api_legs(), [key(&fresh, Role::Taker)]);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_read_cut_short_leaves_the_watermark() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    *lock(&b.rows.failing) = Some(TradeFeed::Taker);
+    b.start();
+    b.polls(9).await;
+    // The taker feed fails while the full feed shows a newer row of another wallet.
+    let older = row(wallet(0x0c), 1, START.saturating_sub(seconds(40)));
+    b.rows.taker(&older);
+    b.rows.add(TradeFeed::Full, row(wallet(0x0d), 2, b.now()));
+    b.poll().await;
+    assert!(b.lane.api_legs().is_empty());
+    assert!(b.stats().failed_reads >= 10, "{:?}", b.stats());
+    *lock(&b.rows.failing) = None;
+    b.poll().await;
+    assert_eq!(b.lane.api_legs(), [key(&older, Role::Taker)]);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_failing_seen_facts_lookup_sends_nothing_until_it_reads_again() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let known = row(wallet(0x0c), 1, START);
+    let new = row(wallet(0x0d), 2, START);
+    b.seen(&key(&known, Role::Taker), false).await;
+    b.rows.taker(&known);
+    b.rows.taker(&new);
+    *lock(&b.flaky.failing) = true;
+    b.start();
+    b.polls(3).await;
+    assert!(b.lane.api_legs().is_empty());
+    assert_eq!(b.stats().failed_reads, 3);
+    *lock(&b.flaky.failing) = false;
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&new, Role::Taker)]);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_turn_that_finds_the_chain_fresh_before_it_sends_sends_nothing() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let one = row(wallet(0x0c), 1, START);
+    b.rows.taker(&one);
+    let gate = Arc::new(Gate {
+        entered: watch::Sender::new(false),
+        open: tokio::sync::Semaphore::new(0),
+    });
+    let mut entered = gate.entered.subscribe();
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&gate) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    let due = b.next_poll.unwrap();
+    b.clock.advance(POLL);
+    let held = tokio::time::timeout(PATIENCE, entered.wait_for(|entered| *entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the build never asked for markets");
+    // Recovery: a provider is fresh, and the chain commits its leg of the key.
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    let leg = key(&one, Role::Taker);
+    let hash = BlockHash::from_bytes([0x5c; 32]);
+    b.lane
+        .seen(
+            &leg,
+            SeenChange::First(SeenState {
+                revision: 0,
+                content_hash: ContentHash::of_json(&json!({ "chain": true })),
+                block: Some(SeenBlock {
+                    number: BlockNumber::new(70_000_030),
+                    hash: Some(hash),
+                }),
+            }),
+            b.now(),
+        )
+        .await;
+    gate.open.add_permits(100);
+    let (poller, _) = b.poller.as_ref().unwrap();
+    let turned = waited(&poller.stats, PATIENCE, |stats| {
+        stats.checked_at >= Some(due)
+    })
+    .await;
+    assert!(turned);
+    b.next_poll = Some(due.saturating_add(POLL));
+    assert!(
+        b.lane.api_legs().is_empty(),
+        "nothing sent once heads are fresh"
+    );
+    let seen = b
+        .store
+        .lookup(std::slice::from_ref(&leg), b.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen[0].state.block.unwrap().hash,
+        Some(hash),
+        "the chain's hash kept"
+    );
+    b.poll().await;
+    assert_eq!(b.state(), FailoverState::default());
+    assert!(b.lane.api_legs().is_empty());
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_failover_leg_of_a_row_over_a_minute_old_at_send_goes_out_delayed() {
+    let old_cursor = block(70_000_000, START.saturating_sub(seconds(600)));
+    let mut b = Bench::new(trades(), down(Some(old_cursor))).await;
+    // Sent at the first turn, 3 s after START.
+    let sent_at = START.saturating_add(POLL);
+    let late = row(wallet(0x0c), 1, sent_at.saturating_sub(seconds(61)));
+    let minute = row(wallet(0x0d), 2, sent_at.saturating_sub(seconds(60)));
+    let fresh = row(wallet(0x0e), 3, START);
+    for one in [&late, &minute, &fresh] {
+        b.rows.taker(one);
+    }
+    b.start();
+    b.poll().await;
+    assert_eq!(b.lane.api_legs().len(), 3);
+    assert!(delayed(&b.lane, &key(&late, Role::Taker)));
+    assert!(!delayed(&b.lane, &key(&minute, Role::Taker)));
+    assert!(!delayed(&b.lane, &key(&fresh, Role::Taker)));
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn failover_legs_go_out_delayed_after_five_failed_reads_in_a_row() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    // The full feed fails; taker rows still make legs.
+    *lock(&b.rows.failing) = Some(TradeFeed::Full);
+    b.start();
+    b.polls(3).await;
+    let fourth = row(wallet(0x0c), 1, b.now());
+    b.rows.taker(&fourth);
+    b.poll().await;
+    let fifth = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&fifth);
+    b.poll().await;
+    assert_eq!(b.stats().failed_reads, 5);
+    *lock(&b.rows.failing) = None;
+    b.poll().await;
+    let after = row(wallet(0x0e), 3, b.now());
+    b.rows.taker(&after);
+    b.poll().await;
+    assert_eq!(b.lane.api_legs().len(), 3);
+    assert!(
+        !delayed(&b.lane, &key(&fourth, Role::Taker)),
+        "4 failed reads"
+    );
+    assert!(
+        delayed(&b.lane, &key(&fifth, Role::Taker)),
+        "5 failed reads"
+    );
+    assert!(
+        !delayed(&b.lane, &key(&after, Role::Taker)),
+        "a whole read since"
+    );
     b.stop().await;
 }
 

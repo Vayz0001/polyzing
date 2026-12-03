@@ -4,13 +4,20 @@
 //! and U34b's reconciler retracts a leg whose role the feeds got wrong.
 //!
 //! An episode starts at the chain cursor's block time ([`ChainHealth::cursor`], else the stored
-//! cursor): rows at or before it are the reconciler's. The watermark lives in memory, the newest
-//! row read minus [`WATERMARK_LAG`], and never drops below the cursor's time; a walk never reads
-//! more than 2 h back. A row the watermark passes before its role can be told, or before every
-//! fill of it was read, is left to the reconciler after recovery.
+//! cursor): rows at or before it are the reconciler's. With no cursor known it reads from a minute
+//! before the episode started, and its legs wait; once a cursor is known the watermark is set to
+//! its block time, so the rows that waited are read again and go out. The watermark lives in
+//! memory: the newest row a complete read returned, among the rows timed at or before that read,
+//! minus [`WATERMARK_LAG`]. A read cut short leaves it where it was, and a walk never reads more
+//! than 2 h back. A row the watermark passes before its role can be told, or before every fill of
+//! it was read, is left to the reconciler after recovery.
 //!
 //! A leg goes out once per episode: a key whose leg was sent, or found in `seen_facts` in either
 //! role (retracted or not), is not sent again, so a restart during an outage re-emits nothing.
+//! Health is checked again before each send: once a provider is fresh the turn sends nothing more,
+//! so a provisional leg never follows the chain's leg of the same key while the chain catches up.
+//! A leg goes out `delayed` (A §3.9) when its row is more than [`DELAYED_AFTER`] old as it is
+//! sent, or after [`DELAYED_FAILURES`] failed reads in a row.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +48,12 @@ pub const STALE_FOR: Duration = Duration::from_secs(10);
 /// How far behind the newest row read the watermark stays, so a row the API publishes late is
 /// still read (A §3.8).
 pub const WATERMARK_LAG: Duration = Duration::from_secs(60);
+
+/// A leg whose row is older than this when it is sent goes out delayed (A §3.9).
+pub const DELAYED_AFTER: Duration = Duration::from_secs(60);
+
+/// After this many failed reads in a row, legs go out delayed until a read is whole (A §3.9).
+pub const DELAYED_FAILURES: u32 = 5;
 
 /// What the poller runs on. U45 passes the chain task's `ChainTask::health` watch, the Data API
 /// client as `feeds` (it takes every page from the page budget), the client's page size, the
@@ -130,6 +143,7 @@ where
         counts: FailoverStats::default(),
         started,
         running: None,
+        failures: 0,
     };
     Failover {
         state,
@@ -188,6 +202,8 @@ struct Poller<S> {
     /// When the poller started: the chain counts as quiet from then while no head has arrived.
     started: UtcMillis,
     running: Option<Running>,
+    /// Failed reads in a row, the read in progress included.
+    failures: u32,
 }
 
 impl<S> Poller<S>
@@ -270,10 +286,18 @@ where
         });
         self.running = Some(Running {
             episode,
-            watermark: cursor.map(|cursor| cursor.time),
+            // With no cursor, rows from just before the outage: nothing is sent until one is
+            // known, and the reconciler has every row at or before it.
+            watermark: Some(cursor.map_or(now.saturating_sub(WATERMARK_LAG), |cursor| cursor.time)),
             settled: HashMap::new(),
             waiting: HashMap::new(),
         });
+    }
+
+    /// Counts a failed read, and one more in a row.
+    fn fail(&mut self) {
+        self.count(Count::FailedRead);
+        self.failures = self.failures.saturating_add(1);
     }
 
     fn end(&mut self) {
@@ -308,7 +332,8 @@ where
             && let Some(cursor) = self.cursor(published).await
         {
             running.episode.cursor = Some(cursor);
-            running.watermark = running.watermark.max(Some(cursor.time));
+            // Rows the watermark passed while legs waited are read again from the cursor.
+            running.watermark = Some(cursor.time);
             self.state.send_replace(FailoverState {
                 episode: Some(running.episode),
             });
@@ -336,8 +361,10 @@ where
         .await;
         self.count(Count::Read);
         let whole = both.full.covered().is_some() && both.taker.covered().is_some();
-        if !whole {
-            self.count(Count::FailedRead);
+        if whole {
+            self.failures = 0;
+        } else {
+            self.fail();
         }
         let groups: Vec<RowGroup> = group(&both, &followed)
             .into_iter()
@@ -348,7 +375,9 @@ where
             .collect();
         if !groups.is_empty() {
             let Some(unseen) = self.unseen(running, groups, now).await else {
-                self.count(Count::FailedRead);
+                if whole {
+                    self.fail();
+                }
                 return Ok(());
             };
             self.emit(running, &unseen, now).await?;
@@ -434,10 +463,18 @@ where
                 }
             }
         }
-        for leg in built.legs {
+        let failing = self.failures >= DELAYED_FAILURES;
+        for mut leg in built.legs {
+            // Heads came back while this turn read: the chain's legs win, and the rows are left
+            // to the reconciler.
+            if fresh(&self.deps.health.borrow()) {
+                return Ok(());
+            }
             let settles = leg_row(&leg.envelope.fact_key)
                 .and_then(|key| times.get_key_value(&key))
                 .map(|(key, at)| (*key, *at));
+            let old = settles.is_some_and(|(_, at)| at < now.saturating_sub(DELAYED_AFTER));
+            leg.envelope.delayed = failing || old;
             self.deps
                 .facts
                 .send(FactsItem::Fact(Box::new(leg.envelope)))
@@ -463,13 +500,19 @@ fn group_at(group: &RowGroup) -> UtcMillis {
         .unwrap_or(UtcMillis::from_millis(0))
 }
 
-/// The newest row of either feed.
+/// The newest row of either complete walk, among the rows timed at or before the walk: a row
+/// dated in the future never moves the watermark.
 fn newest(both: &Read) -> Option<UtcMillis> {
-    both.full
-        .rows
-        .iter()
-        .chain(&both.taker.rows)
-        .map(|row| row.at)
+    [&both.full, &both.taker]
+        .into_iter()
+        .filter_map(|walk| {
+            let through = walk.covered()?.through;
+            walk.rows
+                .iter()
+                .map(|row| row.at)
+                .filter(|at| *at <= through)
+                .max()
+        })
         .max()
 }
 
