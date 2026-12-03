@@ -24,9 +24,9 @@ use polyzing_sources::chain::decode::v2_condition;
 use polyzing_sources::data_api::MarketResolver;
 use polyzing_sources::data_api::client::{ApiError, DataApiClient, PageLimit, TradesQuery};
 use polyzing_sources::data_api::feeds::{
-    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, NoExchange, Reached, Read, Refused,
-    RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk, WalkError, WalkOutcome, Watermarks,
-    group, read, walk,
+    Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, NoExchange, Reached, Read,
+    Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk, WalkError, WalkOutcome,
+    Watermarks, group, read, walk,
 };
 use polyzing_sources::data_api::types::{DataCursor, Lenient, Page, Rows, TradeRow};
 use polyzing_testkit::clock::ManualClock;
@@ -465,6 +465,7 @@ fn walked(feed: TradeFeed, rows: Vec<TradeRow>, window: Option<(i64, i64)>) -> W
         rows,
         pages: 1,
         rejected: 0,
+        truncated_at: None,
         outcome,
     }
 }
@@ -615,6 +616,8 @@ fn rows_group(rows: Vec<TradeRow>, seen: Seen) -> RowGroup {
         key,
         taker,
         full,
+        taker_fills: Fills::Whole,
+        full_fills: Fills::Whole,
         seen,
     }
 }
@@ -1001,4 +1004,92 @@ async fn the_page_budget_holds_for_an_hour_of_failover_at_five_times_volume() {
 fn the_cadences_are_15_and_3_seconds() {
     assert_eq!(Cadence::Reconcile.period(), Duration::from_secs(15));
     assert_eq!(Cadence::Failover.period(), Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_transaction_split_across_a_failed_continuation_builds_no_leg_until_read_whole() {
+    let clock = ManualClock::new(START);
+    let fake = FakeDataApi::spawn().await.unwrap();
+    let now = secs(START);
+    let whole = row(wallet(0x01), tx(1), at_secs(now));
+    let first_fill = row(wallet(0x02), tx(2), at_secs(now - 1));
+    let second_fill = sized(
+        row(wallet(0x02), tx(2), at_secs(now - 1)),
+        2_000_000,
+        500_000,
+    );
+    let older = row(wallet(0x03), tx(3), at_secs(now - 2));
+    let first = rows_page(&[whole.clone(), first_fill.clone()], Some("p2"));
+    let second = rows_page(&[second_fill, older], None);
+    let failures = Arc::new(Mutex::new(vec![page_error(500)]));
+    let queued = Arc::clone(&failures);
+    fake.on("/v2/trades", move |request| {
+        if param(request, "cursor").is_none() {
+            return first.clone();
+        }
+        let mut queued = queued.lock().unwrap_or_else(PoisonError::into_inner);
+        if queued.is_empty() {
+            second.clone()
+        } else {
+            queued.remove(0)
+        }
+    });
+    let (client, _) = client(&clock, &fake.origin());
+    let resolver = Recording::new(MarketLink::Unknown);
+    let watermark = Some(at_secs(now - 10));
+    let no_full = || walked(TradeFeed::Full, Vec::new(), Some((now - 10, now)));
+
+    let cut = bounded(walk(&client, &clock, TradeFeed::Taker, limit(2), watermark)).await;
+    assert!(cut.covered().is_none());
+    assert_eq!(cut.truncated_at, Some(at_secs(now - 1)));
+    let groups = group(
+        &Read {
+            full: no_full(),
+            taker: cut,
+        },
+        &BTreeSet::new(),
+    );
+    let fills: Vec<(RowKey, Fills)> = groups.iter().map(|g| (g.key, g.taker_fills)).collect();
+    assert_eq!(
+        fills,
+        [
+            (RowKey::of(&whole), Fills::Whole),
+            (RowKey::of(&first_fill), Fills::Partial),
+        ]
+    );
+    let built = builder(&resolver)
+        .build(&groups, Some(reference()), START)
+        .await
+        .unwrap();
+    assert_eq!(built.legs.len(), 1, "the newer transaction is whole");
+    assert_eq!(
+        built.refused,
+        [Refused {
+            key: RowKey::of(&first_fill),
+            reason: LegError::Incomplete,
+        }]
+    );
+
+    let read_whole = bounded(walk(&client, &clock, TradeFeed::Taker, limit(2), watermark)).await;
+    assert_eq!(read_whole.truncated_at, None);
+    let groups = group(
+        &Read {
+            full: no_full(),
+            taker: read_whole,
+        },
+        &BTreeSet::new(),
+    );
+    let built = builder(&resolver)
+        .build(&groups, Some(reference()), START)
+        .await
+        .unwrap();
+    assert!(built.refused.is_empty());
+    let split = built
+        .legs
+        .iter()
+        .map(leg_of)
+        .find(|leg| leg.tx == tx(2))
+        .expect("the split transaction's leg");
+    assert_eq!((split.fills, split.shares), (2, shares(3_000_000)));
+    fake.shutdown().await.unwrap();
 }

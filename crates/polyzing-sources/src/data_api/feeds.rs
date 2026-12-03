@@ -8,7 +8,9 @@
 //!   row the API served at the read, timed after the floor and up to the read, was on a fully
 //!   read page. A page that fails ends the walk with no coverage, whatever pages came before it,
 //!   so a caller never advances a watermark past rows it did not read. Rows the API publishes
-//!   after the read, timed before it, are not covered: callers gate rows by their own lag.
+//!   after the read, timed before it, are not covered: callers gate rows by their own lag. The
+//!   rows of the pages read before a failure are kept, but a transaction at the oldest time read
+//!   may go on in the failed page, so its group is [`Fills::Partial`] and builds no leg.
 //! - **Duplicates.** Rows carry no id, and a feed moving under a keyset walk can serve a row on
 //!   two pages. A row counts as many times as the page holding it most often holds it, so a
 //!   repeat across pages counts once while two identical fills on one page count twice.
@@ -113,6 +115,9 @@ pub struct Walk {
     pub pages: u32,
     /// Rows the pages held that did not parse; U29's client counts and logs them.
     pub rejected: usize,
+    /// After a page failed: the oldest time read. A transaction's rows share its time, so a row
+    /// timed at or before it may have fills on the page that failed; newer rows are whole.
+    pub truncated_at: Option<UtcMillis>,
     /// What the walk covered, or why it covered nothing.
     pub outcome: WalkOutcome,
 }
@@ -128,8 +133,18 @@ impl Walk {
     }
 
     fn failed(mut self, error: WalkError) -> Self {
+        self.truncated_at = self.rows.iter().map(|row| row.at).min();
         self.outcome = WalkOutcome::Failed(error);
         self
+    }
+
+    /// Whether every fill of a transaction timed `at` was on a page this walk read.
+    fn whole_at(&self, at: UtcMillis) -> Fills {
+        if self.truncated_at.is_some_and(|truncated| at <= truncated) {
+            Fills::Partial
+        } else {
+            Fills::Whole
+        }
     }
 }
 
@@ -210,6 +225,7 @@ pub async fn walk(
         rows: Vec::new(),
         pages: 0,
         rejected: 0,
+        truncated_at: None,
         outcome: WalkOutcome::Covered(Covered {
             after,
             through,
@@ -358,8 +374,21 @@ pub struct RowGroup {
     pub taker: Vec<TradeRow>,
     /// Its full-feed rows, kept only for followed wallets.
     pub full: Vec<TradeRow>,
+    /// Whether its taker-feed rows are all of its taker-feed fills.
+    pub taker_fills: Fills,
+    /// Whether its full-feed rows are all of its full-feed fills.
+    pub full_fills: Fills,
     /// Which feeds it appeared in.
     pub seen: Seen,
+}
+
+/// Whether a group holds every fill a feed has of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fills {
+    /// Every page that could hold its fills was read.
+    Whole,
+    /// A page after the one holding its rows failed, and may hold more of its fills.
+    Partial,
 }
 
 /// Which feeds a key appeared in.
@@ -403,6 +432,8 @@ pub fn group(read: &Read, followed: &BTreeSet<Wallet>) -> Vec<RowGroup> {
                     key,
                     taker: Vec::new(),
                     full: Vec::new(),
+                    taker_fills: Fills::Whole,
+                    full_fills: Fills::Whole,
                     seen: Seen::FullUnchecked,
                 });
                 *entry.insert(groups.len().saturating_sub(1))
@@ -428,6 +459,18 @@ pub fn group(read: &Read, followed: &BTreeSet<Wallet>) -> Vec<RowGroup> {
     }
     let taker_window = read.taker.covered();
     for group in &mut groups {
+        let partial = |walk: &Walk, rows: &[TradeRow]| {
+            if rows
+                .iter()
+                .any(|row| walk.whole_at(row.at) == Fills::Partial)
+            {
+                Fills::Partial
+            } else {
+                Fills::Whole
+            }
+        };
+        group.taker_fills = partial(&read.taker, &group.taker);
+        group.full_fills = partial(&read.full, &group.full);
         group.seen = match (group.taker.is_empty(), group.full.is_empty()) {
             (false, true) => Seen::Taker,
             (false, false) => Seen::TakerAndFull,
@@ -482,6 +525,10 @@ pub enum LegError {
     /// The feeds do not tell its role yet ([`Seen::FullUnchecked`]).
     #[error("the role cannot be inferred from the feeds")]
     RoleUnknown,
+    /// A page that may hold more of its fills failed ([`Fills::Partial`]): it waits for a whole
+    /// read rather than make a leg short of fills.
+    #[error("a page that may hold more of its fills was not read")]
+    Incomplete,
     /// Its rows make no price: no shares.
     #[error(transparent)]
     Fill(#[from] FillError),
@@ -621,10 +668,13 @@ impl LegBuilder {
         rounded: &mut RoundedRows,
     ) -> Result<(TradeLeg, UtcMillis), LegError> {
         let role = group.seen.role().ok_or(LegError::RoleUnknown)?;
-        let rows = match role {
-            Role::Taker => &group.taker,
-            Role::Maker => &group.full,
+        let (rows, fills) = match role {
+            Role::Taker => (&group.taker, group.taker_fills),
+            Role::Maker => (&group.full, group.full_fills),
         };
+        if fills == Fills::Partial {
+            return Err(LegError::Incomplete);
+        }
         let first = rows.first().ok_or(LegError::Fill(FillError::ZeroShares))?;
         let mut shares = Shares::ZERO;
         let mut exact: u128 = 0;
