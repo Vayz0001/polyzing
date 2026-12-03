@@ -2950,7 +2950,9 @@ where
         self.take_ledger(out, Made::Answered).await?;
         let through = self
             .through(round, canonical)
-            .map(|through| through.min(bound));
+            .map(|through| through.min(bound))
+            .and_then(|through| self.below_unconfirmed(through, canonical))
+            .filter(|through| *through >= round.from);
         let through_block = through.and_then(|through| {
             if through == round.to.number {
                 Some(round.to)
@@ -3041,6 +3043,27 @@ where
             self.stalled.clear();
         }
         Ok(())
+    }
+
+    /// `through`, or right below the lowest position change sent pending at or below it whose
+    /// block `canonical` holds no hash of: one sent while the round's check was out, at a block it
+    /// read no header of. A later round reads that header and confirms the change before its step
+    /// passes the block.
+    fn below_unconfirmed(
+        &self,
+        through: BlockNumber,
+        canonical: &BTreeMap<BlockNumber, BlockHash>,
+    ) -> Option<BlockNumber> {
+        let unknown = self
+            .positions_pending
+            .values()
+            .map(|pending| pending.block)
+            .filter(|block| *block <= through && !canonical.contains_key(block))
+            .min();
+        match unknown {
+            Some(block) => previous(block),
+            None => Some(through),
+        }
     }
 
     /// Gives up the position drafts of answers whose block the round shows at another hash. No

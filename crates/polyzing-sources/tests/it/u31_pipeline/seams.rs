@@ -47,6 +47,8 @@ struct Step {
     alerted: BTreeSet<FactKey>,
     /// The facts the engine had retracted by then.
     retracted: Vec<FactKey>,
+    /// The facts the engine had taken final by then.
+    finals: BTreeSet<FactKey>,
 }
 
 /// What the scripted ledger does and what it was asked: the test changes it while the chain task
@@ -168,6 +170,7 @@ impl WalletLedger for Scripted {
             through,
             alerted: book.alerts.keys().cloned().collect(),
             retracted: book.retracted.clone(),
+            finals: book.finals.clone(),
         });
         Vec::new()
     }
@@ -1752,5 +1755,80 @@ async fn a_pending_position_is_confirmed_final_at_the_step_but_not_after_its_ret
         book.alerts.get(&gone),
         Some(&1),
         "a confirmation never brings it back"
+    );
+}
+
+#[tokio::test]
+async fn a_draft_sent_pending_while_a_sweep_is_checked_is_confirmed_final_before_the_step_past_it() {
+    let mut rig = Rig::new(trades()).await;
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    let a = rig.block(Vec::new()).await;
+    let b = rig.block(Vec::new()).await;
+    let at = |rig: &Rig, n| BlockHash::from_str(&rig.model().hash_of(n)).unwrap();
+    // The first draft's block holds no log a sweep reads, so every round reads its header. No
+    // step passes it until a round reaches past block b.
+    lock(&script).held_from = Some(BlockNumber::new(a));
+    let first = draft(wallet(197), 7, 1970, a, at(&rig, a));
+    let second = draft(wallet(197), 8, 1971, b, at(&rig, b));
+    let (first_key, second_key) = (first.change.fact_key(), second.change.fact_key());
+    lock(&script)
+        .polls
+        .push_back(sending(vec![PositionFact::Changed(first)]));
+    rig.until("block b is final and the first draft out", 20, |rig| {
+        rig.model().finalized() > b && rig.alerts(&first_key) == 1
+    })
+    .await;
+    // The hot provider fails block a's header and the standby answers nothing: the next round's
+    // check stays out.
+    let hidden = hide_headers(&rig);
+    let asked = |rig: &Rig| {
+        rig.hot
+            .calls()
+            .iter()
+            .filter(|call| call.method == "eth_getBlockByNumber" && call.params[0] == quantity(a))
+            .count()
+    };
+    let before = asked(&rig);
+    lock(&hidden).insert(a);
+    rig.standby.freeze();
+    for _ in 0..30 {
+        if asked(&rig) > before {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert!(asked(&rig) > before, "a round checks block a");
+    assert!(rig.stats().jobs > 0, "its check is out");
+    // Meanwhile the hold goes and the ledger sends a draft at block b, in the round's range.
+    {
+        let mut script = lock(&script);
+        script.held_from = None;
+        script
+            .polls
+            .push_back(sending(vec![PositionFact::Changed(second)]));
+    }
+    for _ in 0..5 {
+        if rig.alerts(&second_key) == 1 {
+            break;
+        }
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&second_key), 1, "the second draft goes out");
+    assert!(!rig.book().finals.contains(&second_key), "pending");
+    lock(&hidden).remove(&a);
+    rig.standby.thaw();
+    rig.until("finality passes block b", 30, |rig| rig.cursor() >= b)
+        .await;
+    let script = lock(&script);
+    let step = script
+        .steps
+        .iter()
+        .find(|step| step.through.get() >= b)
+        .unwrap();
+    assert!(step.finals.contains(&first_key));
+    assert!(
+        step.finals.contains(&second_key),
+        "confirmed final before the step past its block"
     );
 }
