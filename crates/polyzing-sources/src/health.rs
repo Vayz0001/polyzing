@@ -21,8 +21,9 @@
 //! **Clock skew** is measured only on a fresh head (A §3.9): a head newer than the last one seen,
 //! read within [`READ_WITHIN`] of its receipt, and received within [`HEADS_EVERY`] of the head
 //! before it (heads were flowing). Receipt time minus header time beyond [`SKEW_LIMIT`] raises
-//! `system.clock_skew` once fresh heads have shown it for [`SKEW_CONFIRM`] of receipt time, during
-//! which header times advanced no more than receipt times plus [`HEADER_SLACK`]: a provider
+//! `system.clock_skew` once fresh heads in a row have shown it for [`SKEW_CONFIRM`] of receipt
+//! time, during which header times advanced no more than receipt times plus [`HEADER_SLACK`]; a
+//! head that is not fresh ends the run, so a run never reaches across a stall. A provider
 //! catching up after a stall delivers old headers faster than blocks are made, so its lag shrinks
 //! and the run starts again, while a skewed clock shows the same offset on every head. Fresh heads
 //! within the limit for as long raise its recovery: an `info` `system.clock_skew` with `status:
@@ -580,6 +581,8 @@ impl Skew {
             && received >= previous.received
             && received.saturating_duration_since(previous.received) <= HEADS_EVERY;
         if !fresh {
+            // A gap or a late read ends the run: heads on either side of it say nothing together.
+            self.run = None;
             return None;
         }
         let skew_ms = received.as_millis().saturating_sub(head.time.as_millis());

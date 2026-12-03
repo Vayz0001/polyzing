@@ -553,6 +553,54 @@ fn a_head_read_late_or_after_a_gap_is_not_measured() {
 }
 
 #[test]
+fn a_skewed_head_before_a_stall_does_not_start_a_run_its_backlog_completes() {
+    let mut probe = Probe::new(&[Needed::TakerTrades]);
+    let mut chain = Chain::new().unwrap();
+    let mut number = 100;
+    let mut events = steady(&mut probe, &mut chain, &mut number, (0, 20), 900);
+    // Two slow heads, the second 5.1 s behind its receipt, then a stall: the run that head starts
+    // must not reach across the stall to the backlog's first fresh heads.
+    for (time, received) in [(at_ms(18_900), at(22)), (at_ms(20_900), at(26))] {
+        number += 1;
+        chain.head(number, time, received);
+        events.extend(probe.check(received, &chain));
+    }
+    for second in 27..56 {
+        events.extend(probe.check(at(second), &chain));
+    }
+    for step in 1..=17 {
+        number += 1;
+        let received = at_ms(56_000 + step * 20);
+        let time = at_ms(20_900 + step * 2_000);
+        chain.head(number, time, received);
+        events.extend(probe.check(received, &chain));
+    }
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != SystemKind::ClockSkew),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_run_ends_at_a_head_that_is_not_fresh() {
+    let mut probe = Probe::new(&[Needed::TakerTrades]);
+    let mut chain = Chain::new().unwrap();
+    let mut events = Vec::new();
+    for (number, (received, time)) in (100..).zip([(16, 12), (20, 14), (50, 16), (51, 18)]) {
+        chain.head(number, at(time), at(received));
+        events.extend(probe.check(at(received), &chain));
+    }
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != SystemKind::ClockSkew),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn the_governor_moving_s1_off_the_standby_degrades_trades_once_and_shows_cu_days() {
     let mut probe = Probe::new(&[Needed::TakerTrades]);
     let mut chain = Chain::new().unwrap();
