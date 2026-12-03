@@ -8,12 +8,15 @@
 //! publish none of their own (the CLOB sockets, the catalogue, the resolutions poller). A needed
 //! part nothing reports on stays `Starting`, so `/readyz` never passes on a part no one watches.
 //!
-//! **Events.** States fall in three classes: fine (off, idle, starting, healthy), degraded, and
-//! stale (stale, down). A check raises one `system.feed_stale` (warn) for the parts that became
-//! stale, one `system.feed_degraded` (warn) for those that became degraded, and one
-//! `system.feed_recovered` (info) for those that left either class for fine, with the class each
-//! left in `recovered_from`. The built-in system rule alerts only from `warn`, so a recovery is a
-//! stored event, not an alert. Parts that change class at the same check share their event: a
+//! **Events.** A part that turns degraded, or stale (stale, down), opens an incident, and a check
+//! raises one `system.feed_stale` (warn) for the parts whose incident became stale and one
+//! `system.feed_degraded` (warn) for those whose incident became degraded. Only a healthy part
+//! closes its incident with a recovery: one `system.feed_recovered` (info) for the parts that did,
+//! with the class each left in `recovered_from`. Starting is not ready, so a part reconnecting
+//! keeps its incident open: down, starting and down again raises nothing new. A part that goes
+//! idle or off is no longer served, not recovered, so its incident closes without any event; the
+//! health page shows why, and a failure once it is needed again opens a new incident. The
+//! built-in system rule alerts only from `warn`, so a recovery is a stored event, not an alert. Parts that change class at the same check share their event: a
 //! chain outage that stops every chain part is one `feed_stale`, as A §3.9 raises one. A part that
 //! stays in its class raises nothing more. Events go to every active tenant as its own system
 //! event.
@@ -484,30 +487,43 @@ impl ReconcileWatch {
     }
 }
 
-/// A state's class: a move between classes is a transition that raises an event.
+/// What a part raised and has not recovered from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Class {
-    Fine,
+enum Incident {
     Degraded,
     Stale,
 }
 
-impl Class {
-    /// The class as `recovered_from` names it.
+impl Incident {
+    /// The incident as `recovered_from` names it.
     const fn name(self) -> &'static str {
         match self {
-            Self::Fine => "fine",
             Self::Degraded => "degraded",
             Self::Stale => "stale",
         }
     }
 }
 
-const fn class(state: PartState) -> Class {
+/// What a state does to a part's incident.
+#[derive(Clone, Copy, Debug)]
+enum Effect {
+    /// Degraded, stale or down: opens this incident, or moves the open one to it.
+    Open(Incident),
+    /// Healthy: recovers from the open incident.
+    Recover,
+    /// Starting: not ready and not failing yet, so the open incident stays open.
+    Keep,
+    /// Off or idle: no longer served, so the open incident closes without a recovery.
+    Close,
+}
+
+const fn effect(state: PartState) -> Effect {
     match state {
-        PartState::Off | PartState::Idle | PartState::Starting | PartState::Healthy => Class::Fine,
-        PartState::Degraded => Class::Degraded,
-        PartState::Stale | PartState::Down => Class::Stale,
+        PartState::Degraded => Effect::Open(Incident::Degraded),
+        PartState::Stale | PartState::Down => Effect::Open(Incident::Stale),
+        PartState::Healthy => Effect::Recover,
+        PartState::Starting => Effect::Keep,
+        PartState::Off | PartState::Idle => Effect::Close,
     }
 }
 
@@ -635,6 +651,8 @@ impl Skew {
 #[derive(Clone, Debug)]
 pub struct Monitor {
     parts: Vec<PartHealth>,
+    /// The open incident of every part that has one.
+    incidents: BTreeMap<SourcePart, Incident>,
     skew: Skew,
 }
 
@@ -654,6 +672,7 @@ impl Monitor {
                     measurements: Vec::new(),
                 })
                 .collect(),
+            incidents: BTreeMap::new(),
             skew: Skew::default(),
         }
     }
@@ -683,7 +702,6 @@ impl Monitor {
                 });
                 (reading.condition.state(), Some(reading))
             };
-            let (before, after) = (class(health.state), class(state));
             if state != health.state {
                 health.since = now;
             }
@@ -695,14 +713,25 @@ impl Monitor {
                 .map(|reading| reading.measurements)
                 .unwrap_or_default();
             let entry = (health.part, health.last_error.clone());
-            match (before, after) {
-                (from, to) if from == to => {}
-                (_, Class::Stale) => stale.0.push(entry),
-                (_, Class::Degraded) => degraded.0.push(entry),
-                (from, Class::Fine) => {
-                    recovered_from
-                        .insert(health.part.as_str().to_owned(), Value::from(from.name()));
-                    recovered.0.push(entry);
+            match effect(state) {
+                Effect::Open(incident) => {
+                    if self.incidents.insert(health.part, incident) != Some(incident) {
+                        match incident {
+                            Incident::Stale => stale.0.push(entry),
+                            Incident::Degraded => degraded.0.push(entry),
+                        }
+                    }
+                }
+                Effect::Recover => {
+                    if let Some(from) = self.incidents.remove(&health.part) {
+                        recovered_from
+                            .insert(health.part.as_str().to_owned(), Value::from(from.name()));
+                        recovered.0.push(entry);
+                    }
+                }
+                Effect::Keep => {}
+                Effect::Close => {
+                    self.incidents.remove(&health.part);
                 }
             }
         }

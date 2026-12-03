@@ -795,32 +795,115 @@ fn a_part_changing_class_twice_raises_twice_and_one_staying_raises_nothing() {
         )]
     );
     assert_eq!(check(6, Condition::Down, &mut readings), [stale]);
+    // Reconnecting keeps the incident open; only healthy recovers from it.
+    assert!(check(7, Condition::Starting, &mut readings).is_empty());
+    let back = check(8, Condition::Healthy, &mut readings);
     assert_eq!(
-        check(7, Condition::Starting, &mut readings),
+        back,
         [(
             SystemKind::FeedRecovered,
             Severity::Info,
             "recovered".to_owned()
         )]
     );
-    assert!(check(8, Condition::Healthy, &mut readings).is_empty());
-    // A degraded part no rule needs any more recovers by going idle.
+    // A degraded part no rule needs any more goes idle without claiming a recovery.
     assert!(!check(9, Condition::Degraded, &mut readings).is_empty());
     let left = probe
         .monitor
         .check(at(10), &BTreeSet::new(), &BTreeSet::new(), &readings);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The events a check of the books part in `condition` raises at `second`.
+fn books(probe: &mut Probe, second: u64, condition: Condition) -> Vec<SystemEvent> {
+    let readings = BTreeMap::from([(SourcePart::ClobBooks, Reading::from(condition))]);
+    probe
+        .monitor
+        .check(at(second), &probe.needed, &probe.off, &readings)
+}
+
+/// Each event's kind and `status`.
+fn kinds(events: &[SystemEvent]) -> Vec<(SystemKind, String)> {
+    events
+        .iter()
+        .map(summary)
+        .map(|(kind, _, status, _)| (kind, status))
+        .collect()
+}
+
+#[test]
+fn a_part_reconnecting_between_failures_stays_in_its_incident() {
+    let mut probe = Probe::new(&[Needed::BookShards]);
+    let stale = (SystemKind::FeedStale, "stale".to_owned());
+    let recovered = (SystemKind::FeedRecovered, "recovered".to_owned());
+    assert!(books(&mut probe, 1, Condition::Healthy).is_empty());
     assert_eq!(
-        left.iter().map(summary).collect::<Vec<_>>(),
-        [(
-            SystemKind::FeedRecovered,
-            Severity::Info,
-            "recovered".to_owned(),
-            names(&[SourcePart::ClobBooks])
-        )]
+        kinds(&books(&mut probe, 2, Condition::Down)),
+        [stale.clone()]
     );
+    // Reconnecting is not ready: no recovery, and failing again opens nothing new.
+    assert!(books(&mut probe, 3, Condition::Starting).is_empty());
     assert_eq!(
-        left[0].details["recovered_from"],
-        serde_json::json!({"clob_books": "degraded"})
+        probe.part(SourcePart::ClobBooks).unwrap().state,
+        PartState::Starting
+    );
+    assert!(books(&mut probe, 4, Condition::Down).is_empty());
+    assert!(books(&mut probe, 5, Condition::Starting).is_empty());
+    let back = books(&mut probe, 6, Condition::Healthy);
+    assert_eq!(kinds(&back), [recovered.clone()]);
+    assert_eq!(
+        back[0].details["recovered_from"],
+        serde_json::json!({"clob_books": "stale"})
+    );
+    // An incident that worsens while the part reconnects raises its new class.
+    assert_eq!(
+        kinds(&books(&mut probe, 7, Condition::Degraded)),
+        [(SystemKind::FeedDegraded, "degraded".to_owned())]
+    );
+    assert!(books(&mut probe, 8, Condition::Starting).is_empty());
+    assert_eq!(kinds(&books(&mut probe, 9, Condition::Stale)), [stale]);
+    let back = books(&mut probe, 10, Condition::Healthy);
+    assert_eq!(kinds(&back), [recovered]);
+    assert_eq!(
+        back[0].details["recovered_from"],
+        serde_json::json!({"clob_books": "stale"})
+    );
+}
+
+#[test]
+fn a_part_going_idle_or_off_closes_its_incident_without_claiming_a_recovery() {
+    let mut probe = Probe::new(&[Needed::BookShards]);
+    assert_eq!(
+        kinds(&books(&mut probe, 1, Condition::Stale)),
+        [(SystemKind::FeedStale, "stale".to_owned())]
+    );
+    // No rule needs the books any more: nothing serves them, so nothing recovered.
+    let needed = std::mem::take(&mut probe.needed);
+    let idle = books(&mut probe, 2, Condition::Stale);
+    assert!(idle.is_empty(), "{idle:?}");
+    assert_eq!(
+        probe.part(SourcePart::ClobBooks).unwrap().state,
+        PartState::Idle
+    );
+    // Needed again, a failure is a new incident.
+    probe.needed = needed;
+    assert!(books(&mut probe, 3, Condition::Starting).is_empty());
+    assert_eq!(
+        kinds(&books(&mut probe, 4, Condition::Degraded)),
+        [(SystemKind::FeedDegraded, "degraded".to_owned())]
+    );
+    probe.off.insert(SourcePart::ClobBooks);
+    let off = books(&mut probe, 5, Condition::Degraded);
+    assert!(off.is_empty(), "{off:?}");
+    assert_eq!(
+        probe.part(SourcePart::ClobBooks).unwrap().state,
+        PartState::Off
+    );
+    probe.off.clear();
+    let healthy = books(&mut probe, 6, Condition::Healthy);
+    assert!(
+        healthy.is_empty(),
+        "the closed incident has nothing to recover from: {healthy:?}"
     );
 }
 
