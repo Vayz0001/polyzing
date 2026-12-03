@@ -2623,7 +2623,6 @@ async fn a_reorg_while_a_sweep_is_out_on_a_stale_provider_ends_with_the_leg_at_i
     let n = rig.block(vec![fill.clone()]).await;
     rig.block(Vec::new()).await;
     assert_eq!(rig.alerts(&fill.leg()), 1);
-    let old = rig.model().hash_of(n);
 
     // The next sweep asks the hot provider and gets no answer.
     let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
@@ -2637,36 +2636,7 @@ async fn a_reorg_while_a_sweep_is_out_on_a_stale_provider_ends_with_the_leg_at_i
     assert!(range_calls(&rig.hot, hot_from) > 0, "a sweep is out");
     // Meanwhile a reorg moves the fill to another hash of the same block, and the hot provider
     // says so; the standby still serves the old fork.
-    {
-        let mut model = rig.model();
-        model.stale_standby_from(n);
-        model.reorg(n, &[]);
-    }
-    let removal = rig.model().log_json(n, 0, &fill, true, &old);
-    // The fills subscription may have moved to the standby while the hot provider hangs.
-    let carries = |fake: &FakeRpc| {
-        fake.subscriptions()
-            .iter()
-            .any(|params| is_logs(params) && matches(&params[1], &fill))
-    };
-    eventually("a provider carries the fills subscription", || {
-        carries(&rig.hot) || carries(&rig.standby)
-    })
-    .await;
-    let sent = [&rig.hot, &rig.standby]
-        .iter()
-        .map(|fake| {
-            fake.notify(
-                |params| is_logs(params) && matches(&params[1], &fill),
-                removal.clone(),
-            )
-        })
-        .sum::<usize>();
-    assert_eq!(sent, 1);
-    eventually("the removal retracts the leg", || {
-        rig.retractions(&fill.leg()) == 1
-    })
-    .await;
+    stale_reorg(&mut rig, &fill, n, true).await;
     // The hot request times out, and the sweep gets the old fork from the standby.
     for _ in 0..120 {
         if range_calls(&rig.standby, standby_from) > 0 {
