@@ -231,6 +231,12 @@ async fn a_provisional_leg_and_its_same_amount_chain_leg_in_one_batch_fire_once(
         Some(block_of(&chain))
     );
     assert_fired_once(&alert(&world, rule, &chain.fact_key).await);
+    // One row for revision 0, under the provisional envelope's id, which only the firing names.
+    assert_eq!(world.count("SELECT count(*) FROM public_events").await, 1);
+    let naming = world
+        .count("SELECT count(*) FROM alert_transitions t JOIN public_events e ON e.id = t.event_id")
+        .await;
+    assert_eq!(naming, 1);
     running.stop().await;
 }
 
