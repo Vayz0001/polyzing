@@ -314,6 +314,13 @@ async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_ste
         &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
     );
     harness.release(&sold);
+    // A buy after the re-baseline's block stays pending past it.
+    let bought = harness.mine(
+        SEED + 19,
+        3,
+        &[Move::trade(wallet(0x99), followed, token(1), shares(1))],
+    );
+    harness.release(&bought);
     answer_head_read(&mut harness, followed, token(1), SEED + 18);
     // A change recorded at 1014 that no log brought in this run: inside recorded(), after the
     // re-baseline settled at 1018, the read of its receipt, which stays out, holds the step.
@@ -332,12 +339,13 @@ async fn a_re_baseline_settled_ahead_of_a_held_step_is_stored_unknown_at_the_ste
     harness.answering = true;
     harness.follow(followed).await;
     harness.release(&sold);
+    harness.release(&bought);
     harness.finalize(SEED + 20);
     assert_eq!(
         harness.chain.balance(followed, token(1), SEED + 20),
-        shares(4)
+        shares(5)
     );
-    assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(5), KNOWN)));
 }
 
 #[tokio::test]
@@ -392,6 +400,64 @@ async fn a_seed_position_whose_first_balance_stays_out_is_parked_beside_the_seed
     harness.answering = true;
     harness.follow(followed).await;
     harness.finalize(SEED + 3);
+    assert_eq!(harness.stored(followed, v2), Some((shares(2), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_never_stored_seed_position_settled_ahead_of_the_step_is_stored_unknown_at_it() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    // A V2 token, read in its own request.
+    let mut bytes = [0x0a_u8; 32];
+    bytes[31] = 1;
+    let v2 = TokenId::from_be_bytes(bytes);
+    bytes[31] = 0;
+    harness.chain.credit(followed, token(1), 900, shares(3));
+    harness.chain.credit(followed, v2, 900, shares(2));
+    *harness.open.lock().unwrap() = vec![
+        OpenRow::ctf(followed, token(1), shares(3)),
+        OpenRow {
+            condition: bytes,
+            ..OpenRow::ctf(followed, v2, shares(2))
+        },
+    ];
+    harness.answering = false;
+    harness
+        .tracker
+        .covered(followed, BlockNumber::new(SEED + 1));
+    harness
+        .until("the seed is asked on both ledgers", |harness| {
+            harness.requests.len() == 2
+        })
+        .await;
+    // The V2 seed read fails; its fallback reads the head at 1005, ahead of the step.
+    for (id, request) in std::mem::take(&mut harness.requests) {
+        let answer = match &request {
+            LedgerRequest::Balances {
+                ledger: ProtocolVersion::PmV2,
+                ..
+            } => Err(LedgerFailure::JobEnded),
+            _ => harness.read(&request),
+        };
+        let out = harness.tracker.answered(id, answer);
+        harness.take(out);
+    }
+    answer_head_read(&mut harness, followed, v2, SEED + 5);
+    // A recorded change's receipt read, which stays out, holds the step at 1002.
+    harness.finalize_with(&[recorded(followed, 7, 77, SEED + 3)], SEED + 6);
+    assert_eq!(harness.through, SEED + 2, "the receipt read holds the step");
+    assert_eq!(
+        harness.stored(followed, v2).map(|(_, state)| state),
+        Some(unknown(UnknownReason::BaselineFailed))
+    );
+    // Killed here: the restart resumes from token 1's row, and reads the V2 token again only
+    // because a row stands for it.
+    harness.restart();
+    harness.chain.head = SEED + 6;
+    harness.answering = true;
+    harness.follow(followed).await;
+    harness.finalize(SEED + 6);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
     assert_eq!(harness.stored(followed, v2), Some((shares(2), KNOWN)));
 }
 

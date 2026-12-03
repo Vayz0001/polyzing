@@ -534,22 +534,13 @@ impl Pair {
 
     /// Whether a step through `through` stores it as `Unknown` at the step: it is not settled
     /// at or below the step, its balance still being read or read past it, and a restart would
-    /// otherwise resume it from an older row, lose a change the step passed, or never read it.
-    /// A point read holds the step below its block, so no change of it passes.
+    /// otherwise resume it from an older row, lose a change the step passed, or, with neither a
+    /// row nor a change to replay, never read it. A point read holds the step below its block,
+    /// so no change of it passes.
     fn behind(&self, through: BlockNumber) -> bool {
         if self.ready() && self.applied_through <= through {
             return false;
         }
-        let first_seen = matches!(
-            self.base,
-            Base::Latest {
-                mode: Mode::FirstSeen,
-                ..
-            } | Base::Resolving {
-                mode: Mode::FirstSeen,
-                ..
-            }
-        );
         let passed = self
             .changes
             .first()
@@ -558,7 +549,7 @@ impl Pair {
             && (self.stored
                 || passed
                 || matches!(self.state, PositionState::Unknown(_))
-                || (first_seen && self.changes.is_empty()))
+                || self.changes.is_empty())
     }
 
     /// Places `part` of `log` in the change of its transaction, which a reorg may have moved; a
