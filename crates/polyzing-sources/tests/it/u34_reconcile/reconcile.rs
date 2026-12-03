@@ -1558,6 +1558,47 @@ async fn a_found_row_stays_held_through_a_walk_that_rejects_it_until_its_leg_lan
 }
 
 #[tokio::test]
+async fn rows_of_a_wallet_no_longer_followed_drop_their_holds_at_once() {
+    let kept = wallet(0x0f);
+    let (asking, waiting, deferred) = (wallet(0x1a), wallet(0x1b), wallet(0x1c));
+    let mut h = Harness::new(following(&[kept, asking, waiting, deferred])).await;
+    h.start().await;
+    // The deferred wallet's leg waits on its role: the taker walk cannot tell it.
+    *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+    let refused = Spec::fill(6_701, asking, Some(wallet(0x0e)), 7, 1_000_000);
+    lock(&h.refused).insert(tx_hash(refused.tx));
+    let found = Spec::fill(6_702, waiting, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed_unheard(vec![refused.clone(), found.clone()]).await;
+    let ghost = Spec::fill(6_703, deferred, Some(wallet(0x0e)), 7, 1_000_000);
+    for spec in [&refused, &found, &ghost] {
+        h.feeds.add(TradeFeed::Full, row_of(spec, n, 1_000_000));
+    }
+    let at = block_time(n);
+    h.cursor_past(at).await;
+    h.turns(2).await;
+    let stats = h.stats();
+    assert_eq!((stats.found, stats.api_only), (1, 1), "{stats:?}");
+    assert_eq!(
+        h.lane.order(&found.leg(), TradeFeed::Full, at).1,
+        None,
+        "held below the rows: {:?}",
+        h.lane.took()
+    );
+    h.interest.send_replace(Arc::new(following(&[kept])));
+    h.turns(2).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert!(
+            h.lane.order(&found.leg(), feed, at).1.is_some(),
+            "{feed:?} no longer held below rows no rule wants: {:?} took {:?}",
+            h.stats(),
+            h.lane.took()
+        );
+    }
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(following(&[followed])).await;

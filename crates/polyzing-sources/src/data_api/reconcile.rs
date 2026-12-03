@@ -20,12 +20,13 @@
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
 //!   walk can still tell a full-feed row's role. Each keeps its holds through a walk that does
 //!   not read it (one that rejects the row, say), since past it no walk would read the row
-//!   again. A row whose receipt was not found, but whose leg the builder cannot make yet (its
-//!   rows do not tell its role yet, not all its fills are in, or it has no chain cursor to
-//!   reference yet), stays held without asking its receipt again. When its role is unknown and
-//!   the taker feed is already reconciled past it, no taker walk can tell its role any more: it
-//!   is settled without a leg and counted `reconcile_role_unknown_total`. A restart forgets the
-//!   rows held this way, so it asks and counts `reconcile_api_only_total` for them again.
+//!   again, until no rule wants it any more (its wallet unfollowed, say). A row whose receipt
+//!   was not found, but whose leg the builder cannot make yet (its rows do not tell its role
+//!   yet, not all its fills are in, or it has no chain cursor to reference yet), stays held
+//!   without asking its receipt again. When its role is unknown and the taker feed is already
+//!   reconciled past it, no taker walk can tell its role any more: it is settled without a leg
+//!   and counted `reconcile_role_unknown_total`. A restart forgets the rows held this way, so it
+//!   asks and counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
@@ -230,6 +231,8 @@ impl Marks {
 #[derive(Debug)]
 struct Waiting {
     since: UtcMillis,
+    /// Whether the taker feed carried it.
+    taker: bool,
     /// The times it holds each feed's `reconciled_through` below, kept so a walk that does not
     /// read its rows still holds them.
     holds: Vec<(TradeFeed, UtcMillis)>,
@@ -239,6 +242,8 @@ struct Waiting {
 #[derive(Debug)]
 struct Deferred {
     since: UtcMillis,
+    /// Whether the taker feed carried it.
+    taker: bool,
     /// The times it holds each feed's `reconciled_through` below, kept so a walk that does not
     /// read its rows, one that rejects them say, still holds them.
     holds: Vec<(TradeFeed, UtcMillis)>,
@@ -262,6 +267,11 @@ struct Rows {
 }
 
 impl Rows {
+    /// Whether a rule still wants a row of `wallet`, `taker` when the taker feed carried it.
+    fn wants(&self, wallet: Wallet, taker: bool) -> bool {
+        self.followed.contains(&wallet) || (taker && self.takers)
+    }
+
     /// Whether a chain leg of `role` answers the rows of `group`.
     fn accepts(&self, group: &RowGroup, role: Role) -> bool {
         self.followed.contains(&group.key.wallet) || (role == Role::Taker && self.takers)
@@ -807,27 +817,37 @@ where
             }
         }
         // A held row these rows lack, from a walk that rejected it say, still holds
-        // reconciled_through: past it, no walk would read the row again.
+        // reconciled_through: past it, no walk would read the row again. One no rule wants any
+        // more, its wallet unfollowed say, lets go at once.
         let judged_now: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
+        let lacked = |key: &RowKey| !judged_now.contains(key);
         for (key, group) in asked_before {
-            if !judged_now.contains(&key)
+            if lacked(&key)
+                && rows.wants(key.wallet, !group.taker.is_empty())
                 && now.saturating_duration_since(group_at(&group)) < MAX_WALK_BACK
             {
                 self.ask_later(&group, &mut holds);
             }
         }
         self.waiting.retain(|key, waiting| {
-            judged_now.contains(key) || now.saturating_duration_since(waiting.since) < FOUND_WAIT
+            !lacked(key)
+                || (rows.wants(key.wallet, waiting.taker)
+                    && now.saturating_duration_since(waiting.since) < FOUND_WAIT)
         });
-        for (key, waiting) in &self.waiting {
-            if !judged_now.contains(key) {
-                holds.extend(waiting.holds.iter().copied());
-                walk_again = true;
-            }
-        }
-        for (key, deferred) in &self.unbuilt {
-            if !judged_now.contains(key) {
-                holds.extend(deferred.holds.iter().copied());
+        self.unbuilt
+            .retain(|key, deferred| !lacked(key) || rows.wants(key.wallet, deferred.taker));
+        let kept = self
+            .waiting
+            .iter()
+            .map(|(key, waiting)| (key, &waiting.holds))
+            .chain(
+                self.unbuilt
+                    .iter()
+                    .map(|(key, deferred)| (key, &deferred.holds)),
+            );
+        for (key, kept_holds) in kept {
+            if lacked(key) {
+                holds.extend(kept_holds.iter().copied());
                 walk_again = true;
             }
         }
@@ -838,12 +858,18 @@ where
     /// Holds `group`, whose Data API leg waits, until a walk builds it.
     fn defer(&mut self, group: &RowGroup, now: UtcMillis, holds: &mut Vec<(TradeFeed, UtcMillis)>) {
         let feeds = held(group);
+        let taker = !group.taker.is_empty();
         holds.extend(feeds.iter().copied());
         match self.unbuilt.entry(group.key) {
-            Entry::Occupied(mut deferred) => deferred.get_mut().holds = feeds,
+            Entry::Occupied(mut deferred) => {
+                let deferred = deferred.get_mut();
+                deferred.taker = taker;
+                deferred.holds = feeds;
+            }
             Entry::Vacant(vacant) => {
                 vacant.insert(Deferred {
                     since: now,
+                    taker,
                     holds: feeds,
                 });
             }
@@ -984,6 +1010,7 @@ where
                         group.key,
                         Waiting {
                             since: now,
+                            taker: !group.taker.is_empty(),
                             holds: held(group),
                         },
                     );
