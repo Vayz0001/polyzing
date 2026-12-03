@@ -1516,6 +1516,48 @@ async fn a_row_held_for_its_receipt_stays_held_through_a_walk_that_rejects_it() 
 }
 
 #[tokio::test]
+async fn a_found_row_stays_held_through_a_walk_that_rejects_it_until_its_leg_lands() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let fill = Spec::fill(6_601, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed_unheard(vec![fill.clone()]).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.past_the_lag(row.at).await;
+    assert_eq!(h.stats().found, 1, "{:?}", h.stats());
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        0,
+        "its header is not served yet"
+    );
+    h.walk_rejecting(TradeFeed::Full, row.tx).await;
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        assert_eq!(
+            h.lane.order(&fill.leg(), feed, row.at).1,
+            None,
+            "{feed:?} still held below the row: {:?}",
+            h.lane.took()
+        );
+    }
+    lock(&h.hidden).clear();
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    let stats = h.stats();
+    assert_eq!((stats.receipts, stats.found), (1, 1), "{stats:?}");
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{feed:?} passed the row only after its leg: {:?}",
+            h.lane.took()
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_row_held_for_another_reason_keeps_the_walk_going_beside_one_waiting_on_its_receipt() {
     let followed = wallet(0x0f);
     let mut h = Harness::new(following(&[followed])).await;

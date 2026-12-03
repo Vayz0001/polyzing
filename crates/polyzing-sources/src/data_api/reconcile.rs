@@ -18,14 +18,14 @@
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
 //!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait.
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker
-//!   walk can still tell a full-feed row's role. A row whose receipt was not found, but whose leg
-//!   the builder cannot make yet (its rows do not tell its role yet, not all its fills are in,
-//!   or it has no chain cursor to reference yet), stays held without asking its receipt again,
-//!   even through a walk that does not read its row (one that rejects the row, say). When its
-//!   role is unknown and the taker feed is already reconciled past it, no taker walk can tell
-//!   its role any more: it is settled without a leg and counted `reconcile_role_unknown_total`.
-//!   A restart forgets the rows held this way, so it asks and counts `reconcile_api_only_total`
-//!   for them again.
+//!   walk can still tell a full-feed row's role. Each keeps its holds through a walk that does
+//!   not read it (one that rejects the row, say), since past it no walk would read the row
+//!   again. A row whose receipt was not found, but whose leg the builder cannot make yet (its
+//!   rows do not tell its role yet, not all its fills are in, or it has no chain cursor to
+//!   reference yet), stays held without asking its receipt again. When its role is unknown and
+//!   the taker feed is already reconciled past it, no taker walk can tell its role any more: it
+//!   is settled without a leg and counted `reconcile_role_unknown_total`. A restart forgets the
+//!   rows held this way, so it asks and counts `reconcile_api_only_total` for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
 //!   (one failed, or was past a read's limit), a turn reads no Data API page: it asks those rows'
 //!   receipts again. The walk resumes once the cursor moves or any receipt answers, even while
@@ -230,6 +230,9 @@ impl Marks {
 #[derive(Debug)]
 struct Waiting {
     since: UtcMillis,
+    /// The times it holds each feed's `reconciled_through` below, kept so a walk that does not
+    /// read its rows still holds them.
+    holds: Vec<(TradeFeed, UtcMillis)>,
 }
 
 /// A row not on chain whose Data API leg waits for a walk to build it.
@@ -813,6 +816,15 @@ where
                 self.ask_later(&group, &mut holds);
             }
         }
+        self.waiting.retain(|key, waiting| {
+            judged_now.contains(key) || now.saturating_duration_since(waiting.since) < FOUND_WAIT
+        });
+        for (key, waiting) in &self.waiting {
+            if !judged_now.contains(key) {
+                holds.extend(waiting.holds.iter().copied());
+                walk_again = true;
+            }
+        }
         for (key, deferred) in &self.unbuilt {
             if !judged_now.contains(key) {
                 holds.extend(deferred.holds.iter().copied());
@@ -968,7 +980,13 @@ where
                     .any(|leg| leg.covered && rows.accepts(group, leg.role))
                 {
                     self.count(Count::Found);
-                    self.waiting.insert(group.key, Waiting { since: now });
+                    self.waiting.insert(
+                        group.key,
+                        Waiting {
+                            since: now,
+                            holds: held(group),
+                        },
+                    );
                     return Ok(Some(Verdict::Held));
                 }
                 if provisional.is_empty() && mine.is_empty() && whole {
@@ -1092,6 +1110,7 @@ where
 
     fn settled(&mut self, group: &RowGroup) {
         self.unbuilt.remove(&group.key);
+        self.waiting.remove(&group.key);
         self.judged.insert(group.key, group_at(group));
         self.unmatched
             .retain(|_, unmatched| unmatched.row != group.key);
