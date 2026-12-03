@@ -3,6 +3,7 @@
 //! its finality, with no `updated` transition and no delivery. Other amounts still revise.
 
 use std::slice;
+use std::time::Duration;
 
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::event::alert::{TransitionKind, alert_id};
@@ -23,6 +24,9 @@ use super::{Running, World, every_time, transitions, whale_rule};
 
 /// The block the Data API reports a provisional leg in.
 const PROVISIONAL_BLOCK: u64 = 79_000_100;
+
+/// A minute past the 2 h `seen_facts` keeps a sighting for.
+const PAST_THE_SEEN_HORIZON: Duration = Duration::from_secs(2 * 3_600 + 60);
 
 /// Saves and activates in `tenant` a whale rule over `threshold` dollars that routes to a
 /// webhook, so every transition it delivers leaves a delivery row.
@@ -196,6 +200,50 @@ async fn a_confirmed_leg_replayed_after_a_restart_stays_silent_and_finalizes() {
         seen(&world, &chain.fact_key).await.state.block,
         Some(block_of(&chain))
     );
+    let detail = alert(&world, rule, &chain.fact_key).await;
+    assert_fired_once(&detail);
+    assert_eq!(detail.summary.finality, Finality::Final);
+    running.stop().await;
+}
+
+/// Past the seen horizon no sighting is left to compare the replay with: the alert's own facts
+/// tell it is the trade it already reflects.
+#[tokio::test]
+async fn a_confirmed_leg_replayed_past_the_seen_horizon_stays_silent_and_finalizes() {
+    let world = World::new().await;
+    let running = world.start();
+    let rule = watch(&world, &running).await;
+    let chain = world.leg(1, 60_000, 0);
+    let early = provisional(&world, &chain);
+    send_apart(&world, &running, &[&early, &chain]).await;
+    running.stop().await;
+
+    world.clock.advance(PAST_THE_SEEN_HORIZON);
+    let running = world.start();
+    let replay = resent(&world, &chain, Finality::Final);
+    send_apart(&world, &running, &[&replay]).await;
+
+    let detail = alert(&world, rule, &chain.fact_key).await;
+    assert_fired_once(&detail);
+    assert_eq!(detail.summary.finality, Finality::Final);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_pending_replay_past_the_seen_horizon_never_downgrades_a_final_alert() {
+    let world = World::new().await;
+    let running = world.start();
+    let rule = watch(&world, &running).await;
+    let chain = resent(&world, &world.leg(1, 60_000, 0), Finality::Final);
+    let early = provisional(&world, &chain);
+    send_apart(&world, &running, &[&early, &chain]).await;
+    running.stop().await;
+
+    world.clock.advance(PAST_THE_SEEN_HORIZON);
+    let running = world.start();
+    let replay = resent(&world, &chain, Finality::Pending);
+    send_apart(&world, &running, &[&replay]).await;
+
     let detail = alert(&world, rule, &chain.fact_key).await;
     assert_fired_once(&detail);
     assert_eq!(detail.summary.finality, Finality::Final);
