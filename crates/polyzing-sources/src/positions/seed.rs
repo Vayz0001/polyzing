@@ -14,10 +14,6 @@ use crate::chain::decode::v2_condition;
 use crate::data_api::client::{ApiError, ConditionBatch, DataApiClient, PositionsQuery};
 use crate::data_api::types::PositionRow;
 
-/// The most pages a seeding OPEN read walks, 1,000 rows each: a wallet with more OPEN positions
-/// gets the rest as their tokens move.
-pub const SEED_PAGES: NonZeroU32 = NonZeroU32::MIN.saturating_add(9);
-
 /// A wallet's OPEN rows, and whether the walk reached their end.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenRows {

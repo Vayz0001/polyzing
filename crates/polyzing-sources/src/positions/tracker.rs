@@ -68,6 +68,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -103,7 +104,7 @@ use crate::positions::audit::{
     self, AUDIT_EVERY, AuditRead, Held, MISMATCHES, SETTLED_BEFORE_CURSOR, is_combo,
 };
 use crate::positions::classify::{Class, change_kind, classify, settled};
-use crate::positions::seed::{self, OpenRows, SEED_PAGES, balance_micros, protocol_of, tokens_of};
+use crate::positions::seed::{self, OpenRows, balance_micros, protocol_of, tokens_of};
 
 /// How old the newest head must be, with every provider stale or down, before the chain counts
 /// as down (A §3.8: both providers stale for 10 s).
@@ -1855,8 +1856,16 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         }
         for (wallet, generation) in starts {
             let api = self.api.clone();
+            // Every page, unlike an audit: a token the seed leaves out has no baseline until it
+            // moves. Each page waits its turn in the Data API budget, so a long walk delays the
+            // seed's reads: past the ~95 blocks of state a provider keeps, a balance at the seed
+            // block falls back to one at the head less the logs since, which is as exact.
+            // Finality waits at the wallet's coverage meanwhile, up to the 400-block cap, whose
+            // stall drops the walk's result.
             let handle = self.reads.spawn(async move {
-                Read::Open(Box::new(seed::read_open(&api, wallet, SEED_PAGES).await))
+                Read::Open(Box::new(
+                    seed::read_open(&api, wallet, NonZeroU32::MAX).await,
+                ))
             });
             self.reading
                 .insert(handle.id(), Reading::Open(wallet, generation));
@@ -1879,7 +1888,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         match read {
             Some(open) => {
                 if !open.complete {
-                    warn!(%wallet, "a wallet's OPEN positions run past the seed's pages");
+                    warn!(%wallet, "a wallet's OPEN walk rejected rows; their tokens wait to move");
                 }
                 let seed_at = book.seed_at();
                 for (token, protocol, condition) in tokens_of(&open.rows) {

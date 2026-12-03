@@ -140,6 +140,35 @@ async fn ten_thousand_open_tokens_are_seeded_by_one_balance_request_of_fifty_cal
 }
 
 #[tokio::test]
+async fn a_seed_reads_every_open_page_past_the_ten_an_audit_reads() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    let many: Vec<OpenRow> = (0..=10_000_u16)
+        .map(|n| OpenRow::ctf(followed, token(n), shares(1)))
+        .collect();
+    *harness.open.lock().unwrap() = many;
+    harness.answering = false;
+    harness
+        .tracker
+        .covered(followed, BlockNumber::new(SEED + 1));
+    harness
+        .until("the seed is asked", |harness| !harness.requests.is_empty())
+        .await;
+    let holdings = match &harness.requests[0].1 {
+        LedgerRequest::Balances { holdings, .. } => Some(holdings.len()),
+        LedgerRequest::Receipt { .. } => None,
+    };
+    assert_eq!(holdings, Some(10_001));
+    let pages = harness
+        .api
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v2/positions")
+        .count();
+    assert_eq!(pages, 11);
+}
+
+#[tokio::test]
 async fn a_first_seen_token_is_read_just_before_its_change_while_finality_waits_there() {
     let (mut harness, followed) = resumed(4).await;
     harness.chain.credit(followed, token(2), 900, shares(2));
