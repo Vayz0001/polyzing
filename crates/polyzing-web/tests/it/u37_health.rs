@@ -43,6 +43,9 @@ const SITE: &str = "http://localhost:18080";
 const WALLET: &str = "0x1111111111111111111111111111111111111111";
 const SCRIPT: &str = "<script>alert(1)</script>";
 const ESCAPED: &str = "&#60;script&#62;alert(1)&#60;/script&#62;";
+/// An outcome label that breaks out of its element unless escaped.
+const LABEL: &str = "Yes</small><img src=x onerror=\"alert(2)\">";
+const LABEL_ESCAPED: &str = "Yes&#60;/small&#62;&#60;img src=x onerror=&#34;alert(2)&#34;&#62;";
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -148,6 +151,7 @@ struct Page {
     status: StatusCode,
     html: String,
     retry_after: Option<String>,
+    content_type: Option<String>,
 }
 
 async fn harness(parts: Parts) -> TestResult<Harness> {
@@ -239,16 +243,20 @@ impl Harness {
     async fn send(&self, request: Request<Body>) -> TestResult<Page> {
         let response = self.app.clone().oneshot(request).await?;
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let (retry_after, content_type) = (header(RETRY_AFTER), header(CONTENT_TYPE));
         let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
         Ok(Page {
             status,
             html: String::from_utf8_lossy(&bytes).into_owned(),
             retry_after,
+            content_type,
         })
     }
 
@@ -371,7 +379,7 @@ fn status() -> TestResult<WalletStatus> {
                 market: MarketLink::Known(MarketRef {
                     condition_id: condition(0xab),
                     question: format!("Will {SCRIPT} win?"),
-                    outcome: Some("Yes".to_owned()),
+                    outcome: Some(LABEL.to_owned()),
                     tags: Vec::new(),
                     end_date: None,
                     protocol: ProtocolVersion::CtfV1,
@@ -552,9 +560,11 @@ async fn the_wallet_page_shows_seeding_and_every_unknown_reason_from_the_tracker
     ] {
         assert!(html.contains(text), "{text}: {html}");
     }
-    // Market text comes from Gamma: escaped.
+    // Market text comes from Gamma: escaped, the question and the outcome label alike.
     assert!(html.contains(ESCAPED), "{html}");
     assert!(!html.contains(SCRIPT));
+    assert!(html.contains(LABEL_ESCAPED), "{html}");
+    assert!(!html.contains("<img"), "{html}");
 }
 
 #[tokio::test]
@@ -668,6 +678,7 @@ async fn market_search_answers_hits_best_first_as_json() {
         .await
         .unwrap();
     assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    assert_eq!(page.content_type.as_deref(), Some("application/json"));
     assert_eq!(harness.asked_markets(), [("win".to_owned(), 5)]);
     let body = json_of(&page);
     assert_eq!(
@@ -685,8 +696,14 @@ async fn market_search_answers_hits_best_first_as_json() {
             "end_date": "2025-11-24T16:00:00.000Z",
         }]})
     );
-    // JSON carries the text as it is; it is never HTML.
-    assert!(!page.html.contains("<script>") || body["markets"][0]["question"].is_string());
+    // JSON carries the text as it is, never HTML-escaped.
+    assert!(
+        page.html
+            .contains(&format!("\"question\":\"Will {SCRIPT} win?\"")),
+        "{}",
+        page.html
+    );
+    assert!(!page.html.contains("&#60;"), "{}", page.html);
 }
 
 #[tokio::test]
