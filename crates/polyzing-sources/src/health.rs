@@ -882,12 +882,15 @@ pub struct HealthDeps<S> {
 pub struct HealthTask {
     /// Its board, the `health` web part.
     pub board: HealthBoard,
-    /// The task, which ends on stop or when the engine stops.
+    /// The task. It ends on stop, or once a send finds the engine stopped. An engine that stops
+    /// while nothing waits to be sent is seen through the stop signal, which the app's supervisor
+    /// triggers for every component once any task ends.
     pub task: JoinHandle<()>,
 }
 
 /// Starts the health monitor: it checks every [`CHECK_EVERY`] and raises its events as every
-/// active tenant's system events.
+/// active tenant's system events. It ends on stop, or once a send finds the engine stopped (see
+/// [`HealthTask::task`]).
 pub fn spawn<S: TenantStore + 'static>(deps: HealthDeps<S>, stop: StopSignal) -> HealthTask {
     let monitor = Monitor::new(deps.clock.now());
     let (board, receiver) = watch::channel(monitor.health());
@@ -898,7 +901,8 @@ pub fn spawn<S: TenantStore + 'static>(deps: HealthDeps<S>, stop: StopSignal) ->
 }
 
 /// Checks and publishes, and delivers the events it raises, side by side: a full facts lane
-/// slows delivery and never a check. Ends when either ends.
+/// slows delivery and never a check. Ends on stop, or once a send finds the engine stopped:
+/// delivery ends then, and the checks after it.
 async fn run<S: TenantStore>(
     deps: HealthDeps<S>,
     monitor: Monitor,
@@ -918,8 +922,9 @@ struct Raised {
     event: SystemEvent,
 }
 
-/// Checks every [`CHECK_EVERY`], publishes the board, and queues the events of the transitions
-/// without waiting; ends on stop or once delivery has ended.
+/// Checks every [`CHECK_EVERY`] and publishes the board; announces the transitions, without
+/// waiting, at each check with room in the queue for all it can raise. Ends on stop or once
+/// delivery has ended.
 async fn observe<S: TenantStore>(
     deps: &HealthDeps<S>,
     mut monitor: Monitor,
@@ -982,8 +987,10 @@ async fn observe<S: TenantStore>(
 }
 
 /// Sends each queued event to every active tenant, in order, waiting while the facts lane is
-/// full and retrying every [`CHECK_EVERY`] while the tenants cannot be read; ends on stop, once
-/// the engine stops, or once the queue closes.
+/// full and retrying every [`CHECK_EVERY`] while the tenants cannot be read. Ends on stop, once a
+/// send finds the engine stopped, or once the queue closes. `FactSink` tells of a stopped engine
+/// only when a send fails, so one that stops while nothing waits to be sent is seen through the
+/// stop signal.
 async fn deliver<S: TenantStore>(
     deps: &HealthDeps<S>,
     stop: &StopSignal,
