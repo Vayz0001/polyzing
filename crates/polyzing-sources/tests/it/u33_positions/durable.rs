@@ -1,8 +1,12 @@
 //! What a finality step commits is enough to resume exactly: no row runs ahead of its step, and
 //! a position still waiting for its first balance is stored `Unknown` once a step passes it.
 
+use polyzing_core::event::kinds::PositionChangeKind::Reduce;
+use polyzing_core::ids::BlockNumber;
 use polyzing_core::money::Side;
 use polyzing_core::seams::PositionState;
+
+use polyzing_sources::chain::pipeline::WalletLedger;
 
 use super::harness::{Harness, Move, OpenRow, SEED, row, shares, token, wallet};
 
@@ -115,4 +119,54 @@ async fn a_restart_between_a_sweep_step_and_the_head_reads_block_keeps_the_buffe
     harness.follow(followed).await;
     harness.finalize(SEED + 31);
     assert_eq!(harness.stored(followed, token(2)), Some((shares(5), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_resumed_wallet_reads_its_stale_rows_again() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    harness.rows.commit(&[
+        row(followed, token(1), shares(4), SEED + 5),
+        row(followed, token(2), shares(2), SEED - 50),
+    ]);
+    harness.chain.credit(followed, token(1), SEED, shares(4));
+    // Token 2 grew while the wallet was not followed, and has not moved since.
+    harness
+        .chain
+        .credit(followed, token(2), SEED - 60, shares(2));
+    harness
+        .chain
+        .credit(followed, token(2), SEED - 10, shares(4));
+    harness.chain.head = SEED + 5;
+    harness.follow(followed).await;
+    harness.finalize(SEED + 5);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(4), KNOWN)));
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(6), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_transfer_buffered_while_the_rows_load_is_drafted_on_its_valid_row() {
+    let mut harness = Harness::new().await;
+    let followed = wallet(0x11);
+    harness
+        .rows
+        .commit(&[row(followed, token(1), shares(4), SEED + 5)]);
+    harness.chain.credit(followed, token(1), SEED, shares(4));
+    harness
+        .tracker
+        .covered(followed, BlockNumber::new(SEED + 1));
+    let sold = harness.mine(
+        SEED + 6,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    harness.release(&sold);
+    harness
+        .until("the wallet resumes", |harness| {
+            harness.tracker.held_from().is_none()
+        })
+        .await;
+    assert_eq!(harness.changes(followed, token(1)), vec![(Reduce, 4, 3)]);
+    harness.finalize(SEED + 6);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
 }

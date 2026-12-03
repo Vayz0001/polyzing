@@ -4,7 +4,8 @@
 //!
 //! **Baselines.** A wallet is covered from block `from`. Its stored rows are read first,
 //! holding finality at `from` meanwhile. A wallet with a row at or after `from - 1` resumes from
-//! its rows; one without is seeded: its OPEN tokens (and those of stale rows) get
+//! its rows, drafting the changes that arrived while they were read, and reads its older rows'
+//! tokens again like a token first seen at `from`; one without is seeded: its OPEN tokens (and those of stale rows) get
 //! `balanceOfBatch` at `from - 1`, still holding at `from`, and no row of it is written until
 //! every one of those reads has settled, so a crash between them seeds it again. A token first seen at block `n` gets its balance at
 //! `n - 1`, holding at `n`: the tracker sees every transfer of a covered wallet, so that balance
@@ -1568,10 +1569,11 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         self.reading.insert(handle.id(), Reading::Rows(wallets));
     }
 
-    /// The stored rows of `wallets`: a wallet with one at or after `from - 1` resumes, the
-    /// others are seeded.
+    /// The stored rows of `wallets`: a wallet with one at or after `from - 1` resumes, reading
+    /// its older rows again, the others are seeded.
     fn loaded(&mut self, wallets: &[(Wallet, u64)], rows: Vec<FinalizedPosition>) {
         let now = self.now;
+        let mut buffered = Vec::new();
         let mut by_wallet: BTreeMap<Wallet, Vec<FinalizedPosition>> = BTreeMap::new();
         for row in rows {
             by_wallet.entry(row.wallet).or_default().push(row);
@@ -1610,9 +1612,32 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 if !pair.ready() || !pair.changes.is_empty() {
                     self.active.insert((wallet, row.token));
                 }
+                if !pair.changes.is_empty() {
+                    buffered.push((wallet, row.token));
+                }
                 book.pairs.insert(row.token, pair);
             }
             if resumed {
+                // A row from before this coverage, of a token that has not moved since: every
+                // transfer from `from` on is logged, so its balance at the head less the changes
+                // logged by then is the one at `from - 1`. One that moved is read just before its
+                // first change below.
+                for row in stale {
+                    if book.pairs.contains_key(&row.token) {
+                        continue;
+                    }
+                    let mut pair = Pair::from_row(&row);
+                    pair.base = Base::Latest {
+                        request: None,
+                        tries: 0,
+                        due: now,
+                        since: seed_at,
+                        mode: Mode::FirstSeen,
+                    };
+                    book.pairs.insert(row.token, pair);
+                    self.unasked.insert((wallet, row.token));
+                    self.active.insert((wallet, row.token));
+                }
                 // Every transfer since `from` is logged: a token without a row is read just
                 // before its first change.
                 book.pairs.retain(|token, pair| {
@@ -1645,6 +1670,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     due: now,
                 };
             }
+        }
+        // A transfer that arrived while the rows were read is drafted on its row.
+        for (wallet, token) in buffered {
+            self.draft(wallet, token);
         }
     }
 
