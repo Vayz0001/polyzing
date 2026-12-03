@@ -1443,7 +1443,7 @@ impl Tracked {
     async fn until(
         &mut self,
         what: &str,
-        check: impl Fn(&BTreeMap<Wallet, WalletStatus>) -> bool,
+        check: impl Fn(&BTreeMap<Wallet, Arc<WalletStatus>>) -> bool,
     ) -> TestResult {
         let polled = timeout(PATIENCE, async {
             loop {

@@ -174,8 +174,9 @@ impl HealthLink {
 }
 
 /// The followed wallets as the wallet page shows them (A §5, §9), published at the end of each
-/// [`WalletLedger::poll`]: see the module doc.
-pub type WalletBoard = watch::Receiver<Arc<BTreeMap<Wallet, WalletStatus>>>;
+/// [`WalletLedger::poll`]: see the module doc. Each wallet is its own `Arc`, so a reader clones
+/// one pointer under the borrow and holds no publication up while it copies the positions.
+pub type WalletBoard = watch::Receiver<Arc<BTreeMap<Wallet, Arc<WalletStatus>>>>;
 
 /// What the board last showed of one coverage of a wallet: a seeding stage keeps the time it was
 /// first seen, and an audit that stops running has finished.
@@ -232,7 +233,7 @@ pub struct PositionTracker<S> {
     omitted: u64,
     now: UtcMillis,
     out: LedgerOutput,
-    board: watch::Sender<Arc<BTreeMap<Wallet, WalletStatus>>>,
+    board: watch::Sender<Arc<BTreeMap<Wallet, Arc<WalletStatus>>>>,
     shown: BTreeMap<Wallet, Shown>,
 }
 
@@ -938,7 +939,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let mut shown = BTreeMap::new();
         for (wallet, book) in &self.wallets {
             let seen = book.shown(self.shown.get(wallet).copied(), now);
-            board.insert(*wallet, book.status(*wallet, &seen, down));
+            board.insert(*wallet, Arc::new(book.status(*wallet, &seen, down)));
             shown.insert(*wallet, seen);
         }
         self.shown = shown;

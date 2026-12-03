@@ -1062,14 +1062,18 @@ impl<S: ListStore + 'static> WalletStatusView for TrackedWallets<S> {
             if !follows {
                 return Err(WalletStatusError::NotFollowed);
             }
+            // Only the pointer is cloned under the borrow; the positions are copied after it.
             let tracked = self.board.borrow().get(&wallet).cloned();
-            Ok(tracked.unwrap_or(WalletStatus {
-                wallet,
-                seeding: Seeding::Queued,
-                covered_from: None,
-                positions: Vec::new(),
-                last_audit: None,
-            }))
+            Ok(tracked.map_or_else(
+                || WalletStatus {
+                    wallet,
+                    seeding: Seeding::Queued,
+                    covered_from: None,
+                    positions: Vec::new(),
+                    last_audit: None,
+                },
+                |status| WalletStatus::clone(&status),
+            ))
         })
     }
 }
