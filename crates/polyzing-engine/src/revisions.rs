@@ -404,13 +404,15 @@ impl Planner<'_> {
 }
 
 /// Facts that never tell two sightings of a trade apart: `block`, where the chain put the leg,
-/// which the Data API reports otherwise, and `matches`, which an `updated` transition adds. Block
-/// hash, exchange and protocol are chain location too, and no trade fact carries them.
+/// which the Data API reports otherwise, and `matches`, which an `updated` transition adds.
 const NOT_TRADE: [&str; 2] = ["block", "matches"];
 
 /// Whether an alert's latest facts and a sighting's facts describe the same trade: every fact
 /// but [`NOT_TRADE`] is equal (wallet, role, side, token, price, size, notional, fills, tx and
-/// the market's).
+/// the market's). The leg's chain metadata is left out on purpose: protocol, exchange, block,
+/// block hash and the market's protocol tell where and how the chain recorded the trade, not
+/// what was traded, and the Data API reports them otherwise or not at all. Only `block` is a
+/// trade fact; the rest never reach the facts.
 fn same_trade(alert: &Map<String, Value>, sighting: &Map<String, Value>) -> bool {
     let traded = |facts: &Map<String, Value>| {
         facts

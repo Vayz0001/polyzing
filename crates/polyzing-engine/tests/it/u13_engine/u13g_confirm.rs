@@ -16,9 +16,11 @@ use polyzing_core::rules::ast::RuleStatus;
 use polyzing_core::seams::{FactSink, FactsItem};
 use polyzing_engine::engine::Engine;
 use polyzing_store::alerts::{AlertDetail, AlertStore};
+use polyzing_store::error::StoreError;
 use polyzing_store::seen::{SeenBlock, SeenFact, SeenFacts};
 use polyzing_store::tenancy::{TenantSlug, TenantStore};
-use serde_json::json;
+use polyzing_store_sqlite::writer::WriteLane;
+use serde_json::{Value, json};
 
 use super::{Running, World, every_time, transitions, whale_rule};
 
@@ -152,6 +154,25 @@ async fn alert_in(world: &World, tenant: TenantId, rule: RuleId, key: &FactKey) 
 
 async fn alert(world: &World, rule: RuleId, key: &FactKey) -> AlertDetail {
     alert_in(world, world.tenant, rule, key).await
+}
+
+/// The id and payload of the one public event row a transition names.
+async fn named_public_row(world: &World) -> (Vec<u8>, Value) {
+    let (id, payload) = world
+        .store
+        .writer()
+        .run(WriteLane::Control, move |tx, _| {
+            tx.query_row(
+                "SELECT e.id, e.payload_json FROM alert_transitions t \
+                 JOIN public_events e ON e.id = t.event_id",
+                [],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap();
+    (id, serde_json::from_str(&payload).unwrap())
 }
 
 /// Asserts the alert fired once, was delivered once and was never corrected.
@@ -325,6 +346,11 @@ async fn a_provisional_leg_and_its_same_amount_chain_leg_in_one_batch_fire_once(
         .count("SELECT count(*) FROM alert_transitions t JOIN public_events e ON e.id = t.event_id")
         .await;
     assert_eq!(naming, 1);
+    let (id, payload) = named_public_row(&world).await;
+    assert_eq!(id, early.id.as_uuid().as_bytes());
+    assert_eq!(payload["id"], json!(early.id.to_string()));
+    assert_eq!(payload["payload"]["block"], json!(PROVISIONAL_BLOCK));
+    assert_eq!(payload["payload"]["block_hash"], Value::Null);
     running.stop().await;
 }
 
