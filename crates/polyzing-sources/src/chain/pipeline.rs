@@ -177,8 +177,9 @@ pub struct LedgerRequestId(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedgerRequest {
     /// The ERC-1155 balances of `holdings` on the ledger contract of `ledger` at `at`, read
-    /// from the hot providers in configuration order, then the standby. A `Latest` or
-    /// `Finalized` tag is resolved to a number on the provider that answers.
+    /// from the hot providers in configuration order, then the standby. The provider that
+    /// answers serves the header for `at` first: a `Latest` or `Finalized` tag resolves to
+    /// its number, and the answer names its hash.
     Balances {
         /// The generation whose ledger contract holds the tokens.
         ledger: ProtocolVersion,
@@ -208,6 +209,9 @@ pub enum LedgerAnswer {
         provider: ProviderName,
         /// The block they were read at.
         at: BlockNumber,
+        /// That block's hash on the provider that answered, from the header it served for
+        /// `at`: a position change drafted at the block takes it.
+        hash: BlockHash,
         /// The balances.
         balances: Vec<[u8; 32]>,
     },
@@ -3912,33 +3916,26 @@ fn gone(round: &Round, checked: &Checked, log: &DecodedLog) -> bool {
 }
 
 /// The balances of `holdings` on `ledger` from the first of `providers` that answers, read at
-/// `at` as that provider resolves it.
+/// `at` as that provider resolves it: the header it serves for `at`, a number too, names the
+/// block and its hash there.
 async fn read_balances(
     providers: &[Arc<Provider>],
     ledger: Wallet,
     holdings: &[(Wallet, TokenId)],
     at: BlockTag,
 ) -> Result<LedgerAnswer, FetchError> {
-    let (provider, (at, balances)) = on_first(providers, |provider| async move {
-        let at = match at {
-            BlockTag::Number(number) => number,
-            BlockTag::Latest | BlockTag::Finalized => {
-                provider
-                    .block(at)
-                    .await?
-                    .ok_or(FetchError::NoBlock(at))?
-                    .number
-            }
-        };
+    let (provider, (header, balances)) = on_first(providers, |provider| async move {
+        let header = provider.block(at).await?.ok_or(FetchError::NoBlock(at))?;
         let balances = provider
-            .balance_of_batch(ledger, holdings, BlockTag::Number(at))
+            .balance_of_batch(ledger, holdings, BlockTag::Number(header.number))
             .await?;
-        Ok((at, balances))
+        Ok((header, balances))
     })
     .await?;
     Ok(LedgerAnswer::Balances {
         provider,
-        at,
+        at: header.number,
+        hash: header.hash,
         balances,
     })
 }

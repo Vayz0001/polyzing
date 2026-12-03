@@ -34,7 +34,7 @@ use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use serde_json::{Value, json};
 
 use super::{
-    Book, CONDITIONAL_TOKENS, DEPTH, Model, Rig, Seam, Spec, following, hex, lock, number,
+    Book, CONDITIONAL_TOKENS, DEPTH, Fork, Model, Rig, Seam, Spec, following, hex, lock, number,
     quantity, trades, tx_hash, wallet, word,
 };
 
@@ -870,6 +870,7 @@ async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_ove
         LedgerAnswer::Balances {
             provider: provider("hot"),
             at: BlockNumber::new(head),
+            hash: BlockHash::from_str(&rig.model().hash_of(head)).unwrap(),
             balances: vec![word(5), word(6)],
         },
     );
@@ -902,6 +903,7 @@ async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_ove
         LedgerAnswer::Balances {
             provider: provider("standby"),
             at: BlockNumber::new(head - 1),
+            hash: BlockHash::from_str(&rig.model().hash_of(head - 1)).unwrap(),
             balances: vec![word(7), word(8)],
         },
     );
@@ -913,6 +915,63 @@ async fn balances_are_read_hot_first_at_the_answering_providers_head_falling_ove
     let calls = rig.standby.calls();
     let call = calls.iter().find(|call| call.method == "eth_call").unwrap();
     assert_eq!(call.params[1], quantity(head - 1).as_str());
+}
+
+#[tokio::test]
+async fn balances_name_their_blocks_hash_from_the_header_the_answering_provider_served() {
+    let mut rig = Rig::new(trades()).await;
+    refuse(&rig.hot, "eth_call");
+    answer_balances(&rig.standby, &[7]);
+    let script = Shared::default();
+    start_live(&mut rig, &script).await;
+    // The standby, which answers, is on another fork from block n on: its hashes there are not
+    // the hot provider's.
+    let n = rig.model().head - 1;
+    rig.model().standby_fork = Some(Fork {
+        from: n,
+        finalized: n - DEPTH,
+    });
+    let balances = |id, at| {
+        asking(
+            id,
+            LedgerRequest::Balances {
+                ledger: ProtocolVersion::CtfV1,
+                holdings: vec![(wallet(196), token(7))],
+                at,
+            },
+        )
+    };
+    let head = rig.model().head;
+    lock(&script)
+        .polls
+        .push_back(balances(1, BlockTag::Number(BlockNumber::new(n))));
+    lock(&script).polls.push_back(balances(2, BlockTag::Latest));
+    rig.until_quiet("the ledger has both answers", 5, |_| {
+        lock(&script).answers.len() == 2
+    })
+    .await;
+    let on_standby = |at: u64| {
+        let model = rig.model();
+        assert_ne!(model.hash_on(at, false), model.hash_on(at, true));
+        BlockHash::from_str(&model.hash_on(at, false).unwrap()).unwrap()
+    };
+    for (id, at) in [(1, n), (2, head)] {
+        let expected = LedgerAnswer::Balances {
+            provider: provider("standby"),
+            at: BlockNumber::new(at),
+            hash: on_standby(at),
+            balances: vec![word(7)],
+        };
+        assert!(
+            lock(&script)
+                .answers
+                .iter()
+                .any(|(asked, answer)| *asked == LedgerRequestId(id)
+                    && answer.as_ref().is_ok_and(|answer| *answer == expected)),
+            "{id}: {:?}",
+            answers(&script)
+        );
+    }
 }
 
 #[tokio::test]
