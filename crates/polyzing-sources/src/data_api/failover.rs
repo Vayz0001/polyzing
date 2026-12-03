@@ -1,5 +1,547 @@
-//! The failover poller while every chain provider is stale: the same reads every 3 s on its own
-//! watermark, provisional legs with role inferred by feed subtraction, retraction of a mislabelled
-//! leg on recovery (A §3.8).
+//! The failover poller (A §3.8): while every chain provider has been stale for [`STALE_FOR`], both
+//! trade feeds are read every 3 s and their rows go out as provisional Data API legs, so new
+//! trades still alert. Fresh heads end the episode; the chain then backfills the same leg keys,
+//! and U34b's reconciler retracts a leg whose role the feeds got wrong.
 //!
-//! Stub: U34 (milestone 2).
+//! An episode starts at the chain cursor's block time ([`ChainHealth::cursor`], else the stored
+//! cursor): rows at or before it are the reconciler's. The watermark lives in memory, the newest
+//! row read minus [`WATERMARK_LAG`], and never drops below the cursor's time; a walk never reads
+//! more than 2 h back. A row the watermark passes before its role can be told, or before every
+//! fill of it was read, is left to the reconciler after recovery.
+//!
+//! A leg goes out once per episode: a key whose leg was sent, or found in `seen_facts` in either
+//! role (retracted or not), is not sent again, so a restart during an outage re-emits nothing.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use polyzing_core::clock::{Clock, Interval, UtcMillis};
+use polyzing_core::event::fact::{ChainId, FactKey};
+use polyzing_core::event::kinds::Role;
+use polyzing_core::ids::Wallet;
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
+use polyzing_core::seams::{ChainBlock, EngineStopped, FactSink, FactsItem, StopSignal};
+use polyzing_store::chain::ChainStore;
+use polyzing_store::seen::SeenFacts;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::chain::finality::leg_identity;
+use crate::chain::{ChainHealth, ProviderState};
+use crate::data_api::client::PageLimit;
+use crate::data_api::feeds::{
+    Cadence, LegBuilder, LegError, Read, RowGroup, RowKey, TradePages, Watermarks, group, read,
+};
+
+/// How long every provider must go without a head before an episode starts (A §3.8, §3.9).
+pub const STALE_FOR: Duration = Duration::from_secs(10);
+
+/// How far behind the newest row read the watermark stays, so a row the API publishes late is
+/// still read (A §3.8).
+pub const WATERMARK_LAG: Duration = Duration::from_secs(60);
+
+/// What the poller runs on. U45 passes the chain task's `ChainTask::health` watch, the Data API
+/// client as `feeds` (it takes every page from the page budget), the client's page size, the
+/// store, the facts lane, the interest watch the chain task gets, and
+/// `LegBuilder::new(&registry, resolver)` over the contract registry and market resolver the chain
+/// task uses. It runs beside the chain task and the reconciler for the life of the app.
+pub struct FailoverDeps<S> {
+    /// The clock.
+    pub clock: Arc<dyn Clock>,
+    /// The chain task's health: an episode runs while every provider is stale.
+    pub health: watch::Receiver<ChainHealth>,
+    /// The trade feeds: the Data API client.
+    pub feeds: Arc<dyn TradePages>,
+    /// Rows per page.
+    pub limit: PageLimit,
+    /// The store: `seen_facts`, and the chain cursor when health has none.
+    pub store: Arc<S>,
+    /// The facts lane.
+    pub facts: Arc<dyn FactSink>,
+    /// What the rules need: S1, and the followed wallets.
+    pub interest: watch::Receiver<Arc<SourceInterest>>,
+    /// Builds the provisional legs.
+    pub builder: LegBuilder,
+}
+
+/// A failover episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Episode {
+    /// When it started.
+    pub started_at: UtcMillis,
+    /// The chain cursor it started from: rows at or before its block time are the reconciler's
+    /// after recovery, and its number is every leg's reference block. `None` while no cursor is
+    /// known: legs wait.
+    pub cursor: Option<ChainBlock>,
+}
+
+/// Whether the poller runs, for positions (U33), health (U37) and the app (U45).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailoverState {
+    /// The running episode, if any.
+    pub episode: Option<Episode>,
+}
+
+/// What the poller counted since it started; each count is also a metric.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailoverStats {
+    /// When its last 3 s turn ended, read or not.
+    pub checked_at: Option<UtcMillis>,
+    /// Episodes started (`failover_episodes_total`).
+    pub episodes: u64,
+    /// Reads of both feeds (`failover_reads_total`).
+    pub reads: u64,
+    /// Reads that failed, or found the store failing, and are made again
+    /// (`failover_failed_reads_total`).
+    pub failed_reads: u64,
+    /// Provisional legs sent (`failover_legs_total`).
+    pub legs: u64,
+    /// Rows whose leg waits for a chain cursor, each counted once (`failover_legs_waiting_total`).
+    pub waiting: u64,
+}
+
+/// The running poller.
+#[derive(Debug)]
+pub struct Failover {
+    /// Whether an episode runs.
+    pub state: watch::Receiver<FailoverState>,
+    /// Its counters.
+    pub stats: watch::Receiver<FailoverStats>,
+    /// The task, which ends on stop or when the engine stops.
+    pub task: JoinHandle<()>,
+}
+
+/// Starts the poller.
+pub fn spawn<S>(deps: FailoverDeps<S>, stop: StopSignal) -> Failover
+where
+    S: SeenFacts + ChainStore + 'static,
+{
+    let (state_tx, state) = watch::channel(FailoverState::default());
+    let (stats_tx, stats) = watch::channel(FailoverStats::default());
+    let started = deps.clock.now();
+    // Made here, not in the task: its turns fall on a grid from the moment it was started.
+    let interval = Cadence::Failover.interval(Arc::clone(&deps.clock));
+    let poller = Poller {
+        deps,
+        state: state_tx,
+        stats: stats_tx,
+        counts: FailoverStats::default(),
+        started,
+        running: None,
+    };
+    Failover {
+        state,
+        stats,
+        task: tokio::spawn(poller.run(interval, stop)),
+    }
+}
+
+/// Whether the chain is down: no provider is fresh, and no head arrived for [`STALE_FOR`],
+/// counting from `since` (the poller's start) while none has. With no provider configured there is
+/// no chain to fail over from.
+fn chain_down(health: &ChainHealth, since: UtcMillis, now: UtcMillis) -> bool {
+    if health.providers.is_empty() || fresh(health) {
+        return false;
+    }
+    let quiet_since = health.head_received_at.unwrap_or(since);
+    quiet_since <= now.saturating_sub(STALE_FOR)
+}
+
+/// Whether a provider delivers heads again.
+fn fresh(health: &ChainHealth) -> bool {
+    health
+        .providers
+        .iter()
+        .any(|provider| provider.state == ProviderState::Fresh)
+}
+
+/// The running episode, as the poller tracks it.
+struct Running {
+    episode: Episode,
+    /// Rows at or before it are not read: the cursor's block time once known, then the newest
+    /// row read minus [`WATERMARK_LAG`] when that is later.
+    watermark: Option<UtcMillis>,
+    /// Rows settled this episode, with their time: sent, found in `seen_facts`, or refused for
+    /// good. Dropped once the watermark passes them, since no read returns them again.
+    settled: HashMap<RowKey, UtcMillis>,
+    /// Rows counted as waiting for a cursor, with their time, so each counts once.
+    waiting: HashMap<RowKey, UtcMillis>,
+}
+
+/// Which counter to bump.
+#[derive(Clone, Copy)]
+enum Count {
+    Episode,
+    Read,
+    FailedRead,
+    Leg,
+    Waiting,
+}
+
+struct Poller<S> {
+    deps: FailoverDeps<S>,
+    state: watch::Sender<FailoverState>,
+    stats: watch::Sender<FailoverStats>,
+    counts: FailoverStats,
+    /// When the poller started: the chain counts as quiet from then while no head has arrived.
+    started: UtcMillis,
+    running: Option<Running>,
+}
+
+impl<S> Poller<S>
+where
+    S: SeenFacts + ChainStore + 'static,
+{
+    async fn run(mut self, mut interval: Interval, stop: StopSignal) {
+        loop {
+            let stopped = stop.stopped();
+            let tick = tokio::select! {
+                () = stopped => return,
+                tick = interval.tick() => tick,
+            };
+            let stopped = stop.stopped();
+            let turn = tokio::select! {
+                () = stopped => return,
+                turn = self.turn() => turn,
+            };
+            self.counts.checked_at = Some(tick);
+            self.stats.send_replace(self.counts);
+            if turn.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn count(&mut self, what: Count) {
+        let counts = &mut self.counts;
+        let (field, name) = match what {
+            Count::Episode => (&mut counts.episodes, "failover_episodes_total"),
+            Count::Read => (&mut counts.reads, "failover_reads_total"),
+            Count::FailedRead => (&mut counts.failed_reads, "failover_failed_reads_total"),
+            Count::Leg => (&mut counts.legs, "failover_legs_total"),
+            Count::Waiting => (&mut counts.waiting, "failover_legs_waiting_total"),
+        };
+        *field = field.saturating_add(1);
+        metrics::counter!(name).increment(1);
+    }
+
+    /// One 3 s turn: start or end an episode as the chain's health says, and read while one
+    /// runs. An error only when the engine stopped.
+    async fn turn(&mut self) -> Result<(), EngineStopped> {
+        let now = self.deps.clock.now();
+        let (down, ended, published) = {
+            let health = self.deps.health.borrow();
+            (
+                chain_down(&health, self.started, now),
+                fresh(&health),
+                health.cursor,
+            )
+        };
+        if ended {
+            self.end();
+            return Ok(());
+        }
+        if self.running.is_none() {
+            if !down {
+                return Ok(());
+            }
+            self.begin(published, now).await;
+        }
+        let Some(mut running) = self.running.take() else {
+            return Ok(());
+        };
+        let outcome = self.poll(&mut running, published, now).await;
+        self.running = Some(running);
+        outcome
+    }
+
+    async fn begin(&mut self, published: Option<ChainBlock>, now: UtcMillis) {
+        let cursor = self.cursor(published).await;
+        let episode = Episode {
+            started_at: now,
+            cursor,
+        };
+        info!(?cursor, "every chain provider is stale: failover starts");
+        self.count(Count::Episode);
+        self.state.send_replace(FailoverState {
+            episode: Some(episode),
+        });
+        self.running = Some(Running {
+            episode,
+            watermark: cursor.map(|cursor| cursor.time),
+            settled: HashMap::new(),
+            waiting: HashMap::new(),
+        });
+    }
+
+    fn end(&mut self) {
+        if self.running.take().is_some() {
+            info!("chain heads are fresh again: failover ends");
+            self.state.send_replace(FailoverState::default());
+        }
+    }
+
+    /// The chain cursor: as last published, else as stored.
+    async fn cursor(&self, published: Option<ChainBlock>) -> Option<ChainBlock> {
+        if published.is_some() {
+            return published;
+        }
+        match self.deps.store.chain_cursor().await {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                warn!(%error, "the chain cursor could not be read; failover legs wait");
+                None
+            }
+        }
+    }
+
+    /// One read of both feeds, and the legs of the rows not settled yet.
+    async fn poll(
+        &mut self,
+        running: &mut Running,
+        published: Option<ChainBlock>,
+        now: UtcMillis,
+    ) -> Result<(), EngineStopped> {
+        if running.episode.cursor.is_none()
+            && let Some(cursor) = self.cursor(published).await
+        {
+            running.episode.cursor = Some(cursor);
+            running.watermark = running.watermark.max(Some(cursor.time));
+            self.state.send_replace(FailoverState {
+                episode: Some(running.episode),
+            });
+        }
+        let interest = Arc::clone(&*self.deps.interest.borrow());
+        let takers = interest.parts.contains(&SourcePart::TakerTrades);
+        let followed: BTreeSet<Wallet> = if interest.parts.contains(&SourcePart::WalletActivity) {
+            interest.wallets.keys().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        if !takers && followed.is_empty() {
+            return Ok(());
+        }
+        let watermarks = Watermarks {
+            full: running.watermark,
+            taker: running.watermark,
+        };
+        let both = read(
+            &*self.deps.feeds,
+            &*self.deps.clock,
+            self.deps.limit,
+            watermarks,
+        )
+        .await;
+        self.count(Count::Read);
+        let whole = both.full.covered().is_some() && both.taker.covered().is_some();
+        if !whole {
+            self.count(Count::FailedRead);
+        }
+        let groups: Vec<RowGroup> = group(&both, &followed)
+            .into_iter()
+            .filter(|group| {
+                (takers || followed.contains(&group.key.wallet))
+                    && !running.settled.contains_key(&group.key)
+            })
+            .collect();
+        if !groups.is_empty() {
+            let Some(unseen) = self.unseen(running, groups, now).await else {
+                self.count(Count::FailedRead);
+                return Ok(());
+            };
+            self.emit(running, &unseen, now).await?;
+        }
+        // After a read cut short the watermark stays: the pages it missed may hold rows newer
+        // than the watermark would become.
+        if whole && let Some(newest) = newest(&both) {
+            running.watermark = running
+                .watermark
+                .max(Some(newest.saturating_sub(WATERMARK_LAG)));
+        }
+        if let Some(watermark) = running.watermark {
+            running.settled.retain(|_, at| *at > watermark);
+            running.waiting.retain(|_, at| *at > watermark);
+        }
+        Ok(())
+    }
+
+    /// The groups whose key is in `seen_facts` in neither role, settling the others; `None` while
+    /// the store fails.
+    async fn unseen(
+        &self,
+        running: &mut Running,
+        groups: Vec<RowGroup>,
+        now: UtcMillis,
+    ) -> Option<Vec<RowGroup>> {
+        let keys: Vec<FactKey> = groups
+            .iter()
+            .flat_map(|group| [Role::Taker, Role::Maker].map(|role| leg_key(group.key, role)))
+            .collect();
+        let seen: HashSet<RowKey> = match self.deps.store.lookup(&keys, now).await {
+            Ok(seen) => seen
+                .iter()
+                .filter_map(|fact| leg_row(&fact.fact_key))
+                .collect(),
+            Err(error) => {
+                warn!(%error, "seen facts could not be read; the failover read is made again");
+                return None;
+            }
+        };
+        let (known, unseen): (Vec<RowGroup>, Vec<RowGroup>) = groups
+            .into_iter()
+            .partition(|group| seen.contains(&group.key));
+        for group in &known {
+            running.settled.insert(group.key, group_at(group));
+        }
+        Some(unseen)
+    }
+
+    /// Builds and sends the legs of `groups` at the episode's cursor.
+    async fn emit(
+        &mut self,
+        running: &mut Running,
+        groups: &[RowGroup],
+        now: UtcMillis,
+    ) -> Result<(), EngineStopped> {
+        let times: HashMap<RowKey, UtcMillis> = groups
+            .iter()
+            .map(|group| (group.key, group_at(group)))
+            .collect();
+        let Ok(built) = self
+            .deps
+            .builder
+            .build(groups, running.episode.cursor, now)
+            .await
+        else {
+            for (key, at) in times {
+                if running.waiting.insert(key, at).is_none() {
+                    self.count(Count::Waiting);
+                }
+            }
+            return Ok(());
+        };
+        for refused in &built.refused {
+            match refused.reason {
+                // The next read may tell its role, or read every fill of it.
+                LegError::RoleUnknown | LegError::Incomplete => {}
+                LegError::Fill(_) | LegError::Overflow => {
+                    warn!(key = ?refused.key, reason = %refused.reason, "a failover row makes no leg");
+                    if let Some(at) = times.get(&refused.key) {
+                        running.settled.insert(refused.key, *at);
+                    }
+                }
+            }
+        }
+        for leg in built.legs {
+            let settles = leg_row(&leg.envelope.fact_key)
+                .and_then(|key| times.get_key_value(&key))
+                .map(|(key, at)| (*key, *at));
+            self.deps
+                .facts
+                .send(FactsItem::Fact(Box::new(leg.envelope)))
+                .await?;
+            leg.rounded.count();
+            self.count(Count::Leg);
+            if let Some((key, at)) = settles {
+                running.settled.insert(key, at);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The time of a group's rows: one transaction's rows share it. Every group holds a row.
+fn group_at(group: &RowGroup) -> UtcMillis {
+    group
+        .taker
+        .iter()
+        .chain(&group.full)
+        .map(|row| row.at)
+        .max()
+        .unwrap_or(UtcMillis::from_millis(0))
+}
+
+/// The newest row of either feed.
+fn newest(both: &Read) -> Option<UtcMillis> {
+    both.full
+        .rows
+        .iter()
+        .chain(&both.taker.rows)
+        .map(|row| row.at)
+        .max()
+}
+
+fn leg_key(row: RowKey, role: Role) -> FactKey {
+    FactKey::trade_leg(
+        ChainId::POLYGON,
+        row.tx,
+        row.wallet,
+        row.token,
+        row.side,
+        role,
+    )
+}
+
+fn leg_row(key: &FactKey) -> Option<RowKey> {
+    leg_identity(key).map(|(tx, wallet, token, side, _)| RowKey {
+        tx,
+        wallet,
+        token,
+        side,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::ProviderHealth;
+    use crate::chain::ProviderName;
+    use crate::chain::provider::ProviderRole;
+
+    const NOW: UtcMillis = UtcMillis::from_millis(1_796_181_500_000);
+
+    fn provider(state: ProviderState) -> ProviderHealth {
+        ProviderHealth {
+            name: ProviderName::new("hot").unwrap(),
+            role: ProviderRole::Hot,
+            carrying: true,
+            state,
+            last_head_at: None,
+            cu_days_left: None,
+            trades_moved_off: false,
+        }
+    }
+
+    fn health(states: &[ProviderState], head_age: Option<u64>) -> ChainHealth {
+        ChainHealth {
+            head_received_at: head_age.map(|age| NOW.saturating_sub(Duration::from_secs(age))),
+            providers: states.iter().copied().map(provider).collect(),
+            ..ChainHealth::default()
+        }
+    }
+
+    #[test]
+    fn the_chain_is_down_once_no_provider_is_fresh_and_no_head_came_for_ten_seconds() {
+        use ProviderState::{Connecting, Down, Fresh, Stale};
+        let long_ago = NOW.saturating_sub(Duration::from_secs(3_600));
+        let cases = [
+            (health(&[Stale, Down], Some(10)), true),
+            (health(&[Stale, Down], Some(9)), false),
+            (health(&[Stale, Connecting], Some(600)), true),
+            (health(&[Stale, Fresh], Some(600)), false),
+            (health(&[], None), false),
+            (health(&[Connecting, Connecting], None), true),
+        ];
+        for (health, down) in cases {
+            assert_eq!(chain_down(&health, long_ago, NOW), down, "{health:?}");
+        }
+        let just_started = NOW.saturating_sub(Duration::from_secs(9));
+        assert!(!chain_down(
+            &health(&[Connecting, Connecting], None),
+            just_started,
+            NOW
+        ));
+    }
+}
