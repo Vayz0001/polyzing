@@ -384,10 +384,11 @@ impl Harness {
                 Ok(LedgerAnswer::Balances {
                     provider: hot(),
                     at: BlockNumber::new(at),
+                    hash: block_hash(at),
                     balances,
                 })
             }
-            LedgerRequest::Receipt { tx } => Ok(LedgerAnswer::Receipt {
+            LedgerRequest::Receipt { tx, .. } => Ok(LedgerAnswer::Receipt {
                 provider: hot(),
                 receipt: self.chain.receipts.get(tx).cloned(),
             }),
@@ -664,6 +665,7 @@ pub(crate) fn fixture_receipt(name: &str) -> DecodedReceipt {
         block_hash: BlockHash::from_str(result["blockHash"].as_str().unwrap()).unwrap(),
         outcome: TxOutcome::Succeeded,
         logs,
+        malformed: 0,
     }
 }
 

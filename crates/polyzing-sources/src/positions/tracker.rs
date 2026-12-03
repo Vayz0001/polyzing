@@ -333,10 +333,12 @@ enum Asked {
         wallet: Wallet,
         generation: u64,
         tx: TxHash,
+        block: BlockNumber,
         tries: u8,
     },
     Evidence {
         tx: TxHash,
+        block: BlockNumber,
         tries: u8,
     },
 }
@@ -949,11 +951,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         book.receipts.insert(tx, Receipt::Asked { block });
         let generation = book.generation;
         self.request(
-            LedgerRequest::Receipt { tx },
+            LedgerRequest::Receipt { tx, block },
             Asked::Settlement {
                 wallet,
                 generation,
                 tx,
+                block,
                 tries: 0,
             },
         );
@@ -1359,6 +1362,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                         wallet,
                         generation,
                         tx,
+                        block,
                         tries: tries.saturating_add(1),
                     },
                 ));
@@ -1382,7 +1386,13 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     }
 
     /// The receipt of a transaction whose recorded changes no log brought in this run (I8).
-    fn evidence(&mut self, tx: TxHash, tries: u8, answer: Result<LedgerAnswer, LedgerFailure>) {
+    fn evidence(
+        &mut self,
+        tx: TxHash,
+        block: BlockNumber,
+        tries: u8,
+        answer: Result<LedgerAnswer, LedgerFailure>,
+    ) {
         let qualified = match answer {
             Ok(LedgerAnswer::Receipt { provider, receipt }) if self.health.fresh(&provider) => {
                 Some((provider, receipt))
@@ -1399,6 +1409,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     retry_at(self.now),
                     Asked::Evidence {
                         tx,
+                        block,
                         tries: tries.saturating_add(1),
                     },
                 ));
@@ -1805,11 +1816,13 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             .partition(|(at, _)| *at <= now);
         self.retries = waiting;
         for (_, asked) in due {
-            let tx = match &asked {
-                Asked::Settlement { tx, .. } | Asked::Evidence { tx, .. } => *tx,
+            let (tx, block) = match &asked {
+                Asked::Settlement { tx, block, .. } | Asked::Evidence { tx, block, .. } => {
+                    (*tx, *block)
+                }
                 Asked::Balances { .. } => continue,
             };
-            self.request(LedgerRequest::Receipt { tx }, asked);
+            self.request(LedgerRequest::Receipt { tx, block }, asked);
         }
     }
 
@@ -2020,8 +2033,9 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
                 generation,
                 tx,
                 tries,
+                ..
             }) => self.settlement(wallet, generation, tx, tries, answer),
-            Some(Asked::Evidence { tx, tries }) => self.evidence(tx, tries, answer),
+            Some(Asked::Evidence { tx, block, tries }) => self.evidence(tx, block, tries, answer),
             None => {}
         }
         self.flush()
@@ -2043,9 +2057,13 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
             positions.push(position.clone());
             if first {
                 self.request(
-                    LedgerRequest::Receipt { tx: position.tx },
+                    LedgerRequest::Receipt {
+                        tx: position.tx,
+                        block: position.block,
+                    },
                     Asked::Evidence {
                         tx: position.tx,
+                        block: position.block,
                         tries: 0,
                     },
                 );

@@ -19,7 +19,7 @@ use polyzing_testkit::fake_rpc::RpcReply;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::u31_pipeline::{Rig, Spec, following, wallet};
+use crate::u31_pipeline::{Rig, Seam, Spec, following, wallet};
 
 /// Balances by wallet and token, by the block that set them.
 type Balances = Arc<Mutex<BTreeMap<(Wallet, TokenId), BTreeMap<u64, u64>>>>;
@@ -56,10 +56,19 @@ fn answer_balances(rig: &Rig, balances: &Balances) {
             let args = &data[4..];
             let (accounts, ids) = (usize_at(args, 0), usize_at(args, 32));
             let count = usize_at(args, accounts);
-            let at = match params[1].as_str().unwrap() {
-                "latest" | "finalized" => model.lock().unwrap_or_else(PoisonError::into_inner).head,
-                number => u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap(),
+            let model = model.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = match (params[1].get("blockHash"), params[1].as_str()) {
+                // Read at a hash (EIP-1898): the block the model has under it.
+                (Some(hash), _) => (0..=model.head)
+                    .rev()
+                    .find(|n| Value::String(model.hash_of(*n)) == *hash)
+                    .unwrap(),
+                (None, Some("latest" | "finalized")) => model.head,
+                (None, number) => {
+                    u64::from_str_radix(number.unwrap().trim_start_matches("0x"), 16).unwrap()
+                }
             };
+            drop(model);
             let balances = balances.lock().unwrap_or_else(PoisonError::into_inner);
             let mut out: Vec<u8> = Vec::new();
             for word in [32_u64, u64::try_from(count).unwrap()] {
@@ -132,7 +141,7 @@ async fn the_chain_task_keeps_exact_sizes_through_open_add_reduce_close_and_a_ki
     let balances: Balances = Arc::default();
     answer_balances(&rig, &balances);
     let ledger = tracker(&rig, &api);
-    rig.start_with_ledger(None, ledger).await;
+    rig.start_with_ledger(None, ledger, Seam::default()).await;
     rig.until("the chain task subscribes", 20, Rig::subscribed_logs)
         .await;
     for _ in 0..3 {
@@ -161,7 +170,7 @@ async fn the_chain_task_keeps_exact_sizes_through_open_add_reduce_close_and_a_ki
                 .await;
             rig.kill().await;
             let ledger = tracker(&rig, &api);
-            rig.start_with_ledger(None, ledger).await;
+            rig.start_with_ledger(None, ledger, Seam::default()).await;
             rig.until("the chain task subscribes again", 20, Rig::subscribed_logs)
                 .await;
         }
