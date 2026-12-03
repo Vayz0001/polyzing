@@ -778,11 +778,10 @@ enum Attempt {
 }
 
 impl Attempt {
-    /// A failed attempt, unless `error` is a render failure: a bug of ours that reached no
-    /// receiver, so it says nothing about the destination.
+    /// A failed attempt, unless it reached no receiver and says nothing about the destination.
     fn failed(error: DeliveryError, disposition: FailDisposition) -> Option<Self> {
         match (error, disposition) {
-            (DeliveryError::Render, _) => None,
+            (DeliveryError::Render | DeliveryError::Lookup, _) => None,
             (error, FailDisposition::Final) => Some(Self::Failed(error)),
             (error, FailDisposition::Refused) => Some(Self::Refused(error)),
         }
@@ -1090,11 +1089,11 @@ pub(crate) fn finalize_deleted_destination(
 
 /// Closes the tenant's window `digest` as the closer decided (`DeliveryQueue::close_digest`).
 ///
-/// In order: the closer's exclusions apply; members that joined after the read, of alerts the
-/// read did not hold, move to `decision.next`; read members committed for another destination
-/// generation than `decision.destination_generation` are skipped as `destination_changed`; the
-/// rest go into the window's one delivery row. `StoreError::Conflict`, writing nothing, when a
-/// member joined after the read for an alert the read held: the read state is stale.
+/// Carry late members over, then apply exclusions unrelated to the destination. Skip the
+/// remaining stale members as `destination_changed`, unless their rule has stopped or been
+/// deleted. Apply the remaining destination exclusions; eligible members go into one delivery.
+/// `StoreError::Conflict`, writing nothing, when a member joined after the read for an alert the
+/// read held: the read state is stale.
 fn close_digest(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1150,9 +1149,6 @@ fn close_digest(
         }
         late.push(member.delivery);
     }
-    for (delivery, outcome) in &decision.excluded {
-        exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
-    }
     if !late.is_empty() {
         let next = join_window(tx, tenant, destination, next).map_err(tx_error)?;
         for delivery in &late {
@@ -1169,7 +1165,32 @@ fn close_digest(
             .map_err(store_error)?;
         }
     }
+    for (delivery, outcome) in &decision.excluded {
+        if *outcome != RouteOutcome::Skipped {
+            exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
+        }
+    }
     let generation = col::signed(decision.destination_generation).map_err(store_error)?;
+    // Stopped rules retain their committed deliveries, but a stale digest must not make them
+    // eligible to send to a new target. Preserve any more specific exclusion already recorded.
+    tx.prepare_cached(
+        "UPDATE deliveries SET status = 'filtered', reason = NULL, digest_id = NULL
+         WHERE tenant_id = ?2 AND digest_id = ?3 AND status = 'digested'
+           AND destination_generation <> ?1
+           AND EXISTS (
+               SELECT 1 FROM alerts a JOIN rules r ON r.tenant_id = a.tenant_id AND r.id = a.rule_id
+               WHERE a.tenant_id = ?2 AND a.id = deliveries.alert_id
+                 AND (r.deleted_at IS NOT NULL OR r.status <> 'active')
+           )",
+    )
+    .and_then(|mut statement| {
+        statement.execute(params![
+            generation,
+            tenant_key(tenant),
+            digest.as_uuid().as_bytes()
+        ])
+    })
+    .map_err(store_error)?;
     tx.prepare_cached(
         "UPDATE deliveries SET status = 'skipped', reason = 'destination_changed',
              skipped_generation = ?1, digest_id = NULL
@@ -1184,6 +1205,11 @@ fn close_digest(
         ])
     })
     .map_err(store_error)?;
+    for (delivery, outcome) in &decision.excluded {
+        if *outcome == RouteOutcome::Skipped {
+            exclude(tx, tenant, digest, *delivery, *outcome, &read)?;
+        }
+    }
     let kept = members(tx, tenant, digest).map_err(store_error)?;
     let id = if kept.is_empty() {
         None
@@ -1281,7 +1307,8 @@ fn exclude(
 /// the destination's `config_generation` as it stands in this transaction, and only while the
 /// destination is active: a replay sends to the config it was asked for, and an edit after it
 /// skips the rows again at send. `max_delivery_delay` counts from `now` for them
-/// (`replayed_at`). The rows of a deleted, disabled or suspended destination stay skipped.
+/// (`replayed_at`). Inactive destinations and digests that now target a Machine destination
+/// stay skipped.
 fn requeue_skipped(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -1297,7 +1324,8 @@ fn requeue_skipped(
              WHERE tenant_id = ?2 AND destination_id = ?3 AND status = 'skipped'
                AND reason = 'destination_changed'
                AND EXISTS (SELECT 1 FROM destinations
-                           WHERE tenant_id = ?2 AND id = ?3 AND status = 'active')
+                           WHERE tenant_id = ?2 AND id = ?3 AND status = 'active'
+                             AND (deliveries.transition_id IS NOT NULL OR class <> 'machine'))
                AND NOT EXISTS (SELECT 1 FROM deleted_destinations
                                WHERE tenant_id = ?2 AND destination_id = ?3)",
         )?
@@ -1510,17 +1538,21 @@ impl DeliveryQueue for SqliteStore {
     ) -> StoreResult<AttemptCommit> {
         let token = token.clone();
         let attempt = Attempt::failed(*error, FailDisposition::Final);
+        let refund = *error == DeliveryError::Lookup;
         let error = error.to_string();
         self.fence(move |tx| {
             let at = at.as_millis();
             let applied = fenced(
                 tx,
-                &format!("status = 'retrying', next_attempt_at = :at, reason = :error, {RELEASE}"),
+                &format!(
+                    "status = 'retrying', next_attempt_at = :at, reason = :error,
+                          attempts = attempts - (:refund AND claim_sent_at IS NOT NULL), {RELEASE}"
+                ),
                 "",
                 tenant,
                 delivery,
                 &token,
-                &[(":at", &at), (":error", &error)],
+                &[(":at", &at), (":error", &error), (":refund", &refund)],
             )?;
             let Some(row) = applied else {
                 return Ok(AttemptCommit::Lost);

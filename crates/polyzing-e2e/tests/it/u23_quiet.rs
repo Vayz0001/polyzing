@@ -14,12 +14,18 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::time::parse_rfc3339;
 use polyzing_delivery::digest::Closing;
 use polyzing_e2e::app::{Auth, Client, InProcess, Method, Session};
-use polyzing_e2e::quiet::{Configured, close_due_windows, configure, every_day, post_event};
+use polyzing_e2e::quiet::{
+    Configured, close_due_windows, configure, every_day, expect, post_event,
+};
+use polyzing_store::error::StoreError;
+use polyzing_store_sqlite::read_pool::ReadPool;
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_discord::{FakeDiscord, Received};
 use polyzing_testkit::fake_webhook::{FakeWebhook, Verdict};
 use polyzing_testkit::tempdir::TempDir;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::timeout;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -268,5 +274,291 @@ async fn a_crash_between_window_close_and_send_still_delivers_the_digest_once() 
     );
     assert_eq!(title(&chat[0]), "Digest: 1 alert", "{:?}", chat[0]);
     world.chat_stays_at(1).await;
+    app.stop().await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_class_before_digest_close_skips_and_replays_the_member() {
+    let world = World::new().await;
+    let app = world.start().await;
+    let (client, session, configured) = world.set_up(&app).await;
+    let list = client
+        .send(
+            Method::GET,
+            "/v1/destinations",
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap()
+        .json();
+    let hook = list["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "webhook")
+        .unwrap();
+    let hook_id = hook["id"].as_str().unwrap();
+    let hook = format!("/v1/destinations/{hook_id}");
+    let patch = async |body: Value| {
+        expect(&fresh(&app), &session, (Method::PATCH, &hook), &body, 200)
+            .await
+            .unwrap()
+    };
+    let sources = client
+        .send(Method::GET, "/v1/sources", Auth::Session(&session), None)
+        .await
+        .unwrap()
+        .json();
+    let source = &sources["sources"][0]["id"];
+    let create_rule = async |name| {
+        expect(
+            &client,
+            &session,
+            (Method::POST, "/v1/rules"),
+            &json!({
+                "schema": "polyzing.rule/v1",
+                "name": name,
+                "trigger": {"kind": "connector", "sources": {"ids": [source]}, "event_kinds": ["app.*"]},
+                "severity": "from_event",
+                "routes": [{"destination": hook_id}],
+            }),
+            201,
+        )
+        .await
+        .unwrap()
+    };
+    let deleted = create_rule("Deleted").await;
+    let muted = create_rule("Muted").await;
+    let paused = create_rule("Paused").await;
+    let human = patch(json!({"class": "human", "config": {"body": "slack"}})).await;
+    world.advance_to("2026-01-05T23:30:00Z");
+    post_event(&fresh(&app), &configured.key, "queued-before-close")
+        .await
+        .unwrap();
+    let deleted = deleted["id"].as_str().unwrap();
+    let result = fresh(&app)
+        .send(
+            Method::DELETE,
+            &format!("/v1/rules/{deleted}"),
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.status, 204);
+    let paused = paused["id"].as_str().unwrap();
+    expect(
+        &fresh(&app),
+        &session,
+        (Method::POST, &format!("/v1/rules/{paused}/status")),
+        &json!({"status":"paused"}),
+        200,
+    )
+    .await
+    .unwrap();
+    let mute = expect(
+        &fresh(&app),
+        &session,
+        (Method::POST, "/v1/mutes"),
+        &json!({"subject":{"rule": muted["id"]}, "target":"human"}),
+        201,
+    )
+    .await
+    .unwrap();
+    let text = patch(json!({"config": {"body": "text"}})).await;
+    assert_eq!(text["config_generation"], human["config_generation"]);
+    let machine = patch(json!({"class": "machine"})).await;
+    assert_eq!(machine["config"]["body"], "text");
+    assert_eq!(
+        machine["config_generation"].as_u64().unwrap(),
+        human["config_generation"].as_u64().unwrap() + 1
+    );
+    app.stop().await.unwrap().unwrap();
+
+    world.advance_to("2026-01-06T07:00:00Z");
+    let clock: Arc<dyn Clock> = Arc::new(world.clock.clone());
+    let path = world.data().join(DATABASE_FILE);
+    close_due_windows(&path, clock.clone()).await.unwrap();
+    let pool = ReadPool::open(&path, clock, PATIENCE).unwrap();
+    let rows = pool
+        .with(|tx| {
+            tx.prepare(
+                "SELECT json_extract(v.body_json, '$.name'), d.status, d.reason, d.attempts
+                 FROM deliveries d JOIN alerts a ON a.id = d.alert_id
+                 JOIN rule_versions v ON v.rule_id = a.rule_id AND v.version = a.rule_version
+                 WHERE d.destination_kind = 'webhook' ORDER BY 1",
+            )?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<(String, String, Option<String>, u32)>, _>>()
+        })
+        .await
+        .unwrap();
+    let projected: Vec<_> = rows
+        .iter()
+        .map(|(name, status, reason, attempts)| {
+            (name.as_str(), status.as_str(), reason.as_deref(), *attempts)
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        [
+            ("Deleted", "filtered", None, 0),
+            ("Deploys", "skipped", Some("destination_changed"), 0),
+            ("Muted", "muted", mute["id"].as_str(), 0),
+            ("Paused", "filtered", None, 0),
+        ]
+    );
+    drop(pool);
+
+    let app = world.start().await;
+    let client = fresh(&app);
+    let session = client.login(PASSWORD).await.unwrap();
+    let reply = client
+        .send(
+            Method::POST,
+            &format!("{hook}/replay"),
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["requeued"], 1);
+    world.hooked(1).await;
+    app.stop().await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_a_webhook_to_canonical_skips_its_queued_human_digest() {
+    let world = World::new().await;
+    let app = world.start().await;
+    let (client, session, configured) = world.set_up(&app).await;
+    let list = client
+        .send(
+            Method::GET,
+            "/v1/destinations",
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap()
+        .json();
+    let path_for = |kind: &str| {
+        let destination = list["destinations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == kind)
+            .unwrap();
+        format!("/v1/destinations/{}", destination["id"].as_str().unwrap())
+    };
+    let hook = path_for("webhook");
+    let chat = path_for("discord_webhook");
+    expect(
+        &client,
+        &session,
+        (Method::PATCH, &chat),
+        &json!({"status":"disabled"}),
+        200,
+    )
+    .await
+    .unwrap();
+    expect(
+        &client,
+        &session,
+        (Method::PATCH, &hook),
+        &json!({"class":"human", "config":{"body":"slack"}}),
+        200,
+    )
+    .await
+    .unwrap();
+    world.advance_to("2026-01-05T23:30:00Z");
+    post_event(&fresh(&app), &configured.key, "queued")
+        .await
+        .unwrap();
+    app.stop().await.unwrap().unwrap();
+
+    world.advance_to("2026-01-06T07:00:00Z");
+    let path = world.data().join(DATABASE_FILE);
+    let clock: Arc<dyn Clock> = Arc::new(world.clock.clone());
+    let closed = close_due_windows(&path, clock.clone()).await.unwrap();
+    let [Closing::Sent(digest)] = closed.as_slice() else {
+        unreachable!("{closed:?}")
+    };
+    let digest = *digest.as_uuid().as_bytes();
+    let due = at("2026-01-06T07:01:00Z");
+    // Delay the already-committed digest until the PATCH has run through the live API.
+    let store = SqliteStore::open(&path, clock.clone()).await.unwrap();
+    store
+        .writer()
+        .run(WriteLane::Control, move |tx, _| {
+            tx.execute(
+                "UPDATE deliveries SET next_attempt_at = ?1 WHERE id = ?2",
+                (due.as_millis(), digest),
+            )
+            .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let app = world.start().await;
+    let client = fresh(&app);
+    let session = client.login(PASSWORD).await.unwrap();
+    expect(
+        &client,
+        &session,
+        (Method::PATCH, &hook),
+        &json!({"class":"machine", "config":{"body":"canonical"}}),
+        200,
+    )
+    .await
+    .unwrap();
+    world.advance_to("2026-01-06T07:01:00Z");
+    let pool = ReadPool::open(&path, clock, PATIENCE).unwrap();
+    let (status, reason, attempts): (String, String, u32) = timeout(PATIENCE, async {
+        loop {
+            let (status, reason, attempts): (String, Option<String>, u32) = pool
+                .with(move |tx| {
+                    tx.query_row(
+                        "SELECT status, reason, attempts FROM deliveries WHERE id = ?1",
+                        [digest],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                })
+                .await
+                .unwrap();
+            if let Some(reason) = reason
+                && matches!(status.as_str(), "skipped" | "failed")
+            {
+                break (status, reason, attempts);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), reason.as_str(), attempts),
+        ("skipped", "destination_changed", 0)
+    );
+    assert!(world.hook.received().is_empty());
+    let replay = client
+        .send(
+            Method::POST,
+            &format!("{hook}/replay"),
+            Auth::Session(&session),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status, 200);
+    assert_eq!(
+        replay.json()["requeued"],
+        0,
+        "Machine webhooks still cannot send a digest"
+    );
     app.stop().await.unwrap().unwrap();
 }

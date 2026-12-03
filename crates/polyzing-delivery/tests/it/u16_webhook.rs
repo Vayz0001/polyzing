@@ -469,7 +469,7 @@ async fn rows_a_webhook_cannot_render_fail_as_render_errors_and_send_nothing() {
     assert_eq!(h.send(&destination, &unreadable).await, RENDER_FAILURE);
     assert!(h.fake.received().is_empty());
 
-    // A Human format (before the body presets of milestone 3) sends the canonical body.
+    // A stored Human render spec does not change the canonical destination's wire format.
     let human = json!({"class": "human", "style": "compact", "fields": []});
     let human_row = row_of(h.tenant, firing(h.tenant), &destination, human, None);
     assert_eq!(
@@ -1256,11 +1256,15 @@ async fn the_public_url_and_debug_output_hide_what_could_be_a_credential() {
         h.webhooks.public_config(h.tenant, &destination).unwrap(),
         prepared.public
     );
+    let prepared_debug = format!("{prepared:?}");
+    let sender_debug = format!("{:?}", h.webhooks);
+    let public = prepared.public.to_string();
     for shown in [
-        format!("{prepared:?}"),
-        format!("{:?}", h.webhooks),
-        prepared.target.clone(),
-        prepared.public.to_string(),
+        prepared_debug.as_str(),
+        sender_debug.as_str(),
+        prepared.target.as_str(),
+        sealed_for.target.as_str(),
+        public.as_str(),
     ] {
         for hidden in [token, "a8Qk4Vn2", "services", "s3cr3t-in-query", "fragment"] {
             assert!(!shown.contains(hidden), "{hidden} in {shown}");

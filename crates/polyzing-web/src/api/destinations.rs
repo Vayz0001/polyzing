@@ -12,8 +12,7 @@
 //! A change holds the destination's lock (`destinations_webhook::lock_destination`, shared with
 //! the secret rotation) across the read, the kind's `prepare` and the write, so two changes never
 //! seal from one read. `status` (`active` or `disabled`) changes in a PATCH of its own;
-//! `suspended` is the plan's. Webhooks stay Machine-class until their Human body presets (U49),
-//! and a quiet-hours schedule must be one of the tenant's. Changes answer with the
+//! `suspended` is the plan's. A quiet-hours schedule must be one of the tenant's. Changes answer with the
 //! destination and how activation went. Replay re-queues the destination's
 //! `skipped(destination_changed)` rows for its current config, while it is active.
 //!
@@ -32,6 +31,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use polyzing_core::destination::{DestinationClass, DestinationKind, DestinationStatus};
+use polyzing_core::event::fact::ContentHash;
 use polyzing_core::ids::{ConfigRevision, DestinationId, ScheduleId, TenantId};
 use polyzing_core::rules::ast::{MentionId, RouteFormat, RuleDuration};
 use polyzing_core::rules::compile::parse_json;
@@ -39,6 +39,7 @@ use polyzing_delivery::kinds::{
     ConfigUnreadable, KindOpsRegistry, PrepareError, PreparedConfig, VerifyOutcome,
 };
 use polyzing_delivery::webhook::ROTATE_SECRET;
+use polyzing_delivery::webhook_bodies::WebhookBody;
 use polyzing_store::auth::ApiScope;
 use polyzing_store::rules::{
     AllowedMentions, DestinationName, DestinationPatch, DestinationStatusChange, NewDestination,
@@ -59,6 +60,20 @@ use crate::ctx::{AppCtx, WebStore};
 use crate::not_implemented;
 use crate::principal::Principal;
 use crate::problem::{FieldError, Problem};
+
+/// Human webhook digests cannot be carried over to Machine, but a preset change can.
+/// Derive the key from the full URL hash: the public config's masked URL cannot identify a target.
+pub(super) fn stored_target(
+    kind: DestinationKind,
+    class: DestinationClass,
+    target: String,
+) -> String {
+    if kind == DestinationKind::Webhook && class == DestinationClass::Human {
+        ContentHash::of_json(&json!([target, "human"])).to_string()
+    } else {
+        target
+    }
+}
 
 /// The shortest digest cadence (A §7.7).
 const MIN_DIGEST_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -152,8 +167,10 @@ async fn create<S: WebStore>(
         .zip(config)
         .map(|((kind, name), config)| (kind, name, config));
     let (kind, name, config) = body.finish(required).map_err(refused)?;
-    let class = class.unwrap_or_else(|| kind.default_class());
-    check_class(kind, class, "/class")?;
+    let preset = requested_body(kind, &config)?;
+    let class = class
+        .unwrap_or_else(|| preset.map_or_else(|| kind.default_class(), WebhookBody::default_class));
+    check_class(kind, class, preset.unwrap_or_default())?;
     check_format(class, default_format.as_ref(), "/default_format")?;
     if let Some(schedule) = quiet_schedule {
         check_schedule(&ctx, tenant, schedule, "/quiet_schedule").await?;
@@ -176,7 +193,7 @@ async fn create<S: WebStore>(
         auto_route: auto_route.unwrap_or(false),
         config: SealedConfig {
             sealed: prepared.sealed,
-            target: prepared.target,
+            target: stored_target(kind, class, prepared.target),
         },
         mentions: mentions.unwrap_or_default(),
         digest_every,
@@ -360,10 +377,27 @@ async fn changed<S: WebStore>(
     change: Change,
 ) -> Result<Changed, ApiError> {
     let tenant = principal.tenant();
-    if let Some(class) = change.class {
-        check_class(current.kind, class, "/class")?;
-    }
+    let requested = change
+        .config
+        .as_ref()
+        .map(|config| requested_body(current.kind, config))
+        .transpose()?
+        .flatten();
     let class = change.class.unwrap_or(current.class);
+    if class != current.class || requested.is_some() {
+        let preset = if requested.is_none()
+            && current.kind == DestinationKind::Webhook
+            && class == DestinationClass::Human
+        {
+            requested_body(
+                current.kind,
+                &shown(&ctx.destination_kinds, tenant, current).config,
+            )?
+        } else {
+            requested
+        };
+        check_class(current.kind, class, preset.unwrap_or_default())?;
+    }
     let format = change
         .default_format
         .as_ref()
@@ -379,13 +413,16 @@ async fn changed<S: WebStore>(
     }
     let prepared = match &change.config {
         Some(config) => Some(prepare_change(ctx, tenant, current, config).await?),
+        None if current.kind == DestinationKind::Webhook && class != current.class => {
+            Some(prepare_change(ctx, tenant, current, &json!({})).await?)
+        }
         None => None,
     };
     let (config, public, reveal) = match prepared {
         Some(prepared) => (
             Some(SealedConfig {
                 sealed: prepared.sealed,
-                target: prepared.target,
+                target: stored_target(current.kind, class, prepared.target),
             }),
             Some(prepared.public),
             prepared.reveal,
@@ -561,25 +598,35 @@ const fn kind_unit(kind: DestinationKind) -> &'static str {
     }
 }
 
-/// Refuses a class the kind cannot be. A Human-class webhook waits for its Human body presets
-/// (U49): until then a digest row for a webhook cannot be rendered. A Discord webhook is read by
-/// people, so it is never Machine-class: Machine routes skip the flood guard and quiet hours but
-/// would still notify its channel.
+fn requested_body(kind: DestinationKind, config: &Value) -> Result<Option<WebhookBody>, ApiError> {
+    if kind != DestinationKind::Webhook {
+        return Ok(None);
+    }
+    config
+        .get("body")
+        .map(|body| {
+            WebhookBody::parse(body).ok_or_else(|| invalid("/config/body", WebhookBody::EXPECTED))
+        })
+        .transpose()
+}
+
+/// Canonical webhooks have no digest payload. Discord always notifies a channel, so a Machine
+/// class would bypass routing policy meant for human readers.
 fn check_class(
     kind: DestinationKind,
     class: DestinationClass,
-    pointer: &str,
+    preset: WebhookBody,
 ) -> Result<(), ApiError> {
-    let refusal = match (kind, class) {
-        (DestinationKind::Webhook, DestinationClass::Human) => {
-            Some("webhooks are Machine-class until their Human body presets are built (U49)")
-        }
-        (DestinationKind::DiscordWebhook, DestinationClass::Machine) => {
+    let refusal = match (kind, class, preset) {
+        (DestinationKind::Webhook, DestinationClass::Human, WebhookBody::Canonical) => Some(
+            "canonical webhooks are Machine-class; use text, slack or ntfy for Human-class webhooks",
+        ),
+        (DestinationKind::DiscordWebhook, DestinationClass::Machine, _) => {
             Some("Discord webhooks are read by people, so they are Human-class")
         }
         _ => None,
     };
-    refusal.map_or(Ok(()), |detail| Err(invalid(pointer, detail)))
+    refusal.map_or(Ok(()), |detail| Err(invalid("/class", detail)))
 }
 
 /// Refuses `style` and `fields` in the default format of a Machine-class destination, whose

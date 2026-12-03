@@ -2210,7 +2210,7 @@ components:
                   `skipped`: `destination_off` or `destination_changed`. `held`: the limit's
                   `kind` as in /limit-exceeded. `muted`: the mute's id. `digested`: `route`,
                   `quiet`, `flood` or `correction`. `retrying` and `failed`: the last error,
-                  such as `http_503`, `timeout`, `network`, `egress` or `render`.
+                  such as `http_503`, `timeout`, `network`, `egress`, `render` or `lookup`.
               digest_id:
                 type: [string, 'null']
                 description: The digest window a digested row belongs to.
@@ -2656,17 +2656,41 @@ components:
             type: string
         include_event:
           type: boolean
+    DestinationWebhookConfig:
+      type: object
+      description: |-
+        Webhook-only settings. An omitted `body` is canonical on create and unchanged on patch.
+        Slack incoming webhooks have no silent flag: quiet hours set to `silent` send a normal
+        Slack message.
+      properties:
+        body:
+          type: string
+          enum: [canonical, text, slack, ntfy]
     DestinationBody:
       type: object
       description: |-
-        A new destination (U21c). `config` is the kind's: a webhook takes `{"url": ...}` and
-        makes its signing secret. A kind this process does not build answers 501 naming the unit
-        that builds it. Webhooks are Machine-class until their Human body presets (U49), and
-        Discord webhooks are always Human-class; another class is a 422 at `/class`.
+        A new destination. A webhook config takes `url` and an optional `body` (`canonical`,
+        `text`, `slack` or `ntfy`) and makes its signing secret. A kind this process does not
+        build answers 501 naming the unit that builds it. Canonical webhooks are Machine-class;
+        Discord webhooks are Human-class. An incompatible class is a 422 at `/class`.
         A `quiet_schedule` must be one of the tenant's schedules. A member other than `kind`,
         `name` and `config` that is `null` takes its default. Unknown fields are rejected.
       additionalProperties: false
       required: [kind, name, config]
+      if:
+        properties:
+          kind:
+            const: webhook
+      then:
+        properties:
+          config:
+            $ref: '#/components/schemas/DestinationWebhookConfig'
+      else:
+        properties:
+          config:
+            not:
+              type: object
+              required: [body]
       properties:
         kind:
           type: string
@@ -2678,7 +2702,7 @@ components:
         class:
           type: [string, 'null']
           enum: [human, machine, null]
-          description: Defaults to the kind's class (Machine for webhooks, Human for Discord).
+          description: Defaults to Machine for canonical webhooks and Human for other webhook bodies and Discord.
         auto_route:
           type: [boolean, 'null']
           default: false
@@ -2732,6 +2756,22 @@ components:
         - default_format
         - quiet_schedule
         - created_at
+      if:
+        properties:
+          kind:
+            const: webhook
+      then:
+        properties:
+          config:
+            oneOf:
+              - $ref: '#/components/schemas/DestinationWebhookConfig'
+              - type: 'null'
+      else:
+        properties:
+          config:
+            not:
+              type: object
+              required: [body]
       properties:
         id:
           type: string
@@ -2752,13 +2792,17 @@ components:
           type: [string, 'null']
         config:
           type: [object, 'null']
+          description: Public kind config. An omitted webhook `body` means canonical.
         config_error:
           type: [string, 'null']
           enum: [kind_unavailable, unreadable, null]
         config_generation:
           type: integer
           minimum: 1
-          description: Bumped when the target (URL or channel) changes; queued rows are then skipped.
+          description: >-
+            Bumped when the URL, channel, or webhook class changes. Pending work for the old
+            target, including members of open digests, is skipped. Changing only a webhook body
+            preset does not bump the generation.
         mentions:
           type: object
           required: [roles, users]
@@ -2805,9 +2849,11 @@ components:
         on any other member it is the same as leaving the member out. A `rotate_secret` that is
         not a boolean is a 422.
         `status` changes alone, in a PATCH of its own; `suspended` is set by the plan. A
-        `config` goes to the kind with the stored one, so a webhook keeps a URL or secret left
-        out, and `{"rotate_secret": true}` rotates its secret (409 while the last rotation's
-        overlap lasts). Unknown fields, `kind` included, are rejected.
+        `config` goes to the kind with the stored one. A webhook keeps a URL or body preset
+        left out, and `{"rotate_secret": true}` rotates its secret (409 during overlap).
+        The class is kept unless explicitly changed; switching a Human webhook to `canonical`
+        requires `class` set to `machine`. Unknown fields, `kind` included, are rejected.
+        Only a webhook destination accepts `config.body` (see DestinationWebhookConfig).
       additionalProperties: false
       minProperties: 1
       properties:

@@ -40,6 +40,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinError;
 
+use super::destinations::stored_target;
 use super::rules::{
     ApiError, activation, allow, conflict, internal, not_found, parse_id, store_error, with,
 };
@@ -90,7 +91,7 @@ async fn rotate<S: WebStore>(
     let patch = DestinationPatch {
         config: Some(SealedConfig {
             sealed: rotated.sealed,
-            target: rotated.target,
+            target: stored_target(destination.kind, destination.class, rotated.target),
         }),
         ..DestinationPatch::default()
     };

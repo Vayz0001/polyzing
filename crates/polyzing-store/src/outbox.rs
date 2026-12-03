@@ -158,8 +158,8 @@ pub struct ClaimedDelivery {
 ///
 /// Only an attempt counts: an outcome of a row for which a request was sent (`mark_sent`) under
 /// the claim being finalized, so a reclaimed row's outcome without a new `mark_sent` changes
-/// nothing. `retry_at` and `fail` extend it (a 429 included), except for
-/// `DeliveryError::Render`, which is a bug of ours and reaches no receiver; `complete` resets it.
+/// nothing. `retry_at` and `fail` extend it (a 429 included), except for local render and lookup
+/// errors that reach no receiver; `complete` resets it.
 /// Outcomes count in the order the store records them. Only an outcome at the destination's
 /// current `config_generation` and activation is recorded: the first one after an edit starts the
 /// streak over, turning the destination back on starts it over, and a late one of a request
@@ -307,6 +307,8 @@ pub enum DeliveryError {
     Egress,
     /// The row could not be rendered: a bug.
     Render,
+    /// A local lookup failed before a request could be sent; the row can be retried.
+    Lookup,
 }
 
 /// A stored text that is not a [`DeliveryError`], [`SkipReason`] or other outbox name.
@@ -315,7 +317,7 @@ pub enum DeliveryError {
 pub struct UnknownOutboxName(pub String);
 
 impl fmt::Display for DeliveryError {
-    /// The stored form: `http_503`, `timeout`, `network`, `egress` or `render`.
+    /// The stored form: `http_503`, `timeout`, `network`, `egress`, `render` or `lookup`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Http(status) => write!(f, "http_{status}"),
@@ -323,6 +325,7 @@ impl fmt::Display for DeliveryError {
             Self::Network => f.write_str("network"),
             Self::Egress => f.write_str("egress"),
             Self::Render => f.write_str("render"),
+            Self::Lookup => f.write_str("lookup"),
         }
     }
 }
@@ -337,6 +340,7 @@ impl FromStr for DeliveryError {
             "network" => Self::Network,
             "egress" => Self::Egress,
             "render" => Self::Render,
+            "lookup" => Self::Lookup,
             _ => {
                 let status: u16 = text
                     .strip_prefix("http_")
@@ -355,8 +359,8 @@ impl FromStr for DeliveryError {
 pub enum SkipReason {
     /// The destination was disabled, suspended or deleted.
     DestinationOff,
-    /// The destination's `config_generation` changed since the row was committed (a new URL or
-    /// channel); `/replay` can resend it.
+    /// The destination's `config_generation` changed since the row was committed (a new URL
+    /// or channel, or a webhook class change); `/replay` can resend it.
     DestinationChanged {
         /// The destination's generation when the row was skipped. A replay pins the
         /// destination's generation as it stands then, so an edit after the replay skips the row
@@ -549,6 +553,7 @@ impl fmt::Display for DisableCause {
             DeliveryError::Network => "a network error".to_owned(),
             DeliveryError::Egress => "an egress refusal".to_owned(),
             DeliveryError::Render => "a render error".to_owned(),
+            DeliveryError::Lookup => "a local lookup error".to_owned(),
         };
         match self.failures {
             Some(failures) => write!(f, "{failures} failures in a row, the last {error}"),
@@ -629,7 +634,8 @@ pub trait DeliveryQueue: Send + Sync {
     /// The attempt failed at `now` and may succeed later: `retrying` at `at`, lease released (on
     /// 429, `at` honours `retry_after`; an actor never sleeps holding a lease). A webhook row's
     /// failure extends its destination's [`FailureStreak`], which may disable the destination
-    /// in the same transaction (`AttemptCommit::Disabled`).
+    /// in the same transaction (`AttemptCommit::Disabled`). A local lookup made no request:
+    /// release it without spending the authorized attempt or changing the receiver streak.
     fn retry_at(
         &self,
         tenant: TenantId,
@@ -720,14 +726,14 @@ pub trait DeliveryQueue: Send + Sync {
 
     /// Closes a digest window in one transaction (A §7.7).
     ///
-    /// `decision` lists the members the closer read and the outcome of each one its re-check
-    /// excluded. The close freezes exactly those members: excluded ones keep their outcome, read
-    /// members committed for another destination generation than `decision`'s are skipped as
-    /// `destination_changed` (which `requeue_skipped` can replay), and the rest go into the
-    /// window's one delivery row, which gets a stable id. Members that joined after the read
-    /// carry over to `decision.next`, which the close records for rows committed later for this
-    /// window. Returns `None`, sending nothing, when the window was already closed or the
-    /// re-check left no member.
+    /// `decision` lists the members the closer read and the outcomes its re-check excluded.
+    /// Non-destination exclusions keep their outcomes. Of the remaining members committed for
+    /// an older generation, those from stopped or deleted rules are filtered; the others are
+    /// skipped as `destination_changed` (which `requeue_skipped` can replay). Destination
+    /// exclusions then apply and eligible members go into one delivery row with a stable id.
+    /// Members that joined after the read carry over to `decision.next`, which the close records
+    /// for later arrivals. Returns `None` if the window was already closed or no eligible member
+    /// remains.
     ///
     /// `StoreError::Conflict`, changing nothing, when a member joined after the read for an
     /// alert the read holds: its newer state was not re-checked, so the closer reads again.

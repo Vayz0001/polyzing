@@ -89,14 +89,30 @@
   <label for="destination-url">Discord webhook URL, from the channel's Integrations settings{% if form.existing.is_some() %}; leave empty to keep the current one{% endif %}</label>
   {%- endif %}
   <input id="destination-url" name="url" type="url" autocomplete="off" spellcheck="false"{% if form.existing.is_none() %} required{% endif %} value="">
+  {%- if form.kind.is_webhook() %}
+  <label for="destination-body">Webhook body</label>
+  <select id="destination-body" name="webhook_body" aria-describedby="destination-body-help">
+    {%- if form.existing.is_some() %}
+    <option value=""{% if form.fields.webhook_body.is_empty() %} selected{% endif %}>Keep current</option>
+    {%- endif %}
+    <option value="canonical"{% if form.fields.webhook_body == "canonical" || (form.existing.is_none() && form.fields.webhook_body.is_empty()) %} selected{% endif %}>Canonical JSON</option>
+    <option value="text"{% if form.fields.webhook_body == "text" %} selected{% endif %}>Plain text</option>
+    <option value="slack"{% if form.fields.webhook_body == "slack" %} selected{% endif %}>Slack</option>
+    <option value="ntfy"{% if form.fields.webhook_body == "ntfy" %} selected{% endif %}>ntfy</option>
+  </select>
+  <span id="destination-body-help">Slack incoming webhooks have no silent flag. Quiet hours set to “silent” send a normal Slack message.</span>
+  {%- endif %}
   <label for="destination-class">Class</label>
   <select id="destination-class" name="class">
+    {%- if form.kind.is_webhook() && form.existing.is_none() %}
+    <option value=""{% if form.fields.class.is_empty() %} selected{% endif %}>use the body default (canonical: Machine; others: Human)</option>
+    {%- endif %}
     <option value="human"{% if form.fields.class == "human" %} selected{% endif %}>human: people read it (quiet hours, mutes and the flood guard apply)</option>
-    <option value="machine"{% if form.fields.class == "machine" %} selected{% endif %}>machine: a program reads it (the full payload, no quiet hours)</option>
+    <option value="machine"{% if form.fields.class == "machine" %} selected{% endif %}>machine: a program reads it (no default quiet hours)</option>
   </select>
   <label><input type="checkbox" name="auto_route" value="on"{% if form.fields.auto_route %} checked{% endif %}> New rules route here</label>
   {%- if form.kind.is_webhook() %}
-  <label><input type="checkbox" name="include_event" value="on"{% if form.fields.include_event %} checked{% endif %}> Payloads carry the event too (include_event)</label>
+  <label><input type="checkbox" name="include_event" value="on"{% if form.fields.include_event %} checked{% endif %}> Canonical payloads carry the event too (include_event)</label>
   {%- else %}
   <label for="destination-roles">Role ids rules may mention, digits, comma-separated (Discord: Server Settings, Roles, Copy Role ID)</label>
   <input id="destination-roles" name="roles" inputmode="numeric" value="{{ form.fields.roles }}">

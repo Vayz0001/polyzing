@@ -222,7 +222,7 @@ fn after_failures(status: u16, failures: u32) -> DisableCause {
 
 /// The engine's control lane: records activations.
 #[derive(Default)]
-struct FakeEngine {
+pub(super) struct FakeEngine {
     activations: Mutex<Vec<(TenantId, ConfigRevision)>>,
 }
 
