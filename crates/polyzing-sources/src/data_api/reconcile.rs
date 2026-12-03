@@ -21,7 +21,8 @@
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker walk
 //!   can still tell a full-feed row's role. Each keeps its holds through a walk that does not read
 //!   it (one that rejects the row, say), since past it no walk would read the row again, until no
-//!   rule wants it any more (its wallet unfollowed, say). One whose receipt found a taker leg S1
+//!   rule wants it any more (its wallet unfollowed, say). Such a walk still asks the receipt of
+//!   one held for it, from the rows it was held with, in the same queue as the rows it read. One whose receipt found a taker leg S1
 //!   wants stays wanted as a taker's fill before the taker feed shows it. A row whose receipt was
 //!   not found, but whose leg the builder cannot make yet (its rows do not tell its role yet, not
 //!   all its fills are in, or it has no chain cursor to reference yet), stays held without asking
@@ -321,6 +322,9 @@ struct Unmatched {
 /// The rows of one read to judge, with what the reconciler knows of them.
 struct Rows {
     groups: Vec<RowGroup>,
+    /// The groups among them no walk read this turn, kept from an earlier walk while their
+    /// receipts are owed: their rows may be stale.
+    kept: HashSet<RowKey>,
     takers: bool,
     followed: BTreeSet<Wallet>,
 }
@@ -349,15 +353,6 @@ enum Verdict {
     /// It waits: a receipt failed, or its found legs are not in `seen_facts` yet. `taker_leg`: its
     /// receipt found a covered taker leg a rule wants.
     Held { taker_leg: bool },
-}
-
-/// What a judgement read its rows from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    /// A walk of the feeds this turn.
-    Walk,
-    /// The rows an earlier walk read, kept while only their receipts are owed.
-    ReceiptsOnly,
 }
 
 /// Why a row not on chain made no leg yet.
@@ -512,7 +507,7 @@ where
             self.count(Count::FailedRead);
             return Ok(());
         };
-        let rows = Rows {
+        let mut rows = Rows {
             groups: group(&both, &followed)
                 .into_iter()
                 .filter(|group| {
@@ -521,13 +516,22 @@ where
                         && !self.judged.contains_key(&group.key)
                 })
                 .collect(),
+            kept: HashSet::new(),
             takers,
             followed,
         };
-        let Some(holds) = self
-            .judge(&rows, &gaps, cursor, marks, now, Pass::Walk)
-            .await?
-        else {
+        // A row held for its receipt that this walk did not read, its wallet unfollowed while S1
+        // still wants it say, takes its turn in the receipt queue from the rows it was held with:
+        // while the cursor moves, no receipts-only turn would ask it.
+        let read: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
+        let waiting: Vec<RowGroup> = self
+            .waiting(&rows, now)
+            .into_iter()
+            .filter(|group| !read.contains(&group.key))
+            .collect();
+        rows.kept = waiting.iter().map(|group| group.key).collect();
+        rows.groups.extend(waiting);
+        let Some(holds) = self.judge(&rows, &gaps, cursor, marks, now).await? else {
             self.count(Count::FailedRead);
             return Ok(());
         };
@@ -583,30 +587,34 @@ where
     ) -> Result<(), EngineStopped> {
         let mut rows = Rows {
             groups: Vec::new(),
+            kept: HashSet::new(),
             takers,
             followed,
         };
-        // Only rows the walks would still hold: one no rule wants, or older than a walk reaches,
-        // is dropped below instead of asked again.
+        rows.groups = self.waiting(&rows, now);
+        rows.kept = rows.groups.iter().map(|group| group.key).collect();
+        let judged = self.judge(&rows, gaps, cursor, marks, now).await?;
+        if judged.is_none() {
+            self.count(Count::FailedRead);
+        }
+        self.settle_chain_only(marks, now);
+        Ok(())
+    }
+
+    /// The rows held for their receipts that the walks would still hold, oldest first: one no rule
+    /// wants, or older than a walk reaches, is dropped by the judgement instead of asked again.
+    fn waiting(&self, rows: &Rows, now: UtcMillis) -> Vec<RowGroup> {
         let mut groups: Vec<RowGroup> = self
             .held
             .iter()
-            .filter(|(key, held)| held.kept(key.wallet, &rows, now))
+            .filter(|(key, held)| held.kept(key.wallet, rows, now))
             .filter_map(|(_, held)| match &held.why {
                 Why::Receipt(group) => Some(group.clone()),
                 Why::Found | Why::Deferred => None,
             })
             .collect();
         groups.sort_by_key(group_at);
-        rows.groups = groups;
-        let judged = self
-            .judge(&rows, gaps, cursor, marks, now, Pass::ReceiptsOnly)
-            .await?;
-        if judged.is_none() {
-            self.count(Count::FailedRead);
-        }
-        self.settle_chain_only(marks, now);
-        Ok(())
+        groups
     }
 
     /// `feed` read newest first back to `mark` when `due`; else a walk that read nothing and
@@ -789,7 +797,6 @@ where
         cursor: ChainBlock,
         marks: Marks,
         now: UtcMillis,
-        pass: Pass,
     ) -> Result<Option<Vec<(TradeFeed, UtcMillis)>>, EngineStopped> {
         self.judgements = self.judgements.saturating_add(1);
         let keys: Vec<FactKey> = rows
@@ -869,7 +876,7 @@ where
                 }
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
                 // walk this answer resumes builds its leg from fresh rows, asking no receipt.
-                Some(Verdict::Build) if pass == Pass::ReceiptsOnly => {
+                Some(Verdict::Build) if rows.kept.contains(&group.key) => {
                     holds.extend(self.hold(Why::Deferred, group, now));
                 }
                 Some(Verdict::Build) => unfound.push(group.clone()),

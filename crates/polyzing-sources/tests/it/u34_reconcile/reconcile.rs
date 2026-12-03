@@ -2609,3 +2609,43 @@ async fn a_role_mismatch_counts_its_chain_leg_confirmed_and_compares_its_shares(
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_role_mismatch_past_a_reads_receipts_is_asked_by_walks_while_the_cursor_moves_after_an_unfollow()
+ {
+    let (followed, kept) = (wallet(0x0f), wallet(0x1a));
+    let mut h = Harness::new(takers_and(&[followed, kept])).await;
+    h.start().await;
+    let (fill, row, maker) = chain_first_race(&mut h, 8_901, followed).await;
+    let count = u64::try_from(reconcile::RECEIPTS_PER_READ).unwrap();
+    for i in 0..count {
+        let spec = Spec::fill(8_910 + i, kept, Some(wallet(0x0e)), 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(spec.tx));
+        let mut filler = row.clone();
+        filler.tx = tx_hash(spec.tx).parse().unwrap();
+        filler.wallet = kept;
+        h.feeds.add(TradeFeed::Full, filler);
+    }
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.until("a read asks its receipts", 10, |h| h.stats().receipts > 0)
+        .await;
+    assert_eq!(h.receipts_of(fill.tx), 0, "past the read's receipts");
+    h.set_interest(takers_and(&[kept]));
+    // The cursor moves before every turn, so every turn walks: no walk reads the row now.
+    for _ in 0..3 {
+        let cursor = h.cursor_time();
+        h.until("the cursor moves", 10, |h| h.cursor_time() > cursor)
+            .await;
+        h.turn().await;
+    }
+    assert_eq!(
+        h.lane.retractions(&maker),
+        [RetractReason::RoleMismatch],
+        "{:?}",
+        h.stats()
+    );
+    assert_eq!(h.delayed_chain_legs(&fill.leg()), 1, "{:?}", h.lane.took());
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    h.stop().await;
+}
