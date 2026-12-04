@@ -189,3 +189,235 @@ async fn a_paused_wallet_beside_s1_is_drained_while_the_sockets_are_stale_300_bl
 async fn a_paused_wallet_beside_s1_is_drained_while_the_sockets_are_stale_900_blocks() {
     sockets_stale_for(true, 900).await;
 }
+
+/// A transfer between two followed wallets, both paused while the sockets are stale: the drain
+/// lifts both pauses before either is paused again, so the transfer goes, and finality passes
+/// it.
+#[tokio::test]
+async fn a_transfer_between_two_paused_wallets_is_drained_while_the_sockets_are_stale() {
+    let (sender, receiver) = (wallet(47), wallet(48));
+    let mut rig = Rig::new(interest(&[SourcePart::WalletActivity], &[sender, receiver])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut at = None;
+    for offset in 1..=60_u64 {
+        let logs = match offset {
+            5 => vec![Spec::transfer(43_005, wallet(46), sender, TOKEN, 1_000)],
+            10 => vec![Spec::transfer(43_010, sender, receiver, TOKEN, 500)],
+            _ => Vec::new(),
+        };
+        let n = rig.model().mine(logs);
+        if offset == 10 {
+            at = Some(n);
+        }
+        second(&mut rig).await;
+        second(&mut rig).await;
+    }
+    let at = at.unwrap();
+    assert!(
+        rig.cursor() >= at,
+        "finality passes the transfer at {at}: {} for {}",
+        rig.cursor(),
+        rig.model().finalized()
+    );
+    assert_eq!(size(&rig, sender), 500, "the transfers reached the ledger");
+    assert_eq!(size(&rig, receiver), 500, "the transfer reached the ledger");
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "stalled: {:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}
+
+/// The sockets bring no head and `finalized` stands still at the cursor while the chain goes on:
+/// no sweep finds anything new final, yet each reads the head first, so it is taken once it is
+/// more than 400 blocks past the sockets' last one.
+#[tokio::test]
+async fn the_head_is_read_while_finalized_stands_at_the_cursor() {
+    let followed = wallet(49);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let shown = caught_up_then_stale(&mut rig).await;
+    for _ in 0..450 {
+        {
+            let mut model = rig.model();
+            model.finalized_lag += 1;
+            model.mine(Vec::new());
+        }
+        second(&mut rig).await;
+        second(&mut rig).await;
+    }
+    let finalized = rig.model().finalized();
+    assert_eq!(
+        rig.cursor(),
+        finalized,
+        "precondition: nothing new is final"
+    );
+    let stats = rig.stats();
+    assert!(
+        stats.head.is_some_and(|head| head.get() > shown + 400),
+        "the head read over HTTPS far past the sockets' {shown} is taken: {stats:?} at {}",
+        rig.model().head
+    );
+}
+
+/// The heads a sweep reads over HTTPS while the sockets are stale count for the sweeps' order
+/// even within 400 blocks of the sockets' last head: finality over 400 blocks behind the head
+/// read sends the sweeps to the standby first, while the lag shown still counts from the
+/// sockets' head and `finalized`.
+#[tokio::test]
+async fn the_sweeps_ask_the_standby_first_once_finality_lags_far_behind_the_head_read_over_https() {
+    let followed = wallet(50);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.until_quiet("finality reaches finalized", 60, |rig| {
+        rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    for _ in 0..200 {
+        rig.model().finalized_lag += 1;
+        rig.block(Vec::new()).await;
+    }
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..300 {
+        {
+            let mut model = rig.model();
+            model.finalized_lag += 1;
+            model.mine(Vec::new());
+        }
+        second(&mut rig).await;
+        second(&mut rig).await;
+    }
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    for _ in 0..30 {
+        {
+            let mut model = rig.model();
+            model.finalized_lag += 1;
+            model.mine(Vec::new());
+        }
+        second(&mut rig).await;
+        second(&mut rig).await;
+    }
+    let finalized_reads = |calls: &[polyzing_testkit::fake_rpc::RpcCall]| {
+        calls
+            .iter()
+            .filter(|call| call.method == "eth_getBlockByNumber" && call.params[0] == "finalized")
+            .count()
+    };
+    let (hot, standby) = (
+        finalized_reads(&rig.hot.calls()[hot_from..]),
+        finalized_reads(&rig.standby.calls()[standby_from..]),
+    );
+    assert!(
+        standby > 0 && hot == 0,
+        "the sweeps ask the standby first: hot {hot}, standby {standby}; {:?}",
+        rig.stats()
+    );
+    let stats = rig.stats();
+    assert!(
+        stats.finality_lag_blocks.is_some_and(|lag| lag < 400),
+        "the lag counts from the sockets' head and finalized: {stats:?}"
+    );
+}
+
+/// Starts the rig live, waits until finality reached `finalized`, then refuses every log
+/// subscription and closes the sockets, so no head comes. Returns the last head they brought.
+async fn caught_up_then_stale(rig: &mut Rig) -> u64 {
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.until_quiet("finality reaches finalized", 60, |rig| {
+        rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    rig.stats().head.map_or(0, |head| head.get())
+}
+
+/// A drained wallet whose feed gap is still open, its backfill failing, gets a live transfer
+/// above one that no sweep or backfill delivered yet: the drain paused it again, so the transfer
+/// waits, and the ledger takes the pair's transfers in block order.
+#[tokio::test]
+async fn a_drained_wallet_is_paused_again_until_its_backfill_delivers() {
+    let followed = wallet(45);
+    let token = TokenId::from_be_bytes(word(TOKEN));
+    let mut rig = Rig::new(interest(&[SourcePart::WalletActivity], &[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for offset in 1..=60_u64 {
+        let logs = if offset == 10 {
+            vec![Spec::transfer(
+                41_000 + offset,
+                wallet(46),
+                followed,
+                TOKEN,
+                1_000,
+            )]
+        } else {
+            Vec::new()
+        };
+        rig.block_with(logs, false).await;
+    }
+    rig.model().fail_backfill_of = Some(followed);
+    rig.block_with(
+        vec![Spec::transfer(42_001, wallet(46), followed, TOKEN, 7)],
+        false,
+    )
+    .await;
+    rig.model().refuse_logs = false;
+    let mut live = false;
+    for _ in 0..180 {
+        live = [&rig.hot, &rig.standby].iter().any(|fake| {
+            fake.subscriptions()
+                .iter()
+                .filter(|params| super::is_logs(params) && !super::is_trades(params))
+                .count()
+                >= 3
+        });
+        if live {
+            break;
+        }
+        second(&mut rig).await;
+    }
+    assert!(
+        live,
+        "precondition: the wallet's subscriptions are live again"
+    );
+    for _ in 0..3 {
+        second(&mut rig).await;
+    }
+    let last = rig
+        .block(vec![Spec::transfer(42_002, followed, wallet(47), TOKEN, 3)])
+        .await;
+    rig.model().fail_backfill_of = None;
+    rig.until("finality passes the last transfer", 200, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    let trace = rig
+        .book()
+        .pair_trace
+        .get(&(followed, token))
+        .cloned()
+        .unwrap_or_default();
+    let mut sorted = trace.clone();
+    sorted.sort_by_key(|(block, index, _)| (*block, *index));
+    assert_eq!(trace, sorted, "the pair's transfers in block order");
+    assert_eq!(size(&rig, followed), 1_000 + 7 - 3, "sizes are exact");
+}
