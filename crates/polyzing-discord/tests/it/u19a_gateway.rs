@@ -36,7 +36,9 @@ use polyzing_delivery::kinds::DestinationKindOps as _;
 use polyzing_delivery::registry::{SendOutcome, SendRequest, Sender as _};
 use polyzing_discord::authz::{Authority, Authorizer, Grant, authority};
 use polyzing_discord::buttons::{Applied, Buttons, Done, Interaction, Refusal};
-use polyzing_discord::gateway::{Gateway, Handled, INITIAL_RESPONSE_WINDOW, Ignored};
+use polyzing_discord::gateway::{
+    DRAIN_WAIT, Gateway, Handled, Ignored, MAX_PRESSES_IN_FLIGHT, SEEN_FOR,
+};
 use polyzing_discord::installations::{DiscordBotChannelKind, Installations};
 use polyzing_discord::sender::{BotToken, DiscordBot, DiscordSender, RuleVersions};
 use polyzing_net::http::DiscordOrigin;
@@ -117,6 +119,8 @@ struct FakeEngine {
     floods: Mutex<Vec<AlertId>>,
     /// Whether activations answer pending, as an engine busy past its 2 s wait does.
     pending: Mutex<bool>,
+    /// Whether activations fail, as a stopped engine's do.
+    down: Mutex<bool>,
 }
 
 impl FakeEngine {
@@ -146,7 +150,11 @@ impl EngineControl for FakeEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .push(saved);
         let pending = *self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let down = *self.down.lock().unwrap_or_else(PoisonError::into_inner);
         Box::pin(async move {
+            if down {
+                return Err(EngineUnavailable::Stopped);
+            }
             Ok(if pending {
                 Activation::Pending { active: None }
             } else {
@@ -692,6 +700,76 @@ async fn a_mute_the_engine_has_not_activated_yet_says_so() {
     );
     assert_eq!(h.followups()[0].json()["content"], pending.message());
     assert_eq!(h.mutes().await.len(), 1, "saved");
+
+    // An engine that does not take it at all: saved, and pending, not active.
+    *h.engine.down.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    let press = h.press(
+        2,
+        MANAGE_GUILD,
+        &h.custom_id(ButtonAction::SnoozeRule, alert),
+    );
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::Snoozed(Applied::Pending)))
+    );
+    assert_eq!(h.mutes().await.len(), 2, "saved");
+}
+
+#[tokio::test]
+async fn discord_not_a_fast_local_clock_decides_whether_a_press_is_late() {
+    let h = harness().await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    // Discord made these presses at T0; the host's clock runs 4 s ahead of it.
+    h.clock.advance(Duration::from_secs(4));
+
+    let fresh = press_json(
+        snowflake(T0, 1),
+        Some(GUILD),
+        CHANNEL,
+        MANAGE_GUILD,
+        &custom_id,
+    );
+    assert_eq!(
+        h.handle(interaction(fresh)).await,
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
+    );
+    assert_eq!(h.mutes().await.len(), 1);
+    assert_eq!(h.engine.activated(), 1);
+
+    // When Discord does say it is too late, nothing is written.
+    h.fake.reply([reply(
+        404,
+        &json!({"message": "Unknown interaction", "code": 10_062}),
+    )]);
+    let late = press_json(
+        snowflake(T0, 2),
+        Some(GUILD),
+        CHANNEL,
+        MANAGE_GUILD,
+        &custom_id,
+    );
+    assert_eq!(
+        within(h.gateway.handle(interaction(late))).await,
+        Handled::Unacknowledged
+    );
+    assert_eq!(h.mutes().await.len(), 1);
+    assert_eq!(h.engine.activated(), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_discord_will_not_take_is_unacknowledged() {
+    let h = harness().await;
+    h.fake.reply([reply(
+        404,
+        &json!({"message": "Unknown interaction", "code": 10_062}),
+    )]);
+    let press = h.press(1, MANAGE_GUILD, "pz1:mute");
+    assert_eq!(
+        within(h.gateway.handle(press)).await,
+        Handled::Unacknowledged
+    );
+    assert_eq!(h.answers().len(), 1);
 }
 
 #[tokio::test]
@@ -1087,7 +1165,9 @@ async fn an_expired_duplicate_or_malformed_press_does_nothing() {
     );
     assert_eq!(h.mutes().await.len(), 1);
 
-    // Delivered after Discord stopped taking its first answer, as a replay after an outage is.
+    // Delivered past the dedup window, as a replay after an outage is: dropped, and logged.
+    let capture = Capture(Arc::new(tokio::sync::watch::Sender::new(Vec::new())));
+    let logging = tracing::subscriber::set_default(capture.clone());
     let old = press_json(
         snowflake(T0, 2),
         Some(GUILD),
@@ -1095,11 +1175,20 @@ async fn an_expired_duplicate_or_malformed_press_does_nothing() {
         MANAGE_GUILD,
         &custom_id,
     );
-    h.clock
-        .advance(INITIAL_RESPONSE_WINDOW + Duration::from_secs(1));
+    h.clock.advance(SEEN_FOR + Duration::from_secs(1));
     assert_eq!(
         h.handle(interaction(old)).await,
         Handled::Ignored(Ignored::Expired)
+    );
+    drop(logging);
+    assert!(
+        capture
+            .0
+            .borrow()
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains("replay")),
+        "{:?}",
+        capture.0.borrow()
     );
 
     for (n, malformed) in [
@@ -1356,4 +1445,106 @@ async fn an_interaction_the_gateway_cannot_read_never_logs_its_token() {
         assert!(!line.contains(TOKEN_PART), "{line}");
         assert!(!line.contains("trader"), "no member data: {line}");
     }
+}
+
+// --- Bounds ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn presses_past_the_in_flight_cap_are_dropped_and_logged() {
+    let capture = Capture(Arc::new(tokio::sync::watch::Sender::new(Vec::new())));
+    let _logging = tracing::subscriber::set_default(capture.clone());
+    let h = harness().await;
+    let gateway = FakeGateway::spawn().await.unwrap();
+    h.fake.reply([reply(200, &gateway.gateway_bot())]);
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn(Arc::clone(&h.gateway).run(signal));
+    within(gateway.wait_until(|seen| seen.iter().any(|seen| matches!(seen, Seen::Identified(_)))))
+        .await;
+
+    // Discord keeps every answer back, so each press stays in flight.
+    h.fake.hold();
+    let before = h.fake.received().len();
+    let over = 8;
+    for n in 1..=u64::try_from(MAX_PRESSES_IN_FLIGHT + over).unwrap() {
+        let press = press_json(
+            snowflake(T0, n),
+            Some(GUILD),
+            CHANNEL,
+            MANAGE_GUILD,
+            "pz1:x",
+        );
+        assert!(gateway.dispatch("INTERACTION_CREATE", press));
+    }
+    let mut lines = capture.0.subscribe();
+    within(lines.wait_for(|lines| {
+        lines
+            .iter()
+            .filter(|line| line.contains("too many button presses at once"))
+            .count()
+            >= over
+    }))
+    .await
+    .unwrap();
+    within(h.fake.wait_for(before + MAX_PRESSES_IN_FLIGHT)).await;
+    assert_eq!(h.fake.received().len(), before + MAX_PRESSES_IN_FLIGHT);
+    assert_eq!(h.fake.load().max, MAX_PRESSES_IN_FLIGHT);
+
+    h.fake.release();
+    stop.stop();
+    within(running).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_abandons_a_press_still_in_hand_after_the_drain_wait() {
+    let h = harness().await;
+    let gateway = FakeGateway::spawn().await.unwrap();
+    h.fake.reply([reply(200, &gateway.gateway_bot())]);
+    let (stop, signal) = stop_signal();
+    let mut running = tokio::spawn(Arc::clone(&h.gateway).run(signal));
+    within(gateway.wait_until(|seen| seen.iter().any(|seen| matches!(seen, Seen::Identified(_)))))
+        .await;
+
+    // Discord holds the deferral, so the press is still in hand at stop.
+    h.fake.hold();
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let before = h.fake.received().len();
+    let press = press_json(
+        snowflake(T0, 1),
+        Some(GUILD),
+        CHANNEL,
+        MANAGE_GUILD,
+        &h.custom_id(ButtonAction::MuteHere, alert),
+    );
+    assert!(gateway.dispatch("INTERACTION_CREATE", press));
+    within(h.fake.wait_for(before + 1)).await;
+    stop.stop();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut running)
+            .await
+            .is_err(),
+        "waits for the press in hand"
+    );
+
+    // Past the drain wait it is abandoned and the task ends, the deferral still unanswered,
+    // well before the bot client's own timeout would end the press.
+    let step = Duration::from_secs(1);
+    let mut waited = Duration::ZERO;
+    while waited <= DRAIN_WAIT + step {
+        h.clock.advance(step);
+        waited += step;
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut running).await {
+            done.unwrap();
+            break;
+        }
+    }
+    assert!(running.is_finished(), "the drain wait did not end the task");
+    assert!(
+        waited >= DRAIN_WAIT,
+        "ended after {waited:?}, before the drain wait"
+    );
+    assert!(
+        h.mutes().await.is_empty(),
+        "nothing done without the deferral"
+    );
+    h.fake.release();
 }

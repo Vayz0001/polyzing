@@ -10,8 +10,9 @@
 //!
 //! Each interaction is handled apart from the shard, at most [`MAX_PRESSES_IN_FLIGHT`] at once, so
 //! heartbeats never wait on the store or on an answer ([`Gateway::handle`]). A button press is
-//! checked for age (Discord takes a first answer for [`INITIAL_RESPONSE_WINDOW`] only) and
-//! duplicates, and its principal found ([`crate::authz`]). A refusal is the first answer itself.
+//! checked for duplicates and replays (made over [`SEEN_FOR`] ago), and its principal found
+//! ([`crate::authz`]). A refusal is the first answer itself; one Discord does not take is not
+//! counted as answered.
 //! A button that may run is first deferred with an ephemeral "thinking" answer, and runs
 //! ([`crate::buttons`]) only once Discord took it: a press Discord says is too late or already
 //! answered changes nothing. Its outcome follows up, ephemeral, on the interaction's webhook. No
@@ -58,13 +59,10 @@ use crate::authz::Authorizer;
 use crate::buttons::{self, ButtonStore, Buttons, Done, Interaction, Refusal, Response};
 use crate::sender::{BotReadError, BotToken, DiscordBot};
 
-/// How long Discord accepts the first answer to an interaction: an older press is not acted on.
-/// Discord refuses a late first answer too, and nothing is done without one.
-pub const INITIAL_RESPONSE_WINDOW: Duration = Duration::from_secs(3);
-
-/// How long an interaction id is remembered, so a press delivered twice acts once: far longer
-/// than [`INITIAL_RESPONSE_WINDOW`], past which a press is not acted on anyway, with room for
-/// clock skew.
+/// How long an interaction id is remembered, so a press delivered twice acts once. A press made
+/// longer ago than this is a replay and dropped, as its id may be forgotten. It is the only local
+/// age limit: Discord takes a first answer for 3 s only, but whether a press is too late is
+/// Discord's answer to the deferral, never the host's clock, which may run a few seconds fast.
 pub const SEEN_FOR: Duration = Duration::from_secs(60);
 
 /// The most interaction ids remembered at once; past it new presses are dropped rather than a
@@ -74,8 +72,9 @@ pub const SEEN_MAX: usize = 4_096;
 /// The most presses handled at once; past it a press is dropped, unanswered.
 pub const MAX_PRESSES_IN_FLIGHT: usize = 32;
 
-/// How long a stopping gateway waits for the presses in hand before abandoning them.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
+/// How long a stopping gateway waits for the presses in hand before abandoning them; with
+/// `CLOSE_WAIT` it fits the supervisor's 10 s shutdown limit.
+pub const DRAIN_WAIT: Duration = Duration::from_secs(3);
 
 /// The first wait before connecting again after a failed attempt; it doubles up to
 /// [`MAX_RECONNECT_WAIT`].
@@ -127,7 +126,7 @@ pub enum Handled {
 pub enum Ignored {
     /// Not a button press: slash commands are U19's.
     NotAButton,
-    /// Older than [`INITIAL_RESPONSE_WINDOW`].
+    /// Made longer ago than [`SEEN_FOR`]: a replay.
     Expired,
     /// Delivered before: a replay after a resume, say.
     Duplicate,
@@ -288,7 +287,8 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
             return Handled::Ignored(Ignored::NotAButton);
         };
         let now = self.clock.now();
-        if now.saturating_duration_since(press.created_at()) > INITIAL_RESPONSE_WINDOW {
+        if now.saturating_duration_since(press.created_at()) > SEEN_FOR {
+            tracing::warn!(interaction = %press.id(), "gateway: a press made over a minute ago is a replay; dropped");
             return Handled::Ignored(Ignored::Expired);
         }
         let admitted = self
@@ -299,7 +299,10 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
         match admitted {
             Admitted::Fresh => {}
             Admitted::Duplicate => return Handled::Ignored(Ignored::Duplicate),
-            Admitted::Full => return Handled::Ignored(Ignored::Busy),
+            Admitted::Full => {
+                tracing::warn!("gateway: too many button presses within a minute; one is dropped");
+                return Handled::Ignored(Ignored::Busy);
+            }
         }
         let response = match self.authorizer.principal(&press).await {
             Ok(None) => return Handled::Ignored(Ignored::NotOwned),
@@ -316,6 +319,7 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
             };
             if let Err(error) = self.answer(&press, Answer::Text(refusal.message())).await {
                 tracing::warn!(%error, interaction = %press.id(), "gateway: a refusal could not be sent");
+                return Handled::Unacknowledged;
             }
             return Handled::Answered(Err(refusal));
         };
@@ -523,6 +527,13 @@ mod tests {
         ] {
             assert!(gateway_url(url, replaced).is_err(), "{url}");
         }
+    }
+
+    /// The supervisor gives a whole shutdown 10 s (`polyzing_app::shutdown::SHUTDOWN_LIMIT`):
+    /// closing the shard and draining the presses must fit in it, or the drain never ends one.
+    #[test]
+    fn closing_and_draining_fit_the_supervisors_shutdown_limit() {
+        assert!(CLOSE_WAIT + DRAIN_WAIT < Duration::from_secs(10));
     }
 
     #[test]
