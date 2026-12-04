@@ -3111,3 +3111,41 @@ async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_once_it_waited_
     .await;
     s1.assert_capped(&rig).await;
 }
+
+/// As above, but the hot provider's socket loses the head that turns the trade an hour old, while
+/// the standby's poll reads it: the newest head a provider shows is past the hour, and the head
+/// the chain task took is not. Revisions are read again then, with the sweeps failing. S1's cap is
+/// judged again at that newest head, the one the trade was judged old at, so it does not go out.
+#[tokio::test]
+async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_at_the_newest_head_shown() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1, 1, 230_000).await;
+    s1.blocks(&mut rig, 1_800, 100_000, 0).await;
+    assert!(
+        rig.model()
+            .swept
+            .iter()
+            .any(|(from, _)| *from <= s1.taker[0].0),
+        "precondition: a sweep handed the trade on within the hour"
+    );
+    rig.model().fail_sweeps = true;
+    rig.block_without_head(Vec::new()).await;
+    for _ in 0..6 {
+        rig.tick().await;
+    }
+    rig.faults().lookup = false;
+    rig.tick().await;
+    s1.note(&rig);
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
