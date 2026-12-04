@@ -869,6 +869,9 @@ struct Round {
     /// [`Chain::cap_passed`]): no running filter covers them, yet their alert is out, so they are
     /// confirmed final from another provider's answer at their checked hash, or retracted.
     confirm: HashSet<FactKey>,
+    /// The lowest block of a leg in `confirm` whose header showed its hash but whose logs no
+    /// other provider answered with it: the step stays below it, so a later round asks again.
+    unconfirmed: Option<BlockNumber>,
 }
 
 /// What judging S1's cap left a sweep to do.
@@ -2732,6 +2735,7 @@ where
             positions,
             trades_through,
             confirm,
+            unconfirmed: None,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
@@ -3073,8 +3077,8 @@ where
     }
 
     /// Where the finality step of `round` may go: through what it delivered whole, below the
-    /// sequencer's lowest held block, below what the ledger holds and below every filter that
-    /// started since it was planned.
+    /// sequencer's lowest held block, below what the ledger holds, below a leg it still owes a
+    /// confirmation and below every filter that started since it was planned.
     fn through(
         &self,
         round: &Round,
@@ -3093,6 +3097,7 @@ where
             .chain(self.fills_owed.iter().map(|row| row.block))
             .chain(self.doubtful.values().map(|doubt| doubt.block))
             .chain(self.ledger.held_from())
+            .chain(round.unconfirmed)
             .chain(
                 self.coverage
                     .filters()
@@ -3134,6 +3139,7 @@ where
         let found = Evidence::of(refetched.iter().map(|(_, _, log)| log));
         let mut missing = 0_u64;
         let mut retracted = Vec::new();
+        let mut unconfirmed: Option<BlockNumber> = None;
         for lacking in &round.lacking {
             let Some(canonical_hash) = headers.get(&lacking.block()) else {
                 continue;
@@ -3161,6 +3167,10 @@ where
                         }
                     } else if !found.legs.contains(&(key.clone(), *hash)) {
                         missing = missing.saturating_add(1);
+                        if round.confirm.contains(key) {
+                            unconfirmed =
+                                Some(unconfirmed.map_or(*block, |lowest| lowest.min(*block)));
+                        }
                     }
                 }
                 // The engine holds the leg retracted already; its stored row goes too, also when
@@ -3172,6 +3182,7 @@ where
                 }
             }
         }
+        round.unconfirmed = unconfirmed;
         if missing > 0 {
             warn!(
                 missing,

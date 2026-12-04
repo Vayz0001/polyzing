@@ -272,6 +272,9 @@ pub(crate) struct Model {
     pub(crate) hide_headers: HashSet<u64>,
     /// The standby fails `eth_getLogs` by block hash while set.
     pub(crate) standby_fails_logs_at: bool,
+    /// Block hashes whose next `eth_getLogs` by hash fails, on whichever provider asks; each
+    /// fails once, then is taken off.
+    pub(crate) fail_logs_at_once: HashSet<String>,
     /// Blocks of the forks with these salts are this many seconds later than the others.
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
@@ -490,6 +493,14 @@ impl Model {
             };
         }
         if !hot && self.standby_fails_logs_at && filter.get("blockHash").is_some() {
+            return RpcReply::Error {
+                code: -32_000,
+                message: "logs by hash unavailable".to_owned(),
+            };
+        }
+        if let Some(hash) = filter.get("blockHash").and_then(Value::as_str)
+            && self.fail_logs_at_once.remove(hash)
+        {
             return RpcReply::Error {
                 code: -32_000,
                 message: "logs by hash unavailable".to_owned(),

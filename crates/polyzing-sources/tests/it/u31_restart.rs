@@ -3184,12 +3184,26 @@ async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_at_the_newest_h
 #[tokio::test]
 async fn an_s1_trade_alerted_live_that_a_later_cap_passes_is_confirmed_final() {
     let mut rig = Rig::new(trades()).await;
-    let (trade, n) = live_trade_a_cap_passes(&mut rig, 250_000, false).await;
+    let (trade, n) = live_trade_a_cap_passes(&mut rig, 250_000, false, false).await;
     assert_eq!(rig.alerts(&trade.leg()), 1);
     assert_eq!(rig.retractions(&trade.leg()), 0);
     assert!(
         rig.book().finals.contains(&trade.leg()),
         "S1 at {n} alerted live stayed pending after a cap passed it"
+    );
+}
+
+/// As above, but the one ask for the trade's block's logs by hash, the other provider's, fails
+/// once. The leg is no less owed its outcome: confirmed final on a later ask.
+#[tokio::test]
+async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_after_an_ask_for_its_logs_failed() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(&mut rig, 252_500, false, true).await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(rig.retractions(&trade.leg()), 0);
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "S1 at {n} alerted live stayed pending after one failed ask for its logs"
     );
 }
 
@@ -3199,7 +3213,7 @@ async fn an_s1_trade_alerted_live_that_a_later_cap_passes_is_confirmed_final() {
 #[tokio::test]
 async fn an_s1_trade_alerted_live_that_a_reorg_took_and_a_later_cap_passes_is_retracted() {
     let mut rig = Rig::new(trades()).await;
-    let (trade, n) = live_trade_a_cap_passes(&mut rig, 251_000, true).await;
+    let (trade, n) = live_trade_a_cap_passes(&mut rig, 251_000, true, false).await;
     assert_eq!(rig.alerts(&trade.leg()), 1);
     assert_eq!(
         rig.retractions(&trade.leg()),
@@ -3211,9 +3225,14 @@ async fn an_s1_trade_alerted_live_that_a_reorg_took_and_a_later_cap_passes_is_re
 
 /// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending (and
 /// reorged out of its block, nobody saying so, when `reorged`); the sweeps failing for 70
-/// minutes more, then recovering until finality catches up. Says the trade and its block, which
-/// the cap's gap holds.
-async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, reorged: bool) -> (Spec, u64) {
+/// minutes more, then recovering until finality catches up; the first ask for the block's logs
+/// by hash fails when `ask_fails`. Says the trade and its block, which the cap's gap holds.
+async fn live_trade_a_cap_passes(
+    rig: &mut Rig,
+    tx: u64,
+    reorged: bool,
+    ask_fails: bool,
+) -> (Spec, u64) {
     rig.start_live().await;
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
@@ -3249,10 +3268,18 @@ async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, reorged: bool) -> (Spec
     for _ in 0..2_100 {
         rig.block(Vec::new()).await;
     }
+    if ask_fails {
+        let hash = rig.model().hash_of(n);
+        rig.model().fail_logs_at_once.insert(hash);
+    }
     rig.model().fail_sweeps = false;
     let last = rig.model().head;
     rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
         .await;
+    assert!(
+        rig.model().fail_logs_at_once.is_empty(),
+        "precondition: the block's logs were asked for by hash, and that failed"
+    );
     let gaps = rig.gap_reasons().await;
     assert!(
         gaps.iter().any(|(reason, from, through)| {

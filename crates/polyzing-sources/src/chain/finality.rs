@@ -643,7 +643,8 @@ pub struct Checked {
 /// than `swept_by`. A header is the only evidence a retraction rests on, so it never comes from
 /// a provider that does not count its block as final: one on another fork shows another hash. A
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
-/// finality back.
+/// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
+/// `Round::unconfirmed`).
 ///
 /// # Errors
 ///
