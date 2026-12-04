@@ -76,6 +76,10 @@ const SECOND: Duration = Duration::from_secs(1);
 /// How many changes of the chain task's stats a wait sees at most before it gives up: a task
 /// that keeps changing them without ever getting where the wait expects is stuck too.
 const PROGRESS_LIMIT: u32 = 100_000;
+/// How many [`RECHECK`]s in which the chain task's stats changed a wait for a head read sees at
+/// most before it gives up: about five minutes of a task that keeps changing them, never reading
+/// the head. Each recheck counts one change at most, so [`PROGRESS_LIMIT`] would allow hours.
+const HEAD_READ_RECHECKS: u32 = 6_000;
 
 pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
 pub(crate) const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
@@ -1640,12 +1644,15 @@ impl Rig {
     /// socket the chain task is closing is lost, so one not read soon goes again, and again
     /// whenever the fakes' subscriptions changed since. While no fake carries the heads, as after
     /// a socket closed, seconds pass until one does, for at most a minute. A head read twice
-    /// changes nothing. Says `Err` when the chain task ended first.
+    /// changes nothing. Patience runs out after [`PATIENCE`] in which the chain task's stats did
+    /// not change, or after [`HEAD_READ_RECHECKS`] in which they did. Says `Err` when the chain
+    /// task ended first.
     async fn until_head_read(&mut self, n: u64) -> Result<(), Ended> {
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut sent = None;
         let mut seconds = 0;
         let mut waited = Duration::ZERO;
+        let mut changes = 0_u32;
         let mut last = stats.borrow().clone();
         loop {
             let read = tokio::time::timeout(
@@ -1660,15 +1667,18 @@ impl Rig {
                 Ok(false) => return Err(Ended),
                 Err(_) => {}
             }
-            // Patience runs out only while the chain task makes no progress at all.
             let now_stats = stats.borrow().clone();
             if now_stats == last {
                 waited += RECHECK;
             } else {
                 last = now_stats;
                 waited = Duration::ZERO;
+                changes += 1;
             }
-            assert!(waited < PATIENCE, "the chain task never read head {n}");
+            assert!(
+                waited < PATIENCE && changes < HEAD_READ_RECHECKS,
+                "the chain task never read head {n}: {last:?}"
+            );
             let now = churn(&[&self.hot, &self.standby], &is_heads);
             if sent == Some(now) {
                 continue;
