@@ -246,6 +246,13 @@ pub(crate) struct Model {
     pub(crate) refuse_logs: bool,
     /// S1's log subscription alone is refused while set.
     pub(crate) refuse_trades: bool,
+    /// S1 `eth_getLogs` by range from below this block is refused with -32005, a result limit,
+    /// on both providers, while set.
+    pub(crate) refuse_s1_below: Option<u64>,
+    /// How many S1 `eth_getLogs` ranges `refuse_s1_below` refused.
+    pub(crate) refused_s1: usize,
+    /// Blocks `finalized` lags behind the head beyond `DEPTH`, on both providers.
+    pub(crate) finalized_lag: u64,
     /// The hot provider leaves `eth_getLogs` by range unanswered while set.
     pub(crate) hot_hangs_ranges: bool,
     /// The hot provider answers a block header asked for by number or hash with 429 and
@@ -253,6 +260,9 @@ pub(crate) struct Model {
     pub(crate) hot_limits_headers: bool,
     /// Block headers, by number, both providers leave unanswered while listed.
     pub(crate) hang_headers: HashSet<u64>,
+    /// Block headers, by number, both providers answer under the next block's number while
+    /// listed, with their own hash.
+    pub(crate) misnumber_headers: HashSet<u64>,
     /// The standby fails to serve a block header asked for by hash while set.
     pub(crate) standby_hides_headers: bool,
     /// The standby fails `eth_getLogs` by block hash while set.
@@ -297,7 +307,7 @@ pub(crate) struct Fork {
 
 impl Model {
     pub(crate) fn finalized(&self) -> u64 {
-        self.head - DEPTH
+        self.head - DEPTH - self.finalized_lag
     }
 
     /// Whether the hot provider (`hot`) or the standby is down.
@@ -480,6 +490,17 @@ impl Model {
                 message: "logs by hash unavailable".to_owned(),
             };
         }
+        if let Some(floor) = self.refuse_s1_below
+            && filter.get("blockHash").is_none()
+            && is_trades_filter(filter)
+            && number(&filter["fromBlock"]) < floor
+        {
+            self.refused_s1 += 1;
+            return RpcReply::Error {
+                code: -32_005,
+                message: "query returned more than 10000 results".to_owned(),
+            };
+        }
         let range: Vec<u64> = match filter.get("blockHash") {
             Some(hash) => self
                 .blocks
@@ -572,16 +593,21 @@ pub(crate) fn is_logs(params: &Value) -> bool {
 
 /// Whether `params` subscribe to S1: `OrderFilled` filtered on its fourth topic, the taker.
 fn is_trades(params: &Value) -> bool {
+    is_logs(params) && is_trades_filter(&params[1])
+}
+
+/// Whether the filter object `filter` (an `eth_getLogs` or `eth_subscribe` one) is S1's:
+/// `OrderFilled` filtered on its fourth topic, the taker.
+fn is_trades_filter(filter: &Value) -> bool {
     let order_filled = hex(&abi::ORDER_FILLED);
-    is_logs(params)
-        && params[1]["topics"].as_array().is_some_and(|topics| {
-            topics.len() == 4
-                && topics[0].as_array().is_some_and(|words| {
-                    words
-                        .iter()
-                        .any(|word| word.as_str() == Some(&order_filled))
-                })
-        })
+    filter["topics"].as_array().is_some_and(|topics| {
+        topics.len() == 4
+            && topics[0].as_array().is_some_and(|words| {
+                words
+                    .iter()
+                    .any(|word| word.as_str() == Some(&order_filled))
+            })
+    })
 }
 
 /// What the fake engine booked, across restarts.
@@ -1158,6 +1184,11 @@ impl Rig {
                 if numbered && model.hang_headers.contains(&n) {
                     return RpcReply::Hang;
                 }
+                if numbered && model.misnumber_headers.contains(&n) {
+                    let mut block = model.block_json_on(n, on_hot);
+                    block["number"] = Value::from(format!("{:#x}", n + 1));
+                    return RpcReply::Result(block);
+                }
                 if on_hot && model.hot_hides.contains(&n) && params[0].as_str() != Some("latest") {
                     return RpcReply::Error {
                         code: -32_000,
@@ -1508,7 +1539,7 @@ impl Rig {
         // A closed watch means the task ended, such as after its engine stopped.
         assert!(
             settled.is_ok(),
-            "the chain task never settled at {now:?}: {:?}",
+            "the chain task never settled at {now:?}, {sent} logs sent: {:?}",
             self.stats()
         );
     }
