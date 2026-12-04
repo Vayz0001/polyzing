@@ -1000,6 +1000,10 @@ struct Chain<S> {
     /// While a round hands its logs on: the legs it confirms though S1's cap passed them
     /// (`Round::confirm`).
     confirming: HashSet<FactKey>,
+    /// The lowest block of a leg owed a confirmation that the last round to settle could not
+    /// get (`Round::unconfirmed`): later rounds read seen facts from there, also while no step
+    /// went out yet, as the cap moved the range past it.
+    owed_from: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
     /// two subscriptions matched, or a range swept again, is handed on once. A receipt the
     /// reconciler asked for hands its fills on again all the same (see [`Chain::receipt_read`]).
@@ -1102,6 +1106,7 @@ where
             final_through: None,
             checked_blocks: BTreeSet::new(),
             confirming: HashSet::new(),
+            owed_from: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
@@ -2531,7 +2536,10 @@ where
             from,
             filters,
             head,
-            seen_from: cursor.map_or(from, next).min(from),
+            seen_from: cursor
+                .map_or(from, next)
+                .min(from)
+                .min(self.owed_from.unwrap_or(from)),
         };
         let providers = self.sweep_providers();
         let store = Arc::clone(&self.store);
@@ -3200,6 +3208,7 @@ where
             }
         }
         round.unconfirmed = unconfirmed;
+        self.owed_from = unconfirmed;
         if missing > 0 {
             warn!(
                 missing,

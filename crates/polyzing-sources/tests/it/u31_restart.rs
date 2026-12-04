@@ -3215,6 +3215,29 @@ async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_after_an_ask_for_its
     );
 }
 
+/// As above, but the sweeps failed from the start: the round that caps S1 and fails to confirm
+/// the trade commits no finality step, so there is no cursor to read seen facts from again. The
+/// next round still reads the trade's seen fact, and confirms it.
+#[tokio::test]
+async fn an_s1_trade_alerted_live_before_any_step_is_confirmed_after_an_ask_for_its_logs_failed() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(
+        &mut rig,
+        252_700,
+        CapPassed {
+            ask_fails: true,
+            before_first_step: true,
+            ..CapPassed::default()
+        },
+    )
+    .await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "S1 at {n} alerted live before any step stayed pending after one failed ask for its logs"
+    );
+}
+
 /// As above, but the trade's leg has a second fill in its block that no socket sent: the leg the
 /// confirmation finds is not the one alerted. Over an hour late, only what the engine holds goes
 /// out again, unchanged; a revision would be a new fact for every rule without an alert on it.
@@ -3271,15 +3294,22 @@ struct CapPassed {
     ask_fails: bool,
     /// A second fill of its leg, in the same block, goes out on no socket.
     second_fill: bool,
+    /// The sweeps fail from the start: no finality step went out before the cap passes it.
+    before_first_step: bool,
 }
 
 /// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending, as
 /// `how` says; the sweeps failing for 70 minutes more, then recovering until finality catches
 /// up. Says the trade and its block, which the cap's gap holds.
 async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, how: CapPassed) -> (Spec, u64) {
-    rig.start_live().await;
-    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
-        .await;
+    if how.before_first_step {
+        rig.model().fail_sweeps = true;
+        rig.start_live().await;
+    } else {
+        rig.start_live().await;
+        rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+            .await;
+    }
     {
         let mut model = rig.model();
         model.refuse_trades = true;
@@ -3317,6 +3347,9 @@ async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, how: CapPassed) -> (Spe
     }
     for _ in 0..2_100 {
         rig.block(Vec::new()).await;
+    }
+    if how.before_first_step {
+        assert_eq!(rig.cursor(), 0, "precondition: no finality step went out");
     }
     if how.ask_fails {
         let hash = rig.model().hash_of(n);
