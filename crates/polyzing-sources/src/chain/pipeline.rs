@@ -1003,9 +1003,10 @@ struct Chain<S> {
     /// While a round hands its logs on: the legs it confirms though S1's cap passed them
     /// (`Round::confirm`).
     confirming: HashSet<FactKey>,
-    /// The lowest block of a leg owed a confirmation that the last round to settle could not
-    /// get (`Round::unconfirmed`): later rounds read seen facts from there, also while no step
-    /// went out yet, as the cap moved the range past it.
+    /// The lowest block of a leg owed a confirmation (`Round::confirm`) that no round finished
+    /// since got: one whose check is out or failed, or that could not get it
+    /// (`Round::unconfirmed`). Later rounds read seen facts from there, also while no step went
+    /// out yet, as the cap moved the range past it.
     owed_from: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
     /// two subscriptions matched, or a range swept again, is handed on once. A receipt the
@@ -2759,6 +2760,17 @@ where
             confirm,
             unconfirmed: None,
         };
+        // Owed from here until a round that finishes confirms or retracts them: one whose check
+        // fails is never finished, and the cap moved coverage past them.
+        self.owed_from = round
+            .lacking
+            .iter()
+            .filter_map(|lacking| match lacking {
+                Lacking::Seen { key, block, .. } if round.confirm.contains(key) => Some(*block),
+                Lacking::Seen { .. } | Lacking::Held(_) | Lacking::Retracted { .. } => None,
+            })
+            .chain(self.owed_from)
+            .min();
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
         let mut checks = Checks::default();

@@ -274,6 +274,9 @@ pub(crate) struct Model {
     pub(crate) standby_hides_headers: bool,
     /// Blocks whose header both providers fail to serve, by number or by hash, while listed.
     pub(crate) hide_headers: HashSet<u64>,
+    /// Blocks whose header asked for by number fails on whichever provider asks, as many times
+    /// as given, then is served again.
+    pub(crate) hide_header_asks: BTreeMap<u64, u32>,
     /// The standby fails `eth_getLogs` by block hash while set.
     pub(crate) standby_fails_logs_at: bool,
     /// The hot provider fails `eth_getLogs` by block hash while set.
@@ -1199,7 +1202,7 @@ impl Rig {
         for (fake, on_hot) in [(&hot, true), (&standby, false)] {
             let blocks = Arc::clone(&model);
             fake.on("eth_getBlockByNumber", move |params| {
-                let model = lock(&blocks);
+                let mut model = lock(&blocks);
                 if model.down_on(on_hot) {
                     return RpcReply::Error {
                         code: -32_000,
@@ -1227,6 +1230,16 @@ impl Rig {
                     return RpcReply::Result(block);
                 }
                 if numbered && model.hide_headers.contains(&n) {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
+                    };
+                }
+                if numbered && let Some(asks) = model.hide_header_asks.get_mut(&n) {
+                    *asks -= 1;
+                    if *asks == 0 {
+                        model.hide_header_asks.remove(&n);
+                    }
                     return RpcReply::Error {
                         code: -32_000,
                         message: "header unavailable".to_owned(),
