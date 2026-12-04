@@ -2929,6 +2929,7 @@ async fn s1_trades_the_pending_cap_dropped_are_never_asked_below_their_cap() {
     })
     .await;
     s1.assert_capped(&rig).await;
+    assert_eq!(rig.model().refused_s1, 0, "S1 was asked below its cap");
 }
 
 /// S1 live while recorded revisions cannot be read for 30 minutes and the sweeps fail for 90: the
