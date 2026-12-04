@@ -364,6 +364,10 @@ pub struct SweepPlan {
     pub filters: Vec<(Carried, LogFilter, BlockNumber)>,
     /// Whether the sweep reads the provider's head too.
     pub head: HeadRead,
+    /// The first block whose seen facts are read, at or below `from`: after the cursor, also
+    /// when every filter starts later, so a leg sent live there that S1's cap passed since is
+    /// still confirmed or retracted before the finality step passes it.
+    pub seen_from: BlockNumber,
 }
 
 /// Whether a sweep reads the provider's head too.
@@ -443,13 +447,15 @@ pub struct Swept {
     pub judged: Option<TradesJudged>,
     /// Every filter's logs: S1's also past `to`, through what its cap judged.
     pub logs: Vec<(Carried, Vec<RawLog>)>,
-    /// The facts `seen_facts` holds in the range.
+    /// The facts `seen_facts` holds in the range, and below it from `seen_from`.
     pub seen: Vec<SeenFact>,
+    /// The first block of `seen`.
+    pub seen_from: BlockNumber,
 }
 
 /// The first phase: `finalized`, the head when the plan asks for it, the range up to `finalized`
-/// (at most [`MAX_SWEEP_BLOCKS`]), its logs and seen facts. `None` when nothing past `plan.from`
-/// is final yet.
+/// (at most [`MAX_SWEEP_BLOCKS`]), its logs and seen facts, these from `plan.seen_from`. `None`
+/// when nothing past `plan.from` is final yet.
 ///
 /// When the plan judges S1's cap and either what S1 missed is final or the cap leaves out blocks
 /// up to `finalized`, S1 is swept from the start the cap sets at the head read, and the range from the first block any filter is then swept from: a
@@ -525,7 +531,14 @@ pub async fn sweep<S: SeenFacts>(
             finalized
         } else {
             let tag = BlockTag::Number(last);
-            provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?
+            // A header numbered otherwise is no header of the range's last block: it would move
+            // the range, its logs and the finality step. It fails the sweep on this provider as
+            // one it does not have, as in [`check`].
+            provider
+                .block(tag)
+                .await?
+                .filter(|header| header.number == last)
+                .ok_or(FetchError::NoBlock(tag))?
         };
         let mut logs = Vec::with_capacity(starts.len().saturating_add(1));
         for (carried, filter, start) in starts {
@@ -556,7 +569,8 @@ pub async fn sweep<S: SeenFacts>(
     let Some((from, finalized, to, head, judged, logs)) = found else {
         return Ok(None);
     };
-    let seen = store.in_blocks(from, to.number).await?;
+    let seen_from = plan.seen_from.min(from);
+    let seen = store.in_blocks(seen_from, to.number).await?;
     Ok(Some(Swept {
         provider,
         from,
@@ -566,6 +580,7 @@ pub async fn sweep<S: SeenFacts>(
         judged,
         logs,
         seen,
+        seen_from,
     }))
 }
 

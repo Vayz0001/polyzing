@@ -761,11 +761,17 @@ async fn providers_refusing_s1_below_the_cap_floor_stall_nothing() {
     );
 }
 
-/// Taker trades S1 alone matches, with the head each first alerted at.
+/// Blocks in the 2 h the engine remembers a fact it saw: a fact sent again later alerts again,
+/// so nothing confirms an alert final once finality reaches its block that much later.
+const ENGINE_MEMORY_BLOCKS: u64 = 3_600;
+
+/// Taker trades S1 alone matches, with the head each first alerted at and the head finality
+/// first passed each at.
 #[derive(Default)]
 struct Watched {
     taker: Vec<(u64, Spec)>,
     first: BTreeMap<u64, u64>,
+    passed: BTreeMap<u64, u64>,
 }
 
 impl Watched {
@@ -783,12 +789,16 @@ impl Watched {
         }
     }
 
-    /// Notes the head of each trade's first alert.
+    /// Notes the head of each trade's first alert, and of finality first passing it.
     fn note(&mut self, rig: &Rig) {
         let head = rig.model().head;
+        let cursor = rig.cursor();
         for (n, trade) in &self.taker {
             if !self.first.contains_key(n) && rig.alerts(&trade.leg()) > 0 {
                 self.first.insert(*n, head);
+            }
+            if cursor >= *n {
+                self.passed.entry(*n).or_insert(head);
             }
         }
     }
@@ -825,9 +835,15 @@ impl Watched {
                 Some(head) => {
                     assert_eq!(rig.alerts(&trade.leg()), 1, "S1 at {n}; gaps {gaps:?}");
                     // One S1 delivered live, pending, before a later cap passed its block is
-                    // left pending: the sweeps no longer cover it.
+                    // confirmed final all the same: a cap gap is no finality outcome. Unless
+                    // finality reached it after the engine forgot it (a few blocks' leeway
+                    // for when each was noted): sent again then, it would alert again.
+                    let forgotten = self
+                        .passed
+                        .get(n)
+                        .is_some_and(|passed| *passed + 10 >= *head + ENGINE_MEMORY_BLOCKS);
                     assert!(
-                        capped(*n) || rig.book().finals.contains(&trade.leg()),
+                        forgotten || rig.book().finals.contains(&trade.leg()),
                         "S1 at {n} alerted, never final; gaps {gaps:?}"
                     );
                     assert!(
@@ -3000,10 +3016,9 @@ async fn late_s1_trades_queued_behind_a_batch_waiting_for_its_revisions_are_capp
 
 /// S1 subscribed all along, but its socket never brings one trade, and the sweeps fail for 15
 /// minutes, so the sweep that finds the trade hands it on late, behind a followed wallet's fill
-/// that waits ten minutes for its header. S1 was not cut off, so no cap applies: S1's cap judges
-/// only what S1 did not read live (a resume, a feed gap), and a trade a live provider left out
-/// goes out once a sweep finds it, however far the sweeps lag, wait or not. Guard: it goes out
-/// once, and no cap gap is recorded.
+/// that waits ten minutes for its header. It goes within the hour, so no cap applies: guard, it
+/// goes out once, and no cap gap is recorded. One found over an hour late is capped like what S1
+/// missed live (`a_trade_s1_s_socket_left_out_found_over_an_hour_late_is_capped`).
 #[tokio::test]
 async fn a_trade_s1_s_socket_left_out_goes_out_once_after_waiting_behind_a_header() {
     let followed = wallet(45);
@@ -3126,18 +3141,28 @@ async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_at_the_newest_h
     let mut s1 = Watched::default();
     s1.blocks(&mut rig, 1, 1, 230_000).await;
     s1.blocks(&mut rig, 1_800, 100_000, 0).await;
+    let traded = s1.taker[0].0;
     assert!(
         rig.model()
             .swept
             .iter()
-            .any(|(from, _)| *from <= s1.taker[0].0),
+            .any(|(from, to)| *from <= traded && traded <= *to),
         "precondition: a sweep handed the trade on within the hour"
     );
     rig.model().fail_sweeps = true;
-    rig.block_without_head(Vec::new()).await;
-    for _ in 0..6 {
-        rig.tick().await;
-    }
+    let shown = rig.block_without_head(Vec::new()).await;
+    until_standby_shows(&mut rig, shown).await;
+    assert!(
+        rig.health()
+            .head
+            .is_some_and(|head| head.number.get() >= shown),
+        "precondition: the standby's poll shows the newest head; {:?}",
+        rig.health()
+    );
+    assert!(
+        rig.stats().head < Some(BlockNumber::new(shown)),
+        "precondition: the chain task took no head past the hour"
+    );
     rig.faults().lookup = false;
     rig.tick().await;
     s1.note(&rig);
@@ -3149,3 +3174,221 @@ async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_at_the_newest_h
     .await;
     s1.assert_capped(&rig).await;
 }
+
+/// U31k (1): S1 refused and the sweeps failing, then S1 live again and a trade alerted live,
+/// pending, while the sweeps go on failing for over an hour. The sweep that caps S1 passes the
+/// trade's block, which S1 is no longer swept at; S1 alone runs, so the range starts past it.
+/// The trade still needs a finality outcome: its checked header shows its hash, so it is
+/// confirmed final, once, and not alerted again.
+#[tokio::test]
+async fn an_s1_trade_alerted_live_that_a_later_cap_passes_is_confirmed_final() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(&mut rig, 250_000, false).await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(rig.retractions(&trade.leg()), 0);
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "S1 at {n} alerted live stayed pending after a cap passed it"
+    );
+}
+
+/// As above, but a reorg nobody announced took the trade out of its block soon after it went
+/// out live. The checked header of its block shows another hash: positive evidence, so it is
+/// retracted, final.
+#[tokio::test]
+async fn an_s1_trade_alerted_live_that_a_reorg_took_and_a_later_cap_passes_is_retracted() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(&mut rig, 251_000, true).await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(
+        rig.retractions(&trade.leg()),
+        1,
+        "S1 at {n} alerted live, then reorged out, was never retracted after a cap passed it"
+    );
+    assert!(!rig.book().finals.contains(&trade.leg()));
+}
+
+/// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending (and
+/// reorged out of its block, nobody saying so, when `reorged`); the sweeps failing for 70
+/// minutes more, then recovering until finality catches up. Says the trade and its block, which
+/// the cap's gap holds.
+async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, reorged: bool) -> (Spec, u64) {
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().refuse_trades = false;
+    let mut trade = None;
+    for offset in 0..20 {
+        let fill = Spec::fill(tx + offset, wallet(46), None, 7, 2_000_000);
+        let n = rig.block(vec![fill.clone()]).await;
+        if rig.alerts(&fill.leg()) == 1 {
+            trade = Some((fill, n));
+            break;
+        }
+    }
+    let (trade, n) = trade.expect("precondition: S1 is live again");
+    assert!(
+        !rig.book().finals.contains(&trade.leg()),
+        "precondition: alerted pending"
+    );
+    if reorged {
+        rig.model().reorg(n, &[trade.tx]);
+    }
+    for _ in 0..2_100 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "precondition: a cap passed S1 at {n}; gaps {gaps:?}"
+    );
+    (trade, n)
+}
+
+/// U31k (2): two S1 trades in one block; the socket sends only the first, then says a reorg
+/// removed it, though the block stays canonical. The removal orphans the block's hash, so the
+/// sequencer drops the sweep's fetch of the block whole, the second trade with the first. Once
+/// the block's checked header shows its hash, both are included: the first again, the second for
+/// the first time.
+#[tokio::test]
+async fn s1_trades_of_a_block_a_removal_orphaned_all_go_out_once_its_header_shows_its_hash() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let first = Spec::fill(252_000, wallet(46), None, 7, 2_000_000);
+    let second = Spec::fill(252_001, wallet(47), None, 7, 3_000_000);
+    let n = rig
+        .block_picked(vec![first.clone(), second.clone()], |spec| {
+            spec.tx == first.tx
+        })
+        .await;
+    assert_eq!(rig.alerts(&first.leg()), 1, "precondition: sent live");
+    assert_eq!(rig.alerts(&second.leg()), 0, "precondition: left out live");
+    let hash = rig.model().hash_of(n);
+    rig.removed(n, &hash, std::slice::from_ref(&first)).await;
+    assert_eq!(rig.retractions(&first.leg()), 1, "precondition: removed");
+    assert!(rig.cursor() < n, "precondition: not swept yet");
+    rig.until("finality passes the block", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(rig.alerts(&first.leg()), 2, "the first is included again");
+    assert_eq!(rig.alerts(&second.leg()), 1, "the second is left out");
+    let finals = rig.book().finals.clone();
+    assert!(finals.contains(&first.leg()) && finals.contains(&second.leg()));
+}
+
+/// U31k (3): both providers answer the header of a sweep range's last block, capped at the
+/// sweep's block count below `finalized` and asked for by number, under the next block's
+/// number with its own hash. That is no header of the range's end: no finality step goes out on
+/// it. Once the header is answered right, finality catches up, every step at a canonical hash.
+#[tokio::test]
+async fn a_sweep_range_end_answered_under_another_number_steps_nothing() {
+    let followed = wallet(48);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_sweeps = true;
+    for _ in 0..320 {
+        rig.block(Vec::new()).await;
+    }
+    let cursor = rig.cursor();
+    let last = cursor + 300;
+    assert!(
+        last + DEPTH < rig.model().head,
+        "precondition: the range ends below finalized"
+    );
+    {
+        let mut model = rig.model();
+        model.misnumber_headers.insert(last);
+        model.fail_sweeps = false;
+    }
+    let canonical = |rig: &Rig| {
+        rig.book()
+            .cursor
+            .is_none_or(|step| step.hash.to_string() == rig.model().hash_of(step.number.get()))
+    };
+    for _ in 0..20 {
+        rig.block(Vec::new()).await;
+        assert!(canonical(&rig), "a step at {:?}", rig.book().cursor);
+        assert_eq!(
+            rig.cursor(),
+            cursor,
+            "a step went out on a misnumbered header"
+        );
+    }
+    rig.model().misnumber_headers.clear();
+    let head = rig.model().head;
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= head)
+        .await;
+    assert!(canonical(&rig), "a step at {:?}", rig.book().cursor);
+}
+
+/// U31k (4): S1 subscribed all along, but its socket never brings one trade, and the sweeps fail
+/// for 70 minutes. The trade a sweep then finds is over an hour below the head: like one S1
+/// missed live, it is not sent, and lies in a recorded `BackfillCap` gap.
+#[tokio::test]
+async fn a_trade_s1_s_socket_left_out_found_over_an_hour_late_is_capped() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_sweeps = true;
+    let trade = Spec::fill(253_000, wallet(46), None, 7, 2_000_000);
+    let n = rig.block_with(vec![trade.clone()], false).await;
+    let mut s1 = Watched::default();
+    s1.taker.push((n, trade.clone()));
+    s1.blocks(&mut rig, 2_100, 100_000, 0).await;
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// Ticks a second at a time until the health the chain task publishes each second shows block
+/// `shown`, which only the standby's poll reads. The chain task never waits for the poll, whose
+/// request and answer go through the runtime's IO driver: a tick that keeps the runtime busy
+/// could leave it unread for seconds of virtual time, past the hot provider's staleness, when the
+/// standby takes over and drops the poll in flight. So after each tick the test yields its turn
+/// [`POLL_TURNS`] times, each of which lets the runtime poll its IO, before the clock moves
+/// again. Bounded at a minute of virtual time.
+async fn until_standby_shows(rig: &mut Rig, shown: u64) {
+    let shows = |rig: &Rig| {
+        rig.health()
+            .head
+            .is_some_and(|head| head.number.get() >= shown)
+    };
+    for _ in 0..60 {
+        if shows(rig) {
+            break;
+        }
+        rig.tick().await;
+        for _ in 0..POLL_TURNS {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// How many turns of the runtime [`until_standby_shows`] gives a poll in flight: a loopback
+/// round trip needs a few.
+const POLL_TURNS: u32 = 200;

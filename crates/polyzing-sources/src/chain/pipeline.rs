@@ -854,8 +854,9 @@ struct Round {
     resolutions: Vec<DecodedLog>,
     /// Logs the sequencer had forgotten, handed on once the headers of their blocks are read.
     late: Vec<DecodedLog>,
-    /// Swept logs the sequencer holds as removed: included again once their block's checked
-    /// header shows their hash.
+    /// Swept logs of a block whose hash a removal orphaned, the removed ones and the others the
+    /// sequencer drops with them: included again once their block's checked header shows their
+    /// hash.
     reinclude: Vec<(Subscription, DecodedLog)>,
     /// The first block whose logs were dropped as removed during the first phase.
     dropped: Option<BlockNumber>,
@@ -864,6 +865,10 @@ struct Round {
     /// Through where what S1 missed is judged once the round delivered it: the sweep fetched it
     /// within an hour of the head it read, or its cap left it out.
     trades_through: Option<BlockNumber>,
+    /// The legs among `lacking` the engine recorded that S1's cap passed since (see
+    /// [`Chain::cap_passed`]): no running filter covers them, yet their alert is out, so they are
+    /// confirmed final from another provider's answer at their checked hash, or retracted.
+    confirm: HashSet<FactKey>,
 }
 
 /// What judging S1's cap left a sweep to do.
@@ -986,6 +991,9 @@ struct Chain<S> {
     /// below `finalized`. A leg at one of them, as one S1's window fetched past the range, is
     /// final; every other fact only up to `final_through`.
     checked_blocks: BTreeSet<(BlockNumber, BlockHash)>,
+    /// While a round hands its logs on: the legs it confirms though S1's cap passed them
+    /// (`Round::confirm`).
+    confirming: HashSet<FactKey>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
     /// two subscriptions matched, or a range swept again, is handed on once. A receipt the
     /// reconciler asked for hands its fills on again all the same (see [`Chain::receipt_read`]).
@@ -1087,6 +1095,7 @@ where
             positions_pending: HashMap::new(),
             final_through: None,
             checked_blocks: BTreeSet::new(),
+            confirming: HashSet::new(),
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
@@ -2516,6 +2525,7 @@ where
             from,
             filters,
             head,
+            seen_from: cursor.map_or(from, next).min(from),
         };
         let providers = self.sweep_providers();
         let store = Arc::clone(&self.store);
@@ -2658,17 +2668,28 @@ where
                     .push((carried, log));
             }
         }
+        // A removal orphans its whole block: the sequencer drops every fetched log of the block's
+        // hash, not only the removed one, so each waits for the checked header to be included
+        // again.
         let reinclude: Vec<(Subscription, DecodedLog)> = blocks
             .values()
+            .filter(|logs| {
+                logs.iter()
+                    .any(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed))
+            })
             .flatten()
-            .filter(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed))
             .filter_map(|(carried, log)| Some((carried.subscription()?, log.clone())))
             .collect();
         self.final_through = Some(swept.to.number);
         let delivered = self.deliver_swept(&swept.provider, blocks).await;
         self.final_through = None;
         let late = delivered?;
-        let lacking = self.lacking(swept.from, swept.to.number, &evidence, &swept.seen);
+        let (lacking, confirm) = self.lacking(
+            (swept.seen_from, swept.from),
+            swept.to.number,
+            &evidence,
+            &swept.seen,
+        );
         let positions = swept
             .seen
             .iter()
@@ -2699,6 +2720,7 @@ where
             dropped,
             positions,
             trades_through,
+            confirm,
         };
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
@@ -2834,14 +2856,20 @@ where
     /// Hands on final logs the sequencer had forgotten, each once by key whichever subscriptions
     /// matched it or however often its range is swept: their legs as delayed final facts, their
     /// transfers to the ledger, in block and log index order. `times` holds the headers the
-    /// sweep read for their blocks.
+    /// sweep read for their blocks. A fill confirming a leg S1's cap passed (`Chain::confirming`)
+    /// goes again: the cap may have kept its earlier hand-off from being sent. No wallet filter
+    /// covers it, so it never reaches the ledger.
     async fn apply_late(
         &mut self,
         mut late: Vec<DecodedLog>,
         provider: &ProviderName,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
     ) -> Result<(), ChainError> {
-        late.retain(|log| !log.removed && !self.late_handed.contains_key(&log.key));
+        let confirms =
+            |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
+        late.retain(|log| {
+            !log.removed && (!self.late_handed.contains_key(&log.key) || confirms(log))
+        });
         late.sort_by_key(|log| (log.block, log.key.log_index));
         late.dedup_by_key(|log| log.key);
         if late.is_empty() {
@@ -2864,9 +2892,10 @@ where
             })
             .collect();
         let updates = LegAggregator::new().apply(&fills);
+        let ledger: Vec<DecodedLog> = late.iter().filter(|log| !confirms(log)).cloned().collect();
         let out = self.ledger.apply(LedgerLogs::Late {
             provider,
-            logs: &late,
+            logs: &ledger,
         });
         self.spawn_ledger_requests(out.requests);
         let blocks = bounds(late.iter().map(|log| log.block));
@@ -2875,15 +2904,18 @@ where
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, and legs
-    /// `seen_facts` holds, current or retracted, that are not pending here.
+    /// `seen_facts` holds, current or retracted, that are not pending here. Also the current
+    /// legs from `seen_from` on that S1's cap passed (`Chain::cap_passed`), whose keys come back
+    /// too: once alerted, each still needs confirming or retracting.
     fn lacking(
         &self,
-        from: BlockNumber,
+        (seen_from, from): (BlockNumber, BlockNumber),
         to: BlockNumber,
         evidence: &Evidence,
         seen: &[SeenFact],
-    ) -> Vec<Lacking> {
+    ) -> (Vec<Lacking>, HashSet<FactKey>) {
         let mut lacking = Vec::new();
+        let mut confirm = HashSet::new();
         let mut held = HashSet::new();
         for log in self.pending.logs_between(from, to) {
             if log.log.removed || !self.coverage.covers(&log.log) {
@@ -2906,22 +2938,40 @@ where
                 continue;
             };
             let key = fact.fact_key.clone();
-            if block < from
+            if block < seen_from
                 || block > to
                 || held.contains(&key)
                 || evidence.legs.contains(&(key.clone(), hash))
             {
                 continue;
             }
+            let in_range = block >= from;
             if !fact.retracted {
-                if self.coverage.covers_leg(wallet, role, block) {
+                if in_range && self.coverage.covers_leg(wallet, role, block) {
+                    lacking.push(Lacking::Seen { key, block, hash });
+                } else if self.cap_passed(wallet, role, block) {
+                    confirm.insert(key.clone());
                     lacking.push(Lacking::Seen { key, block, hash });
                 }
-            } else if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
+            } else if in_range && self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
                 lacking.push(Lacking::Retracted { key, block, hash });
             }
         }
-        lacking
+        (lacking, confirm)
+    }
+
+    /// Whether S1's cap passed the leg of `wallet` as `role` at `block`: a taker leg below where S1
+    /// runs from, which no wallet filter covers. The sweeps no longer fetch S1 there, so nothing
+    /// would hand it on again, and an alert sent for it pending would stay pending.
+    fn cap_passed(&self, wallet: Wallet, role: Role, block: BlockNumber) -> bool {
+        role == Role::Taker
+            && !self
+                .coverage
+                .covers_block(ChainFilter::Wallet(wallet), block)
+            && self
+                .coverage
+                .get(ChainFilter::Trades)
+                .is_some_and(|from| block < from)
     }
 
     /// The subscription and filter to ask another provider for a lacking fact with.
@@ -3127,6 +3177,7 @@ where
             .filter(|(number, _)| **number <= round.finalized)
             .map(|(number, header)| (*number, header.hash))
             .collect();
+        self.confirming = std::mem::take(&mut round.confirm);
         let mut settled = match self.redeliver(&round, refetched).await {
             Ok(refetched_late) => {
                 let mut late = std::mem::take(&mut round.late);
@@ -3153,6 +3204,7 @@ where
             Err(error) => Err(error),
         };
         self.checked_blocks.clear();
+        self.confirming.clear();
         if settled.is_ok() {
             settled = self
                 .settle(&round, retracted, &canonical, &checked.headers, now)
@@ -3197,7 +3249,8 @@ where
 
     /// Hands what another provider returned for a lacking block to the sequencer like the
     /// sweep's own logs: a log the swept provider left out is present, so a recorded fact only
-    /// the other provider had is confirmed, and reaches the ledger, before the step. Returns the
+    /// the other provider had is confirmed, and reaches the ledger, before the step. A leg S1's
+    /// cap passed is taken only when it confirms one alerted (`Chain::confirming`). Returns the
     /// logs the sequencer had forgotten, which go on with the sweep's own late logs.
     async fn redeliver(
         &mut self,
@@ -3211,11 +3264,13 @@ where
             let behind = cursor.is_some_and(|cursor| log.block <= cursor);
             // A block a removal orphaned while the round was out is not taken from anyone.
             let orphaned = round.flight.removed.contains_key(&log.key.block_hash);
+            // A leg S1's cap passed is taken only to confirm the one alerted.
+            let confirms = leg_key(&log).is_some_and(|key| self.confirming.contains(&key));
             if log.removed
                 || orphaned
                 || behind
                 || log.block > round.to.number
-                || !self.coverage.covers(&log)
+                || !(self.coverage.covers(&log) || confirms)
                 || !keys.insert((subscription, log.key))
             {
                 continue;
@@ -3623,13 +3678,19 @@ where
                 self.unsent.push_front(batch);
                 return Ok(());
             }
+            if batch.made == Made::Swept && !self.cap_late_trades(&batch).await {
+                self.unsent.push_front(batch);
+                return Ok(());
+            }
             if batch.made == Made::Swept {
                 // A late leg no running filter covers by the time it can go is not sent: S1's cap
-                // passed it while it waited, or its filter stopped.
-                let coverage = &self.coverage;
+                // passed it while it waited, or its filter stopped. One the engine holds, which
+                // went out before, still goes: it alerts nothing, and confirms what went out.
+                let (coverage, recorded) = (&self.coverage, &self.recorded);
                 batch.updates.retain(|update| match update {
                     LegUpdate::Revised { leg, .. } => {
                         coverage.covers_leg(leg.wallet, leg.role, leg.block)
+                            || recorded.contains_key(&leg.fact_key(ChainId::POLYGON))
                     }
                     LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => true,
                 });
@@ -3637,6 +3698,38 @@ where
             self.send_batch(batch).await?;
         }
         Ok(())
+    }
+
+    /// Caps S1 at the newest head a provider shows before the late `batch` goes when it holds an
+    /// S1 leg over an hour below that head, as a sweep judging S1's cap would: a trade the live
+    /// provider left out, found by a sweep that lags, obeys the same hour as one S1 missed live,
+    /// so it is not sent and lies in the cap's `BackfillCap` gap. A leg a wallet filter covers is
+    /// never capped, nor one the engine holds (`Chain::recorded`, read for the batch), which
+    /// alerted when it first went out. False when the gap could not be recorded.
+    async fn cap_late_trades(&mut self, batch: &Unsent) -> bool {
+        let Some(head) = self.status_head() else {
+            return true;
+        };
+        let old = batch.updates.iter().any(|update| match update {
+            LegUpdate::Revised { leg, .. } => {
+                leg.role == Role::Taker
+                    && self.coverage.covers_block(ChainFilter::Trades, leg.block)
+                    && !self
+                        .coverage
+                        .covers_block(ChainFilter::Wallet(leg.wallet), leg.block)
+                    && !self.recorded.contains_key(&leg.fact_key(ChainId::POLYGON))
+                    && capped_start(leg.block, head).1.is_some()
+            }
+            LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => false,
+        });
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        match (old, self.coverage.start(ChainFilter::Trades, cursor)) {
+            (true, Some(start)) => match capped_start(start, head) {
+                (capped, Some(left_out)) => self.cap_trades(capped, left_out).await,
+                (_, None) => true,
+            },
+            _ => true,
+        }
     }
 
     /// Marks the late batches still queued as waited: they go no sooner than the next try, and

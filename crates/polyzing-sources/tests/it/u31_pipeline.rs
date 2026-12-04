@@ -73,6 +73,9 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 /// which may have lost it.
 const RECHECK: Duration = Duration::from_millis(50);
 const SECOND: Duration = Duration::from_secs(1);
+/// How many changes of the chain task's stats a wait sees at most before it gives up: a task
+/// that keeps changing them without ever getting where the wait expects is stuck too.
+const PROGRESS_LIMIT: u32 = 100_000;
 
 pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
 pub(crate) const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
@@ -1107,6 +1110,16 @@ struct Run {
 #[derive(Debug)]
 struct Ended;
 
+/// How a wait on the chain task's stats ended (see [`Rig::until_stats`]).
+enum Waited {
+    /// What was awaited holds.
+    Done,
+    /// The chain task ended first.
+    Ended,
+    /// The chain task made no progress for [`PATIENCE`], or too much without getting there.
+    Stalled,
+}
+
 /// What a seam test sets in the chain task's deps beside its ledger.
 #[derive(Default)]
 pub(crate) struct Seam {
@@ -1508,18 +1521,44 @@ impl Rig {
     async fn tick_or_end(&mut self) -> Result<(), Ended> {
         self.clock.advance(SECOND);
         let now = self.clock.now();
-        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
-        let ticked = tokio::time::timeout(
-            PATIENCE,
-            stats.wait_for(|stats| stats.checked_at >= Some(now)),
-        )
-        .await;
-        assert!(ticked.is_ok(), "the chain task never checked at {now:?}");
-        // A closed watch: the chain task ended.
-        match ticked {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err(Ended),
+        let waited = self
+            .until_stats(|stats| stats.checked_at >= Some(now))
+            .await;
+        assert!(
+            !matches!(waited, Waited::Stalled),
+            "the chain task never checked at {now:?}: {:?}",
+            self.stats()
+        );
+        match waited {
+            Waited::Done => Ok(()),
+            Waited::Ended | Waited::Stalled => Err(Ended),
         }
+    }
+
+    /// Waits until the chain task's stats show `done`. Virtual time stands still meanwhile, so
+    /// only the task's own work is awaited, however slowly a loaded machine runs it: patience runs
+    /// out after [`PATIENCE`] in which its stats did not change at all, or after
+    /// [`PROGRESS_LIMIT`] changes, never on how long the work takes.
+    async fn until_stats(&self, done: impl Fn(&ChainStats) -> bool) -> Waited {
+        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+        let mut last = stats.borrow().clone();
+        for _ in 0..PROGRESS_LIMIT {
+            if done(&last) {
+                return Waited::Done;
+            }
+            let changed = tokio::time::timeout(
+                PATIENCE,
+                stats.wait_for(|stats| done(stats) || *stats != last),
+            )
+            .await;
+            match changed {
+                Ok(Ok(now)) => last = now.clone(),
+                // A closed watch: the chain task ended.
+                Ok(Err(_)) => return Waited::Ended,
+                Err(_) => return Waited::Stalled,
+            }
+        }
+        Waited::Stalled
     }
 
     pub(crate) fn stats(&self) -> ChainStats {
@@ -1551,17 +1590,14 @@ impl Rig {
     pub(crate) async fn settle(&mut self) {
         let now = self.clock.now();
         let sent = self.sent;
-        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
-        let settled = tokio::time::timeout(
-            PATIENCE,
-            stats.wait_for(|stats| {
+        let settled = self
+            .until_stats(|stats| {
                 stats.checked_at >= Some(now) && stats.logs_read >= sent && stats.jobs == 0
-            }),
-        )
-        .await;
-        // A closed watch means the task ended, such as after its engine stopped.
+            })
+            .await;
+        // An ended task means its engine stopped, which some tests wait for.
         assert!(
-            settled.is_ok(),
+            !matches!(settled, Waited::Stalled),
             "the chain task never settled at {now:?}, {sent} logs sent: {:?}",
             self.stats()
         );
@@ -1699,22 +1735,38 @@ impl Rig {
         self.send_block(logs, true).await.0
     }
 
+    /// As [`Rig::block`], sending live only the logs `live` picks: a provider's socket leaves the
+    /// others out.
+    pub(crate) async fn block_picked(
+        &mut self,
+        logs: Vec<Spec>,
+        live: impl Fn(&Spec) -> bool,
+    ) -> u64 {
+        let (n, read) = self.send_picked(logs, live).await;
+        assert!(read.is_ok(), "the chain task ended before it read head {n}");
+        n
+    }
+
     /// As [`Rig::block_with`]; also says `Err` when the chain task ended before it read the
     /// block's head.
     async fn send_block(&mut self, logs: Vec<Spec>, live: bool) -> (u64, Result<(), Ended>) {
+        self.send_picked(logs, |_| live).await
+    }
+
+    /// As [`Rig::send_block`], sending live only the logs `live` picks.
+    async fn send_picked(
+        &mut self,
+        logs: Vec<Spec>,
+        live: impl Fn(&Spec) -> bool,
+    ) -> (u64, Result<(), Ended>) {
         let (n, notes) = self.mine_notes(&logs);
         let read = if self.announce_head(n) > 0 {
             self.until_head_read(n).await
         } else {
             Ok(())
         };
-        if live {
-            for (spec, note) in notes {
-                let carries = |params: &Value| is_logs(params) && matches(&params[1], &spec);
-                let delivered =
-                    self.hot.notify(carries, note.clone()) + self.standby.notify(carries, note);
-                self.sent += u64::try_from(delivered).unwrap();
-            }
+        for (spec, note) in notes.into_iter().filter(|(spec, _)| live(spec)) {
+            self.sent += notify_log(&[&self.hot, &self.standby], &spec, &note);
         }
         self.second().await;
         self.second().await;
@@ -1774,11 +1826,7 @@ impl Rig {
         let (n, notes) = self.mine_notes(&logs);
         let head = self.model().block_json(n);
         for (spec, note) in notes {
-            self.sent += u64::try_from(
-                self.hot
-                    .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
-            )
-            .unwrap();
+            self.sent += notify_log(&[&self.hot], &spec, &note);
         }
         self.settle().await;
         self.hot.notify(is_heads, head);
@@ -1797,11 +1845,7 @@ impl Rig {
                 .collect()
         };
         for (spec, note) in notes {
-            self.sent += u64::try_from(
-                self.hot
-                    .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
-            )
-            .unwrap();
+            self.sent += notify_log(&[&self.hot], &spec, &note);
         }
         self.settle().await;
     }
@@ -1872,6 +1916,28 @@ impl Rig {
             .map(|gap| (gap.reason, gap.from.get(), gap.through.get()))
             .collect()
     }
+}
+
+/// Sends the log `note` of `spec` to every live subscription of `fakes` that carries it, and
+/// says how many of those the chain task reads for sure: one per distinct filter on each fake.
+/// While a resubscribe confirms its new generation, the old one is still live on the fake with
+/// the same filter, and the chain task, which lets the old one go as soon as the new one is
+/// confirmed, may never read the note sent to it; it reads the one sent to the new generation.
+/// Counting both would leave a settle waiting for a log nobody delivers.
+fn notify_log(fakes: &[&FakeRpc], spec: &Spec, note: &Value) -> u64 {
+    let carries = |params: &Value| is_logs(params) && matches(&params[1], spec);
+    let mut read = 0;
+    for fake in fakes {
+        let filters: BTreeSet<String> = fake
+            .subscriptions()
+            .iter()
+            .filter(|params| carries(params))
+            .map(Value::to_string)
+            .collect();
+        let delivered = fake.notify(carries, note.clone());
+        read += u64::try_from(delivered.min(filters.len())).unwrap();
+    }
+    read
 }
 
 /// How many subscribe and unsubscribe calls `fakes` took, and how many of their live
