@@ -2912,10 +2912,16 @@ where
             })
             .collect();
         let updates = LegAggregator::new().apply(&fills);
-        let ledger: Vec<DecodedLog> = late.iter().filter(|log| !confirms(log)).cloned().collect();
+        let unconfirming: Vec<DecodedLog>;
+        let ledger: &[DecodedLog] = if self.confirming.is_empty() {
+            &late
+        } else {
+            unconfirming = late.iter().filter(|log| !confirms(log)).cloned().collect();
+            &unconfirming
+        };
         let out = self.ledger.apply(LedgerLogs::Late {
             provider,
-            logs: &ledger,
+            logs: ledger,
         });
         self.spawn_ledger_requests(out.requests);
         let blocks = bounds(late.iter().map(|log| log.block));
@@ -2927,6 +2933,12 @@ where
     /// `seen_facts` holds, current or retracted, that are not pending here. Also the current
     /// legs from `seen_from` on that S1's cap passed (`Chain::cap_passed`), whose keys come back
     /// too: once alerted, each still needs confirming or retracting.
+    ///
+    /// Seen facts last two hours, the engine's lookup window: past it the pruner deletes them, so
+    /// a leg that alerted live and that finality reaches over two hours later lacks nothing here.
+    /// It stays pending, and one a reorg took is not retracted either. Sending it again then
+    /// would not alert the rules that alerted on it, but every rule without an alert on it would
+    /// take it as a new fact and could fire, over the cap.
     fn lacking(
         &self,
         (seen_from, from): (BlockNumber, BlockNumber),
