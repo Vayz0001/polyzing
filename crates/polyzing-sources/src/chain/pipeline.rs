@@ -284,11 +284,14 @@ pub(crate) struct ReceiptRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptReply {
     /// A provider final through the chain cursor has the transaction, in a block at or below the
-    /// cursor. Its fills that a running filter covers went on as late logs, even those handed on
-    /// late before, and its transfers that one covers reached the ledger once. When the engine
-    /// had recorded any of those legs already, so their identical replay leaves no trace in
-    /// `seen_facts`, this answer comes only once they were sent; otherwise it may come while they
-    /// still wait for their block's header, and the asker sees them land in `seen_facts`.
+    /// cursor. Its fills that a running filter covered when the receipt was read went on as late
+    /// logs, even those handed on late before, and its transfers that one covered reached the
+    /// ledger once. When the engine had recorded any of those legs already, so their identical
+    /// replay leaves no trace in `seen_facts`, this answer comes only once their batch went;
+    /// otherwise it may come while they still wait for their block's header, and the asker sees
+    /// them land in `seen_facts`. A replay held in doubt, or one that S1's cap judged again or a
+    /// coverage change filters out before its batch goes, is not sent, and this answer still
+    /// comes: an accepted residual, since `covered` says what was covered at the read.
     Found {
         /// Every leg its fills make, covered or not. Logs the receipt marks removed make none.
         legs: Vec<ReceiptLeg>,
@@ -310,7 +313,8 @@ pub(crate) struct ReceiptLeg {
     pub(crate) key: FactKey,
     /// The wallet's role.
     pub(crate) role: Role,
-    /// Whether a running filter covers it, so the chain task sent it.
+    /// Whether a running filter covered it when the receipt was read, so the chain task queued
+    /// it to go.
     pub(crate) covered: bool,
 }
 

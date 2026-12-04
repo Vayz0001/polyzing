@@ -54,7 +54,10 @@
 //!   read waits for that, also while the leg waits for its block's header, so a crash before it
 //!   went asks the receipt again. A log the receipt marks removed shows no role. A receipt that
 //!   fails, or whose answer the chain task drops unsent (it went idle or stopped), still retracts
-//!   with no replacement.
+//!   with no replacement. So does a found leg whose replay the chain task holds in doubt, or that
+//!   S1's cap judged again or a coverage change filters out before it goes: `covered` says what
+//!   a running filter covered when the receipt was read, and the answer comes all the same (an
+//!   accepted residual).
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
