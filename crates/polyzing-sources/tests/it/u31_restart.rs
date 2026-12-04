@@ -3080,3 +3080,33 @@ async fn s1_trades_the_pending_cap_dropped_before_a_feed_gap_are_capped_with_it(
     s1.assert_capped(&rig).await;
     assert_eq!(rig.model().refused_s1, 0, "S1 was asked below its cap");
 }
+
+/// S1 live all along while recorded revisions cannot be read: the pending cap drops a trade's
+/// batch, and a sweep hands the trade on late within the hour, where its batch waits again.
+/// Revisions are read again as the trade turns an hour old, before another sweep starts. S1's
+/// cap is judged again before it goes, so it does not go out over an hour late.
+#[tokio::test]
+async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_once_it_waited_past_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1, 1, 220_000).await;
+    s1.blocks(&mut rig, 1_800, 100_000, 0).await;
+    assert!(
+        rig.model()
+            .swept
+            .iter()
+            .any(|(from, _)| *from <= s1.taker[0].0),
+        "precondition: a sweep handed the trade on within the hour"
+    );
+    rig.faults().lookup = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}

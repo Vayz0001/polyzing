@@ -2377,13 +2377,15 @@ where
     }
 
     /// Caps S1 at the head again, as a sweep judging it would, before a batch that waited goes
-    /// while what S1 missed is not all judged: its late legs the cap passes are not sent
-    /// (`send_unsent`), so none goes out over an hour below the head. False when the gap could
-    /// not be recorded.
+    /// while what S1 missed is not all judged, S1 legs the pending cap dropped among it once they
+    /// are over an hour below the head (`judge_dropped`), though no sweep started since: its late
+    /// legs the cap passes are not sent (`send_unsent`), so none goes out over an hour below the
+    /// head. False when the gap could not be recorded.
     async fn recap_trades(&mut self) -> bool {
         let Some(head) = self.head else {
             return true;
         };
+        self.judge_dropped();
         let cursor = self.cursor.map(|cursor| cursor.number);
         let start = self.coverage.start(ChainFilter::Trades, cursor);
         match (self.trades_missed, start) {
@@ -2449,8 +2451,9 @@ where
     /// S1 legs the pending cap dropped (`trades_dropped`) count as missed live once the lowest is
     /// over an hour below the head, from there on even when S1 missed live only later: the sweep
     /// then judges S1's cap at the head it reads and fetches S1 from the start that sets, as for
-    /// any S1 missed live, rather than from below it, which a provider may refuse. Until then the
-    /// sweeps fetch them like any S1 within the hour.
+    /// any S1 missed live, rather than from below it, which a provider may refuse, and a late
+    /// batch that waited is capped again before it goes (`recap_trades`). Until then the sweeps
+    /// fetch them like any S1 within the hour.
     fn judge_dropped(&mut self) {
         let (Some(head), Some((lowest, _))) = (self.status_head(), self.trades_dropped) else {
             return;
