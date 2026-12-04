@@ -3608,6 +3608,49 @@ async fn a_trade_s1_s_socket_left_out_is_capped_at_the_finalized_block_a_sweep_r
     );
 }
 
+/// As above, but the sockets' heads stop within the sequencer's window of the trade, the standby
+/// down, while the chain goes on past the hour. Had the sweep that finds the trade read no head,
+/// it would hand the trade to the sequencer inside its window, to go out released rather than
+/// late. Sockets that stale had a feed gap, though, so the sweep reads the head S1's cap is
+/// judged at: the trade still obeys the hour the chain went on for, and lies in a cap gap.
+#[tokio::test]
+async fn a_trade_s1_s_socket_left_out_released_by_a_sweep_is_capped_at_its_finalized_block() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_sweeps = true;
+    let trade = Spec::fill(253_400, wallet(46), None, 7, 2_000_000);
+    let n = rig.block_with(vec![trade.clone()], false).await;
+    for _ in 0..300 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().down = Down::Standby;
+    for _ in 0..(1_800 - 300 + DEPTH + 2) {
+        rig.block_without_head(Vec::new()).await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until_quiet("finality reaches the trade", 600, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.health().head.map(|head| head.number),
+        Some(BlockNumber::new(n + 300)),
+        "precondition: no socket brought a head past the sequencer's window of the trade"
+    );
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
 /// Ticks a second at a time until the health the chain task publishes each second shows block
 /// `shown`, which only the standby's poll reads. The chain task never waits for the poll, whose
 /// request and answer go through the runtime's IO driver: a tick that keeps the runtime busy
