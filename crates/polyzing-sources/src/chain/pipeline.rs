@@ -664,6 +664,9 @@ struct Unsent {
     /// The answers to receipt requests that wait for it to be sent (see [`ReceiptReply::Found`]).
     /// Dropped with it unsent, they reach the asker as [`ReceiptReply::Failed`].
     acks: Vec<(oneshot::Sender<ReceiptReply>, ReceiptReply)>,
+    /// Late legs no running filter covers any more that go only as what the engine holds of
+    /// them, unchanged: set as the batch goes (see [`Chain::send_unsent`]).
+    unchanged_only: HashSet<FactKey>,
 }
 
 impl Unsent {
@@ -3677,6 +3680,7 @@ where
             blocks,
             waited: false,
             acks: Vec::new(),
+            unchanged_only: HashSet::new(),
         });
         true
     }
@@ -3727,15 +3731,25 @@ where
             if batch.made == Made::Swept {
                 // A late leg no running filter covers by the time it can go is not sent: S1's cap
                 // passed it while it waited, or its filter stopped. One the engine holds, which
-                // went out before, still goes: it alerts nothing, and confirms what went out.
+                // went out before, still goes unchanged, to confirm what went out; changed, it
+                // would be a new fact for every rule without an alert on it, over the cap.
                 let (coverage, recorded) = (&self.coverage, &self.recorded);
+                let mut unchanged_only = HashSet::new();
                 batch.updates.retain(|update| match update {
                     LegUpdate::Revised { leg, .. } => {
-                        coverage.covers_leg(leg.wallet, leg.role, leg.block)
-                            || recorded.contains_key(&leg.fact_key(ChainId::POLYGON))
+                        if coverage.covers_leg(leg.wallet, leg.role, leg.block) {
+                            return true;
+                        }
+                        let key = leg.fact_key(ChainId::POLYGON);
+                        let held = recorded.contains_key(&key);
+                        if held {
+                            unchanged_only.insert(key);
+                        }
+                        held
                     }
                     LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => true,
                 });
+                batch.unchanged_only = unchanged_only;
             }
             self.send_batch(batch).await?;
         }
@@ -3855,6 +3869,7 @@ where
             in_sweep,
             times,
             acks,
+            unchanged_only,
             ..
         } = batch;
         let now = self.clock.now();
@@ -3951,6 +3966,20 @@ where
                         delayed,
                         kind: EventKind::TradeLeg(leg),
                     };
+                    if unchanged_only.contains(&envelope.fact_key) {
+                        let unchanged =
+                            self.recorded
+                                .get(&envelope.fact_key)
+                                .is_some_and(|recorded| {
+                                    hash == Some(recorded.hash)
+                                        && content_hash(&envelope).as_ref()
+                                            == Some(&recorded.content)
+                                });
+                        if !unchanged {
+                            self.recorded.remove(&envelope.fact_key);
+                            continue;
+                        }
+                    }
                     let Some(envelope) = self.doubt(envelope, block, hash) else {
                         continue;
                     };

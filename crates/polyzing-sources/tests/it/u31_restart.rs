@@ -3184,7 +3184,7 @@ async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_at_the_newest_h
 #[tokio::test]
 async fn an_s1_trade_alerted_live_that_a_later_cap_passes_is_confirmed_final() {
     let mut rig = Rig::new(trades()).await;
-    let (trade, n) = live_trade_a_cap_passes(&mut rig, 250_000, false, false).await;
+    let (trade, n) = live_trade_a_cap_passes(&mut rig, 250_000, CapPassed::default()).await;
     assert_eq!(rig.alerts(&trade.leg()), 1);
     assert_eq!(rig.retractions(&trade.leg()), 0);
     assert!(
@@ -3198,12 +3198,43 @@ async fn an_s1_trade_alerted_live_that_a_later_cap_passes_is_confirmed_final() {
 #[tokio::test]
 async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_after_an_ask_for_its_logs_failed() {
     let mut rig = Rig::new(trades()).await;
-    let (trade, n) = live_trade_a_cap_passes(&mut rig, 252_500, false, true).await;
+    let (trade, n) = live_trade_a_cap_passes(
+        &mut rig,
+        252_500,
+        CapPassed {
+            ask_fails: true,
+            ..CapPassed::default()
+        },
+    )
+    .await;
     assert_eq!(rig.alerts(&trade.leg()), 1);
     assert_eq!(rig.retractions(&trade.leg()), 0);
     assert!(
         rig.book().finals.contains(&trade.leg()),
         "S1 at {n} alerted live stayed pending after one failed ask for its logs"
+    );
+}
+
+/// As above, but the trade's leg has a second fill in its block that no socket sent: the leg the
+/// confirmation finds is not the one alerted. Over an hour late, only what the engine holds goes
+/// out again, unchanged; a revision would be a new fact for every rule without an alert on it.
+#[tokio::test]
+async fn an_s1_leg_alerted_live_a_cap_passed_goes_out_revised_never() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(
+        &mut rig,
+        253_500,
+        CapPassed {
+            second_fill: true,
+            ..CapPassed::default()
+        },
+    )
+    .await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(
+        rig.book().revisions.get(&trade.leg()),
+        Some(&0),
+        "S1 at {n} alerted live went out revised after a cap passed it"
     );
 }
 
@@ -3213,7 +3244,15 @@ async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_after_an_ask_for_its
 #[tokio::test]
 async fn an_s1_trade_alerted_live_that_a_reorg_took_and_a_later_cap_passes_is_retracted() {
     let mut rig = Rig::new(trades()).await;
-    let (trade, n) = live_trade_a_cap_passes(&mut rig, 251_000, true, false).await;
+    let (trade, n) = live_trade_a_cap_passes(
+        &mut rig,
+        251_000,
+        CapPassed {
+            reorged: true,
+            ..CapPassed::default()
+        },
+    )
+    .await;
     assert_eq!(rig.alerts(&trade.leg()), 1);
     assert_eq!(
         rig.retractions(&trade.leg()),
@@ -3223,16 +3262,21 @@ async fn an_s1_trade_alerted_live_that_a_reorg_took_and_a_later_cap_passes_is_re
     assert!(!rig.book().finals.contains(&trade.leg()));
 }
 
-/// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending (and
-/// reorged out of its block, nobody saying so, when `reorged`); the sweeps failing for 70
-/// minutes more, then recovering until finality catches up; the first ask for the block's logs
-/// by hash fails when `ask_fails`. Says the trade and its block, which the cap's gap holds.
-async fn live_trade_a_cap_passes(
-    rig: &mut Rig,
-    tx: u64,
+/// What befalls the trade [`live_trade_a_cap_passes`] sends live.
+#[derive(Clone, Copy, Default)]
+struct CapPassed {
+    /// A reorg nobody announced takes it out of its block soon after it went out.
     reorged: bool,
+    /// The first ask for its block's logs by hash fails.
     ask_fails: bool,
-) -> (Spec, u64) {
+    /// A second fill of its leg, in the same block, goes out on no socket.
+    second_fill: bool,
+}
+
+/// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending, as
+/// `how` says; the sweeps failing for 70 minutes more, then recovering until finality catches
+/// up. Says the trade and its block, which the cap's gap holds.
+async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, how: CapPassed) -> (Spec, u64) {
     rig.start_live().await;
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
@@ -3251,7 +3295,13 @@ async fn live_trade_a_cap_passes(
     let mut trade = None;
     for offset in 0..20 {
         let fill = Spec::fill(tx + offset, wallet(46), None, 7, 2_000_000);
-        let n = rig.block(vec![fill.clone()]).await;
+        let n = if how.second_fill {
+            let second = Spec::fill(tx + offset, wallet(46), None, 7, 1_000_000);
+            rig.block_picked(vec![fill.clone(), second], |spec| spec.data == fill.data)
+                .await
+        } else {
+            rig.block(vec![fill.clone()]).await
+        };
         if rig.alerts(&fill.leg()) == 1 {
             trade = Some((fill, n));
             break;
@@ -3262,13 +3312,13 @@ async fn live_trade_a_cap_passes(
         !rig.book().finals.contains(&trade.leg()),
         "precondition: alerted pending"
     );
-    if reorged {
+    if how.reorged {
         rig.model().reorg(n, &[trade.tx]);
     }
     for _ in 0..2_100 {
         rig.block(Vec::new()).await;
     }
-    if ask_fails {
+    if how.ask_fails {
         let hash = rig.model().hash_of(n);
         rig.model().fail_logs_at_once.insert(hash);
     }
