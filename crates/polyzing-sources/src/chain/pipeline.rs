@@ -2443,10 +2443,24 @@ where
         true
     }
 
+    /// S1 legs the pending cap dropped (`trades_dropped`) count as missed live once the lowest is
+    /// over an hour below the head: the sweep then judges S1's cap at the head it reads and fetches
+    /// S1 from the start that sets, as for any S1 missed live, rather than from below it, which a
+    /// provider may refuse. Until then the sweeps fetch them like any S1 within the hour.
+    fn judge_dropped(&mut self) {
+        let (Some(head), Some((lowest, _))) = (self.status_head(), self.trades_dropped) else {
+            return;
+        };
+        if self.trades_missed.is_none() && capped_start(lowest, head).1.is_some() {
+            self.note_trades_missed(Some(lowest));
+        }
+    }
+
     fn start_sweep(&mut self, now: UtcMillis) {
         if self.status_head().is_none() {
             return;
         }
+        self.judge_dropped();
         let cursor = self.cursor.map(|cursor| cursor.number);
         let mut filters = Vec::new();
         for (carried, filter, built) in [
@@ -4277,6 +4291,13 @@ where
             }
             kept
         });
+        if let Some((lowest, _)) = dropped
+            && dropped != self.trades_dropped
+        {
+            // What S1 missed from there was not delivered after all.
+            self.trades_judged = previous(lowest)
+                .and_then(|before| self.trades_judged.map(|judged| judged.min(before)));
+        }
         self.trades_dropped = dropped;
         self.positions_pending
             .retain(|_, pending| pending.made != Made::Released || pending.block >= floor);

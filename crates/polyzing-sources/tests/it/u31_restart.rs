@@ -2901,3 +2901,32 @@ async fn late_s1_trades_queued_behind_a_batch_waiting_for_its_header_are_capped_
     s1.assert_capped(&rig).await;
     assert_eq!(rig.alerts(&fill.leg()), 1);
 }
+
+/// S1 live while recorded revisions cannot be read and the sweeps fail for 80 minutes, its trades
+/// stopping 25 minutes before both recover: the pending cap dropped their batches, and nothing is
+/// queued. Then both providers refuse S1 `eth_getLogs` from more than an hour below the head. S1
+/// is never asked below the start its cap sets, so finality catches up.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_dropped_are_never_asked_below_their_cap() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1_600, 100, 170_000).await;
+    s1.blocks(&mut rig, 800, 100_000, 0).await;
+    let last = rig.model().head;
+    rig.faults().lookup = false;
+    {
+        let mut model = rig.model();
+        model.refuse_s1_below = Some(last - 1_850);
+        model.fail_sweeps = false;
+    }
+    s1.until(&mut rig, "finality catches up", 120, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
