@@ -272,6 +272,8 @@ pub(crate) struct Model {
     pub(crate) hide_headers: HashSet<u64>,
     /// The standby fails `eth_getLogs` by block hash while set.
     pub(crate) standby_fails_logs_at: bool,
+    /// The hot provider fails `eth_getLogs` by block hash while set.
+    pub(crate) hot_fails_logs_at: bool,
     /// Block hashes whose next `eth_getLogs` by hash fails, on whichever provider asks; each
     /// fails once, then is taken off.
     pub(crate) fail_logs_at_once: HashSet<String>,
@@ -492,7 +494,12 @@ impl Model {
                 message: "logs unavailable".to_owned(),
             };
         }
-        if !hot && self.standby_fails_logs_at && filter.get("blockHash").is_some() {
+        let fails_logs_at = if hot {
+            self.hot_fails_logs_at
+        } else {
+            self.standby_fails_logs_at
+        };
+        if fails_logs_at && filter.get("blockHash").is_some() {
             return RpcReply::Error {
                 code: -32_000,
                 message: "logs by hash unavailable".to_owned(),

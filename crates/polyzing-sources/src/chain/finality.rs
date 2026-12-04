@@ -640,7 +640,7 @@ pub struct Checked {
 
 /// The second phase: canonical headers from the first provider that is final through every one
 /// of them and serves them all, then each retry whose hash is canonical on the providers other
-/// than `swept_by`. A header is the only evidence a retraction rests on, so it never comes from
+/// than `swept_by`, then on `swept_by`. A header is the only evidence a retraction rests on, so it never comes from
 /// a provider that does not count its block as final: one on another fork shows another hash. A
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
 /// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
@@ -684,23 +684,18 @@ pub async fn check(
         Ok(headers)
     })
     .await?;
-    let others: Vec<Arc<Provider>> = providers
-        .iter()
-        .filter(|provider| provider.config().name() != swept_by)
-        .cloned()
-        .collect();
-    let retry_on = if others.is_empty() {
-        providers
-    } else {
-        &others
-    };
+    // The providers other than `swept_by` first, as its sweep left the logs out; it still comes
+    // last, since an ask by hash is not the range it swept, and a leg S1's cap passed holds
+    // finality until one answers.
+    let mut retry_on = providers.to_vec();
+    retry_on.sort_by_key(|provider| provider.config().name() == swept_by);
     let mut refetched = Vec::new();
     for (block, hash, subscription, filter) in &checks.retries {
         let canonical = headers.get(block).map(|header: &ChainBlock| header.hash);
         if canonical != Some(*hash) {
             continue;
         }
-        match on_first(retry_on, |provider| async move {
+        match on_first(&retry_on, |provider| async move {
             Ok(provider.get_logs_at(filter, *hash).await?)
         })
         .await

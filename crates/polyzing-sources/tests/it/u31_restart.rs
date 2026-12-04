@@ -3238,6 +3238,29 @@ async fn an_s1_trade_alerted_live_before_any_step_is_confirmed_after_an_ask_for_
     );
 }
 
+/// As above, but the other provider fails every ask for the trade's block's logs by hash. The
+/// provider whose sweep left the trade out is asked by hash too, so the leg is still confirmed
+/// final rather than held until its seen fact is pruned.
+#[tokio::test]
+async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_by_the_sweeping_provider() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(
+        &mut rig,
+        252_900,
+        CapPassed {
+            hot_never_answers: true,
+            ..CapPassed::default()
+        },
+    )
+    .await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(rig.retractions(&trade.leg()), 0);
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "S1 at {n} alerted live stayed pending while the other provider failed every ask"
+    );
+}
+
 /// As above, but the trade's leg has a second fill in its block that no socket sent: the leg the
 /// confirmation finds is not the one alerted. Over an hour late, only what the engine holds goes
 /// out again, unchanged; a revision would be a new fact for every rule without an alert on it.
@@ -3296,6 +3319,9 @@ struct CapPassed {
     second_fill: bool,
     /// The sweeps fail from the start: no finality step went out before the cap passes it.
     before_first_step: bool,
+    /// The hot provider, the one asked to confirm it while the standby sweeps, fails every ask
+    /// for logs by block hash.
+    hot_never_answers: bool,
 }
 
 /// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending, as
@@ -3354,6 +3380,9 @@ async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, how: CapPassed) -> (Spe
     if how.ask_fails {
         let hash = rig.model().hash_of(n);
         rig.model().fail_logs_at_once.insert(hash);
+    }
+    if how.hot_never_answers {
+        rig.model().hot_fails_logs_at = true;
     }
     rig.model().fail_sweeps = false;
     let last = rig.model().head;
