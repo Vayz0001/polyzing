@@ -73,6 +73,13 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 /// which may have lost it.
 const RECHECK: Duration = Duration::from_millis(50);
 const SECOND: Duration = Duration::from_secs(1);
+/// How many changes of the chain task's stats a wait sees at most before it gives up: a task
+/// that keeps changing them without ever getting where the wait expects is stuck too.
+const PROGRESS_LIMIT: u32 = 100_000;
+/// How many [`RECHECK`]s in which the chain task's stats changed a wait for a head read sees at
+/// most before it gives up: about five minutes of a task that keeps changing them, never reading
+/// the head. Each recheck counts one change at most, so [`PROGRESS_LIMIT`] would allow hours.
+const HEAD_READ_RECHECKS: u32 = 6_000;
 
 pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
 pub(crate) const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
@@ -267,8 +274,18 @@ pub(crate) struct Model {
     pub(crate) standby_hides_headers: bool,
     /// Blocks whose header both providers fail to serve, by number or by hash, while listed.
     pub(crate) hide_headers: HashSet<u64>,
+    /// Blocks whose header asked for by number fails on whichever provider asks, as many times
+    /// as given, then is served again.
+    pub(crate) hide_header_asks: BTreeMap<u64, u32>,
     /// The standby fails `eth_getLogs` by block hash while set.
     pub(crate) standby_fails_logs_at: bool,
+    /// The hot provider fails `eth_getLogs` by block hash while set.
+    pub(crate) hot_fails_logs_at: bool,
+    /// The hot provider answers `eth_getLogs` by block hash with no logs while set.
+    pub(crate) hot_empty_logs_at: bool,
+    /// Block hashes whose next `eth_getLogs` by hash fails, on whichever provider asks; each
+    /// fails once, then is taken off.
+    pub(crate) fail_logs_at_once: HashSet<String>,
     /// Blocks of the forks with these salts are this many seconds later than the others.
     pub(crate) late_forks: BTreeMap<u64, u64>,
     /// Logs, by block and index in it, the hot provider leaves out of `eth_getLogs`.
@@ -486,7 +503,23 @@ impl Model {
                 message: "logs unavailable".to_owned(),
             };
         }
-        if !hot && self.standby_fails_logs_at && filter.get("blockHash").is_some() {
+        let fails_logs_at = if hot {
+            self.hot_fails_logs_at
+        } else {
+            self.standby_fails_logs_at
+        };
+        if fails_logs_at && filter.get("blockHash").is_some() {
+            return RpcReply::Error {
+                code: -32_000,
+                message: "logs by hash unavailable".to_owned(),
+            };
+        }
+        if hot && self.hot_empty_logs_at && filter.get("blockHash").is_some() {
+            return RpcReply::Result(json!([]));
+        }
+        if let Some(hash) = filter.get("blockHash").and_then(Value::as_str)
+            && self.fail_logs_at_once.remove(hash)
+        {
             return RpcReply::Error {
                 code: -32_000,
                 message: "logs by hash unavailable".to_owned(),
@@ -1107,6 +1140,16 @@ struct Run {
 #[derive(Debug)]
 struct Ended;
 
+/// How a wait on the chain task's stats ended (see [`Rig::until_stats`]).
+enum Waited {
+    /// What was awaited holds.
+    Done,
+    /// The chain task ended first.
+    Ended,
+    /// The chain task made no progress for [`PATIENCE`], or too much without getting there.
+    Stalled,
+}
+
 /// What a seam test sets in the chain task's deps beside its ledger.
 #[derive(Default)]
 pub(crate) struct Seam {
@@ -1164,7 +1207,7 @@ impl Rig {
         for (fake, on_hot) in [(&hot, true), (&standby, false)] {
             let blocks = Arc::clone(&model);
             fake.on("eth_getBlockByNumber", move |params| {
-                let model = lock(&blocks);
+                let mut model = lock(&blocks);
                 if model.down_on(on_hot) {
                     return RpcReply::Error {
                         code: -32_000,
@@ -1192,6 +1235,16 @@ impl Rig {
                     return RpcReply::Result(block);
                 }
                 if numbered && model.hide_headers.contains(&n) {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
+                    };
+                }
+                if numbered && let Some(asks) = model.hide_header_asks.get_mut(&n) {
+                    *asks -= 1;
+                    if *asks == 0 {
+                        model.hide_header_asks.remove(&n);
+                    }
                     return RpcReply::Error {
                         code: -32_000,
                         message: "header unavailable".to_owned(),
@@ -1508,18 +1561,44 @@ impl Rig {
     async fn tick_or_end(&mut self) -> Result<(), Ended> {
         self.clock.advance(SECOND);
         let now = self.clock.now();
-        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
-        let ticked = tokio::time::timeout(
-            PATIENCE,
-            stats.wait_for(|stats| stats.checked_at >= Some(now)),
-        )
-        .await;
-        assert!(ticked.is_ok(), "the chain task never checked at {now:?}");
-        // A closed watch: the chain task ended.
-        match ticked {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err(Ended),
+        let waited = self
+            .until_stats(|stats| stats.checked_at >= Some(now))
+            .await;
+        assert!(
+            !matches!(waited, Waited::Stalled),
+            "the chain task never checked at {now:?}: {:?}",
+            self.stats()
+        );
+        match waited {
+            Waited::Done => Ok(()),
+            Waited::Ended | Waited::Stalled => Err(Ended),
         }
+    }
+
+    /// Waits until the chain task's stats show `done`. Virtual time stands still meanwhile, so
+    /// only the task's own work is awaited, however slowly a loaded machine runs it: patience runs
+    /// out after [`PATIENCE`] in which its stats did not change at all, or after
+    /// [`PROGRESS_LIMIT`] changes, never on how long the work takes.
+    async fn until_stats(&self, done: impl Fn(&ChainStats) -> bool) -> Waited {
+        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
+        let mut last = stats.borrow().clone();
+        for _ in 0..PROGRESS_LIMIT {
+            if done(&last) {
+                return Waited::Done;
+            }
+            let changed = tokio::time::timeout(
+                PATIENCE,
+                stats.wait_for(|stats| done(stats) || *stats != last),
+            )
+            .await;
+            match changed {
+                Ok(Ok(now)) => last = now.clone(),
+                // A closed watch: the chain task ended.
+                Ok(Err(_)) => return Waited::Ended,
+                Err(_) => return Waited::Stalled,
+            }
+        }
+        Waited::Stalled
     }
 
     pub(crate) fn stats(&self) -> ChainStats {
@@ -1551,17 +1630,14 @@ impl Rig {
     pub(crate) async fn settle(&mut self) {
         let now = self.clock.now();
         let sent = self.sent;
-        let mut stats = self.run.as_ref().unwrap().task.stats.clone();
-        let settled = tokio::time::timeout(
-            PATIENCE,
-            stats.wait_for(|stats| {
+        let settled = self
+            .until_stats(|stats| {
                 stats.checked_at >= Some(now) && stats.logs_read >= sent && stats.jobs == 0
-            }),
-        )
-        .await;
-        // A closed watch means the task ended, such as after its engine stopped.
+            })
+            .await;
+        // An ended task means its engine stopped, which some tests wait for.
         assert!(
-            settled.is_ok(),
+            !matches!(settled, Waited::Stalled),
             "the chain task never settled at {now:?}, {sent} logs sent: {:?}",
             self.stats()
         );
@@ -1586,26 +1662,41 @@ impl Rig {
     /// socket the chain task is closing is lost, so one not read soon goes again, and again
     /// whenever the fakes' subscriptions changed since. While no fake carries the heads, as after
     /// a socket closed, seconds pass until one does, for at most a minute. A head read twice
-    /// changes nothing. Says `Err` when the chain task ended first.
+    /// changes nothing. Patience runs out after [`PATIENCE`] in which the chain task's stats did
+    /// not change, or after [`HEAD_READ_RECHECKS`] in which they did. Says `Err` when the chain
+    /// task ended first.
     async fn until_head_read(&mut self, n: u64) -> Result<(), Ended> {
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut sent = None;
         let mut seconds = 0;
         let mut waited = Duration::ZERO;
+        let mut changes = 0_u32;
+        let mut last = stats.borrow().clone();
         loop {
             let read = tokio::time::timeout(
                 RECHECK,
                 stats.wait_for(|stats| stats.head >= Some(BlockNumber::new(n))),
             )
-            .await;
+            .await
+            .map(|read| read.is_ok());
             match read {
-                Ok(Ok(_)) => return Ok(()),
+                Ok(true) => return Ok(()),
                 // A closed watch: the chain task ended.
-                Ok(Err(_)) => return Err(Ended),
+                Ok(false) => return Err(Ended),
                 Err(_) => {}
             }
-            waited += RECHECK;
-            assert!(waited < PATIENCE, "the chain task never read head {n}");
+            let now_stats = stats.borrow().clone();
+            if now_stats == last {
+                waited += RECHECK;
+            } else {
+                last = now_stats;
+                waited = Duration::ZERO;
+                changes += 1;
+            }
+            assert!(
+                waited < PATIENCE && changes < HEAD_READ_RECHECKS,
+                "the chain task never read head {n}: {last:?}"
+            );
             let now = churn(&[&self.hot, &self.standby], &is_heads);
             if sent == Some(now) {
                 continue;
@@ -1699,22 +1790,38 @@ impl Rig {
         self.send_block(logs, true).await.0
     }
 
+    /// As [`Rig::block`], sending live only the logs `live` picks: a provider's socket leaves the
+    /// others out.
+    pub(crate) async fn block_picked(
+        &mut self,
+        logs: Vec<Spec>,
+        live: impl Fn(&Spec) -> bool,
+    ) -> u64 {
+        let (n, read) = self.send_picked(logs, live).await;
+        assert!(read.is_ok(), "the chain task ended before it read head {n}");
+        n
+    }
+
     /// As [`Rig::block_with`]; also says `Err` when the chain task ended before it read the
     /// block's head.
     async fn send_block(&mut self, logs: Vec<Spec>, live: bool) -> (u64, Result<(), Ended>) {
+        self.send_picked(logs, |_| live).await
+    }
+
+    /// As [`Rig::send_block`], sending live only the logs `live` picks.
+    async fn send_picked(
+        &mut self,
+        logs: Vec<Spec>,
+        live: impl Fn(&Spec) -> bool,
+    ) -> (u64, Result<(), Ended>) {
         let (n, notes) = self.mine_notes(&logs);
         let read = if self.announce_head(n) > 0 {
             self.until_head_read(n).await
         } else {
             Ok(())
         };
-        if live {
-            for (spec, note) in notes {
-                let carries = |params: &Value| is_logs(params) && matches(&params[1], &spec);
-                let delivered =
-                    self.hot.notify(carries, note.clone()) + self.standby.notify(carries, note);
-                self.sent += u64::try_from(delivered).unwrap();
-            }
+        for (spec, note) in notes.into_iter().filter(|(spec, _)| live(spec)) {
+            self.sent += notify_log(&[&self.hot, &self.standby], &spec, &note).await;
         }
         self.second().await;
         self.second().await;
@@ -1753,6 +1860,22 @@ impl Rig {
         n
     }
 
+    /// Mines a block with no logs but announces the head of the older block `shown`, as a socket
+    /// that lags the chain while it still sends heads, waits until the chain task read it, and
+    /// lets two seconds pass.
+    pub(crate) async fn block_showing(&mut self, shown: u64) -> u64 {
+        let (n, _) = self.mine_notes(&[]);
+        assert!(self.announce_head(shown) > 0, "no fake carries the heads");
+        let read = self.until_head_read(shown).await;
+        assert!(
+            read.is_ok(),
+            "the chain task ended before it read head {shown}"
+        );
+        self.second().await;
+        self.second().await;
+        n
+    }
+
     /// Mines an empty block and announces its head to whichever fake carries the heads, then
     /// lets two seconds pass without waiting for jobs, which may be held up on purpose.
     pub(crate) async fn block_quietly(&mut self) -> u64 {
@@ -1774,11 +1897,7 @@ impl Rig {
         let (n, notes) = self.mine_notes(&logs);
         let head = self.model().block_json(n);
         for (spec, note) in notes {
-            self.sent += u64::try_from(
-                self.hot
-                    .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
-            )
-            .unwrap();
+            self.sent += notify_log(&[&self.hot], &spec, &note).await;
         }
         self.settle().await;
         self.hot.notify(is_heads, head);
@@ -1789,19 +1908,20 @@ impl Rig {
 
     /// Sends the logs of block `n` at its hash `hash` again, marked removed.
     pub(crate) async fn removed(&mut self, n: u64, hash: &str, logs: &[Spec]) {
+        let indexed: Vec<(usize, Spec)> = logs.iter().cloned().enumerate().collect();
+        self.removed_at(n, hash, &indexed).await;
+    }
+
+    /// As [`Rig::removed`], for logs at these indexes in the block.
+    pub(crate) async fn removed_at(&mut self, n: u64, hash: &str, logs: &[(usize, Spec)]) {
         let notes: Vec<(Spec, Value)> = {
             let model = self.model();
             logs.iter()
-                .enumerate()
-                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, true, hash)))
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, *index, spec, true, hash)))
                 .collect()
         };
         for (spec, note) in notes {
-            self.sent += u64::try_from(
-                self.hot
-                    .notify(|params| is_logs(params) && matches(&params[1], &spec), note),
-            )
-            .unwrap();
+            self.sent += notify_log(&[&self.hot], &spec, &note).await;
         }
         self.settle().await;
     }
@@ -1872,6 +1992,44 @@ impl Rig {
             .map(|gap| (gap.reason, gap.from.get(), gap.through.get()))
             .collect()
     }
+}
+
+/// Sends the log `note` of `spec` to every live subscription of `fakes` that carries it, and
+/// says how many of those the chain task reads: one per distinct filter on each fake. While a
+/// resubscribe confirms its new generation, the old one is still live on the fake with the same
+/// filter, and the chain task, which lets the old one go as soon as the new one is confirmed,
+/// may read the note sent to it or never. So the note waits for the old one to go first, as
+/// [`Rig::notify_until`] does: then each read is the read of a copy counted, and no surplus read
+/// of one note stands in for a later one a settle waits for. One that starts to overlap as the
+/// note goes still counts once per filter.
+async fn notify_log(fakes: &[&FakeRpc], spec: &Spec, note: &Value) -> u64 {
+    let carries = |params: &Value| is_logs(params) && matches(&params[1], spec);
+    let filters = |fake: &FakeRpc| -> (usize, BTreeSet<String>) {
+        let carrying: Vec<String> = fake
+            .subscriptions()
+            .iter()
+            .filter(|params| carries(params))
+            .map(Value::to_string)
+            .collect();
+        (carrying.len(), carrying.into_iter().collect())
+    };
+    eventually(
+        "no two generations of a subscription carry a log at once",
+        || {
+            fakes.iter().all(|fake| {
+                let (carrying, distinct) = filters(fake);
+                carrying == distinct.len()
+            })
+        },
+    )
+    .await;
+    let mut read = 0;
+    for fake in fakes {
+        let (_, distinct) = filters(fake);
+        let delivered = fake.notify(carries, note.clone());
+        read += u64::try_from(delivered.min(distinct.len())).unwrap();
+    }
+    read
 }
 
 /// How many subscribe and unsubscribe calls `fakes` took, and how many of their live
@@ -3228,6 +3386,160 @@ async fn a_failed_read_of_recorded_revisions_holds_the_facts_and_never_ends_the_
         .await;
     assert_eq!(rig.alerts(&fill.leg()), 1);
     assert!(rig.book().finals.contains(&fill.leg()));
+}
+
+/// U31k: S1 runs for one rule and a followed wallet for another. The wallet's maker leg, released
+/// live while it was followed, waits on a failed read of recorded revisions; meanwhile the wallet
+/// is unfollowed while S1 runs on. The leg still goes: a rule without a wallet selector may match
+/// it, and no filter would bring it again.
+#[tokio::test]
+async fn a_released_maker_leg_goes_out_after_its_wallet_is_unfollowed_while_it_waited() {
+    let followed = wallet(97);
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(97, followed, Some(wallet(96)), 7, 2_000_000);
+    rig.block(vec![fill.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&fill.leg()), 0, "precondition: the leg waits");
+    assert!(
+        rig.stats().store_errors > 0,
+        "precondition: the read failed"
+    );
+    assert!(
+        rig.stats().unsent_facts > 0,
+        "precondition: the leg waits; {:?}",
+        rig.stats()
+    );
+    rig.set_interest(trades());
+    for _ in 0..3 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        [&rig.hot, &rig.standby].iter().all(|fake| !fake
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && !is_trades(params))),
+        "precondition: the wallet is followed no more, S1 runs on"
+    );
+    assert!(
+        [&rig.hot, &rig.standby]
+            .iter()
+            .any(|fake| fake.subscriptions().iter().any(is_trades)),
+        "precondition: S1 runs on"
+    );
+    rig.faults().lookup = false;
+    rig.until("the leg goes out", 20, |rig| rig.alerts(&fill.leg()) > 0)
+        .await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}
+
+/// U31k: as above, but the leg is the followed wallet's taker leg, held past the hour S1's cap
+/// allows. Received under the wallet's coverage, it was never S1's alone: the unfollow does not
+/// make it S1's to cap after the fact.
+#[tokio::test]
+async fn a_released_taker_leg_of_a_wallet_unfollowed_while_it_waited_past_the_hour_goes_out() {
+    let (rig, fill, n) = taker_leg_held_past_the_hour(true).await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        1,
+        "the followed wallet's taker leg at {n} was capped once unfollowed"
+    );
+}
+
+/// U31k: as above, but no wallet was followed: S1 alone brought the taker leg, so it obeys S1's
+/// hour, and lies in a cap gap.
+#[tokio::test]
+async fn a_released_s1_taker_leg_held_past_the_hour_is_capped() {
+    let (rig, fill, n) = taker_leg_held_past_the_hour(false).await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
+/// S1 runs, and the taker's wallet is followed too when `followed`. The taker leg, released live,
+/// waits on failed reads of recorded revisions while the wallet is unfollowed and the chain goes
+/// on past the hour, the standby down and the hot socket's heads lagging within the pending cap
+/// of the leg, so its batch is not dropped; then the reads succeed, and finality passes the leg.
+/// Returns the rig, the fill and its block.
+async fn taker_leg_held_past_the_hour(followed: bool) -> (Rig, Spec, u64) {
+    let taker = wallet(95);
+    let wallets: &[Wallet] = if followed { &[taker] } else { &[] };
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        wallets,
+    ))
+    .await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(95, taker, None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&fill.leg()), 0, "precondition: the leg waits");
+    assert!(
+        rig.stats().store_errors > 0,
+        "precondition: the read failed"
+    );
+    rig.set_interest(trades());
+    rig.model().down = Down::Standby;
+    let mut shown = rig.model().head;
+    for block in 1..=(1_800 + DEPTH + 2) {
+        if block % 6 == 0 {
+            shown += 1;
+            rig.block_showing(shown).await;
+        } else {
+            rig.block_without_head(Vec::new()).await;
+        }
+    }
+    assert!(
+        rig.health()
+            .head
+            .is_some_and(|head| head.number.get() < n + 400),
+        "precondition: the socket's head stayed within the pending cap of the leg"
+    );
+    assert_eq!(
+        rig.stats().unsent_facts,
+        1,
+        "precondition: the leg still waits"
+    );
+    assert!(
+        [&rig.hot, &rig.standby].iter().all(|fake| !fake
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && !is_trades(params))),
+        "precondition: no wallet is followed"
+    );
+    rig.faults().lookup = false;
+    rig.until_quiet("finality passes the leg", 600, |rig| rig.cursor() >= n)
+        .await;
+    (rig, fill, n)
 }
 
 /// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
