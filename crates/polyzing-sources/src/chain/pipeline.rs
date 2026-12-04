@@ -1002,8 +1002,9 @@ struct Chain<S> {
     trades_judged: Option<BlockNumber>,
     /// The lowest and the highest block of S1 legs released live that the pending cap dropped
     /// unsent, until finality passes the highest: S1 missed them after all. The sweeps hand them
-    /// on late, and S1's cap is judged again at the head before each late batch goes meanwhile,
-    /// so none goes out over an hour below the head.
+    /// on late; once the lowest is over an hour below the head, a sweep judges S1's cap for them
+    /// as for any S1 missed live (`Chain::judge_dropped`), so none goes out over an hour below the
+    /// head and none is fetched below the cap.
     trades_dropped: Option<(BlockNumber, BlockNumber)>,
     counters: Counters,
     logs_read: u64,
@@ -2372,19 +2373,17 @@ where
     }
 
     /// Caps S1 at the head again, as a sweep judging it would, before a batch that waited goes
-    /// while what S1 missed is not all judged, or before a late batch goes while S1 legs the
-    /// pending cap dropped are not all handed on again (`trades_dropped`): its late legs the cap
-    /// passes are not sent (`send_unsent`), so none goes out over an hour below the head. False
-    /// when the gap could not be recorded.
+    /// while what S1 missed is not all judged: its late legs the cap passes are not sent
+    /// (`send_unsent`), so none goes out over an hour below the head. False when the gap could
+    /// not be recorded.
     async fn recap_trades(&mut self) -> bool {
         let Some(head) = self.head else {
             return true;
         };
         let cursor = self.cursor.map(|cursor| cursor.number);
         let start = self.coverage.start(ChainFilter::Trades, cursor);
-        let missed = self.trades_missed.is_some() || self.trades_dropped.is_some();
-        match (missed, start) {
-            (true, Some(start)) => match capped_start(start, head.number) {
+        match (self.trades_missed, start) {
+            (Some(_), Some(start)) => match capped_start(start, head.number) {
                 (capped, Some(left_out)) => self.cap_trades(capped, left_out).await,
                 (_, None) => true,
             },
@@ -3609,8 +3608,7 @@ where
                 self.late_waited();
                 return Ok(());
             }
-            let late = batch.made == Made::Swept && self.trades_dropped.is_some();
-            if (batch.waited || late) && !self.recap_trades().await {
+            if batch.waited && !self.recap_trades().await {
                 self.unsent.push_front(batch);
                 return Ok(());
             }
@@ -4250,9 +4248,9 @@ where
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
     /// `Unknown(finality_stalled)`. Facts not sent that released logs made go with it: those logs
     /// were pending too, so their wallets are among these, and the sweep hands their blocks again
-    /// as late logs. An S1 leg among them was never sent, so its late batch is capped like what
-    /// S1 missed live (`trades_dropped`). Fill rows owed stay (`fills_owed`). A leg in doubt that
-    /// long is given up (see [`Doubt`]).
+    /// as late logs. An S1 leg among them was never sent, so it is capped like what S1 missed
+    /// live (`trades_dropped`). Fill rows owed stay (`fills_owed`). A leg in doubt that long is
+    /// given up (see [`Doubt`]).
     fn cap_pending(&mut self) {
         let Some(head) = self.head else {
             return;
