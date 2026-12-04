@@ -1008,6 +1008,10 @@ struct Chain<S> {
     /// two subscriptions matched, or a range swept again, is handed on once. A receipt the
     /// reconciler asked for hands its fills on again all the same (see [`Chain::receipt_read`]).
     late_handed: HashMap<LogKey, BlockNumber>,
+    /// Logs no socket brought, by key with their block, that a checked header included again
+    /// by taking one as live (see [`Chain::reinclude`]): each still goes as delayed once the
+    /// sequencer releases it.
+    found_unseen: HashMap<LogKey, BlockNumber>,
     silence: SilenceWatch,
     unseen: UnseenWatch,
     stalled: BTreeSet<Wallet>,
@@ -1108,6 +1112,7 @@ where
             confirming: HashSet::new(),
             owed_from: None,
             late_handed: HashMap::new(),
+            found_unseen: HashMap::new(),
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
             stalled: BTreeSet::new(),
@@ -1374,6 +1379,7 @@ where
         self.final_through = None;
         self.checked_blocks.clear();
         self.late_handed.clear();
+        self.found_unseen.clear();
         self.trades_dropped = None;
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
@@ -3303,6 +3309,10 @@ where
                 removed
             };
             for (subscription, log) in including {
+                // Taken as live only to include the block again: no socket brought it.
+                if self.sequencer.state(&log.key).is_none() {
+                    self.found_unseen.insert(log.key, log.block);
+                }
                 let _arrival = self
                     .sequencer
                     .on_log(&round.provider, *subscription, log.clone());
@@ -3529,6 +3539,7 @@ where
         self.legs.prune_through(through);
         self.bases.retain(|_, (block, _)| *block > through);
         self.late_handed.retain(|_, block| *block > through);
+        self.found_unseen.retain(|_, block| *block > through);
         self.trades_dropped = self
             .trades_dropped
             .filter(|(_, highest)| *highest > through);
@@ -3623,9 +3634,18 @@ where
     // --- releases and facts ---
 
     async fn release(&mut self) -> Result<(), ChainError> {
-        let released = self.sequencer.drain();
+        let mut released = self.sequencer.drain();
         if released.is_empty() {
             return Ok(());
+        }
+        if !self.found_unseen.is_empty() {
+            for release in &mut released {
+                if let Release::Log(log) = release
+                    && self.found_unseen.remove(&log.log.key).is_some()
+                {
+                    log.delayed = true;
+                }
+            }
         }
         self.pending.track(&released);
         let updates = self.legs.apply(&released);

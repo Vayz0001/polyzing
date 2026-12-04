@@ -3457,6 +3457,10 @@ async fn a_followed_fill_after_a_removed_s1_trade_goes_out_once_its_header_shows
     let (trade, fill, rig) = a_fill_beside_a_removed_trade(false, true).await;
     assert_eq!(rig.alerts(&trade.leg()), 2, "the trade is included again");
     assert_eq!(rig.alerts(&fill.leg()), 1, "the fill is left out");
+    assert!(
+        rig.book().delayed.contains(&fill.leg()),
+        "the fill, missed live and found by a sweep, went out as live"
+    );
 }
 
 #[tokio::test]
@@ -3464,6 +3468,10 @@ async fn a_followed_fill_before_a_removed_s1_trade_goes_out_once_its_header_show
     let (trade, fill, rig) = a_fill_beside_a_removed_trade(true, true).await;
     assert_eq!(rig.alerts(&trade.leg()), 2, "the trade is included again");
     assert_eq!(rig.alerts(&fill.leg()), 1, "the fill is left out");
+    assert!(
+        rig.book().delayed.contains(&fill.leg()),
+        "the fill, missed live and found by a sweep, went out as live"
+    );
 }
 
 /// As above, but the sweep leaves the removed trade out: no log of the block is held as removed,
@@ -3472,6 +3480,10 @@ async fn a_followed_fill_before_a_removed_s1_trade_goes_out_once_its_header_show
 async fn a_followed_fill_beside_a_removed_s1_trade_the_sweep_left_out_goes_out() {
     let (trade, fill, rig) = a_fill_beside_a_removed_trade(true, false).await;
     assert_eq!(rig.alerts(&fill.leg()), 1, "the fill is left out");
+    assert!(
+        rig.book().delayed.contains(&fill.leg()),
+        "the fill, missed live and found by a sweep, went out as live"
+    );
     assert_eq!(
         rig.alerts(&trade.leg()),
         1,
