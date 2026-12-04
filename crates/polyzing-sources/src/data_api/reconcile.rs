@@ -14,7 +14,8 @@
 //!   through the cursor; one in a block above the cursor is no evidence yet and is asked again.
 //!   Found: it sends the covered legs as delayed final legs, their role from the logs, and
 //!   `reconciled_through` stays below the row until they are in `seen_facts`, at most
-//!   [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's builder, counted
+//!   [`FOUND_WAIT`]: a leg the engine had not recorded that is still unsent then is lost if a
+//!   crash comes before it goes (an accepted residual). Not found: a provisional Data API leg from U34a's builder, counted
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
 //!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait in one queue with the
 //!   receipts to ask again, each from when it was last asked or first needed asking.
@@ -48,12 +49,16 @@
 //!   A found receipt that also shows the provisional leg's role retracts nothing: the wallet
 //!   filled both ways. That evidence lasts while the row waits for the legs it found, so a later
 //!   answer, an unavailable receipt say, retracts nothing either. A row waiting past a read's
-//!   receipts keeps its chain taker leg as S1's demand. Three limits remain (U34f): a covered leg
-//!   the chain task handed on late since its last finality step (a sweep or an earlier receipt of
-//!   the transaction) is not sent again; the answer can come while the leg still waits for its
-//!   block's header, so a crash then loses the replay after the retraction and
-//!   `reconciled_through` went; and a removed log in a receipt still shows its role, since the
-//!   answer does not mark it, so it can keep a wrong provisional leg from being retracted.
+//!   receipts keeps its chain taker leg as S1's demand. The chain task sends a found receipt's
+//!   covered legs again even when it handed them on late before, and a leg the engine recorded
+//!   already, whose replay `seen_facts` cannot show, is sent before the answer comes (U34f): a
+//!   read waits for that, also while the leg waits for its block's header, so a crash before it
+//!   went asks the receipt again. A log the receipt marks removed shows no role. A receipt that
+//!   fails, or whose answer the chain task drops unsent (it went idle or stopped), still retracts
+//!   with no replacement. So does a found leg whose replay the chain task holds in doubt, or that
+//!   S1's cap judged again or a coverage change filters out before it goes: `covered` says what
+//!   a running filter covered when the receipt was read, and the answer comes all the same (an
+//!   accepted residual).
 //! - **Chain only.** A chain leg below the cursor whose row has not shown [`CHAIN_ONLY_AFTER`]
 //!   after it was noted, once `reconciled_through` passed the cursor time it was noted at,
 //!   counts `reconcile_chain_only_total`. Legs below the cursor at start are not noted, so a
@@ -1121,8 +1126,7 @@ where
     ) -> Result<Option<Verdict>, EngineStopped> {
         // The chain leg in `seen_facts` decides unless a receipt, this one or an earlier found
         // one, shows the provisional leg's role too: the wallet filled both ways at the key. A
-        // found answer has asked the chain task to send the chain leg again, as the module doc
-        // says, though not always (U34f).
+        // found answer comes once the chain task sent the chain leg again, as the module doc says.
         if let Some(role) = self.mismatch(group, seen)
             && !shows(&answer, group, role)
         {

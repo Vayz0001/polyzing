@@ -2837,3 +2837,315 @@ async fn a_wallet_whose_held_log_lapses_stays_exact_as_the_sweep_hands_the_log_l
     );
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
 }
+
+/// S1 live while recorded revisions cannot be read, for two hours: its trades' batches wait, the
+/// pending cap drops those it passes, and the sweeps hand their logs on late once revisions are
+/// read again. None goes out more than an hour late.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_drops_while_their_revisions_cannot_be_read_stay_capped() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 3_600, 100, 150_000).await;
+    rig.faults().lookup = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// S1 refused and the sweeps failing for 80 minutes, then S1 live again, with no trade, for 50
+/// minutes before a followed wallet's fill is heard live in a block whose head is lost and whose
+/// header no provider serves for ten minutes. Its batch waits for the header, and the late S1
+/// trades the capping sweep hands on wait behind it. None of them goes out more than an hour late.
+#[tokio::test]
+async fn late_s1_trades_queued_behind_a_batch_waiting_for_its_header_are_capped_again() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 160_000).await;
+    rig.model().refuse_trades = false;
+    s1.blocks(&mut rig, 1_500, 100_000, 0).await;
+    let fill = Spec::fill(165_000, followed, Some(wallet(63)), 7, 2_000_000);
+    let hidden = rig.model().head + 1;
+    rig.model().hide_headers.insert(hidden);
+    assert_eq!(rig.block_without_head(vec![fill.clone()]).await, hidden);
+    rig.model().fail_sweeps = false;
+    s1.blocks(&mut rig, 300, 100_000, 0).await;
+    rig.model().hide_headers.clear();
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}
+
+/// S1 live while recorded revisions cannot be read and the sweeps fail for 80 minutes, its trades
+/// stopping 25 minutes before both recover: the pending cap dropped their batches, and nothing is
+/// queued. Then both providers refuse S1 `eth_getLogs` from more than an hour below the head. S1
+/// is never asked below the start its cap sets, so finality catches up.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_dropped_are_never_asked_below_their_cap() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1_600, 100, 170_000).await;
+    s1.blocks(&mut rig, 800, 100_000, 0).await;
+    let last = rig.model().head;
+    rig.faults().lookup = false;
+    {
+        let mut model = rig.model();
+        model.refuse_s1_below = Some(last - 1_850);
+        model.fail_sweeps = false;
+    }
+    s1.until(&mut rig, "finality catches up", 120, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+    assert_eq!(rig.model().refused_s1, 0, "S1 was asked below its cap");
+}
+
+/// S1 live while recorded revisions cannot be read for 30 minutes and the sweeps fail for 90: the
+/// pending cap drops the trades' batches, and the sweeps hand them on late once they succeed,
+/// each late batch going at once. None goes out more than an hour late.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_dropped_go_out_capped_when_sweeps_hand_them_on_at_once() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 900, 100, 180_000).await;
+    rig.faults().lookup = false;
+    s1.blocks(&mut rig, 1_800, 100, 181_000).await;
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// S1 refused and the sweeps failing for 80 minutes, then S1 live again, with no trade, for 50
+/// minutes before a followed wallet's fill whose recorded revisions cannot be read for ten
+/// minutes. The late S1 trades the capping sweep hands on wait behind its batch without being
+/// tried themselves. None of them goes out more than an hour late.
+#[tokio::test]
+async fn late_s1_trades_queued_behind_a_batch_waiting_for_its_revisions_are_capped_again() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 190_000).await;
+    rig.model().refuse_trades = false;
+    s1.blocks(&mut rig, 1_500, 100_000, 0).await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(195_000, followed, Some(wallet(63)), 7, 2_000_000);
+    rig.block(vec![fill.clone()]).await;
+    rig.model().fail_sweeps = false;
+    s1.blocks(&mut rig, 300, 100_000, 0).await;
+    rig.faults().lookup = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}
+
+/// S1 subscribed all along, but its socket never brings one trade, and the sweeps fail for 15
+/// minutes, so the sweep that finds the trade hands it on late, behind a followed wallet's fill
+/// that waits ten minutes for its header. S1 was not cut off, so no cap applies: S1's cap judges
+/// only what S1 did not read live (a resume, a feed gap), and a trade a live provider left out
+/// goes out once a sweep finds it, however far the sweeps lag, wait or not. Guard: it goes out
+/// once, and no cap gap is recorded.
+#[tokio::test]
+async fn a_trade_s1_s_socket_left_out_goes_out_once_after_waiting_behind_a_header() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_sweeps = true;
+    let trade = Spec::fill(200_000, wallet(46), None, 7, 2_000_000);
+    rig.block_with(vec![trade.clone()], false).await;
+    for _ in 0..450 {
+        rig.block(Vec::new()).await;
+    }
+    let fill = Spec::fill(200_001, followed, Some(wallet(63)), 7, 2_000_000);
+    let hidden = rig.model().head + 1;
+    rig.model().hide_headers.insert(hidden);
+    assert_eq!(rig.block_without_head(vec![fill.clone()]).await, hidden);
+    rig.model().fail_sweeps = false;
+    for _ in 0..300 {
+        rig.block(Vec::new()).await;
+    }
+    assert_eq!(rig.alerts(&trade.leg()), 0, "it waits behind the header");
+    rig.model().hide_headers.clear();
+    let last = rig.model().head;
+    rig.until("finality catches up", 600, |rig| rig.cursor() >= last)
+        .await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter()
+            .all(|(reason, ..)| *reason != GapReason::BackfillCap),
+        "{gaps:?}"
+    );
+}
+
+/// S1 live while recorded revisions cannot be read and the sweeps fail: the pending cap drops its
+/// trades' batches. Five minutes before the lowest of them is an hour old, S1 is cut off, so what
+/// it missed live starts later than what the pending cap dropped. Then both providers refuse S1
+/// `eth_getLogs` from more than an hour below the head. S1's cap is judged from the lowest
+/// dropped trade all the same: S1 is never asked below its cap, and none goes out over an hour
+/// late.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_dropped_before_a_feed_gap_are_capped_with_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1_600, 100, 210_000).await;
+    s1.blocks(&mut rig, 250, 100_000, 0).await;
+    rig.model().refuse_trades = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    s1.blocks(&mut rig, 150, 100_000, 0).await;
+    let last = rig.model().head;
+    rig.faults().lookup = false;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = false;
+        model.refuse_s1_below = Some(last - 1_850);
+        model.fail_sweeps = false;
+    }
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+    assert_eq!(rig.model().refused_s1, 0, "S1 was asked below its cap");
+}
+
+/// S1 live all along while recorded revisions cannot be read: the pending cap drops a trade's
+/// batch, and a sweep hands the trade on late within the hour, where its batch waits again.
+/// Revisions are read again as the trade turns an hour old, before another sweep starts. S1's
+/// cap is judged again before it goes, so it does not go out over an hour late.
+#[tokio::test]
+async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_once_it_waited_past_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1, 1, 220_000).await;
+    s1.blocks(&mut rig, 1_800, 100_000, 0).await;
+    assert!(
+        rig.model()
+            .swept
+            .iter()
+            .any(|(from, _)| *from <= s1.taker[0].0),
+        "precondition: a sweep handed the trade on within the hour"
+    );
+    rig.faults().lookup = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// As above, but the hot provider's socket loses the head that turns the trade an hour old, while
+/// the standby's poll reads it: the newest head a provider shows is past the hour, and the head
+/// the chain task took is not. Revisions are read again then, with the sweeps failing. S1's cap is
+/// judged again at that newest head, the one the trade was judged old at, so it does not go out.
+#[tokio::test]
+async fn an_s1_trade_a_sweep_handed_on_within_the_hour_is_capped_at_the_newest_head_shown() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1, 1, 230_000).await;
+    s1.blocks(&mut rig, 1_800, 100_000, 0).await;
+    assert!(
+        rig.model()
+            .swept
+            .iter()
+            .any(|(from, _)| *from <= s1.taker[0].0),
+        "precondition: a sweep handed the trade on within the hour"
+    );
+    rig.model().fail_sweeps = true;
+    rig.block_without_head(Vec::new()).await;
+    for _ in 0..6 {
+        rig.tick().await;
+    }
+    rig.faults().lookup = false;
+    rig.tick().await;
+    s1.note(&rig);
+    rig.model().fail_sweeps = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}

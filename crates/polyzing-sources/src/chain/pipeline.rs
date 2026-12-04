@@ -284,9 +284,18 @@ pub(crate) struct ReceiptRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptReply {
     /// A provider final through the chain cursor has the transaction, in a block at or below the
-    /// cursor. Its fills and transfers that a running filter covers went on as late logs.
+    /// cursor. Its fills that a running filter covered when the receipt was read went on as late
+    /// logs, even those handed on late before, and its transfers that one covered reached the
+    /// ledger once. When the engine had recorded any of those legs already, so their identical
+    /// replay leaves no trace in `seen_facts`, this answer comes only once their batch went;
+    /// otherwise it may come while they still wait for their block's header, and the asker waits
+    /// for them to land in `seen_facts` only as long as it holds the row (the reconciler's
+    /// `FOUND_WAIT`): one not recorded yet that waits longer is lost if a crash comes before it
+    /// went (an accepted residual). A replay held in doubt, or one that S1's cap judged again or
+    /// a coverage change filters out before its batch goes, is not sent, and this answer still
+    /// comes: an accepted residual too, since `covered` says what was covered at the read.
     Found {
-        /// Every leg its fills make, covered or not.
+        /// Every leg its fills make, covered or not. Logs the receipt marks removed make none.
         legs: Vec<ReceiptLeg>,
         /// Whether every log of a decoded event fitted the event: only then is a leg missing
         /// from `legs` evidence that the transaction lacks it.
@@ -306,7 +315,8 @@ pub(crate) struct ReceiptLeg {
     pub(crate) key: FactKey,
     /// The wallet's role.
     pub(crate) role: Role,
-    /// Whether a running filter covers it, so the chain task sent it.
+    /// Whether a running filter covered it when the receipt was read, so the chain task queued
+    /// it to go.
     pub(crate) covered: bool,
 }
 
@@ -647,9 +657,13 @@ struct Unsent {
     /// it waits, and the pending cap drops it, when released logs made it, once the highest is
     /// below the cap.
     blocks: Option<(BlockNumber, BlockNumber)>,
-    /// Put back as its recorded revisions could not be read: S1's cap is judged again at the
-    /// head before it goes.
+    /// Put back as its recorded revisions could not be read, or late logs made it and it waited,
+    /// itself or behind another batch, for headers or revisions: S1's cap is judged again at the
+    /// head before it goes, so a late leg the cap passed meanwhile is not sent.
     waited: bool,
+    /// The answers to receipt requests that wait for it to be sent (see [`ReceiptReply::Found`]).
+    /// Dropped with it unsent, they reach the asker as [`ReceiptReply::Failed`].
+    acks: Vec<(oneshot::Sender<ReceiptReply>, ReceiptReply)>,
 }
 
 impl Unsent {
@@ -973,7 +987,8 @@ struct Chain<S> {
     /// final; every other fact only up to `final_through`.
     checked_blocks: BTreeSet<(BlockNumber, BlockHash)>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
-    /// two subscriptions matched, or a range swept again, is handed on once.
+    /// two subscriptions matched, or a range swept again, is handed on once. A receipt the
+    /// reconciler asked for hands its fills on again all the same (see [`Chain::receipt_read`]).
     late_handed: HashMap<LogKey, BlockNumber>,
     silence: SilenceWatch,
     unseen: UnseenWatch,
@@ -991,6 +1006,12 @@ struct Chain<S> {
     /// back, such as one a provider opens before its first head after an outage, is not capped
     /// again.
     trades_judged: Option<BlockNumber>,
+    /// The lowest and the highest block of S1 legs released live that the pending cap dropped
+    /// unsent, until finality passes the highest: S1 missed them after all. The sweeps hand them
+    /// on late; once the lowest is over an hour below the head, a sweep judges S1's cap for them
+    /// as for any S1 missed live (`Chain::judge_dropped`), so none goes out over an hour below the
+    /// head and none is fetched below the cap.
+    trades_dropped: Option<(BlockNumber, BlockNumber)>,
     counters: Counters,
     logs_read: u64,
     checked_at: Option<UtcMillis>,
@@ -1071,6 +1092,7 @@ where
             unseen: UnseenWatch::new(),
             stalled: BTreeSet::new(),
             trades_missed: None,
+            trades_dropped: None,
             trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
@@ -1332,6 +1354,7 @@ where
         self.final_through = None;
         self.checked_blocks.clear();
         self.late_handed.clear();
+        self.trades_dropped = None;
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
     }
@@ -1851,7 +1874,11 @@ where
     /// yet, since a reorg may still take the block: it fails, and the sweeps read its block
     /// anyway. Otherwise only its logs a running filter covers go on, so other wallets' logs drop
     /// out here, as late logs do: fills as delayed final legs, transfers to the ledger as arrived
-    /// late, since it has finalized past them (A §3.3).
+    /// late, since it has finalized past them (A §3.3). A fill handed on late already goes again:
+    /// the engine takes an identical replay as the same sighting, and only a replay replaces a
+    /// provisional leg the reconciler retracts for it (U13h). A transfer reaches the ledger once.
+    /// The answer waits for the fills' batch to be sent when the engine recorded any of their
+    /// legs already: the reconciler cannot see that replay land, and acts on the answer for good.
     async fn receipt_read(
         &mut self,
         reply: oneshot::Sender<ReceiptReply>,
@@ -1886,12 +1913,14 @@ where
             .filter(|log| {
                 !log.removed
                     && self.coverage.covers(log)
-                    && !self.late_handed.contains_key(&log.key)
+                    && (matches!(log.event, ChainEvent::Fill(_))
+                        || !self.late_handed.contains_key(&log.key))
             })
             .collect();
         for log in &late {
-            self.late_handed.insert(log.key, log.block);
-            if matches!(log.event, ChainEvent::Transfer(_)) {
+            if self.late_handed.insert(log.key, log.block).is_none()
+                && matches!(log.event, ChainEvent::Transfer(_))
+            {
                 self.ledger.arrived_late(log);
             }
         }
@@ -1910,10 +1939,42 @@ where
             .collect();
         let updates = LegAggregator::new().apply(&fills);
         let blocks = bounds(late.iter().map(|log| log.block));
-        self.emit(Made::Swept, updates, Vec::new(), BTreeMap::new(), blocks)
-            .await?;
-        let _unheard = reply.send(found);
+        let acked = self.recorded_any(&updates).await;
+        let queued = self.queue(Made::Swept, updates, Vec::new(), BTreeMap::new(), blocks);
+        let unacked = match self.unsent.back_mut() {
+            Some(batch) if queued && acked => {
+                batch.acks.push((reply, found));
+                None
+            }
+            Some(_) | None => Some((reply, found)),
+        };
+        self.send_unsent().await?;
+        if let Some((reply, found)) = unacked {
+            let _unheard = reply.send(found);
+        }
         Ok(())
+    }
+
+    /// Whether the engine recorded a leg `updates` revise already, or that could not be read.
+    async fn recorded_any(&mut self, updates: &[LegUpdate]) -> bool {
+        let keys: Vec<FactKey> = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } => Some(leg.fact_key(ChainId::POLYGON)),
+                LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        match self.store.lookup(&keys, self.clock.now()).await {
+            Ok(recorded) => !recorded.is_empty(),
+            Err(error) => {
+                warn!(%error, "recorded legs could not be read; a receipt's answer waits for its legs to go");
+                self.store_failed();
+                true
+            }
+        }
     }
 
     fn ledger_answer(&self, read: LedgerRead) -> LedgerAnswer {
@@ -2317,18 +2378,21 @@ where
         }
     }
 
-    /// Caps S1 at the head again, as a sweep judging it would, before a batch that waited on its
-    /// revisions goes while what S1 missed is not all judged: its late legs the cap passes are
-    /// not sent (`send_unsent`), so none goes out over an hour below the head. False when the
-    /// gap could not be recorded.
+    /// Caps S1 at the newest head a provider shows again, as a sweep judging it would, before a
+    /// batch that waited goes while what S1 missed is not all judged, S1 legs the pending cap
+    /// dropped among it once they are over an hour below that head (`judge_dropped`), though no
+    /// sweep started since: its late legs the cap passes are not sent (`send_unsent`), so none
+    /// goes out over an hour below the head. Both are judged at one head, so a leg judged old is
+    /// capped. False when the gap could not be recorded.
     async fn recap_trades(&mut self) -> bool {
-        let Some(head) = self.head else {
+        let Some(head) = self.status_head() else {
             return true;
         };
+        self.judge_dropped(head);
         let cursor = self.cursor.map(|cursor| cursor.number);
         let start = self.coverage.start(ChainFilter::Trades, cursor);
         match (self.trades_missed, start) {
-            (Some(_), Some(start)) => match capped_start(start, head.number) {
+            (Some(_), Some(start)) => match capped_start(start, head) {
                 (capped, Some(left_out)) => self.cap_trades(capped, left_out).await,
                 (_, None) => true,
             },
@@ -2387,10 +2451,26 @@ where
         true
     }
 
-    fn start_sweep(&mut self, now: UtcMillis) {
-        if self.status_head().is_none() {
+    /// S1 legs the pending cap dropped (`trades_dropped`) count as missed live once the lowest is
+    /// over an hour below `head`, from there on even when S1 missed live only later: the sweep
+    /// then judges S1's cap at the head it reads and fetches S1 from the start that sets, as for
+    /// any S1 missed live, rather than from below it, which a provider may refuse, and a late
+    /// batch that waited is capped again before it goes (`recap_trades`). Until then the sweeps
+    /// fetch them like any S1 within the hour.
+    fn judge_dropped(&mut self, head: BlockNumber) {
+        let Some((lowest, _)) = self.trades_dropped else {
             return;
+        };
+        if capped_start(lowest, head).1.is_some() {
+            self.note_trades_missed(Some(lowest));
         }
+    }
+
+    fn start_sweep(&mut self, now: UtcMillis) {
+        let Some(head) = self.status_head() else {
+            return;
+        };
+        self.judge_dropped(head);
         let cursor = self.cursor.map(|cursor| cursor.number);
         let mut filters = Vec::new();
         for (carried, filter, built) in [
@@ -3326,6 +3406,9 @@ where
         self.legs.prune_through(through);
         self.bases.retain(|_, (block, _)| *block > through);
         self.late_handed.retain(|_, block| *block > through);
+        self.trades_dropped = self
+            .trades_dropped
+            .filter(|(_, highest)| *highest > through);
         self.pending.prune_through(through);
         let caught_up = through == round.to.number && round.to.number < round.finalized;
         self.sweep = SweepPhase::Idle {
@@ -3453,8 +3536,22 @@ where
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
         blocks: Option<(BlockNumber, BlockNumber)>,
     ) -> Result<(), ChainError> {
+        self.queue(made, updates, positions, times, blocks);
+        self.send_unsent().await
+    }
+
+    /// Queues leg updates and `positions` as one batch, as [`Chain::emit`] does, without sending.
+    /// False when there is nothing to queue.
+    fn queue(
+        &mut self,
+        made: Made,
+        updates: Vec<LegUpdate>,
+        positions: Vec<PositionFact>,
+        times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
+        blocks: Option<(BlockNumber, BlockNumber)>,
+    ) -> bool {
         if updates.is_empty() && positions.is_empty() {
-            return Ok(());
+            return false;
         }
         let blocks = bounds(
             blocks
@@ -3482,8 +3579,9 @@ where
             times,
             blocks,
             waited: false,
+            acks: Vec::new(),
         });
-        self.send_unsent().await
+        true
     }
 
     /// Sends the waiting batches in order, each once its legs' block headers are known. Headers
@@ -3507,6 +3605,7 @@ where
             }
             if !missing.is_empty() {
                 self.spawn_headers(missing);
+                self.late_waited();
                 return Ok(());
             }
             let Some(mut batch) = self.unsent.pop_front() else {
@@ -3517,6 +3616,7 @@ where
                 self.store_failed();
                 batch.waited = true;
                 self.unsent.push_front(batch);
+                self.late_waited();
                 return Ok(());
             }
             if batch.waited && !self.recap_trades().await {
@@ -3537,6 +3637,16 @@ where
             self.send_batch(batch).await?;
         }
         Ok(())
+    }
+
+    /// Marks the late batches still queued as waited: they go no sooner than the next try, and
+    /// S1's cap is judged again before each goes.
+    fn late_waited(&mut self) {
+        for batch in &mut self.unsent {
+            if batch.made == Made::Swept {
+                batch.waited = true;
+            }
+        }
     }
 
     /// Reads the headers of the `missing` block hashes, first from the provider that served the
@@ -3609,6 +3719,7 @@ where
             checked,
             in_sweep,
             times,
+            acks,
             ..
         } = batch;
         let now = self.clock.now();
@@ -3787,6 +3898,9 @@ where
         self.store_fills().await;
         for envelope in envelopes {
             self.send(FactsItem::Fact(Box::new(envelope))).await?;
+        }
+        for (reply, answer) in acks {
+            let _unheard = reply.send(answer);
         }
         Ok(())
     }
@@ -4145,8 +4259,9 @@ where
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
     /// `Unknown(finality_stalled)`. Facts not sent that released logs made go with it: those logs
     /// were pending too, so their wallets are among these, and the sweep hands their blocks again
-    /// as late logs. Fill rows owed stay (`fills_owed`). A leg in doubt that long is given up (see
-    /// [`Doubt`]).
+    /// as late logs. An S1 leg among them was never sent, so it is capped like what S1 missed
+    /// live (`trades_dropped`). Fill rows owed stay (`fills_owed`). A leg in doubt that long is
+    /// given up (see [`Doubt`]).
     fn cap_pending(&mut self) {
         let Some(head) = self.head else {
             return;
@@ -4159,10 +4274,40 @@ where
                 self.ledger.stalled(wallet);
             }
         }
+        let s1_from = self.coverage.get(ChainFilter::Trades);
+        let mut dropped = self.trades_dropped;
         self.unsent.retain(|batch| {
-            matches!(batch.made, Made::Swept | Made::Answered)
-                || batch.blocks.is_none_or(|(_, highest)| highest >= floor)
+            let kept = matches!(batch.made, Made::Swept | Made::Answered)
+                || batch.blocks.is_none_or(|(_, highest)| highest >= floor);
+            if !kept {
+                let s1 = batch.updates.iter().filter_map(|update| match update {
+                    LegUpdate::Revised { leg, .. }
+                        if leg.role == Role::Taker
+                            && s1_from.is_some_and(|from| leg.block >= from) =>
+                    {
+                        Some(leg.block)
+                    }
+                    LegUpdate::Revised { .. }
+                    | LegUpdate::Retracted { .. }
+                    | LegUpdate::Invalid { .. } => None,
+                });
+                dropped = bounds(
+                    dropped
+                        .into_iter()
+                        .flat_map(|(lowest, highest)| [lowest, highest])
+                        .chain(s1),
+                );
+            }
+            kept
         });
+        if let Some((lowest, _)) = dropped
+            && dropped != self.trades_dropped
+        {
+            // What S1 missed from there was not delivered after all.
+            self.trades_judged = previous(lowest)
+                .and_then(|before| self.trades_judged.map(|judged| judged.min(before)));
+        }
+        self.trades_dropped = dropped;
         self.positions_pending
             .retain(|_, pending| pending.made != Made::Released || pending.block >= floor);
         self.doubtful.retain(|key, doubt| {
@@ -4397,10 +4542,10 @@ async fn read_receipt(
 }
 
 /// The legs the fills among `logs` make, each once, covered when a running filter covers one of
-/// its fills.
+/// its fills. A removed log makes none: it shows no role the transaction has, and it is not sent.
 fn receipt_legs(logs: &[DecodedLog], coverage: &Coverage) -> Vec<ReceiptLeg> {
     let mut legs: Vec<ReceiptLeg> = Vec::new();
-    for log in logs {
+    for log in logs.iter().filter(|log| !log.removed) {
         let (ChainEvent::Fill(fill), Some(key)) = (&log.event, leg_key(log)) else {
             continue;
         };
