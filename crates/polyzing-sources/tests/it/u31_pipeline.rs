@@ -1639,19 +1639,28 @@ impl Rig {
         let mut sent = None;
         let mut seconds = 0;
         let mut waited = Duration::ZERO;
+        let mut last = stats.borrow().clone();
         loop {
             let read = tokio::time::timeout(
                 RECHECK,
                 stats.wait_for(|stats| stats.head >= Some(BlockNumber::new(n))),
             )
-            .await;
+            .await
+            .map(|read| read.is_ok());
             match read {
-                Ok(Ok(_)) => return Ok(()),
+                Ok(true) => return Ok(()),
                 // A closed watch: the chain task ended.
-                Ok(Err(_)) => return Err(Ended),
+                Ok(false) => return Err(Ended),
                 Err(_) => {}
             }
-            waited += RECHECK;
+            // Patience runs out only while the chain task makes no progress at all.
+            let now_stats = stats.borrow().clone();
+            if now_stats == last {
+                waited += RECHECK;
+            } else {
+                last = now_stats;
+                waited = Duration::ZERO;
+            }
             assert!(waited < PATIENCE, "the chain task never read head {n}");
             let now = churn(&[&self.hot, &self.standby], &is_heads);
             if sent == Some(now) {
@@ -1777,7 +1786,7 @@ impl Rig {
             Ok(())
         };
         for (spec, note) in notes.into_iter().filter(|(spec, _)| live(spec)) {
-            self.sent += notify_log(&[&self.hot, &self.standby], &spec, &note);
+            self.sent += notify_log(&[&self.hot, &self.standby], &spec, &note).await;
         }
         self.second().await;
         self.second().await;
@@ -1837,7 +1846,7 @@ impl Rig {
         let (n, notes) = self.mine_notes(&logs);
         let head = self.model().block_json(n);
         for (spec, note) in notes {
-            self.sent += notify_log(&[&self.hot], &spec, &note);
+            self.sent += notify_log(&[&self.hot], &spec, &note).await;
         }
         self.settle().await;
         self.hot.notify(is_heads, head);
@@ -1861,7 +1870,7 @@ impl Rig {
                 .collect()
         };
         for (spec, note) in notes {
-            self.sent += notify_log(&[&self.hot], &spec, &note);
+            self.sent += notify_log(&[&self.hot], &spec, &note).await;
         }
         self.settle().await;
     }
@@ -1935,23 +1944,39 @@ impl Rig {
 }
 
 /// Sends the log `note` of `spec` to every live subscription of `fakes` that carries it, and
-/// says how many of those the chain task reads for sure: one per distinct filter on each fake.
-/// While a resubscribe confirms its new generation, the old one is still live on the fake with
-/// the same filter, and the chain task, which lets the old one go as soon as the new one is
-/// confirmed, may never read the note sent to it; it reads the one sent to the new generation.
-/// Counting both would leave a settle waiting for a log nobody delivers.
-fn notify_log(fakes: &[&FakeRpc], spec: &Spec, note: &Value) -> u64 {
+/// says how many of those the chain task reads: one per distinct filter on each fake. While a
+/// resubscribe confirms its new generation, the old one is still live on the fake with the same
+/// filter, and the chain task, which lets the old one go as soon as the new one is confirmed,
+/// may read the note sent to it or never. So the note waits for the old one to go first, as
+/// [`Rig::notify_until`] does: then each read is the read of a copy counted, and no surplus read
+/// of one note stands in for a later one a settle waits for. One that starts to overlap as the
+/// note goes still counts once per filter.
+async fn notify_log(fakes: &[&FakeRpc], spec: &Spec, note: &Value) -> u64 {
     let carries = |params: &Value| is_logs(params) && matches(&params[1], spec);
-    let mut read = 0;
-    for fake in fakes {
-        let filters: BTreeSet<String> = fake
+    let filters = |fake: &FakeRpc| -> (usize, BTreeSet<String>) {
+        let carrying: Vec<String> = fake
             .subscriptions()
             .iter()
             .filter(|params| carries(params))
             .map(Value::to_string)
             .collect();
+        (carrying.len(), carrying.into_iter().collect())
+    };
+    eventually(
+        "no two generations of a subscription carry a log at once",
+        || {
+            fakes.iter().all(|fake| {
+                let (carrying, distinct) = filters(fake);
+                carrying == distinct.len()
+            })
+        },
+    )
+    .await;
+    let mut read = 0;
+    for fake in fakes {
+        let (_, distinct) = filters(fake);
         let delivered = fake.notify(carries, note.clone());
-        read += u64::try_from(delivered.min(filters.len())).unwrap();
+        read += u64::try_from(delivered.min(distinct.len())).unwrap();
     }
     read
 }
