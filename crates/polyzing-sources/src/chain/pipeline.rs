@@ -2554,14 +2554,16 @@ where
         providers
     }
 
-    /// Blocks between the newest head known and the cursor (or the block before the earliest
-    /// coverage, before there is one). The newest of the sockets' head, the head a sweep read
-    /// over HTTPS and `finalized`: sockets stale since an outage would hide a cursor far behind.
+    /// The newest height known: the newest of the sockets' head, the head a sweep read over
+    /// HTTPS and `finalized`. Sockets stale since an outage would hide how far the chain went.
+    fn newest_head(&self) -> Option<BlockNumber> {
+        self.status_head().max(self.swept_head).max(self.finalized)
+    }
+
+    /// Blocks between the newest head known (see [`Self::newest_head`]) and the cursor (or the
+    /// block before the earliest coverage, before there is one).
     fn lag(&self) -> Option<u64> {
-        let head = self
-            .status_head()
-            .max(self.swept_head)
-            .max(self.finalized)?;
+        let head = self.newest_head()?;
         let base = match self.cursor {
             Some(cursor) => cursor.number,
             None => previous(
@@ -3763,7 +3765,7 @@ where
     /// never capped, nor one the engine holds (`Chain::recorded`, read for the batch), which
     /// alerted when it first went out. False when the gap could not be recorded.
     async fn cap_late_trades(&mut self, batch: &Unsent) -> bool {
-        let Some(head) = self.status_head() else {
+        let Some(head) = self.newest_head() else {
             return true;
         };
         let old = batch.updates.iter().any(|update| match update {

@@ -3517,6 +3517,52 @@ async fn a_trade_s1_s_socket_left_out_found_over_an_hour_late_is_capped() {
     s1.assert_capped(&rig).await;
 }
 
+/// As above, at the hour's edge: the sockets' last head is exactly an hour above the trade, and
+/// then heads stop coming, the standby down, while blocks go on. The sweep that finds the trade
+/// reads `finalized` past the hour: the newest height known, so the trade is capped there.
+#[tokio::test]
+async fn a_trade_s1_s_socket_left_out_is_capped_at_the_finalized_block_a_sweep_read() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_sweeps = true;
+    let trade = Spec::fill(253_200, wallet(46), None, 7, 2_000_000);
+    let n = rig.block_with(vec![trade.clone()], false).await;
+    for _ in 0..1_800 {
+        rig.block(Vec::new()).await;
+    }
+    assert_eq!(
+        rig.model().head,
+        n + 1_800,
+        "precondition: an hour of heads"
+    );
+    rig.model().down = Down::Standby;
+    for _ in 0..(DEPTH + 2) {
+        rig.block_without_head(Vec::new()).await;
+    }
+    rig.model().fail_sweeps = false;
+    rig.until_quiet("finality reaches the trade", 120, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.stats().head,
+        Some(BlockNumber::new(n + 1_800)),
+        "precondition: no head past the hour came"
+    );
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
 /// Ticks a second at a time until the health the chain task publishes each second shows block
 /// `shown`, which only the standby's poll reads. The chain task never waits for the poll, whose
 /// request and answer go through the runtime's IO driver: a tick that keeps the runtime busy
