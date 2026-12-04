@@ -268,7 +268,12 @@ pub(crate) fn notice_envelope(notice: &SystemNotice) -> Envelope {
             if let Some(failures) = cause.failures {
                 details.insert("failures".to_owned(), failures.get().into());
             }
-            let title = format!("{label} disabled after {cause}");
+            let mut title = format!("{label} disabled after {cause}");
+            if notice.destination_kind == DestinationKind::DiscordBotChannel
+                && cause.error == DeliveryError::Http(401)
+            {
+                title.push_str(BOT_TOKEN_REJECTED);
+            }
             (SystemKind::DestinationDisabled, title)
         }
     };
@@ -280,6 +285,11 @@ pub(crate) fn notice_envelope(notice: &SystemNotice) -> Envelope {
     };
     system_envelope(notice.tenant, notice.event, notice.at, event)
 }
+
+/// Appended to a bot channel's disable title after HTTP 401: Discord refused the bot's one token,
+/// not the channel, so the operator is pointed at the token's file by its variable's name (the
+/// engine does not depend on the app crate that defines it).
+const BOT_TOKEN_REJECTED: &str = ": the bot token was rejected (check POLYZING_DISCORD_TOKEN_FILE)";
 
 /// A destination kind as a system event's title names it.
 const fn label(kind: DestinationKind) -> &'static str {

@@ -1473,12 +1473,23 @@ async fn expire_queued(world: &World, tenant: TenantId, destination: Destination
 /// disables it; the actor's follow-up never runs, as after a crash.
 #[cfg(test)]
 async fn refuse_queued(world: &World, tenant: TenantId, destination: DestinationId) {
+    refuse_queued_with(world, tenant, destination, 403).await;
+}
+
+/// As [`refuse_queued`], with Discord's answer `status`.
+#[cfg(test)]
+async fn refuse_queued_with(
+    world: &World,
+    tenant: TenantId,
+    destination: DestinationId,
+    status: u16,
+) {
     let (token, rows) = claim_queued(world, tenant, destination).await;
     let row = *rows.first().unwrap();
     let now = world.now();
     let sent = world.store.mark_sent(tenant, row, &token, now).await;
     assert_eq!(sent.unwrap(), LeaseOutcome::Applied);
-    let refused = DeliveryError::Http(403);
+    let refused = DeliveryError::Http(status);
     let committed = world
         .store
         .fail(tenant, row, &token, &refused, FailDisposition::Refused, now)
@@ -1663,6 +1674,57 @@ async fn a_disable_notice_survives_a_crash_before_the_actor_follows_up_and_is_ra
         ops_rows(&world, system_rule, event).await,
         vec![(ops, DeliveryStatus::Pending)]
     );
+    running.stop().await;
+}
+
+/// A bot channel disabled after HTTP 401 names the bot token's file in its notice's title, since
+/// Discord refused the bot token, not the channel; a Discord webhook's 401 and a bot channel's
+/// 403 keep the plain title (decision D2).
+#[tokio::test]
+async fn a_bot_channel_401_notice_names_the_token_file() {
+    let world = World::new().await;
+    let running = world.start();
+    new_ops_destination(&world, &running, world.tenant).await;
+    let cases = [
+        (
+            DestinationKind::DiscordBotChannel,
+            401,
+            "Discord channel disabled after HTTP 401: the bot token was rejected (check POLYZING_DISCORD_TOKEN_FILE)",
+        ),
+        (
+            DestinationKind::DiscordWebhook,
+            401,
+            "Discord webhook disabled after HTTP 401",
+        ),
+        (
+            DestinationKind::DiscordBotChannel,
+            403,
+            "Discord channel disabled after HTTP 403",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (index, (kind, status, title)) in cases.into_iter().enumerate() {
+        let chat = world.destination(kind, &format!("chat{index}")).await;
+        queue_rows(&world, &running, world.tenant, chat, 1).await;
+        refuse_queued_with(&world, world.tenant, chat, status).await;
+        expected.push((chat.to_string(), title.to_owned()));
+    }
+    world.clock.advance(SYSTEM_NOTICE_POLL);
+    let raised = wait_for_events(&world, world.tenant, "system.destination_disabled", 3).await;
+    let mut titles: Vec<(String, String)> = raised
+        .iter()
+        .map(|event| {
+            let payload = &event.payload["payload"];
+            let destination = payload["details"]["destination_id"].as_str().unwrap();
+            (
+                destination.to_owned(),
+                payload["title"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    titles.sort();
+    expected.sort();
+    assert_eq!(titles, expected);
     running.stop().await;
 }
 
