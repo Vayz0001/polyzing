@@ -288,10 +288,12 @@ pub(crate) enum ReceiptReply {
     /// logs, even those handed on late before, and its transfers that one covered reached the
     /// ledger once. When the engine had recorded any of those legs already, so their identical
     /// replay leaves no trace in `seen_facts`, this answer comes only once their batch went;
-    /// otherwise it may come while they still wait for their block's header, and the asker sees
-    /// them land in `seen_facts`. A replay held in doubt, or one that S1's cap judged again or a
-    /// coverage change filters out before its batch goes, is not sent, and this answer still
-    /// comes: an accepted residual, since `covered` says what was covered at the read.
+    /// otherwise it may come while they still wait for their block's header, and the asker waits
+    /// for them to land in `seen_facts` only as long as it holds the row (the reconciler's
+    /// `FOUND_WAIT`): one not recorded yet that waits longer is lost if a crash comes before it
+    /// went (an accepted residual). A replay held in doubt, or one that S1's cap judged again or
+    /// a coverage change filters out before its batch goes, is not sent, and this answer still
+    /// comes: an accepted residual too, since `covered` says what was covered at the read.
     Found {
         /// Every leg its fills make, covered or not. Logs the receipt marks removed make none.
         legs: Vec<ReceiptLeg>,
