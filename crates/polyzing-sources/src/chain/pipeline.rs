@@ -536,6 +536,12 @@ pub struct ChainStats {
     pub covered_dropped: usize,
 }
 
+/// One follow of a wallet: a new one each time its filter starts covering it again, so two
+/// follows are told apart even when both start covering from one block, as while `finalized`
+/// stands still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Follow(u64);
+
 /// Why the chain task ended.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
@@ -678,11 +684,11 @@ struct Unsent {
     /// Late legs no running filter covers any more that go only as what the engine holds of
     /// them, unchanged: set as the batch goes (see [`Chain::send_unsent`]).
     unchanged_only: HashSet<FactKey>,
-    /// Released legs a followed wallet's filter covered when they were released, with the first
-    /// block that filter covered then: never S1's alone, so S1's cap never passes them, even once
+    /// Released legs a followed wallet's filter covered when they were released, with that
+    /// follow (see [`Follow`]): never S1's alone, so S1's cap never passes them, even once
     /// the wallet is unfollowed. Late legs the pending cap dropped from such a batch keep it
     /// (`Chain::covered_dropped`).
-    wallet_covered: HashMap<FactKey, BlockNumber>,
+    wallet_covered: HashMap<FactKey, Follow>,
 }
 
 impl Unsent {
@@ -1063,7 +1069,7 @@ struct Chain<S> {
     /// as for any S1 missed live (`Chain::judge_dropped`), so none goes out over an hour below the
     /// head and none is fetched below the cap.
     trades_dropped: Option<(BlockNumber, BlockNumber)>,
-    /// By wallet and the first block its filter covered then, the lowest and the highest block
+    /// By wallet and the follow its filter covered them in, the lowest and the highest block
     /// of its released taker legs in S1's coverage that filter covered (`Unsent::wallet_covered`)
     /// and the pending cap dropped unsent, until finality passes the highest: one entry each time
     /// the wallet was followed, however long finality stalls, so a stretch where it was not
@@ -1071,7 +1077,11 @@ struct Chain<S> {
     /// covers them now, otherwise a fetch of its fills that S1's cap does not move
     /// (`SweepPlan::covered`); S1's hour caps no leg of the wallet in an entry's range. They are
     /// not among `trades_dropped`.
-    covered_dropped: HashMap<(Wallet, BlockNumber), (BlockNumber, BlockNumber)>,
+    covered_dropped: HashMap<(Wallet, Follow), (BlockNumber, BlockNumber)>,
+    /// Each followed wallet's current follow (see [`Follow`]).
+    follows: HashMap<Wallet, Follow>,
+    /// The follow given out next.
+    next_follow: Follow,
     counters: Counters,
     logs_read: u64,
     checked_at: Option<UtcMillis>,
@@ -1158,6 +1168,8 @@ where
             trades_missed: None,
             trades_dropped: None,
             covered_dropped: HashMap::new(),
+            follows: HashMap::new(),
+            next_follow: Follow(0),
             trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
@@ -1357,6 +1369,7 @@ where
             self.coverage.remove(*filter);
             if let ChainFilter::Wallet(wallet) = filter {
                 self.ledger.dropped(*wallet);
+                self.follows.remove(wallet);
             }
         }
         let stopped: Vec<Awaiting> = self
@@ -1658,6 +1671,10 @@ where
         let Some(delivered) = self.delivered(round, canonical) else {
             return;
         };
+        let clear = self.sequencer.paused_clear_above(delivered);
+        if clear.is_empty() {
+            return;
+        }
         let drained: BTreeSet<Wallet> = round
             .flight
             .started
@@ -1667,8 +1684,7 @@ where
                 ChainFilter::Trades | ChainFilter::Resolutions => None,
             })
             .filter(|wallet| {
-                self.coverage.get(ChainFilter::Wallet(*wallet)).is_some()
-                    && !self.sequencer.holds_above(*wallet, delivered)
+                clear.contains(wallet) && self.coverage.get(ChainFilter::Wallet(*wallet)).is_some()
             })
             .collect();
         if !drained.is_empty() {
@@ -1735,6 +1751,16 @@ where
         Ok(())
     }
 
+    /// `wallet`'s current follow: a new one once its filter started again since the last.
+    fn follow_of(&mut self, wallet: Wallet) -> Follow {
+        let next = &mut self.next_follow;
+        *self.follows.entry(wallet).or_insert_with(|| {
+            let given = *next;
+            *next = Follow(given.0.saturating_add(1));
+            given
+        })
+    }
+
     /// Whether `log` moves a wallet in the range of its wallet-covered legs the pending cap
     /// dropped (`Self::covered_dropped`).
     fn covered_by_dropped(&self, log: &DecodedLog) -> bool {
@@ -1743,9 +1769,9 @@ where
             .any(|wallet| self.dropped_cover(wallet, log.block).is_some())
     }
 
-    /// The first block `wallet`'s filter covered when it covered a leg of it at `block` that the
-    /// pending cap dropped, if an entry of `Self::covered_dropped` holds `block`.
-    fn dropped_cover(&self, wallet: Wallet, block: BlockNumber) -> Option<BlockNumber> {
+    /// The follow in which `wallet`'s filter covered a leg of it at `block` that the pending cap
+    /// dropped, if an entry of `Self::covered_dropped` holds `block`.
+    fn dropped_cover(&self, wallet: Wallet, block: BlockNumber) -> Option<Follow> {
         self.covered_dropped
             .iter()
             .find(|((dropped, _), (lowest, highest))| {
@@ -3885,26 +3911,23 @@ where
             })
             .filter(|at| self.checked_blocks.contains(at))
             .collect();
-        let wallet_covered = updates
-            .iter()
-            .filter_map(|update| match update {
-                LegUpdate::Revised { leg, .. } => {
-                    let key = leg.fact_key(ChainId::POLYGON);
-                    let since = match made {
-                        Made::Released => {
-                            let filter = ChainFilter::Wallet(leg.wallet);
-                            self.coverage
-                                .get(filter)
-                                .filter(|_| self.coverage.covers_block(filter, leg.block))
-                        }
-                        Made::Swept => self.dropped_cover(leg.wallet, leg.block),
-                        Made::Answered => None,
-                    };
-                    since.map(|since| (key, since))
-                }
-                LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
-            })
-            .collect();
+        let mut wallet_covered = HashMap::new();
+        for update in &updates {
+            let LegUpdate::Revised { leg, .. } = update else {
+                continue;
+            };
+            let follow = match made {
+                Made::Released => self
+                    .coverage
+                    .covers_block(ChainFilter::Wallet(leg.wallet), leg.block)
+                    .then(|| self.follow_of(leg.wallet)),
+                Made::Swept => self.dropped_cover(leg.wallet, leg.block),
+                Made::Answered => None,
+            };
+            if let Some(follow) = follow {
+                wallet_covered.insert(leg.fact_key(ChainId::POLYGON), follow);
+            }
+        }
         self.unsent.push_back(Unsent {
             made,
             updates,
@@ -4721,9 +4744,10 @@ where
                     if leg.role != Role::Taker || s1_from.is_none_or(|from| leg.block < from) {
                         continue;
                     }
-                    if let Some(since) = batch.wallet_covered.get(&leg.fact_key(ChainId::POLYGON)) {
+                    if let Some(follow) = batch.wallet_covered.get(&leg.fact_key(ChainId::POLYGON))
+                    {
                         let range = covered_dropped
-                            .entry((leg.wallet, *since))
+                            .entry((leg.wallet, *follow))
                             .or_insert((leg.block, leg.block));
                         *range = (range.0.min(leg.block), range.1.max(leg.block));
                     } else {

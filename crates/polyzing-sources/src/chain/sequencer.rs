@@ -542,22 +542,28 @@ impl Sequencer {
         self.release_ready_past(Some((wallets, through)));
     }
 
-    /// Whether a log of `wallet` above `block` is still held: in an open group, ready but held
-    /// back, or held for a refetch. One that went out already holds nothing back.
-    pub(crate) fn holds_above(&self, wallet: Wallet, block: BlockNumber) -> bool {
-        let holds = |held: &SequencedLog| {
-            held.log.block > block
-                && self
-                    .pairs(&held.log.event)
-                    .iter()
-                    .any(|(moved, _)| *moved == wallet)
-        };
-        self.groups
+    /// The paused wallets none of whose held logs lies above `block`, in an open group, ready
+    /// but held back, or held for a refetch: one scan, whatever the number of wallets. A log that
+    /// went out already holds nothing back.
+    pub(crate) fn paused_clear_above(&self, block: BlockNumber) -> BTreeSet<Wallet> {
+        let mut clear: BTreeSet<Wallet> = self.paused.keys().copied().collect();
+        let held = self
+            .groups
             .values()
             .flat_map(|group| &group.logs)
             .chain(self.ready.values())
-            .chain(self.refetching.values().flat_map(|request| &request.held))
-            .any(holds)
+            .chain(self.refetching.values().flat_map(|request| &request.held));
+        for log in held {
+            if clear.is_empty() {
+                break;
+            }
+            if log.log.block > block {
+                for (wallet, _) in self.pairs(&log.log.event) {
+                    clear.remove(&wallet);
+                }
+            }
+        }
+        clear
     }
 
     /// Ends one pause of `wallet`; its held logs go out in order once none is left. Returns
