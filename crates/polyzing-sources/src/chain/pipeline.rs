@@ -635,9 +635,9 @@ struct Unsent {
     positions: Vec<PositionFact>,
     /// Facts at or below this block are final: the range a sweep applies, or the cursor.
     final_through: Option<BlockNumber>,
-    /// Legs at or below this block are final: `final_through`, or past it for late fills whose
-    /// headers their round checked.
-    legs_final_through: Option<BlockNumber>,
+    /// The blocks and hashes of its legs that their round's numbered headers showed at or below
+    /// `finalized`: those legs are final also past `final_through`.
+    checked: BTreeSet<(BlockNumber, BlockHash)>,
     /// Made by a sweep, whose retractions are final.
     in_sweep: bool,
     /// Block times already known for it, by block and hash, such as the headers its sweep read.
@@ -968,10 +968,10 @@ struct Chain<S> {
     positions_pending: HashMap<FactKey, PendingPosition>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
-    /// While a round hands its late logs on: the last block of S1's window past its range.
-    /// Every late fill's header was checked, so their legs are final up to there; every other
-    /// fact only up to `final_through`.
-    late_final_through: Option<BlockNumber>,
+    /// While a round hands its logs on: the blocks and hashes its numbered headers showed at or
+    /// below `finalized`. A leg at one of them, as one S1's window fetched past the range, is
+    /// final; every other fact only up to `final_through`.
+    checked_blocks: BTreeSet<(BlockNumber, BlockHash)>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
     /// two subscriptions matched, or a range swept again, is handed on once.
     late_handed: HashMap<LogKey, BlockNumber>,
@@ -1065,7 +1065,7 @@ where
             doubtful: BTreeMap::new(),
             positions_pending: HashMap::new(),
             final_through: None,
-            late_final_through: None,
+            checked_blocks: BTreeSet::new(),
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
@@ -1330,7 +1330,7 @@ where
         self.doubtful.clear();
         self.positions_pending.clear();
         self.final_through = None;
-        self.late_final_through = None;
+        self.checked_blocks.clear();
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
@@ -3041,6 +3041,12 @@ where
             metrics::counter!("sweep_missing_total").increment(missing);
         }
         self.final_through = Some(round.to.number);
+        self.checked_blocks = checked
+            .headers
+            .iter()
+            .filter(|(number, _)| **number <= round.finalized)
+            .map(|(number, header)| (*number, header.hash))
+            .collect();
         let mut settled = match self.redeliver(&round, refetched).await {
             Ok(refetched_late) => {
                 let mut late = std::mem::take(&mut round.late);
@@ -3056,10 +3062,7 @@ where
                     .iter()
                     .map(|(number, header)| ((*number, header.hash), header.time))
                     .collect();
-                // What S1's window fetched past the range is final and header-checked like it.
-                self.late_final_through = round.trades_through;
                 let applied = self.apply_late(late, &round.provider, times).await;
-                self.late_final_through = None;
                 if applied.is_ok()
                     && let Some(through) = Self::trades_judged_through(&round, disputed)
                 {
@@ -3069,6 +3072,7 @@ where
             }
             Err(error) => Err(error),
         };
+        self.checked_blocks.clear();
         if settled.is_ok() {
             settled = self
                 .settle(&round, retracted, &canonical, &checked.headers, now)
@@ -3458,15 +3462,22 @@ where
                 .flat_map(|(lowest, highest)| [lowest, highest])
                 .chain(positions.iter().filter_map(fact_block)),
         );
-        let final_through = self
-            .final_through
-            .or(self.cursor.map(|cursor| cursor.number));
+        let checked = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } => Some((leg.block, leg.block_hash?)),
+                LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
+            })
+            .filter(|at| self.checked_blocks.contains(at))
+            .collect();
         self.unsent.push_back(Unsent {
             made,
             updates,
             positions,
-            final_through,
-            legs_final_through: final_through.max(self.late_final_through),
+            final_through: self
+                .final_through
+                .or(self.cursor.map(|cursor| cursor.number)),
+            checked,
             in_sweep: self.final_through.is_some(),
             times,
             blocks,
@@ -3595,7 +3606,7 @@ where
             updates,
             positions,
             final_through,
-            legs_final_through,
+            checked,
             in_sweep,
             times,
             ..
@@ -3663,12 +3674,15 @@ where
                     {
                         leg.market = link.clone();
                     }
-                    let finality = if legs_final_through.is_some_and(|through| leg.block <= through)
-                    {
-                        Finality::Final
-                    } else {
-                        Finality::Pending
-                    };
+                    let proven = leg
+                        .block_hash
+                        .is_some_and(|hash| checked.contains(&(leg.block, hash)));
+                    let finality =
+                        if proven || final_through.is_some_and(|through| leg.block <= through) {
+                            Finality::Final
+                        } else {
+                            Finality::Pending
+                        };
                     let row = if self.coverage.get(ChainFilter::Wallet(leg.wallet)).is_some() {
                         fill_row(&leg, revision, occurred_at, FillState::Current)
                     } else {

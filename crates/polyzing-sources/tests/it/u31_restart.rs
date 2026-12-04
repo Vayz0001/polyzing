@@ -1417,6 +1417,98 @@ async fn a_trade_removed_live_is_not_included_again_once_s1_started_again_while_
     );
 }
 
+/// A followed wallet's fill the store refuses holds finality back while S1, refused for a while,
+/// is live again with its feed gap still open, so its sweeps fetch it past their range. A trade
+/// S1 alerted live there is removed live though its block stays canonical; the sweep that
+/// fetches it includes it again once its header shows its hash. S1 then stops, the wallet still
+/// followed, while finality stays held for over 400 heads: the trade was included again final.
+#[tokio::test]
+async fn a_trade_included_again_past_the_range_once_its_header_is_checked_goes_out_final() {
+    let followed = wallet(45);
+    let both = || {
+        interest(
+            &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+            &[followed],
+        )
+    };
+    let mut rig = Rig::new(both()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_fills = true;
+    rig.block(vec![Spec::fill(
+        160_000,
+        followed,
+        Some(wallet(63)),
+        7,
+        2_000_000,
+    )])
+    .await;
+    // Past the 300 blocks of the range the wallet holds finality at.
+    for _ in 0..320 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().refuse_trades = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    // The sweeps fail while S1 is live again, so none judges what S1 missed up to where it went
+    // live before the trade.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.refuse_trades = false;
+    }
+    for tx in 0..20 {
+        let fill = Spec::fill(160_100 + tx, wallet(46), None, 7, 2_000_000);
+        rig.block(vec![fill.clone()]).await;
+        rig.block(Vec::new()).await;
+        if rig.alerts(&fill.leg()) == 1 {
+            break;
+        }
+        assert!(tx < 19, "precondition: S1 is live again");
+    }
+    let trade = Spec::fill(160_001, wallet(46), None, 7, 2_000_000);
+    let b = rig.block(vec![trade.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&trade.leg()), 1, "precondition: alerted live");
+    let hash = rig.model().hash_of(b);
+    rig.removed(b, &hash, std::slice::from_ref(&trade)).await;
+    assert_eq!(
+        rig.retractions(&trade.leg()),
+        1,
+        "precondition: removed live"
+    );
+    rig.model().fail_sweeps = false;
+    rig.until("the trade is included again", 400, |rig| {
+        rig.alerts(&trade.leg()) == 2
+    })
+    .await;
+    assert!(
+        rig.cursor() < b,
+        "precondition: finality is held below the trade"
+    );
+    rig.set_interest(interest(&[SourcePart::WalletActivity], &[followed]));
+    for _ in 0..450 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.cursor() < b,
+        "precondition: finality was held all along"
+    );
+    rig.faults().record_fills = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
+        .await;
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "the trade included again stayed pending"
+    );
+}
+
 /// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the
 /// outage, and S1 is still capped once, at an hour below the head after it.
 #[tokio::test]
