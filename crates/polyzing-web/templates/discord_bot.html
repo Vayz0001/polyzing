@@ -1,0 +1,48 @@
+{#- The Discord bot page (U17b). Without a bot: a Discord webhook destination suggested first, then
+    the steps to make a bot and the Compose secrets snippet that hands its token to PolyZing. With
+    one: the invite link, the servers (guilds) the bot is in that this account owns, and how to
+    make a bot channel destination through the API, which the destination form cannot yet. The page
+    never holds the token. Text is escaped by default; no filter turns that off.
+    htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
+    token. -#}
+{%- extends "base.html" -%}
+{%- block title %}Discord bot · PolyZing{% endblock -%}
+{%- block content %}
+<div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
+<h1>Discord bot</h1>
+{%- match bot %}
+{%- when Bot::NotConfigured %}
+<p role="status">No Discord bot is set up.</p>
+<p><strong>The quickest way to get alerts in Discord needs no bot:</strong> create a webhook in your channel's settings (Integrations, Webhooks), then paste its URL into a <a href="/destinations/new">new Discord webhook destination</a>.</p>
+<p>A bot lets you pick servers, channels and roles from lists instead. To set one up:</p>
+<ol class="steps">
+  <li>In the <a href="https://discord.com/developers/applications" rel="noopener noreferrer">Discord Developer Portal</a>, create an application, open <em>Bot</em>, and reset and copy its token. It needs no privileged intents.</li>
+  <li>Save the token in a file outside your checkout, such as <code>/srv/polyzing-secrets/discord_token</code>, so it is never committed. Never put it in <code>.env</code> or in an <code>environment:</code> entry.</li>
+  <li>Let the container read it. A Compose secret keeps the host file's owner and mode, and PolyZing runs as UID 65532, so either hand the file to that user (<code>sudo chown 65532 /srv/polyzing-secrets/discord_token</code>, then <code>sudo chmod 0400 /srv/polyzing-secrets/discord_token</code>) or make it mode 0444 inside a directory only you can enter (<code>chmod 0700 /srv/polyzing-secrets</code>).</li>
+  <li>Hand the file to PolyZing as a Compose secret, then run <code>docker compose up -d</code>:
+<pre><code>{{ compose }}</code></pre>
+  Outside Docker, set <code>POLYZING_DISCORD_TOKEN_FILE</code> to the file's path and restart PolyZing.</li>
+  <li>Open this page again: it shows the link that adds the bot to your server.</li>
+</ol>
+{%- when Bot::Ready with { invite, guilds } %}
+<p><a class="button" href="{{ invite }}" rel="noopener noreferrer">Add the bot to a server</a></p>
+<p>The bot asks only to view channels, send messages and embed links. Give it access to the channels it should post in.</p>
+<h2>Servers</h2>
+  {%- match guilds %}
+  {%- when Ok(guilds) %}
+    {%- if guilds.is_empty() %}
+<p>The bot is not in any of your servers yet. Add it with the link above, then reload this page.</p>
+    {%- else %}
+<ul class="guilds">
+      {%- for guild in guilds %}
+  <li>{{ guild.name }} <code>{{ guild.id }}</code></li>
+      {%- endfor %}
+</ul>
+<p>To post alerts in one of their channels, create a bot channel destination through the API for now: <code>POST /v1/destinations</code> with kind <code>discord_bot_channel</code> and a config holding the <code>guild_id</code> and <code>channel_id</code>. <code>GET /v1/discord/guilds/{guild}/channels</code> lists the channels the bot can post in. The <a href="/v1/openapi.yaml">API document</a> describes both. The destination form does not offer bot channels yet.</p>
+    {%- endif %}
+  {%- when Err(error) %}
+<p role="alert">{{ error }}</p>
+  {%- endmatch %}
+{%- endmatch %}
+</div>
+{%- endblock %}

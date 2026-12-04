@@ -13,6 +13,7 @@ Set environment variables before starting PolyZing. `polyzing config check` vali
 | `POLYZING_BACKUP_AT` | `03:30` | Daily backup time, UTC `HH:MM`. |
 | `POLYZING_BACKUP_KEEP` | `7` | Number of newest snapshots kept by the daily job; minimum 1. |
 | `POLYZING_WEBHOOK_ALLOWED_CIDRS` | Empty | Comma-separated CIDRs exempted from normal webhook egress restrictions. Leave unset outside controlled tests. |
+| `POLYZING_DISCORD_TOKEN_FILE` | Unset | Path to a file holding the Discord bot token, such as a Compose secret. Unset means no bot: the bot page shows the setup steps and bot-channel destinations are unavailable. The token is never stored or logged. |
 | `POLYZING_DISCORD_PROXY` | Unset | Replacement Discord HTTP(S) origin for tests. Not a forward proxy. |
 | `POLYZING_LIMIT_RULES` | `unlimited` | Rules per tenant. |
 | `POLYZING_LIMIT_ANY_RULES` | `200` | Rules with unrestricted subjects per tenant. |
@@ -21,7 +22,7 @@ Set environment variables before starting PolyZing. `polyzing config check` vali
 | `POLYZING_LIMIT_BOOK_TOKENS` | `unlimited` | Book tokens; built-in market feeds are not yet available. |
 | `POLYZING_LIMIT_DETECTORS_PER_TOKEN` | `16` | Distinct book detectors per token; built-in market feeds are not yet available. |
 | `POLYZING_LIMIT_DESTINATIONS` | `unlimited` | Destinations per tenant. |
-| `POLYZING_LIMIT_DESTINATION_KINDS` | `all` | Allowed kinds. To restrict the current kinds, use `webhook`, `discord_webhook`, or both separated by a comma. |
+| `POLYZING_LIMIT_DESTINATION_KINDS` | `all` | Allowed kinds. To restrict the current kinds, use `webhook`, `discord_webhook`, `discord_bot_channel`, or several separated by commas. |
 | `POLYZING_LIMIT_SOURCES` | `unlimited` | Connector sources per tenant. |
 | `POLYZING_LIMIT_MEMBERS` | `unlimited` | Members per tenant. |
 | `POLYZING_LIMIT_DELIVERIES_PER_DAY` | `unlimited` | Daily deliveries per tenant. |
