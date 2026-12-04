@@ -1855,6 +1855,22 @@ impl Rig {
         n
     }
 
+    /// Mines a block with no logs but announces the head of the older block `shown`, as a socket
+    /// that lags the chain while it still sends heads, waits until the chain task read it, and
+    /// lets two seconds pass.
+    pub(crate) async fn block_showing(&mut self, shown: u64) -> u64 {
+        let (n, _) = self.mine_notes(&[]);
+        assert!(self.announce_head(shown) > 0, "no fake carries the heads");
+        let read = self.until_head_read(shown).await;
+        assert!(
+            read.is_ok(),
+            "the chain task ended before it read head {shown}"
+        );
+        self.second().await;
+        self.second().await;
+        n
+    }
+
     /// Mines an empty block and announces its head to whichever fake carries the heads, then
     /// lets two seconds pass without waiting for jobs, which may be held up on purpose.
     pub(crate) async fn block_quietly(&mut self) -> u64 {

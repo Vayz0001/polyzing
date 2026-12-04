@@ -3714,6 +3714,61 @@ async fn a_trade_s1_s_socket_left_out_released_by_a_sweep_is_capped_at_its_final
     );
 }
 
+/// As above, but the hot socket keeps sending heads, one every 12 seconds, each the block after
+/// the last it sent: it lags ever further behind the chain without a gap, and the standby, down,
+/// never takes over. Over an hour on, the sweep that finds the trade reads no head, the socket's
+/// last one still within the sequencer's window of the trade. The trade still obeys the hour the
+/// sweep's `finalized` shows, and lies in a cap gap.
+#[tokio::test]
+async fn a_trade_s1_s_lagging_socket_left_out_is_capped_at_the_finalized_block_a_sweep_read() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.down = Down::Standby;
+    }
+    let trade = Spec::fill(253_600, wallet(46), None, 7, 2_000_000);
+    let n = rig.block_with(vec![trade.clone()], false).await;
+    let mut shown = n;
+    for block in 1..=(1_800 + DEPTH + 2) {
+        if block % 6 == 0 {
+            shown += 1;
+            rig.block_showing(shown).await;
+        } else {
+            rig.block_without_head(Vec::new()).await;
+        }
+    }
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        0,
+        "precondition: nothing found the trade while the sweeps failed"
+    );
+    rig.model().fail_sweeps = false;
+    rig.until_quiet("finality reaches the trade", 600, |rig| rig.cursor() >= n)
+        .await;
+    assert!(
+        rig.health()
+            .head
+            .is_some_and(|head| head.number.get() < n + 400),
+        "precondition: the socket's head stayed within the sequencer's window of the trade"
+    );
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
 /// Ticks a second at a time until the health the chain task publishes each second shows block
 /// `shown`, which only the standby's poll reads. The chain task never waits for the poll, whose
 /// request and answer go through the runtime's IO driver: a tick that keeps the runtime busy

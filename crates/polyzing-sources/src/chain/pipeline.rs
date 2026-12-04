@@ -3782,12 +3782,16 @@ where
                 self.unsent.push_front(batch);
                 return Ok(());
             }
-            if batch.made == Made::Swept && !self.cap_late_trades(&batch).await {
+            // A sweep can hand a log the sockets never brought to the sequencer inside its window,
+            // released rather than late, while a socket that lags the chain keeps its head there
+            // without a gap: that log obeys the hour too.
+            let swept_or_released = matches!(batch.made, Made::Swept | Made::Released);
+            if swept_or_released && !self.cap_late_trades(&batch).await {
                 self.unsent.push_front(batch);
                 return Ok(());
             }
-            if batch.made == Made::Swept {
-                // A late leg no running filter covers by the time it can go is not sent: S1's cap
+            if swept_or_released {
+                // A leg no running filter covers by the time it can go is not sent: S1's cap
                 // passed it while it waited, or its filter stopped. One the engine holds, which
                 // went out before, still goes unchanged, to confirm what went out; changed, it
                 // would be a new fact for every rule without an alert on it, over the cap.
@@ -3814,9 +3818,9 @@ where
         Ok(())
     }
 
-    /// Caps S1 at the newest head a provider shows before the late `batch` goes when it holds an
-    /// S1 leg over an hour below that head, as a sweep judging S1's cap would: a trade the live
-    /// provider left out, found by a sweep that lags, obeys the same hour as one S1 missed live,
+    /// Caps S1 at the newest head a provider shows before a swept or released `batch` goes when it
+    /// holds an S1 leg over an hour below that head, as a sweep judging S1's cap would: a trade the
+    /// live provider left out, found by a sweep that lags, obeys the same hour as one S1 missed live,
     /// so it is not sent and lies in the cap's `BackfillCap` gap. A leg a wallet filter covers is
     /// never capped, nor one the engine holds (`Chain::recorded`, read for the batch), which
     /// alerted when it first went out. False when the gap could not be recorded.
