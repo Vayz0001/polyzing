@@ -2817,3 +2817,150 @@ async fn a_found_row_whose_leg_never_lands_lets_its_marks_go_once_found_wait_end
     assert!(h.lane.retractions(&maker).is_empty(), "{:?}", h.lane.took());
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_removed_log_in_a_receipt_is_no_evidence_against_a_role_mismatch() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    let (fill, row, maker) = chain_first_race(&mut h, 9_501, followed).await;
+    // The receipt also carries a removed log of the followed wallet's maker fill at the key.
+    let made = Spec::fill(fill.tx, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    assert_eq!(made.leg(), maker);
+    for fake in [&h.rig.hot, &h.rig.standby] {
+        let (model, mined, made) = (Arc::clone(&h.rig.model), Arc::clone(&h.mined), made.clone());
+        fake.on("eth_getTransactionReceipt", move |params| {
+            let tx = params[0].as_str().unwrap_or_default();
+            let model = lock(&model);
+            let mut receipt = receipt_json(&model, &lock(&mined), &BTreeSet::new(), tx);
+            let block = number_of(&receipt["blockNumber"]);
+            let hash = receipt["blockHash"].as_str().map(str::to_owned);
+            if let (Some(n), Some(hash), Some(logs)) = (block, hash, receipt["logs"].as_array_mut())
+            {
+                logs.push(model.log_json(n, 1, &made, true, &hash));
+            }
+            RpcReply::Result(receipt)
+        });
+    }
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert_eq!(
+        h.lane.retractions(&maker),
+        [RetractReason::RoleMismatch],
+        "{:?}",
+        h.lane.took()
+    );
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_role_mismatch_whose_leg_an_earlier_receipt_of_its_transaction_handed_on_still_alerts_once()
+ {
+    let (followed, other) = (wallet(0x0f), wallet(0x1a));
+    let mut h = Harness::new(following(&[followed, other])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    let fill = Spec::fill(9_601, followed, None, 7, 1_000_000);
+    lock(&h.lane.suppressed).insert(fill.leg());
+    let n = h.block(vec![fill.clone()], true).await;
+    // Its receipt also has the other wallet's maker fill, which no subscription heard.
+    let made = Spec::fill(9_601, other, Some(wallet(0x0e)), 8, 1_000_000);
+    lock(&h.mined).get_mut(&n).unwrap().push(made.clone());
+    h.until_final(&fill.leg()).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.cursor_past(row.at).await;
+    // At a cursor that stands, the other wallet's row brings in the transaction's covered legs,
+    // the taker leg among them, before failover's maker leg alerts.
+    let stalled = h.stall().await;
+    h.feeds.add(TradeFeed::Full, row_of(&made, n, 1_000_000));
+    h.until("the other wallet's receipt is found", 10, |h| {
+        h.stats().found == 1
+    })
+    .await;
+    assert_eq!(h.lane.alerts(&made.leg()), 1);
+    assert_eq!(h.lane.alerts(&fill.leg()), 0, "a cooldown stopped it");
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    assert_eq!(maker, leg_in(&fill, Role::Maker));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.turns(3).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stands");
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        1,
+        "the replacement fires: {:?}",
+        h.lane.took()
+    );
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_role_mismatch_is_not_settled_before_its_chain_leg_went_again_so_a_crash_loses_no_replacement()
+ {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // A crash resumes from the reconciled_through committed before it.
+    h.until("a reconciled_through is committed", 30, |h| {
+        h.lane
+            .took()
+            .iter()
+            .any(|took| matches!(took, Took::Cursor(_)))
+    })
+    .await;
+    let (fill, row, maker) = chain_first_race(&mut h, 9_701, followed).await;
+    let n = h.rig.model().head;
+    // A chain task started afresh knows no header of the fill's block, and no provider serves
+    // it: the leg its receipt sends again waits for it.
+    h.stop().await;
+    h.hide_headers();
+    let block = (FIRST_BLOCK..=n)
+        .find(|n| {
+            lock(&h.mined)
+                .get(n)
+                .is_some_and(|specs| specs.iter().any(|spec| spec.tx == fill.tx))
+        })
+        .unwrap();
+    lock(&h.hidden).insert(block);
+    h.start().await;
+    // The reconciler's turns are not awaited from here: its read may wait on the chain task.
+    h.next_turn = None;
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    for _ in 0..60 {
+        h.block(Vec::new(), true).await;
+    }
+    assert_eq!(h.lane.alerts(&fill.leg()), 0, "its header is not served");
+    assert!(
+        h.lane.retractions(&maker).is_empty(),
+        "no retraction before the chain leg went again: {:?}",
+        h.lane.took()
+    );
+    // A crash; the header is served after it.
+    h.stop().await;
+    lock(&h.hidden).clear();
+    h.start().await;
+    h.turns(4).await;
+    assert_eq!(
+        h.lane.retractions(&maker),
+        [RetractReason::RoleMismatch],
+        "{:?}",
+        h.lane.took()
+    );
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        1,
+        "the replacement fires: {:?}",
+        h.lane.took()
+    );
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    h.stop().await;
+}

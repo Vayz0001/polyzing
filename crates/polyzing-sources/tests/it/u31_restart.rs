@@ -2837,3 +2837,67 @@ async fn a_wallet_whose_held_log_lapses_stays_exact_as_the_sweep_hands_the_log_l
     );
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
 }
+
+/// S1 live while recorded revisions cannot be read, for two hours: its trades' batches wait, the
+/// pending cap drops those it passes, and the sweeps hand their logs on late once revisions are
+/// read again. None goes out more than an hour late.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_drops_while_their_revisions_cannot_be_read_stay_capped() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 3_600, 100, 150_000).await;
+    rig.faults().lookup = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// S1 refused and the sweeps failing for 80 minutes, then S1 live again, with no trade, for 50
+/// minutes before a followed wallet's fill is heard live in a block whose head is lost and whose
+/// header no provider serves for ten minutes. Its batch waits for the header, and the late S1
+/// trades the capping sweep hands on wait behind it. None of them goes out more than an hour late.
+#[tokio::test]
+async fn late_s1_trades_queued_behind_a_batch_waiting_for_its_header_are_capped_again() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 160_000).await;
+    rig.model().refuse_trades = false;
+    s1.blocks(&mut rig, 1_500, 100_000, 0).await;
+    let fill = Spec::fill(165_000, followed, Some(wallet(63)), 7, 2_000_000);
+    let hidden = rig.model().head + 1;
+    rig.model().hide_headers.insert(hidden);
+    assert_eq!(rig.block_without_head(vec![fill.clone()]).await, hidden);
+    rig.model().fail_sweeps = false;
+    s1.blocks(&mut rig, 300, 100_000, 0).await;
+    rig.model().hide_headers.clear();
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}

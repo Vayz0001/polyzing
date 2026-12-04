@@ -265,6 +265,8 @@ pub(crate) struct Model {
     pub(crate) misnumber_headers: HashSet<u64>,
     /// The standby fails to serve a block header asked for by hash while set.
     pub(crate) standby_hides_headers: bool,
+    /// Blocks whose header both providers fail to serve, by number or by hash, while listed.
+    pub(crate) hide_headers: HashSet<u64>,
     /// The standby fails `eth_getLogs` by block hash while set.
     pub(crate) standby_fails_logs_at: bool,
     /// Blocks of the forks with these salts are this many seconds later than the others.
@@ -1189,6 +1191,12 @@ impl Rig {
                     block["number"] = Value::from(format!("{:#x}", n + 1));
                     return RpcReply::Result(block);
                 }
+                if numbered && model.hide_headers.contains(&n) {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
+                    };
+                }
                 if on_hot && model.hot_hides.contains(&n) && params[0].as_str() != Some("latest") {
                     return RpcReply::Error {
                         code: -32_000,
@@ -1221,6 +1229,12 @@ impl Rig {
                 let block =
                     model.block_json_by_hash(params[0].as_str().unwrap_or_default(), on_hot);
                 let n = block.get("number").map(number);
+                if n.is_some_and(|n| model.hide_headers.contains(&n)) {
+                    return RpcReply::Error {
+                        code: -32_000,
+                        message: "header unavailable".to_owned(),
+                    };
+                }
                 if on_hot && n.is_some_and(|n| model.hot_hides.contains(&n)) {
                     return RpcReply::Error {
                         code: -32_000,
