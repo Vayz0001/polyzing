@@ -15,9 +15,13 @@
 //!   tried again, and what depends on it waits.
 //! - **Backfills** run once a new subscription or a feed gap's subscription is live again, up to
 //!   the feed's current head; the wallets they concern are paused in the sequencer meanwhile.
+//!   What a sweep delivered of a paused wallet goes out all the same once nothing of it above is
+//!   held, so a gap whose live mark never comes holds back neither its logs nor finality.
 //! - **Sweeps** (`finality.rs`) deliver what the live feed missed, retract on positive evidence
 //!   and send the finality step after the range's facts, capped below the sequencer's lowest
-//!   held block and below every filter that started while the sweep was out.
+//!   held block and below every filter that started while the sweep was out. While the sockets'
+//!   head is stale they read the head over HTTPS, so the late floor and the pending cap follow
+//!   the chain.
 //! - **Facts** carry their block's time as `occurred_at`, so the engine records, and does not
 //!   deliver, a fact from before a rule version's activation.
 //! - **Memory** stays bounded when finality stalls: the sequencer and legs keep 400 blocks, and
@@ -65,10 +69,11 @@ use crate::chain::blocktime::BlockTimes;
 use crate::chain::contracts::{ContractRegistry, ContractRole};
 use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
 use crate::chain::decode::{ChainEvent, DecodeError, DecodedLog, Decoder};
-use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
+use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus, STALE_AFTER};
 use crate::chain::finality::{
     self, Checked, Checks, Evidence, FinalityState, HeadRead, Lacking, PENDING_CAP_BLOCKS, Pending,
     SWEEP_EVERY, SweepPlan, Swept, TradesCap, TradesJudged, leg_identity, leg_key, leg_parts,
+    wallets_of,
 };
 use crate::chain::legs::{LegAggregator, LegUpdate};
 use crate::chain::provider::{Provider, ProviderRole, SubscriptionId};
@@ -668,7 +673,8 @@ struct Unsent {
     /// them, unchanged: set as the batch goes (see [`Chain::send_unsent`]).
     unchanged_only: HashSet<FactKey>,
     /// Released legs a followed wallet's filter covered when they were released: never S1's
-    /// alone, so S1's cap never passes them, even once the wallet is unfollowed.
+    /// alone, so S1's cap never passes them, even once the wallet is unfollowed. Late legs the
+    /// pending cap dropped from such a batch keep it (`Chain::covered_dropped`).
     wallet_covered: HashSet<FactKey>,
 }
 
@@ -845,6 +851,10 @@ struct Flight {
     started: BTreeSet<ChainFilter>,
     /// Blocks seen removed live meanwhile.
     removed: BTreeMap<BlockHash, BlockNumber>,
+    /// It reads the head only because the sockets' head is stale: the head is taken past theirs
+    /// as for any read (see [`Chain::swept`]), but finality lag keeps counting from `finalized`,
+    /// as while no sweep reads the head (`Chain::swept_head`).
+    stale_read: bool,
 }
 
 /// A swept range in its second phase.
@@ -976,8 +986,9 @@ struct Chain<S> {
     /// staleness is measured on the sockets' receipt time. A head a sweep read over HTTPS is not
     /// one, though it may be `head`.
     socket_head: Option<(ChainBlock, UtcMillis)>,
-    /// The newest head a sweep read over HTTPS: finality lag counts from it too, since the
-    /// sockets' head may be stale.
+    /// The newest head a sweep read over HTTPS to judge S1's cap on: finality lag counts from it
+    /// too, since the sockets' head may be stale. A read made only because they are stale is not
+    /// one (`Flight::stale_read`).
     swept_head: Option<BlockNumber>,
     finalized: Option<BlockNumber>,
     last_trade_log_at: Option<UtcMillis>,
@@ -1041,6 +1052,15 @@ struct Chain<S> {
     /// as for any S1 missed live (`Chain::judge_dropped`), so none goes out over an hour below the
     /// head and none is fetched below the cap.
     trades_dropped: Option<(BlockNumber, BlockNumber)>,
+    /// Released legs a followed wallet's filter covered (`Unsent::wallet_covered`) that the
+    /// pending cap dropped unsent, with their block, until finality passes it: the sweeps hand
+    /// them on late, also through S1 alone once the wallet is unfollowed, and S1's hour does not
+    /// cap them then either. They are not among `trades_dropped`.
+    covered_dropped: HashMap<FactKey, BlockNumber>,
+    /// The highest block of a wallet log (S2/S3) handed to the sequencer, by each followed wallet
+    /// it moves, until finality passes it: a paused wallet with none above the last block a round
+    /// delivered whole holds back nothing a later log must follow (see [`Chain::drain`]).
+    wallet_fed: HashMap<Wallet, BlockNumber>,
     counters: Counters,
     logs_read: u64,
     checked_at: Option<UtcMillis>,
@@ -1125,6 +1145,8 @@ where
             stalled: BTreeSet::new(),
             trades_missed: None,
             trades_dropped: None,
+            covered_dropped: HashMap::new(),
+            wallet_fed: HashMap::new(),
             trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
@@ -1324,6 +1346,7 @@ where
             self.coverage.remove(*filter);
             if let ChainFilter::Wallet(wallet) = filter {
                 self.ledger.dropped(*wallet);
+                self.wallet_fed.remove(wallet);
             }
         }
         let stopped: Vec<Awaiting> = self
@@ -1388,6 +1411,8 @@ where
         self.late_handed.clear();
         self.found_unseen.clear();
         self.trades_dropped = None;
+        self.covered_dropped.clear();
+        self.wallet_fed.clear();
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
     }
@@ -1611,6 +1636,45 @@ where
         }
     }
 
+    /// Releases what each paused wallet holds through the last block `round` delivered whole,
+    /// when the round was planned with it followed and no log of it above that block reached the
+    /// sequencer (`wallet_fed`): those are all of its logs there, in block order, so the pause
+    /// holds back nothing that a later log must follow. Without it, a feed gap whose live mark
+    /// never comes, as while the sockets are stale or refuse its subscription, holds its wallets'
+    /// logs, and every finality step, below their first held block until the sockets are back.
+    /// Each wallet stays paused as often as it was, so what comes later still waits for its
+    /// gap's backfill or the sweeps. Called where [`Self::recovered`] is.
+    fn drain(&mut self, round: &Round, canonical: &BTreeMap<BlockNumber, BlockHash>) {
+        let Some(delivered) = self.delivered(round, canonical) else {
+            return;
+        };
+        let drained: Vec<Wallet> = round
+            .flight
+            .started
+            .iter()
+            .filter_map(|filter| match filter {
+                ChainFilter::Wallet(wallet) => Some(*wallet),
+                ChainFilter::Trades | ChainFilter::Resolutions => None,
+            })
+            .filter(|wallet| {
+                self.coverage.get(ChainFilter::Wallet(*wallet)).is_some()
+                    && self
+                        .wallet_fed
+                        .get(wallet)
+                        .is_none_or(|fed| *fed <= delivered)
+            })
+            .collect();
+        for wallet in drained {
+            let mut pauses = 0_u32;
+            while self.sequencer.resume_wallet(wallet) {
+                pauses = pauses.saturating_add(1);
+            }
+            for _ in 0..pauses {
+                self.sequencer.pause_wallet(wallet);
+            }
+        }
+    }
+
     // --- the feed ---
 
     async fn on_feed(&mut self, event: FeedEvent) -> Result<(), ChainError> {
@@ -1670,6 +1734,17 @@ where
         Ok(())
     }
 
+    /// `log`, a wallet log, goes to the sequencer: the followed wallets it moves have a log there
+    /// (`wallet_fed`).
+    fn note_fed(&mut self, log: &DecodedLog) {
+        for wallet in wallets_of(log) {
+            if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
+                let fed = self.wallet_fed.entry(wallet).or_insert(log.block);
+                *fed = (*fed).max(log.block);
+            }
+        }
+    }
+
     async fn on_log(
         &mut self,
         provider: &ProviderName,
@@ -1703,6 +1778,9 @@ where
             return Ok(());
         }
         let wallet_log = (subscription.stream != Stream::Trades).then(|| log.clone());
+        if let Some(log) = &wallet_log {
+            self.note_fed(log);
+        }
         let arrival = self.sequencer.on_log(provider, subscription, log);
         if arrival == Arrival::Late
             && let Some(log) = wallet_log
@@ -2258,6 +2336,11 @@ where
                         fresh.then_some((*subscription, log))
                     })
                     .collect();
+                for (subscription, log) in &logs {
+                    if subscription.stream != Stream::Trades {
+                        self.note_fed(log);
+                    }
+                }
                 // A refetched block is recent: a late log here is one the sweep delivers.
                 let _fetched = self.sequencer.on_refetched(&provider, refetch, logs);
             }
@@ -2418,7 +2501,7 @@ where
     /// goes out over an hour below the head. Both are judged at one head, so a leg judged old is
     /// capped. False when the gap could not be recorded.
     async fn recap_trades(&mut self) -> bool {
-        let Some(head) = self.status_head() else {
+        let Some(head) = self.newest_head() else {
             return true;
         };
         self.judge_dropped(head);
@@ -2500,7 +2583,7 @@ where
     }
 
     fn start_sweep(&mut self, now: UtcMillis) {
-        let Some(head) = self.status_head() else {
+        let Some(head) = self.newest_head() else {
             return;
         };
         self.judge_dropped(head);
@@ -2539,8 +2622,12 @@ where
             return;
         };
         // The sweep reads the head S1's cap is judged at itself: one from the sockets may be from
-        // before an outage, and waiting for a fresher one would hold every filter's sweeps.
+        // before an outage, and waiting for a fresher one would hold every filter's sweeps. It
+        // reads the head too while the sockets' head is stale, whatever runs: lag, the late floor
+        // and the pending cap then follow the chain, not the sockets' last head.
+        let stale_read = self.trades_missed.is_none() && self.sockets_stale(now);
         let head = match (self.trades_missed, self.trades_cap()) {
+            (None, _) if stale_read => HeadRead::Read,
             (None, _) => HeadRead::Skip,
             (Some(_), None) => HeadRead::Read,
             (Some(_), Some(cap)) => HeadRead::Judge(cap),
@@ -2563,6 +2650,7 @@ where
         self.sweep = SweepPhase::Fetching(Flight {
             started: self.coverage.filters().collect(),
             removed: BTreeMap::new(),
+            stale_read,
         });
     }
 
@@ -2579,6 +2667,13 @@ where
     /// HTTPS and `finalized`. Sockets stale since an outage would hide how far the chain went.
     fn newest_head(&self) -> Option<BlockNumber> {
         self.status_head().max(self.swept_head).max(self.finalized)
+    }
+
+    /// Whether the sockets brought no head for [`STALE_AFTER`] at `now`, or none at all.
+    fn sockets_stale(&self, now: UtcMillis) -> bool {
+        self.heads()
+            .1
+            .is_none_or(|received_at| now.saturating_duration_since(received_at) >= STALE_AFTER)
     }
 
     /// Blocks between the newest head known (see [`Self::newest_head`]) and the cursor (or the
@@ -2625,7 +2720,9 @@ where
                 return Ok(());
             }
         };
-        self.swept_head = self.swept_head.max(swept.head.map(|head| head.number));
+        if !flight.stale_read {
+            self.swept_head = self.swept_head.max(swept.head.map(|head| head.number));
+        }
         if let Some(head) = swept.head
             && self
                 .status_head()
@@ -3427,6 +3524,11 @@ where
         logs: Vec<DecodedLog>,
         fetch: Fetch,
     ) -> Fetched {
+        if subscription.stream != Stream::Trades {
+            for log in &logs {
+                self.note_fed(log);
+            }
+        }
         if fetch == Fetch::Checked {
             for log in &logs {
                 if self.sequencer.state(&log.key) == Some(LogState::Removed) {
@@ -3447,6 +3549,7 @@ where
         now: UtcMillis,
     ) -> Result<(), ChainError> {
         self.recovered(round, canonical);
+        self.drain(round, canonical);
         self.release().await?;
         for (key, block, hash) in retracted {
             self.pending.forget_leg(&key);
@@ -3561,6 +3664,8 @@ where
         self.trades_dropped = self
             .trades_dropped
             .filter(|(_, highest)| *highest > through);
+        self.covered_dropped.retain(|_, block| *block > through);
+        self.wallet_fed.retain(|_, block| *block > through);
         self.pending.prune_through(through);
         let caught_up = through == round.to.number && round.to.number < round.finalized;
         self.sweep = SweepPhase::Idle {
@@ -3728,25 +3833,23 @@ where
             })
             .filter(|at| self.checked_blocks.contains(at))
             .collect();
-        let wallet_covered = if made == Made::Released {
-            updates
-                .iter()
-                .filter_map(|update| match update {
-                    LegUpdate::Revised { leg, .. }
-                        if self
+        let wallet_covered = updates
+            .iter()
+            .filter_map(|update| match update {
+                LegUpdate::Revised { leg, .. } => {
+                    let key = leg.fact_key(ChainId::POLYGON);
+                    let covered = match made {
+                        Made::Released => self
                             .coverage
-                            .covers_block(ChainFilter::Wallet(leg.wallet), leg.block) =>
-                    {
-                        Some(leg.fact_key(ChainId::POLYGON))
-                    }
-                    LegUpdate::Revised { .. }
-                    | LegUpdate::Retracted { .. }
-                    | LegUpdate::Invalid { .. } => None,
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
+                            .covers_block(ChainFilter::Wallet(leg.wallet), leg.block),
+                        Made::Swept => self.covered_dropped.contains_key(&key),
+                        Made::Answered => false,
+                    };
+                    covered.then_some(key)
+                }
+                LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
+            })
+            .collect();
         self.unsent.push_back(Unsent {
             made,
             updates,
@@ -4533,8 +4636,9 @@ where
     /// `Unknown(finality_stalled)`. Facts not sent that released logs made go with it: those logs
     /// were pending too, so their wallets are among these, and the sweep hands their blocks again
     /// as late logs. An S1 leg among them was never sent, so it is capped like what S1 missed
-    /// live (`trades_dropped`). Fill rows owed stay (`fills_owed`). A leg in doubt that long is
-    /// given up (see [`Doubt`]).
+    /// live (`trades_dropped`), unless a followed wallet's filter covered it when it was released
+    /// (`covered_dropped`). Fill rows owed stay (`fills_owed`). A leg in doubt that long is given
+    /// up (see [`Doubt`]).
     fn cap_pending(&mut self) {
         let Some(head) = self.head else {
             return;
@@ -4549,21 +4653,25 @@ where
         }
         let s1_from = self.coverage.get(ChainFilter::Trades);
         let mut dropped = self.trades_dropped;
+        let covered_dropped = &mut self.covered_dropped;
         self.unsent.retain(|batch| {
             let kept = matches!(batch.made, Made::Swept | Made::Answered)
                 || batch.blocks.is_none_or(|(_, highest)| highest >= floor);
             if !kept {
-                let s1 = batch.updates.iter().filter_map(|update| match update {
-                    LegUpdate::Revised { leg, .. }
-                        if leg.role == Role::Taker
-                            && s1_from.is_some_and(|from| leg.block >= from) =>
+                let mut s1 = Vec::new();
+                for update in &batch.updates {
+                    let LegUpdate::Revised { leg, .. } = update else {
+                        continue;
+                    };
+                    let key = leg.fact_key(ChainId::POLYGON);
+                    if batch.wallet_covered.contains(&key) {
+                        covered_dropped.insert(key, leg.block);
+                    } else if leg.role == Role::Taker
+                        && s1_from.is_some_and(|from| leg.block >= from)
                     {
-                        Some(leg.block)
+                        s1.push(leg.block);
                     }
-                    LegUpdate::Revised { .. }
-                    | LegUpdate::Retracted { .. }
-                    | LegUpdate::Invalid { .. } => None,
-                });
+                }
                 dropped = bounds(
                     dropped
                         .into_iter()

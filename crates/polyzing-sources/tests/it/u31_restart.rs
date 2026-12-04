@@ -606,6 +606,64 @@ async fn an_outage_whose_s1_is_live_again_before_any_new_head_caps_s1_once_at_a_
     a_three_hour_outage_in_process(Recovery::LiveAtAStaleHead).await;
 }
 
+/// U31i: three hours of blocks while both providers are down, with only a followed wallet's
+/// filters running; the hot provider comes back first, carrying every subscription before its
+/// socket brings any head, while the sweeps run. No S1 gap makes the sweeps read the head, yet the
+/// sockets' head is three hours old: the sweeps read it over HTTPS all the same, so what they
+/// deliver from that far back is late, as it is once the sockets' heads come. S2 is complete and
+/// exact, and the wallet is not stalled.
+#[tokio::test]
+async fn an_outage_whose_wallet_is_live_again_before_any_new_head_keeps_s2_complete_and_exact() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let start = rig.model().head;
+    let mut wallet_fills = Vec::new();
+    let mut received = 0;
+    let blocks: Vec<Vec<Spec>> = (1..=5_400_u64)
+        .map(|offset| {
+            if offset % 100 == 50 {
+                let fill = Spec::fill(20_000 + offset, followed, Some(wallet(47)), 7, 2_000_000);
+                wallet_fills.push(fill.clone());
+                received += i64::try_from(offset).unwrap();
+                let transfer = Spec::transfer(30_000 + offset, wallet(47), followed, 13, offset);
+                vec![fill, transfer]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    rig.outage(blocks).await;
+    rig.model().down = Down::Standby;
+    rig.until_quiet("the hot provider carries the feed", 60, |rig| {
+        carries_all(rig, &rig.hot)
+    })
+    .await;
+    for _ in 0..22 {
+        rig.second().await;
+    }
+    // No socket sent a head: only a sweep's HTTPS read tells the chain task where it is.
+    assert_eq!(
+        rig.stats().head,
+        Some(BlockNumber::new(rig.model().head)),
+        "the sweeps read the head"
+    );
+    rig.model().down = Down::Neither;
+    let last = start + 5_400;
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
+        .await;
+    assert!(
+        wallet_fills.iter().all(|fill| rig.alerts(&fill.leg()) == 1),
+        "S2 is complete"
+    );
+    assert_eq!(size(&rig, followed, 13), received, "sizes are exact");
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "stalled: {:?}", book.stalled);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}
+
 /// The one S1 cap row: its first and last block.
 async fn the_one_cap(rig: &Rig) -> (u64, u64) {
     let gaps = rig.gap_reasons().await;

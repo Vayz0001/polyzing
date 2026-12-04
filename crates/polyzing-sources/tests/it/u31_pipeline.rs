@@ -3542,6 +3542,101 @@ async fn taker_leg_held_past_the_hour(followed: bool) -> (Rig, Spec, u64) {
     (rig, fill, n)
 }
 
+/// U31i: as `a_released_taker_leg_of_a_wallet_unfollowed_while_it_waited_past_the_hour_goes_out`,
+/// but the sockets' head goes on more than 400 blocks past the leg, so the pending cap drops its
+/// batch, and the sweeps hand the leg on again late through S1 alone. It was covered by the wallet
+/// when it was released: S1's hour does not cap it after the fact.
+#[tokio::test]
+async fn a_wallet_covered_taker_leg_the_pending_cap_dropped_goes_out_after_an_unfollow() {
+    let (rig, fill, n) = taker_leg_the_pending_cap_dropped(true).await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        1,
+        "the followed wallet's taker leg at {n} was capped once the pending cap dropped it"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        !gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "the leg at {n} lies in a cap gap; gaps {gaps:?}"
+    );
+}
+
+/// U31i: as above, but no wallet was followed: S1 alone brought the taker leg, so it obeys S1's
+/// hour once the pending cap dropped it, and lies in a cap gap.
+#[tokio::test]
+async fn an_s1_taker_leg_the_pending_cap_dropped_is_capped_past_the_hour() {
+    let (rig, fill, n) = taker_leg_the_pending_cap_dropped(false).await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
+/// S1 runs, and the taker's wallet is followed too when `followed`. The taker leg, released live,
+/// waits on failed reads of recorded revisions while the wallet is unfollowed and the sockets'
+/// heads go on past the hour, so the pending cap drops its batch; then the reads succeed, and
+/// finality passes the leg. Returns the rig, the fill and its block.
+async fn taker_leg_the_pending_cap_dropped(followed: bool) -> (Rig, Spec, u64) {
+    let taker = wallet(94);
+    let wallets: &[Wallet] = if followed { &[taker] } else { &[] };
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        wallets,
+    ))
+    .await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(94, taker, None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&fill.leg()), 0, "precondition: the leg waits");
+    assert!(
+        rig.stats().store_errors > 0,
+        "precondition: the read failed"
+    );
+    rig.set_interest(trades());
+    for _ in 0..(1_800 + DEPTH + 2) {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.stats().head.is_some_and(|head| head.get() > n + 400),
+        "precondition: the sockets' head went more than 400 blocks past the leg"
+    );
+    assert!(
+        [&rig.hot, &rig.standby].iter().all(|fake| !fake
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && !is_trades(params))),
+        "precondition: no wallet is followed"
+    );
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        0,
+        "precondition: the leg still waits"
+    );
+    rig.faults().lookup = false;
+    rig.until("finality passes the leg", 600, |rig| rig.cursor() >= n)
+        .await;
+    (rig, fill, n)
+}
+
 /// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
 /// down, so the standby carries the wallet's sockets and serves the sweeps under the same
 /// provider name; the clock one second before a sweep is due; and 406 blocks mined that no
@@ -3759,6 +3854,7 @@ async fn an_https_head_is_taken_only_more_than_400_blocks_past_the_sockets() {
 
 mod health;
 mod seams;
+mod stale_sockets;
 
 /// The finality states, by name.
 mod pipeline_state {

@@ -3,7 +3,8 @@
 //! step after each swept range (A §3.3, §3.9).
 //!
 //! A sweep runs in two phases off the chain task, which keeps reading the feed meanwhile. The
-//! first reads `finalized`, the head while S1's cap waits to be judged, the range's last header
+//! first reads `finalized`, the head while S1's cap waits to be judged or the sockets' head is
+//! stale, the range's last header
 //! and every running filter's logs over the range, and the facts `seen_facts` holds in it. The
 //! chain task then hands the logs to the sequencer, so a log missed live goes out `delayed`, and
 //! lists what it released or the engine recorded in the range that the sweep lacks. The second
@@ -375,7 +376,8 @@ pub struct SweepPlan {
 pub enum HeadRead {
     /// It does not.
     Skip,
-    /// It does, after `finalized`, with no S1 cap to judge at it: S1 does not run.
+    /// It does, after `finalized`, with no S1 cap to judge at it: S1 does not run, or missed
+    /// nothing live and the read stands in for the sockets' stale head.
     Read,
     /// It does, after `finalized`, and judges S1's cap at it when what S1 missed is final: S1 is
     /// then swept from where [`TradesCap::at`] puts it.
