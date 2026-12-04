@@ -156,6 +156,8 @@ fn seed(tenant: TenantId, t: u8) -> String {
          VALUES ({tk}, {user}, 'local_password', '{password}', {ts}, {ts});
          INSERT INTO memberships (tenant_id, user_id, role, created_at)
          VALUES ({tk}, {user}, 'owner', {ts});
+         INSERT INTO discord_installations (guild_id, tenant_id, installed_at)
+         VALUES ({t}, {tk}, {ts});
          INSERT INTO sessions (token_hash, tenant_id, user_id, csrf_token, created_at,
              idle_timeout_ms, idle_expires_at, absolute_expires_at)
          VALUES ({session}, {tk}, {user}, {csrf}, {ts}, 1000, {ts}, {ts});
@@ -621,11 +623,13 @@ async fn every_tenant_table_is_exported_or_left_out_on_purpose() {
         "events",
         "usage_daily",
     ];
-    // Credentials, sessions, keys and their sources, the audit log, and the store's own
-    // bookkeeping. A new tenant table must be added to one list or the other, after review.
+    // Credentials, sessions, keys and their sources, Discord guild claims, the audit log, and
+    // the store's own bookkeeping. A new tenant table must be added to one list or the other,
+    // after review.
     let left_out = [
         "users",
         "user_identities",
+        "discord_installations",
         "memberships",
         "sessions",
         "sources",

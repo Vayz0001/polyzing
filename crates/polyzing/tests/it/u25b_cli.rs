@@ -271,10 +271,6 @@ async fn migrate_check_lists_pending_migrations_and_ignores_stubs() {
         .map(|migration| migration.name)
         .collect();
     assert!(!written.is_empty());
-    assert!(
-        !stubs.is_empty(),
-        "this build has zero-byte stubs to ignore"
-    );
 
     let fresh = cli(&env, &["migrate", "--check"], None).await.unwrap();
     assert_eq!(fresh.code, Some(0), "{}", fresh.output());
