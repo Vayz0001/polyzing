@@ -632,7 +632,8 @@ pub struct Checked {
 ///
 /// # Errors
 ///
-/// [`FetchError`] when no provider final through the blocks served the headers.
+/// [`FetchError`] when no provider final through the blocks served the headers; a header
+/// numbered other than the block asked for is not served.
 pub async fn check(
     providers: &[Arc<Provider>],
     swept_by: &ProviderName,
@@ -655,7 +656,13 @@ pub async fn check(
         }
         for number in &checks.headers {
             let tag = BlockTag::Number(*number);
-            let header = provider.block(tag).await?.ok_or(FetchError::NoBlock(tag))?;
+            // A header numbered otherwise is no header of the block asked for: it fails the
+            // check on this provider as one it does not have.
+            let header = provider
+                .block(tag)
+                .await?
+                .filter(|header| header.number == *number)
+                .ok_or(FetchError::NoBlock(tag))?;
             headers.insert(*number, header);
         }
         Ok(headers)

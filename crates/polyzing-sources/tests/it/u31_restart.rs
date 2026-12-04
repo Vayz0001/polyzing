@@ -1509,6 +1509,118 @@ async fn a_trade_included_again_past_the_range_once_its_header_is_checked_goes_o
     );
 }
 
+/// As [`a_trade_included_again_past_the_range_once_its_header_is_checked_goes_out_final`], but
+/// first both providers answer the trade's block asked for by number with a header numbered one
+/// higher, under its hash, while its time is known from when it went out live. That is no header
+/// of the trade's block: it is not included again, final or not, until one is.
+#[tokio::test]
+async fn a_header_answered_under_another_number_includes_nothing_again() {
+    let followed = wallet(45);
+    let both = || {
+        interest(
+            &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+            &[followed],
+        )
+    };
+    let mut rig = Rig::new(both()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_fills = true;
+    rig.block(vec![Spec::fill(
+        160_000,
+        followed,
+        Some(wallet(63)),
+        7,
+        2_000_000,
+    )])
+    .await;
+    // Past the 300 blocks of the range the wallet holds finality at.
+    for _ in 0..320 {
+        rig.block(Vec::new()).await;
+    }
+    rig.model().refuse_trades = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    for _ in 0..30 {
+        rig.block(Vec::new()).await;
+    }
+    // The sweeps fail while S1 is live again, so none judges what S1 missed up to where it went
+    // live before the trade.
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.refuse_trades = false;
+    }
+    for tx in 0..20 {
+        let fill = Spec::fill(160_100 + tx, wallet(46), None, 7, 2_000_000);
+        rig.block(vec![fill.clone()]).await;
+        rig.block(Vec::new()).await;
+        if rig.alerts(&fill.leg()) == 1 {
+            break;
+        }
+        assert!(tx < 19, "precondition: S1 is live again");
+    }
+    let trade = Spec::fill(160_001, wallet(46), None, 7, 2_000_000);
+    let b = rig.block(vec![trade.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&trade.leg()), 1, "precondition: alerted live");
+    let hash = rig.model().hash_of(b);
+    rig.removed(b, &hash, std::slice::from_ref(&trade)).await;
+    assert_eq!(
+        rig.retractions(&trade.leg()),
+        1,
+        "precondition: removed live"
+    );
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    {
+        let mut model = rig.model();
+        model.misnumber_headers.insert(b);
+        model.fail_sweeps = false;
+    }
+    let asked = |rig: &Rig| {
+        asked_header(&rig.hot, hot_from, b) || asked_header(&rig.standby, standby_from, b)
+    };
+    rig.until("the trade's header is asked for", 400, |rig| asked(rig))
+        .await;
+    for _ in 0..20 {
+        rig.block(Vec::new()).await;
+    }
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        1,
+        "the trade was included again on a header numbered {}",
+        b + 1
+    );
+    assert!(!rig.book().finals.contains(&trade.leg()));
+    rig.model().misnumber_headers.clear();
+    rig.until("the trade is included again", 400, |rig| {
+        rig.alerts(&trade.leg()) == 2
+    })
+    .await;
+    assert!(
+        rig.cursor() < b,
+        "precondition: finality is held below the trade"
+    );
+    rig.set_interest(interest(&[SourcePart::WalletActivity], &[followed]));
+    for _ in 0..450 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.cursor() < b,
+        "precondition: finality was held all along"
+    );
+    rig.faults().record_fills = false;
+    let last = rig.model().head;
+    rig.until("finality catches up", 120, |rig| rig.cursor() >= last)
+        .await;
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "the trade included again stayed pending"
+    );
+}
+
 /// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the
 /// outage, and S1 is still capped once, at an hour below the head after it.
 #[tokio::test]

@@ -260,6 +260,9 @@ pub(crate) struct Model {
     pub(crate) hot_limits_headers: bool,
     /// Block headers, by number, both providers leave unanswered while listed.
     pub(crate) hang_headers: HashSet<u64>,
+    /// Block headers, by number, both providers answer under the next block's number while
+    /// listed, with their own hash.
+    pub(crate) misnumber_headers: HashSet<u64>,
     /// The standby fails to serve a block header asked for by hash while set.
     pub(crate) standby_hides_headers: bool,
     /// The standby fails `eth_getLogs` by block hash while set.
@@ -1180,6 +1183,11 @@ impl Rig {
                 };
                 if numbered && model.hang_headers.contains(&n) {
                     return RpcReply::Hang;
+                }
+                if numbered && model.misnumber_headers.contains(&n) {
+                    let mut block = model.block_json_on(n, on_hot);
+                    block["number"] = Value::from(format!("{:#x}", n + 1));
+                    return RpcReply::Result(block);
                 }
                 if on_hot && model.hot_hides.contains(&n) && params[0].as_str() != Some("latest") {
                     return RpcReply::Error {
