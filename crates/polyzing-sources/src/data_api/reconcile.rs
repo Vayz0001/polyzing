@@ -14,7 +14,8 @@
 //!   through the cursor; one in a block above the cursor is no evidence yet and is asked again.
 //!   Found: it sends the covered legs as delayed final legs, their role from the logs, and
 //!   `reconciled_through` stays below the row until they are in `seen_facts`, at most
-//!   [`FOUND_WAIT`]. Not found: a provisional Data API leg from U34a's builder, counted
+//!   [`FOUND_WAIT`]: a leg the engine had not recorded that is still unsent then is lost if a
+//!   crash comes before it goes (an accepted residual). Not found: a provisional Data API leg from U34a's builder, counted
 //!   `reconcile_api_only_total`. Rows in a recorded S1 gap cost no receipt and count nothing. At
 //!   most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait in one queue with the
 //!   receipts to ask again, each from when it was last asked or first needed asking.

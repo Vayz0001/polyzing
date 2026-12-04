@@ -2447,14 +2447,15 @@ where
     }
 
     /// S1 legs the pending cap dropped (`trades_dropped`) count as missed live once the lowest is
-    /// over an hour below the head: the sweep then judges S1's cap at the head it reads and fetches
-    /// S1 from the start that sets, as for any S1 missed live, rather than from below it, which a
-    /// provider may refuse. Until then the sweeps fetch them like any S1 within the hour.
+    /// over an hour below the head, from there on even when S1 missed live only later: the sweep
+    /// then judges S1's cap at the head it reads and fetches S1 from the start that sets, as for
+    /// any S1 missed live, rather than from below it, which a provider may refuse. Until then the
+    /// sweeps fetch them like any S1 within the hour.
     fn judge_dropped(&mut self) {
         let (Some(head), Some((lowest, _))) = (self.status_head(), self.trades_dropped) else {
             return;
         };
-        if self.trades_missed.is_none() && capped_start(lowest, head).1.is_some() {
+        if capped_start(lowest, head).1.is_some() {
             self.note_trades_missed(Some(lowest));
         }
     }

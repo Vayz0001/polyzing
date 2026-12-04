@@ -3042,3 +3042,41 @@ async fn a_trade_s1_s_socket_left_out_goes_out_once_after_waiting_behind_a_heade
         "{gaps:?}"
     );
 }
+
+/// S1 live while recorded revisions cannot be read and the sweeps fail: the pending cap drops its
+/// trades' batches. Five minutes before the lowest of them is an hour old, S1 is cut off, so what
+/// it missed live starts later than what the pending cap dropped. Then both providers refuse S1
+/// `eth_getLogs` from more than an hour below the head. S1's cap is judged from the lowest
+/// dropped trade all the same: S1 is never asked below its cap, and none goes out over an hour
+/// late.
+#[tokio::test]
+async fn s1_trades_the_pending_cap_dropped_before_a_feed_gap_are_capped_with_it() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = true;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 1_600, 100, 210_000).await;
+    s1.blocks(&mut rig, 250, 100_000, 0).await;
+    rig.model().refuse_trades = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    s1.blocks(&mut rig, 150, 100_000, 0).await;
+    let last = rig.model().head;
+    rig.faults().lookup = false;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = false;
+        model.refuse_s1_below = Some(last - 1_850);
+        model.fail_sweeps = false;
+    }
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+    assert_eq!(rig.model().refused_s1, 0, "S1 was asked below its cap");
+}
