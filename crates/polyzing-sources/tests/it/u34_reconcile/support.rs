@@ -466,8 +466,8 @@ pub(super) async fn waited<T>(
     )
 }
 
-/// Starts a chain task over the rig's fakes and store, sending to `lane` and keeping wallets in
-/// `ledger`, and waits for its first checks.
+/// Starts a chain task over the rig's fakes and store, failing where the rig's faults say,
+/// sending to `lane` and keeping wallets in `ledger`, and waits for its first checks.
 pub(super) async fn start_chain(
     rig: &Rig,
     lane: &Arc<Lane>,
@@ -492,7 +492,7 @@ pub(super) async fn start_chain(
             registry: ContractRegistry::polygon(),
             resolver: Arc::new(NoMarkets),
             facts: Arc::clone(lane) as Arc<dyn FactSink>,
-            store: Arc::clone(&rig.store),
+            store: rig.chain_store(),
             interest,
             ledger,
             resolutions: None,

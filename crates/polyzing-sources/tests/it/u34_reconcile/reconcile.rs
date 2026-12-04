@@ -2964,3 +2964,48 @@ async fn a_role_mismatch_is_not_settled_before_its_chain_leg_went_again_so_a_cra
     assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_role_mismatch_whose_recorded_legs_cannot_be_read_is_not_settled_before_its_chain_leg_went_again()
+ {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(following(&[followed])).await;
+    h.start().await;
+    // A crash resumes from the reconciled_through committed before it.
+    h.until("a reconciled_through is committed", 30, |h| {
+        h.lane
+            .took()
+            .iter()
+            .any(|took| matches!(took, Took::Cursor(_)))
+    })
+    .await;
+    let (fill, row, maker) = chain_first_race(&mut h, 9_801, followed).await;
+    // The chain task cannot read what the engine recorded, so it cannot tell whether the
+    // reconciler would see the leg land, and its batch waits on the same read.
+    h.rig.faults().lookup = true;
+    h.next_turn = None;
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    for _ in 0..60 {
+        h.block(Vec::new(), true).await;
+    }
+    assert_eq!(h.lane.alerts(&fill.leg()), 0, "its batch waits");
+    assert!(
+        h.lane.retractions(&maker).is_empty(),
+        "no retraction before the chain leg went again: {:?}",
+        h.lane.took()
+    );
+    // A crash; the reads work after it.
+    h.stop().await;
+    h.rig.faults().lookup = false;
+    h.start().await;
+    h.turns(4).await;
+    assert_eq!(
+        h.lane.retractions(&maker),
+        [RetractReason::RoleMismatch],
+        "{:?}",
+        h.lane.took()
+    );
+    assert_eq!(h.lane.alerts(&fill.leg()), 1, "{:?}", h.lane.took());
+    h.stop().await;
+}

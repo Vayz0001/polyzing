@@ -1293,6 +1293,15 @@ impl Rig {
         lock(&self.book).cursor = cursor;
     }
 
+    /// The store a chain task started outside the rig runs on: the rig's, failing where
+    /// [`Rig::faults`] says.
+    pub(crate) fn chain_store(&self) -> Arc<Flaky> {
+        Arc::new(Flaky {
+            inner: Arc::clone(&self.store),
+            faults: Arc::clone(&self.faults),
+        })
+    }
+
     pub(crate) fn model(&self) -> MutexGuard<'_, Model> {
         lock(&self.model)
     }
