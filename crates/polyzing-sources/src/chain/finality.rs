@@ -640,7 +640,7 @@ pub struct Checked {
 
 /// The second phase: canonical headers from the first provider that is final through every one
 /// of them and serves them all, then each retry whose hash is canonical on the providers other
-/// than `swept_by`, then on `swept_by`. A header is the only evidence a retraction rests on, so it never comes from
+/// than `swept_by`, then on `swept_by`, until one answers with logs. A header is the only evidence a retraction rests on, so it never comes from
 /// a provider that does not count its block as final: one on another fork shows another hash. A
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
 /// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
@@ -695,17 +695,25 @@ pub async fn check(
         if canonical != Some(*hash) {
             continue;
         }
-        match on_first(&retry_on, |provider| async move {
-            Ok(provider.get_logs_at(filter, *hash).await?)
-        })
-        .await
-        {
-            Ok((provider, logs)) => refetched.extend(
-                logs.into_iter()
-                    .map(|raw| (provider.clone(), *subscription, raw)),
-            ),
-            Err(error) => {
-                warn!(%error, block = block.get(), "a missing log's block could not be asked again")
+        for provider in &retry_on {
+            let name = provider.config().name();
+            match provider.get_logs_at(filter, *hash).await {
+                // No logs under a canonical hash is what the sweep that left them out answered
+                // too: no evidence either way, so the next provider is asked.
+                Ok(logs) if logs.is_empty() => {}
+                Ok(logs) => {
+                    refetched.extend(
+                        logs.into_iter()
+                            .map(|raw| (name.clone(), *subscription, raw)),
+                    );
+                    break;
+                }
+                Err(error) => warn!(
+                    provider = %name,
+                    %error,
+                    block = block.get(),
+                    "a missing log's block could not be asked again on this provider"
+                ),
             }
         }
     }

@@ -3261,6 +3261,28 @@ async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_by_the_sweeping_prov
     );
 }
 
+/// As above, but the other provider answers every ask for the trade's block's logs by hash with
+/// none: an empty answer is no confirmation either, so the sweeping provider is asked too.
+#[tokio::test]
+async fn an_s1_trade_alerted_live_a_cap_passed_is_confirmed_past_an_empty_answer() {
+    let mut rig = Rig::new(trades()).await;
+    let (trade, n) = live_trade_a_cap_passes(
+        &mut rig,
+        253_200,
+        CapPassed {
+            hot_answers_none: true,
+            ..CapPassed::default()
+        },
+    )
+    .await;
+    assert_eq!(rig.alerts(&trade.leg()), 1);
+    assert_eq!(rig.retractions(&trade.leg()), 0);
+    assert!(
+        rig.book().finals.contains(&trade.leg()),
+        "S1 at {n} alerted live stayed pending while the other provider answered with no logs"
+    );
+}
+
 /// As above, but both providers fail the header of the trade's block in the round that caps S1,
 /// before any step: the round is not finished, so it leaves no leg owed a confirmation. The
 /// next round still reads the trade's seen fact below the capped coverage, and confirms it.
@@ -3349,6 +3371,9 @@ struct CapPassed {
     /// Both providers fail the first ask for its block's header by number: the round that caps
     /// S1 cannot check it.
     header_fails: bool,
+    /// The hot provider, the one asked to confirm it while the standby sweeps, answers every ask
+    /// for logs by block hash with none.
+    hot_answers_none: bool,
 }
 
 /// S1 refused and the sweeps failing; S1 live again, a trade at `tx` alerted live, pending, as
@@ -3410,6 +3435,9 @@ async fn live_trade_a_cap_passes(rig: &mut Rig, tx: u64, how: CapPassed) -> (Spe
     }
     if how.hot_never_answers {
         rig.model().hot_fails_logs_at = true;
+    }
+    if how.hot_answers_none {
+        rig.model().hot_empty_logs_at = true;
     }
     if how.header_fails {
         rig.model().hide_header_asks.insert(n, 2);

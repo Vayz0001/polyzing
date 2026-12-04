@@ -281,6 +281,8 @@ pub(crate) struct Model {
     pub(crate) standby_fails_logs_at: bool,
     /// The hot provider fails `eth_getLogs` by block hash while set.
     pub(crate) hot_fails_logs_at: bool,
+    /// The hot provider answers `eth_getLogs` by block hash with no logs while set.
+    pub(crate) hot_empty_logs_at: bool,
     /// Block hashes whose next `eth_getLogs` by hash fails, on whichever provider asks; each
     /// fails once, then is taken off.
     pub(crate) fail_logs_at_once: HashSet<String>,
@@ -511,6 +513,9 @@ impl Model {
                 code: -32_000,
                 message: "logs by hash unavailable".to_owned(),
             };
+        }
+        if hot && self.hot_empty_logs_at && filter.get("blockHash").is_some() {
+            return RpcReply::Result(json!([]));
         }
         if let Some(hash) = filter.get("blockHash").and_then(Value::as_str)
             && self.fail_logs_at_once.remove(hash)
