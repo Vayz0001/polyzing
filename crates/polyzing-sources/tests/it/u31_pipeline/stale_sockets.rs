@@ -421,3 +421,61 @@ async fn a_drained_wallet_is_paused_again_until_its_backfill_delivers() {
     assert_eq!(trace, sorted, "the pair's transfers in block order");
     assert_eq!(size(&rig, followed), 1_000 + 7 - 3, "sizes are exact");
 }
+
+/// GPT's trace: a followed wallet's fill no socket brought lies in the first range a sweep
+/// delivers, while a later fill of it, heard live on another token, went out already and lies
+/// past that range; then the wallet's gap opens: what the sweep delivered goes out, the pause
+/// holding back only what lies past it, and finality goes on.
+#[tokio::test]
+async fn a_paused_wallet_s_checked_blocks_go_out_whatever_it_had_past_them() {
+    let followed = wallet(55);
+    let mut rig = Rig::new(following(&[followed])).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.until_quiet("finality reaches finalized", 60, |rig| {
+        rig.cursor() == rig.model().finalized()
+    })
+    .await;
+    let c = rig.cursor();
+    rig.model().fail_sweeps = true;
+    let mut unheard = None;
+    let mut heard = None;
+    while rig.model().head < c + 320 {
+        let next = rig.model().head + 1;
+        if next == c + 5 {
+            let fill = Spec::fill(45_005, followed, Some(wallet(56)), 7, 2_000_000);
+            rig.block_with(vec![fill.clone()], false).await;
+            unheard = Some(fill);
+        } else if next == c + 315 {
+            let fill = Spec::fill(45_315, followed, Some(wallet(56)), 8, 1_000_000);
+            rig.block(vec![fill.clone()]).await;
+            heard = Some(fill);
+        } else {
+            rig.block(Vec::new()).await;
+        }
+    }
+    let (unheard, heard) = (unheard.unwrap(), heard.unwrap());
+    assert_eq!(rig.alerts(&heard.leg()), 1, "precondition: heard live");
+    assert_eq!(rig.alerts(&unheard.leg()), 0, "precondition: not heard");
+    assert_eq!(rig.cursor(), c, "precondition: no sweep went through");
+    rig.model().refuse_logs = true;
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    rig.model().fail_sweeps = false;
+    for _ in 0..120 {
+        second(&mut rig).await;
+    }
+    assert!(
+        rig.cursor() >= c + 5,
+        "finality passes the fill at {}: {}",
+        c + 5,
+        rig.cursor()
+    );
+    assert_eq!(rig.alerts(&unheard.leg()), 1, "the fill the sweep found");
+    assert_eq!(rig.alerts(&heard.leg()), 1, "the fill heard live");
+    let book = rig.book();
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}

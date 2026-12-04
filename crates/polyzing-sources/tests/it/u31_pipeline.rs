@@ -3750,6 +3750,164 @@ async fn a_wallet_covered_and_an_s1_taker_leg_in_one_block_part_at_s1_s_cap() {
     );
 }
 
+/// U31i: the mixed block of `a_wallet_covered_and_an_s1_taker_leg_in_one_block_part_at_s1_s_cap`,
+/// but the wallet is followed again, while the sweeps still fail, long after its leg: its new
+/// coverage starts far above the leg, yet the leg is still fetched and goes out once, while the
+/// S1 leg stays capped.
+#[tokio::test]
+async fn a_wallet_covered_leg_the_pending_cap_dropped_goes_out_after_the_wallet_is_followed_again()
+{
+    let (taker, other) = (wallet(99), wallet(100));
+    let following_taker = || {
+        interest(
+            &[
+                SourcePart::TakerTrades,
+                SourcePart::WalletActivity,
+                SourcePart::Catalogue,
+            ],
+            &[taker],
+        )
+    };
+    let mut rig = Rig::new(following_taker()).await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let covered = Spec::fill(99, taker, None, 7, 2_000_000);
+    let s1 = Spec::fill(100, other, None, 7, 1_000_000);
+    let n = rig.block(vec![covered.clone(), s1.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    rig.model().fail_sweeps = true;
+    rig.set_interest(trades());
+    while rig.model().head < n + 2_000 {
+        rig.block(Vec::new()).await;
+    }
+    rig.set_interest(following_taker());
+    rig.until("the wallet is followed again", 60, |rig| {
+        [&rig.hot, &rig.standby].iter().any(|fake| {
+            fake.subscriptions()
+                .iter()
+                .filter(|params| is_logs(params) && !is_trades(params))
+                .count()
+                >= 3
+        })
+    })
+    .await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(rig.cursor() < n, "precondition: no sweep passed the legs");
+    assert_eq!(rig.alerts(&covered.leg()), 0, "precondition: the leg waits");
+    rig.model().fail_sweeps = false;
+    rig.faults().lookup = false;
+    rig.until("finality passes the legs", 600, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.alerts(&covered.leg()),
+        1,
+        "the wallet's taker leg at {n}, covered when it was released"
+    );
+    assert_eq!(
+        rig.alerts(&s1.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
+/// U31i: one wallet's taker legs released while it is followed, then unfollowed, then followed
+/// again, then unfollowed for good, with every read of recorded revisions and every sweep failing
+/// until all are over an hour old: the legs its filter covered go out once, the one only S1
+/// covered stays capped, and what is kept for them is one record for each time the wallet was
+/// followed.
+#[tokio::test]
+async fn only_the_legs_a_wallet_s_filter_covered_escape_s1_s_cap_across_follows() {
+    let taker = wallet(101);
+    let following_taker = || {
+        interest(
+            &[
+                SourcePart::TakerTrades,
+                SourcePart::WalletActivity,
+                SourcePart::Catalogue,
+            ],
+            &[taker],
+        )
+    };
+    let wallet_live = |rig: &Rig| {
+        [&rig.hot, &rig.standby].iter().any(|fake| {
+            fake.subscriptions()
+                .iter()
+                .filter(|params| is_logs(params) && !is_trades(params))
+                .count()
+                >= 3
+        })
+    };
+    let mut rig = Rig::new(following_taker()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = true;
+    let first = Spec::fill(101_001, taker, None, 7, 1_000_000);
+    let a = rig.block(vec![first.clone()]).await;
+    rig.set_interest(trades());
+    rig.until("the wallet is unfollowed", 20, |rig| !wallet_live(rig))
+        .await;
+    let only_s1 = Spec::fill(101_002, taker, None, 7, 2_000_000);
+    let b = rig.block(vec![only_s1.clone()]).await;
+    rig.set_interest(following_taker());
+    rig.until("the wallet is followed again", 60, wallet_live)
+        .await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+    }
+    let again = Spec::fill(101_003, taker, None, 7, 3_000_000);
+    let c = rig.block(vec![again.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+    }
+    rig.set_interest(trades());
+    rig.until("the wallet is unfollowed", 20, |rig| !wallet_live(rig))
+        .await;
+    while rig.model().head < c + 1_800 + DEPTH + 10 {
+        rig.block(Vec::new()).await;
+        let stats = rig.stats();
+        assert!(stats.covered_dropped <= 2, "{stats:?}");
+    }
+    assert!(a < b && b < c, "precondition: {a} {b} {c}");
+    assert!(rig.cursor() < a, "precondition: no sweep passed the legs");
+    assert_eq!(
+        rig.stats().covered_dropped,
+        2,
+        "precondition: the pending cap dropped the legs of both follows"
+    );
+    rig.model().fail_sweeps = false;
+    rig.faults().lookup = false;
+    rig.until("finality passes the legs", 600, |rig| rig.cursor() >= c)
+        .await;
+    assert_eq!(rig.alerts(&first.leg()), 1, "the followed leg at {a}");
+    assert_eq!(rig.alerts(&again.leg()), 1, "the followed leg at {c}");
+    assert_eq!(
+        rig.alerts(&only_s1.leg()),
+        0,
+        "the leg at {b}, while only S1 covered the wallet, went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&b)
+        }),
+        "S1 at {b} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
 /// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
 /// down, so the standby carries the wallet's sockets and serves the sweeps under the same
 /// provider name; the clock one second before a sweep is due; and 406 blocks mined that no

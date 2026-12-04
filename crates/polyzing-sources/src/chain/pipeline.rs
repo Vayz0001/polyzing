@@ -678,10 +678,11 @@ struct Unsent {
     /// Late legs no running filter covers any more that go only as what the engine holds of
     /// them, unchanged: set as the batch goes (see [`Chain::send_unsent`]).
     unchanged_only: HashSet<FactKey>,
-    /// Released legs a followed wallet's filter covered when they were released: never S1's
-    /// alone, so S1's cap never passes them, even once the wallet is unfollowed. Late legs the
-    /// pending cap dropped from such a batch keep it (`Chain::covered_dropped`).
-    wallet_covered: HashSet<FactKey>,
+    /// Released legs a followed wallet's filter covered when they were released, with the first
+    /// block that filter covered then: never S1's alone, so S1's cap never passes them, even once
+    /// the wallet is unfollowed. Late legs the pending cap dropped from such a batch keep it
+    /// (`Chain::covered_dropped`).
+    wallet_covered: HashMap<FactKey, BlockNumber>,
 }
 
 impl Unsent {
@@ -1062,17 +1063,15 @@ struct Chain<S> {
     /// as for any S1 missed live (`Chain::judge_dropped`), so none goes out over an hour below the
     /// head and none is fetched below the cap.
     trades_dropped: Option<(BlockNumber, BlockNumber)>,
-    /// The lowest and the highest block of each wallet's released taker legs in S1's coverage
-    /// that its filter covered (`Unsent::wallet_covered`) and the pending cap dropped unsent,
-    /// until finality passes the highest: one entry a wallet, however long finality stalls. The
-    /// sweeps hand them on late, through the wallet's filter or, once it is unfollowed, a fetch
-    /// of its fills that S1's cap does not move (`SweepPlan::covered`); S1's hour caps no leg of
-    /// the wallet in that range. They are not among `trades_dropped`.
-    covered_dropped: HashMap<Wallet, (BlockNumber, BlockNumber)>,
-    /// The highest block of a wallet log (S2/S3) handed to the sequencer, by each followed wallet
-    /// it moves, until finality passes it: a paused wallet with none above the last block a round
-    /// delivered whole holds back nothing a later log must follow (see [`Chain::drain`]).
-    wallet_fed: HashMap<Wallet, BlockNumber>,
+    /// By wallet and the first block its filter covered then, the lowest and the highest block
+    /// of its released taker legs in S1's coverage that filter covered (`Unsent::wallet_covered`)
+    /// and the pending cap dropped unsent, until finality passes the highest: one entry each time
+    /// the wallet was followed, however long finality stalls, so a stretch where it was not
+    /// followed lies in none. The sweeps hand them on late, through the wallet's filter where it
+    /// covers them now, otherwise a fetch of its fills that S1's cap does not move
+    /// (`SweepPlan::covered`); S1's hour caps no leg of the wallet in an entry's range. They are
+    /// not among `trades_dropped`.
+    covered_dropped: HashMap<(Wallet, BlockNumber), (BlockNumber, BlockNumber)>,
     counters: Counters,
     logs_read: u64,
     checked_at: Option<UtcMillis>,
@@ -1159,7 +1158,6 @@ where
             trades_missed: None,
             trades_dropped: None,
             covered_dropped: HashMap::new(),
-            wallet_fed: HashMap::new(),
             trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
@@ -1359,7 +1357,6 @@ where
             self.coverage.remove(*filter);
             if let ChainFilter::Wallet(wallet) = filter {
                 self.ledger.dropped(*wallet);
-                self.wallet_fed.remove(wallet);
             }
         }
         let stopped: Vec<Awaiting> = self
@@ -1425,7 +1422,6 @@ where
         self.found_unseen.clear();
         self.trades_dropped = None;
         self.covered_dropped.clear();
-        self.wallet_fed.clear();
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
     }
@@ -1649,19 +1645,20 @@ where
         }
     }
 
-    /// Releases what each paused wallet holds through the last block `round` delivered whole,
-    /// when the round was planned with it followed and no log of it above that block reached the
-    /// sequencer (`wallet_fed`): those are all of its logs there, in block order, so the pause
-    /// holds back nothing that a later log must follow. Without it, a feed gap whose live mark
-    /// never comes, as while the sockets are stale or refuse its subscription, holds its wallets'
-    /// logs, and every finality step, below their first held block until the sockets are back.
-    /// Each wallet stays paused as often as it was, so what comes later still waits for its
-    /// gap's backfill or the sweeps. Called where [`Self::recovered`] is.
+    /// Releases what the paused wallets hold through the last block `round` delivered whole, of
+    /// each wallet the round was planned with followed and that holds nothing past that block:
+    /// those are all of its logs there, in block order, and none waits behind them for the gap's
+    /// backfill, which may also settle what the ledger holds of the wallet; one that went out
+    /// before the pause holds nothing back. The pause stays on what comes later. Without it, a feed
+    /// gap whose live mark never comes, as while the sockets are stale or refuse its
+    /// subscription, holds its wallets' logs, and every finality step, below their first held
+    /// block until the sockets are back. All go at once, so a transfer between two of them goes
+    /// too. Called where [`Self::recovered`] is.
     fn drain(&mut self, round: &Round, canonical: &BTreeMap<BlockNumber, BlockHash>) {
         let Some(delivered) = self.delivered(round, canonical) else {
             return;
         };
-        let drained: Vec<Wallet> = round
+        let drained: BTreeSet<Wallet> = round
             .flight
             .started
             .iter()
@@ -1671,28 +1668,11 @@ where
             })
             .filter(|wallet| {
                 self.coverage.get(ChainFilter::Wallet(*wallet)).is_some()
-                    && self
-                        .wallet_fed
-                        .get(wallet)
-                        .is_none_or(|fed| *fed <= delivered)
+                    && !self.sequencer.holds_above(*wallet, delivered)
             })
             .collect();
-        // Every drained wallet is resumed before any is paused again: a transfer between two of
-        // them goes only while neither is paused.
-        let paused: Vec<(Wallet, u32)> = drained
-            .into_iter()
-            .map(|wallet| {
-                let mut pauses = 0_u32;
-                while self.sequencer.resume_wallet(wallet) {
-                    pauses = pauses.saturating_add(1);
-                }
-                (wallet, pauses)
-            })
-            .collect();
-        for (wallet, pauses) in paused {
-            for _ in 0..pauses {
-                self.sequencer.pause_wallet(wallet);
-            }
+        if !drained.is_empty() {
+            self.sequencer.release_paused_through(&drained, delivered);
         }
     }
 
@@ -1758,22 +1738,20 @@ where
     /// Whether `log` moves a wallet in the range of its wallet-covered legs the pending cap
     /// dropped (`Self::covered_dropped`).
     fn covered_by_dropped(&self, log: &DecodedLog) -> bool {
-        wallets_of(log).into_iter().any(|wallet| {
-            self.covered_dropped
-                .get(&wallet)
-                .is_some_and(|(lowest, highest)| (*lowest..=*highest).contains(&log.block))
-        })
+        wallets_of(log)
+            .into_iter()
+            .any(|wallet| self.dropped_cover(wallet, log.block).is_some())
     }
 
-    /// `log`, a wallet log, goes to the sequencer: the followed wallets it moves have a log there
-    /// (`wallet_fed`).
-    fn note_fed(&mut self, log: &DecodedLog) {
-        for wallet in wallets_of(log) {
-            if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() {
-                let fed = self.wallet_fed.entry(wallet).or_insert(log.block);
-                *fed = (*fed).max(log.block);
-            }
-        }
+    /// The first block `wallet`'s filter covered when it covered a leg of it at `block` that the
+    /// pending cap dropped, if an entry of `Self::covered_dropped` holds `block`.
+    fn dropped_cover(&self, wallet: Wallet, block: BlockNumber) -> Option<BlockNumber> {
+        self.covered_dropped
+            .iter()
+            .find(|((dropped, _), (lowest, highest))| {
+                *dropped == wallet && (*lowest..=*highest).contains(&block)
+            })
+            .map(|((_, since), _)| *since)
     }
 
     async fn on_log(
@@ -1809,9 +1787,6 @@ where
             return Ok(());
         }
         let wallet_log = (subscription.stream != Stream::Trades).then(|| log.clone());
-        if let Some(log) = &wallet_log {
-            self.note_fed(log);
-        }
         let arrival = self.sequencer.on_log(provider, subscription, log);
         if arrival == Arrival::Late
             && let Some(log) = wallet_log
@@ -2367,11 +2342,6 @@ where
                         fresh.then_some((*subscription, log))
                     })
                     .collect();
-                for (subscription, log) in &logs {
-                    if subscription.stream != Stream::Trades {
-                        self.note_fed(log);
-                    }
-                }
                 // A refetched block is recent: a late log here is one the sweep delivers.
                 let _fetched = self.sequencer.on_refetched(&provider, refetch, logs);
             }
@@ -2696,16 +2666,19 @@ where
     /// (`Self::covered_dropped`), from the first of those legs after `cursor`: what S1's cap
     /// leaves out, the sweeps fetch them from there all the same (`SweepPlan::covered`).
     fn covered_fills(&self, cursor: Option<BlockNumber>) -> Option<(LogFilter, BlockNumber)> {
-        let mut wallets = Vec::new();
+        let mut wallets = BTreeSet::new();
         let mut start: Option<BlockNumber> = None;
-        for (wallet, (lowest, _)) in &self.covered_dropped {
-            if self.coverage.get(ChainFilter::Wallet(*wallet)).is_none() {
-                wallets.push(*wallet);
+        for ((wallet, _), (lowest, _)) in &self.covered_dropped {
+            if !self
+                .coverage
+                .covers_block(ChainFilter::Wallet(*wallet), *lowest)
+            {
+                wallets.insert(*wallet);
                 start = Some(start.map_or(*lowest, |start| start.min(*lowest)));
             }
         }
         let start = start?;
-        wallets.sort_unstable();
+        let wallets: Vec<Wallet> = wallets.into_iter().collect();
         let start = cursor.map_or(start, |cursor| start.max(next(cursor)));
         Some((self.filters.fills(&wallets)?, start))
     }
@@ -3606,11 +3579,6 @@ where
         logs: Vec<DecodedLog>,
         fetch: Fetch,
     ) -> Fetched {
-        if subscription.stream != Stream::Trades {
-            for log in &logs {
-                self.note_fed(log);
-            }
-        }
         if fetch == Fetch::Checked {
             for log in &logs {
                 if self.sequencer.state(&log.key) == Some(LogState::Removed) {
@@ -3750,7 +3718,6 @@ where
             *lowest = (*lowest).max(next(through));
             *highest > through
         });
-        self.wallet_fed.retain(|_, block| *block > through);
         self.pending.prune_through(through);
         let caught_up = through == round.to.number && round.to.number < round.finalized;
         self.sweep = SweepPhase::Idle {
@@ -3923,16 +3890,17 @@ where
             .filter_map(|update| match update {
                 LegUpdate::Revised { leg, .. } => {
                     let key = leg.fact_key(ChainId::POLYGON);
-                    let covered = match made {
-                        Made::Released => self
-                            .coverage
-                            .covers_block(ChainFilter::Wallet(leg.wallet), leg.block),
-                        Made::Swept => self.covered_dropped.get(&leg.wallet).is_some_and(
-                            |(lowest, highest)| (*lowest..=*highest).contains(&leg.block),
-                        ),
-                        Made::Answered => false,
+                    let since = match made {
+                        Made::Released => {
+                            let filter = ChainFilter::Wallet(leg.wallet);
+                            self.coverage
+                                .get(filter)
+                                .filter(|_| self.coverage.covers_block(filter, leg.block))
+                        }
+                        Made::Swept => self.dropped_cover(leg.wallet, leg.block),
+                        Made::Answered => None,
                     };
-                    covered.then_some(key)
+                    since.map(|since| (key, since))
                 }
                 LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => None,
             })
@@ -4021,7 +3989,7 @@ where
                     LegUpdate::Revised { leg, .. } => {
                         let key = leg.fact_key(ChainId::POLYGON);
                         let stopped = !coverage.covers_leg(leg.wallet, leg.role, leg.block)
-                            && !wallet_covered.contains(&key)
+                            && !wallet_covered.contains_key(&key)
                             && (made == Made::Swept
                                 || leg.role == Role::Taker
                                     && head.is_some_and(|head| {
@@ -4064,7 +4032,7 @@ where
                     && !self
                         .coverage
                         .covers_block(ChainFilter::Wallet(leg.wallet), leg.block)
-                    && !batch.wallet_covered.contains(&key)
+                    && !batch.wallet_covered.contains_key(&key)
                     && !self.recorded.contains_key(&key)
                     && capped_start(leg.block, head).1.is_some()
             }
@@ -4753,12 +4721,9 @@ where
                     if leg.role != Role::Taker || s1_from.is_none_or(|from| leg.block < from) {
                         continue;
                     }
-                    if batch
-                        .wallet_covered
-                        .contains(&leg.fact_key(ChainId::POLYGON))
-                    {
+                    if let Some(since) = batch.wallet_covered.get(&leg.fact_key(ChainId::POLYGON)) {
                         let range = covered_dropped
-                            .entry(leg.wallet)
+                            .entry((leg.wallet, *since))
                             .or_insert((leg.block, leg.block));
                         *range = (range.0.min(leg.block), range.1.max(leg.block));
                     } else {

@@ -531,6 +531,35 @@ impl Sequencer {
         *pauses = pauses.saturating_add(1);
     }
 
+    /// Lets the held logs of the paused `wallets` at or below `through` go out in order, as if
+    /// none of them were paused there; the pauses stay, so their later logs are still held. For
+    /// blocks whose every log of these wallets is known, as once a finality sweep delivered them.
+    pub(crate) fn release_paused_through(
+        &mut self,
+        wallets: &BTreeSet<Wallet>,
+        through: BlockNumber,
+    ) {
+        self.release_ready_past(Some((wallets, through)));
+    }
+
+    /// Whether a log of `wallet` above `block` is still held: in an open group, ready but held
+    /// back, or held for a refetch. One that went out already holds nothing back.
+    pub(crate) fn holds_above(&self, wallet: Wallet, block: BlockNumber) -> bool {
+        let holds = |held: &SequencedLog| {
+            held.log.block > block
+                && self
+                    .pairs(&held.log.event)
+                    .iter()
+                    .any(|(moved, _)| *moved == wallet)
+        };
+        self.groups
+            .values()
+            .flat_map(|group| &group.logs)
+            .chain(self.ready.values())
+            .chain(self.refetching.values().flat_map(|request| &request.held))
+            .any(holds)
+    }
+
     /// Ends one pause of `wallet`; its held logs go out in order once none is left. Returns
     /// whether the wallet was paused.
     pub fn resume_wallet(&mut self, wallet: Wallet) -> bool {
@@ -957,6 +986,12 @@ impl Sequencer {
     /// wallet-token pairs that an earlier held log or a paused wallet holds back. While an S3
     /// refetch of a block is out, nothing of the block goes out.
     fn release_ready(&mut self) {
+        self.release_ready_past(None);
+    }
+
+    /// As [`Sequencer::release_ready`], taking the wallets of `unpaused` as not paused at or
+    /// below its block.
+    fn release_ready_past(&mut self, unpaused: Option<(&BTreeSet<Wallet>, BlockNumber)>) {
         let open_floor = self.groups.values().map(|group| group.block).min();
         // A refetch may still bring logs of its own block, which may follow that block's released
         // logs but no later block's. An S3 refetch may bring a transfer that comes before any log
@@ -980,9 +1015,15 @@ impl Sequencer {
                 break;
             }
             let pairs = self.pairs(&entry.log.event);
+            let paused = |wallet: &Wallet| {
+                self.paused.contains_key(wallet)
+                    && !unpaused.is_some_and(|(wallets, through)| {
+                        block <= through && wallets.contains(wallet)
+                    })
+            };
             let held = pairs
                 .iter()
-                .any(|pair| blocked.contains(pair) || self.paused.contains_key(&pair.0));
+                .any(|pair| blocked.contains(pair) || paused(&pair.0));
             if held {
                 blocked.extend(pairs);
             } else {
