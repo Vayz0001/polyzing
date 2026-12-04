@@ -2670,20 +2670,31 @@ where
         }
         // A removal orphans its whole block: the sequencer drops every fetched log of the block's
         // hash, not only the removed one, so each waits for the checked header to be included
-        // again.
-        let reinclude: Vec<(Subscription, DecodedLog)> = blocks
+        // again. A sweep can leave the removed log out, so a log new to the sequencer that it
+        // dropped shows the orphan too; only new ones are kept aside, as the others went out.
+        let (mut reinclude, unknown): (Vec<_>, Vec<_>) = blocks
             .values()
-            .filter(|logs| {
-                logs.iter()
-                    .any(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed))
+            .flat_map(|logs| {
+                let removed = logs
+                    .iter()
+                    .any(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed));
+                logs.iter().map(move |log| (removed, log))
             })
-            .flatten()
-            .filter_map(|(carried, log)| Some((carried.subscription()?, log.clone())))
-            .collect();
+            .filter(|(removed, (_, log))| *removed || self.sequencer.state(&log.key).is_none())
+            .filter_map(|(removed, (carried, log))| {
+                Some((removed, (carried.subscription()?, log.clone())))
+            })
+            .partition(|(removed, _)| *removed);
         self.final_through = Some(swept.to.number);
         let delivered = self.deliver_swept(&swept.provider, blocks).await;
         self.final_through = None;
         let late = delivered?;
+        let forgotten: HashSet<LogKey> = late.iter().map(|log| log.key).collect();
+        reinclude.extend(unknown.into_iter().filter(|(_, (_, log))| {
+            self.sequencer.state(&log.key).is_none() && !forgotten.contains(&log.key)
+        }));
+        let reinclude: Vec<(Subscription, DecodedLog)> =
+            reinclude.into_iter().map(|(_, log)| log).collect();
         let (lacking, confirm) = self.lacking(
             (swept.seen_from, swept.from),
             swept.to.number,
@@ -3239,6 +3250,26 @@ where
         }
         if blocks.is_empty() {
             return Ok(Vec::new());
+        }
+        // The checked header includes each block again before any of its logs is fetched, which
+        // the orphan would drop: by every log of it held as removed, else, where the sweep left
+        // those out, by its first log, taken as live.
+        for logs in blocks.values() {
+            let removed: Vec<&(Subscription, DecodedLog)> = logs
+                .iter()
+                .filter(|(_, log)| self.sequencer.state(&log.key) == Some(LogState::Removed))
+                .collect();
+            let first = logs.iter().min_by_key(|(_, log)| log.key.log_index);
+            let including = if removed.is_empty() {
+                first.into_iter().collect()
+            } else {
+                removed
+            };
+            for (subscription, log) in including {
+                let _arrival = self
+                    .sequencer
+                    .on_log(&round.provider, *subscription, log.clone());
+            }
         }
         let late = self
             .deliver_blocks(&round.provider, blocks, Fetch::Checked)

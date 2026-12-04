@@ -835,15 +835,16 @@ impl Watched {
                 Some(head) => {
                     assert_eq!(rig.alerts(&trade.leg()), 1, "S1 at {n}; gaps {gaps:?}");
                     // One S1 delivered live, pending, before a later cap passed its block is
-                    // confirmed final all the same: a cap gap is no finality outcome. Unless
-                    // finality reached it after the engine forgot it (a few blocks' leeway
-                    // for when each was noted): sent again then, it would alert again.
+                    // confirmed final all the same: a cap gap is no finality outcome. Unless a
+                    // cap passed it and finality reached it after the engine forgot it (a few
+                    // blocks' leeway for when each was noted): sent again then, it would alert
+                    // again.
                     let forgotten = self
                         .passed
                         .get(n)
                         .is_some_and(|passed| *passed + 10 >= *head + ENGINE_MEMORY_BLOCKS);
                     assert!(
-                        forgotten || rig.book().finals.contains(&trade.leg()),
+                        (forgotten && capped(*n)) || rig.book().finals.contains(&trade.leg()),
                         "S1 at {n} alerted, never final; gaps {gaps:?}"
                     );
                     assert!(
@@ -3292,6 +3293,80 @@ async fn s1_trades_of_a_block_a_removal_orphaned_all_go_out_once_its_header_show
     assert_eq!(rig.alerts(&second.leg()), 1, "the second is left out");
     let finals = rig.book().finals.clone();
     assert!(finals.contains(&first.leg()) && finals.contains(&second.leg()));
+}
+
+/// U31k (2), round 2: a followed wallet's fill the socket left out, and an S1 trade sent live and
+/// then said removed, in one block that stays canonical. Once the block's checked header shows
+/// its hash, the fill goes out, whether it sorts before the trade or after it.
+async fn a_fill_beside_a_removed_trade(fill_first: bool, trade_swept: bool) -> (Spec, Spec, Rig) {
+    let followed = wallet(48);
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    let trade = Spec::fill(254_001, wallet(46), None, 7, 3_000_000);
+    let fill = Spec::fill(254_000, followed, Some(wallet(49)), 7, 2_000_000);
+    let (logs, index) = if fill_first {
+        (vec![fill.clone(), trade.clone()], 1)
+    } else {
+        (vec![trade.clone(), fill.clone()], 0)
+    };
+    let n = rig.block_picked(logs, |spec| spec.tx == trade.tx).await;
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        1,
+        "precondition: the trade went live"
+    );
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        0,
+        "precondition: the fill was left out live"
+    );
+    let hash = rig.model().hash_of(n);
+    rig.removed_at(n, &hash, &[(index, trade.clone())]).await;
+    assert_eq!(rig.retractions(&trade.leg()), 1, "precondition: removed");
+    assert!(rig.cursor() < n, "precondition: not swept yet");
+    if !trade_swept {
+        rig.model().omit.insert(trade.tx);
+    }
+    rig.until("finality passes the block", 60, |rig| rig.cursor() >= n)
+        .await;
+    (trade, fill, rig)
+}
+
+#[tokio::test]
+async fn a_followed_fill_after_a_removed_s1_trade_goes_out_once_its_header_shows_its_hash() {
+    let (trade, fill, rig) = a_fill_beside_a_removed_trade(false, true).await;
+    assert_eq!(rig.alerts(&trade.leg()), 2, "the trade is included again");
+    assert_eq!(rig.alerts(&fill.leg()), 1, "the fill is left out");
+}
+
+#[tokio::test]
+async fn a_followed_fill_before_a_removed_s1_trade_goes_out_once_its_header_shows_its_hash() {
+    let (trade, fill, rig) = a_fill_beside_a_removed_trade(true, true).await;
+    assert_eq!(rig.alerts(&trade.leg()), 2, "the trade is included again");
+    assert_eq!(rig.alerts(&fill.leg()), 1, "the fill is left out");
+}
+
+/// As above, but the sweep leaves the removed trade out: no log of the block is held as removed,
+/// yet its hash is orphaned. The checked header still shows the hash, so the fill goes out.
+#[tokio::test]
+async fn a_followed_fill_beside_a_removed_s1_trade_the_sweep_left_out_goes_out() {
+    let (trade, fill, rig) = a_fill_beside_a_removed_trade(true, false).await;
+    assert_eq!(rig.alerts(&fill.leg()), 1, "the fill is left out");
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        1,
+        "the trade nobody shows again stays retracted"
+    );
 }
 
 /// U31k (3): both providers answer the header of a sweep range's last block, capped at the

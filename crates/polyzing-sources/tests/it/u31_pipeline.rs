@@ -1837,11 +1837,16 @@ impl Rig {
 
     /// Sends the logs of block `n` at its hash `hash` again, marked removed.
     pub(crate) async fn removed(&mut self, n: u64, hash: &str, logs: &[Spec]) {
+        let indexed: Vec<(usize, Spec)> = logs.iter().cloned().enumerate().collect();
+        self.removed_at(n, hash, &indexed).await;
+    }
+
+    /// As [`Rig::removed`], for logs at these indexes in the block.
+    pub(crate) async fn removed_at(&mut self, n: u64, hash: &str, logs: &[(usize, Spec)]) {
         let notes: Vec<(Spec, Value)> = {
             let model = self.model();
             logs.iter()
-                .enumerate()
-                .map(|(index, spec)| (spec.clone(), model.log_json(n, index, spec, true, hash)))
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, *index, spec, true, hash)))
                 .collect()
         };
         for (spec, note) in notes {
