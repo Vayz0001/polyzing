@@ -8,27 +8,37 @@
 //! when the session cannot be resumed. A gateway URL must be `wss://`; plain `ws://` is accepted
 //! only while the admin replaced Discord's origin, for tests against a fake gateway.
 //!
-//! Each interaction is handled apart from the shard, so heartbeats never wait on the store or on
-//! an answer ([`Gateway::handle`]): a button press is checked for age and duplicates, its
-//! principal found ([`crate::authz`]), handled ([`crate::buttons`]) and answered with an
-//! ephemeral message, `POST /interactions/{id}/{token}/callback`. The answer needs no bot
-//! token; the interaction token is in its path, which no log, error or `Debug` shows.
+//! Each interaction is handled apart from the shard, at most [`MAX_PRESSES_IN_FLIGHT`] at once, so
+//! heartbeats never wait on the store or on an answer ([`Gateway::handle`]). A button press is
+//! checked for age (Discord takes a first answer for [`INITIAL_RESPONSE_WINDOW`] only) and
+//! duplicates, and its principal found ([`crate::authz`]). A refusal is the first answer itself.
+//! A button that may run is first deferred with an ephemeral "thinking" answer, and runs
+//! ([`crate::buttons`]) only once Discord took it: a press Discord says is too late or already
+//! answered changes nothing. Its outcome follows up, ephemeral, on the interaction's webhook. No
+//! answer needs the bot token.
+//!
+//! The interaction token is in the answers' paths and in the raw interaction. No log, error or
+//! `Debug` shows either: a gateway read error is logged by its kind only, never formatted, as
+//! twilight's text of an event it could not read is the raw event.
 //!
 //! The bot token goes to the gateway's IDENTIFY and RESUME only, through twilight, whose `Debug`
 //! of it is redacted; it is never logged. On stop the shard closes with code 1000 and the task
-//! waits for the presses in hand. A fatal close (an invalid token, say) is logged and the task
+//! waits for the presses in hand, for a while. A fatal close (an invalid token, say) is logged and the task
 //! idles until stop: bot posts go over HTTP and do not need the gateway.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
-use polyzing_core::clock::Clock;
+use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::seams::StopSignal;
 use polyzing_net::http::{ClientKind, DiscordOrigin, HttpClient, HttpError};
+use serde::Serialize;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use twilight_gateway::error::ReceiveMessageErrorType;
 use twilight_gateway::{
     CloseFrame, ConfigBuilder, Event, EventTypeFlags, Intents, Message, Shard, ShardId,
     StreamExt as _,
@@ -48,12 +58,24 @@ use crate::authz::Authorizer;
 use crate::buttons::{self, ButtonStore, Buttons, Done, Interaction, Refusal, Response};
 use crate::sender::{BotReadError, BotToken, DiscordBot};
 
-/// How long Discord accepts an answer to an interaction with its token; an older press is not
-/// acted on, as nobody could be told.
-pub const INTERACTION_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long Discord accepts the first answer to an interaction: an older press is not acted on.
+/// Discord refuses a late first answer too, and nothing is done without one.
+pub const INITIAL_RESPONSE_WINDOW: Duration = Duration::from_secs(3);
 
-/// How many recent interaction ids are remembered, so a press delivered twice acts once.
-pub const SEEN_INTERACTIONS: usize = 1_024;
+/// How long an interaction id is remembered, so a press delivered twice acts once: far longer
+/// than [`INITIAL_RESPONSE_WINDOW`], past which a press is not acted on anyway, with room for
+/// clock skew.
+pub const SEEN_FOR: Duration = Duration::from_secs(60);
+
+/// The most interaction ids remembered at once; past it new presses are dropped rather than a
+/// fresh id forgotten.
+pub const SEEN_MAX: usize = 4_096;
+
+/// The most presses handled at once; past it a press is dropped, unanswered.
+pub const MAX_PRESSES_IN_FLIGHT: usize = 32;
+
+/// How long a stopping gateway waits for the presses in hand before abandoning them.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
 
 /// The first wait before connecting again after a failed attempt; it doubles up to
 /// [`MAX_RECONNECT_WAIT`].
@@ -93,7 +115,10 @@ pub enum AnswerError {
 pub enum Handled {
     /// Not acted on and not answered.
     Ignored(Ignored),
-    /// Answered with this outcome; the answer's own failure is logged.
+    /// Discord refused the first answer, deferring the press: too late, already answered, or
+    /// unreachable. Nothing was done.
+    Unacknowledged,
+    /// Answered with this outcome; a failed follow-up is logged.
     Answered(Result<Done, Refusal>),
 }
 
@@ -102,10 +127,12 @@ pub enum Handled {
 pub enum Ignored {
     /// Not a button press: slash commands are U19's.
     NotAButton,
-    /// Older than [`INTERACTION_TTL`].
+    /// Older than [`INITIAL_RESPONSE_WINDOW`].
     Expired,
     /// Delivered before: a replay after a resume, say.
     Duplicate,
+    /// [`SEEN_MAX`] presses within [`SEEN_FOR`]: dropped rather than risk acting twice.
+    Busy,
     /// Outside a guild, or in a guild the tenant does not own.
     NotOwned,
 }
@@ -163,6 +190,7 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
     /// shard and waits for the presses in hand.
     pub async fn run(self: Arc<Self>, stop: StopSignal) {
         let mut presses = JoinSet::new();
+        let slots = Arc::new(Semaphore::new(MAX_PRESSES_IN_FLIGHT));
         let mut wait = MIN_RECONNECT_WAIT;
         while !stop.is_stopped() {
             let connected = tokio::select! {
@@ -171,7 +199,7 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
             };
             match connected {
                 Ok(mut shard) => {
-                    if self.serve(&mut shard, &stop, &mut presses).await == Served::Fatal {
+                    if self.serve(&mut shard, &stop, &mut presses, &slots).await == Served::Fatal {
                         tracing::error!(
                             "gateway: Discord closed the connection for good (is the bot token still valid?); buttons stay off until restart"
                         );
@@ -189,7 +217,14 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
                 }
             }
         }
-        while presses.join_next().await.is_some() {}
+        let drained = async { while presses.join_next().await.is_some() {} };
+        tokio::select! {
+            () = drained => {}
+            () = self.clock.sleep(DRAIN_WAIT) => {
+                tracing::warn!("gateway: presses still in hand at stop are abandoned");
+            }
+        }
+        presses.abort_all();
     }
 
     /// A shard for the gateway Discord names.
@@ -208,6 +243,7 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
         shard: &mut Shard,
         stop: &StopSignal,
         presses: &mut JoinSet<()>,
+        slots: &Arc<Semaphore>,
     ) -> Served {
         loop {
             tokio::select! {
@@ -218,76 +254,134 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
                 Some(_) = presses.join_next(), if !presses.is_empty() => {}
                 item = shard.next_event(EventTypeFlags::INTERACTION_CREATE) => match item {
                     Some(Ok(Event::InteractionCreate(created))) => {
+                        // A press waits for nobody: one past the limit is dropped, and Discord
+                        // tells the member it failed.
+                        let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+                            tracing::warn!("gateway: too many button presses at once; one is dropped");
+                            continue;
+                        };
                         let gateway = Arc::clone(self);
                         presses.spawn(async move {
                             gateway.handle(created.0).await;
+                            drop(slot);
                         });
                     }
                     Some(Ok(_)) => {}
                     // twilight reconnects, resuming when it can, on the next read.
-                    Some(Err(error)) => tracing::warn!(%error, "gateway: a read failed"),
+                    // Never the error itself: a deserializing error carries the raw event, which
+                    // for an interaction holds its token and the member's data.
+                    Some(Err(error)) => tracing::warn!(
+                        kind = read_error_kind(error.kind()),
+                        "gateway: a read failed"
+                    ),
                     None => return Served::Fatal,
                 },
             }
         }
     }
 
-    /// Handles one interaction from the gateway and answers it unless it is ignored.
+    /// Handles one interaction from the gateway. A button that may run is deferred first, with an
+    /// ephemeral "thinking" answer, and runs only once Discord took that answer; its outcome then
+    /// follows up. A refusal is the first answer itself. An ignored press is not answered.
     pub async fn handle(&self, interaction: TwilightInteraction) -> Handled {
         let Some(press) = Interaction::button(interaction) else {
             return Handled::Ignored(Ignored::NotAButton);
         };
-        let age = self
-            .clock
-            .now()
-            .saturating_duration_since(press.created_at());
-        if age > INTERACTION_TTL {
+        let now = self.clock.now();
+        if now.saturating_duration_since(press.created_at()) > INITIAL_RESPONSE_WINDOW {
             return Handled::Ignored(Ignored::Expired);
         }
-        if !self
+        let admitted = self
             .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .first_time(press.id())
-        {
-            return Handled::Ignored(Ignored::Duplicate);
+            .admit(press.id(), press.created_at(), now);
+        match admitted {
+            Admitted::Fresh => {}
+            Admitted::Duplicate => return Handled::Ignored(Ignored::Duplicate),
+            Admitted::Full => return Handled::Ignored(Ignored::Busy),
         }
-        let outcome = match self.authorizer.principal(&press).await {
+        let response = match self.authorizer.principal(&press).await {
             Ok(None) => return Handled::Ignored(Ignored::NotOwned),
-            Ok(Some(principal)) => match buttons::handle(&principal, &press) {
-                Response::Run(button) => self.buttons.run(&principal, &press, button).await,
-                Response::Refuse(refusal) => Err(refusal),
-            },
+            Ok(Some(principal)) => (buttons::handle(&principal, &press), Some(principal)),
             Err(error) => {
                 tracing::warn!(%error, "gateway: the guild's owner cannot be read now");
-                Err(Refusal::Unavailable)
+                (Response::Refuse(Refusal::Unavailable), None)
             }
         };
+        let (Response::Run(button), Some(principal)) = response else {
+            let refusal = match response.0 {
+                Response::Refuse(refusal) => refusal,
+                Response::Run(_) => Refusal::Unavailable,
+            };
+            if let Err(error) = self.answer(&press, Answer::Text(refusal.message())).await {
+                tracing::warn!(%error, interaction = %press.id(), "gateway: a refusal could not be sent");
+            }
+            return Handled::Answered(Err(refusal));
+        };
+        if let Err(error) = self.answer(&press, Answer::Defer).await {
+            tracing::warn!(%error, interaction = %press.id(), "gateway: Discord did not take the press; nothing was done");
+            return Handled::Unacknowledged;
+        }
+        let outcome = self.buttons.run(&principal, &press, button).await;
         let text = outcome.map_or_else(Refusal::message, Done::message);
-        if let Err(error) = self.answer(&press, text).await {
-            tracing::warn!(%error, interaction = %press.id(), "gateway: a button press could not be answered");
+        if let Err(error) = self.follow_up(&press, text).await {
+            tracing::warn!(%error, interaction = %press.id(), "gateway: a button's outcome could not be sent");
         }
         Handled::Answered(outcome)
     }
 
-    /// Answers `press` with `text`, seen only by the member who pressed.
-    async fn answer(&self, press: &Interaction, text: &str) -> Result<(), AnswerError> {
+    /// Sends `answer` as the first answer to `press`, seen only by the member who pressed.
+    async fn answer(&self, press: &Interaction, answer: Answer) -> Result<(), AnswerError> {
         let route = Route::InteractionCallback {
             interaction_id: press.id().get(),
             interaction_token: press.token(),
             with_response: false,
         };
+        let (kind, content) = match answer {
+            Answer::Defer => (
+                InteractionResponseType::DeferredChannelMessageWithSource,
+                None,
+            ),
+            Answer::Text(text) => (
+                InteractionResponseType::ChannelMessageWithSource,
+                Some(text.to_owned()),
+            ),
+        };
         let body = InteractionResponse {
-            kind: InteractionResponseType::ChannelMessageWithSource,
+            kind,
             data: Some(InteractionResponseData {
                 allowed_mentions: Some(AllowedMentions::default()),
-                content: Some(text.to_owned()),
+                content,
                 flags: Some(MessageFlags::EPHEMERAL),
                 ..InteractionResponseData::default()
             }),
         };
-        let built = twilight_http::request::Request::builder(&route)
-            .json(&body)
+        self.post(&route, &body).await
+    }
+
+    /// Sends `text` as an ephemeral follow-up of the deferred `press`, on the interaction's
+    /// webhook, which replaces the "thinking" answer.
+    async fn follow_up(&self, press: &Interaction, text: &str) -> Result<(), AnswerError> {
+        let route = Route::ExecuteWebhook {
+            thread_id: None,
+            token: press.token(),
+            wait: None,
+            with_components: None,
+            webhook_id: press.application().get(),
+        };
+        let body = FollowUp {
+            content: text,
+            flags: MessageFlags::EPHEMERAL,
+            allowed_mentions: AllowedMentions::default(),
+        };
+        self.post(&route, &body).await
+    }
+
+    /// POSTs `body` on `route`, on this gateway's origin, once.
+    async fn post(&self, route: &Route<'_>, body: &impl Serialize) -> Result<(), AnswerError> {
+        let built = twilight_http::request::Request::builder(route)
+            .json(body)
             .build()
             .map_err(|_| AnswerError::Build)?;
         let bytes = built.body().ok_or(AnswerError::Build)?.to_vec();
@@ -304,6 +398,23 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
             Err(AnswerError::Status(status))
         }
     }
+}
+
+/// A first answer to a press.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// "Thinking", until a follow-up.
+    Defer,
+    /// This text.
+    Text(&'static str),
+}
+
+/// The body of a follow-up message.
+#[derive(Serialize)]
+struct FollowUp<'a> {
+    content: &'a str,
+    flags: MessageFlags,
+    allowed_mentions: AllowedMentions,
 }
 
 /// How serving a shard ended.
@@ -330,6 +441,16 @@ async fn close(shard: &mut Shard, clock: &dyn Clock) {
     }
 }
 
+/// A fixed name for a read error's kind, the only part of it that is logged.
+const fn read_error_kind(kind: &ReceiveMessageErrorType) -> &'static str {
+    match kind {
+        ReceiveMessageErrorType::Compression => "compression",
+        ReceiveMessageErrorType::Deserializing { .. } => "deserializing",
+        ReceiveMessageErrorType::Reconnect => "reconnect",
+        _ => "other",
+    }
+}
+
 /// `url` as the gateway to connect to: `wss://`, or `ws://` while `replaced`, with no
 /// credentials, query or fragment.
 fn gateway_url(url: &str, replaced: bool) -> Result<String, GatewayError> {
@@ -347,26 +468,35 @@ fn gateway_url(url: &str, replaced: bool) -> Result<String, GatewayError> {
     Ok(url.trim_end_matches('/').to_owned())
 }
 
-/// The ids of the latest interactions, oldest first, at most [`SEEN_INTERACTIONS`].
+/// Whether a press may run: the first delivery of its id, a repeat, or one too many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admitted {
+    Fresh,
+    Duplicate,
+    Full,
+}
+
+/// The interaction ids admitted within [`SEEN_FOR`], with when Discord made each.
 #[derive(Debug, Default)]
 struct Seen {
-    order: VecDeque<Id<InteractionMarker>>,
-    ids: HashSet<Id<InteractionMarker>>,
+    ids: HashMap<Id<InteractionMarker>, UtcMillis>,
 }
 
 impl Seen {
-    /// Remembers `id`; `false` when it was remembered already.
-    fn first_time(&mut self, id: Id<InteractionMarker>) -> bool {
-        if !self.ids.insert(id) {
-            return false;
+    /// Admits `id`, made at `created`, at `now`: an id is remembered for [`SEEN_FOR`] after it
+    /// was made, never forgotten earlier for room; when [`SEEN_MAX`] are remembered, new ids are
+    /// refused instead.
+    fn admit(&mut self, id: Id<InteractionMarker>, created: UtcMillis, now: UtcMillis) -> Admitted {
+        self.ids
+            .retain(|_, made| now.saturating_duration_since(*made) <= SEEN_FOR);
+        if self.ids.contains_key(&id) {
+            return Admitted::Duplicate;
         }
-        self.order.push_back(id);
-        if self.order.len() > SEEN_INTERACTIONS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.ids.remove(&oldest);
+        if self.ids.len() >= SEEN_MAX {
+            return Admitted::Full;
         }
-        true
+        self.ids.insert(id, created);
+        Admitted::Fresh
     }
 }
 
@@ -396,17 +526,25 @@ mod tests {
     }
 
     #[test]
-    fn a_seen_interaction_is_remembered_until_enough_newer_ones_arrive() {
+    fn a_seen_interaction_is_remembered_for_its_whole_window_whatever_comes_after() {
+        let t0 = UtcMillis::from_millis(1_764_000_000_000);
         let mut seen = Seen::default();
         let first = Id::new(1);
-        assert!(seen.first_time(first));
-        assert!(!seen.first_time(first));
-        for n in 2..=u64::try_from(SEEN_INTERACTIONS).unwrap() {
-            assert!(seen.first_time(Id::new(n)));
+        assert_eq!(seen.admit(first, t0, t0), Admitted::Fresh);
+        assert_eq!(seen.admit(first, t0, t0), Admitted::Duplicate);
+        // Many newer presses never push a fresh id out.
+        for n in 2..=u64::try_from(SEEN_MAX).unwrap() {
+            assert_eq!(seen.admit(Id::new(n), t0, t0), Admitted::Fresh);
         }
-        assert!(!seen.first_time(first), "still within the window");
-        assert!(seen.first_time(Id::new(5_000)));
-        assert!(seen.first_time(first), "pushed out by a newer one");
-        assert_eq!(seen.order.len(), SEEN_INTERACTIONS);
+        assert_eq!(seen.admit(first, t0, t0), Admitted::Duplicate);
+        // Full: a new id is refused, not admitted at the cost of an old one.
+        assert_eq!(seen.admit(Id::new(9_999), t0, t0), Admitted::Full);
+        assert_eq!(seen.admit(first, t0, t0), Admitted::Duplicate);
+        // Within the window it is still remembered; past it, forgotten, and room comes back.
+        let within = t0.saturating_add(SEEN_FOR);
+        assert_eq!(seen.admit(first, t0, within), Admitted::Duplicate);
+        let past = t0.saturating_add(SEEN_FOR + Duration::from_millis(1));
+        assert_eq!(seen.admit(Id::new(9_999), past, past), Admitted::Fresh);
+        assert_eq!(seen.ids.len(), 1);
     }
 }

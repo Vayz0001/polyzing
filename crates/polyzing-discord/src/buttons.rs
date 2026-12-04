@@ -11,11 +11,18 @@
 //!   message went to (`MuteTarget::Destination`), so other destinations keep delivering.
 //! - **Snooze rule 1 h** mutes the alert's rule on every Human destination (`MuteTarget::Human`):
 //!   a mute never stops a fire, so webhooks, SSE and pull keep receiving.
-//! - **Acknowledge** marks the alert acknowledged; a flood trip's acknowledgement then reaches the
-//!   engine, which lifts the destination's hold.
+//! - **Acknowledge** marks a flood trip or a built-in system rule's alert acknowledged, as the API
+//!   does, and refuses any other alert; a flood trip's acknowledgement then reaches the engine,
+//!   which lifts the destination's hold.
 //!
 //! Every button belongs to its destination: a destination that was deleted or is no longer active,
-//! or a press from another channel than the destination's, is refused and nothing changes. Mutes
+//! or a press from another channel than the destination's, is refused and nothing changes.
+//!
+//! Trust boundary: the alert a `custom_id` names is not checked against the destination it names.
+//! Discord delivers only `custom_id`s of components on the bot's own messages, which name the
+//! alert and destination they were sent for, so a member cannot forge the pair. What is enforced
+//! here is the tenant (the guild must be the tenant's, and the alert is read in that tenant only),
+//! the member's authority, and that the press came from the destination's own channel. Mutes
 //! spare alerts at or above the tenant's quiet `bypass_at` (critical by default), as the API's
 //! mutes do. Every answer is ephemeral: only the member who pressed sees it.
 
@@ -26,16 +33,18 @@ use std::time::Duration;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::crypto::SecretCipher;
 use polyzing_core::destination::{DestinationKind, DestinationStatus};
-use polyzing_core::ids::{AlertId, TenantId};
+use polyzing_core::ids::{AlertId, RuleId, TenantId};
 use polyzing_core::render::discord::{ButtonAction, ButtonId};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::schedule::default_bypass;
-use polyzing_core::seams::{DiscordGuildId, EngineControl};
+use polyzing_core::seams::{Activation, DiscordGuildId, EngineControl};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertDetail, AlertOrigin, AlertStore};
 use polyzing_store::discord::DiscordInstallationStore;
 use polyzing_store::error::StoreError;
-use polyzing_store::rules::{DestinationStore, MuteStore, ScheduleStore, TenantSettingsStore};
+use polyzing_store::rules::{
+    DestinationStore, MuteStore, RuleStore, ScheduleStore, TenantSettingsStore,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Map, Value, json};
 use twilight_model::application::interaction::{
@@ -43,7 +52,7 @@ use twilight_model::application::interaction::{
 };
 use twilight_model::guild::Permissions;
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, InteractionMarker, UserMarker};
+use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, InteractionMarker, UserMarker};
 
 use crate::authz::{Authority, Principal};
 use crate::installations::open_channel;
@@ -60,6 +69,7 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 #[derive(Clone)]
 pub struct Interaction {
     id: Id<InteractionMarker>,
+    application: Id<ApplicationMarker>,
     token: SecretString,
     guild: Option<DiscordGuildId>,
     channel: Option<Id<ChannelMarker>>,
@@ -100,6 +110,7 @@ impl Interaction {
         };
         Some(Self {
             id: interaction.id,
+            application: interaction.application_id,
             token: SecretString::from(interaction.token),
             guild: interaction.guild_id,
             channel,
@@ -113,6 +124,12 @@ impl Interaction {
     #[must_use]
     pub const fn id(&self) -> Id<InteractionMarker> {
         self.id
+    }
+
+    /// The application it was sent to: the bot's, whose webhook carries follow-up messages.
+    #[must_use]
+    pub const fn application(&self) -> Id<ApplicationMarker> {
+        self.application
     }
 
     /// When Discord made it, read from its id.
@@ -182,6 +199,9 @@ pub enum Refusal {
     OtherChannel,
     /// The alert is gone: pruned, or never this tenant's.
     AlertGone,
+    /// The alert is neither a flood trip nor the built-in system rule's, so there is nothing to
+    /// acknowledge: it closes by itself.
+    NotAcknowledgeable,
     /// The alert names no wallet or market to mute.
     NothingToMute,
     /// PolyZing could not do it now.
@@ -205,6 +225,7 @@ impl Refusal {
             }
             Self::OtherChannel => "This button belongs to another channel's destination.",
             Self::AlertGone => "PolyZing no longer has this alert.",
+            Self::NotAcknowledgeable => "Only system alerts and flood trips are acknowledged.",
             Self::NothingToMute => {
                 "This alert names no wallet or market to mute; snooze the rule instead."
             }
@@ -213,15 +234,25 @@ impl Refusal {
     }
 }
 
+/// Whether a saved mute is in effect yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Applied {
+    /// The engine runs with it now.
+    Active,
+    /// Saved, but the engine has not taken it yet: it applies with the engine's next config
+    /// change or restart, as a web save does.
+    Pending,
+}
+
 /// What a button did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Done {
     /// Muted the alert's wallet on this destination for [`BUTTON_MUTE`].
-    MutedWallet,
+    MutedWallet(Applied),
     /// Muted the alert's market on this destination for [`BUTTON_MUTE`].
-    MutedMarket,
+    MutedMarket(Applied),
     /// Snoozed the alert's rule on every Human destination for [`BUTTON_MUTE`].
-    Snoozed,
+    Snoozed(Applied),
     /// Acknowledged the alert.
     Acknowledged,
 }
@@ -231,10 +262,19 @@ impl Done {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
-            Self::MutedWallet => "Muted this wallet in this channel for 1 h.",
-            Self::MutedMarket => "Muted this market in this channel for 1 h.",
-            Self::Snoozed => {
+            Self::MutedWallet(Applied::Active) => "Muted this wallet in this channel for 1 h.",
+            Self::MutedWallet(Applied::Pending) => {
+                "Saved a 1 h mute of this wallet in this channel; PolyZing has not applied it yet, so an alert may still arrive for a moment."
+            }
+            Self::MutedMarket(Applied::Active) => "Muted this market in this channel for 1 h.",
+            Self::MutedMarket(Applied::Pending) => {
+                "Saved a 1 h mute of this market in this channel; PolyZing has not applied it yet, so an alert may still arrive for a moment."
+            }
+            Self::Snoozed(Applied::Active) => {
                 "Snoozed this rule for 1 h on every Discord and human destination; webhooks keep receiving."
+            }
+            Self::Snoozed(Applied::Pending) => {
+                "Saved a 1 h snooze of this rule; PolyZing has not applied it yet, so an alert may still arrive for a moment. Webhooks keep receiving."
             }
             Self::Acknowledged => "Acknowledged.",
         }
@@ -259,6 +299,7 @@ pub trait ButtonStore:
     AlertStore
     + DestinationStore
     + MuteStore
+    + RuleStore
     + ScheduleStore
     + TenantSettingsStore
     + DiscordInstallationStore
@@ -271,6 +312,7 @@ impl<S> ButtonStore for S where
     S: AlertStore
         + DestinationStore
         + MuteStore
+        + RuleStore
         + ScheduleStore
         + TenantSettingsStore
         + DiscordInstallationStore
@@ -334,15 +376,19 @@ impl<S: ButtonStore> Buttons<S> {
         let now = self.clock.now();
         match button.action {
             ButtonAction::MuteHere => {
-                let (subject, done) = mute_subject(&alert).ok_or(Refusal::NothingToMute)?;
+                let (subject, muted) = mute_subject(&alert).ok_or(Refusal::NothingToMute)?;
                 let target = MuteTarget::Destination(button.destination);
-                self.mute(tenant, subject, target, now).await?;
-                Ok(done)
+                let applied = self.mute(tenant, subject, target, now).await?;
+                Ok(match muted {
+                    Muted::Wallet => Done::MutedWallet(applied),
+                    Muted::Market => Done::MutedMarket(applied),
+                })
             }
             ButtonAction::SnoozeRule => {
                 let subject = MuteSubject::Rule(alert.summary.rule);
-                self.mute(tenant, subject, MuteTarget::Human, now).await?;
-                Ok(Done::Snoozed)
+                Ok(Done::Snoozed(
+                    self.mute(tenant, subject, MuteTarget::Human, now).await?,
+                ))
             }
             ButtonAction::Acknowledge => {
                 self.acknowledge(tenant, &alert, now).await?;
@@ -384,14 +430,15 @@ impl<S: ButtonStore> Buttons<S> {
         Ok(())
     }
 
-    /// Saves a mute of `subject` on `target` for [`BUTTON_MUTE`] from `now` and activates it.
+    /// Saves a mute of `subject` on `target` for [`BUTTON_MUTE`] from `now` and activates it,
+    /// saying whether it is in effect yet.
     async fn mute(
         &self,
         tenant: TenantId,
         subject: MuteSubject,
         target: MuteTarget,
         now: UtcMillis,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Applied, Refusal> {
         let spare_at = self
             .spare_at(tenant)
             .await
@@ -409,13 +456,19 @@ impl<S: ButtonStore> Buttons<S> {
             .map_err(|error| unavailable(&error, "save the mute"))?;
         // The mute is saved either way; an engine that does not take it now activates it with
         // its next config change or restart, as a web save does.
-        if let Err(error) = self.engine.activate(tenant, revision).await {
-            tracing::warn!(%error, %tenant, "a button's mute was saved but not activated yet");
+        match self.engine.activate(tenant, revision).await {
+            Ok(Activation::Active(_)) => Ok(Applied::Active),
+            Ok(Activation::Pending { .. }) => Ok(Applied::Pending),
+            Err(error) => {
+                tracing::warn!(%error, %tenant, "a button's mute was saved but not activated yet");
+                Ok(Applied::Pending)
+            }
         }
-        Ok(())
     }
 
-    /// Acknowledges `alert`; a flood trip's acknowledgement then reaches the engine.
+    /// Acknowledges `alert` when it is a flood trip or the built-in system rule's, as the API
+    /// does; a flood trip's acknowledgement then reaches the engine. Any other alert is refused
+    /// and nothing is written.
     async fn acknowledge(
         &self,
         tenant: TenantId,
@@ -423,11 +476,15 @@ impl<S: ButtonStore> Buttons<S> {
         now: UtcMillis,
     ) -> Result<(), Refusal> {
         let id: AlertId = alert.summary.id;
+        let flood = matches!(alert.summary.origin, AlertOrigin::FloodTrip { .. });
+        if !flood && !self.is_system_rule(tenant, alert.summary.rule).await? {
+            return Err(Refusal::NotAcknowledgeable);
+        }
         self.store
             .acknowledge(tenant, id, now)
             .await
             .map_err(|error| unavailable(&error, "acknowledge the alert"))?;
-        if matches!(alert.summary.origin, AlertOrigin::FloodTrip { .. }) {
+        if flood {
             // Acknowledging again keeps the first time, so pressing again signals the engine again.
             self.engine
                 .acknowledge_flood(tenant, id)
@@ -438,6 +495,16 @@ impl<S: ButtonStore> Buttons<S> {
                 })?;
         }
         Ok(())
+    }
+
+    /// Whether `rule` is the tenant's built-in system rule.
+    async fn is_system_rule(&self, tenant: TenantId, rule: RuleId) -> Result<bool, Refusal> {
+        Ok(self
+            .store
+            .rule(tenant, rule)
+            .await
+            .map_err(|error| unavailable(&error, "read the alert's rule"))?
+            .is_some_and(|rule| rule.built_in))
     }
 
     /// The `spare_at` of a mute that does not say: the `bypass_at` of the tenant's default
@@ -457,14 +524,21 @@ impl<S: ButtonStore> Buttons<S> {
 
 /// The wallet, or else the market, the alert's latest facts name, and what muting it does. A
 /// rule test's facts are the catalog's example, whose ids are made up, so it names neither.
-fn mute_subject(alert: &AlertDetail) -> Option<(MuteSubject, Done)> {
+fn mute_subject(alert: &AlertDetail) -> Option<(MuteSubject, Muted)> {
     if alert.summary.origin == AlertOrigin::Test {
         return None;
     }
     let facts = &alert.transitions.last()?.transition.facts;
     subject(facts, "wallet")
-        .map(|wallet| (wallet, Done::MutedWallet))
-        .or_else(|| subject(facts, "market").map(|market| (market, Done::MutedMarket)))
+        .map(|wallet| (wallet, Muted::Wallet))
+        .or_else(|| subject(facts, "market").map(|market| (market, Muted::Market)))
+}
+
+/// Which of an alert's subjects "Mute 1 h (here)" mutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Muted {
+    Wallet,
+    Market,
 }
 
 /// The mute subject `name` (`wallet` or `market`) of the fact of that name, when it parses.

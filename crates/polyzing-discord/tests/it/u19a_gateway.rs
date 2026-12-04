@@ -35,8 +35,8 @@ use polyzing_core::severity::Severity;
 use polyzing_delivery::kinds::DestinationKindOps as _;
 use polyzing_delivery::registry::{SendOutcome, SendRequest, Sender as _};
 use polyzing_discord::authz::{Authority, Authorizer, Grant, authority};
-use polyzing_discord::buttons::{Buttons, Done, Interaction, Refusal};
-use polyzing_discord::gateway::{Gateway, Handled, INTERACTION_TTL, Ignored};
+use polyzing_discord::buttons::{Applied, Buttons, Done, Interaction, Refusal};
+use polyzing_discord::gateway::{Gateway, Handled, INITIAL_RESPONSE_WINDOW, Ignored};
 use polyzing_discord::installations::{DiscordBotChannelKind, Installations};
 use polyzing_discord::sender::{BotToken, DiscordBot, DiscordSender, RuleVersions};
 use polyzing_net::http::DiscordOrigin;
@@ -46,7 +46,7 @@ use polyzing_store::batch::{Batch, BatchCommitter as _, BatchItem, BatchLane};
 use polyzing_store::outbox::{ClaimedDelivery, DeliveryContent};
 use polyzing_store::rules::{
     AllowedMentions, DestinationStatusChange, DestinationStore as _, MuteStore as _,
-    NewDestination, RuleStore as _, SealedConfig,
+    NewDestination, RuleStore as _, ScheduleStore as _, SealedConfig, TenantSettingsStore as _,
 };
 use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
@@ -115,6 +115,8 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 struct FakeEngine {
     activated: Mutex<Vec<ConfigRevision>>,
     floods: Mutex<Vec<AlertId>>,
+    /// Whether activations answer pending, as an engine busy past its 2 s wait does.
+    pending: Mutex<bool>,
 }
 
 impl FakeEngine {
@@ -143,7 +145,14 @@ impl EngineControl for FakeEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(saved);
-        Box::pin(async move { Ok(Activation::Active(saved)) })
+        let pending = *self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        Box::pin(async move {
+            Ok(if pending {
+                Activation::Pending { active: None }
+            } else {
+                Activation::Active(saved)
+            })
+        })
     }
 
     fn test_rule(
@@ -250,6 +259,8 @@ async fn harness() -> Harness {
         tenant,
     ));
     fake.reply(setup_replies());
+    // Follow-up messages go to the interaction's webhook: the application id and the token.
+    fake.add_webhook(APPLICATION, INTERACTION_TOKEN);
     within(installs.claim_all()).await.unwrap();
     let kind = DiscordBotChannelKind::new(installs);
     let id = DestinationId::new(T0);
@@ -372,8 +383,13 @@ fn interaction(value: Value) -> TwilightInteraction {
 impl Harness {
     /// Commits an alert of the harness's rule with `facts`, raised as `origin`.
     async fn alert(&self, facts: Value, origin: AlertOrigin) -> AlertId {
+        self.alert_of(self.rule, facts, origin).await
+    }
+
+    /// Commits an alert of `rule` with `facts`, raised as `origin`.
+    async fn alert_of(&self, rule: RuleId, facts: Value, origin: AlertOrigin) -> AlertId {
         let fact = FactKey::event(EventId::new(self.clock.now()));
-        let alert = alert_id(self.tenant, self.rule, &fact);
+        let alert = alert_id(self.tenant, rule, &fact);
         let n = NonZeroU32::MIN;
         let fired = AlertTransition {
             alert_id: alert,
@@ -381,7 +397,7 @@ impl Harness {
             n,
             kind: TransitionKind::Fired,
             at: self.clock.now(),
-            rule_id: self.rule,
+            rule_id: rule,
             rule_version: RuleVersion::FIRST,
             severity: Severity::Warn,
             facts: facts.as_object().cloned().unwrap_or_default(),
@@ -416,10 +432,21 @@ impl Harness {
         interaction(press_json(id, Some(GUILD), CHANNEL, permissions, custom_id))
     }
 
-    /// Handles `press`, with Discord accepting the answer.
+    /// Handles `press`, with Discord accepting its initial answer; a follow-up goes to the
+    /// interaction's webhook, which the fake accepts.
     async fn handle(&self, press: TwilightInteraction) -> Handled {
         self.fake.reply([Reply::status(204)]);
         within(self.gateway.handle(press)).await
+    }
+
+    /// The follow-up messages sent so far.
+    fn followups(&self) -> Vec<Received> {
+        let path = format!("/api/v10/webhooks/{APPLICATION}/{INTERACTION_TOKEN}");
+        self.fake
+            .received()
+            .into_iter()
+            .filter(|request| request.path.starts_with(&path))
+            .collect()
     }
 
     /// The answers to interactions sent so far.
@@ -545,7 +572,7 @@ async fn mute_here_mutes_the_alerts_wallet_on_this_destination_for_an_hour() {
 
     assert_eq!(
         h.handle(press).await,
-        Handled::Answered(Ok(Done::MutedWallet))
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
     );
 
     let mutes = h.mutes().await;
@@ -598,14 +625,113 @@ async fn mute_here_mutes_the_alerts_wallet_on_this_destination_for_an_hour() {
         answer.path,
         format!("/api/v10/interactions/{id}/{INTERACTION_TOKEN}/callback")
     );
+    // Deferred, ephemeral, before anything was saved; the outcome follows up.
     let body = answer.json();
-    assert_eq!(body["type"], 4, "{body}");
+    assert_eq!(body["type"], 5, "{body}");
     assert_eq!(body["data"]["flags"], 64, "ephemeral: {body}");
-    assert_eq!(body["data"]["content"], Done::MutedWallet.message());
+    let followups = h.followups();
+    assert_eq!(followups.len(), 1);
+    let received = h.fake.received();
+    let at = |path: &str| received.iter().position(|request| request.path == path);
+    assert!(
+        at(&answer.path) < at(&followups[0].path),
+        "the deferral goes first"
+    );
+    let body = followups[0].json();
+    assert_eq!(body["flags"], 64, "ephemeral: {body}");
     assert_eq!(
-        body["data"]["allowed_mentions"],
-        json!({"parse": []}),
-        "{body}"
+        body["content"],
+        Done::MutedWallet(Applied::Active).message()
+    );
+    assert_eq!(body["allowed_mentions"], json!({"parse": []}), "{body}");
+}
+
+#[tokio::test]
+async fn a_press_discord_will_not_let_us_acknowledge_changes_nothing() {
+    let h = harness().await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    // Too late (10062 Unknown interaction) and already acknowledged (40060).
+    let refusals = [
+        reply(
+            404,
+            &json!({"message": "Unknown interaction", "code": 10_062}),
+        ),
+        reply(
+            400,
+            &json!({"message": "Interaction has already been acknowledged.", "code": 40_060}),
+        ),
+    ];
+    for (n, refusal) in (1..).zip(refusals) {
+        h.fake.reply([refusal]);
+        let press = h.press(n, MANAGE_GUILD, &custom_id);
+        assert_eq!(
+            within(h.gateway.handle(press)).await,
+            Handled::Unacknowledged
+        );
+    }
+    assert!(h.mutes().await.is_empty());
+    assert_eq!(h.engine.activated(), 0);
+    assert!(h.followups().is_empty());
+}
+
+#[tokio::test]
+async fn a_mute_the_engine_has_not_activated_yet_says_so() {
+    let h = harness().await;
+    *h.engine
+        .pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = true;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let press = h.press(1, MANAGE_GUILD, &h.custom_id(ButtonAction::MuteHere, alert));
+    let pending = Done::MutedWallet(Applied::Pending);
+    assert_eq!(h.handle(press).await, Handled::Answered(Ok(pending)));
+    assert_ne!(
+        pending.message(),
+        Done::MutedWallet(Applied::Active).message()
+    );
+    assert_eq!(h.followups()[0].json()["content"], pending.message());
+    assert_eq!(h.mutes().await.len(), 1, "saved");
+}
+
+#[tokio::test]
+async fn a_mute_spares_from_the_tenants_default_quiet_bypass() {
+    let h = harness().await;
+    let schedule: polyzing_core::schedule::QuietSchedule = serde_json::from_value(json!({
+        "tz": "UTC",
+        "days": [{"day": "mon", "ranges": [{"start": "22:00", "end": "07:00"}]}],
+        "behaviour": "skip",
+        "bypass_at": "error",
+    }))
+    .unwrap();
+    let new = polyzing_store::rules::NewSchedule {
+        name: "Nights".parse().unwrap(),
+        schedule,
+    };
+    let (id, _) = h.store.create_schedule(h.tenant, &new, T0).await.unwrap();
+    let patch = polyzing_store::rules::TenantSettingsPatch {
+        default_quiet_schedule: Some(Some(id)),
+        ..polyzing_store::rules::TenantSettingsPatch::default()
+    };
+    h.store
+        .update_tenant_settings(h.tenant, &patch, T0)
+        .await
+        .unwrap();
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    for (n, action) in [(1, ButtonAction::MuteHere), (2, ButtonAction::SnoozeRule)] {
+        let press = h.press(n, MANAGE_GUILD, &h.custom_id(action, alert));
+        assert!(
+            matches!(h.handle(press).await, Handled::Answered(Ok(_))),
+            "{action:?}"
+        );
+    }
+    let mutes = h.mutes().await;
+    assert_eq!(mutes.len(), 2);
+    assert!(
+        mutes
+            .iter()
+            .all(|mute| mute.body.spare_at == Severity::Error),
+        "{mutes:?}"
     );
 }
 
@@ -627,7 +753,7 @@ async fn mute_here_falls_back_to_the_market_and_refuses_an_alert_naming_neither(
     );
     assert_eq!(
         h.handle(press).await,
-        Handled::Answered(Ok(Done::MutedMarket))
+        Handled::Answered(Ok(Done::MutedMarket(Applied::Active)))
     );
     let mutes = h.mutes().await;
     assert_eq!(mutes.len(), 1);
@@ -644,9 +770,9 @@ async fn mute_here_falls_back_to_the_market_and_refuses_an_alert_naming_neither(
         );
     }
     assert_eq!(h.mutes().await.len(), 1);
-    let last = h.answers().pop().unwrap().json();
-    assert_eq!(last["data"]["content"], Refusal::NothingToMute.message());
-    assert_eq!(last["data"]["flags"], 64);
+    let last = h.followups().pop().unwrap().json();
+    assert_eq!(last["content"], Refusal::NothingToMute.message());
+    assert_eq!(last["flags"], 64);
 }
 
 #[tokio::test]
@@ -659,7 +785,10 @@ async fn snooze_mutes_the_rule_on_human_destinations_and_leaves_webhooks_deliver
         &h.custom_id(ButtonAction::SnoozeRule, alert),
     );
 
-    assert_eq!(h.handle(press).await, Handled::Answered(Ok(Done::Snoozed)));
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::Snoozed(Applied::Active)))
+    );
 
     let mutes = h.mutes().await;
     assert_eq!(mutes.len(), 1);
@@ -712,9 +841,34 @@ async fn snooze_mutes_the_rule_on_human_destinations_and_leaves_webhooks_deliver
 }
 
 #[tokio::test]
-async fn acknowledge_marks_the_alert_and_tells_the_engine_of_a_flood_trip() {
+async fn acknowledge_marks_only_system_alerts_and_flood_trips_and_tells_the_engine_of_a_trip() {
     let h = harness().await;
-    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    // An alert of an ordinary rule is not acknowledged, as the API refuses it.
+    let ordinary = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let press = h.press(
+        9,
+        MANAGE_GUILD,
+        &h.custom_id(ButtonAction::Acknowledge, ordinary),
+    );
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Err(Refusal::NotAcknowledgeable))
+    );
+    let stored = h.store.alert(h.tenant, ordinary).await.unwrap().unwrap();
+    assert_eq!(stored.summary.acknowledged_at, None);
+    assert_eq!(
+        h.followups().pop().unwrap().json()["content"],
+        "Only system alerts and flood trips are acknowledged."
+    );
+
+    let system = h.store.ensure_system_rule(h.tenant, T0).await.unwrap();
+    let alert = h
+        .alert_of(
+            system,
+            json!({"kind": "system.source_down"}),
+            AlertOrigin::Rule,
+        )
+        .await;
     let press = h.press(
         1,
         MANAGE_GUILD,
@@ -925,7 +1079,7 @@ async fn an_expired_duplicate_or_malformed_press_does_nothing() {
     );
     assert_eq!(
         h.handle(interaction(press.clone())).await,
-        Handled::Answered(Ok(Done::MutedWallet))
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
     );
     assert_eq!(
         h.handle(interaction(press)).await,
@@ -933,7 +1087,7 @@ async fn an_expired_duplicate_or_malformed_press_does_nothing() {
     );
     assert_eq!(h.mutes().await.len(), 1);
 
-    // Delivered after its token expired, as a replay after a long outage would be.
+    // Delivered after Discord stopped taking its first answer, as a replay after an outage is.
     let old = press_json(
         snowflake(T0, 2),
         Some(GUILD),
@@ -941,7 +1095,8 @@ async fn an_expired_duplicate_or_malformed_press_does_nothing() {
         MANAGE_GUILD,
         &custom_id,
     );
-    h.clock.advance(INTERACTION_TTL + Duration::from_secs(1));
+    h.clock
+        .advance(INITIAL_RESPONSE_WINDOW + Duration::from_secs(1));
     assert_eq!(
         h.handle(interaction(old)).await,
         Handled::Ignored(Ignored::Expired)
@@ -982,7 +1137,8 @@ async fn a_slash_command_is_left_alone() {
 async fn the_gateway_identifies_resumes_after_a_disconnect_and_closes_on_stop() {
     let h = harness().await;
     let gateway = FakeGateway::spawn().await.unwrap();
-    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let system = h.store.ensure_system_rule(h.tenant, T0).await.unwrap();
+    let alert = h.alert_of(system, json!({}), AlertOrigin::Rule).await;
     h.fake.reply([reply(200, &gateway.gateway_bot())]);
     let (stop, signal) = stop_signal();
     let running = tokio::spawn(Arc::clone(&h.gateway).run(signal));
@@ -1016,7 +1172,8 @@ async fn the_gateway_identifies_resumes_after_a_disconnect_and_closes_on_stop() 
     );
     let before = h.fake.received().len();
     assert!(gateway.dispatch("INTERACTION_CREATE", first));
-    within(h.fake.wait_for(before + 1)).await;
+    // The deferral and the follow-up.
+    within(h.fake.wait_for(before + 2)).await;
     assert_eq!(h.answers().len(), 1);
 
     // The connection drops; the shard resumes its session, without identifying again.
@@ -1044,7 +1201,8 @@ async fn the_gateway_identifies_resumes_after_a_disconnect_and_closes_on_stop() 
     );
     let before = h.fake.received().len();
     assert!(gateway.dispatch("INTERACTION_CREATE", second));
-    within(h.fake.wait_for(before + 1)).await;
+    // The deferral and the follow-up.
+    within(h.fake.wait_for(before + 2)).await;
     assert_eq!(h.answers().len(), 2);
     let acknowledged = h.store.alert(h.tenant, alert).await.unwrap().unwrap();
     assert_eq!(acknowledged.summary.acknowledged_at, Some(T0));
@@ -1100,5 +1258,102 @@ async fn no_debug_or_error_shows_the_bot_or_interaction_token() {
         &h.custom_id(ButtonAction::Acknowledge, alert),
     )))
     .await;
-    assert_eq!(handled, Handled::Answered(Ok(Done::Acknowledged)));
+    assert_eq!(handled, Handled::Unacknowledged);
+}
+
+// --- Logs -----------------------------------------------------------------------------------------
+
+/// Every event and span logged on this thread, with every field, at every level.
+#[derive(Clone)]
+struct Capture(Arc<tokio::sync::watch::Sender<Vec<String>>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut fields = Fields(String::new());
+        span.record(&mut fields);
+        self.0
+            .send_modify(|lines| lines.push(format!("SPAN{}", fields.0)));
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut fields = Fields(String::new());
+        values.record(&mut fields);
+        self.0
+            .send_modify(|lines| lines.push(format!("RECORD{}", fields.0)));
+    }
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        let level = event.metadata().level();
+        self.0
+            .send_modify(|lines| lines.push(format!("{level}{}", fields.0)));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn an_interaction_the_gateway_cannot_read_never_logs_its_token() {
+    let capture = Capture(Arc::new(tokio::sync::watch::Sender::new(Vec::new())));
+    let _logging = tracing::subscriber::set_default(capture.clone());
+    let h = harness().await;
+    let gateway = FakeGateway::spawn().await.unwrap();
+    h.fake.reply([reply(200, &gateway.gateway_bot())]);
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn(Arc::clone(&h.gateway).run(signal));
+    within(gateway.wait_until(|seen| seen.iter().any(|seen| matches!(seen, Seen::Identified(_)))))
+        .await;
+
+    // twilight-model 0.18 requires attachment_size_limit, so this event cannot be read.
+    let mut unreadable = press_json(
+        snowflake(T0, 1),
+        Some(GUILD),
+        CHANNEL,
+        MANAGE_GUILD,
+        "pz1:ack:x:y",
+    );
+    unreadable
+        .as_object_mut()
+        .unwrap()
+        .remove("attachment_size_limit");
+    assert!(gateway.dispatch("INTERACTION_CREATE", unreadable));
+    let mut lines = capture.0.subscribe();
+    within(lines.wait_for(|lines| lines.iter().any(|line| line.contains("a read failed"))))
+        .await
+        .unwrap();
+    stop.stop();
+    within(running).await.unwrap();
+
+    let logged = capture.0.borrow().clone();
+    let failed: Vec<&String> = logged
+        .iter()
+        .filter(|line| line.contains("a read failed"))
+        .collect();
+    assert!(
+        failed.iter().all(|line| line.contains("deserializing")),
+        "{failed:?}"
+    );
+    for line in &logged {
+        assert!(!line.contains(INTERACTION_TOKEN), "{line}");
+        assert!(!line.contains(TOKEN_PART), "{line}");
+        assert!(!line.contains("trader"), "no member data: {line}");
+    }
 }
