@@ -20,13 +20,15 @@ use crate::pragmas::{self, PragmaError};
 use crate::read_pool::{EngineReader, READ_TIME_LIMIT, ReadPool};
 use crate::writer::{ErrorClass, Writer, WriterHandle, classify};
 
-/// The columns that hold a committed `seq`, in the tables of migration 0002 (A §10.2):
-/// assigned to events and alert transitions, and kept in `retention_marks` once the pruner has
-/// removed every row up to it. A table that does not exist yet adds nothing.
-const SEQ_COLUMNS: [(&str, &str); 3] = [
+/// The columns that hold a committed `seq` (A §10.2): assigned to events and alert transitions
+/// (migration 0002), kept in `retention_marks` once the pruner has removed every row up to it,
+/// and kept in `instance.seq_floor` (migration 0015) once a deleted tenant took the highest
+/// ones with it. A table that does not exist yet adds nothing; a missing column is an error.
+const SEQ_COLUMNS: [(&str, &str); 4] = [
     ("events", "seq"),
     ("alert_transitions", "seq"),
     ("retention_marks", "pruned_through_seq"),
+    ("instance", "seq_floor"),
 ];
 
 /// The SQLite implementation of the polyzing-store traits. Cheap to clone; every clone shares
@@ -160,7 +162,7 @@ fn prepare(path: &Path, clock: &dyn Clock) -> StoreResult<Seq> {
 }
 
 /// The highest `seq` committed in `conn`'s database, or [`Seq::ZERO`] when there is none.
-fn highest_seq(conn: &Connection) -> rusqlite::Result<Seq> {
+pub(crate) fn highest_seq(conn: &Connection) -> rusqlite::Result<Seq> {
     let mut highest = 0_i64;
     for (table, column) in SEQ_COLUMNS {
         let exists: bool = conn.query_row(
@@ -223,6 +225,25 @@ mod tests {
             ));
             assert_eq!(highest_seq(&conn).unwrap(), Seq::new(highest).unwrap());
         }
+    }
+
+    #[test]
+    fn the_floor_a_deleted_tenant_left_counts_when_it_is_the_highest() {
+        let db = conn(
+            "CREATE TABLE events (seq INTEGER);
+             CREATE TABLE alert_transitions (seq INTEGER);
+             CREATE TABLE retention_marks (pruned_through_seq INTEGER);
+             CREATE TABLE instance (seq_floor INTEGER);
+             INSERT INTO events VALUES (3);
+             INSERT INTO alert_transitions VALUES (4);
+             INSERT INTO retention_marks VALUES (2);
+             INSERT INTO instance VALUES (50);",
+        );
+        assert_eq!(highest_seq(&db).unwrap(), Seq::new(50).unwrap());
+        db.execute_batch("INSERT INTO events VALUES (51);").unwrap();
+        assert_eq!(highest_seq(&db).unwrap(), Seq::new(51).unwrap());
+        let empty = conn("CREATE TABLE instance (seq_floor INTEGER);");
+        assert_eq!(highest_seq(&empty).unwrap(), Seq::ZERO);
     }
 
     #[test]

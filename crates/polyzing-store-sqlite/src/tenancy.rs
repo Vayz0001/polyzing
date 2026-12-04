@@ -15,7 +15,7 @@ use crate::batch::TxError;
 use crate::store::{SqliteStore, store_error};
 use crate::writer::WriteLane;
 
-const TENANT_COLUMNS: &str = "id, slug, status, config_revision, created_at";
+pub(crate) const TENANT_COLUMNS: &str = "id, slug, status, config_revision, created_at";
 
 /// Bumps the tenant's config revision inside `tx` and returns the new value. Every save of
 /// rules, lists, destinations, mutes, schedules or tenant settings calls it in its own
@@ -50,7 +50,7 @@ fn revision_at(row: &Row<'_>, idx: usize) -> rusqlite::Result<ConfigRevision> {
 }
 
 /// A row of `TENANT_COLUMNS`.
-fn tenant_row(row: &Row<'_>) -> rusqlite::Result<Tenant> {
+pub(crate) fn tenant_row(row: &Row<'_>) -> rusqlite::Result<Tenant> {
     let invalid = |idx, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, error)
     };
