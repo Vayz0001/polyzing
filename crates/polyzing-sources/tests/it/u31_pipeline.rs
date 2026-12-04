@@ -251,6 +251,8 @@ pub(crate) struct Model {
     pub(crate) refuse_s1_below: Option<u64>,
     /// How many S1 `eth_getLogs` ranges `refuse_s1_below` refused.
     pub(crate) refused_s1: usize,
+    /// Blocks `finalized` lags behind the head beyond `DEPTH`, on both providers.
+    pub(crate) finalized_lag: u64,
     /// The hot provider leaves `eth_getLogs` by range unanswered while set.
     pub(crate) hot_hangs_ranges: bool,
     /// The hot provider answers a block header asked for by number or hash with 429 and
@@ -302,7 +304,7 @@ pub(crate) struct Fork {
 
 impl Model {
     pub(crate) fn finalized(&self) -> u64 {
-        self.head - DEPTH
+        self.head - DEPTH - self.finalized_lag
     }
 
     /// Whether the hot provider (`hot`) or the standby is down.

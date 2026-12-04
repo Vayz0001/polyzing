@@ -420,8 +420,9 @@ pub struct TradesJudged {
     /// What it was judged on.
     pub cap: TradesCap,
     /// The last block of what S1 missed that the sweep fetched, from the first one the cap keeps:
-    /// what S1 missed is judged through it once its round delivered it.
-    pub through: BlockNumber,
+    /// what S1 missed is judged through it once its round delivered it. `None` when none of what
+    /// the cap keeps is final yet: only the cap is judged.
+    pub through: Option<BlockNumber>,
 }
 
 /// One range as the first phase fetched it.
@@ -437,7 +438,8 @@ pub struct Swept {
     pub finalized: BlockNumber,
     /// The provider's head, when the plan asked for it.
     pub head: Option<ChainBlock>,
-    /// S1's cap, judged at `head`, when the plan asked for it and what S1 missed is final.
+    /// S1's cap, judged at `head`, when the plan asked for it and either what S1 missed is
+    /// final or the cap leaves out blocks the range could reach.
     pub judged: Option<TradesJudged>,
     /// Every filter's logs: S1's also past `to`, through what its cap judged.
     pub logs: Vec<(Carried, Vec<RawLog>)>,
@@ -449,8 +451,8 @@ pub struct Swept {
 /// (at most [`MAX_SWEEP_BLOCKS`]), its logs and seen facts. `None` when nothing past `plan.from`
 /// is final yet.
 ///
-/// When the plan judges S1's cap and what S1 missed is final, S1 is swept from the start the cap
-/// sets at the head read, and the range from the first block any filter is then swept from: a
+/// When the plan judges S1's cap and either what S1 missed is final or the cap leaves out blocks
+/// up to `finalized`, S1 is swept from the start the cap sets at the head read, and the range from the first block any filter is then swept from: a
 /// provider that refuses S1's older history, which the cap leaves out anyway, fails no sweep.
 /// S1 is also fetched past the range, through [`TradesCap::window`]: what it missed goes out
 /// within an hour of the head, however far the other filters' range lags. A filter's failed
@@ -488,9 +490,14 @@ pub async fn sweep<S: SeenFacts>(
             ),
         };
         let judged = match (plan.head, head, trades) {
-            (HeadRead::Judge(cap), Some(head), Some(trades)) => cap
-                .window(head.number, finalized.number)
-                .map(|window| (cap, cap.at(head.number).0, window, trades)),
+            (HeadRead::Judge(cap), Some(head), Some(trades)) => {
+                let (start, left_out) = cap.at(head.number);
+                let window = cap.window(head.number, finalized.number);
+                // With `finalized` over an hour behind the head none of what the cap keeps is
+                // final, yet S1 is still swept from the cap's start, never below it.
+                (window.is_some() || left_out.is_some() && cap.start <= finalized.number)
+                    .then_some((cap, start, window, trades))
+            }
             _ => None,
         };
         let starts: Vec<(Carried, &LogFilter, BlockNumber)> = plan
@@ -530,7 +537,7 @@ pub async fn sweep<S: SeenFacts>(
                 ));
             }
         }
-        if let Some((_, _, (first, through), filter)) = judged {
+        if let Some((_, _, Some((first, through)), filter)) = judged {
             let past = first.max(next(to.number));
             if past <= through {
                 logs.push((
@@ -539,7 +546,10 @@ pub async fn sweep<S: SeenFacts>(
                 ));
             }
         }
-        let judged = judged.map(|(cap, _, (_, through), _)| TradesJudged { cap, through });
+        let judged = judged.map(|(cap, _, window, _)| TradesJudged {
+            cap,
+            through: window.map(|(_, through)| through),
+        });
         Ok(Some((from, finalized.number, to, head, judged, logs)))
     })
     .await?;

@@ -824,6 +824,12 @@ impl Watched {
             match self.first.get(n) {
                 Some(head) => {
                     assert_eq!(rig.alerts(&trade.leg()), 1, "S1 at {n}; gaps {gaps:?}");
+                    // One S1 delivered live, pending, before a later cap passed its block is
+                    // left pending: the sweeps no longer cover it.
+                    assert!(
+                        capped(*n) || rig.book().finals.contains(&trade.leg()),
+                        "S1 at {n} alerted, never final; gaps {gaps:?}"
+                    );
                     assert!(
                         *head <= n + 1_800,
                         "S1 at {n} first alerted at head {head}, over an hour late; gaps {gaps:?}"
@@ -1057,6 +1063,256 @@ async fn a_sweep_judged_on_coverage_s1_lost_while_it_was_out_is_swept_again() {
         "S1 alerted trades from before it started again at {restarted}: {alerted:?}; gaps {:?}",
         rig.gap_reasons().await
     );
+}
+
+/// S1 refused and the sweeps failing for 80 minutes; when they succeed again the providers'
+/// `finalized` is more than an hour behind the head, so nothing S1 missed within the hour is
+/// final yet. S1 is still capped, never fetched below its cap, and finality passes what the cap
+/// leaves out.
+#[tokio::test]
+async fn s1_is_capped_while_finalized_is_more_than_an_hour_behind_the_head() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 100_000).await;
+    let cursor = rig.cursor();
+    {
+        let mut model = rig.model();
+        model.finalized_lag = 1_900;
+        model.refuse_s1_below = Some(model.head - 1_850);
+        model.fail_sweeps = false;
+    }
+    s1.until(
+        &mut rig,
+        "finality passes what the cap leaves out",
+        30,
+        |rig| rig.cursor() > cursor + 300,
+    )
+    .await;
+    rig.model().finalized_lag = 0;
+    rig.model().refuse_trades = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 120, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// S1 refused and the sweeps failing for 80 minutes; then the sweep that caps S1 has its check
+/// out, the header of a trade its window fetched held back, while S1 is stopped and started
+/// again at the head. Nothing from before S1 started again alerts.
+#[tokio::test]
+async fn a_round_out_while_s1_starts_again_sends_none_of_its_older_trades() {
+    let followed = wallet(45);
+    let both = || {
+        interest(
+            &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+            &[followed],
+        )
+    };
+    let mut rig = Rig::new(both()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 110_000).await;
+    let head = rig.model().head;
+    let gated = s1
+        .taker
+        .iter()
+        .map(|(n, _)| *n)
+        .find(|n| *n >= head - 1_800)
+        .unwrap();
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    {
+        let mut model = rig.model();
+        model.hang_headers.insert(gated);
+        model.fail_sweeps = false;
+    }
+    let asked = |rig: &Rig| {
+        asked_header(&rig.hot, hot_from, gated) || asked_header(&rig.standby, standby_from, gated)
+    };
+    for _ in 0..30 {
+        if asked(&rig) {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert!(
+        asked(&rig),
+        "precondition: the check of trade block {gated} is out"
+    );
+    rig.set_interest(interest(&[SourcePart::WalletActivity], &[followed]));
+    rig.tick_alive().await;
+    rig.set_interest(both());
+    rig.tick_alive().await;
+    // S1 starts again no earlier than the head it was asked at.
+    let restarted = rig.model().head;
+    rig.model().hang_headers.clear();
+    for _ in 0..120 {
+        if rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 120, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    let alerted: Vec<u64> = s1
+        .taker
+        .iter()
+        .filter(|(n, trade)| *n < restarted && rig.alerts(&trade.leg()) > 0)
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        alerted.is_empty(),
+        "S1 alerted trades from before it started again at {restarted}: {alerted:?}; gaps {:?}",
+        rig.gap_reasons().await
+    );
+}
+
+/// S1 refused and the sweeps failing for 100 minutes, a followed wallet's fill the store refuses
+/// holding finality below it; the sweep that caps S1 then fails in its check, the headers of the
+/// trades its window fetched held back on both providers, and finality stays held for two hours
+/// more. What that window fetched is judged only once a round delivers it: none of it goes out
+/// more than an hour late.
+#[tokio::test]
+async fn a_capping_round_whose_check_fails_judges_nothing_it_fetched() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    rig.faults().record_fills = true;
+    rig.block(vec![Spec::fill(
+        120_000,
+        followed,
+        Some(wallet(63)),
+        7,
+        2_000_000,
+    )])
+    .await;
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 3_000, 100, 120_000).await;
+    let head = rig.model().head;
+    let window: Vec<u64> = s1
+        .taker
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| (head - 1_800..=head - 1_501).contains(n))
+        .collect();
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    {
+        let mut model = rig.model();
+        model.hang_headers.extend(window.iter().copied());
+        model.fail_sweeps = false;
+    }
+    let asked = |rig: &Rig| {
+        window.iter().any(|n| {
+            asked_header(&rig.hot, hot_from, *n) || asked_header(&rig.standby, standby_from, *n)
+        })
+    };
+    for _ in 0..120 {
+        if asked(&rig) {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert!(
+        asked(&rig),
+        "precondition: the capping round's check is out"
+    );
+    // Held on both providers, the check times out and the round is dropped.
+    for _ in 0..120 {
+        if rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    rig.model().hang_headers.clear();
+    s1.blocks(&mut rig, 3_600, 100, 124_000).await;
+    let last = rig.model().head;
+    assert!(
+        rig.cursor() + 6_000 < last,
+        "precondition: finality was held all along"
+    );
+    rig.faults().record_fills = false;
+    rig.model().refuse_trades = false;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// S1 refused and the sweeps failing for 80 minutes; the sweep that caps S1 then delivers its
+/// window while recorded revisions cannot be read, for two hours. What that window fetched is
+/// judged only once it went out: none of it goes out more than an hour late.
+#[tokio::test]
+async fn a_capping_round_whose_trades_wait_on_their_revisions_judges_none_of_them() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 130_000).await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = false;
+    s1.blocks(&mut rig, 3_600, 100, 134_000).await;
+    rig.faults().lookup = false;
+    rig.model().refuse_trades = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
 }
 
 /// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the

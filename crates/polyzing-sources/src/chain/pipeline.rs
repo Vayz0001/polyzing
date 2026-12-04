@@ -63,7 +63,7 @@ use crate::chain::backfill::{
 };
 use crate::chain::blocktime::BlockTimes;
 use crate::chain::contracts::{ContractRegistry, ContractRole};
-use crate::chain::coverage::{Coverage, idle_gap, next, previous};
+use crate::chain::coverage::{Coverage, capped_start, idle_gap, next, previous};
 use crate::chain::decode::{ChainEvent, DecodeError, DecodedLog, Decoder};
 use crate::chain::failover::{Feed, FeedError, FeedEvent, FeedStatus};
 use crate::chain::finality::{
@@ -644,6 +644,9 @@ struct Unsent {
     /// it waits, and the pending cap drops it, when released logs made it, once the highest is
     /// below the cap.
     blocks: Option<(BlockNumber, BlockNumber)>,
+    /// Put back as its recorded revisions could not be read: S1's cap is judged again at the
+    /// head before it goes.
+    waited: bool,
 }
 
 impl Unsent {
@@ -2291,7 +2294,37 @@ where
         {
             return TradesJudging::Drop;
         }
-        TradesJudging::Go(Some(judged.through))
+        TradesJudging::Go(judged.through)
+    }
+
+    /// Through where `round` delivered what S1 missed: below `disputed`, the first block of its
+    /// window it cannot vouch for. The rest is fetched again from there, by a sweep that caps S1
+    /// at its own head.
+    fn trades_judged_through(round: &Round, disputed: Option<BlockNumber>) -> Option<BlockNumber> {
+        let through = round.trades_through?;
+        match disputed {
+            Some(block) => Some(through.min(previous(block)?)),
+            None => Some(through),
+        }
+    }
+
+    /// Caps S1 at the head again, as a sweep judging it would, before a batch that waited on its
+    /// revisions goes while what S1 missed is not all judged: its late legs the cap passes are
+    /// not sent (`send_unsent`), so none goes out over an hour below the head. False when the
+    /// gap could not be recorded.
+    async fn recap_trades(&mut self) -> bool {
+        let Some(head) = self.head else {
+            return true;
+        };
+        let cursor = self.cursor.map(|cursor| cursor.number);
+        let start = self.coverage.start(ChainFilter::Trades, cursor);
+        match (self.trades_missed, start) {
+            (Some(_), Some(start)) => match capped_start(start, head.number) {
+                (capped, Some(left_out)) => self.cap_trades(capped, left_out).await,
+                (_, None) => true,
+            },
+            _ => true,
+        }
     }
 
     /// A round delivered what S1 missed through `through`: it is judged up to there. Once S1 is
@@ -2994,12 +3027,18 @@ where
                 self.counters.sweep_missing_total.saturating_add(missing);
             metrics::counter!("sweep_missing_total").increment(missing);
         }
-        self.final_through = Some(round.to.number);
+        // What S1's window fetched past the range is final and header-checked like the range.
+        self.final_through = Some(
+            round
+                .trades_through
+                .map_or(round.to.number, |through| through.max(round.to.number)),
+        );
         let mut settled = match self.redeliver(&round, refetched).await {
             Ok(refetched_late) => {
                 let mut late = std::mem::take(&mut round.late);
                 late.extend(refetched_late);
                 let reinclude = std::mem::take(&mut round.reinclude);
+                let disputed = disputed(&round, &checked, &late, &reinclude);
                 late.extend(self.reinclude(&round, &checked, reinclude).await?);
                 // Not final after all: such a log waits for a sweep of its canonical block, which
                 // finality stays below (`delivered`).
@@ -3011,7 +3050,7 @@ where
                     .collect();
                 let applied = self.apply_late(late, &round.provider, times).await;
                 if applied.is_ok()
-                    && let Some(through) = round.trades_through
+                    && let Some(through) = Self::trades_judged_through(&round, disputed)
                 {
                     self.trades_delivered(through);
                 }
@@ -3019,6 +3058,7 @@ where
             }
             Err(error) => Err(error),
         };
+        self.final_through = Some(round.to.number);
         if settled.is_ok() {
             settled = self
                 .settle(&round, retracted, &canonical, &checked.headers, now)
@@ -3415,6 +3455,7 @@ where
             in_sweep: self.final_through.is_some(),
             times,
             blocks,
+            waited: false,
         });
         self.send_unsent().await
     }
@@ -3442,14 +3483,30 @@ where
                 self.spawn_headers(missing);
                 return Ok(());
             }
-            let Some(batch) = self.unsent.pop_front() else {
+            let Some(mut batch) = self.unsent.pop_front() else {
                 break;
             };
             if let Err(error) = self.seed_revisions(&batch.updates, &batch.positions).await {
                 warn!(%error, "recorded revisions could not be read; the facts wait");
                 self.store_failed();
+                batch.waited = true;
                 self.unsent.push_front(batch);
                 return Ok(());
+            }
+            if batch.waited && !self.recap_trades().await {
+                self.unsent.push_front(batch);
+                return Ok(());
+            }
+            if batch.made == Made::Swept {
+                // A late leg no running filter covers by the time it can go is not sent: S1's cap
+                // passed it while it waited, or its filter stopped.
+                let coverage = &self.coverage;
+                batch.updates.retain(|update| match update {
+                    LegUpdate::Revised { leg, .. } => {
+                        coverage.covers_leg(leg.wallet, leg.role, leg.block)
+                    }
+                    LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => true,
+                });
             }
             self.send_batch(batch).await?;
         }
@@ -4229,6 +4286,23 @@ impl Request {
             tries: 0,
         }
     }
+}
+
+/// The first block of S1's window past `round`'s range that `round` cannot vouch for: a log
+/// there was dropped as removed while the sweep was out, or its checked header shows another
+/// fork, so its canonical logs are still to be fetched. Any block dropped counts, wherever it is.
+fn disputed(
+    round: &Round,
+    checked: &Checked,
+    late: &[DecodedLog],
+    reinclude: &[(Subscription, DecodedLog)],
+) -> Option<BlockNumber> {
+    late.iter()
+        .chain(reinclude.iter().map(|(_, log)| log))
+        .filter(|log| log.block > round.to.number && gone(round, checked, log))
+        .map(|log| log.block)
+        .chain(round.dropped)
+        .min()
 }
 
 /// Whether `log`'s hash is gone by what `round` learnt while it was out: a removal orphaned it,
