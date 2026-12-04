@@ -3791,15 +3791,26 @@ where
                 return Ok(());
             }
             if swept_or_released {
-                // A leg no running filter covers by the time it can go is not sent: S1's cap
-                // passed it while it waited, or its filter stopped. One the engine holds, which
-                // went out before, still goes unchanged, to confirm what went out; changed, it
-                // would be a new fact for every rule without an alert on it, over the cap.
+                // A late leg no running filter covers by the time it can go is not sent: S1's
+                // cap passed it while it waited, or its filter stopped. A released leg was
+                // covered when it came, and a rule may match it whatever filter brought it, as
+                // one with no wallet selector does a maker leg: only S1's hour stops it, as a
+                // taker leg no filter covers over an hour below the newest head. One the engine
+                // holds, which went out before, still goes unchanged, to confirm what went out;
+                // changed, it would be a new fact for every rule without an alert on it, over
+                // the cap.
                 let (coverage, recorded) = (&self.coverage, &self.recorded);
+                let (made, head) = (batch.made, self.newest_head());
                 let mut unchanged_only = HashSet::new();
                 batch.updates.retain(|update| match update {
                     LegUpdate::Revised { leg, .. } => {
-                        if coverage.covers_leg(leg.wallet, leg.role, leg.block) {
+                        let stopped = !coverage.covers_leg(leg.wallet, leg.role, leg.block)
+                            && (made == Made::Swept
+                                || leg.role == Role::Taker
+                                    && head.is_some_and(|head| {
+                                        capped_start(leg.block, head).1.is_some()
+                                    }));
+                        if !stopped {
                             return true;
                         }
                         let key = leg.fact_key(ChainId::POLYGON);

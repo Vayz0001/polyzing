@@ -3388,6 +3388,63 @@ async fn a_failed_read_of_recorded_revisions_holds_the_facts_and_never_ends_the_
     assert!(rig.book().finals.contains(&fill.leg()));
 }
 
+/// U31k: S1 runs for one rule and a followed wallet for another. The wallet's maker leg, released
+/// live while it was followed, waits on a failed read of recorded revisions; meanwhile the wallet
+/// is unfollowed while S1 runs on. The leg still goes: a rule without a wallet selector may match
+/// it, and no filter would bring it again.
+#[tokio::test]
+async fn a_released_maker_leg_goes_out_after_its_wallet_is_unfollowed_while_it_waited() {
+    let followed = wallet(97);
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        &[followed],
+    ))
+    .await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(97, followed, Some(wallet(96)), 7, 2_000_000);
+    rig.block(vec![fill.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&fill.leg()), 0, "precondition: the leg waits");
+    assert!(
+        rig.stats().store_errors > 0,
+        "precondition: the read failed"
+    );
+    assert!(
+        rig.stats().unsent_facts > 0,
+        "precondition: the leg waits; {:?}",
+        rig.stats()
+    );
+    rig.set_interest(trades());
+    for _ in 0..3 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        [&rig.hot, &rig.standby].iter().all(|fake| !fake
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && !is_trades(params))),
+        "precondition: the wallet is followed no more, S1 runs on"
+    );
+    assert!(
+        [&rig.hot, &rig.standby]
+            .iter()
+            .any(|fake| fake.subscriptions().iter().any(is_trades)),
+        "precondition: S1 runs on"
+    );
+    rig.faults().lookup = false;
+    rig.until("the leg goes out", 20, |rig| rig.alerts(&fill.leg()) > 0)
+        .await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+}
+
 /// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
 /// down, so the standby carries the wallet's sockets and serves the sweeps under the same
 /// provider name; the clock one second before a sweep is due; and 406 blocks mined that no
