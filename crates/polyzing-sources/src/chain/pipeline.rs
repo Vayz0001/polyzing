@@ -874,6 +874,9 @@ struct Round {
     confirm: HashSet<FactKey>,
     /// The lowest block of a leg in `confirm` whose header showed its hash but whose logs no
     /// other provider answered with it: the step stays below it, so a later round asks again.
+    /// The hold lasts while `seen_facts` keeps the leg's row, which the pruner deletes once it
+    /// is two hours old, every ten minutes: within about 2 h 10 min of the live alert the leg
+    /// lacks nothing, and stays pending as in [`Chain::lacking`]'s two-hour case.
     unconfirmed: Option<BlockNumber>,
 }
 
@@ -4018,7 +4021,14 @@ where
                                         && content_hash(&envelope).as_ref()
                                             == Some(&recorded.content)
                                 });
+                        // Changed covers any field of the payload, the market's metadata too:
+                        // one resolved or edited after the live alert drops the leg as well.
                         if !unchanged {
+                            warn!(
+                                fact_key = %envelope.fact_key,
+                                "a leg S1's cap passed changed since it went out; it stays \
+                                 pending, in the cap's gap"
+                            );
                             self.recorded.remove(&envelope.fact_key);
                             continue;
                         }
