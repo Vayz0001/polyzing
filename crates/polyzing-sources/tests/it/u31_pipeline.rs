@@ -3445,6 +3445,103 @@ async fn a_released_maker_leg_goes_out_after_its_wallet_is_unfollowed_while_it_w
     assert_eq!(rig.alerts(&fill.leg()), 1);
 }
 
+/// U31k: as above, but the leg is the followed wallet's taker leg, held past the hour S1's cap
+/// allows. Received under the wallet's coverage, it was never S1's alone: the unfollow does not
+/// make it S1's to cap after the fact.
+#[tokio::test]
+async fn a_released_taker_leg_of_a_wallet_unfollowed_while_it_waited_past_the_hour_goes_out() {
+    let (rig, fill, n) = taker_leg_held_past_the_hour(true).await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        1,
+        "the followed wallet's taker leg at {n} was capped once unfollowed"
+    );
+}
+
+/// U31k: as above, but no wallet was followed: S1 alone brought the taker leg, so it obeys S1's
+/// hour, and lies in a cap gap.
+#[tokio::test]
+async fn a_released_s1_taker_leg_held_past_the_hour_is_capped() {
+    let (rig, fill, n) = taker_leg_held_past_the_hour(false).await;
+    assert_eq!(
+        rig.alerts(&fill.leg()),
+        0,
+        "S1 at {n} went out over an hour late"
+    );
+    let gaps = rig.gap_reasons().await;
+    assert!(
+        gaps.iter().any(|(reason, from, through)| {
+            *reason == GapReason::BackfillCap && (*from..=*through).contains(&n)
+        }),
+        "S1 at {n} lies in no cap gap; gaps {gaps:?}"
+    );
+}
+
+/// S1 runs, and the taker's wallet is followed too when `followed`. The taker leg, released live,
+/// waits on failed reads of recorded revisions while the wallet is unfollowed and the chain goes
+/// on past the hour, the standby down and the hot socket's heads lagging within the pending cap
+/// of the leg, so its batch is not dropped; then the reads succeed, and finality passes the leg.
+/// Returns the rig, the fill and its block.
+async fn taker_leg_held_past_the_hour(followed: bool) -> (Rig, Spec, u64) {
+    let taker = wallet(95);
+    let wallets: &[Wallet] = if followed { &[taker] } else { &[] };
+    let mut rig = Rig::new(interest(
+        &[
+            SourcePart::TakerTrades,
+            SourcePart::WalletActivity,
+            SourcePart::Catalogue,
+        ],
+        wallets,
+    ))
+    .await;
+    rig.start_live().await;
+    rig.faults().lookup = true;
+    let fill = Spec::fill(95, taker, None, 7, 2_000_000);
+    let n = rig.block(vec![fill.clone()]).await;
+    for _ in 0..DEPTH + 4 {
+        rig.block(Vec::new()).await;
+        rig.tick().await;
+    }
+    assert_eq!(rig.alerts(&fill.leg()), 0, "precondition: the leg waits");
+    assert!(
+        rig.stats().store_errors > 0,
+        "precondition: the read failed"
+    );
+    rig.set_interest(trades());
+    rig.model().down = Down::Standby;
+    let mut shown = rig.model().head;
+    for block in 1..=(1_800 + DEPTH + 2) {
+        if block % 6 == 0 {
+            shown += 1;
+            rig.block_showing(shown).await;
+        } else {
+            rig.block_without_head(Vec::new()).await;
+        }
+    }
+    assert!(
+        rig.health()
+            .head
+            .is_some_and(|head| head.number.get() < n + 400),
+        "precondition: the socket's head stayed within the pending cap of the leg"
+    );
+    assert_eq!(
+        rig.stats().unsent_facts,
+        1,
+        "precondition: the leg still waits"
+    );
+    assert!(
+        [&rig.hot, &rig.standby].iter().all(|fake| !fake
+            .subscriptions()
+            .iter()
+            .any(|params| is_logs(params) && !is_trades(params))),
+        "precondition: no wallet is followed"
+    );
+    rig.faults().lookup = false;
+    rig.until_quiet("finality passes the leg", 600, |rig| rig.cursor() >= n)
+        .await;
+    (rig, fill, n)
+}
+
 /// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
 /// down, so the standby carries the wallet's sockets and serves the sweeps under the same
 /// provider name; the clock one second before a sweep is due; and 406 blocks mined that no

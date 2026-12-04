@@ -667,6 +667,9 @@ struct Unsent {
     /// Late legs no running filter covers any more that go only as what the engine holds of
     /// them, unchanged: set as the batch goes (see [`Chain::send_unsent`]).
     unchanged_only: HashSet<FactKey>,
+    /// Released legs a followed wallet's filter covered when they were released: never S1's
+    /// alone, so S1's cap never passes them, even once the wallet is unfollowed.
+    wallet_covered: HashSet<FactKey>,
 }
 
 impl Unsent {
@@ -3725,6 +3728,25 @@ where
             })
             .filter(|at| self.checked_blocks.contains(at))
             .collect();
+        let wallet_covered = if made == Made::Released {
+            updates
+                .iter()
+                .filter_map(|update| match update {
+                    LegUpdate::Revised { leg, .. }
+                        if self
+                            .coverage
+                            .covers_block(ChainFilter::Wallet(leg.wallet), leg.block) =>
+                    {
+                        Some(leg.fact_key(ChainId::POLYGON))
+                    }
+                    LegUpdate::Revised { .. }
+                    | LegUpdate::Retracted { .. }
+                    | LegUpdate::Invalid { .. } => None,
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         self.unsent.push_back(Unsent {
             made,
             updates,
@@ -3739,6 +3761,7 @@ where
             waited: false,
             acks: Vec::new(),
             unchanged_only: HashSet::new(),
+            wallet_covered,
         });
         true
     }
@@ -3795,16 +3818,20 @@ where
                 // cap passed it while it waited, or its filter stopped. A released leg was
                 // covered when it came, and a rule may match it whatever filter brought it, as
                 // one with no wallet selector does a maker leg: only S1's hour stops it, as a
-                // taker leg no filter covers over an hour below the newest head. One the engine
+                // taker leg no filter covers over an hour below the newest head that S1 alone
+                // brought (`Unsent::wallet_covered`). One the engine
                 // holds, which went out before, still goes unchanged, to confirm what went out;
                 // changed, it would be a new fact for every rule without an alert on it, over
                 // the cap.
                 let (coverage, recorded) = (&self.coverage, &self.recorded);
                 let (made, head) = (batch.made, self.newest_head());
+                let wallet_covered = &batch.wallet_covered;
                 let mut unchanged_only = HashSet::new();
                 batch.updates.retain(|update| match update {
                     LegUpdate::Revised { leg, .. } => {
+                        let key = leg.fact_key(ChainId::POLYGON);
                         let stopped = !coverage.covers_leg(leg.wallet, leg.role, leg.block)
+                            && !wallet_covered.contains(&key)
                             && (made == Made::Swept
                                 || leg.role == Role::Taker
                                     && head.is_some_and(|head| {
@@ -3813,7 +3840,6 @@ where
                         if !stopped {
                             return true;
                         }
-                        let key = leg.fact_key(ChainId::POLYGON);
                         let held = recorded.contains_key(&key);
                         if held {
                             unchanged_only.insert(key);
@@ -3833,20 +3859,23 @@ where
     /// holds an S1 leg over an hour below that head, as a sweep judging S1's cap would: a trade the
     /// live provider left out, found by a sweep that lags, obeys the same hour as one S1 missed live,
     /// so it is not sent and lies in the cap's `BackfillCap` gap. A leg a wallet filter covers is
-    /// never capped, nor one the engine holds (`Chain::recorded`, read for the batch), which
-    /// alerted when it first went out. False when the gap could not be recorded.
+    /// never capped, nor a released one a wallet filter covered when it was released
+    /// (`Unsent::wallet_covered`), nor one the engine holds (`Chain::recorded`, read for the
+    /// batch), which alerted when it first went out. False when the gap could not be recorded.
     async fn cap_late_trades(&mut self, batch: &Unsent) -> bool {
         let Some(head) = self.newest_head() else {
             return true;
         };
         let old = batch.updates.iter().any(|update| match update {
             LegUpdate::Revised { leg, .. } => {
+                let key = leg.fact_key(ChainId::POLYGON);
                 leg.role == Role::Taker
                     && self.coverage.covers_block(ChainFilter::Trades, leg.block)
                     && !self
                         .coverage
                         .covers_block(ChainFilter::Wallet(leg.wallet), leg.block)
-                    && !self.recorded.contains_key(&leg.fact_key(ChainId::POLYGON))
+                    && !batch.wallet_covered.contains(&key)
+                    && !self.recorded.contains_key(&key)
                     && capped_start(leg.block, head).1.is_some()
             }
             LegUpdate::Retracted { .. } | LegUpdate::Invalid { .. } => false,
