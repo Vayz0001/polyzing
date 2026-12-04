@@ -633,8 +633,11 @@ struct Unsent {
     updates: Vec<LegUpdate>,
     /// Position facts, sent after the legs.
     positions: Vec<PositionFact>,
-    /// Legs at or below this block are final: the range a sweep applies, or the cursor.
+    /// Facts at or below this block are final: the range a sweep applies, or the cursor.
     final_through: Option<BlockNumber>,
+    /// Legs at or below this block are final: `final_through`, or past it for late fills whose
+    /// headers their round checked.
+    legs_final_through: Option<BlockNumber>,
     /// Made by a sweep, whose retractions are final.
     in_sweep: bool,
     /// Block times already known for it, by block and hash, such as the headers its sweep read.
@@ -965,6 +968,10 @@ struct Chain<S> {
     positions_pending: HashMap<FactKey, PendingPosition>,
     /// Facts released at or below this block are final: the range a sweep is applying.
     final_through: Option<BlockNumber>,
+    /// While a round hands its late logs on: the last block of S1's window past its range.
+    /// Every late fill's header was checked, so their legs are final up to there; every other
+    /// fact only up to `final_through`.
+    late_final_through: Option<BlockNumber>,
     /// Late logs handed on already, by key with their block, until finality passes it: a log
     /// two subscriptions matched, or a range swept again, is handed on once.
     late_handed: HashMap<LogKey, BlockNumber>,
@@ -1058,6 +1065,7 @@ where
             doubtful: BTreeMap::new(),
             positions_pending: HashMap::new(),
             final_through: None,
+            late_final_through: None,
             late_handed: HashMap::new(),
             silence: SilenceWatch::new(now),
             unseen: UnseenWatch::new(),
@@ -1322,6 +1330,7 @@ where
         self.doubtful.clear();
         self.positions_pending.clear();
         self.final_through = None;
+        self.late_final_through = None;
         self.late_handed.clear();
         self.unseen = UnseenWatch::new();
         self.stalled.clear();
@@ -2334,7 +2343,11 @@ where
         self.trades_judged = self.trades_judged.max(Some(through));
         let live_from = self.live_from.get(&Carried::Trades).copied().flatten();
         let judged = self.trades_judged.map(next);
-        if !self.gaps.contains_key(&Carried::Trades)
+        // A late batch still waiting may yet be capped (`recap_trades`): what S1 missed stays
+        // open until it went.
+        let waiting = self.unsent.iter().any(|batch| batch.made == Made::Swept);
+        if !waiting
+            && !self.gaps.contains_key(&Carried::Trades)
             && live_from.is_some_and(|from| judged.is_some_and(|judged| from <= judged))
         {
             self.trades_missed = None;
@@ -3027,12 +3040,7 @@ where
                 self.counters.sweep_missing_total.saturating_add(missing);
             metrics::counter!("sweep_missing_total").increment(missing);
         }
-        // What S1's window fetched past the range is final and header-checked like the range.
-        self.final_through = Some(
-            round
-                .trades_through
-                .map_or(round.to.number, |through| through.max(round.to.number)),
-        );
+        self.final_through = Some(round.to.number);
         let mut settled = match self.redeliver(&round, refetched).await {
             Ok(refetched_late) => {
                 let mut late = std::mem::take(&mut round.late);
@@ -3048,7 +3056,10 @@ where
                     .iter()
                     .map(|(number, header)| ((*number, header.hash), header.time))
                     .collect();
+                // What S1's window fetched past the range is final and header-checked like it.
+                self.late_final_through = round.trades_through;
                 let applied = self.apply_late(late, &round.provider, times).await;
+                self.late_final_through = None;
                 if applied.is_ok()
                     && let Some(through) = Self::trades_judged_through(&round, disputed)
                 {
@@ -3058,7 +3069,6 @@ where
             }
             Err(error) => Err(error),
         };
-        self.final_through = Some(round.to.number);
         if settled.is_ok() {
             settled = self
                 .settle(&round, retracted, &canonical, &checked.headers, now)
@@ -3069,8 +3079,8 @@ where
     }
 
     /// Includes again the swept logs the sequencer held as removed whose block's checked header
-    /// shows their hash, unless a removal orphaned the hash while the round was out. Returns
-    /// the logs the sequencer had forgotten.
+    /// shows their hash, unless a removal orphaned the hash while the round was out or no running
+    /// filter covers them any more. Returns the logs the sequencer had forgotten.
     async fn reinclude(
         &mut self,
         round: &Round,
@@ -3081,7 +3091,10 @@ where
         for (subscription, log) in logs {
             let hash = log.key.block_hash;
             let canonical = checked.headers.get(&log.block).map(|header| header.hash);
-            if canonical == Some(hash) && !round.flight.removed.contains_key(&hash) {
+            if canonical == Some(hash)
+                && !round.flight.removed.contains_key(&hash)
+                && self.coverage.covers(&log)
+            {
                 blocks
                     .entry((log.block, hash))
                     .or_default()
@@ -3445,13 +3458,15 @@ where
                 .flat_map(|(lowest, highest)| [lowest, highest])
                 .chain(positions.iter().filter_map(fact_block)),
         );
+        let final_through = self
+            .final_through
+            .or(self.cursor.map(|cursor| cursor.number));
         self.unsent.push_back(Unsent {
             made,
             updates,
             positions,
-            final_through: self
-                .final_through
-                .or(self.cursor.map(|cursor| cursor.number)),
+            final_through,
+            legs_final_through: final_through.max(self.late_final_through),
             in_sweep: self.final_through.is_some(),
             times,
             blocks,
@@ -3580,6 +3595,7 @@ where
             updates,
             positions,
             final_through,
+            legs_final_through,
             in_sweep,
             times,
             ..
@@ -3647,7 +3663,8 @@ where
                     {
                         leg.market = link.clone();
                     }
-                    let finality = if final_through.is_some_and(|through| leg.block <= through) {
+                    let finality = if legs_final_through.is_some_and(|through| leg.block <= through)
+                    {
                         Finality::Final
                     } else {
                         Finality::Pending
@@ -4288,9 +4305,9 @@ impl Request {
     }
 }
 
-/// The first block of S1's window past `round`'s range that `round` cannot vouch for: a log
-/// there was dropped as removed while the sweep was out, or its checked header shows another
-/// fork, so its canonical logs are still to be fetched. Any block dropped counts, wherever it is.
+/// The first block `round` cannot vouch for: a log there was dropped as removed while the sweep
+/// was out, or its checked header shows another fork, so its canonical logs are still to be
+/// fetched. Any such block counts, in S1's window or in the range it overlaps.
 fn disputed(
     round: &Round,
     checked: &Checked,
@@ -4299,7 +4316,7 @@ fn disputed(
 ) -> Option<BlockNumber> {
     late.iter()
         .chain(reinclude.iter().map(|(_, log)| log))
-        .filter(|log| log.block > round.to.number && gone(round, checked, log))
+        .filter(|log| gone(round, checked, log))
         .map(|log| log.block)
         .chain(round.dropped)
         .min()

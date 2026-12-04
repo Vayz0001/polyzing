@@ -1315,6 +1315,108 @@ async fn a_capping_round_whose_trades_wait_on_their_revisions_judges_none_of_the
     s1.assert_capped(&rig).await;
 }
 
+/// S1 refused and the sweeps failing for 80 minutes, then S1 live again for 50 minutes before the
+/// sweep that caps it; that sweep hands on what S1 missed in its window while recorded revisions
+/// cannot be read, for two hours. None of it goes out more than an hour late.
+#[tokio::test]
+async fn a_capping_round_whose_trades_wait_on_their_revisions_after_s1_is_live_again_judges_none_of_them()
+ {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    {
+        let mut model = rig.model();
+        model.refuse_trades = true;
+        model.fail_sweeps = true;
+    }
+    for fake in [&rig.hot, &rig.standby] {
+        fake.drop_connections();
+    }
+    let mut s1 = Watched::default();
+    s1.blocks(&mut rig, 2_400, 100, 140_000).await;
+    rig.model().refuse_trades = false;
+    s1.blocks(&mut rig, 1_600, 100_000, 0).await;
+    rig.faults().lookup = true;
+    rig.model().fail_sweeps = false;
+    s1.blocks(&mut rig, 3_600, 100_000, 0).await;
+    rig.faults().lookup = false;
+    let last = rig.model().head;
+    s1.until(&mut rig, "finality catches up", 600, |rig| {
+        rig.cursor() >= last
+    })
+    .await;
+    s1.assert_capped(&rig).await;
+}
+
+/// A trade S1 alerted live is removed live, though its block stays canonical; the sweep of its
+/// block has its check out, the header of the block held back, while S1 is stopped and started
+/// again at the head. The trade is from before S1 started again: it is not included again.
+#[tokio::test]
+async fn a_trade_removed_live_is_not_included_again_once_s1_started_again_while_its_check_was_out()
+{
+    let followed = wallet(45);
+    let both = || {
+        interest(
+            &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+            &[followed],
+        )
+    };
+    let mut rig = Rig::new(both()).await;
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.model().fail_sweeps = true;
+    let trade = Spec::fill(150_000, wallet(46), None, 7, 2_000_000);
+    let n = rig.block(vec![trade.clone()]).await;
+    rig.block(Vec::new()).await;
+    assert_eq!(rig.alerts(&trade.leg()), 1, "precondition: alerted live");
+    let hash = rig.model().hash_of(n);
+    rig.removed(n, &hash, std::slice::from_ref(&trade)).await;
+    assert_eq!(
+        rig.retractions(&trade.leg()),
+        1,
+        "precondition: removed live"
+    );
+    for _ in 0..DEPTH + 2 {
+        rig.block(Vec::new()).await;
+    }
+    let (hot_from, standby_from) = (rig.hot.calls().len(), rig.standby.calls().len());
+    {
+        let mut model = rig.model();
+        model.hang_headers.insert(n);
+        model.fail_sweeps = false;
+    }
+    let asked = |rig: &Rig| {
+        asked_header(&rig.hot, hot_from, n) || asked_header(&rig.standby, standby_from, n)
+    };
+    for _ in 0..60 {
+        if asked(&rig) {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert!(asked(&rig), "precondition: the check of block {n} is out");
+    rig.set_interest(interest(&[SourcePart::WalletActivity], &[followed]));
+    rig.tick_alive().await;
+    rig.set_interest(both());
+    rig.tick_alive().await;
+    rig.model().hang_headers.clear();
+    for _ in 0..120 {
+        if rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    rig.until("finality passes the trade", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        rig.alerts(&trade.leg()),
+        1,
+        "the trade went out again after S1 started again past it"
+    );
+}
+
 /// An outage while S1's feed gap is open, S1 refused since before it: the gap absorbs the
 /// outage, and S1 is still capped once, at an hour below the head after it.
 #[tokio::test]
