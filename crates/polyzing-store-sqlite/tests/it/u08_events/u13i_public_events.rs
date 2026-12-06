@@ -20,7 +20,7 @@ use polyzing_store::error::StoreError;
 use polyzing_store::events::{EventOrigin, EventStore, NewEvent, StoredPublicEvent};
 use polyzing_store::retention::{PruneBatch, PruneCursor, PruneTarget, RetentionStore};
 use polyzing_store::tenancy::TenantStore;
-use polyzing_store_sqlite::migrate::{self, MIGRATIONS};
+use polyzing_store_sqlite::migrate::{self, MIGRATIONS, Migration};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::tempdir::TempDir;
@@ -284,22 +284,27 @@ fn open_at(path: &Path) -> Connection {
     Connection::open(path).unwrap()
 }
 
+/// The embedded migrations up to and including `version`, so a later migration never changes
+/// what an upgrade test starts from or applies.
+fn through(version: u32) -> Vec<Migration> {
+    MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version <= version)
+        .collect()
+}
+
 #[test]
 fn migration_0016_keeps_every_row_and_id_and_lets_a_revision_hold_two_contents() {
     let dir = TempDir::new().unwrap();
     let mut conn = open_at(&dir.path().join("polyzing.db"));
-    let earlier: Vec<_> = MIGRATIONS
-        .iter()
-        .copied()
-        .filter(|migration| migration.version < 16)
-        .collect();
-    assert_eq!(earlier.len(), 15);
-    assert!(
-        MIGRATIONS
-            .iter()
-            .any(|migration| migration.name == "0016_public_events_by_content")
+    let upgrade = through(16);
+    assert_eq!(upgrade.len(), 16);
+    assert_eq!(
+        upgrade.last().map(|migration| migration.name),
+        Some("0016_public_events_by_content")
     );
-    migrate::migrate(&mut conn, &earlier, T0).unwrap();
+    migrate::migrate(&mut conn, &through(15), T0).unwrap();
     conn.execute_batch(
         "INSERT INTO tenants (id, slug, status, created_at) VALUES (zeroblob(16), 'a', 'active', 1);
          INSERT INTO public_events (fact_key, revision, id, kind, occurred_at, observed_at,
@@ -327,7 +332,7 @@ fn migration_0016_keeps_every_row_and_id_and_lets_a_revision_hold_two_contents()
         "the old schema keeps one row per revision"
     );
 
-    assert_eq!(migrate::migrate(&mut conn, MIGRATIONS, T0).unwrap(), [16]);
+    assert_eq!(migrate::migrate(&mut conn, &upgrade, T0).unwrap(), [16]);
     assert_eq!(public_rows(&conn), before, "every row with its id");
     assert_eq!(named_payload(&conn), "{\"payload\":\"second\"}");
     insert(&conn, 4, 0, 9).unwrap();
