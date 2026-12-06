@@ -10,7 +10,10 @@ use std::io;
 use std::sync::OnceLock;
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Why the log subscriber was not installed.
 #[derive(Debug, thiserror::Error)]
@@ -30,13 +33,25 @@ pub enum TelemetryError {
 ///
 /// [`TelemetryError`] when the filter does not parse or a subscriber is installed already.
 pub fn init_logs(filter: &str) -> Result<(), TelemetryError> {
-    let filter = EnvFilter::try_new(filter).map_err(TelemetryError::Filter)?;
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_writer(io::stdout)
+    subscriber(filter, io::stdout)?
         .try_init()
         .map_err(|_| TelemetryError::AlreadyInstalled)
+}
+
+/// The subscriber [`init_logs`] installs, writing to `writer` instead of stdout.
+fn subscriber<W>(
+    filter: &str,
+    writer: W,
+) -> Result<impl Subscriber + Send + Sync + use<W>, TelemetryError>
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    let filter = EnvFilter::try_new(filter).map_err(TelemetryError::Filter)?;
+    Ok(tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .finish())
 }
 
 /// The handle of the process's Prometheus recorder, installing the recorder on the first call.
