@@ -520,6 +520,8 @@ pub struct ChainStats {
     pub pending_blocks: usize,
     /// Pending logs and legs.
     pub pending_facts: usize,
+    /// Held logs the sequencer let lapse that are still owed to the ledger.
+    pub lapsed_owed: usize,
     /// Leg updates and position facts waiting to be sent.
     pub unsent_facts: usize,
     /// Fill rows and retraction marks waiting to be stored.
@@ -2958,15 +2960,28 @@ where
         // Every lacking block gets its numbered header: a hash a log showed is no evidence of
         // which fork is final.
         let mut checks = Checks::default();
-        let mut retries = HashSet::new();
+        let mut retries: HashMap<(BlockHash, LogFilter), usize> = HashMap::new();
         for lacking in &round.lacking {
             checks.headers.insert(lacking.block());
-            if let Some((subscription, filter)) = self.retry_filter(lacking)
-                && retries.insert((lacking.hash(), filter.clone()))
-            {
-                checks
-                    .retries
-                    .push((lacking.block(), lacking.hash(), subscription, filter));
+            let Some((subscription, filter)) = self.retry_filter(lacking) else {
+                continue;
+            };
+            let at = *retries
+                .entry((lacking.hash(), filter.clone()))
+                .or_insert_with(|| {
+                    checks.retries.push((
+                        lacking.block(),
+                        lacking.hash(),
+                        subscription,
+                        filter,
+                        BTreeSet::new(),
+                    ));
+                    checks.retries.len() - 1
+                });
+            // A lapsed log was never released: an answer that lacks it proves nothing while
+            // another provider may still have it.
+            if let (Lacking::Lapsed(log), Some(retry)) = (lacking, checks.retries.get_mut(at)) {
+                retry.4.insert(log.log.key);
             }
         }
         if let Some(through) = self.through(&round, &round.evidence.canonical)
@@ -3098,11 +3113,11 @@ where
         provider: &ProviderName,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
     ) -> Result<(), ChainError> {
+        for log in late.iter().filter(|log| !log.removed) {
+            self.settle_lapsed(log.block, &log.key);
+        }
         let confirms =
             |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
-        for log in late.iter().filter(|log| !log.removed) {
-            self.pending.settle_lapsed(log.block, &log.key);
-        }
         late.retain(|log| {
             !log.removed && (!self.late_handed.contains_key(&log.key) || confirms(log))
         });
@@ -3426,14 +3441,12 @@ where
                 // goes on late below, which settles it.
                 Lacking::Lapsed(log) => {
                     if reorged {
-                        self.pending.settle_lapsed(log.log.block, &log.log.key);
+                        self.settle_lapsed(log.log.block, &log.log.key);
                     } else if !found.keys.contains(&log.log.key) {
                         missing = missing.saturating_add(1);
-                        if self.pending.settle_lapsed(log.log.block, &log.log.key) {
+                        if self.settle_lapsed(log.log.block, &log.log.key) {
                             lapsed_missing = lapsed_missing.saturating_add(1);
-                            for wallet in wallets_of(&log.log) {
-                                self.stall(wallet);
-                            }
+                            self.stall_covered_at(&log.log);
                         }
                     }
                 }
@@ -4769,6 +4782,20 @@ where
         for wallet in self.pending.drop_below(floor) {
             self.stall(wallet);
         }
+        // While finality stalls, a log lapses with every block whose held logs the late floor
+        // passes; once more than a cap of blocks owe some, the lowest are given up and their
+        // wallets stalled, so what is owed stays bounded however long the stall lasts.
+        let given_up = self.pending.take_lapsed_over(PENDING_CAP_BLOCKS);
+        if !given_up.is_empty() {
+            warn!(
+                given_up = given_up.len(),
+                "lapsed held logs were owed past the cap; their wallets are stalled"
+            );
+        }
+        for log in given_up {
+            self.sequencer.settle_lapsed(&log.log.key);
+            self.stall_covered_at(&log.log);
+        }
         let s1_from = self.coverage.get(ChainFilter::Trades);
         let mut dropped = self.trades_dropped;
         let covered_dropped = &mut self.covered_dropped;
@@ -4820,6 +4847,27 @@ where
             }
             held
         });
+    }
+
+    /// Owes the lapsed log `key` of `block` no more, and lets the later logs of its wallets and
+    /// tokens go out. Returns whether it was owed.
+    fn settle_lapsed(&mut self, block: BlockNumber, key: &LogKey) -> bool {
+        let owed = self.pending.settle_lapsed(block, key);
+        let held = self.sequencer.settle_lapsed(key);
+        owed || held
+    }
+
+    /// Stalls the wallets of the lapsed `log`, given up, whose coverage held its block: a wallet
+    /// first followed after it was seeded past it, and its positions are not in doubt.
+    fn stall_covered_at(&mut self, log: &DecodedLog) {
+        for wallet in wallets_of(log) {
+            if self
+                .coverage
+                .covers_block(ChainFilter::Wallet(wallet), log.block)
+            {
+                self.stall(wallet);
+            }
+        }
     }
 
     /// Makes a followed `wallet`'s positions `Unknown(finality_stalled)` through the ledger, once
@@ -4941,6 +4989,7 @@ where
             retained_legs: self.legs.retained_legs(),
             pending_blocks: self.pending.blocks(),
             pending_facts: self.pending.facts(),
+            lapsed_owed: self.pending.lapsed_count(),
             unsent_facts: self
                 .unsent
                 .iter()

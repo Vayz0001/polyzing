@@ -175,7 +175,8 @@ impl Pending {
     /// Owes the ledger each held log the sequencer let lapse ([`Sequencer::take_lapsed`]): it
     /// was never released, so it must reach the ledger late before finality passes its block.
     /// The pending cap never drops one, since the late floor that lapsed it is that far back
-    /// already.
+    /// already; the chain task gives one up only once more blocks are owed than the cap allows
+    /// ([`Pending::take_lapsed_over`]).
     ///
     /// [`Sequencer::take_lapsed`]: crate::chain::sequencer::Sequencer::take_lapsed
     pub fn owe(&mut self, lapsed: Vec<SequencedLog>) {
@@ -195,6 +196,26 @@ impl Pending {
     /// Every lapsed log still owed.
     pub fn lapsed(&self) -> impl Iterator<Item = &SequencedLog> + '_ {
         self.lapsed.values().flatten()
+    }
+
+    /// How many lapsed logs are still owed.
+    #[must_use]
+    pub fn lapsed_count(&self) -> usize {
+        self.lapsed.values().map(Vec::len).sum()
+    }
+
+    /// Takes the lapsed logs still owed of the lowest blocks while more than `blocks` blocks
+    /// owe some: they are given up, which bounds what a long stall keeps. The bound counts owed
+    /// blocks, not their distance from the head, so a head that jumps after an outage leaves what
+    /// is owed to the sweeps that resume.
+    pub fn take_lapsed_over(&mut self, blocks: u64) -> Vec<SequencedLog> {
+        let mut given_up = Vec::new();
+        while u64::try_from(self.lapsed.len()).is_ok_and(|owed| owed > blocks) {
+            if let Some((_, logs)) = self.lapsed.pop_first() {
+                given_up.extend(logs);
+            }
+        }
+        given_up
     }
 
     /// Owes the lapsed log `key` of `block` no more: it reached the ledger late, or its block
@@ -757,9 +778,16 @@ fn last_swept(from: BlockNumber, finalized: BlockNumber) -> BlockNumber {
 pub struct Checks {
     /// The blocks whose canonical header to read.
     pub headers: BTreeSet<BlockNumber>,
-    /// Blocks to ask another provider for, with the subscription its logs go in under and the
-    /// filter of what is missing, when their hash turns out canonical.
-    pub retries: Vec<(BlockNumber, BlockHash, Subscription, LogFilter)>,
+    /// Blocks to ask another provider for, with the subscription its logs go in under, the
+    /// filter of what is missing and the keys of the lapsed logs it must bring, when their hash
+    /// turns out canonical.
+    pub retries: Vec<(
+        BlockNumber,
+        BlockHash,
+        Subscription,
+        LogFilter,
+        BTreeSet<LogKey>,
+    )>,
 }
 
 /// What the second phase found.
@@ -778,7 +806,9 @@ pub struct Checked {
 /// a provider that does not count its block as final: one on another fork shows another hash. A
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
 /// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
-/// `Round::unconfirmed`). A lapsed held log it still lacks stalls its wallets instead.
+/// `Round::unconfirmed`). A lapsed held log it still lacks stalls its wallets instead, so an
+/// answer that brings other logs of the block but not every lapsed key asked for is no proof:
+/// the next provider is asked too, until every one came or none is left.
 ///
 /// # Errors
 ///
@@ -824,11 +854,12 @@ pub async fn check(
     let mut retry_on = providers.to_vec();
     retry_on.sort_by_key(|provider| provider.config().name() == swept_by);
     let mut refetched = Vec::new();
-    for (block, hash, subscription, filter) in &checks.retries {
+    for (block, hash, subscription, filter, wanted) in &checks.retries {
         let canonical = headers.get(block).map(|header: &ChainBlock| header.hash);
         if canonical != Some(*hash) {
             continue;
         }
+        let mut outstanding = wanted.clone();
         for provider in &retry_on {
             let name = provider.config().name();
             match provider.get_logs_at(filter, *hash).await {
@@ -836,11 +867,16 @@ pub async fn check(
                 // too: no evidence either way, so the next provider is asked.
                 Ok(logs) if logs.is_empty() => {}
                 Ok(logs) => {
+                    for raw in &logs {
+                        outstanding.remove(&LogKey::of(raw));
+                    }
                     refetched.extend(
                         logs.into_iter()
                             .map(|raw| (name.clone(), *subscription, raw)),
                     );
-                    break;
+                    if outstanding.is_empty() {
+                        break;
+                    }
                 }
                 Err(error) => warn!(
                     provider = %name,
@@ -982,6 +1018,31 @@ mod tests {
         assert_eq!(pending.lapsed().collect::<Vec<_>>(), [&later]);
         assert!(pending.settle_lapsed(n(12), &later.log.key));
         assert_eq!(pending.lapsed().count(), 0);
+    }
+
+    #[test]
+    fn owed_past_the_block_bound_the_lowest_blocks_are_given_up_whole() {
+        let mut pending = Pending::new();
+        assert!(pending.take_lapsed_over(0).is_empty());
+        let (first, second, middle, last) = (
+            lapsed(10, 1),
+            lapsed(10, 2),
+            lapsed(5_000, 0),
+            lapsed(90_000, 3),
+        );
+        pending.owe(vec![
+            last.clone(),
+            first.clone(),
+            middle.clone(),
+            second.clone(),
+        ]);
+        assert!(pending.take_lapsed_over(3).is_empty());
+        assert_eq!(pending.lapsed_count(), 4);
+        assert_eq!(pending.take_lapsed_over(2), [first, second]);
+        assert_eq!(pending.take_lapsed_over(1), [middle]);
+        assert_eq!(pending.lapsed().collect::<Vec<_>>(), [&last]);
+        assert_eq!(pending.take_lapsed_over(0), [last]);
+        assert_eq!(pending.lapsed_count(), 0);
     }
 
     #[test]

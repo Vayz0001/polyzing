@@ -295,6 +295,9 @@ pub(crate) struct Model {
     pub(crate) range_omit_logs: HashSet<(u64, usize)>,
     /// Logs, by block and index in it, both providers leave out of every `eth_getLogs`.
     pub(crate) omit_logs: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, the next `eth_getLogs` by block hash whose filter matches
+    /// them leaves out, on whichever provider asks; each is left out once, then taken off.
+    pub(crate) hash_omit_once: HashSet<(u64, usize)>,
     /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
     /// backfill.
     pub(crate) fail_sweeps: bool,
@@ -572,6 +575,7 @@ impl Model {
             }
         };
         let mut found = Vec::new();
+        let mut omitted_once = Vec::new();
         for n in range {
             let Some(mined) = self.mined_on(n, hot) else {
                 continue;
@@ -587,10 +591,18 @@ impl Model {
                     || (hot
                         && (self.hot_omit.contains(&spec.tx)
                             || self.hot_omit_logs.contains(&(n, index))));
-                if !omitted && matches(filter, spec) {
-                    found.push(self.log_json(n, index, spec, false, &hash));
+                if omitted || !matches(filter, spec) {
+                    continue;
                 }
+                if filter.get("blockHash").is_some() && self.hash_omit_once.contains(&(n, index)) {
+                    omitted_once.push((n, index));
+                    continue;
+                }
+                found.push(self.log_json(n, index, spec, false, &hash));
             }
+        }
+        for once in omitted_once {
+            self.hash_omit_once.remove(&once);
         }
         RpcReply::Result(Value::Array(found))
     }
@@ -4220,6 +4232,60 @@ async fn an_https_head_that_lapses_an_open_group_hands_its_log_on_late() {
     rig.until("finality passes block n", 400, |rig| rig.cursor() > n)
         .await;
     took_once_in_order(&rig, followed, n);
+}
+
+/// A group an HTTPS head lapsed at `n`, the range leaving its log out, while the next block's
+/// transfer of the same wallet and token is retained and comes on the socket after the lapse: the
+/// ledger takes the lapsed transfer first, whenever the next one is released.
+#[tokio::test]
+async fn a_lapsed_transfer_reaches_the_ledger_before_the_next_block_of_its_pair() {
+    let followed = wallet(46);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    standby_alone_before_a_sweep(&mut rig).await;
+    let into = Spec::transfer(70_011, wallet(60), followed, 9, 5_000_000);
+    let out = Spec::transfer(70_012, followed, wallet(61), 9, 5_000_000);
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        let n = model.mine(vec![into.clone()]);
+        model.mine(vec![out.clone()]);
+        for _ in 0..400 {
+            model.mine(Vec::new());
+        }
+        n
+    };
+    assert_eq!(n, before + 1);
+    rig.model().range_omit_logs.insert((n, 0));
+    send_log(&mut rig, n, 0, &into).await;
+    assert!(
+        sweep_took_head(&mut rig, n + 401).await,
+        "precondition: a sweep took the HTTPS head while the group was open"
+    );
+    assert!(
+        rig.book().lapsed.contains(&(n, followed)),
+        "precondition: the transfer at {n} lapsed; {:?}",
+        rig.book().lapsed
+    );
+    send_log(&mut rig, n + 1, 0, &out).await;
+    rig.until("finality passes both blocks", 400, |rig| {
+        rig.cursor() > n + 1
+    })
+    .await;
+    let book = rig.book();
+    assert_eq!(
+        book.pair_trace
+            .get(&(followed, TokenId::from_be_bytes(word(9))))
+            .cloned()
+            .unwrap_or_default(),
+        vec![(n, 0, 5_000_000), (n + 1, 0, 0)],
+        "the ledger takes the lapsed transfer before the next block's"
+    );
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
 }
 
 /// A block's two transfers of one wallet and token come on two subscriptions of one socket, the
