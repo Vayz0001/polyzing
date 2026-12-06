@@ -4,7 +4,8 @@
 //! catalogue's listener and reads the CLOB lifecycle hints and the chain's finalized resolutions,
 //! and the `/v2/resolutions` poller asks through the token resolver's Data API client, so it
 //! shares that client's connections. The engine's source interest says when lifecycle events
-//! are needed and which markets are watched (A §3.12).
+//! are needed and which markets are watched (A §3.12). The poller reports its polls on
+//! `SourceLinks::resolution_polls`, which health reads through the sources controller.
 //!
 //! Frozen by U00b3: the signature of `start` and `BUILT`.
 
@@ -43,8 +44,10 @@ pub async fn start(
         interest: ctx.engine.source_interest(),
     });
     // `POLYZING_SOURCES` without `resolutions` switches the poller off.
-    let poller = (!cfg.off.contains(&SourcePart::Resolutions))
-        .then(|| ResolutionsPoller::new(links.tokens.api().clone(), lifecycle.clone()));
+    let poller = (!cfg.off.contains(&SourcePart::Resolutions)).then(|| {
+        ResolutionsPoller::new(links.tokens.api().clone(), lifecycle.clone())
+            .with_polls(links.resolution_polls.clone())
+    });
     let hints = links.market_hints.subscribe();
     let resolutions = links.chain_resolutions.subscribe();
     let polling = stop.clone();
@@ -81,6 +84,7 @@ mod tests {
     };
     use polyzing_net::http::{ClientKind, HttpClient};
     use polyzing_sources::data_api::client::DataApiClient;
+    use polyzing_sources::data_api::resolutions::Polls;
     use polyzing_sources::data_api::tokens::TokenResolver;
     use polyzing_sources::gamma::catalogue::Catalogue;
     use polyzing_sources::gamma::client::GammaClient;
@@ -88,7 +92,7 @@ mod tests {
     use polyzing_testkit::clock::ManualClock;
     use polyzing_testkit::tempdir::TempDir;
     use secrecy::SecretBox;
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, watch};
     use url::Url;
 
     use super::*;
@@ -136,6 +140,7 @@ mod tests {
             catalogue,
             market_hints: broadcast::channel(4).0,
             chain_resolutions: broadcast::channel(4).0,
+            resolution_polls: watch::channel(Polls::default()).0,
         };
 
         let component = start(

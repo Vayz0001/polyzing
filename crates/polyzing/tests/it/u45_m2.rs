@@ -548,6 +548,85 @@ async fn switching_resolutions_off_stops_its_poller() {
     app.stop().await;
 }
 
+/// What a resolution rule needs that this build runs: the chain parts it also needs are
+/// switched off, so readiness turns on the poller alone.
+const RESOLUTION_PARTS: &str = "resolutions,gamma_catalogue,clob_lifecycle";
+
+/// How often the resolutions poller asks (`polyzing_sources::data_api::resolutions::POLL_EVERY`).
+const POLL_EVERY: Duration = Duration::from_secs(30);
+
+/// The health page's note for a demanded poller with no poll since the demand began.
+const FIRST_POLL: &str = "waiting for the first poll";
+
+/// The health page's note for a poller whose polls keep failing.
+const FAILED_POLLS: &str = "3 resolutions polls in a row failed";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolution_rule_is_ready_after_a_successful_poll_and_not_after_three_failed_ones() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
+    let failing = Arc::new(AtomicBool::new(false));
+    let answering = Arc::clone(&failing);
+    fakes.data.on("/v2/resolutions", move |_| {
+        if answering.load(Ordering::SeqCst) {
+            answer(500, b"{}".to_vec())
+        } else {
+            answer(200, br#"{"data":[]}"#.to_vec())
+        }
+    });
+    let app = start_with(
+        &fakes,
+        &dir.path().join("data"),
+        clock,
+        &[(SOURCES, RESOLUTION_PARTS)],
+    )
+    .await;
+    let started = manual.now();
+    app.resolution_rule().await;
+    lifecycle_sockets(&fakes, 1).await;
+
+    // The catalogue syncs and the socket connects within seconds; the poller's next poll is
+    // 30 s after its first, which came before the rule. Until then only the poller holds
+    // readiness back.
+    wait_for(
+        PATIENCE,
+        "only the poller to hold readiness back",
+        async || {
+            let page = app.health_page().await;
+            let waiting = page.contains(FIRST_POLL)
+                && !page.contains("syncing")
+                && !page.contains("connecting");
+            if waiting && app.readiness().await == 503 {
+                return Ok(Ok(()));
+            }
+            let elapsed = manual.now().saturating_duration_since(started);
+            assert!(elapsed < POLL_EVERY, "no poll yet at {elapsed:?}: {page}");
+            manual.advance(Duration::from_secs(1));
+            real_pause(Duration::from_millis(100)).await;
+            Ok(Err("not yet".to_owned()))
+        },
+    )
+    .await
+    .unwrap();
+    // The poll before the rule had no market to ask about.
+    assert_eq!(resolution_polls(&fakes), 0);
+
+    app.ready_as_time_passes(&manual, 200).await;
+    assert!(resolution_polls(&fakes) >= 1);
+
+    failing.store(true, Ordering::SeqCst);
+    let before = resolution_polls(&fakes);
+    app.ready_as_time_passes(&manual, 503).await;
+    assert!(app.health_page().await.contains(FAILED_POLLS));
+    assert!(resolution_polls(&fakes) >= before + 3);
+    app.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_needing_unwired_parts_fails_readiness_without_blaming_the_config() {
     let dir = TempDir::new().unwrap();
