@@ -48,7 +48,7 @@ use tokio::sync::{broadcast, watch};
 
 use super::{Component, ComponentName, StartCtx, StartError, Task, TaskError, WebParts};
 use crate::config::sources::SourcesConfig;
-use crate::interest::{Controller, ControllerDeps, Progress};
+use crate::interest::{Controller, ControllerDeps};
 
 /// Whether this component is built: `run_with` starts it only while true.
 pub const BUILT: bool = true;
@@ -136,11 +136,10 @@ pub async fn start(
     let facts: Arc<dyn FactSink> = Arc::new(ctx.engine.clone());
     let edges: Arc<dyn EdgeSink> = Arc::new(ctx.engine.clone());
     let tokens = TokenResolver::new(api, Arc::clone(&store), Arc::clone(&clock));
-    let (progress_sink, progress) = Progress::new(Arc::clone(&facts), Arc::clone(&clock));
     let catalogue = Catalogue::new(
         gamma,
         tokens.clone(),
-        Arc::new(progress_sink),
+        Arc::clone(&facts),
         Arc::clone(&clock),
     );
     let (market_hints, _) = broadcast::channel(HINTS);
@@ -173,7 +172,6 @@ pub async fn start(
     let controller = Controller::new(ControllerDeps {
         clock,
         catalogue: catalogue.clone(),
-        progress,
         market_state,
         off: cfg.off.clone(),
         effective,

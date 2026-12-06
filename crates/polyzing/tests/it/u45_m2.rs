@@ -13,6 +13,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use polyzing_app::config::core::{BIND, DATA_DIR, DATABASE_FILE};
@@ -29,7 +30,7 @@ use polyzing_store::markets::SourceCursors as _;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
-use polyzing_testkit::fake_data_api::{FakeDataApi, Reply};
+use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
 use polyzing_testkit::fake_gamma::FakeGamma;
 use polyzing_testkit::fake_rpc::FakeRpc;
 use polyzing_testkit::tempdir::TempDir;
@@ -51,6 +52,30 @@ const GAMMA_PAGE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../polyzing-testkit/fixtures/gamma/markets_keyset_updated_p1.json"
 ));
+
+/// The recorded page as the last one.
+fn keyset_page() -> Vec<u8> {
+    let mut page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
+    page["next_cursor"] = Value::Null;
+    serde_json::to_vec(&page).unwrap()
+}
+
+fn answer(status: u16, body: Vec<u8>) -> Reply {
+    Reply::Body {
+        status,
+        headers: Vec::new(),
+        body,
+    }
+}
+
+/// The ordering a Gamma read asked for.
+fn order(request: &Request) -> Option<String> {
+    request
+        .query
+        .iter()
+        .find(|(name, _)| name == "order")
+        .map(|(_, value)| value.clone())
+}
 
 /// A fake for every Polymarket URL and both RPC endpoints.
 struct Fakes {
@@ -224,6 +249,23 @@ impl App {
     /// Waits until `/readyz` answers `status`.
     async fn ready_is(&self, status: u16) {
         wait_for(PATIENCE, "the readiness", async || {
+            let now = self.readiness().await;
+            Ok(if now == status {
+                Ok(())
+            } else {
+                Err(format!("{now}"))
+            })
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Moves `manual` on a second at a time, so health checks run, until `/readyz` answers
+    /// `status`.
+    async fn ready_as_time_passes(&self, manual: &ManualClock, status: u16) {
+        wait_for(PATIENCE, "the readiness", async || {
+            manual.advance(Duration::from_secs(1));
+            real_pause(Duration::from_millis(100)).await;
             let now = self.readiness().await;
             Ok(if now == status {
                 Ok(())
@@ -516,19 +558,99 @@ async fn the_catalogue_is_not_ready_while_its_rounds_fail() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_catalogue_is_ready_once_a_round_completes() {
     let dir = TempDir::new().unwrap();
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (manual, clock) = manual();
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
-    let mut page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
-    page["next_cursor"] = Value::Null;
-    let page = serde_json::to_vec(&page).unwrap();
-    fakes.gamma.on("/markets/keyset", move |_| Reply::Body {
-        status: 200,
-        headers: Vec::new(),
-        body: page.clone(),
+    let held = Arc::new(AtomicBool::new(true));
+    let holding = Arc::clone(&held);
+    let page = keyset_page();
+    fakes.gamma.on("/markets/keyset", move |_| {
+        if holding.load(Ordering::SeqCst) {
+            answer(500, b"{}".to_vec())
+        } else {
+            answer(200, page.clone())
+        }
     });
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     app.new_markets_rule(true).await;
-    app.ready_is(200).await;
+    lifecycle_sockets(&fakes, 1).await;
+    // Health has the rule, the socket is up, and no round has completed.
+    app.ready_as_time_passes(&manual, 503).await;
+    held.store(false, Ordering::SeqCst);
+    app.ready_as_time_passes(&manual, 200).await;
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_successful_rounds_keep_the_catalogue_ready() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.new_markets_rule(true).await;
+    lifecycle_sockets(&fakes, 1).await;
+    app.ready_as_time_passes(&manual, 200).await;
+    // Eleven minutes of rounds that find nothing newer, so no watermark moves.
+    let asked = fakes.gamma.requests().len();
+    for _ in 0..66 {
+        manual.advance(Duration::from_secs(10));
+        real_pause(Duration::from_millis(50)).await;
+    }
+    assert!(fakes.gamma.requests().len() > asked);
+    for _ in 0..3 {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(250)).await;
+        assert_eq!(app.readiness().await, 200);
+    }
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_ordering_fails_readiness_while_another_advances() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let minutes = AtomicU32::new(0);
+    fakes.gamma.on("/markets/keyset", move |request| {
+        match order(request).as_deref() {
+            Some("createdAt") => answer(500, b"{}".to_vec()),
+            // Each `updatedAt` read finds a newer change, so its watermark advances.
+            Some("updatedAt") => {
+                let minute = minutes.fetch_add(1, Ordering::SeqCst);
+                let mut page: Value = serde_json::from_slice(&keyset_page()).unwrap();
+                page["markets"][0]["updatedAt"] = json!(format!(
+                    "2026-12-03T{:02}:{:02}:00Z",
+                    minute / 60 % 24,
+                    minute % 60
+                ));
+                answer(200, serde_json::to_vec(&page).unwrap())
+            }
+            _ => answer(200, keyset_page()),
+        }
+    });
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.new_markets_rule(true).await;
+    lifecycle_sockets(&fakes, 1).await;
+    wait_for(PATIENCE, "failed rounds on the health page", async || {
+        manual.advance(Duration::from_secs(2));
+        real_pause(Duration::from_millis(100)).await;
+        let page = app.health_page().await;
+        Ok(if page.contains("catalogue rounds in a row failed") {
+            Ok(())
+        } else {
+            Err("not yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(250)).await;
+        assert_eq!(app.readiness().await, 503);
+    }
     app.stop().await;
 }
 
@@ -621,6 +743,40 @@ fn the_rpc_section_refuses_plain_schemes_off_loopback() {
 }
 
 #[test]
+fn rpc_endpoints_show_as_provider_labels_never_hosts() {
+    let config = sources(&[
+        (
+            RPC_WSS,
+            "wss://s3cr3t-label.rpc.example.com,wss://polygon.drpc.org",
+        ),
+        (
+            RPC_HTTPS,
+            "https://s3cr3t-label.rpc.example.com/v1,https://polygon.drpc.org",
+        ),
+    ])
+    .unwrap();
+    let lines: Vec<String> = config
+        .redacted()
+        .into_iter()
+        .map(|line| format!("{}={}", line.variable, line.value))
+        .collect();
+    let checked = lines.join("\n");
+    assert!(
+        checked.contains("POLYZING_RPC_WSS=rpc-1 (wss),drpc (wss)"),
+        "{checked}"
+    );
+    assert!(
+        checked.contains("POLYZING_RPC_HTTPS=rpc-1 (https),drpc (https)"),
+        "{checked}"
+    );
+    let debug = format!("{config:?}");
+    for shown in [&checked, &debug] {
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(!shown.contains("example.com"), "{shown}");
+    }
+}
+
+#[test]
 fn the_rpc_lists_are_set_together() {
     for (set, url, unset) in [
         (RPC_WSS, "wss://rpc.example.com/v2/s3cr3t-key", RPC_HTTPS),
@@ -698,8 +854,12 @@ fn a_pair_is_keyed_only_when_both_its_urls_carry_a_key() {
             "wss://lb.drpc.org/ogws?network=polygon&dkey=s3cr3t",
             "https://polygon.drpc.org",
         ),
-        // An empty query carries no key.
+        // An empty query, or a parameter with no value, carries no key.
         ("wss://polygon.drpc.org/?", "https://polygon.drpc.org?"),
+        (
+            "wss://polygon.drpc.org/?dkey=",
+            "https://polygon.drpc.org/?dkey=",
+        ),
     ];
     for (wss, https) in mixed {
         let config = sources(&[(RPC_WSS, wss), (RPC_HTTPS, https)]).unwrap();

@@ -19,7 +19,7 @@
 //! catalogue while a picker searched, so health needs what runs. Each turn it hands the monitor
 //! a reading, from evidence, for every demanded part not switched off: a [`NOT_WIRED`] part is
 //! down, "not available in this build", so a rule it cannot serve fails `/readyz` and is never
-//! put on `POLYZING_SOURCES`; the catalogue is healthy only while its watermarks advance (see
+//! put on `POLYZING_SOURCES`; the catalogue from the results of its rounds (see
 //! [`catalogue_reading`]); the lifecycle socket from its counters; and the resolutions poller,
 //! which reports no poll results yet, stays starting. It ends only with its stop signal, after
 //! stopping the catalogue and closing every socket.
@@ -29,16 +29,12 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Need};
-use polyzing_core::seams::{
-    EngineStopped, FactSink, FactsItem, SourceCursor, SourcePart, StopSignal, StopTrigger,
-    stop_signal,
-};
+use polyzing_core::seams::{SourcePart, StopSignal, StopTrigger, stop_signal};
 use polyzing_sources::clob::market_state::MarketState;
 use polyzing_sources::clob::shards::ShardStats;
-use polyzing_sources::gamma::catalogue::Catalogue;
+use polyzing_sources::gamma::catalogue::{Catalogue, Rounds};
 use polyzing_sources::health::{CHECK_EVERY, Condition, Reading, needed};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -51,11 +47,13 @@ pub const SEARCH_DEMAND: Duration = Duration::from_secs(10 * 60);
 /// (A §3.11) and is no outage.
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
-/// How long the catalogue may go without advancing a watermark before health calls it stale.
-/// Gamma's `updatedAt` order moves within minutes on a live catalogue, and a first sync of every
-/// open market takes a few minutes.
+/// How long the catalogue may go without a complete round before health calls it stale: a round
+/// runs every 10 s, but the first sync of every open market takes a few minutes.
 pub const CATALOGUE_SILENT_AFTER: Duration = Duration::from_secs(10 * 60);
 
+/// The catalogue rounds that may fail in a row, 10 s apart, before health calls it stale: one
+/// failed read is retried at the next tick and is no outage.
+pub const CATALOGUE_FAILED_ROUNDS: u32 = 3;
 /// The parts this build does not run (see the module doc).
 pub const NOT_WIRED: [SourcePart; 9] = [
     SourcePart::ChainTrades,
@@ -93,53 +91,6 @@ pub fn running(
         .collect()
 }
 
-/// The catalogue's facts sink: passes every item on to `facts` and notes when a watermark got
-/// onto the lane, the evidence of a completed sync or a poll that found newer markets.
-#[derive(Clone)]
-pub struct Progress {
-    facts: Arc<dyn FactSink>,
-    clock: Arc<dyn Clock>,
-    advanced: watch::Sender<Option<UtcMillis>>,
-}
-
-impl std::fmt::Debug for Progress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Progress")
-            .field("advanced", &*self.advanced.borrow())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Progress {
-    /// A sink in front of `facts`, and when it last passed on a watermark.
-    #[must_use]
-    pub fn new(
-        facts: Arc<dyn FactSink>,
-        clock: Arc<dyn Clock>,
-    ) -> (Self, watch::Receiver<Option<UtcMillis>>) {
-        let (advanced, receiver) = watch::channel(None);
-        let sink = Self {
-            facts,
-            clock,
-            advanced,
-        };
-        (sink, receiver)
-    }
-}
-
-impl FactSink for Progress {
-    fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        Box::pin(async move {
-            let watermark = matches!(item, FactsItem::Cursor(SourceCursor::GammaWatermark { .. }));
-            self.facts.send(item).await?;
-            if watermark {
-                self.advanced.send_replace(Some(self.clock.now()));
-            }
-            Ok(())
-        })
-    }
-}
-
 /// The catalogue's run while it is demanded.
 #[derive(Debug)]
 struct Syncing {
@@ -166,10 +117,8 @@ impl Syncing {
 pub struct ControllerDeps {
     /// The clock.
     pub clock: Arc<dyn Clock>,
-    /// The catalogue, whose facts go through `progress`'s sink.
+    /// The catalogue.
     pub catalogue: Catalogue,
-    /// When the catalogue last advanced a watermark (`Progress::new`).
-    pub progress: watch::Receiver<Option<UtcMillis>>,
     /// The market state, of which only the lifecycle socket runs.
     pub market_state: MarketState,
     /// The parts `POLYZING_SOURCES` switched off.
@@ -291,11 +240,11 @@ impl Controller {
             .map(|part| (*part, unwired(*part)))
             .collect();
         if let Some(syncing) = &self.syncing {
-            let progress = *self.deps.progress.borrow();
+            let rounds = *self.deps.catalogue.rounds().borrow();
             let reading = if syncing.task.is_finished() {
                 noted(Condition::Down, "the catalogue stopped: the engine is gone")
             } else {
-                catalogue_reading(syncing.started, progress, now)
+                catalogue_reading(syncing.started, rounds, now)
             };
             readings.insert(SourcePart::GammaCatalogue, reading);
         }
@@ -334,23 +283,32 @@ fn unwired(part: SourcePart) -> Reading {
     noted(Condition::Down, why)
 }
 
-/// The running catalogue's reading at `now`, from when it `started` and when a watermark last
-/// got onto the facts lane (`progress`): healthy within [`CATALOGUE_SILENT_AFTER`] of an advance
-/// since it started, starting until its first, and stale once it has gone that long without one,
-/// as when every round fails.
-fn catalogue_reading(started: UtcMillis, progress: Option<UtcMillis>, now: UtcMillis) -> Reading {
-    let advanced = progress.filter(|at| *at >= started);
-    let quiet = now.saturating_duration_since(advanced.unwrap_or(started));
+/// The running catalogue's reading at `now`, from when it `started` and how its `rounds` went:
+/// stale once [`CATALOGUE_FAILED_ROUNDS`] rounds failed in a row, or once it has gone
+/// [`CATALOGUE_SILENT_AFTER`] without a complete round; otherwise healthy after a complete round
+/// in this run, a round that found nothing new included, and starting before its first.
+fn catalogue_reading(started: UtcMillis, rounds: Rounds, now: UtcMillis) -> Reading {
+    if rounds.failed_in_a_row >= CATALOGUE_FAILED_ROUNDS {
+        return noted(
+            Condition::Stale,
+            &format!(
+                "{} catalogue rounds in a row failed",
+                rounds.failed_in_a_row
+            ),
+        );
+    }
+    let complete = rounds.last_complete.filter(|at| *at >= started);
+    let quiet = now.saturating_duration_since(complete.unwrap_or(started));
     if quiet < CATALOGUE_SILENT_AFTER {
-        return match advanced {
+        return match complete {
             Some(_) => Reading::from(Condition::Healthy),
             None => noted(Condition::Starting, "syncing"),
         };
     }
     let seconds = quiet.as_secs();
-    let note = match advanced {
-        Some(_) => format!("no catalogue progress for {seconds} s"),
-        None => format!("no catalogue progress in the {seconds} s since it started"),
+    let note = match complete {
+        Some(_) => format!("no complete catalogue round for {seconds} s"),
+        None => format!("no complete catalogue round in the {seconds} s since it started"),
     };
     noted(Condition::Stale, &note)
 }
@@ -393,10 +351,6 @@ fn noted(condition: Condition, note: &str) -> Reading {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use polyzing_core::seams::GammaOrder;
-
     use super::*;
 
     fn interest(parts: &[Need]) -> Arc<SourceInterest> {
@@ -494,77 +448,46 @@ mod tests {
     }
 
     #[test]
-    fn the_catalogue_is_healthy_only_while_its_watermarks_advance() {
+    fn the_catalogue_reads_from_the_results_of_its_rounds() {
         let started = at(0);
-        let condition = |progress, now| catalogue_reading(started, progress, now).condition;
-        assert_eq!(condition(None, at(0)), Condition::Starting);
-        assert_eq!(condition(None, at(599)), Condition::Starting);
-        let never = catalogue_reading(started, None, at(600));
+        let rounds = |last: Option<i64>, failed| Rounds {
+            last_complete: last.map(at),
+            failed_in_a_row: failed,
+        };
+        let condition =
+            |last, failed, now| catalogue_reading(started, rounds(last, failed), now).condition;
+        assert_eq!(condition(None, 0, at(0)), Condition::Starting);
+        assert_eq!(condition(None, 2, at(30)), Condition::Starting);
+        assert_eq!(condition(None, 0, at(599)), Condition::Starting);
+        let never = catalogue_reading(started, rounds(None, 0), at(600));
         assert_eq!(never.condition, Condition::Stale);
         assert_eq!(
             never.note.as_deref(),
-            Some("no catalogue progress in the 600 s since it started")
+            Some("no complete catalogue round in the 600 s since it started")
         );
-        assert_eq!(condition(Some(at(5)), at(5)), Condition::Healthy);
-        assert_eq!(condition(Some(at(5)), at(604)), Condition::Healthy);
-        let silent = catalogue_reading(started, Some(at(5)), at(605));
-        assert_eq!(silent.condition, Condition::Stale);
+        // Rounds that find nothing new still complete: healthy for as long as they do.
+        assert_eq!(condition(Some(5), 0, at(5)), Condition::Healthy);
+        assert_eq!(condition(Some(3_600), 0, at(3_601)), Condition::Healthy);
+        // One failed round is retried at the next tick; three in a row are an outage, even
+        // with a recent complete round.
+        assert_eq!(condition(Some(5), 2, at(30)), Condition::Healthy);
+        let failing = catalogue_reading(started, rounds(Some(5), 3), at(40));
+        assert_eq!(failing.condition, Condition::Stale);
         assert_eq!(
-            silent.note.as_deref(),
-            Some("no catalogue progress for 600 s")
+            failing.note.as_deref(),
+            Some("3 catalogue rounds in a row failed")
         );
-        // Progress from a run before this one is no evidence for it.
+        let hung = catalogue_reading(started, rounds(Some(5), 0), at(605));
+        assert_eq!(hung.condition, Condition::Stale);
         assert_eq!(
-            catalogue_reading(at(100), Some(at(5)), at(101)).condition,
+            hung.note.as_deref(),
+            Some("no complete catalogue round for 600 s")
+        );
+        // A round of a run before this one is no evidence for it.
+        assert_eq!(
+            catalogue_reading(at(100), rounds(Some(5), 0), at(101)).condition,
             Condition::Starting
         );
-    }
-
-    /// A facts lane that keeps what it takes, or refuses everything once the engine stopped.
-    struct Lane {
-        taken: Mutex<Vec<FactsItem>>,
-        stopped: bool,
-    }
-
-    impl FactSink for Lane {
-        fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-            Box::pin(async move {
-                if self.stopped {
-                    return Err(EngineStopped);
-                }
-                self.taken.lock().unwrap().push(item);
-                Ok(())
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn progress_is_a_watermark_the_lane_took() {
-        let manual = polyzing_testkit::clock::ManualClock::new(at(0));
-        let clock: Arc<dyn Clock> = Arc::new(manual.clone());
-        let watermark = || {
-            FactsItem::Cursor(SourceCursor::GammaWatermark {
-                order: GammaOrder::UpdatedAt,
-                newest: at(-60),
-            })
-        };
-        let lane = Arc::new(Lane {
-            taken: Mutex::new(Vec::new()),
-            stopped: false,
-        });
-        let (sink, progress) = Progress::new(lane.clone(), Arc::clone(&clock));
-        manual.advance(Duration::from_secs(7));
-        sink.send(watermark()).await.unwrap();
-        assert_eq!(*progress.borrow(), Some(at(7)));
-        assert_eq!(lane.taken.lock().unwrap().len(), 1);
-
-        let gone = Arc::new(Lane {
-            taken: Mutex::new(Vec::new()),
-            stopped: true,
-        });
-        let (sink, progress) = Progress::new(gone, clock);
-        assert_eq!(sink.send(watermark()).await, Err(EngineStopped));
-        assert_eq!(*progress.borrow(), None);
     }
 
     #[test]
