@@ -1,15 +1,17 @@
-//! Events and connector dedup on SQLite: the `events` and `public_events` tables of migration
-//! 0002, `retention_marks` reads and `EventStore` on `SqliteStore`.
+//! Events and connector dedup on SQLite: the `events` table of migration 0002, the
+//! `public_events` table as migration 0016 keys it, `retention_marks` reads and `EventStore` on
+//! `SqliteStore`.
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
+use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{EventId, Seq, SourceId, TenantId};
 use polyzing_store::error::StoreResult;
 use polyzing_store::events::{
     DedupHit, DedupLookup, EventFilter, EventOrigin, EventStore, KindPattern, NewEvent,
-    StoredEvent, StreamTopic,
+    StoredEvent, StoredPublicEvent, StreamTopic,
 };
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
@@ -23,7 +25,9 @@ const EVENT_COLUMNS: &str = "tenant_id, id, seq, source_id, dedup_key, fact_key,
     occurred_at, observed_at, payload_json, content_hash";
 
 /// Inserts one event of a batch (`BatchItem::Event`), giving a tenant event the next `seq`.
-/// `TxError::Conflict` when its dedup key or fact key is already committed.
+/// `TxError::Conflict` when its dedup key or fact key is already committed. A public fact
+/// already stored under its id with the same fact key, revision and content hash is kept as it
+/// is; under another id, or its id with other content, it is `TxError::Conflict`.
 ///
 /// # Errors
 ///
@@ -53,11 +57,25 @@ pub fn insert_event(
                     payload,
                     hash,
                 ])?;
-            return if inserted == 0 {
-                Err(TxError::Conflict)
-            } else {
-                Ok(())
-            };
+            if inserted > 0 {
+                return Ok(());
+            }
+            // The row the engine names, written again: kept as it is.
+            let same: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM public_events
+                         WHERE id = ?1 AND fact_key = ?2 AND revision = ?3 AND content_hash = ?4)",
+                )?
+                .query_row(
+                    params![
+                        event.id.as_uuid().as_bytes(),
+                        event.fact_key.as_str(),
+                        event.revision,
+                        hash,
+                    ],
+                    |row| row.get(0),
+                )?;
+            return if same { Ok(()) } else { Err(TxError::Conflict) };
         }
         EventOrigin::Connector {
             tenant,
@@ -156,6 +174,39 @@ fn lookup_dedup(tx: &Transaction<'_>, keys: &[DedupLookup]) -> rusqlite::Result<
     Ok(hits)
 }
 
+/// The public event rows of the facts among `keys`, each once.
+fn public_events_for_facts(
+    tx: &Transaction<'_>,
+    keys: &[FactKey],
+) -> rusqlite::Result<Vec<StoredPublicEvent>> {
+    // A key twice would otherwise find its rows twice when the copies land in two chunks.
+    let mut keys: Vec<&FactKey> = keys.iter().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut rows = Vec::new();
+    for chunk in keys.chunks(CHUNK) {
+        let mut query = Query::new(
+            "SELECT id, fact_key, revision, kind, occurred_at, observed_at, payload_json,
+                 content_hash
+             FROM public_events WHERE 1",
+        );
+        query.any_of("fact_key", chunk.iter().map(|key| key.as_str().to_owned()));
+        rows.extend(query.rows(tx, |row| {
+            Ok(StoredPublicEvent {
+                id: EventId::from_uuid(col::uuid(row, 0)?),
+                fact_key: col::parsed(row, 1)?,
+                revision: col::int(row, 2)?,
+                kind: row.get(3)?,
+                occurred_at: col::millis(row, 4)?,
+                observed_at: col::millis(row, 5)?,
+                payload: col::json(row, 6)?,
+                content_hash: col::hash(row, 7)?,
+            })
+        })?);
+    }
+    Ok(rows)
+}
+
 /// The ids among `ids` of the tenant's stored events, each once.
 fn events_present(
     tx: &Transaction<'_>,
@@ -229,6 +280,19 @@ impl EventStore for SqliteStore {
         let keys = keys.to_vec();
         self.engine_reader()
             .with(move |tx| lookup_dedup(tx, &keys))
+            .await
+    }
+
+    async fn public_events_for_facts(
+        &self,
+        keys: &[FactKey],
+    ) -> StoreResult<Vec<StoredPublicEvent>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = keys.to_vec();
+        self.engine_reader()
+            .with(move |tx| public_events_for_facts(tx, &keys))
             .await
     }
 

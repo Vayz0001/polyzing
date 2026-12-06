@@ -986,8 +986,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use polyzing_core::entitlements::ConfigEntitlements;
+    use polyzing_core::event::fact::FactKey;
     use polyzing_core::ids::{Seq, SourceId};
-    use polyzing_store::events::{DedupHit, DedupLookup, EventFilter, StoredEvent, StreamTopic};
+    use polyzing_store::events::{
+        DedupHit, DedupLookup, EventFilter, StoredEvent, StoredPublicEvent, StreamTopic,
+    };
     use polyzing_store::rules::RuleStore;
     use polyzing_store::tenancy::TenantStore;
     use polyzing_store_sqlite::store::SqliteStore;
@@ -1050,6 +1053,13 @@ mod tests {
     impl EventStore for CountingEvents {
         async fn lookup_dedup(&self, keys: &[DedupLookup]) -> Result<Vec<DedupHit>, StoreError> {
             self.inner.lookup_dedup(keys).await
+        }
+
+        async fn public_events_for_facts(
+            &self,
+            keys: &[FactKey],
+        ) -> Result<Vec<StoredPublicEvent>, StoreError> {
+            self.inner.public_events_for_facts(keys).await
         }
 
         async fn events_after(

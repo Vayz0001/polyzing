@@ -11,6 +11,9 @@ use polyzing_store::tenancy::TenantStore;
 
 use crate::u06b_tenancy::SqliteBackend;
 
+#[cfg(test)]
+mod u13i_public_events;
+
 #[tokio::test]
 async fn the_events_suite_passes() {
     let report = contract::run_events(&SqliteBackend::default()).await;

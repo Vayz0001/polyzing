@@ -22,7 +22,10 @@ use crate::error::StoreResult;
 /// (`public_events`).
 ///
 /// A tenant event conflicts with a committed one of the same id, fact key, or tenant, source
-/// and client dedup key; a public fact with a committed one of the same fact key and revision.
+/// and client dedup key. A public fact keeps one row per content of a revision: it conflicts
+/// with a committed one of the same fact key, revision and content hash under another id, or of
+/// the same id with other content. The same row again changes nothing, so a batch can write the
+/// stored row it names and restore it if the pruner removed it since the engine read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
     /// The event's id.
@@ -98,6 +101,46 @@ pub struct StoredEvent {
     pub payload: Value,
     /// The hash of its content.
     pub content_hash: ContentHash,
+}
+
+/// A stored public fact's event row: one per content of a fact revision, under the id of the
+/// envelope that first carried that content. Transitions name it by that id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPublicEvent {
+    /// The row's id.
+    pub id: EventId,
+    /// The fact.
+    pub fact_key: FactKey,
+    /// Its revision.
+    pub revision: u16,
+    /// The fact's type name.
+    pub kind: String,
+    /// When it happened.
+    pub occurred_at: UtcMillis,
+    /// When PolyZing received the sighting that stored it.
+    pub observed_at: UtcMillis,
+    /// Its `polyzing.event/v1` payload.
+    pub payload: Value,
+    /// The hash of its content.
+    pub content_hash: ContentHash,
+}
+
+impl StoredPublicEvent {
+    /// The row as a batch writes it again: the same id and payload.
+    #[must_use]
+    pub fn into_event(self) -> NewEvent {
+        NewEvent {
+            id: self.id,
+            origin: EventOrigin::Public,
+            fact_key: self.fact_key,
+            revision: self.revision,
+            kind: self.kind,
+            occurred_at: self.occurred_at,
+            observed_at: self.observed_at,
+            payload: self.payload,
+            content_hash: self.content_hash,
+        }
+    }
 }
 
 /// One connector dedup key to look up: tenant, source and `dedup_key`.
@@ -253,6 +296,15 @@ pub trait EventStore: Send + Sync {
         &self,
         keys: &[DedupLookup],
     ) -> impl Future<Output = StoreResult<Vec<DedupHit>>> + Send;
+
+    /// The stored public event rows of the facts among `keys`, every revision and content, in
+    /// one query on the engine's reader (A §6.7 step 1), each row once and in no particular
+    /// order. The engine names the row a content already has instead of inserting another, and
+    /// writes it again in its batch, so a row pruned since this read is restored.
+    fn public_events_for_facts(
+        &self,
+        keys: &[FactKey],
+    ) -> impl Future<Output = StoreResult<Vec<StoredPublicEvent>>> + Send;
 
     /// The tenant's events with `seq` greater than `after` that pass `filter`, in `seq` order,
     /// at most `limit`. A cursor never skips a row however control and facts commits interleave

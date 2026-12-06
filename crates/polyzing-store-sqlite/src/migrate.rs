@@ -67,6 +67,7 @@ pub const MIGRATIONS: &[Migration] = &migrations![
     13 "0013_audit_destination_target",
     14 "0014_retention",
     15 "0015_seq_floor",
+    16 "0016_public_events_by_content",
 ];
 
 /// Why the database cannot be migrated. Every variant stops startup.

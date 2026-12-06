@@ -37,7 +37,7 @@ use polyzing_store::auth::{
 };
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{
-    DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StreamTopic,
+    DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StoredPublicEvent, StreamTopic,
 };
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DigestClose,
@@ -283,6 +283,7 @@ impl AlertStore for NullStore {
 impl EventStore for NullStore {
     closed! {
         fn lookup_dedup(&self, &[DedupLookup]) -> Vec<DedupHit>;
+        fn public_events_for_facts(&self, &[FactKey]) -> Vec<StoredPublicEvent>;
         fn events_after(&self, TenantId, Seq, &EventFilter, NonZeroU32) -> Vec<StoredEvent>;
         fn events_between(&self, TenantId, UtcMillis, UtcMillis, NonZeroU32) -> Vec<StoredEvent>;
         fn event(&self, TenantId, EventId) -> Option<StoredEvent>;
@@ -774,6 +775,7 @@ impl AlertStore for TestStore {
 impl EventStore for TestStore {
     forward! {
         fn lookup_dedup(&self, keys: &[DedupLookup]) -> Vec<DedupHit>;
+        fn public_events_for_facts(&self, keys: &[FactKey]) -> Vec<StoredPublicEvent>;
         fn events_after(
             &self,
             tenant: TenantId,

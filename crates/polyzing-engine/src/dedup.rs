@@ -1,6 +1,6 @@
 //! Batch dedup: one query for `seen_facts` and connector dedup keys, duplicates and conflicts
-//! within the batch and against committed rows (A §3.7, §6.7 step 1), and the alerts query of
-//! step 3.
+//! within the batch and against committed rows (A §3.7, §6.7 step 1), the alerts query of step 3,
+//! and the public event rows a transition may name.
 //!
 //! [`Lookups`] starts as what the store holds and then follows the batch: every item updates
 //! it, so a later item of the same batch sees an earlier one's dedup key, sighting and alerts.
@@ -18,7 +18,7 @@ use polyzing_core::ids::{EventId, RuleId, SourceId, TenantId};
 use polyzing_core::severity::Scope;
 use polyzing_store::alerts::AlertMatch;
 use polyzing_store::error::StoreResult;
-use polyzing_store::events::DedupLookup;
+use polyzing_store::events::{DedupLookup, StoredPublicEvent};
 use polyzing_store::seen::{SeenBlock, SeenState};
 use serde_json::Value;
 
@@ -69,19 +69,33 @@ pub(crate) enum Sighting {
     Stale,
 }
 
-/// The batch's view of seen facts, retained connector events and alerts.
+/// A public fact's content at one revision: what a `public_events` row is unique by.
+type PublicContent = (FactKey, u16, ContentHash);
+
+/// A public event row a transition can name.
+#[derive(Debug)]
+pub(crate) enum PublicRow {
+    /// Stored before the batch and not yet named by it: the batch writes it again, which
+    /// restores it if the pruner removed it after the batch read it.
+    Stored(Box<StoredPublicEvent>),
+    /// Written by the batch already.
+    Written(EventId),
+}
+
+/// The batch's view of seen facts, retained connector events, alerts and public event rows.
 #[derive(Debug, Default)]
 pub(crate) struct Lookups {
     seen: HashMap<FactKey, Seen>,
     dedup: HashMap<DedupLookup, (EventId, ContentHash)>,
     alerts: HashMap<FactKey, Vec<AlertMatch>>,
+    public: HashMap<PublicContent, PublicRow>,
 }
 
 impl Lookups {
-    /// Reads what the batch's items need, on the engine's reader: seen facts and dedup keys,
-    /// then the alerts of every public fact key, retraction target and open detector alert the
-    /// batch's edges may clear, and of the other-role key of every chain trade leg, whose
-    /// provisional alerts it may replace ([`other_role_key`]).
+    /// Reads what the batch's items need, on the engine's reader: seen facts, dedup keys and
+    /// stored public event rows, then the alerts of every public fact key, retraction target and
+    /// open detector alert the batch's edges may clear, and of the other-role key of every chain
+    /// trade leg, whose provisional alerts it may replace ([`other_role_key`]).
     pub(crate) async fn load<S: EngineStore>(
         store: &S,
         items: &[(usize, Item)],
@@ -143,6 +157,15 @@ impl Lookups {
                         retracted: fact.retracted,
                     };
                     (fact.fact_key, seen)
+                })
+                .collect();
+            lookups.public = store
+                .public_events_for_facts(&keys)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    let content = (row.fact_key.clone(), row.revision, row.content_hash);
+                    (content, PublicRow::Stored(Box::new(row)))
                 })
                 .collect();
         }
@@ -212,6 +235,31 @@ impl Lookups {
                 && seen.revision == envelope.revision
                 && (seen.block_hash == BlockHashState::Unhashed || seen.hash == hash)
         })
+    }
+
+    /// The public event row holding `envelope`'s revision with content `hash`, stored or
+    /// written earlier in the batch, which counts as written by the batch from now on.
+    pub(crate) fn name_public_event(
+        &mut self,
+        envelope: &Envelope,
+        hash: ContentHash,
+    ) -> Option<PublicRow> {
+        let row = self
+            .public
+            .get_mut(&(envelope.fact_key.clone(), envelope.revision, hash))?;
+        let id = match row {
+            PublicRow::Stored(stored) => stored.id,
+            PublicRow::Written(id) => *id,
+        };
+        Some(std::mem::replace(row, PublicRow::Written(id)))
+    }
+
+    /// Records that the batch writes `envelope`'s revision with content `hash` as its own row.
+    pub(crate) fn publish(&mut self, envelope: &Envelope, hash: ContentHash) {
+        self.public.insert(
+            (envelope.fact_key.clone(), envelope.revision, hash),
+            PublicRow::Written(envelope.id),
+        );
     }
 
     /// Records a sighting of a public fact in the batch.
