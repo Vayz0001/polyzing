@@ -180,7 +180,7 @@ async fn routes_outside_the_documents_are_still_404_and_405() {
 #[test]
 fn documented_operations_are_milestone_1_or_2_api_paths_with_known_units() {
     let milestone_1 = ["U11b", "U14", "U16", "U18", "U21a", "U21c", "U23"];
-    let milestone_2 = ["U17b", "U37", "U48"];
+    let milestone_2 = ["U17b", "U19b", "U37", "U48"];
     let operations = documented().unwrap();
     for operation in &operations {
         let units = match operation.milestone {

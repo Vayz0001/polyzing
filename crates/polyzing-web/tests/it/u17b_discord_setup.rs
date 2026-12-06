@@ -19,8 +19,8 @@ use polyzing_core::destination::{DestinationClass, DestinationKind};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{DestinationId, TenantId};
 use polyzing_core::seams::{
-    BotStatus, DiscordChannel, DiscordChannelId, DiscordGuild, DiscordGuildId, DiscordRole,
-    DiscordRoleId, DiscordSetup, DiscordSetupError,
+    BotStatus, ButtonAllow, DiscordChannel, DiscordChannelId, DiscordGuild, DiscordGuildId,
+    DiscordRole, DiscordRoleId, DiscordSetup, DiscordSetupError,
 };
 use polyzing_store::auth::{
     ApiKeyStore, ApiScope, ApiScopes, AuditActor, KeyGrant, NewApiKey, UserStore,
@@ -123,6 +123,32 @@ impl DiscordSetup for FakeSetup {
             name: "Traders".to_owned(),
         }];
         Box::pin(ready(self.answer(tenant, Some(guild), roles)))
+    }
+
+    fn button_allowlist(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<ButtonAllow>, DiscordSetupError>> {
+        Box::pin(ready(self.answer(tenant, Some(guild), Vec::new())))
+    }
+
+    fn allow_buttons(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        _allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<(), DiscordSetupError>> {
+        Box::pin(ready(self.answer(tenant, Some(guild), ())))
+    }
+
+    fn disallow_buttons(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        _allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<bool, DiscordSetupError>> {
+        Box::pin(ready(self.answer(tenant, Some(guild), false)))
     }
 }
 

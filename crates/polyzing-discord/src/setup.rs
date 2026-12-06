@@ -19,6 +19,9 @@
 //! cannot be read is taken not to own the guild, which can only deny it more. A bot under a timeout
 //! (`communication_disabled_until`, read against the clock) posts nowhere until it ends.
 //!
+//! A guild's button allowlist (U19b) is read and edited in the store alone, after the same
+//! admission as a listing: a guild the tenant does not own answers `NotInstalled`.
+//!
 //! A listing's answer is read up to the Discord client's body limit (64 KiB); a guild with so many
 //! channels or roles that the answer is cut answers `Unavailable`. Guilds are read 50 a page, at
 //! most 1,000 in all: a bot in more answers `Unavailable` and claims nothing, never a part of them.
@@ -30,10 +33,11 @@ use futures_util::future::BoxFuture;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::ids::TenantId;
 use polyzing_core::seams::{
-    BotStatus, DiscordChannel, DiscordChannelId, DiscordGuild, DiscordGuildId, DiscordRole,
-    DiscordRoleId, DiscordSetup, DiscordSetupError,
+    BotStatus, ButtonAllow, DiscordChannel, DiscordChannelId, DiscordGuild, DiscordGuildId,
+    DiscordRole, DiscordRoleId, DiscordSetup, DiscordSetupError,
 };
-use polyzing_store::discord::DiscordInstallationStore;
+use polyzing_store::discord::{AllowOutcome, DiscordInstallationStore};
+use polyzing_store::error::StoreError;
 use serde::Deserialize;
 use twilight_http::routing::Route;
 use twilight_model::guild::Permissions;
@@ -474,6 +478,56 @@ impl<S: DiscordInstallationStore + Send + Sync> BotSetup<S> {
     }
 }
 
+impl<S: DiscordInstallationStore + Send + Sync> BotSetup<S> {
+    async fn allowlist(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+    ) -> Result<Vec<ButtonAllow>, DiscordSetupError> {
+        self.admit(tenant, guild).await?;
+        let store = self.installs.store();
+        store
+            .button_allowlist(tenant, guild)
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn allow(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        allow: ButtonAllow,
+    ) -> Result<(), DiscordSetupError> {
+        self.admit(tenant, guild).await?;
+        let now = self.installs.now();
+        match self
+            .installs
+            .store()
+            .allow_button(tenant, guild, allow, now)
+            .await
+        {
+            Ok(AllowOutcome::Added | AllowOutcome::AlreadyAllowed) => Ok(()),
+            Ok(AllowOutcome::Full) => Err(DiscordSetupError::AllowlistFull),
+            Err(StoreError::NotFound) => Err(DiscordSetupError::NotInstalled),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    async fn disallow(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        allow: ButtonAllow,
+    ) -> Result<bool, DiscordSetupError> {
+        self.admit(tenant, guild).await?;
+        let store = self.installs.store();
+        store
+            .disallow_button(tenant, guild, allow)
+            .await
+            .map_err(unavailable)
+    }
+}
+
 impl<S: DiscordInstallationStore + Send + Sync> DiscordSetup for BotSetup<S> {
     fn status(&self) -> BotStatus {
         BotStatus::Ready {
@@ -502,6 +556,32 @@ impl<S: DiscordInstallationStore + Send + Sync> DiscordSetup for BotSetup<S> {
         guild: DiscordGuildId,
     ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>> {
         Box::pin(self.guild_roles(tenant, guild))
+    }
+
+    fn button_allowlist(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<ButtonAllow>, DiscordSetupError>> {
+        Box::pin(self.allowlist(tenant, guild))
+    }
+
+    fn allow_buttons(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<(), DiscordSetupError>> {
+        Box::pin(self.allow(tenant, guild, allow))
+    }
+
+    fn disallow_buttons(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<bool, DiscordSetupError>> {
+        Box::pin(self.disallow(tenant, guild, allow))
     }
 }
 
