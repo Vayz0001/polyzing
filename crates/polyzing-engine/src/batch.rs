@@ -74,8 +74,8 @@ use tracing::{error, warn};
 
 use crate::activate::{Activations, Installed, VersionCache, prepare};
 use crate::dedup::{
-    Lookups, Sighting, SignalKey, block_time, content_hash, dedup_lookup, other_role_key,
-    seen_state,
+    Lookups, PublicRow, Sighting, SignalKey, block_time, content_hash, dedup_lookup,
+    other_role_key, seen_state,
 };
 use crate::engine::{EngineError, EngineStore, Reply, Request, Taken};
 
@@ -1098,13 +1098,22 @@ impl<'a> Planner<'a> {
     }
 
     /// The public fact's event row for its revision and content `hash` (`content_hash` of the
-    /// envelope, the hash of its payload): the row that content already has, stored or inserted
-    /// earlier in the batch, under the id of the envelope that first carried it; otherwise a new
-    /// row under this envelope's id. Each content of a revision has its own row, so a transition
-    /// always names the payload it reflects.
+    /// envelope, the hash of its payload): the row that content already has, under the id of the
+    /// envelope that first carried it; otherwise a new row under this envelope's id. Each content
+    /// of a revision has its own row, so a transition always names the payload it reflects.
+    ///
+    /// A stored row is written again, once per batch, with its own id and payload: the pruner may
+    /// remove it between the batch's read and its commit, and the commit then restores it instead
+    /// of failing on a transition that names no row.
     fn public_event(&mut self, envelope: &Envelope, hash: ContentHash) -> Option<EventId> {
-        if let Some(event) = self.lookups.public_event(envelope, hash) {
-            return Some(event);
+        match self.lookups.name_public_event(envelope, hash) {
+            Some(PublicRow::Written(id)) => return Some(id),
+            Some(PublicRow::Stored(stored)) => {
+                let id = stored.id;
+                self.push(BatchItem::Event(stored.into_event()));
+                return Some(id);
+            }
+            None => {}
         }
         let payload = match event_v1(envelope) {
             Ok(payload) => payload,

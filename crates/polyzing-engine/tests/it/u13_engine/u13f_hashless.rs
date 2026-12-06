@@ -1,6 +1,6 @@
 //! U13f: a hashless trade leg, the Data API's provisional sighting, never revises a fact seen
 //! with a block hash (decision D6), and two sightings of one new fact and revision in one batch
-//! commit, both naming the one public event row the batch stores for that revision.
+//! commit, each naming the public event row the batch stores for its own content (U13i).
 
 use std::slice;
 

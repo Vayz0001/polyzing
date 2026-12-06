@@ -1,7 +1,8 @@
 //! U13i: `public_events` keeps one row per content of a fact revision, keyed by id (migration
-//! 0016). Two contents of one revision both insert, a content or an id already stored is a
-//! conflict, the engine reads a fact's rows back in one query, retention prunes each row nothing
-//! names, and the migration keeps every row with its id.
+//! 0016). Two contents of one revision both insert, a content under another id or an id with
+//! other content is a conflict, the same row again changes nothing or restores it once pruned,
+//! the engine reads a fact's rows back in one query, retention prunes each row nothing names,
+//! and the migration keeps every row with its id.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -57,10 +58,14 @@ fn leg(n: u32) -> FactKey {
 /// The stored row of `event`, as the engine reads it back.
 fn stored(event: &NewEvent) -> StoredPublicEvent {
     StoredPublicEvent {
+        id: event.id,
         fact_key: event.fact_key.clone(),
         revision: event.revision,
+        kind: event.kind.clone(),
+        occurred_at: event.occurred_at,
+        observed_at: event.observed_at,
+        payload: event.payload.clone(),
         content_hash: event.content_hash,
-        id: event.id,
     }
 }
 
@@ -286,9 +291,14 @@ fn migration_0016_keeps_every_row_and_id_and_lets_a_revision_hold_two_contents()
     let earlier: Vec<_> = MIGRATIONS
         .iter()
         .copied()
-        .filter(|migration| migration.name != "0016_public_events_by_content")
+        .filter(|migration| migration.version < 16)
         .collect();
-    assert_eq!(earlier.len() + 1, MIGRATIONS.len());
+    assert_eq!(earlier.len(), 15);
+    assert!(
+        MIGRATIONS
+            .iter()
+            .any(|migration| migration.name == "0016_public_events_by_content")
+    );
     migrate::migrate(&mut conn, &earlier, T0).unwrap();
     conn.execute_batch(
         "INSERT INTO tenants (id, slug, status, created_at) VALUES (zeroblob(16), 'a', 'active', 1);

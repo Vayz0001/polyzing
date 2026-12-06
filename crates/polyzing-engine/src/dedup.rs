@@ -18,7 +18,7 @@ use polyzing_core::ids::{EventId, RuleId, SourceId, TenantId};
 use polyzing_core::severity::Scope;
 use polyzing_store::alerts::AlertMatch;
 use polyzing_store::error::StoreResult;
-use polyzing_store::events::DedupLookup;
+use polyzing_store::events::{DedupLookup, StoredPublicEvent};
 use polyzing_store::seen::{SeenBlock, SeenState};
 use serde_json::Value;
 
@@ -72,13 +72,23 @@ pub(crate) enum Sighting {
 /// A public fact's content at one revision: what a `public_events` row is unique by.
 type PublicContent = (FactKey, u16, ContentHash);
 
+/// A public event row a transition can name.
+#[derive(Debug)]
+pub(crate) enum PublicRow {
+    /// Stored before the batch and not yet named by it: the batch writes it again, which
+    /// restores it if the pruner removed it after the batch read it.
+    Stored(Box<StoredPublicEvent>),
+    /// Written by the batch already.
+    Written(EventId),
+}
+
 /// The batch's view of seen facts, retained connector events, alerts and public event rows.
 #[derive(Debug, Default)]
 pub(crate) struct Lookups {
     seen: HashMap<FactKey, Seen>,
     dedup: HashMap<DedupLookup, (EventId, ContentHash)>,
     alerts: HashMap<FactKey, Vec<AlertMatch>>,
-    public: HashMap<PublicContent, EventId>,
+    public: HashMap<PublicContent, PublicRow>,
 }
 
 impl Lookups {
@@ -153,7 +163,10 @@ impl Lookups {
                 .public_events_for_facts(&keys)
                 .await?
                 .into_iter()
-                .map(|row| ((row.fact_key, row.revision, row.content_hash), row.id))
+                .map(|row| {
+                    let content = (row.fact_key.clone(), row.revision, row.content_hash);
+                    (content, PublicRow::Stored(Box::new(row)))
+                })
                 .collect();
         }
         if !dedup.is_empty() {
@@ -225,18 +238,27 @@ impl Lookups {
     }
 
     /// The public event row holding `envelope`'s revision with content `hash`, stored or
-    /// inserted earlier in the batch.
-    pub(crate) fn public_event(&self, envelope: &Envelope, hash: ContentHash) -> Option<EventId> {
-        self.public
-            .get(&(envelope.fact_key.clone(), envelope.revision, hash))
-            .copied()
+    /// written earlier in the batch, which counts as written by the batch from now on.
+    pub(crate) fn name_public_event(
+        &mut self,
+        envelope: &Envelope,
+        hash: ContentHash,
+    ) -> Option<PublicRow> {
+        let row = self
+            .public
+            .get_mut(&(envelope.fact_key.clone(), envelope.revision, hash))?;
+        let id = match row {
+            PublicRow::Stored(stored) => stored.id,
+            PublicRow::Written(id) => *id,
+        };
+        Some(std::mem::replace(row, PublicRow::Written(id)))
     }
 
-    /// Records that the batch inserts `envelope`'s revision with content `hash` as its own row.
+    /// Records that the batch writes `envelope`'s revision with content `hash` as its own row.
     pub(crate) fn publish(&mut self, envelope: &Envelope, hash: ContentHash) {
         self.public.insert(
             (envelope.fact_key.clone(), envelope.revision, hash),
-            envelope.id,
+            PublicRow::Written(envelope.id),
         );
     }
 

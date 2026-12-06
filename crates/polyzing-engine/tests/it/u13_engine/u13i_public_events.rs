@@ -6,9 +6,11 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::event::alert::{TransitionKind, alert_id};
 use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
+use polyzing_core::event::fact::ContentHash;
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::EventKind;
 use polyzing_core::ids::{
@@ -18,8 +20,12 @@ use polyzing_core::rules::ast::RuleStatus;
 use polyzing_core::seams::{FactSink, FactsItem};
 use polyzing_engine::engine::Engine;
 use polyzing_store::alerts::AlertStore;
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::error::StoreError;
+use polyzing_store::events::{EventOrigin, NewEvent};
 use polyzing_store::outbox::{ClaimToken, DeliveryContent, DeliveryQueue, LeaseOutcome};
 use polyzing_store::tenancy::{TenantSlug, TenantStore};
+use polyzing_store_sqlite::writer::WriteLane;
 use serde_json::{Value, json};
 
 use super::{Running, World, every_time, transitions, whale_rule};
@@ -28,6 +34,9 @@ use super::{Running, World, every_time, transitions, whale_rule};
 const PROVISIONAL_BLOCK: u64 = 79_000_100;
 /// How long a test holds a claimed row.
 const LEASE: Duration = Duration::from_secs(60);
+/// The engine's longest wait between retries of a failed batch: a test that advances the clock
+/// by this much wakes any of them.
+const RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Saves and activates in `tenant` a whale rule routed to an `include_event` webhook, and
 /// returns the rule and the webhook.
@@ -361,5 +370,130 @@ async fn two_tenants_firing_on_one_fact_share_its_one_row() {
             vec![(1, event_of(&chain)), (2, event_of(&moved))]
         );
     }
+    running.stop().await;
+}
+
+/// Stores `envelope`'s content as an earlier sighting's public event row: its own id, observed
+/// long ago and named by no transition, so the pruner may remove it. Returns the row's id.
+async fn store_earlier_row(world: &World, envelope: &Envelope, at: UtcMillis) -> EventId {
+    let mut earlier = envelope.clone();
+    earlier.id = EventId::new(at);
+    earlier.observed_at = at;
+    let payload = event_v1(&earlier).unwrap();
+    let event = NewEvent {
+        id: earlier.id,
+        origin: EventOrigin::Public,
+        fact_key: earlier.fact_key.clone(),
+        revision: earlier.revision,
+        kind: earlier.kind.type_name().to_owned(),
+        occurred_at: earlier.occurred_at,
+        observed_at: earlier.observed_at,
+        content_hash: ContentHash::of_json(&payload["payload"]),
+        payload,
+    };
+    world
+        .store
+        .commit_batch(Batch {
+            items: vec![BatchItem::Event(event)],
+            lane: BatchLane::Facts,
+        })
+        .await
+        .unwrap();
+    earlier.id
+}
+
+/// Makes every commit attempt of a batch at `base` plus `n` times [`RETRY_MAX`] lose `rows[n]`
+/// between the engine's read and its writes, as a prune committed in between would: its first
+/// `seen_facts` write removes that row unless a transition names it, as the pruner checks.
+async fn prune_one_row_per_attempt(world: &World, base: UtcMillis, rows: Vec<EventId>) {
+    let step = i64::try_from(RETRY_MAX.as_millis()).unwrap();
+    let base = base.as_millis();
+    let victims: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            let hex: String = id
+                .as_uuid()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("({n}, x'{hex}')")
+        })
+        .collect();
+    let sql = format!(
+        "CREATE TABLE u13i_victims (n INTEGER PRIMARY KEY, id BLOB NOT NULL);
+         INSERT INTO u13i_victims (n, id) VALUES {};
+         CREATE TRIGGER u13i_prune_between AFTER INSERT ON seen_facts BEGIN
+             DELETE FROM public_events
+             WHERE id = (SELECT id FROM u13i_victims WHERE n = (NEW.seen_at - {base}) / {step})
+                 AND NOT EXISTS (SELECT 1 FROM alert_transitions t
+                                 WHERE t.event_id = public_events.id);
+         END;",
+        victims.join(", ")
+    );
+    world
+        .store
+        .writer()
+        .run(WriteLane::Control, move |tx, _| {
+            tx.execute_batch(&sql)
+                .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap();
+}
+
+/// A batch that names stored rows the pruner removes, a different one on each attempt, still
+/// commits: the engine neither stops nor drops a fact, and every alert names the row its content
+/// already had.
+#[tokio::test]
+async fn a_row_pruned_between_the_read_and_the_commit_on_every_attempt_drops_no_fact() {
+    let world = World::new().await;
+    let running = world.start();
+    let (rule, hook) = watch(&world, &running).await;
+    let legs: Vec<Envelope> = (1..=6).map(|tx| world.leg(tx, 60_000, 0)).collect();
+    let long_ago = UtcMillis::from_millis(world.now().as_millis() - 100 * 86_400_000);
+    let mut stored = Vec::new();
+    for leg in &legs {
+        stored.push(store_earlier_row(&world, leg, long_ago).await);
+    }
+    prune_one_row_per_attempt(&world, world.now(), stored.clone()).await;
+
+    running.stop().await;
+    let (engine, handle) = Engine::new();
+    for leg in &legs {
+        handle
+            .send(FactsItem::Fact(Box::new(leg.clone())))
+            .await
+            .unwrap();
+    }
+    // Wakes each retry the engine waits for, so every attempt meets its own pruned row.
+    let clock = world.clock.clone();
+    let retries = tokio::spawn(async move {
+        for _ in 0..8 {
+            clock.wait_for_sleepers(1).await;
+            clock.advance(RETRY_MAX);
+        }
+    });
+    let mut running = world.run(engine, handle, world.store.clone());
+    tokio::select! {
+        stopped = &mut running.task => panic!("the engine stopped: {stopped:?}"),
+        () = world.flush(&running.handle) => {}
+    }
+    retries.abort();
+
+    assert_eq!(public_rows(&world).await, 6);
+    let mut named = Vec::new();
+    for (leg, row) in legs.iter().zip(&stored) {
+        assert_eq!(
+            kinds(&world, world.tenant, rule, leg).await,
+            vec![TransitionKind::Fired]
+        );
+        let mut earlier = leg.clone();
+        earlier.id = *row;
+        earlier.observed_at = long_ago;
+        named.push((1, event_of(&earlier)));
+    }
+    assert_eq!(claimed_events(&world, world.tenant, hook).await, named);
     running.stop().await;
 }

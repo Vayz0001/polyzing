@@ -25,8 +25,9 @@ const EVENT_COLUMNS: &str = "tenant_id, id, seq, source_id, dedup_key, fact_key,
     occurred_at, observed_at, payload_json, content_hash";
 
 /// Inserts one event of a batch (`BatchItem::Event`), giving a tenant event the next `seq`.
-/// `TxError::Conflict` when its dedup key or fact key is already committed, or for a public fact
-/// its id or its fact key, revision and content hash.
+/// `TxError::Conflict` when its dedup key or fact key is already committed. A public fact
+/// already stored under its id with the same fact key, revision and content hash is kept as it
+/// is; under another id, or its id with other content, it is `TxError::Conflict`.
 ///
 /// # Errors
 ///
@@ -56,11 +57,25 @@ pub fn insert_event(
                     payload,
                     hash,
                 ])?;
-            return if inserted == 0 {
-                Err(TxError::Conflict)
-            } else {
-                Ok(())
-            };
+            if inserted > 0 {
+                return Ok(());
+            }
+            // The row the engine names, written again: kept as it is.
+            let same: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM public_events
+                         WHERE id = ?1 AND fact_key = ?2 AND revision = ?3 AND content_hash = ?4)",
+                )?
+                .query_row(
+                    params![
+                        event.id.as_uuid().as_bytes(),
+                        event.fact_key.as_str(),
+                        event.revision,
+                        hash,
+                    ],
+                    |row| row.get(0),
+                )?;
+            return if same { Ok(()) } else { Err(TxError::Conflict) };
         }
         EventOrigin::Connector {
             tenant,
@@ -170,15 +185,22 @@ fn public_events_for_facts(
     keys.dedup();
     let mut rows = Vec::new();
     for chunk in keys.chunks(CHUNK) {
-        let mut query =
-            Query::new("SELECT fact_key, revision, content_hash, id FROM public_events WHERE 1");
+        let mut query = Query::new(
+            "SELECT id, fact_key, revision, kind, occurred_at, observed_at, payload_json,
+                 content_hash
+             FROM public_events WHERE 1",
+        );
         query.any_of("fact_key", chunk.iter().map(|key| key.as_str().to_owned()));
         rows.extend(query.rows(tx, |row| {
             Ok(StoredPublicEvent {
-                fact_key: col::parsed(row, 0)?,
-                revision: col::int(row, 1)?,
-                content_hash: col::hash(row, 2)?,
-                id: EventId::from_uuid(col::uuid(row, 3)?),
+                id: EventId::from_uuid(col::uuid(row, 0)?),
+                fact_key: col::parsed(row, 1)?,
+                revision: col::int(row, 2)?,
+                kind: row.get(3)?,
+                occurred_at: col::millis(row, 4)?,
+                observed_at: col::millis(row, 5)?,
+                payload: col::json(row, 6)?,
+                content_hash: col::hash(row, 7)?,
             })
         })?);
     }
