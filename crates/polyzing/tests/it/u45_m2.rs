@@ -678,8 +678,9 @@ async fn a_resolution_rule_is_ready_after_a_successful_poll_and_not_after_three_
     })
     .await;
 
-    gate.store(FAILING, Ordering::SeqCst);
+    // Counted before the switch, so a poll already in flight can only add to the three.
     let before = resolution_polls(&fakes);
+    gate.store(FAILING, Ordering::SeqCst);
     as_polls_pass(&app, &manual, "three failed polls", async |app| {
         app.health_page().await.contains(FAILED_POLLS)
     })
