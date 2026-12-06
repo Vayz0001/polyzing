@@ -98,6 +98,9 @@ struct Syncing {
     task: JoinHandle<()>,
     /// When it started.
     started: UtcMillis,
+    /// Its number in `Rounds::run`: the controller is the catalogue's only runner, so the run
+    /// it starts is the one after the latest the catalogue reported.
+    run: u64,
 }
 
 impl Syncing {
@@ -209,6 +212,7 @@ impl Controller {
         let catalogue = running.contains(&SourcePart::GammaCatalogue);
         if catalogue && self.syncing.is_none() {
             let (stop, signal) = stop_signal();
+            let run = self.deps.catalogue.rounds().borrow().run.saturating_add(1);
             let runner = self.deps.catalogue.clone();
             let task = tokio::spawn(async move { runner.run(signal).await });
             let started = self.deps.clock.now();
@@ -216,6 +220,7 @@ impl Controller {
                 stop,
                 task,
                 started,
+                run,
             });
         } else if !catalogue && let Some(syncing) = self.syncing.take() {
             syncing.halt().await;
@@ -244,7 +249,7 @@ impl Controller {
             let reading = if syncing.task.is_finished() {
                 noted(Condition::Down, "the catalogue stopped: the engine is gone")
             } else {
-                catalogue_reading(syncing.started, rounds, now)
+                catalogue_reading(syncing.started, syncing.run, rounds, now)
             };
             readings.insert(SourcePart::GammaCatalogue, reading);
         }
@@ -286,8 +291,17 @@ fn unwired(part: SourcePart) -> Reading {
 /// The running catalogue's reading at `now`, from when it `started` and how its `rounds` went:
 /// stale once [`CATALOGUE_FAILED_ROUNDS`] rounds failed in a row, or once it has gone
 /// [`CATALOGUE_SILENT_AFTER`] without a complete round; otherwise healthy after a complete round
-/// in this run, a round that found nothing new included, and starting before its first.
-fn catalogue_reading(started: UtcMillis, rounds: Rounds, now: UtcMillis) -> Reading {
+/// in this run, a round that found nothing new included, and starting before its first. `rounds`
+/// of an earlier run than `run`, which has not begun yet, say nothing about it.
+fn catalogue_reading(started: UtcMillis, run: u64, rounds: Rounds, now: UtcMillis) -> Reading {
+    let rounds = if rounds.run == run {
+        rounds
+    } else {
+        Rounds {
+            run,
+            ..Rounds::default()
+        }
+    };
     if rounds.failed_in_a_row >= CATALOGUE_FAILED_ROUNDS {
         return noted(
             Condition::Stale,
@@ -297,7 +311,7 @@ fn catalogue_reading(started: UtcMillis, rounds: Rounds, now: UtcMillis) -> Read
             ),
         );
     }
-    let complete = rounds.last_complete.filter(|at| *at >= started);
+    let complete = rounds.last_complete;
     let quiet = now.saturating_duration_since(complete.unwrap_or(started));
     if quiet < CATALOGUE_SILENT_AFTER {
         return match complete {
@@ -451,15 +465,16 @@ mod tests {
     fn the_catalogue_reads_from_the_results_of_its_rounds() {
         let started = at(0);
         let rounds = |last: Option<i64>, failed| Rounds {
+            run: 2,
             last_complete: last.map(at),
             failed_in_a_row: failed,
         };
-        let condition =
-            |last, failed, now| catalogue_reading(started, rounds(last, failed), now).condition;
+        let reading = |rounds, now| catalogue_reading(started, 2, rounds, now);
+        let condition = |last, failed, now| reading(rounds(last, failed), now).condition;
         assert_eq!(condition(None, 0, at(0)), Condition::Starting);
         assert_eq!(condition(None, 2, at(30)), Condition::Starting);
         assert_eq!(condition(None, 0, at(599)), Condition::Starting);
-        let never = catalogue_reading(started, rounds(None, 0), at(600));
+        let never = reading(rounds(None, 0), at(600));
         assert_eq!(never.condition, Condition::Stale);
         assert_eq!(
             never.note.as_deref(),
@@ -471,23 +486,30 @@ mod tests {
         // One failed round is retried at the next tick; three in a row are an outage, even
         // with a recent complete round.
         assert_eq!(condition(Some(5), 2, at(30)), Condition::Healthy);
-        let failing = catalogue_reading(started, rounds(Some(5), 3), at(40));
+        let failing = reading(rounds(Some(5), 3), at(40));
         assert_eq!(failing.condition, Condition::Stale);
         assert_eq!(
             failing.note.as_deref(),
             Some("3 catalogue rounds in a row failed")
         );
-        let hung = catalogue_reading(started, rounds(Some(5), 0), at(605));
+        let hung = reading(rounds(Some(5), 0), at(605));
         assert_eq!(hung.condition, Condition::Stale);
         assert_eq!(
             hung.note.as_deref(),
             Some("no complete catalogue round for 600 s")
         );
-        // A round of a run before this one is no evidence for it.
-        assert_eq!(
-            catalogue_reading(at(100), rounds(Some(5), 0), at(101)).condition,
-            Condition::Starting
-        );
+    }
+
+    #[test]
+    fn an_earlier_runs_rounds_say_nothing_about_a_new_run() {
+        let earlier = Rounds {
+            run: 1,
+            last_complete: Some(at(5)),
+            failed_in_a_row: 5,
+        };
+        let reading = catalogue_reading(at(100), 2, earlier, at(100));
+        assert_eq!(reading.condition, Condition::Starting);
+        assert_eq!(reading.note.as_deref(), Some("syncing"));
     }
 
     #[test]

@@ -53,6 +53,9 @@ const GAMMA_PAGE: &[u8] = include_bytes!(concat!(
     "/../polyzing-testkit/fixtures/gamma/markets_keyset_updated_p1.json"
 ));
 
+/// The health page's note for a catalogue whose rounds keep failing.
+const FAILED_ROUNDS: &str = "catalogue rounds in a row failed";
+
 /// The recorded page as the last one.
 fn keyset_page() -> Vec<u8> {
     let mut page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
@@ -275,6 +278,31 @@ impl App {
         })
         .await
         .unwrap();
+    }
+
+    /// Moves `manual` on until the health page shows `text`.
+    async fn page_shows_as_time_passes(&self, manual: &ManualClock, text: &str) {
+        wait_for(PATIENCE, "the health page", async || {
+            manual.advance(Duration::from_secs(2));
+            real_pause(Duration::from_millis(100)).await;
+            Ok(if self.health_page().await.contains(text) {
+                Ok(())
+            } else {
+                Err(format!("no {text:?} yet"))
+            })
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Searches markets as a picker does; returns the status.
+    async fn search(&self, text: &str) -> u16 {
+        let path = format!("/v1/markets?q={text}");
+        self.client
+            .send(Method::GET, &path, Auth::Session(&self.session), None)
+            .await
+            .unwrap()
+            .status
     }
 
     /// The health page.
@@ -577,6 +605,80 @@ async fn the_catalogue_is_ready_once_a_round_completes() {
     app.ready_as_time_passes(&manual, 503).await;
     held.store(false, Ordering::SeqCst);
     app.ready_as_time_passes(&manual, 200).await;
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_first_sync_is_neither_ready_nor_searchable() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    fakes.gamma.on("/markets/keyset", |_| {
+        answer(200, br#"{"markets":[],"next_cursor":null}"#.to_vec())
+    });
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    // A picker's search is the only demand; Gamma lists no market, so nothing syncs.
+    app.search("rain").await;
+    gamma_asked(&fakes).await;
+    for _ in 0..4 {
+        manual.advance(Duration::from_secs(10));
+        real_pause(Duration::from_millis(150)).await;
+    }
+    for _ in 0..3 {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(250)).await;
+        let both = (app.readiness().await, app.search("rain").await);
+        assert_eq!(both, (503, 503), "readiness and search");
+    }
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewed_demand_reads_starting_while_its_first_round_is_pending() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let failing = Arc::new(AtomicBool::new(true));
+    let answering = Arc::clone(&failing);
+    fakes.gamma.on("/markets/keyset", move |_| {
+        if answering.load(Ordering::SeqCst) {
+            answer(500, b"{}".to_vec())
+        } else {
+            Reply::Hang
+        }
+    });
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let rule = app.new_markets_rule(true).await;
+    lifecycle_sockets(&fakes, 1).await;
+    app.page_shows_as_time_passes(&manual, FAILED_ROUNDS).await;
+    // From now on Gamma never answers: a new run's first round stays pending.
+    failing.store(false, Ordering::SeqCst);
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    lifecycle_sockets(&fakes, 0).await;
+    wait_for(PATIENCE, "health to see no demand", async || {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(100)).await;
+        Ok(if app.health_page().await.contains(FAILED_ROUNDS) {
+            Err("still failing".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    app.new_markets_rule(true).await;
+    let mut syncing = false;
+    for _ in 0..8 {
+        let page = app.health_page().await;
+        assert!(!page.contains(FAILED_ROUNDS), "{page}");
+        syncing |= page.contains("syncing");
+        real_pause(Duration::from_millis(100)).await;
+        manual.advance(Duration::from_millis(500));
+        real_pause(Duration::from_millis(150)).await;
+    }
+    assert!(syncing);
     app.stop().await;
 }
 

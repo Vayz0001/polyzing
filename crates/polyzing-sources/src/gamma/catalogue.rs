@@ -158,13 +158,17 @@ struct Inner {
     rounds: watch::Sender<Rounds>,
 }
 
-/// How the catalogue's rounds went, for health ([`Catalogue::rounds`]).
+/// How the rounds of the latest run went, for health ([`Catalogue::rounds`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rounds {
-    /// When the latest round that read every ordering, and the sync it needed, ended without an
-    /// error, whether or not it found anything new.
+    /// Which run of [`Catalogue::run`] these are of, counting from 1; 0 before any run. A run
+    /// starts afresh: no complete round and no failure.
+    pub run: u64,
+    /// When the run's latest round that read every ordering ended without an error, with the
+    /// store holding a synced catalogue, whether or not it found anything new. A round after a
+    /// sync that found no market at all is not complete: search has nothing to serve yet.
     pub last_complete: Option<UtcMillis>,
-    /// The rounds that failed in a row since then, counted from the start of the current run.
+    /// The run's rounds that failed in a row since then.
     pub failed_in_a_row: u32,
 }
 
@@ -352,13 +356,22 @@ impl Inner {
     async fn work(&self) {
         let mut polls = Polls::default();
         let mut ticks = self.clock.interval(POLL_EVERY);
-        self.rounds.send_modify(|rounds| rounds.failed_in_a_row = 0);
+        self.rounds.send_modify(|rounds| {
+            *rounds = Rounds {
+                run: rounds.run.saturating_add(1),
+                ..Rounds::default()
+            };
+        });
         loop {
             match self.round(&mut polls).await {
                 Ok(()) => {
-                    self.rounds.send_replace(Rounds {
-                        last_complete: Some(self.clock.now()),
-                        failed_in_a_row: 0,
+                    let synced = self.synced.load(Ordering::Acquire);
+                    let now = self.clock.now();
+                    self.rounds.send_modify(|rounds| {
+                        if synced {
+                            rounds.last_complete = Some(now);
+                        }
+                        rounds.failed_in_a_row = 0;
                     });
                 }
                 Err(RoundError::Stopped(_)) => return,
