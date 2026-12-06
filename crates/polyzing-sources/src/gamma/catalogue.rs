@@ -18,6 +18,10 @@
 //! market before the read and the watermark the read started from, so the listener can tell a
 //! market it already reported from a new one at any downtime.
 //!
+//! [`Catalogue::rounds`] tells health how the rounds go: when the latest round that read every
+//! ordering ended without an error, a round that found nothing new included, and how many rounds
+//! have failed in a row since. It is a report only and never touches a watermark.
+//!
 //! Frozen by U2C: the name [`Catalogue`].
 
 use std::collections::btree_map::Entry;
@@ -151,6 +155,22 @@ struct Inner {
     /// Set once the store is known to hold a synced catalogue.
     synced: AtomicBool,
     searches: watch::Sender<Option<UtcMillis>>,
+    rounds: watch::Sender<Rounds>,
+}
+
+/// How the rounds of the latest run went, for health ([`Catalogue::rounds`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rounds {
+    /// Which run of [`Catalogue::run`] these are of, counting from 1; 0 before any run. A run
+    /// starts afresh: no complete round and no failure.
+    pub run: u64,
+    /// When the run's latest round that read every ordering ended without an error, with the
+    /// store holding a synced catalogue, whether or not it found anything new. A round after a
+    /// sync that found no market at all is not complete, since search has nothing to serve yet,
+    /// until an `updatedAt` poll finds the first market and sets the starting watermark.
+    pub last_complete: Option<UtcMillis>,
+    /// The run's rounds that failed in a row since then.
+    pub failed_in_a_row: u32,
 }
 
 impl fmt::Debug for Inner {
@@ -194,6 +214,7 @@ impl Catalogue {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let (searches, _) = watch::channel(None);
+        let (rounds, _) = watch::channel(Rounds::default());
         Self {
             inner: Arc::new(Inner {
                 gamma,
@@ -204,6 +225,7 @@ impl Catalogue {
                 listener: Mutex::new(None),
                 synced: AtomicBool::new(false),
                 searches,
+                rounds,
             }),
         }
     }
@@ -222,6 +244,12 @@ impl Catalogue {
     #[must_use]
     pub fn searches(&self) -> watch::Receiver<Option<UtcMillis>> {
         self.inner.searches.subscribe()
+    }
+
+    /// How the rounds go: see [`Rounds`].
+    #[must_use]
+    pub fn rounds(&self) -> watch::Receiver<Rounds> {
+        self.inner.rounds.subscribe()
     }
 
     /// Syncs the catalogue if it never was, then polls every 10 s until `stop` or until the
@@ -329,11 +357,29 @@ impl Inner {
     async fn work(&self) {
         let mut polls = Polls::default();
         let mut ticks = self.clock.interval(POLL_EVERY);
+        self.rounds.send_modify(|rounds| {
+            *rounds = Rounds {
+                run: rounds.run.saturating_add(1),
+                ..Rounds::default()
+            };
+        });
         loop {
             match self.round(&mut polls).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    let synced = self.synced.load(Ordering::Acquire);
+                    let now = self.clock.now();
+                    self.rounds.send_modify(|rounds| {
+                        if synced {
+                            rounds.last_complete = Some(now);
+                        }
+                        rounds.failed_in_a_row = 0;
+                    });
+                }
                 Err(RoundError::Stopped(_)) => return,
                 Err(error) => {
+                    self.rounds.send_modify(|rounds| {
+                        rounds.failed_in_a_row = rounds.failed_in_a_row.saturating_add(1);
+                    });
                     metrics::counter!("gamma_catalogue_round_errors_total").increment(1);
                     tracing::warn!(%error, "a catalogue round failed; trying again at the next tick");
                 }
@@ -525,6 +571,11 @@ impl Inner {
                 }))
                 .await?;
             marks.insert(order, newest);
+            // A first `updatedAt` mark set by a poll, after a sync that found no market, is
+            // the starting watermark that sync would have sent: the store is synced from here.
+            if order == GammaOrder::UpdatedAt {
+                self.synced.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }
