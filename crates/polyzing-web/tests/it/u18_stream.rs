@@ -25,7 +25,8 @@ use polyzing_store::auth::ApiScope;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane, CommitError};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{
-    DedupHit, DedupLookup, EventFilter, EventStore, KindPattern, StoredEvent, StreamTopic,
+    DedupHit, DedupLookup, EventFilter, EventStore, KindPattern, StoredEvent, StoredPublicEvent,
+    StreamTopic,
 };
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
@@ -756,6 +757,13 @@ impl EventStore for Interleaving {
         keys: &[DedupLookup],
     ) -> impl Future<Output = StoreResult<Vec<DedupHit>>> + Send {
         self.sqlite.lookup_dedup(keys)
+    }
+
+    fn public_events_for_facts(
+        &self,
+        keys: &[FactKey],
+    ) -> impl Future<Output = StoreResult<Vec<StoredPublicEvent>>> + Send {
+        self.sqlite.public_events_for_facts(keys)
     }
 
     async fn events_after(

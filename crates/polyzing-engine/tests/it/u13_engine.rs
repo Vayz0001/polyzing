@@ -48,7 +48,7 @@ use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, CommitError, Committed};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::events::{
-    DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StreamTopic,
+    DedupHit, DedupLookup, EventFilter, EventStore, StoredEvent, StoredPublicEvent, StreamTopic,
 };
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, DeliveryStatus,
@@ -79,6 +79,8 @@ mod u13f_hashless;
 mod u13g_confirm;
 #[cfg(test)]
 mod u13h_replacement;
+#[cfg(test)]
+mod u13i_public_events;
 
 /// 2025-11-30T12:00:00Z, the time of the catalog's example events.
 const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
@@ -2537,6 +2539,13 @@ impl AlertStore for Faulty {
 impl EventStore for Faulty {
     async fn lookup_dedup(&self, keys: &[DedupLookup]) -> StoreResult<Vec<DedupHit>> {
         self.inner.lookup_dedup(keys).await
+    }
+
+    async fn public_events_for_facts(
+        &self,
+        keys: &[FactKey],
+    ) -> StoreResult<Vec<StoredPublicEvent>> {
+        self.inner.public_events_for_facts(keys).await
     }
 
     async fn events_after(

@@ -485,7 +485,6 @@ impl<S: EngineStore> Core<S> {
             counters: Vec::new(),
             usage: Vec::new(),
             signals: HashMap::new(),
-            published: HashMap::new(),
             trips: Vec::new(),
             delivered,
             lane_writes,
@@ -643,9 +642,6 @@ pub(crate) struct Planner<'a> {
     counters: Vec<((TenantId, RuleId), [u32; 3])>,
     usage: Vec<((TenantId, UsageMetric), u32)>,
     pub(crate) signals: HashMap<SignalKey, Option<OpenSignal>>,
-    /// The event row the batch inserts for a public fact, by key and revision: the id of the
-    /// envelope that first carried that revision in the batch.
-    published: HashMap<(FactKey, u16), EventId>,
     pub(crate) trips: Vec<(TenantId, FloodTripped)>,
     delivered: HashMap<TenantId, u32>,
     /// The finality steps and source cursors the batch commits after everything else.
@@ -674,7 +670,7 @@ enum Count {
 pub(crate) enum Row {
     /// A tenant event already in the batch, or none.
     Stored(Option<EventId>),
-    /// A public fact, inserted once per revision when an alert first needs it.
+    /// A public fact, inserted once per content of a revision when an alert first needs it.
     Public,
 }
 
@@ -1034,7 +1030,7 @@ impl<'a> Planner<'a> {
                     self.stage(tenant, rule, delta);
                     self.count(tenant, rule.id, Count::Fire);
                     self.add_usage(tenant, UsageMetric::AlertsCreated);
-                    let event = self.event_row(envelope, row);
+                    let event = self.event_row(envelope, hash, row);
                     self.fire(NewFiring {
                         tenant,
                         rule,
@@ -1088,30 +1084,27 @@ impl<'a> Planner<'a> {
         self.overlay.stage(delta);
     }
 
-    /// The event row an alert on `envelope` reflects.
-    pub(crate) fn event_row(&mut self, envelope: &Envelope, row: Row) -> Option<EventId> {
+    /// The event row an alert on `envelope`, with content `hash`, reflects.
+    pub(crate) fn event_row(
+        &mut self,
+        envelope: &Envelope,
+        hash: ContentHash,
+        row: Row,
+    ) -> Option<EventId> {
         match row {
             Row::Stored(event) => event,
-            Row::Public => self.public_event(envelope),
+            Row::Public => self.public_event(envelope, hash),
         }
     }
 
-    /// Inserts the public fact's event row once per revision. A revision an alert already
-    /// reflects has its row from an earlier batch, under the id of the envelope that first
-    /// carried it, which the batch does not know: the new alert then names no event. A later
-    /// envelope of a revision the batch inserted names that row, not its own id, which has none.
-    fn public_event(&mut self, envelope: &Envelope) -> Option<EventId> {
-        let key = (envelope.fact_key.clone(), envelope.revision);
-        if let Some(event) = self.published.get(&key) {
-            return Some(*event);
-        }
-        let stored = self
-            .lookups
-            .alerts(&envelope.fact_key)
-            .iter()
-            .any(|alert| alert.fact_revision == envelope.revision);
-        if stored {
-            return None;
+    /// The public fact's event row for its revision and content `hash` (`content_hash` of the
+    /// envelope, the hash of its payload): the row that content already has, stored or inserted
+    /// earlier in the batch, under the id of the envelope that first carried it; otherwise a new
+    /// row under this envelope's id. Each content of a revision has its own row, so a transition
+    /// always names the payload it reflects.
+    fn public_event(&mut self, envelope: &Envelope, hash: ContentHash) -> Option<EventId> {
+        if let Some(event) = self.lookups.public_event(envelope, hash) {
+            return Some(event);
         }
         let payload = match event_v1(envelope) {
             Ok(payload) => payload,
@@ -1120,7 +1113,6 @@ impl<'a> Planner<'a> {
                 return None;
             }
         };
-        let hash = ContentHash::of_json(payload.get("payload").unwrap_or(&Value::Null));
         self.push(BatchItem::Event(NewEvent {
             id: envelope.id,
             origin: EventOrigin::Public,
@@ -1132,7 +1124,7 @@ impl<'a> Planner<'a> {
             payload,
             content_hash: hash,
         }));
-        self.published.insert(key, envelope.id);
+        self.lookups.publish(envelope, hash);
         Some(envelope.id)
     }
 

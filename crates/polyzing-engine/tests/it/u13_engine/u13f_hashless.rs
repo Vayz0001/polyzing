@@ -159,8 +159,8 @@ async fn a_provisional_leg_then_its_chain_leg_in_one_batch_commit_and_end_on_the
         vec![TransitionKind::Fired, TransitionKind::Updated]
     );
     assert_eq!(detail.deliveries.len(), 2);
-    // One row for revision 0, under the first envelope's id; both transitions name it.
-    assert_eq!(world.count("SELECT count(*) FROM public_events").await, 1);
+    // One row per content of revision 0; each transition names its own.
+    assert_eq!(world.count("SELECT count(*) FROM public_events").await, 2);
     assert_eq!(transitions_naming_a_public_row(&world).await, 2);
     running.stop().await;
 }
@@ -183,7 +183,7 @@ async fn a_chain_leg_then_its_reincluded_leg_in_one_batch_commit_and_end_on_the_
         transitions(&detail),
         vec![TransitionKind::Fired, TransitionKind::Updated]
     );
-    assert_eq!(world.count("SELECT count(*) FROM public_events").await, 1);
+    assert_eq!(world.count("SELECT count(*) FROM public_events").await, 2);
     assert_eq!(transitions_naming_a_public_row(&world).await, 2);
     running.stop().await;
 }

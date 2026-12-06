@@ -116,7 +116,7 @@ impl Planner<'_> {
             None => (alert.severity, alert.rule_version, false),
         };
         facts.insert("matches".to_owned(), matches.into());
-        let event = self.event_row(envelope, Row::Public);
+        let event = self.event_row(envelope, hash, Row::Public);
         self.correct(
             alert,
             envelope.source.kind(),

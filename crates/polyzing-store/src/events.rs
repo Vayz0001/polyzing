@@ -22,7 +22,8 @@ use crate::error::StoreResult;
 /// (`public_events`).
 ///
 /// A tenant event conflicts with a committed one of the same id, fact key, or tenant, source
-/// and client dedup key; a public fact with a committed one of the same fact key and revision.
+/// and client dedup key; a public fact with a committed one of the same id, or of the same fact
+/// key, revision and content hash. A public fact keeps one row per content of a revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
     /// The event's id.
@@ -98,6 +99,20 @@ pub struct StoredEvent {
     pub payload: Value,
     /// The hash of its content.
     pub content_hash: ContentHash,
+}
+
+/// A stored public fact's event row: one per content of a fact revision, under the id of the
+/// envelope that first carried that content. Transitions name it by that id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPublicEvent {
+    /// The fact.
+    pub fact_key: FactKey,
+    /// Its revision.
+    pub revision: u16,
+    /// The hash of the content the row holds.
+    pub content_hash: ContentHash,
+    /// The row's id.
+    pub id: EventId,
 }
 
 /// One connector dedup key to look up: tenant, source and `dedup_key`.
@@ -253,6 +268,14 @@ pub trait EventStore: Send + Sync {
         &self,
         keys: &[DedupLookup],
     ) -> impl Future<Output = StoreResult<Vec<DedupHit>>> + Send;
+
+    /// The stored public event rows of the facts among `keys`, every revision and content, in
+    /// one query on the engine's reader (A §6.7 step 1), each row once and in no particular
+    /// order. The engine names the row a content already has instead of inserting another.
+    fn public_events_for_facts(
+        &self,
+        keys: &[FactKey],
+    ) -> impl Future<Output = StoreResult<Vec<StoredPublicEvent>>> + Send;
 
     /// The tenant's events with `seq` greater than `after` that pass `filter`, in `seq` order,
     /// at most `limit`. A cursor never skips a row however control and facts commits interleave
