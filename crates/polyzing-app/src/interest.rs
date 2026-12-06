@@ -780,12 +780,14 @@ mod tests {
         const UNREACHABLE: &str = "http://127.0.0.1:9";
         const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
 
-        /// How long, in real time, a check that changes nothing is given before the test goes on.
-        const QUIET: Duration = Duration::from_millis(100);
+        /// The longest, in real time, the controller may take to make a check.
+        const PATIENCE: Duration = Duration::from_secs(30);
 
         type Readings = watch::Receiver<BTreeMap<SourcePart, Reading>>;
 
-        /// A running controller reading a hand-fed `Polls` watch, and the demand it follows.
+        /// A running controller reading a hand-fed `Polls` watch, and the demand it follows. The
+        /// controller is the clock's only sleeper: it waits for its next check once it has
+        /// reported the last, so each step's reading is the controller's at the new time.
         struct Harness {
             clock: ManualClock,
             readings: Readings,
@@ -867,7 +869,7 @@ mod tests {
                 let (demand, interest_rx) = watch::channel(wanted);
                 let (stop, signal) = stop_signal();
                 let task = tokio::spawn(controller.run(interest_rx, signal));
-                Self {
+                let harness = Self {
                     clock,
                     readings,
                     polls,
@@ -876,97 +878,53 @@ mod tests {
                     task,
                     _engine: (engine, handle),
                     _dir: dir,
-                }
+                };
+                harness.settled().await;
+                harness
             }
 
-            /// Waits, in real time and without moving the clock, for a report `what` accepts.
-            async fn report(&mut self, what: impl Fn(Option<&Reading>) -> bool) -> Option<Reading> {
-                tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.readings
-                        .wait_for(|readings| what(readings.get(&SourcePart::Resolutions))),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-                .get(&SourcePart::Resolutions)
-                .cloned()
+            /// Waits until the controller waits for its next check, every check before reported.
+            async fn settled(&self) {
+                tokio::time::timeout(PATIENCE, self.clock.wait_for_sleepers(1))
+                    .await
+                    .unwrap();
             }
 
-            /// Sets the demand and returns the first resolutions reading that follows it, or
-            /// `None` once it is gone.
-            async fn demand(&mut self, on: bool) -> Option<Reading> {
-                self.demand.send_replace(demand(on));
-                self.report(|reading| reading.is_some() == on).await
-            }
-
-            /// Steps the clock a check at a time, at most `checks` times, until the resolutions
-            /// reading is not `condition`, and returns it; `None` when it never changed.
-            async fn change_from(&mut self, condition: Condition, checks: u32) -> Option<Reading> {
-                for _ in 0..checks {
-                    self.clock.advance(CHECK_EVERY);
-                    let changed = tokio::time::timeout(
-                        QUIET,
-                        self.readings.wait_for(|readings| {
-                            readings
-                                .get(&SourcePart::Resolutions)
-                                .is_some_and(|reading| reading.condition != condition)
-                        }),
-                    )
-                    .await;
-                    if let Ok(Ok(readings)) = changed {
-                        return readings.get(&SourcePart::Resolutions).cloned();
-                    }
-                }
-                None
-            }
-
-            /// Steps the clock until the resolutions reading is `condition`, at most `checks`
-            /// checks, and returns it.
-            async fn until(&mut self, condition: Condition, checks: u32) -> Reading {
-                for _ in 0..checks {
-                    let reached = tokio::time::timeout(
-                        QUIET,
-                        self.readings.wait_for(|readings| {
-                            readings
-                                .get(&SourcePart::Resolutions)
-                                .is_some_and(|reading| reading.condition == condition)
-                        }),
-                    )
-                    .await;
-                    if let Ok(Ok(readings)) = reached {
-                        return readings[&SourcePart::Resolutions].clone();
-                    }
-                    self.clock.advance(CHECK_EVERY);
-                }
-                let last = self
-                    .readings
+            /// The resolutions reading last reported.
+            fn reading(&self) -> Option<Reading> {
+                self.readings
                     .borrow()
                     .get(&SourcePart::Resolutions)
-                    .cloned();
-                assert_eq!(
-                    last.as_ref().map(|reading| reading.condition),
-                    Some(condition),
-                    "{last:?}"
-                );
-                last.unwrap()
+                    .cloned()
             }
 
-            /// Whether the resolutions reading stays what it is for a while of real time.
-            async fn quiet(&mut self) -> bool {
-                let shown = self
-                    .readings
-                    .borrow_and_update()
-                    .get(&SourcePart::Resolutions)
-                    .cloned();
+            /// The condition of the resolutions reading last reported.
+            fn condition(&self) -> Option<Condition> {
+                self.reading().map(|reading| reading.condition)
+            }
+
+            /// Moves the clock by `by`, waits for the controller's check at the new time, and
+            /// returns its resolutions reading.
+            async fn step(&self, by: Duration) -> Option<Reading> {
+                self.clock.advance(by);
+                self.settled().await;
+                self.reading()
+            }
+
+            /// Sets the demand, waits for the controller's check of it, and returns its
+            /// resolutions reading: `None` once it is not demanded.
+            async fn demand(&mut self, on: bool) -> Option<Reading> {
+                self.demand.send_replace(demand(on));
                 tokio::time::timeout(
-                    QUIET,
-                    self.readings.wait_for(|readings| {
-                        readings.get(&SourcePart::Resolutions) != shown.as_ref()
-                    }),
+                    PATIENCE,
+                    self.readings
+                        .wait_for(|readings| readings.contains_key(&SourcePart::Resolutions) == on),
                 )
                 .await
-                .is_err()
+                .unwrap()
+                .unwrap();
+                self.settled().await;
+                self.reading()
             }
 
             async fn stop(self) {
@@ -980,41 +938,42 @@ mod tests {
 
         #[tokio::test]
         async fn a_demanded_resolutions_poller_is_healthy_after_a_poll_and_stale_on_failures() {
-            let mut h = Harness::start(true).await;
-            let waiting = h.until(Condition::Starting, 1).await;
+            let h = Harness::start(true).await;
+            let waiting = h.reading().unwrap();
+            assert_eq!(waiting.condition, Condition::Starting);
             assert_eq!(waiting.note.as_deref(), Some("waiting for the first poll"));
-            h.clock.advance(CHECK_EVERY);
+            h.step(CHECK_EVERY).await;
             h.polls.send_replace(polls(1, 1, Some(h.clock.now()), 0));
-            h.until(Condition::Healthy, 5).await;
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Healthy));
             h.polls.send_modify(|polls| {
                 polls.ended += u64::from(RESOLUTIONS_FAILED_POLLS);
                 polls.failed_in_a_row = RESOLUTIONS_FAILED_POLLS;
             });
-            let failing = h.until(Condition::Stale, 5).await;
+            let failing = h.step(CHECK_EVERY).await.unwrap();
+            assert_eq!(failing.condition, Condition::Stale);
             assert_eq!(
                 failing.note.as_deref(),
                 Some("3 resolutions polls in a row failed")
             );
             // A restarted poller's run starts afresh: the earlier run's failures are not its own.
             h.polls.send_replace(polls(2, 0, None, 0));
-            h.until(Condition::Starting, 5).await;
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Starting));
             h.stop().await;
         }
 
         #[tokio::test]
         async fn a_restart_that_succeeds_between_two_checks_reads_healthy() {
-            let mut h = Harness::start(true).await;
-            h.until(Condition::Starting, 1).await;
-            h.clock.advance(CHECK_EVERY);
+            let h = Harness::start(true).await;
+            h.step(CHECK_EVERY).await;
             h.polls.send_replace(polls(1, 3, None, 3));
-            h.until(Condition::Stale, 5).await;
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Stale));
             // Run 2 starts and its first poll succeeds before the controller looks again.
             h.polls.send_replace(polls(2, 1, Some(h.clock.now()), 0));
-            let next = h.change_from(Condition::Stale, 5).await;
-            assert_eq!(
-                next.map(|reading| reading.condition),
-                Some(Condition::Healthy)
-            );
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Healthy));
             h.stop().await;
         }
 
@@ -1022,7 +981,7 @@ mod tests {
         async fn a_success_in_the_millisecond_demand_began_counts_and_an_older_one_does_not() {
             let mut h = Harness::start(false).await;
             h.polls.send_replace(polls(1, 1, Some(START), 0));
-            h.clock.advance(CHECK_EVERY);
+            assert_eq!(h.step(CHECK_EVERY).await, None);
             let began = h.clock.now();
             let entered = h.demand(true).await;
             assert_eq!(
@@ -1031,16 +990,17 @@ mod tests {
             );
             // The next poll ends in the very millisecond the demand began.
             h.polls.send_replace(polls(1, 2, Some(began), 0));
-            h.until(Condition::Healthy, 3).await;
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Healthy));
             h.stop().await;
         }
 
         #[tokio::test]
         async fn failures_from_before_the_demand_do_not_follow_it_back() {
             let mut h = Harness::start(true).await;
-            h.until(Condition::Starting, 1).await;
             h.polls.send_replace(polls(1, 3, None, 3));
-            h.until(Condition::Stale, 5).await;
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Stale));
             assert_eq!(h.demand(false).await, None);
             let back = h.demand(true).await;
             assert_eq!(
@@ -1049,9 +1009,11 @@ mod tests {
             );
             // Two new failures are retried; the third is an outage.
             h.polls.send_replace(polls(1, 5, None, 5));
-            assert_eq!(h.change_from(Condition::Starting, 3).await, None);
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Starting));
             h.polls.send_replace(polls(1, 6, None, 6));
-            let failing = h.until(Condition::Stale, 3).await;
+            let failing = h.step(CHECK_EVERY).await.unwrap();
+            assert_eq!(failing.condition, Condition::Stale);
             assert_eq!(
                 failing.note.as_deref(),
                 Some("3 resolutions polls in a row failed")
@@ -1062,22 +1024,17 @@ mod tests {
         #[tokio::test]
         async fn renewed_demand_without_a_poll_goes_stale_only_after_the_silence() {
             let mut h = Harness::start(true).await;
-            h.until(Condition::Starting, 1).await;
             h.polls.send_replace(polls(1, 3, None, 3));
-            h.until(Condition::Stale, 5).await;
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Stale));
             assert_eq!(h.demand(false).await, None);
-            h.clock.advance(CHECK_EVERY);
-            let began = h.clock.now();
+            h.step(CHECK_EVERY).await;
             h.demand(true).await;
-            h.clock
-                .advance(RESOLUTIONS_SILENT_AFTER.saturating_sub(CHECK_EVERY));
-            assert!(h.quiet().await, "{:?}", *h.readings.borrow());
-            let silent = h.change_from(Condition::Starting, 3).await.unwrap();
+            h.step(RESOLUTIONS_SILENT_AFTER.saturating_sub(CHECK_EVERY))
+                .await;
+            assert_eq!(h.condition(), Some(Condition::Starting));
+            let silent = h.step(CHECK_EVERY).await.unwrap();
             assert_eq!(silent.condition, Condition::Stale);
-            assert_eq!(
-                h.clock.now().saturating_duration_since(began),
-                RESOLUTIONS_SILENT_AFTER
-            );
             assert_eq!(
                 silent.note.as_deref(),
                 Some("no successful resolutions poll in the 300 s since it was needed")
@@ -1088,10 +1045,10 @@ mod tests {
         #[tokio::test]
         async fn a_success_while_not_demanded_says_nothing_about_renewed_demand() {
             let mut h = Harness::start(true).await;
-            h.until(Condition::Starting, 1).await;
+            assert_eq!(h.condition(), Some(Condition::Starting));
             assert_eq!(h.demand(false).await, None);
             h.polls.send_replace(polls(1, 1, Some(h.clock.now()), 0));
-            h.clock.advance(CHECK_EVERY);
+            h.step(CHECK_EVERY).await;
             let back = h.demand(true).await;
             assert_eq!(
                 back.map(|reading| reading.condition),
@@ -1102,22 +1059,23 @@ mod tests {
 
         #[tokio::test]
         async fn a_restart_long_after_the_demand_began_reads_starting_not_stale() {
-            let mut h = Harness::start(true).await;
-            h.until(Condition::Starting, 1).await;
-            h.clock.advance(CHECK_EVERY);
+            let h = Harness::start(true).await;
+            h.step(CHECK_EVERY).await;
             h.polls.send_replace(polls(1, 1, Some(h.clock.now()), 0));
-            h.until(Condition::Healthy, 5).await;
-            h.clock.advance(RESOLUTIONS_SILENT_AFTER);
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Healthy));
+            // 299 s after that success: healthy still, the demand itself 300 s old.
+            h.step(RESOLUTIONS_SILENT_AFTER.saturating_sub(CHECK_EVERY * 2))
+                .await;
+            assert_eq!(h.condition(), Some(Condition::Healthy));
             h.polls.send_replace(polls(1, 2, Some(h.clock.now()), 0));
-            h.clock.advance(CHECK_EVERY);
-            h.until(Condition::Healthy, 1).await;
-            // The poller restarts, its first poll not ended yet.
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Healthy));
+            // The poller restarts more than the silence after the demand began, its first poll
+            // not ended yet.
             h.polls.send_replace(polls(2, 0, None, 0));
-            let next = h.change_from(Condition::Healthy, 5).await;
-            assert_eq!(
-                next.map(|reading| reading.condition),
-                Some(Condition::Starting)
-            );
+            h.step(CHECK_EVERY).await;
+            assert_eq!(h.condition(), Some(Condition::Starting));
             h.stop().await;
         }
     }
