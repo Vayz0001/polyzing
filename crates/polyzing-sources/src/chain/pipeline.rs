@@ -3113,16 +3113,36 @@ where
         provider: &ProviderName,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
     ) -> Result<(), ChainError> {
-        for log in late.iter().filter(|log| !log.removed) {
-            self.settle_lapsed(log.block, &log.key);
+        late.retain(|log| !log.removed);
+        late.sort_by_key(|log| (log.block, log.key.log_index));
+        late.dedup_by_key(|log| log.key);
+        let confirms =
+            |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
+        let going: Vec<&DecodedLog> = late
+            .iter()
+            .filter(|log| !self.late_handed.contains_key(&log.key) || confirms(log))
+            .collect();
+        let withheld = self.behind_lapses(&going, confirms);
+        let settled: Vec<(BlockNumber, LogKey)> = late
+            .iter()
+            .filter(|log| !withheld.contains(&log.key))
+            .map(|log| (log.block, log.key))
+            .collect();
+        let owed: Vec<DecodedLog> = late
+            .iter()
+            .filter(|log| withheld.contains(&log.key))
+            .cloned()
+            .collect();
+        for (block, key) in &settled {
+            self.settle_lapsed(*block, key);
         }
+        self.owe_withheld(provider, owed);
         let confirms =
             |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
         late.retain(|log| {
-            !log.removed && (!self.late_handed.contains_key(&log.key) || confirms(log))
+            !withheld.contains(&log.key)
+                && (!self.late_handed.contains_key(&log.key) || confirms(log))
         });
-        late.sort_by_key(|log| (log.block, log.key.log_index));
-        late.dedup_by_key(|log| log.key);
         if late.is_empty() {
             return Ok(());
         }
@@ -3158,6 +3178,73 @@ where
         let blocks = bounds(late.iter().map(|log| log.block));
         self.emit(Made::Swept, updates, out.facts, times, blocks)
             .await
+    }
+
+    /// The keys of the late logs in `going`, in block and log index order, that must wait behind
+    /// an earlier lapsed log of one of their (wallet, token) pairs still owed, or behind one
+    /// withheld before them: handed on now, they would reach the ledger first. A leg `confirms`
+    /// picks never reaches the ledger here, so it waits for nothing; an owed log no running
+    /// filter covers holds nothing back, as the ledger never gets it.
+    fn behind_lapses(
+        &self,
+        going: &[&DecodedLog],
+        confirms: impl Fn(&DecodedLog) -> bool,
+    ) -> HashSet<LogKey> {
+        let coming: HashSet<LogKey> = going.iter().map(|log| log.key).collect();
+        let owed: Vec<_> = self
+            .pending
+            .lapsed()
+            .filter(|owed| !coming.contains(&owed.log.key) && self.coverage.covers(&owed.log))
+            .map(|owed| {
+                (
+                    (owed.log.block, owed.log.key.log_index),
+                    self.sequencer.pairs(&owed.log.event),
+                )
+            })
+            .collect();
+        let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
+        let mut withheld = HashSet::new();
+        for log in going.iter().filter(|log| !confirms(log)) {
+            let at = (log.block, log.key.log_index);
+            let pairs = self.sequencer.pairs(&log.event);
+            let behind = pairs.iter().any(|pair| blocked.contains(pair))
+                || owed.iter().any(|(owed_at, owed_pairs)| {
+                    *owed_at < at && owed_pairs.iter().any(|pair| pairs.contains(pair))
+                });
+            if behind {
+                blocked.extend(pairs);
+                withheld.insert(log.key);
+            }
+        }
+        withheld
+    }
+
+    /// Owes the ledger each late log `behind_lapses` withheld that is not owed yet, so a later
+    /// sweep or ask by hash brings it again, and holds the later logs of its pairs back behind
+    /// it in the sequencer.
+    fn owe_withheld(&mut self, provider: &ProviderName, withheld: Vec<DecodedLog>) {
+        let owed: HashSet<LogKey> = self.pending.lapsed().map(|owed| owed.log.key).collect();
+        let fresh: Vec<SequencedLog> = withheld
+            .into_iter()
+            .filter(|log| !owed.contains(&log.key))
+            .map(|log| {
+                self.sequencer.hold_back(&log);
+                let stream = match log.event {
+                    ChainEvent::Fill(_) => Stream::WalletFills,
+                    ChainEvent::Transfer(_)
+                    | ChainEvent::Resolution(_)
+                    | ChainEvent::Settlement(_) => Stream::WalletTransfers,
+                };
+                SequencedLog {
+                    provider: provider.clone(),
+                    subscription: fetch_subscription(stream),
+                    log,
+                    delayed: true,
+                    observed: 0,
+                }
+            })
+            .collect();
+        self.pending.owe(fresh);
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, lapsed held logs
@@ -3399,6 +3486,12 @@ where
             })
             .collect();
         let found = Evidence::of(refetched.iter().map(|(_, _, log)| log));
+        // Only a live copy recovers a lapsed log: one marked removed is never handed on.
+        let recovered: HashSet<LogKey> = refetched
+            .iter()
+            .filter(|(_, _, log)| !log.removed)
+            .map(|(_, _, log)| log.key)
+            .collect();
         let mut missing = 0_u64;
         let mut lapsed_missing = 0_u64;
         let mut retracted = Vec::new();
@@ -3442,7 +3535,7 @@ where
                 Lacking::Lapsed(log) => {
                     if reorged {
                         self.settle_lapsed(log.log.block, &log.log.key);
-                    } else if !found.keys.contains(&log.log.key) {
+                    } else if !recovered.contains(&log.log.key) {
                         missing = missing.saturating_add(1);
                         if self.settle_lapsed(log.log.block, &log.log.key) {
                             lapsed_missing = lapsed_missing.saturating_add(1);

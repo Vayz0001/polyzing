@@ -807,8 +807,9 @@ pub struct Checked {
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
 /// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
 /// `Round::unconfirmed`). A lapsed held log it still lacks stalls its wallets instead, so an
-/// answer that brings other logs of the block but not every lapsed key asked for is no proof:
-/// the next provider is asked too, until every one came or none is left.
+/// answer that brings other logs of the block, or a lapsed key only marked removed, but not a
+/// live copy of every lapsed key asked for is no proof: the next provider is asked too, until
+/// every one came or none is left.
 ///
 /// # Errors
 ///
@@ -867,7 +868,12 @@ pub async fn check(
                 // too: no evidence either way, so the next provider is asked.
                 Ok(logs) if logs.is_empty() => {}
                 Ok(logs) => {
-                    for raw in &logs {
+                    // A log marked removed under a canonical hash recovers nothing: only a live
+                    // copy of the block asked for may be handed on.
+                    for raw in logs
+                        .iter()
+                        .filter(|raw| !raw.removed && raw.block_hash == *hash)
+                    {
                         outstanding.remove(&LogKey::of(raw));
                     }
                     refetched.extend(

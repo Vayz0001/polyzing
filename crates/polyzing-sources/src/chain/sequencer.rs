@@ -599,6 +599,14 @@ impl Sequencer {
         self.release_ready();
     }
 
+    /// Holds the later logs of `log`'s wallets and tokens back behind it, as behind a lapsed
+    /// log, until [`Sequencer::settle_lapsed`] settles it or finality passes its block: the chain
+    /// task withheld it, come late, behind an earlier lapsed log of one of its pairs.
+    pub fn hold_back(&mut self, log: &DecodedLog) {
+        let pairs = self.pairs(&log.event);
+        self.lapsed_pairs.insert(log.key, (log.block, pairs));
+    }
+
     /// The lapsed log `key` came late, or is owed no more: the later logs of its wallets and
     /// tokens it held back go out in order. Returns whether it held any back.
     pub fn settle_lapsed(&mut self, key: &LogKey) -> bool {
@@ -1164,7 +1172,8 @@ impl Sequencer {
 
     /// The (wallet, token) pairs a log moves, which S2/S3 release keeps in block order; the
     /// shared addresses are left out.
-    fn pairs(&self, event: &ChainEvent) -> Vec<(Wallet, TokenId)> {
+    #[must_use]
+    pub fn pairs(&self, event: &ChainEvent) -> Vec<(Wallet, TokenId)> {
         let own = |(wallet, _): &(Wallet, TokenId)| !self.shared.contains(wallet);
         match event {
             ChainEvent::Fill(fill) => [(fill.maker, fill.token)].into_iter().filter(own).collect(),

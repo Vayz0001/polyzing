@@ -1358,6 +1358,30 @@ fn the_held_logs_the_late_floor_discards_are_taken_whole_once() {
     assert_eq!(sequencer.lowest_held_block(), None);
 }
 
+/// A late log the chain task withheld holds the later logs of its pairs back as a lapsed one
+/// does, until it settles or finality passes its block; another pair's logs go on.
+#[test]
+fn a_withheld_late_log_holds_its_pairs_back_until_it_settles_or_finality_passes_it() {
+    for settles in [true, false] {
+        let (_clock, mut sequencer) = sequencer();
+        let withheld = transfer(at(N, 1, 2), wallet(9), wallet(1), token(1));
+        sequencer.hold_back(&withheld);
+        let later = transfer(at(N + 1, 2, 1), wallet(1), wallet(8), token(1));
+        let other = transfer(at(N + 1, 3, 2), wallet(1), wallet(8), token(2));
+        sequencer.on_log(&alpha(), S3, later);
+        sequencer.on_log(&alpha(), S3, other);
+        sequencer.on_head(&alpha(), BlockNumber::new(N + 2));
+        assert_eq!(released_keys(&sequencer.drain()), [(N + 1, 2)]);
+        if settles {
+            assert!(sequencer.settle_lapsed(&withheld.key));
+            assert!(!sequencer.settle_lapsed(&withheld.key));
+        } else {
+            sequencer.prune_through(BlockNumber::new(N));
+        }
+        assert_eq!(released_keys(&sequencer.drain()), [(N + 1, 1)]);
+    }
+}
+
 /// The fork a leg follows is the one observed last, also when its fill has the lower log index
 /// and so is released first, and whatever the order of one batch.
 #[test]

@@ -298,6 +298,9 @@ pub(crate) struct Model {
     /// Logs, by block and index in it, the next `eth_getLogs` by block hash whose filter matches
     /// them leaves out, on whichever provider asks; each is left out once, then taken off.
     pub(crate) hash_omit_once: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, the hot provider returns marked removed from every
+    /// `eth_getLogs` by block hash whose filter matches them.
+    pub(crate) hot_hash_removed: HashSet<(u64, usize)>,
     /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
     /// backfill.
     pub(crate) fail_sweeps: bool,
@@ -598,7 +601,10 @@ impl Model {
                     omitted_once.push((n, index));
                     continue;
                 }
-                found.push(self.log_json(n, index, spec, false, &hash));
+                let removed = hot
+                    && filter.get("blockHash").is_some()
+                    && self.hot_hash_removed.contains(&(n, index));
+                found.push(self.log_json(n, index, spec, removed, &hash));
             }
         }
         for once in omitted_once {
@@ -1941,6 +1947,27 @@ impl Rig {
             self.sent += notify_log(&[&self.hot], &spec, &note).await;
         }
         self.settle().await;
+    }
+
+    /// As [`Rig::removed_at`], sent to whichever fake carries each log, and waiting only until
+    /// the chain task read the removals, not for its jobs, which may be held up on purpose.
+    pub(crate) async fn removed_quietly(&mut self, n: u64, hash: &str, logs: &[(usize, Spec)]) {
+        let notes: Vec<(Spec, Value)> = {
+            let model = self.model();
+            logs.iter()
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, *index, spec, true, hash)))
+                .collect()
+        };
+        for (spec, note) in notes {
+            self.sent += notify_log(&[&self.hot, &self.standby], &spec, &note).await;
+        }
+        let sent = self.sent;
+        let read = self.until_stats(|stats| stats.logs_read >= sent).await;
+        assert!(
+            matches!(read, Waited::Done),
+            "the chain task never read the removals: {:?}",
+            self.stats()
+        );
     }
 
     /// Blocks pass, two seconds each, until `check` holds, for at most `blocks` blocks.
