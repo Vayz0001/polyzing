@@ -283,7 +283,9 @@ pub struct Frame {
 }
 
 /// What a [`Reader`] hands its consumer, in the order things happened.
-#[derive(Debug)]
+///
+/// `Debug` shows a failed read's TLS error by kind only: rustls errors can name the host, and a
+/// keyed RPC provider's host can carry its key.
 pub enum ReaderEvent {
     /// A frame.
     Frame(Frame),
@@ -298,6 +300,37 @@ pub enum ReaderEvent {
     Closed,
     /// Reading failed and the socket is unusable.
     Failed(tokio_websockets::Error),
+}
+
+impl fmt::Debug for ReaderEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(frame) => f.debug_tuple("Frame").field(frame).finish(),
+            Self::Overflow { dropped } => f
+                .debug_struct("Overflow")
+                .field("dropped", dropped)
+                .finish(),
+            Self::Closed => f.write_str("Closed"),
+            Self::Failed(err) => f.debug_tuple("Failed").field(&ReadFailure(err)).finish(),
+        }
+    }
+}
+
+/// A read error for `Debug`. Only variants that cannot hold a host show their contents; an I/O
+/// error shows its kind alone, since tokio-rustls carries TLS errors inside one.
+struct ReadFailure<'a>(&'a tokio_websockets::Error);
+
+impl fmt::Debug for ReadFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            tokio_websockets::Error::AlreadyClosed
+            | tokio_websockets::Error::Protocol(_)
+            | tokio_websockets::Error::PayloadTooLong { .. } => fmt::Debug::fmt(self.0, f),
+            tokio_websockets::Error::Io(err) => f.debug_tuple("Io").field(&err.kind()).finish(),
+            tokio_websockets::Error::Rustls(_) => f.debug_tuple("Rustls").finish_non_exhaustive(),
+            _ => f.debug_tuple("Error").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// What a [`Reader`] has read and dropped so far.
@@ -547,6 +580,63 @@ mod tests {
         ];
         for (err, expected) in cases {
             assert_eq!(WsError::Connect(err).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_never_shows_tls_details() {
+        let failures = [
+            ReaderEvent::Failed(tokio_websockets::Error::Rustls(name_mismatch())),
+            ReaderEvent::Failed(tokio_websockets::Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                name_mismatch(),
+            ))),
+        ];
+        for event in failures {
+            for shown in [format!("{event:?}"), format!("{event:#?}")] {
+                assert!(!shown.contains("hostcred0451"), "{shown}");
+                assert!(!shown.contains("other.rpc"), "{shown}");
+                assert!(shown.starts_with("Failed("), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_event_still_says_what_happened() {
+        let cases = [
+            (
+                ReaderEvent::Failed(tokio_websockets::Error::PayloadTooLong { len: 9, max_len: 8 }),
+                "Failed(PayloadTooLong { len: 9, max_len: 8 })",
+            ),
+            (
+                ReaderEvent::Failed(tokio_websockets::Error::Io(
+                    io::ErrorKind::ConnectionReset.into(),
+                )),
+                "Failed(Io(ConnectionReset))",
+            ),
+            (
+                ReaderEvent::Failed(tokio_websockets::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    name_mismatch(),
+                ))),
+                "Failed(Io(InvalidData))",
+            ),
+            (
+                ReaderEvent::Failed(tokio_websockets::Error::Rustls(name_mismatch())),
+                "Failed(Rustls(..))",
+            ),
+            (
+                ReaderEvent::Failed(tokio_websockets::Error::AlreadyClosed),
+                "Failed(AlreadyClosed)",
+            ),
+            (
+                ReaderEvent::Overflow { dropped: 3 },
+                "Overflow { dropped: 3 }",
+            ),
+            (ReaderEvent::Closed, "Closed"),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(format!("{event:?}"), expected);
         }
     }
 
