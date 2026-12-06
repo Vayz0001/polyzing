@@ -10,6 +10,7 @@
 //! connects fail, whichever request or socket saw the failure.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -105,12 +106,24 @@ impl Backoff {
 /// A start is claimed only when it is taken: a waiter sleeps until the host's next free start,
 /// then checks again under the lock. So waiters woken late still go one at a time, and a waiter
 /// that is cancelled while it sleeps leaves nothing reserved behind.
-#[derive(Debug)]
+///
+/// `Debug` shows how many hosts have a start reserved, never which: a keyed RPC provider's host
+/// can carry its key.
 pub struct Stagger {
     clock: Arc<dyn Clock>,
     gap: Duration,
     /// When each host's next connect may start; hosts whose start has passed are dropped.
     next_start: Mutex<HashMap<String, UtcMillis>>,
+}
+
+impl fmt::Debug for Stagger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stagger")
+            .field("clock", &self.clock)
+            .field("gap", &self.gap)
+            .field("hosts", &lock(&self.next_start).len())
+            .finish()
+    }
 }
 
 impl Stagger {
@@ -156,7 +169,9 @@ impl Stagger {
 /// Failures less than `debounce` after the last counted one are one event: requests in flight
 /// together fail together when the host does, and a single outage must not count once per
 /// request. They still hold the host back until `debounce` after that failure.
-#[derive(Debug)]
+///
+/// `Debug` shows how many hosts are failing, never which: a keyed RPC provider's host can carry
+/// its key.
 pub struct HostBackoff {
     clock: Arc<dyn Clock>,
     policy: BackoffPolicy,
@@ -172,6 +187,17 @@ struct Failing {
     retry_at: UtcMillis,
     /// When the last counted failure happened.
     counted_at: UtcMillis,
+}
+
+impl fmt::Debug for HostBackoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostBackoff")
+            .field("clock", &self.clock)
+            .field("policy", &self.policy)
+            .field("debounce", &self.debounce)
+            .field("hosts", &lock(&self.failing).len())
+            .finish()
+    }
 }
 
 impl HostBackoff {
@@ -291,6 +317,36 @@ mod tests {
     use super::*;
 
     const START: UtcMillis = UtcMillis::from_millis(1_700_000_000_000);
+
+    /// A host whose first label is a credential, as some keyed RPC providers issue.
+    const HOST: &str = "hostcred0451.rpc.example";
+
+    #[test]
+    fn a_stagger_shows_how_many_hosts_it_paces_never_which() {
+        let stagger = Stagger::new(Arc::new(ManualClock::new(START)), STAGGER);
+        stagger.try_turn(HOST).unwrap();
+        stagger.try_turn("other.rpc.example").unwrap();
+        for shown in [format!("{stagger:?}"), format!("{stagger:#?}")] {
+            assert!(!shown.contains("hostcred0451"), "{shown}");
+            assert!(!shown.contains("other"), "{shown}");
+        }
+        let shown = format!("{stagger:?}");
+        assert!(shown.contains("hosts: 2"), "{shown}");
+    }
+
+    #[test]
+    fn a_host_backoff_shows_how_many_hosts_fail_never_which() {
+        let hosts = HostBackoff::new(Arc::new(ManualClock::new(START)), CONNECT, Duration::ZERO);
+        let shown = format!("{hosts:?}");
+        assert!(shown.contains("hosts: 0"), "{shown}");
+        hosts.failed(HOST);
+        hosts.failed(HOST);
+        for shown in [format!("{hosts:?}"), format!("{hosts:#?}")] {
+            assert!(!shown.contains("hostcred0451"), "{shown}");
+        }
+        let shown = format!("{hosts:?}");
+        assert!(shown.contains("hosts: 1"), "{shown}");
+    }
 
     #[test]
     fn a_hosts_failures_hold_it_back_until_a_success() {

@@ -9,7 +9,7 @@ Set environment variables before starting PolyZing. `polyzing config check` vali
 | `POLYZING_PUBLIC_URL` | Unset | External URL for links and origin checks. Use the HTTPS origin for remote access. |
 | `POLYZING_ROLES` | `all` | Run all roles in one process. Partial role sets are not supported. |
 | `POLYZING_ADMIN_PASSWORD_FILE` | Unset | Path to a file holding the first Owner password. |
-| `POLYZING_LOG` | `info` | Tracing filter. |
+| `POLYZING_LOG` | `info` | Tracing filter, such as `warn,polyzing_engine=debug`. The `h2`, `hyper`, `hyper_util`, `reqwest` and `rustls` targets log at `info` at most, because their debug lines can name the hosts they connect to and an RPC host can carry its key. The cap matches by target prefix, so `hyper` also covers `hyper_rustls` and `rustls` covers `rustls_platform_verifier`. A directive lifts it only when it names a capped target or a module in it, has no `[span]` or `{field}` part and sets `debug` or `trace`, as in `debug,hyper_util=debug`. `reqwest` and `rustls` log through the `log` crate, which is not forwarded, so naming them shows nothing yet. |
 | `POLYZING_BACKUP_AT` | `03:30` | Daily backup time, UTC `HH:MM`. |
 | `POLYZING_BACKUP_KEEP` | `7` | Number of newest snapshots kept by the daily job; minimum 1. |
 | `POLYZING_WEBHOOK_ALLOWED_CIDRS` | Empty | Comma-separated CIDRs exempted from normal webhook egress restrictions. Leave unset outside controlled tests. |
