@@ -1,20 +1,29 @@
-//! Discord embeds with length limits, mentions and the silent flag (A §7.4); buttons arrive with
-//! U19a.
+//! Discord embeds with length limits, mentions, the silent flag and buttons (A §7.4).
 //!
 //! One message per alert: one embed coloured by severity, the route's fields, the event's link,
 //! and "Open in PolyZing" only when `PUBLIC_URL` is set. A digest is one message too. Every
 //! message carries `allowed_mentions` with `parse: []` plus only the ids the route names, and
 //! untrusted text is escaped ([`markdown`]).
+//!
+//! **Buttons.** An immediate alert a bot posts gets one row of buttons ([`DiscordMessage::with_buttons`]):
+//! "Mute 1 h (here)", "Snooze rule 1 h" and "Acknowledge". Each button's `custom_id` is a
+//! [`ButtonId`]: the action, the alert and the destination the message went to, so the gateway
+//! knows what was pressed without storing anything per message. A webhook cannot carry buttons,
+//! and a message without them serializes exactly as before.
 
+use std::fmt;
 use std::num::NonZeroUsize;
+use std::str::FromStr;
 
 use serde::Serialize;
+use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle, Component};
 use twilight_model::channel::message::embed::{EmbedField, EmbedFooter};
 use twilight_model::channel::message::{AllowedMentions, Embed, MessageFlags};
 use twilight_model::id::Id;
 use twilight_model::util::Timestamp;
 use url::Url;
 
+use crate::ids::{AlertId, DestinationId};
 use crate::render::escape::{markdown, truncate};
 use crate::render::format::{
     DigestLayout, HumanAlert, HumanFormat, Layout, RenderError, digest_layout, layout, pinged,
@@ -52,6 +61,153 @@ pub struct DiscordMessage {
     /// `SUPPRESS_NOTIFICATIONS` (4096) for a silent message, else empty.
     #[serde(skip_serializing_if = "MessageFlags::is_empty")]
     pub flags: MessageFlags,
+    /// The row of buttons of an immediate alert a bot posts; empty, and left out, otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<Component>,
+}
+
+impl DiscordMessage {
+    /// This message with the row of buttons for `alert`, sent to `destination`.
+    #[must_use]
+    pub fn with_buttons(mut self, alert: AlertId, destination: DestinationId) -> Self {
+        self.components = buttons(alert, destination);
+        self
+    }
+}
+
+/// The most characters in a component's `custom_id`.
+pub const CUSTOM_ID_MAX: usize = 100;
+
+/// What a button does when pressed (A §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ButtonAction {
+    /// "Mute 1 h (here)": mutes the alert's wallet, or else its market, on this destination.
+    MuteHere,
+    /// "Snooze rule 1 h": mutes the alert's rule on every Human destination.
+    SnoozeRule,
+    /// "Acknowledge": marks the alert acknowledged.
+    Acknowledge,
+}
+
+impl ButtonAction {
+    /// Every action, in the order the buttons appear.
+    pub const ALL: [Self; 3] = [Self::MuteHere, Self::SnoozeRule, Self::Acknowledge];
+
+    /// Its name in a `custom_id`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MuteHere => "mute",
+            Self::SnoozeRule => "snooze",
+            Self::Acknowledge => "ack",
+        }
+    }
+
+    /// The button's label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MuteHere => "Mute 1 h (here)",
+            Self::SnoozeRule => "Snooze rule 1 h",
+            Self::Acknowledge => "Acknowledge",
+        }
+    }
+}
+
+/// A button's `custom_id`: `pz1:<action>:<alert id>:<destination id>`, such as
+/// `pz1:mute:alr_...:dst_...`, at most [`CUSTOM_ID_MAX`] characters. `pz1` versions the
+/// format, so a later one can tell old messages' buttons apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ButtonId {
+    /// What the button does.
+    pub action: ButtonAction,
+    /// The alert of the message.
+    pub alert: AlertId,
+    /// The destination the message was sent to.
+    pub destination: DestinationId,
+}
+
+/// The version prefix of every [`ButtonId`].
+const BUTTON_ID_VERSION: &str = "pz1";
+
+/// Why a `custom_id` is not a [`ButtonId`]. Never echoes the text, which a client sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("the button id is not one PolyZing made")]
+pub struct ButtonIdError;
+
+impl fmt::Display for ButtonId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{BUTTON_ID_VERSION}:{}:{}:{}",
+            self.action.as_str(),
+            self.alert,
+            self.destination
+        )
+    }
+}
+
+impl FromStr for ButtonId {
+    type Err = ButtonIdError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.len() > CUSTOM_ID_MAX {
+            return Err(ButtonIdError);
+        }
+        let mut parts = text.split(':');
+        let (Some(BUTTON_ID_VERSION), Some(action), Some(alert), Some(destination), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(ButtonIdError);
+        };
+        let action = ButtonAction::ALL
+            .into_iter()
+            .find(|known| known.as_str() == action)
+            .ok_or(ButtonIdError)?;
+        Ok(Self {
+            action,
+            alert: alert.parse().map_err(|_| ButtonIdError)?,
+            destination: destination.parse().map_err(|_| ButtonIdError)?,
+        })
+    }
+}
+
+/// One action row with a button per [`ButtonAction`] for `alert` sent to `destination`.
+#[must_use]
+pub fn buttons(alert: AlertId, destination: DestinationId) -> Vec<Component> {
+    let buttons = ButtonAction::ALL
+        .into_iter()
+        .map(|action| {
+            Component::Button(Button {
+                custom_id: Some(
+                    ButtonId {
+                        action,
+                        alert,
+                        destination,
+                    }
+                    .to_string(),
+                ),
+                disabled: false,
+                emoji: None,
+                id: None,
+                label: Some(action.label().to_owned()),
+                sku_id: None,
+                style: match action {
+                    ButtonAction::Acknowledge => ButtonStyle::Success,
+                    ButtonAction::MuteHere | ButtonAction::SnoozeRule => ButtonStyle::Secondary,
+                },
+                url: None,
+            })
+        })
+        .collect();
+    vec![Component::ActionRow(ActionRow {
+        components: buttons,
+        id: None,
+    })]
 }
 
 /// `alert` as a Discord message in `format`.
@@ -130,6 +286,7 @@ fn message(
         embeds: vec![embed],
         allowed_mentions,
         flags,
+        components: Vec::new(),
     })
 }
 
@@ -258,5 +415,85 @@ fn empty_embed() -> Embed {
         title: None,
         url: None,
         video: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::UtcMillis;
+
+    fn ids() -> (AlertId, DestinationId) {
+        let at = UtcMillis::from_millis(1_764_000_000_000);
+        let destination = DestinationId::new(at);
+        let alert: AlertId = format!("alr_{}", "ab".repeat(16)).parse().unwrap();
+        (alert, destination)
+    }
+
+    #[test]
+    fn a_button_id_round_trips_within_discords_limit() {
+        let (alert, destination) = ids();
+        for action in ButtonAction::ALL {
+            let id = ButtonId {
+                action,
+                alert,
+                destination,
+            };
+            let text = id.to_string();
+            assert!(text.len() <= CUSTOM_ID_MAX, "{text}");
+            assert!(text.starts_with("pz1:"), "{text}");
+            assert_eq!(text.parse::<ButtonId>(), Ok(id));
+        }
+    }
+
+    #[test]
+    fn a_malformed_button_id_is_refused() {
+        let (alert, destination) = ids();
+        let long = format!("pz1:ack:{alert}:{destination}{}", "0".repeat(100));
+        for text in [
+            String::new(),
+            "pz1".to_owned(),
+            format!("pz2:ack:{alert}:{destination}"),
+            format!("pz1:delete:{alert}:{destination}"),
+            format!("pz1:ack:{destination}:{alert}"),
+            format!("pz1:ack:{alert}"),
+            format!("pz1:ack:{alert}:{destination}:extra"),
+            format!("pz1:ack:{alert}:{destination} "),
+            long,
+        ] {
+            assert_eq!(text.parse::<ButtonId>(), Err(ButtonIdError), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn buttons_are_one_row_of_three_and_absent_by_default() {
+        let (alert, destination) = ids();
+        let message = DiscordMessage {
+            content: String::new(),
+            embeds: Vec::new(),
+            allowed_mentions: AllowedMentions::default(),
+            flags: MessageFlags::empty(),
+            components: Vec::new(),
+        };
+        let plain = serde_json::to_value(&message).unwrap();
+        assert!(plain.get("components").is_none(), "{plain}");
+
+        let with = serde_json::to_value(message.with_buttons(alert, destination)).unwrap();
+        let row = &with["components"][0];
+        assert_eq!(row["type"], 1, "{with}");
+        let labels: Vec<&str> = row["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|button| button["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Mute 1 h (here)", "Snooze rule 1 h", "Acknowledge"]
+        );
+        assert_eq!(
+            row["components"][2]["custom_id"],
+            format!("pz1:ack:{alert}:{destination}")
+        );
     }
 }

@@ -840,6 +840,14 @@ impl Sender for DiscordBot {
                 Ok(message) => message,
                 Err(outcome) => return outcome,
             };
+            // An immediate alert gets the gateway's buttons (U19a); a digest lists many alerts,
+            // so no one alert's buttons fit it.
+            let message = match &request.delivery.content {
+                DeliveryContent::Transition(transition) => {
+                    message.with_buttons(transition.alert_id, request.destination.id)
+                }
+                DeliveryContent::Digest { .. } => message,
+            };
             sent_outcome(&request, self.post(channel, &message).await)
         })
     }
