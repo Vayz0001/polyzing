@@ -171,6 +171,35 @@ async fn a_stored_content_or_id_is_a_conflict() {
     );
 }
 
+/// The engine writes a stored row it names again: that changes nothing while the row is there,
+/// and restores it, with its id and payload, once the pruner removed it.
+#[tokio::test]
+async fn a_stored_row_written_again_is_kept_or_restored_as_it_was() {
+    let backend = SqliteBackend::default();
+    let store = backend.open().await.unwrap();
+    let first = public_event(&leg(1), 0, "60000.000000", at(1));
+    commit(&store, vec![BatchItem::Event(first.clone())])
+        .await
+        .unwrap();
+    let again = rows_of(&store, &[leg(1)]).await.remove(0).into_event();
+    assert_eq!(again, first);
+    commit(&store, vec![BatchItem::Event(again.clone())])
+        .await
+        .unwrap();
+    assert_eq!(rows_of(&store, &[leg(1)]).await, vec![stored(&first)]);
+
+    let batch = PruneBatch {
+        target: PruneTarget::PublicEvents,
+        before: at(1_000_000),
+        from: PruneCursor::START,
+        limit: NonZeroU32::new(100).unwrap(),
+    };
+    assert_eq!(store.prune(batch).await.unwrap().removed, 1);
+    assert!(rows_of(&store, &[leg(1)]).await.is_empty());
+    commit(&store, vec![BatchItem::Event(again)]).await.unwrap();
+    assert_eq!(rows_of(&store, &[leg(1)]).await, vec![stored(&first)]);
+}
+
 #[tokio::test]
 async fn a_read_larger_than_one_statement_finds_every_row_once() {
     let backend = SqliteBackend::default();
