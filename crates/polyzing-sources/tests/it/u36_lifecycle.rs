@@ -37,7 +37,7 @@ use polyzing_net::http::{ClientKind, HttpClient};
 use polyzing_sources::chain::{ChainResolution, PayoutNumerator};
 use polyzing_sources::clob::MarketHint;
 use polyzing_sources::data_api::client::DataApiClient;
-use polyzing_sources::data_api::resolutions::{POLL_EVERY, ResolutionsPoller};
+use polyzing_sources::data_api::resolutions::{POLL_EVERY, Polls, ResolutionsPoller};
 use polyzing_sources::data_api::tokens::TokenResolver;
 use polyzing_sources::data_api::types::{ParseNotes, parse_resolutions};
 use polyzing_sources::gamma::catalogue::{Catalogue, POLL_EVERY as CATALOGUE_EVERY};
@@ -1060,6 +1060,123 @@ async fn the_poller_asks_every_30_s_of_the_clock() {
         running.fact_keys(),
         [stage(1, MarketStageKind::ResolutionProposed, 0)]
     );
+    running.stop().await;
+}
+
+/// Waits, in real time, for the poll after `polls`' current one, and returns it.
+#[cfg(test)]
+async fn next_polls(polls: &mut watch::Receiver<Polls>) -> Polls {
+    within_a_while(polls.changed()).await.unwrap();
+    *polls.borrow_and_update()
+}
+
+#[tokio::test]
+async fn the_poller_reports_each_runs_polls_for_health() {
+    let world = World::new().await;
+    world.catalogue(&[1]).await;
+    let rows = Arc::new(Mutex::new(vec![resolution(1, "proposed")]));
+    world.resolutions_serve(Arc::clone(&rows));
+    let fail = || {
+        world.data.on("/v2/resolutions", |_| Reply::Body {
+            status: 500,
+            headers: Vec::new(),
+            body: Vec::new(),
+        });
+    };
+    let running = world.start(&[condition(1)]);
+    let (sender, mut polls) = watch::channel(Polls::default());
+    let poller = running.poller.clone().with_polls(sender);
+
+    // The first run: a successful poll at once, then failures counted in a row.
+    let (stop, signal) = stop_signal();
+    let first = poller.clone();
+    let task = tokio::spawn(async move { first.run(signal).await });
+    let mut seen = next_polls(&mut polls).await;
+    while seen.last_success.is_none() {
+        seen = next_polls(&mut polls).await;
+    }
+    assert_eq!(
+        seen,
+        Polls {
+            run: 1,
+            last_success: Some(START),
+            failed_in_a_row: 0
+        }
+    );
+    fail();
+    for failed in 1..=3 {
+        within_a_while(world.clock.wait_for_sleepers(1)).await;
+        world.clock.advance(POLL_EVERY);
+        assert_eq!(
+            next_polls(&mut polls).await,
+            Polls {
+                run: 1,
+                last_success: Some(START),
+                failed_in_a_row: failed
+            }
+        );
+    }
+    stop.stop();
+    within_a_while(task).await.unwrap();
+
+    // A second run starts afresh: the first run's failures are not its own.
+    let (stop, signal) = stop_signal();
+    let second = poller.clone();
+    let task = tokio::spawn(async move { second.run(signal).await });
+    // The run's start and its first poll can come as one change.
+    let mut seen = next_polls(&mut polls).await;
+    while seen.failed_in_a_row == 0 {
+        assert_eq!(
+            seen,
+            Polls {
+                run: 2,
+                ..Polls::default()
+            }
+        );
+        seen = next_polls(&mut polls).await;
+    }
+    assert_eq!(
+        seen,
+        Polls {
+            run: 2,
+            last_success: None,
+            failed_in_a_row: 1
+        }
+    );
+    world.resolutions_serve(rows);
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
+    world.clock.advance(POLL_EVERY);
+    let healthy = world.clock.now();
+    assert_eq!(
+        next_polls(&mut polls).await,
+        Polls {
+            run: 2,
+            last_success: Some(healthy),
+            failed_in_a_row: 0
+        }
+    );
+    stop.stop();
+    within_a_while(task).await.unwrap();
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_poll_with_no_watched_market_counts_as_a_success() {
+    let world = World::new().await;
+    let running = world.start(&[]);
+    let (sender, mut polls) = watch::channel(Polls::default());
+    let poller = running.poller.clone().with_polls(sender);
+    let (stop, signal) = stop_signal();
+    let task = tokio::spawn(async move { poller.run(signal).await });
+    let mut seen = next_polls(&mut polls).await;
+    while seen.last_success.is_none() {
+        seen = next_polls(&mut polls).await;
+    }
+    assert_eq!(seen.run, 1);
+    assert_eq!(seen.last_success, Some(START));
+    assert!(world.resolution_calls().is_empty());
+    stop.stop();
+    within_a_while(task).await.unwrap();
     running.stop().await;
 }
 
