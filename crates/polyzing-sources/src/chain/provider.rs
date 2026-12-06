@@ -30,7 +30,6 @@ use polyzing_core::ids::{BlockHash, BlockNumber, TokenId, TxHash, Wallet};
 use polyzing_core::seams::ChainBlock;
 use polyzing_net::backoff::{Backoff, BackoffPolicy, CONNECT};
 use polyzing_net::budget::{Budget, BudgetError, Family, Unit};
-use polyzing_net::egress::masked_url;
 use polyzing_net::http::{ClientKind, HttpClient, HttpError, Request};
 use polyzing_net::ws::{
     Frame, Reader, ReaderEvent, ReaderLimits, WsConnector, WsError, WsStream, connect_with_retry,
@@ -81,8 +80,8 @@ const TEN_SECONDS: Duration = Duration::from_secs(10);
 /// One provider's configuration: its name, WSS and HTTPS endpoints, whether it is keyed, and the
 /// widest `eth_getLogs` range it serves (100 blocks on dRPC free, 1,000 on publicnode).
 ///
-/// Its `Debug` shows the endpoints' scheme, host and port only, since a keyed provider's URL
-/// carries its key.
+/// Its `Debug` shows each endpoint as the provider's name and the endpoint's scheme only: a
+/// keyed provider's URL carries its key, in the host name as well as the path or query.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderConfig {
     name: ProviderName,
@@ -223,8 +222,8 @@ impl fmt::Debug for ProviderConfig {
         f.debug_struct("ProviderConfig")
             .field("name", &self.name)
             .field("role", &self.role)
-            .field("wss", &masked_url(&self.wss))
-            .field("https", &masked_url(&self.https))
+            .field("wss", &shown_endpoint(&self.name, &self.wss))
+            .field("https", &shown_endpoint(&self.name, &self.https))
             .field("access", &self.access)
             .field("log_range", &self.log_range)
             .field("requests_per_second", &self.requests_per_second)
@@ -232,6 +231,11 @@ impl fmt::Debug for ProviderConfig {
             .field("reader_frames", &self.reader_frames)
             .finish()
     }
+}
+
+/// `url` as `Debug` shows it: `name (scheme)`, the way `config check` shows the endpoints.
+fn shown_endpoint<'a>(name: &'a ProviderName, url: &'a Url) -> impl fmt::Debug + 'a {
+    fmt::from_fn(move |f| write!(f, "{} ({})", name.as_str(), url.scheme()))
 }
 
 /// Why a [`Provider`] cannot be made.
@@ -1370,9 +1374,26 @@ mod tests {
             .with_log_range(DRPC_FREE_LOG_RANGE);
         let shown = format!("{config:?}");
         assert!(!shown.contains("secret"), "{shown}");
-        assert!(shown.contains("lb.drpc.org"), "{shown}");
+        assert!(!shown.contains("lb.drpc.org"), "{shown}");
         assert_eq!(config.log_range().get(), 100);
         assert_eq!(config.access(), Access::Keyed);
+    }
+
+    #[test]
+    fn a_config_never_shows_a_host_since_a_host_can_carry_the_key() {
+        let name = ProviderName::new("rpc-1").unwrap();
+        let wss = Url::parse("wss://hostcred0451.polygon.rpc.example:8546").unwrap();
+        let https = Url::parse("https://hostcred0451.polygon.rpc.example").unwrap();
+        let config = ProviderConfig::new(name, ProviderRole::Hot, wss, https)
+            .unwrap()
+            .with_access(Access::Keyed);
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!shown.contains("hostcred0451"), "{shown}");
+            assert!(!shown.contains("rpc.example"), "{shown}");
+            assert!(!shown.contains("8546"), "{shown}");
+            assert!(shown.contains("rpc-1 (wss)"), "{shown}");
+            assert!(shown.contains("rpc-1 (https)"), "{shown}");
+        }
     }
 
     mod overflow {
