@@ -106,6 +106,8 @@ fn lifting_target(directive: &str) -> Option<&str> {
         return None;
     }
     let (target, level) = match directive.split_once('=') {
+        // EnvFilter reads an empty level as trace, as it does a bare target.
+        Some((target, "")) => (target, LevelFilter::TRACE),
         Some((target, level)) => (target, level.parse::<LevelFilter>().ok()?),
         None if directive.parse::<LevelFilter>().is_ok() => return None,
         None => (directive, LevelFilter::TRACE),
@@ -218,6 +220,8 @@ mod tests {
             "hyper_util",
             "warn,hyper_util::client::legacy::pool=debug",
             "debug,hyper_util=info,hyper_util=debug",
+            "hyper_util=",
+            "info,hyper_util=",
         ] {
             let shown = logged(filter, pool_debug);
             assert!(shown.contains("reuse idle connection"), "{filter}: {shown}");
@@ -304,6 +308,7 @@ mod tests {
             "debug,hyper_util=warn",
             "debug,hyper_util=off",
             "trace,hyper_util=error",
+            "debug,hyper_util=info,hyper_util[{message}]=debug",
         ] {
             let shown = logged(filter, pool_debug);
             assert!(!shown.contains("hostcred0451"), "{filter}: {shown}");
