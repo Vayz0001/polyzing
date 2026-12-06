@@ -23,7 +23,8 @@
 //! market-state task runs only its lifecycle socket meanwhile.
 //!
 //! Frozen by U00b3: the signature of `start`, the name `SourceLinks` and `BUILT`; by U2C: the
-//! fields of `SourceLinks`, which lifecycle (U36) reads.
+//! fields of `SourceLinks`, which lifecycle (U36) reads. `SourceLinks::resolution_polls` was
+//! added by U45c with the owner's approval (2026-12-06), so health reads the resolutions poller.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use polyzing_sources::clob::MarketHint;
 use polyzing_sources::clob::market_state::{MarketState, MarketStateDeps};
 use polyzing_sources::clob::resnapshot::Resnapshots;
 use polyzing_sources::data_api::client::DataApiClient;
+use polyzing_sources::data_api::resolutions::Polls;
 use polyzing_sources::data_api::tokens::TokenResolver;
 use polyzing_sources::gamma::catalogue::Catalogue;
 use polyzing_sources::gamma::client::GammaClient;
@@ -79,6 +81,9 @@ pub struct SourceLinks {
     /// Condition resolutions the chain task saw on S4, once finalized (U31); subscribe for a
     /// receiver.
     pub chain_resolutions: broadcast::Sender<ChainResolution>,
+    /// Where the `/v2/resolutions` poller lifecycle runs reports its polls
+    /// (`ResolutionsPoller::with_polls`); the controller reads them for health.
+    pub resolution_polls: watch::Sender<Polls>,
 }
 
 /// `what` failed to start with `error`.
@@ -169,6 +174,7 @@ pub async fn start(
         },
         stop.clone(),
     );
+    let (resolution_polls, polls) = watch::channel(Polls::default());
     let controller = Controller::new(ControllerDeps {
         clock,
         catalogue: catalogue.clone(),
@@ -176,7 +182,8 @@ pub async fn start(
         off: cfg.off.clone(),
         effective,
         reports,
-    });
+    })
+    .with_resolutions(polls);
     let controlling = stop.clone();
     component.tasks.push(Task {
         name: "controller",
@@ -210,6 +217,7 @@ pub async fn start(
         catalogue,
         market_hints,
         chain_resolutions,
+        resolution_polls,
     };
     Ok((component, links))
 }

@@ -6,6 +6,9 @@
 //! (`initialized`, `posed`) emits nothing; a status the API documents nowhere is counted and
 //! ignored. Lifecycle ([`crate::lifecycle`]) decides which stages are changes.
 //!
+//! For health, a poller given a [`Polls`] watch ([`ResolutionsPoller::with_polls`]) reports how
+//! the polls of its latest run went, the way the catalogue reports its rounds.
+//!
 //! [`SourceInterest::markets`]: polyzing_core::rules::interest::SourceInterest::markets
 
 use std::collections::BTreeSet;
@@ -18,6 +21,7 @@ use polyzing_core::event::envelope::{Finality, SourceRef};
 use polyzing_core::event::kinds::MarketStageKind;
 use polyzing_core::ids::ConditionId;
 use polyzing_core::seams::StopSignal;
+use tokio::sync::watch;
 
 use super::client::{ConditionBatch, DataApiClient};
 use super::types::{DecimalText, ResolutionRow, ResolutionStatus};
@@ -26,11 +30,29 @@ use crate::lifecycle::{Lifecycle, LifecycleError, Observed, winner};
 /// How often watched markets are asked.
 pub const POLL_EVERY: Duration = Duration::from_secs(30);
 
-/// The resolutions poller; clones share the client and lifecycle.
+/// The resolutions poller; clones share the client, lifecycle and [`Polls`] watch.
 #[derive(Clone, Debug)]
 pub struct ResolutionsPoller {
     api: DataApiClient,
     lifecycle: Lifecycle,
+    polls: Option<watch::Sender<Polls>>,
+}
+
+/// How the polls of the poller's latest run went, for health
+/// ([`ResolutionsPoller::with_polls`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Polls {
+    /// Which run of [`ResolutionsPoller::run`] these are of, counting from 1; 0 before any run.
+    /// A run starts afresh: no successful poll and no failure.
+    pub run: u64,
+    /// The run's polls that have ended, successful or failed: a reader that kept the count it
+    /// saw can tell the polls that ended after it, even within the same millisecond.
+    pub ended: u64,
+    /// When the run's latest poll ended without an error. A poll with no watched market to ask
+    /// counts: nothing it serves is missing.
+    pub last_success: Option<UtcMillis>,
+    /// The run's polls that failed in a row since then.
+    pub failed_in_a_row: u32,
 }
 
 impl ResolutionsPoller {
@@ -38,7 +60,18 @@ impl ResolutionsPoller {
     /// reads.
     #[must_use]
     pub const fn new(api: DataApiClient, lifecycle: Lifecycle) -> Self {
-        Self { api, lifecycle }
+        Self {
+            api,
+            lifecycle,
+            polls: None,
+        }
+    }
+
+    /// The poller reporting how the polls of each run go on `polls`.
+    #[must_use]
+    pub fn with_polls(mut self, polls: watch::Sender<Polls>) -> Self {
+        self.polls = Some(polls);
+        self
     }
 
     /// Polls now and every [`POLL_EVERY`] until `stop` or until the engine stops. A failed poll
@@ -50,16 +83,40 @@ impl ResolutionsPoller {
 
     async fn work(&self) {
         let mut ticks = self.lifecycle.clock().interval(POLL_EVERY);
+        self.report(|polls| {
+            *polls = Polls {
+                run: polls.run.saturating_add(1),
+                ..Polls::default()
+            };
+        });
         loop {
             match self.poll().await {
-                Ok(()) => {}
+                Ok(()) => {
+                    let now = self.lifecycle.clock().now();
+                    self.report(|polls| {
+                        polls.ended = polls.ended.saturating_add(1);
+                        polls.last_success = Some(now);
+                        polls.failed_in_a_row = 0;
+                    });
+                }
                 Err(LifecycleError::Stopped(_)) => return,
                 Err(error) => {
+                    self.report(|polls| {
+                        polls.ended = polls.ended.saturating_add(1);
+                        polls.failed_in_a_row = polls.failed_in_a_row.saturating_add(1);
+                    });
                     metrics::counter!("resolutions_poll_errors_total").increment(1);
                     tracing::warn!(%error, "a resolutions poll failed; trying again at the next tick");
                 }
             }
             ticks.tick().await;
+        }
+    }
+
+    /// Applies `change` to the reported [`Polls`], when they are reported.
+    fn report(&self, change: impl FnOnce(&mut Polls)) {
+        if let Some(polls) = &self.polls {
+            polls.send_modify(change);
         }
     }
 

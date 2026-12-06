@@ -29,8 +29,8 @@
 //! The RPC section is parsed and validated now; the chain source that uses it is wired by U45b.
 //! `Debug` and `polyzing config check` show an RPC endpoint only as its provider's label
 //! (`publicnode`, `drpc`, `rpc-<position>`) and its scheme, never its host, path or query,
-//! since some providers put the key in the host name. No error echoes a URL. `Debug` does not
-//! format the `ProviderConfig`s, whose own `Debug` shows the host.
+//! since some providers put the key in the host name. No error echoes a URL. `ProviderConfig`'s
+//! own `Debug` shows each endpoint the same way, as its provider's name and scheme.
 //!
 //! Frozen by U00b3: the names, and the signatures of `from_env` and `redacted`.
 
