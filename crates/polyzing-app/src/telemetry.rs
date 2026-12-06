@@ -17,13 +17,14 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-/// Dependencies whose debug and trace lines name the hosts they connect to, and an RPC provider's
-/// host can carry its API key. hyper-util logs its connection-pool keys; reqwest and rustls log
+/// Dependencies whose debug and trace lines can name the hosts they connect to, and an RPC
+/// provider's host can carry its API key. hyper-util logs its connection-pool keys; h2 logs each
+/// frame it reads, and a GOAWAY frame's debug data is the peer's own text; reqwest and rustls log
 /// through the `log` crate, which nothing forwards to tracing yet, so their caps guard a later
 /// bridge; hyper logs only when built with its unstable tracing.
-const HOST_LOGGING_TARGETS: [&str; 4] = ["hyper", "hyper_util", "reqwest", "rustls"];
+const HOST_LOGGING_TARGETS: [&str; 5] = ["h2", "hyper", "hyper_util", "reqwest", "rustls"];
 
-/// The most verbose level [`HOST_LOGGING_TARGETS`] log at unless the filter names them.
+/// The most verbose level [`HOST_LOGGING_TARGETS`] log at unless the filter lifts the cap.
 const HOST_LOGGING_CAP: LevelFilter = LevelFilter::INFO;
 
 /// Why the log subscriber was not installed.
@@ -41,8 +42,9 @@ pub enum TelemetryError {
 /// `filter` (`POLYZING_LOG` syntax, such as `info` or `warn,polyzing_engine=debug`).
 ///
 /// The dependencies in [`HOST_LOGGING_TARGETS`] log at most at [`HOST_LOGGING_CAP`], whatever
-/// the default level, unless `filter` names them or a module in them: `debug,hyper_util=debug`
-/// shows hyper-util's debug lines, `debug,hyper=debug` does not.
+/// the default level, unless a directive in `filter` names one of them or a module in it, with a
+/// level more verbose than the cap and no span or field part: `debug,hyper_util=debug` shows
+/// hyper-util's debug lines; `debug,hyper=debug` and `debug,hyper_util[conn]=debug` do not.
 ///
 /// # Errors
 ///
@@ -72,10 +74,10 @@ where
 }
 
 /// A second filter, on top of `filter`'s own: it caps each of [`HOST_LOGGING_TARGETS`] that
-/// `filter` does not name, and passes everything else, including the targets `filter` names in
+/// `filter` does not lift, and passes everything else, including the targets `filter` lifts in
 /// them, for `filter` to judge.
 fn host_logging_caps(filter: &str) -> Targets {
-    let named: Vec<&str> = filter.split(',').filter_map(directive_target).collect();
+    let named: Vec<&str> = filter.split(',').filter_map(lifting_target).collect();
     let capped = HOST_LOGGING_TARGETS
         .into_iter()
         .filter(|target| !named.contains(target))
@@ -95,15 +97,20 @@ fn host_logging_caps(filter: &str) -> Targets {
         .with_targets(uncapped)
 }
 
-/// The target one `POLYZING_LOG` directive names, as `EnvFilter` reads it: the text before
-/// `=` or `[`, or the whole directive when it is not a bare level.
-fn directive_target(directive: &str) -> Option<&str> {
-    let target = match directive.split_once(['=', '[']) {
-        Some((target, _)) => target,
+/// The target one `POLYZING_LOG` directive lifts the cap for, as `EnvFilter` reads the
+/// directive: `target=level` with a level more verbose than [`HOST_LOGGING_CAP`], or a bare
+/// target, which means trace. A span or field part (`[...]`) never lifts it: the directive
+/// applies only inside that span, and the cap must still hold outside it.
+fn lifting_target(directive: &str) -> Option<&str> {
+    if directive.contains('[') {
+        return None;
+    }
+    let (target, level) = match directive.split_once('=') {
+        Some((target, level)) => (target, level.parse::<LevelFilter>().ok()?),
         None if directive.parse::<LevelFilter>().is_ok() => return None,
-        None => directive,
+        None => (directive, LevelFilter::TRACE),
     };
-    (!target.is_empty()).then_some(target)
+    (!target.is_empty() && level > HOST_LOGGING_CAP).then_some(target)
 }
 
 /// The handle of the process's Prometheus recorder, installing the recorder on the first call.
@@ -263,5 +270,57 @@ mod tests {
             init_logs("info,=[="),
             Err(TelemetryError::Filter(_))
         ));
+    }
+
+    /// The line h2 writes for each frame it reads. A GOAWAY frame carries debug data, which is
+    /// the peer's own text and can name the host.
+    fn h2_goaway_debug() {
+        tracing::debug!(
+            target: "h2::codec::framed_read",
+            frame = %format_args!("GoAway {{ error_code: NO_ERROR, last_stream_id: StreamId(1), debug_data: \"{HOST} closing\" }}"),
+            "received"
+        );
+    }
+
+    #[test]
+    fn a_span_or_field_scoped_directive_never_lifts_the_cap() {
+        for filter in [
+            "debug,hyper_util[foo]=off",
+            "debug,hyper_util[foo]=debug",
+            "debug,hyper_util[foo]=info",
+            "debug,hyper_util[{x}]=off",
+            "debug,hyper_util[foo{x}]=trace",
+            "debug,hyper_util::client::legacy::pool[foo]=trace",
+        ] {
+            let shown = logged(filter, pool_debug);
+            assert!(!shown.contains("hostcred0451"), "{filter}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_directive_no_louder_than_the_cap_never_lifts_it() {
+        for filter in [
+            "debug,hyper_util=info",
+            "debug,hyper_util=warn",
+            "debug,hyper_util=off",
+            "trace,hyper_util=error",
+        ] {
+            let shown = logged(filter, pool_debug);
+            assert!(!shown.contains("hostcred0451"), "{filter}: {shown}");
+        }
+        let shown = logged("debug,hyper_util=debug", pool_debug);
+        assert!(shown.contains("reuse idle connection"), "{shown}");
+    }
+
+    #[test]
+    fn h2_frames_are_capped_unless_h2_is_named() {
+        for filter in ["debug", "trace", "debug,hyper_util=debug"] {
+            let shown = logged(filter, h2_goaway_debug);
+            assert!(!shown.contains("hostcred0451"), "{filter}: {shown}");
+        }
+        for filter in ["debug,h2=debug", "info,h2::codec=trace"] {
+            let shown = logged(filter, h2_goaway_debug);
+            assert!(shown.contains("hostcred0451"), "{filter}: {shown}");
+        }
     }
 }
