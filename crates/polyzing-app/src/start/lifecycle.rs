@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use polyzing_core::seams::SourcePart;
 use polyzing_sources::data_api::resolutions::ResolutionsPoller;
 use polyzing_sources::lifecycle::{Lifecycle, LifecycleDeps};
 
@@ -30,7 +31,7 @@ pub const BUILT: bool = super::sources::BUILT;
 /// the engine. The signature leaves room for a start step that can fail.
 pub async fn start(
     ctx: &StartCtx,
-    _cfg: &SourcesConfig,
+    cfg: &SourcesConfig,
     links: &SourceLinks,
 ) -> Result<Component, StartError> {
     let (mut component, stop) = Component::new(ComponentName::Lifecycle);
@@ -41,7 +42,9 @@ pub async fn start(
         clock: Arc::clone(&ctx.clock),
         interest: ctx.engine.source_interest(),
     });
-    let poller = ResolutionsPoller::new(links.tokens.api().clone(), lifecycle.clone());
+    // `POLYZING_SOURCES` without `resolutions` switches the poller off.
+    let poller = (!cfg.off.contains(&SourcePart::Resolutions))
+        .then(|| ResolutionsPoller::new(links.tokens.api().clone(), lifecycle.clone()));
     let hints = links.market_hints.subscribe();
     let resolutions = links.chain_resolutions.subscribe();
     let polling = stop.clone();
@@ -53,14 +56,16 @@ pub async fn start(
         name: "lifecycle",
         handle,
     });
-    let handle = tokio::spawn(async move {
-        poller.run(polling).await;
-        Ok(())
-    });
-    component.tasks.push(Task {
-        name: "resolutions",
-        handle,
-    });
+    if let Some(poller) = poller {
+        let handle = tokio::spawn(async move {
+            poller.run(polling).await;
+            Ok(())
+        });
+        component.tasks.push(Task {
+            name: "resolutions",
+            handle,
+        });
+    }
     Ok(component)
 }
 

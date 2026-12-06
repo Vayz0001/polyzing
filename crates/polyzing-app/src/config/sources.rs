@@ -10,19 +10,23 @@
 //! - `POLYZING_RPC_WSS` and `POLYZING_RPC_HTTPS`: comma-separated endpoints, one of each per
 //!   provider, paired by position; publicnode then dRPC's keyless endpoint by default. An
 //!   endpoint is `wss` and `https`; `ws` and `http` are refused unless the host is a
-//!   loopback address, because a keyed URL carries its key. An endpoint with a path, a query or
-//!   user info is keyed. A keyless dRPC endpoint bills compute units, so it gets dRPC's free plan,
-//!   which the CU governor watches, and its 100-block log range.
+//!   loopback address, because a keyed URL carries its key. The two lists are set together or
+//!   not at all. A URL with a path, a non-empty query or user info carries a key, and a provider
+//!   is keyed only when both its URLs do: a pair mixing a keyed and a keyless URL is taken as
+//!   keyless, which keeps a dRPC endpoint's free plan limits rather than drop them on a guess. A
+//!   keyless dRPC endpoint bills compute units, so it gets dRPC's free plan, which the CU governor
+//!   watches, and its 100-block log range.
 //! - `POLYZING_RPC_HOT`: how many providers, from the first, run hot (default 1).
 //! - `POLYZING_CONTRACTS_FILE`: a JSON registry replacing the built-in one
 //!   (`ContractRegistry::from_json`); read once at startup.
 //! - The four Polymarket URLs: the Data API, Gamma and CLOB REST origins, and the CLOB market
 //!   socket. Each is `https` or `wss` off loopback, with no user info or query; a REST URL is
 //!   an origin.
+//! - No URL has a fragment.
 //!
 //! The RPC section is parsed and validated now; the chain source that uses it is wired by U45b.
-//! `Debug` and `polyzing config check` show RPC endpoints as scheme, host and port only. No
-//! error echoes a URL.
+//! `Debug` and `polyzing config check` show RPC endpoints masked (`egress::masked_url`): scheme,
+//! host and port, with any path or query elided. No error echoes a URL.
 //!
 //! Frozen by U00b3: the names, and the signatures of `from_env` and `redacted`.
 
@@ -32,6 +36,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use polyzing_core::seams::SourcePart;
+use polyzing_net::egress::masked_url;
 use polyzing_sources::chain::ProviderName;
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::governor::DRPC_FREE;
@@ -103,7 +108,7 @@ pub struct SourcesConfig {
     pub clob_url: Url,
     /// The CLOB market socket.
     pub clob_ws_url: Url,
-    /// `POLYZING_RPC_WSS` and `_RPC_HTTPS` as `config check` shows them: scheme, host and port.
+    /// `POLYZING_RPC_WSS` and `_RPC_HTTPS` as `config check` shows them, masked.
     rpc_shown: [String; 2],
 }
 
@@ -134,8 +139,8 @@ impl SourcesConfig {
         })
     }
 
-    /// The section's variables for `polyzing config check`, secrets redacted: RPC endpoints as
-    /// scheme, host and port, since a keyed endpoint's path or query carries its key.
+    /// The section's variables for `polyzing config check`, secrets redacted: RPC endpoints
+    /// masked, since a keyed endpoint's path or query carries its key.
     #[must_use]
     pub fn redacted(&self) -> Vec<ConfigLine> {
         let hot = self
@@ -243,6 +248,9 @@ fn endpoint(
     if url.host_str().is_none() {
         return Err(invalid(variable, format!("{entry}: names no host")));
     }
+    if url.fragment().is_some() {
+        return Err(invalid(variable, format!("{entry}: no fragment")));
+    }
     let scheme = url.scheme();
     if scheme == plain && !is_loopback(&url) {
         return Err(invalid(
@@ -271,6 +279,12 @@ fn entries<'a>(env: &'a Env, variable: &str, default: &'a str) -> Vec<&'a str> {
 /// The RPC providers of `POLYZING_RPC_WSS`, `_RPC_HTTPS` and `_RPC_HOT`, and both lists as
 /// `config check` shows them.
 fn parse_providers(env: &Env) -> Result<(Vec<ProviderConfig>, [String; 2]), ConfigError> {
+    // One list alone would pair with the other's defaults: a keyed socket with a public endpoint.
+    match (value(env, RPC_WSS), value(env, RPC_HTTPS)) {
+        (Some(_), None) => return Err(alone(RPC_WSS, RPC_HTTPS)),
+        (None, Some(_)) => return Err(alone(RPC_HTTPS, RPC_WSS)),
+        _ => {}
+    }
     let sockets = entries(env, RPC_WSS, DEFAULT_RPC_WSS);
     let https = entries(env, RPC_HTTPS, DEFAULT_RPC_HTTPS);
     if sockets.len() > MAX_PROVIDERS {
@@ -322,9 +336,9 @@ fn parse_providers(env: &Env) -> Result<(Vec<ProviderConfig>, [String; 2]), Conf
         } else {
             ProviderRole::Standby
         };
-        shown[0].push(wss.origin().ascii_serialization());
-        shown[1].push(https.origin().ascii_serialization());
-        let keyed = is_keyed(&wss) || is_keyed(&https);
+        shown[0].push(masked_url(&wss));
+        shown[1].push(masked_url(&https));
+        let keyed = carries_key(&wss) && carries_key(&https);
         let drpc = is_drpc(&wss) || is_drpc(&https);
         let config = ProviderConfig::new(name, role, wss, https)
             .map_err(|error| invalid(RPC_WSS, format!("{entry}: {error}")))?;
@@ -342,11 +356,21 @@ fn parse_providers(env: &Env) -> Result<(Vec<ProviderConfig>, [String; 2]), Conf
     Ok((providers, shown.map(|origins| origins.join(","))))
 }
 
-/// Whether `url` carries more than a host: a path, a query or user info, where keys go.
-fn is_keyed(url: &Url) -> bool {
+/// `set`, set without `unset`.
+fn alone(set: &'static str, unset: &str) -> ConfigError {
+    invalid(
+        set,
+        format!(
+            "set without {unset}; set both lists, one endpoint of each per provider, or neither"
+        ),
+    )
+}
+
+/// Whether `url` carries more than a host: a path, a non-empty query or user info, where keys go.
+fn carries_key(url: &Url) -> bool {
     !url.username().is_empty()
         || url.password().is_some()
-        || url.query().is_some()
+        || url.query().is_some_and(|query| !query.is_empty())
         || !matches!(url.path(), "" | "/")
 }
 
@@ -386,7 +410,7 @@ fn origin(env: &Env, variable: &'static str, default: &str) -> Result<Url, Confi
         value(env, variable).unwrap_or(default),
         ("https", "http"),
     )?;
-    if is_keyed(&url) {
+    if carries_key(&url) || url.query().is_some() {
         return Err(invalid(
             variable,
             "an origin only: no path, query or user info",
@@ -514,7 +538,7 @@ mod tests {
         let shown_wss = shown(&keyed, RPC_WSS);
         assert_eq!(
             shown_wss,
-            "wss://polygon.example.com,wss://polygon.drpc.org"
+            "wss://polygon.example.com/\u{2026},wss://polygon.drpc.org"
         );
         assert!(!format!("{keyed:?}").contains("k3y"));
         // A second keyless dRPC endpoint gets its own name and the plan too.

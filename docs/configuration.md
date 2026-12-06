@@ -36,9 +36,9 @@ Set environment variables before starting PolyZing. `polyzing config check` vali
 | `POLYZING_RETENTION_RULE_COUNTERS_DAYS` | `400` | Daily rule counters. |
 | `POLYZING_RETENTION_USAGE_DAYS` | `400` | Daily usage totals. |
 | `POLYZING_RETENTION_PUBLIC_EVENTS_DAYS` | `90` | Unreferenced public events; built-in market feeds are not yet available. |
-| `POLYZING_SOURCES` | `auto` | Polymarket source parts allowed to run: `auto` (all), `none`, or a comma-separated list of part names as the health page shows them. A part runs only while a rule (active or shadow) needs it, so this can only switch parts off. |
+| `POLYZING_SOURCES` | `auto` | Polymarket source parts allowed to run: `auto` (all), `none`, or a comma-separated list of part names as the health page shows them. A part runs only while a rule (active or shadow) needs it, so this can only switch parts off. One exception to rule demand: a market search in the rule editor runs `gamma_catalogue` for 10 minutes. |
 | `POLYZING_RPC_WSS` | publicnode, dRPC | Comma-separated Polygon RPC WebSocket endpoints, one per provider. `wss://` only; `ws://` is accepted for loopback addresses. Treat as a secret when it carries a key. Validated now; the chain source that uses it is not yet available. |
-| `POLYZING_RPC_HTTPS` | publicnode, dRPC | The providers' HTTPS endpoints, in the same order as `POLYZING_RPC_WSS`. `https://` only; `http://` is accepted for loopback addresses. |
+| `POLYZING_RPC_HTTPS` | publicnode, dRPC | The providers' HTTPS endpoints, in the same order as `POLYZING_RPC_WSS`; set both lists or neither. `https://` only; `http://` is accepted for loopback addresses. |
 | `POLYZING_RPC_HOT` | `1` | How many providers, from the first, carry the live subscriptions; the rest stand by. 1 up to the number of providers. |
 | `POLYZING_CONTRACTS_FILE` | Unset | Path to a JSON contract registry replacing the built-in Polygon one. |
 | `POLYZING_DATA_API_URL` | `https://data-api.polymarket.com` | Polymarket Data API origin. |

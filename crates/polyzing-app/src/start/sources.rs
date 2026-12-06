@@ -19,7 +19,7 @@
 //! sender, `HealthDeps::chain` and `::reconciler` filled from their watches, the position
 //! tracker's health link attached to `ChainTask::health`, and the `wallet_status` web part from
 //! its wallet board. Until then those parts are `crate::interest::NOT_WIRED`, which health shows
-//! off. Book shards wait for the engine to share per-rule-version detector registrations; the
+//! down, "not available in this build", while a rule needs them. Book shards wait for the engine to share per-rule-version detector registrations; the
 //! market-state task runs only its lifecycle socket meanwhile.
 //!
 //! Frozen by U00b3: the signature of `start`, the name `SourceLinks` and `BUILT`; by U2C: the
@@ -48,7 +48,7 @@ use tokio::sync::{broadcast, watch};
 
 use super::{Component, ComponentName, StartCtx, StartError, Task, TaskError, WebParts};
 use crate::config::sources::SourcesConfig;
-use crate::interest::{self, Controller};
+use crate::interest::{Controller, ControllerDeps, Progress};
 
 /// Whether this component is built: `run_with` starts it only while true.
 pub const BUILT: bool = true;
@@ -136,10 +136,11 @@ pub async fn start(
     let facts: Arc<dyn FactSink> = Arc::new(ctx.engine.clone());
     let edges: Arc<dyn EdgeSink> = Arc::new(ctx.engine.clone());
     let tokens = TokenResolver::new(api, Arc::clone(&store), Arc::clone(&clock));
+    let (progress_sink, progress) = Progress::new(Arc::clone(&facts), Arc::clone(&clock));
     let catalogue = Catalogue::new(
         gamma,
         tokens.clone(),
-        Arc::clone(&facts),
+        Arc::new(progress_sink),
         Arc::clone(&clock),
     );
     let (market_hints, _) = broadcast::channel(HINTS);
@@ -153,23 +154,31 @@ pub async fn start(
         hints: market_hints.clone(),
     });
 
-    let off = interest::off(&cfg.off);
+    let interest = ctx.engine.source_interest();
+    let (effective, wanted) = watch::channel(Arc::clone(&interest.borrow()));
     let (reports, readings) = watch::channel(BTreeMap::new());
     let monitor = health::spawn(
         HealthDeps {
             clock: Arc::clone(&clock),
             store,
             facts,
-            interest: ctx.engine.source_interest(),
-            off: off.clone(),
+            interest: wanted,
+            off: cfg.off.clone(),
             chain: None,
             reconciler: None,
             reports: readings,
         },
         stop.clone(),
     );
-    let controller = Controller::new(clock, catalogue.clone(), market_state, off, reports);
-    let interest = ctx.engine.source_interest();
+    let controller = Controller::new(ControllerDeps {
+        clock,
+        catalogue: catalogue.clone(),
+        progress,
+        market_state,
+        off: cfg.off.clone(),
+        effective,
+        reports,
+    });
     let controlling = stop.clone();
     component.tasks.push(Task {
         name: "controller",

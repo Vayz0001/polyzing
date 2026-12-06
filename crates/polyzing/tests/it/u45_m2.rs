@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use polyzing_app::config::core::{BIND, DATA_DIR, DATABASE_FILE};
 use polyzing_app::config::sources::{
-    CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS, SourcesConfig,
+    CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS, SOURCES,
+    SourcesConfig,
 };
 use polyzing_app::config::{ConfigError, Env};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
@@ -41,6 +42,9 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 /// How long a test watches, in real time, for a connection that must not come.
 const QUIET: Duration = Duration::from_secs(2);
+
+/// The market the resolution rule watches.
+const WATCHED: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 /// A Gamma `/markets/keyset` page recorded by U2F.
 const GAMMA_PAGE: &[u8] = include_bytes!(concat!(
@@ -124,7 +128,23 @@ struct App {
 }
 
 async fn start(fakes: &Fakes, data: &Path, clock: Arc<dyn Clock>) -> App {
-    let app = InProcess::start(fakes.env(data), clock).await.unwrap();
+    start_with(fakes, data, clock, &[]).await
+}
+
+/// The app with `extra` variables besides the fakes'.
+async fn start_with(
+    fakes: &Fakes,
+    data: &Path,
+    clock: Arc<dyn Clock>,
+    extra: &[(&'static str, &str)],
+) -> App {
+    let mut env = fakes.env(data);
+    env.extend(
+        extra
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned())),
+    );
+    let app = InProcess::start(env, clock).await.unwrap();
     let client = Client::new(app.addr()).unwrap();
     let token = std::fs::read_to_string(data.join("setup-token")).unwrap();
     client.setup(token.trim_end(), PASSWORD).await.unwrap();
@@ -163,6 +183,67 @@ impl App {
         });
         let rule = self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
         rule["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Creates a rule on the resolution of one market, which the `/v2/resolutions` poller asks
+    /// about.
+    async fn resolution_rule(&self) {
+        let body = json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Resolving",
+            "trigger": {"kind": "market.resolution", "markets": {"ids": [WATCHED]}},
+            "routes": [],
+        });
+        self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+    }
+
+    /// Creates a rule on a followed wallet's new positions, which needs only the chain parts.
+    async fn wallet_rule(&self) {
+        let body = json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Whale opens",
+            "trigger": {
+                "kind": "position.changed",
+                "wallets": {"ids": ["0x1111111111111111111111111111111111111111"]},
+                "actions": ["open"],
+            },
+            "routes": [],
+        });
+        self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+    }
+
+    /// `/readyz`'s status.
+    async fn readiness(&self) -> u16 {
+        self.client
+            .send(Method::GET, "/readyz", Auth::Anonymous, None)
+            .await
+            .unwrap()
+            .status
+    }
+
+    /// Waits until `/readyz` answers `status`.
+    async fn ready_is(&self, status: u16) {
+        wait_for(PATIENCE, "the readiness", async || {
+            let now = self.readiness().await;
+            Ok(if now == status {
+                Ok(())
+            } else {
+                Err(format!("{now}"))
+            })
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The health page.
+    async fn health_page(&self) -> String {
+        let reply = self
+            .client
+            .send(Method::GET, "/health", Auth::Session(&self.session), None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.text()
     }
 
     async fn set_status(&self, rule: &str, status: &str) {
@@ -284,7 +365,7 @@ async fn shadow_rules_count_as_demand() {
 async fn shutdown_with_parts_running_leaves_no_pending_batch() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
-    let (_manual, clock) = manual();
+    let (manual, clock) = manual();
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
     let mut page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
     page["next_cursor"] = Value::Null;
@@ -314,9 +395,17 @@ async fn shutdown_with_parts_running_leaves_no_pending_batch() {
     .await
     .unwrap();
     // The engine drains its lanes before the sources stop, and no sources task may end first.
+    // What this cannot prove: the engine takes each facts-lane item as it arrives and commits
+    // it at once, and the catalogue awaits every send, so no item is reliably still pending at
+    // stop, and a shutdown without the engine's final drain passes as well. It proves a clean
+    // stop with parts running: the catalogue halted, every socket closed, and what the catalogue
+    // put on the lane, its watermark behind its facts, committed.
     app.stop().await;
     assert_eq!(fakes.lifecycle_sockets(), 0);
+    // The catalogue stopped with the app: its polls, 10 s apart, would go on otherwise, since a
+    // poll that finds nothing newer sends nothing that could find the engine gone.
     let asked = fakes.gamma.requests().len();
+    manual.advance(Duration::from_secs(60));
     real_pause(QUIET).await;
     assert_eq!(fakes.gamma.requests().len(), asked);
 
@@ -339,6 +428,130 @@ async fn shutdown_with_parts_running_leaves_no_pending_batch() {
         ),
         "{cursors:?}"
     );
+}
+
+/// The `/v2/resolutions` requests the Data API fake has had.
+fn resolution_polls(fakes: &Fakes) -> usize {
+    fakes
+        .data
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v2/resolutions")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resolutions_poller_asks_about_watched_markets() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.resolution_rule().await;
+    wait_for(PATIENCE, "a resolutions poll", async || {
+        manual.advance(Duration::from_secs(31));
+        real_pause(Duration::from_millis(250)).await;
+        Ok(if resolution_polls(&fakes) == 0 {
+            Err("none".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_resolutions_off_stops_its_poller() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let allowed = [(SOURCES, "gamma_catalogue,clob_lifecycle")];
+    let app = start_with(&fakes, &dir.path().join("data"), clock, &allowed).await;
+    app.resolution_rule().await;
+    // Four poll ticks of 30 s; the enabled poller asks at each.
+    for _ in 0..4 {
+        manual.advance(Duration::from_secs(31));
+        real_pause(Duration::from_millis(500)).await;
+    }
+    assert_eq!(resolution_polls(&fakes), 0);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_needing_unwired_parts_fails_readiness_without_blaming_the_config() {
+    let dir = TempDir::new().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.ready_is(200).await;
+    // A followed wallet needs the chain, which this build does not run.
+    app.wallet_rule().await;
+    app.ready_is(503).await;
+    let page = app.health_page().await;
+    assert!(!page.contains("off (POLYZING_SOURCES)"), "{page}");
+    assert!(page.contains("not available in this build"), "{page}");
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogue_is_not_ready_while_its_rounds_fail() {
+    let dir = TempDir::new().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // Gamma answers every request 404: no round completes.
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.new_markets_rule(true).await;
+    lifecycle_sockets(&fakes, 1).await;
+    gamma_asked(&fakes).await;
+    // Past a few health checks, 1 s apart: the socket is up, so only the catalogue holds it back.
+    real_pause(Duration::from_millis(2_500)).await;
+    for _ in 0..4 {
+        assert_eq!(app.readiness().await, 503);
+        real_pause(Duration::from_millis(500)).await;
+    }
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogue_is_ready_once_a_round_completes() {
+    let dir = TempDir::new().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let mut page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
+    page["next_cursor"] = Value::Null;
+    let page = serde_json::to_vec(&page).unwrap();
+    fakes.gamma.on("/markets/keyset", move |_| Reply::Body {
+        status: 200,
+        headers: Vec::new(),
+        body: page.clone(),
+    });
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.new_markets_rule(true).await;
+    app.ready_is(200).await;
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_market_search_alone_is_catalogue_demand_for_health() {
+    let dir = TempDir::new().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.ready_is(200).await;
+    // No rule: the picker's search runs the catalogue, whose rounds fail on the 404s.
+    app.client
+        .send(
+            Method::GET,
+            "/v1/markets?q=earthquakes",
+            Auth::Session(&app.session),
+            None,
+        )
+        .await
+        .unwrap();
+    gamma_asked(&fakes).await;
+    app.ready_is(503).await;
+    app.stop().await;
 }
 
 /// The section parsed from `pairs`.
@@ -404,6 +617,104 @@ fn the_rpc_section_refuses_plain_schemes_off_loopback() {
     ] {
         let config = sources(&[(RPC_WSS, wss), (RPC_HTTPS, https)]).unwrap();
         assert_eq!(config.providers.len(), 1);
+    }
+}
+
+#[test]
+fn the_rpc_lists_are_set_together() {
+    for (set, url, unset) in [
+        (RPC_WSS, "wss://rpc.example.com/v2/s3cr3t-key", RPC_HTTPS),
+        (RPC_HTTPS, "https://rpc.example.com/v2/s3cr3t-key", RPC_WSS),
+    ] {
+        let error = sources(&[(set, url)]).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            matches!(&error, ConfigError::Invalid { variable, .. } if *variable == set),
+            "{text}"
+        );
+        assert!(text.contains(unset), "{text}");
+        assert!(!text.contains("s3cr3t"), "{text}");
+    }
+}
+
+#[test]
+fn fragments_are_refused_naming_the_variable() {
+    let wss = "wss://rpc.example.com";
+    let https = "https://rpc.example.com";
+    let cases: [(&str, Vec<(&str, &str)>); 6] = [
+        (
+            RPC_WSS,
+            vec![
+                (RPC_WSS, "wss://rpc.example.com#s3cr3t"),
+                (RPC_HTTPS, https),
+            ],
+        ),
+        (
+            RPC_HTTPS,
+            vec![
+                (RPC_WSS, wss),
+                (RPC_HTTPS, "https://rpc.example.com/#s3cr3t"),
+            ],
+        ),
+        (
+            DATA_API_URL,
+            vec![(DATA_API_URL, "https://data-api.polymarket.com#s3cr3t")],
+        ),
+        (
+            GAMMA_URL,
+            vec![(GAMMA_URL, "https://gamma-api.polymarket.com/#s3cr3t")],
+        ),
+        (
+            CLOB_URL,
+            vec![(CLOB_URL, "https://clob.polymarket.com#s3cr3t")],
+        ),
+        (
+            CLOB_WS_URL,
+            vec![(
+                CLOB_WS_URL,
+                "wss://ws-subscriptions-clob.polymarket.com/ws/market#s3cr3t",
+            )],
+        ),
+    ];
+    for (named, pairs) in cases {
+        let error = sources(&pairs).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            matches!(&error, ConfigError::Invalid { variable, .. } if *variable == named),
+            "{text}"
+        );
+        assert!(!text.contains("s3cr3t"), "{text}");
+    }
+}
+
+#[test]
+fn a_pair_is_keyed_only_when_both_its_urls_carry_a_key() {
+    let mixed = [
+        (
+            "wss://polygon.drpc.org",
+            "https://lb.drpc.org/ogrpc?network=polygon&dkey=s3cr3t",
+        ),
+        (
+            "wss://lb.drpc.org/ogws?network=polygon&dkey=s3cr3t",
+            "https://polygon.drpc.org",
+        ),
+        // An empty query carries no key.
+        ("wss://polygon.drpc.org/?", "https://polygon.drpc.org?"),
+    ];
+    for (wss, https) in mixed {
+        let config = sources(&[(RPC_WSS, wss), (RPC_HTTPS, https)]).unwrap();
+        let provider = &config.providers[0];
+        assert_eq!(
+            format!("{:?}", provider.access()),
+            "Keyless",
+            "{wss} {https}"
+        );
+        assert_eq!(
+            provider.compute_units().map(|plan| plan.quota),
+            Some(50_000_000),
+            "{wss} {https}"
+        );
+        assert_eq!(provider.log_range().get(), 100, "{wss} {https}");
     }
 }
 
