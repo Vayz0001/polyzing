@@ -1475,6 +1475,98 @@ paths:
                 $ref: '#/components/schemas/DiscordRoleList'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/discord/guilds/{guild}/button-allowlist:
+    parameters:
+      - name: guild
+        in: path
+        required: true
+        description: 'A Discord guild id the tenant owns.'
+        schema:
+          type: string
+    get:
+      operationId: getDiscordButtonAllowlist
+      summary: 'Roles and users allowed to use alert buttons in a guild'
+      description: |-
+        Owner session only; API keys are refused. Members with Manage Server (or Administrator)
+        may always use the buttons; this list adds others. A guild the tenant does not own is
+        404; without a bot the answer is /conflict.
+      tags: [discord]
+      x-polyzing-unit: U19b
+      x-polyzing-milestone: 2
+      security:
+        - session: []
+      responses:
+        '200':
+          description: 'The allowlist.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscordButtonAllowlist'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: addDiscordButtonAllow
+      summary: 'Allow a role or user to use alert buttons in a guild'
+      description: |-
+        Owner session only; API keys are refused. Adding an entry already on the list changes
+        nothing. A list holding 100 roles and users answers /conflict. An id that is not a
+        Discord id from 1 to 9223372036854775807, or a role id equal to the guild's own
+        (@everyone), is /validation at /id.
+      tags: [discord]
+      x-polyzing-unit: U19b
+      x-polyzing-milestone: 2
+      security:
+        - session: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscordButtonAllow'
+      responses:
+        '200':
+          description: 'The allowlist after the change.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscordButtonAllowlist'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/discord/guilds/{guild}/button-allowlist/{kind}/{id}:
+    parameters:
+      - name: guild
+        in: path
+        required: true
+        description: 'A Discord guild id the tenant owns.'
+        schema:
+          type: string
+      - name: kind
+        in: path
+        required: true
+        description: 'What the id names.'
+        schema:
+          type: string
+          enum: [role, user]
+      - name: id
+        in: path
+        required: true
+        description: 'The Discord id of the role or user.'
+        schema:
+          type: string
+    delete:
+      operationId: removeDiscordButtonAllow
+      summary: 'Remove a role or user from a guild''s button allowlist'
+      description: 'Owner session only; API keys are refused. An entry not on the list is 404.'
+      tags: [discord]
+      x-polyzing-unit: U19b
+      x-polyzing-milestone: 2
+      security:
+        - session: []
+      responses:
+        '204':
+          description: 'Removed.'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/markets:
     get:
       operationId: searchMarkets
@@ -3215,3 +3307,38 @@ components:
               name:
                 type: string
                 description: Discord's name for it, untrusted text.
+    DiscordButtonAllowlist:
+      type: object
+      description: |-
+        The roles and users who, besides members with Manage Server, may press PolyZing's alert
+        buttons in the guild, each list ascending (U19b). At most 100 entries in all.
+      additionalProperties: false
+      required: [roles, users]
+      properties:
+        roles:
+          type: array
+          items:
+            type: string
+            pattern: '^[1-9][0-9]*$'
+            description: A role id, a decimal string.
+        users:
+          type: array
+          items:
+            type: string
+            pattern: '^[1-9][0-9]*$'
+            description: A user id, a decimal string.
+    DiscordButtonAllow:
+      type: object
+      description: One role or user to allow; unknown members are refused (U19b).
+      additionalProperties: false
+      required: [kind, id]
+      properties:
+        kind:
+          type: string
+          enum: [role, user]
+        id:
+          type: string
+          pattern: '^[1-9][0-9]*$'
+          description: |-
+            The Discord id, a decimal string from 1 to 9223372036854775807. A role may not be
+            the guild's own id, which is @everyone.

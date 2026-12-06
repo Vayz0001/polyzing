@@ -308,7 +308,7 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
             Ok(None) => return Handled::Ignored(Ignored::NotOwned),
             Ok(Some(principal)) => (buttons::handle(&principal, &press), Some(principal)),
             Err(error) => {
-                tracing::warn!(%error, "gateway: the guild's owner cannot be read now");
+                tracing::warn!(%error, "gateway: the guild's owner or button allowlist cannot be read now");
                 (Response::Refuse(Refusal::Unavailable), None)
             }
         };

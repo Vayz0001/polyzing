@@ -37,7 +37,7 @@ use polyzing_core::ids::{AlertId, RuleId, TenantId};
 use polyzing_core::render::discord::{ButtonAction, ButtonId};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::schedule::default_bypass;
-use polyzing_core::seams::{Activation, DiscordGuildId, EngineControl};
+use polyzing_core::seams::{Activation, DiscordGuildId, DiscordRoleId, EngineControl};
 use polyzing_core::severity::Severity;
 use polyzing_store::alerts::{AlertDetail, AlertOrigin, AlertStore};
 use polyzing_store::discord::DiscordInstallationStore;
@@ -75,6 +75,7 @@ pub struct Interaction {
     channel: Option<Id<ChannelMarker>>,
     user: Option<Id<UserMarker>>,
     permissions: Option<Permissions>,
+    roles: Vec<DiscordRoleId>,
     custom_id: String,
 }
 
@@ -86,6 +87,7 @@ impl fmt::Debug for Interaction {
             .field("channel", &self.channel)
             .field("user", &self.user)
             .field("permissions", &self.permissions)
+            .field("roles", &self.roles)
             .field("custom_id", &self.custom_id)
             .finish_non_exhaustive()
     }
@@ -101,10 +103,9 @@ impl Interaction {
         }
         let user = interaction.author_id();
         let channel = interaction.channel.as_ref().map(|channel| channel.id);
-        let permissions = interaction
-            .member
-            .as_ref()
-            .and_then(|member| member.permissions);
+        let (permissions, roles) = interaction.member.map_or((None, Vec::new()), |member| {
+            (member.permissions, member.roles)
+        });
         let Some(InteractionData::MessageComponent(data)) = interaction.data else {
             return None;
         };
@@ -116,6 +117,7 @@ impl Interaction {
             channel,
             user,
             permissions,
+            roles,
             custom_id: data.custom_id,
         })
     }
@@ -163,6 +165,12 @@ impl Interaction {
         self.permissions
     }
 
+    /// The roles the member holds in the guild, as Discord sent them; none outside a guild.
+    #[must_use]
+    pub fn roles(&self) -> &[DiscordRoleId] {
+        &self.roles
+    }
+
     /// The pressed button's `custom_id`, as the client sent it.
     #[must_use]
     pub fn custom_id(&self) -> &str {
@@ -187,7 +195,8 @@ pub enum Response {
 /// Why a press did nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
-    /// The member has neither Manage Guild nor Administrator.
+    /// The member has neither Manage Guild nor Administrator, and the guild's button allowlist
+    /// names neither them nor a role they hold.
     NotAllowed,
     /// The `custom_id` is not one PolyZing made.
     Malformed,
@@ -214,7 +223,7 @@ impl Refusal {
     pub const fn message(self) -> &'static str {
         match self {
             Self::NotAllowed => {
-                "Only members with the Manage Server permission can use PolyZing's buttons."
+                "Only members with the Manage Server permission, or a role or user allowed on PolyZing's Discord bot page, can use PolyZing's buttons."
             }
             Self::Malformed => "PolyZing does not know this button.",
             Self::DestinationGone => {

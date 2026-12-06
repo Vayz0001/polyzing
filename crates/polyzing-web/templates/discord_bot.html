@@ -1,7 +1,9 @@
 {#- The Discord bot page (U17b). Without a bot: a Discord webhook destination suggested first, then
     the steps to make a bot and the Compose secrets snippet that hands its token to PolyZing. With
     one: the invite link, the servers (guilds) the bot is in that this account owns, and how to
-    make a bot channel destination through the API, which the destination form cannot yet. The page
+    make a bot channel destination through the API, which the destination form cannot yet. Under
+    each server, its button allowlist (U19b): the roles and users who may press the alert buttons
+    besides members with Manage Server, typed as ids, each change going through the API. The page
     never holds the token. Text is escaped by default; no filter turns that off.
     htmx keeps no history snapshot of the page (hx-history="false"): it holds the session's CSRF
     token. -#}
@@ -10,6 +12,13 @@
 {%- block content %}
 <div hx-headers='{"X-CSRF-Token": "{{ csrf }}"}' hx-history="false">
 <h1>Discord bot</h1>
+{%- if let Some(notice) = notice %}
+  {%- if notice.is_error %}
+<p role="alert">{{ notice.text }}</p>
+  {%- else %}
+<p role="status">{{ notice.text }}</p>
+  {%- endif %}
+{%- endif %}
 {%- match bot %}
 {%- when Bot::NotConfigured %}
 <p role="status">No Discord bot is set up.</p>
@@ -33,9 +42,34 @@
     {%- if guilds.is_empty() %}
 <p>The bot is not in any of your servers yet. Add it with the link above, then reload this page.</p>
     {%- else %}
+<p>Alerts the bot posts carry Mute, Snooze and Acknowledge buttons. Members with the Manage Server permission (or Administrator) can always use them. To let others use them in a server, allow a role or a user by its ID: in Discord, turn on Developer Mode (User Settings, Advanced), then right-click the role or user and choose <em>Copy ID</em>.</p>
 <ul class="guilds">
       {%- for guild in guilds %}
-  <li>{{ guild.name }} <code>{{ guild.id }}</code></li>
+  <li>{{ guild.name }} <code>{{ guild.id }}</code>
+        {%- match guild.allowed %}
+        {%- when Ok(allowed) %}
+          {%- if allowed.is_empty() %}
+    <p>Only members with Manage Server can use the buttons here.</p>
+          {%- else %}
+    <ul class="allowlist">
+            {%- for entry in allowed %}
+      <li>{{ entry.label }} <code>{{ entry.id }}</code>
+        <form method="post" action="/discord/guilds/{{ guild.id }}/button-allowlist/{{ entry.kind }}/{{ entry.id }}/delete" hx-post="/discord/guilds/{{ guild.id }}/button-allowlist/{{ entry.kind }}/{{ entry.id }}/delete" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+          <button type="submit">Remove</button>
+        </form>
+      </li>
+            {%- endfor %}
+    </ul>
+          {%- endif %}
+    <form method="post" action="/discord/guilds/{{ guild.id }}/button-allowlist" hx-post="/discord/guilds/{{ guild.id }}/button-allowlist" hx-target="#main" hx-select="#main" hx-swap="outerHTML">
+      <label>Allow a <select name="kind"><option value="role">role</option><option value="user">user</option></select></label>
+      <label>with ID <input name="id" inputmode="numeric" pattern="[1-9][0-9]*" required></label>
+      <button type="submit">Allow</button>
+    </form>
+        {%- when Err(error) %}
+    <p role="alert">{{ error }}</p>
+        {%- endmatch %}
+  </li>
       {%- endfor %}
 </ul>
 <p>To post alerts in one of their channels, create a bot channel destination through the API for now: <code>POST /v1/destinations</code> with kind <code>discord_bot_channel</code> and a config holding the <code>guild_id</code> and <code>channel_id</code>. <code>GET /v1/discord/guilds/{guild}/channels</code> lists the channels the bot can post in. The <a href="/v1/openapi.yaml">API document</a> describes both. The destination form does not offer bot channels yet.</p>

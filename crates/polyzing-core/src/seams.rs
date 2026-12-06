@@ -24,7 +24,9 @@
 //! Frozen by U00b3, changed only with owner approval: every item here. U2C, with owner approval,
 //! boxed [`FactsItem::Fact`]'s envelope and added [`FactsItem::Finality`] and
 //! [`FactsItem::Cursor`] with their payload types, and filled the fields of [`WalletStatus`] and
-//! [`PublicReplayPage`] for milestone 2; those are frozen the same way.
+//! [`PublicReplayPage`] for milestone 2; those are frozen the same way. U19b, with owner approval,
+//! added the button allowlist to [`DiscordSetup`]: [`ButtonAllow`], [`MAX_BUTTON_ALLOWS`],
+//! [`DiscordUserId`] and [`DiscordSetupError::AllowlistFull`].
 
 use std::fmt;
 use std::future::{Future, ready};
@@ -36,7 +38,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, GuildMarker, RoleMarker};
+use twilight_model::id::marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker};
 use url::Url;
 
 use crate::clock::UtcMillis;
@@ -848,6 +850,22 @@ pub type DiscordChannelId = Id<ChannelMarker>;
 /// A Discord role id.
 pub type DiscordRoleId = Id<RoleMarker>;
 
+/// A Discord user id.
+pub type DiscordUserId = Id<UserMarker>;
+
+/// The most roles and users, together, one guild's button allowlist holds.
+pub const MAX_BUTTON_ALLOWS: usize = 100;
+
+/// A role or user a guild's button allowlist names: besides the members with Manage Server, they
+/// may press PolyZing's message buttons in that guild (A §7.4). Roles order before users.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ButtonAllow {
+    /// Every member holding this role.
+    Role(DiscordRoleId),
+    /// This user.
+    User(DiscordUserId),
+}
+
 /// Whether the Discord bot can be used, and how to add it to a guild (A §7.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BotStatus {
@@ -902,6 +920,9 @@ pub enum DiscordSetupError {
     /// Discord or the store failed; trying again later can succeed.
     #[error("Discord is unavailable")]
     Unavailable,
+    /// The guild's button allowlist holds [`MAX_BUTTON_ALLOWS`] roles and users already.
+    #[error("the guild's button allowlist is full")]
+    AllowlistFull,
 }
 
 /// The Discord bot's setup helpers for the bot page and the destination pickers (U17b, A §7.4).
@@ -931,6 +952,30 @@ pub trait DiscordSetup: Send + Sync {
         tenant: TenantId,
         guild: DiscordGuildId,
     ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>>;
+
+    /// The roles and users of `guild`'s button allowlist, roles first, each ascending.
+    fn button_allowlist(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<ButtonAllow>, DiscordSetupError>>;
+
+    /// Adds `allow` to `guild`'s button allowlist; adding it again changes nothing, and a list
+    /// holding [`MAX_BUTTON_ALLOWS`] already answers [`DiscordSetupError::AllowlistFull`].
+    fn allow_buttons(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<(), DiscordSetupError>>;
+
+    /// Removes `allow` from `guild`'s button allowlist; `false` when it was not on it.
+    fn disallow_buttons(
+        &self,
+        tenant: TenantId,
+        guild: DiscordGuildId,
+        allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<bool, DiscordSetupError>>;
 }
 
 /// A followed wallet's seeding status and the `Unknown` reasons of its positions, for the wallet
@@ -1193,6 +1238,32 @@ impl DiscordSetup for NotConfigured {
     ) -> BoxFuture<'_, Result<Vec<DiscordRole>, DiscordSetupError>> {
         Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
     }
+
+    fn button_allowlist(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+    ) -> BoxFuture<'_, Result<Vec<ButtonAllow>, DiscordSetupError>> {
+        Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
+
+    fn allow_buttons(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+        _allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<(), DiscordSetupError>> {
+        Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
+
+    fn disallow_buttons(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+        _allow: ButtonAllow,
+    ) -> BoxFuture<'_, Result<bool, DiscordSetupError>> {
+        Box::pin(ready(Err(DiscordSetupError::NotConfigured)))
+    }
 }
 
 impl WalletStatusView for NotConfigured {
@@ -1432,6 +1503,21 @@ mod tests {
         );
         assert_eq!(
             parts.mentionable_roles(tenant(), guild).now_or_never(),
+            Some(Err(DiscordSetupError::NotConfigured))
+        );
+        let allow = ButtonAllow::Role(DiscordRoleId::new(2));
+        assert_eq!(
+            parts.button_allowlist(tenant(), guild).now_or_never(),
+            Some(Err(DiscordSetupError::NotConfigured))
+        );
+        assert_eq!(
+            parts.allow_buttons(tenant(), guild, allow).now_or_never(),
+            Some(Err(DiscordSetupError::NotConfigured))
+        );
+        assert_eq!(
+            parts
+                .disallow_buttons(tenant(), guild, allow)
+                .now_or_never(),
             Some(Err(DiscordSetupError::NotConfigured))
         );
         assert_eq!(parts.enrich(&mut []).now_or_never(), Some(()));

@@ -935,6 +935,33 @@ impl polyzing_store::discord::DiscordInstallationStore for NoInstalls {
     async fn owns_guild(&self, _tenant: TenantId, _guild: DiscordGuildId) -> StoreResult<bool> {
         Ok(false)
     }
+
+    async fn button_allowlist(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+    ) -> StoreResult<Vec<polyzing_core::seams::ButtonAllow>> {
+        Ok(Vec::new())
+    }
+
+    async fn allow_button(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+        _allow: polyzing_core::seams::ButtonAllow,
+        _now: UtcMillis,
+    ) -> StoreResult<polyzing_store::discord::AllowOutcome> {
+        Err(polyzing_store::error::StoreError::NotFound)
+    }
+
+    async fn disallow_button(
+        &self,
+        _tenant: TenantId,
+        _guild: DiscordGuildId,
+        _allow: polyzing_core::seams::ButtonAllow,
+    ) -> StoreResult<bool> {
+        Ok(false)
+    }
 }
 
 // --- Guild inventory --------------------------------------------------------------------------
