@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_websockets::{CloseCode, Message, ServerBuilder};
 use url::Url;
 
-use crate::u04_http::{RawServer, START, reset, until_closed};
+use crate::u04_http::{Logged, RawServer, START, closed_addr, reset, until_closed};
 
 #[cfg(test)]
 fn ws_url(server: &LoopbackServer) -> Url {
@@ -559,6 +559,56 @@ async fn only_websocket_urls_are_connected() {
             .await
             .unwrap_err();
         assert!(matches!(err, WsError::Scheme), "{target}: {err:?}");
+    }
+    assert_eq!(backoff.failures(), 0);
+}
+
+#[tokio::test]
+async fn a_retried_connect_logs_no_host() {
+    let addr = closed_addr().await;
+    let clock = ManualClock::new(START);
+    let connector = connector(&clock);
+    let url = Url::parse(&format!("ws://{addr}/socket")).unwrap();
+    let logged = Logged::default();
+    let _logging = tracing::subscriber::set_default(logged.clone());
+    let task = tokio::spawn(async move {
+        let mut backoff = Backoff::full_jitter(BackoffPolicy {
+            down_after: 2,
+            ..NO_WAIT
+        });
+        connect_with_retry(&connector, &url, &mut backoff).await
+    });
+
+    // The first refusal is logged as a retry; the second waits for the host's next turn.
+    logged.until_ours().await;
+    clock.advance(STAGGER);
+    let err = task.await.unwrap().unwrap_err();
+    assert!(matches!(err, WsError::Down { failures: 2, .. }), "{err:?}");
+    let ours = logged.ours();
+    let shown = ours
+        .iter()
+        .cloned()
+        .chain([err.to_string(), format!("{err:?}")]);
+    for shown in shown {
+        assert!(!shown.contains(&addr.ip().to_string()), "{shown}");
+        assert!(!shown.contains(&format!(":{}", addr.port())), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_url_that_cannot_be_a_request_target_is_refused_without_its_host() {
+    let clock = ManualClock::new(START);
+    let connector = connector(&clock);
+    let mut backoff = Backoff::full_jitter(CONNECT);
+    // Longer than any request target the upgrade request can carry.
+    let path = "a".repeat(70_000);
+    let url = Url::parse(&format!("wss://hostcred0451.rpc.example/{path}")).unwrap();
+    let err = connect_with_retry(&connector, &url, &mut backoff)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WsError::InvalidUrl(_)), "{err:?}");
+    for shown in [err.to_string(), format!("{err:?}")] {
+        assert!(!shown.contains("hostcred0451"), "{shown}");
     }
     assert_eq!(backoff.failures(), 0);
 }

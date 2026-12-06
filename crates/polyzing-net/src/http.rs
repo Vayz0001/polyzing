@@ -286,7 +286,8 @@ impl fmt::Debug for DiscordOrigin {
 }
 
 /// A request for [`HttpClient::send`]. `Debug` shows only the origin of its URL
-/// ([`masked_url`]).
+/// ([`masked_url`]): scheme, host and port. A keyed RPC provider's host can carry its key, so
+/// RPC callers never format a request; nothing in [`HttpClient::send`] does either.
 #[derive(Clone)]
 pub struct Request {
     method: Method,
@@ -442,7 +443,9 @@ impl HttpError {
 }
 
 /// An HTTP client of one [`ClientKind`]. Clones share connections and connect pacing.
-#[derive(Clone, Debug)]
+/// `Debug` shows its kind, never the hosts it paces, since an RPC provider's host can carry its
+/// key.
+#[derive(Clone)]
 pub struct HttpClient {
     kind: ClientKind,
     clock: Arc<dyn Clock>,
@@ -450,6 +453,14 @@ pub struct HttpClient {
     client: reqwest::Client,
     /// Egress only, with an allowlist: plain http, resolving to allowlisted addresses only.
     plain: Option<reqwest::Client>,
+}
+
+impl fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpClient {
@@ -824,6 +835,17 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn a_client_never_shows_the_hosts_it_backs_off() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Rpc, Arc::new(clock)).unwrap();
+        client.backoff.failed("hostcred0451.rpc.example");
+        assert_eq!(client.host_failures("hostcred0451.rpc.example"), 1);
+        let shown = format!("{client:?}");
+        assert!(!shown.contains("hostcred0451"), "{shown}");
+        assert!(shown.contains("Rpc"), "{shown}");
+    }
 
     #[test]
     fn a_request_shows_only_the_origin_of_its_url() {

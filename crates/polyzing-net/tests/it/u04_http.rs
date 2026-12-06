@@ -4,11 +4,12 @@
 //! well-behaved loopback servers never do (and its HTTP server takes an axum `Router`, which this
 //! crate does not depend on).
 
+use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, Interval, Sleep, UtcMillis};
@@ -29,6 +30,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 use url::Url;
 
 use crate::u04_egress::{Answer, FakeDns, egress_client, ip, policy};
@@ -1053,4 +1057,93 @@ async fn idle_time_pays_down_notification_debt_before_the_bucket_caps() {
     assert_eq!(owing.acquire(&cu, 1).now_or_never(), None);
     clock.advance(Duration::from_millis(100));
     assert_eq!(owing.acquire(&cu, 1).now_or_never(), Some(Ok(())));
+}
+
+/// Collects every event logged while it is the default subscriber, one line per event:
+/// `<target>: <field>=<value> ...`.
+#[derive(Clone, Default)]
+pub(crate) struct Logged(Arc<Mutex<Vec<String>>>);
+
+#[cfg(test)]
+impl Logged {
+    /// The events PolyZing's own crates logged.
+    pub(crate) fn ours(&self) -> Vec<String> {
+        let lines = self.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|line| line.starts_with("polyzing"))
+            .cloned()
+            .collect()
+    }
+
+    /// Waits, yielding to the runtime, until one of PolyZing's crates has logged.
+    pub(crate) async fn until_ours(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.ours().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+struct Line(String);
+
+#[cfg(test)]
+impl Visit for Line {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        write!(self.0, "{}={value:?} ", field.name()).unwrap();
+    }
+}
+
+#[cfg(test)]
+impl Subscriber for Logged {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, event: &Event<'_>) {
+        let mut line = Line(format!("{}: ", event.metadata().target()));
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+/// A loopback address nothing listens on.
+#[cfg(test)]
+pub(crate) async fn closed_addr() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn an_rpc_client_never_names_its_host_in_errors_or_logs() {
+    let addr = closed_addr().await;
+    let clock = ManualClock::new(START);
+    let client = HttpClient::new(ClientKind::Rpc, Arc::new(clock.clone())).unwrap();
+    let logged = Logged::default();
+    let _logging = tracing::subscriber::set_default(logged.clone());
+    let url = Url::parse(&format!("http://{addr}/rpc")).unwrap();
+    let send = tokio::spawn(async move { client.send(Request::get(url)).await });
+
+    // The refused connect is retried, and the retry is logged.
+    logged.until_ours().await;
+    clock.advance(ClientKind::Rpc.timeouts().total);
+    let err = send.await.unwrap().unwrap_err();
+    let ours = logged.ours();
+    let shown = ours
+        .iter()
+        .cloned()
+        .chain([err.to_string(), format!("{err:?}")]);
+    for shown in shown {
+        assert!(!shown.contains(&addr.ip().to_string()), "{shown}");
+        assert!(!shown.contains(&format!(":{}", addr.port())), "{shown}");
+    }
 }

@@ -246,8 +246,8 @@ pub enum ProviderError {
 }
 
 /// A connected Polygon RPC provider: its HTTPS calls, its budgets, and what its socket session
-/// needs.
-#[derive(Debug)]
+/// needs. `Debug` shows its name, role and access, never its endpoints or the hosts its clients
+/// pace, since a keyed provider's host can carry its key.
 pub struct Provider {
     config: ProviderConfig,
     clock: Arc<dyn Clock>,
@@ -259,6 +259,16 @@ pub struct Provider {
     next_id: AtomicU64,
     /// No call starts before this time: the last 429 or 503's `Retry-After` plus jitter.
     hold_until: Mutex<Option<UtcMillis>>,
+}
+
+impl fmt::Debug for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.config.name)
+            .field("role", &self.config.role)
+            .field("access", &self.config.access)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Provider {
@@ -1672,5 +1682,31 @@ mod tests {
             assert_eq!(asked.load(Ordering::SeqCst), 2);
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use polyzing_testkit::clock::ManualClock;
+
+    use super::*;
+
+    #[test]
+    fn a_provider_shows_its_name_and_never_its_host() {
+        let clock: Arc<dyn Clock> =
+            Arc::new(ManualClock::new(UtcMillis::from_millis(1_764_504_000_000)));
+        let config = ProviderConfig::new(
+            ProviderName::new("keyed").unwrap(),
+            ProviderRole::Hot,
+            Url::parse("wss://hostcred0451.rpc.example/ws").unwrap(),
+            Url::parse("https://hostcred0451.rpc.example/rpc").unwrap(),
+        )
+        .unwrap()
+        .with_access(Access::Keyed);
+        let sockets = Arc::new(WsConnector::new(Arc::clone(&clock)).unwrap());
+        let provider = Provider::new(config, clock, sockets).unwrap();
+        let shown = format!("{provider:?}");
+        assert!(!shown.contains("hostcred0451"), "{shown}");
+        assert!(shown.contains("keyed"), "{shown}");
     }
 }

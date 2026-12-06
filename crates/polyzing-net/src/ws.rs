@@ -19,6 +19,8 @@
 //! shows a slow consumer as backpressure, never as a stale provider, and the socket keeps
 //! answering pings.
 
+use std::fmt;
+use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,7 +31,7 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinHandle;
-use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocketStream};
+use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocketStream, upgrade};
 use url::Url;
 
 use crate::backoff::{Backoff, STAGGER, Stagger};
@@ -90,7 +92,11 @@ impl ReaderLimits {
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Why a connect failed.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Display` and `Debug` never show a host: a keyed RPC provider's host can carry its key, and
+/// a TLS failure names the host it expected, so a failed connect shows only what kind of
+/// failure it was.
+#[derive(thiserror::Error)]
 pub enum WsError {
     /// The process-wide TLS provider is not PolyZing's.
     #[error(transparent)]
@@ -105,7 +111,7 @@ pub enum WsError {
     #[error("the URL cannot be connected to: {0}")]
     InvalidUrl(String),
     /// One connect failed: DNS, TCP, TLS or the upgrade.
-    #[error("connecting failed: {0}")]
+    #[error("connecting failed: {}", ConnectFailure(.0))]
     Connect(tokio_websockets::Error),
     /// One connect took longer than [`CONNECT_TIMEOUT`].
     #[error("connecting took longer than {0:?}")]
@@ -120,13 +126,69 @@ pub enum WsError {
     },
 }
 
+impl fmt::Debug for WsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tls(err) => f.debug_tuple("Tls").field(err).finish(),
+            Self::Connector(err) => f.debug_tuple("Connector").field(err).finish(),
+            Self::Scheme => f.write_str("Scheme"),
+            Self::InvalidUrl(reason) => f.debug_tuple("InvalidUrl").field(reason).finish(),
+            Self::Connect(err) => f
+                .debug_tuple("Connect")
+                .field(&format_args!("{}", ConnectFailure(err)))
+                .finish(),
+            Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
+            Self::Down { failures, last } => f
+                .debug_struct("Down")
+                .field("failures", failures)
+                .field("last", last)
+                .finish(),
+        }
+    }
+}
+
+/// What kind of failure one connect was, in words that never come from the error's own text:
+/// a TLS error names the host it expected, and other errors may in later versions.
+struct ConnectFailure<'a>(&'a tokio_websockets::Error);
+
+impl fmt::Display for ConnectFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            tokio_websockets::Error::CannotResolveHost => f.write_str("the name did not resolve"),
+            tokio_websockets::Error::Io(err) if wraps_tls(err) => {
+                f.write_str("the TLS handshake failed")
+            }
+            tokio_websockets::Error::Io(err) => fmt::Display::fmt(&err.kind(), f),
+            tokio_websockets::Error::Rustls(_) | tokio_websockets::Error::InvalidDNSName(_) => {
+                f.write_str("the TLS handshake failed")
+            }
+            tokio_websockets::Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(status)) => {
+                write!(f, "the upgrade was answered with status {status}")
+            }
+            tokio_websockets::Error::Upgrade(_) => f.write_str("the upgrade answer was invalid"),
+            _ => f.write_str("the WebSocket handshake failed"),
+        }
+    }
+}
+
+/// Whether `err` is a TLS failure that tokio-rustls carried as an I/O error.
+fn wraps_tls(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<rustls::Error>())
+}
+
 /// Connects WebSockets: one TLS configuration for every socket, and the stagger per host.
-/// Share one per process.
-#[derive(Debug)]
+/// Share one per process. `Debug` shows neither the hosts it paces nor the TLS configuration.
 pub struct WsConnector {
     tls: tokio_websockets::Connector,
     clock: Arc<dyn Clock>,
     stagger: Stagger,
+}
+
+impl fmt::Debug for WsConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsConnector").finish_non_exhaustive()
+    }
 }
 
 impl WsConnector {
@@ -204,7 +266,8 @@ pub async fn connect_with_retry(
                 last: Box::new(failed),
             });
         }
-        tracing::debug!(%host, error = %failed, attempt = backoff.failures(), "retrying a failed connect");
+        // Never the host: a keyed RPC provider's host can carry its key.
+        tracing::debug!(error = %failed, attempt = backoff.failures(), "retrying a failed connect");
         connector.clock.sleep(delay).await;
     }
 }
@@ -413,5 +476,85 @@ where
     match buffer.events.send(end).await {
         // Delivered, or the consumer is gone and nobody is left to tell.
         Ok(()) | Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use polyzing_testkit::clock::ManualClock;
+    use rustls::CertificateError;
+    use rustls::pki_types::ServerName;
+    use tokio_websockets::upgrade;
+
+    use super::*;
+
+    /// A host whose first label is a credential, as some keyed RPC providers issue.
+    const HOST: &str = "hostcred0451.rpc.example";
+
+    /// The error a certificate for another name gets: it names the host it expected.
+    fn name_mismatch() -> rustls::Error {
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from(HOST.to_owned()).unwrap(),
+            presented: vec![HOST.replace("hostcred0451", "other")],
+        })
+    }
+
+    fn shown(err: &WsError) -> [String; 3] {
+        [err.to_string(), format!("{err:?}"), format!("{err:#?}")]
+    }
+
+    #[test]
+    fn a_failed_tls_handshake_never_shows_the_host() {
+        let failures = [
+            WsError::Connect(tokio_websockets::Error::Rustls(name_mismatch())),
+            WsError::Connect(tokio_websockets::Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                name_mismatch(),
+            ))),
+            WsError::Down {
+                failures: 20,
+                last: Box::new(WsError::Connect(tokio_websockets::Error::Rustls(
+                    name_mismatch(),
+                ))),
+            },
+        ];
+        for err in failures {
+            for shown in shown(&err) {
+                assert!(!shown.contains("hostcred0451"), "{shown}");
+            }
+            assert!(err.to_string().contains("TLS"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_failed_connect_still_says_what_failed() {
+        let cases = [
+            (
+                tokio_websockets::Error::Io(io::ErrorKind::ConnectionRefused.into()),
+                "connecting failed: connection refused",
+            ),
+            (
+                tokio_websockets::Error::CannotResolveHost,
+                "connecting failed: the name did not resolve",
+            ),
+            (
+                tokio_websockets::Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(401)),
+                "connecting failed: the upgrade was answered with status 401",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(WsError::Connect(err).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_connector_never_shows_the_hosts_it_paces() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let connector = WsConnector::new(Arc::new(clock)).unwrap();
+        connector.stagger.try_turn(HOST).unwrap();
+        let shown = format!("{connector:?}");
+        assert!(!shown.contains("hostcred0451"), "{shown}");
     }
 }
