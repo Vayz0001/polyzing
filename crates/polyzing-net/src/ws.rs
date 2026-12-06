@@ -107,7 +107,8 @@ pub enum WsError {
     /// The URL is not ws or wss.
     #[error("only ws and wss URLs can be connected")]
     Scheme,
-    /// The URL could not be used as a request target.
+    /// The URL could not be used as a request target. The text is a fixed reason and must never
+    /// hold the URL or any part of it: a keyed RPC provider's host can carry its key.
     #[error("the URL cannot be connected to: {0}")]
     InvalidUrl(String),
     /// One connect failed: DNS, TCP, TLS or the upgrade.

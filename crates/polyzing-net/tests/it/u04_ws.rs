@@ -612,3 +612,41 @@ async fn a_url_that_cannot_be_a_request_target_is_refused_without_its_host() {
     }
     assert_eq!(backoff.failures(), 0);
 }
+
+#[tokio::test]
+async fn a_malformed_url_with_a_keyed_host_is_refused_without_the_host() {
+    let clock = ManualClock::new(START);
+    let connector = connector(&clock);
+    let long = "a".repeat(70_000);
+    // Every one fails before any attempt: a refusal by the scheme check, or by the request
+    // target parser, whose reason is fixed text. Inputs the parser takes (user info, a fragment,
+    // an odd character) would connect, so they are not here.
+    let refused = [
+        // No scheme: the host is read as the scheme.
+        "hostcred0451.rpc.example:443".to_owned(),
+        "hostcred0451.rpc.example:443/ws?key=s3cr3t".to_owned(),
+        // An over-long authority, path and query.
+        format!("wss://hostcred0451.{long}.example/"),
+        format!("wss://hostcred0451.rpc.example/{long}"),
+        format!("wss://hostcred0451.rpc.example/?key={long}"),
+        // User info and a port, with an over-long path.
+        format!("wss://key:s3cr3t@hostcred0451.rpc.example:8443/{long}"),
+    ];
+    for text in refused {
+        let mut backoff = Backoff::full_jitter(CONNECT);
+        let url = Url::parse(&text).unwrap();
+        let err = connect_with_retry(&connector, &url, &mut backoff)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WsError::InvalidUrl(_) | WsError::Scheme),
+            "{err:?}"
+        );
+        assert_eq!(backoff.failures(), 0, "{err:?}");
+        for shown in [err.to_string(), format!("{err:?}"), format!("{err:#?}")] {
+            for secret in ["hostcred0451", "s3cr3t"] {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+        }
+    }
+}
