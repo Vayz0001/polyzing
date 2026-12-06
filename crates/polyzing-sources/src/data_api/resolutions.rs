@@ -45,6 +45,9 @@ pub struct Polls {
     /// Which run of [`ResolutionsPoller::run`] these are of, counting from 1; 0 before any run.
     /// A run starts afresh: no successful poll and no failure.
     pub run: u64,
+    /// The run's polls that have ended, successful or failed: a reader that kept the count it
+    /// saw can tell the polls that ended after it, even within the same millisecond.
+    pub ended: u64,
     /// When the run's latest poll ended without an error. A poll with no watched market to ask
     /// counts: nothing it serves is missing.
     pub last_success: Option<UtcMillis>,
@@ -91,6 +94,7 @@ impl ResolutionsPoller {
                 Ok(()) => {
                     let now = self.lifecycle.clock().now();
                     self.report(|polls| {
+                        polls.ended = polls.ended.saturating_add(1);
                         polls.last_success = Some(now);
                         polls.failed_in_a_row = 0;
                     });
@@ -98,6 +102,7 @@ impl ResolutionsPoller {
                 Err(LifecycleError::Stopped(_)) => return,
                 Err(error) => {
                     self.report(|polls| {
+                        polls.ended = polls.ended.saturating_add(1);
                         polls.failed_in_a_row = polls.failed_in_a_row.saturating_add(1);
                     });
                     metrics::counter!("resolutions_poll_errors_total").increment(1);

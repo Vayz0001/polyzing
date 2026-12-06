@@ -126,13 +126,18 @@ impl Syncing {
     }
 }
 
-/// The resolutions poller's run health reads, from when the controller first read it.
+/// How health reads the resolutions poller while it is demanded.
 #[derive(Clone, Copy, Debug)]
 struct Polling {
-    /// When the controller first read this run, while the poller was demanded.
+    /// When the demand began: the controller's first report of it.
     since: UtcMillis,
-    /// Its number in `Polls::run`.
+    /// The poller's polls then. Those polls, and any of an earlier run, say nothing about the
+    /// demand.
+    base: Polls,
+    /// The newest run the controller has read since then.
     run: u64,
+    /// When the controller first read that run; `since` for the run of `base`.
+    run_seen: UtcMillis,
 }
 
 /// What a [`Controller`] controls, and where it reports.
@@ -311,8 +316,8 @@ impl Controller {
 
 impl Controller {
     /// The demanded resolutions poller's reading at `now`. Without a watch nothing shows it
-    /// serving, so it stays starting. A run the controller has not read before is read from
-    /// `now` on.
+    /// serving, so it stays starting. A demand that was not there at the last report begins
+    /// `now`, with the polls as they are now.
     fn resolutions_now(&mut self, now: UtcMillis) -> Reading {
         let Some(polls) = &self.resolutions else {
             return noted(
@@ -323,13 +328,20 @@ impl Controller {
         let polls = *polls.borrow();
         let polling = match self.polling {
             Some(polling) if polling.run >= polls.run => polling,
-            _ => Polling {
+            Some(polling) => Polling {
+                run: polls.run,
+                run_seen: now,
+                ..polling
+            },
+            None => Polling {
                 since: now,
-                run: polls.run.max(1),
+                base: polls,
+                run: polls.run,
+                run_seen: now,
             },
         };
         self.polling = Some(polling);
-        resolutions_reading(polling.since, polling.run, polls, now)
+        resolutions_reading(polling, polls, now)
     }
 }
 
@@ -382,32 +394,30 @@ fn catalogue_reading(started: UtcMillis, run: u64, rounds: Rounds, now: UtcMilli
     noted(Condition::Stale, &note)
 }
 
-/// The demanded resolutions poller's reading at `now`, from `since`, when health began to read
-/// its run `run`, and how its `polls` went: stale once [`RESOLUTIONS_FAILED_POLLS`] polls
-/// failed in a row, or once it has gone [`RESOLUTIONS_SILENT_AFTER`] without a successful poll;
-/// otherwise healthy after a successful poll since `since`, and starting before its first.
-/// `polls` of an earlier run than `run` say nothing about it, nor does a poll that ended by
-/// `since`, which may have asked about no market yet.
-fn resolutions_reading(since: UtcMillis, run: u64, polls: Polls, now: UtcMillis) -> Reading {
-    let polls = if polls.run >= run {
-        polls
+/// The demanded resolutions poller's reading at `now` from its `polls`, counting only the polls
+/// that ended since the demand of `polling` began: stale once [`RESOLUTIONS_FAILED_POLLS`] of
+/// them failed in a row, or once it has gone [`RESOLUTIONS_SILENT_AFTER`] without a successful
+/// one, from the demand or from when the controller first read a later run; otherwise healthy
+/// after a successful one, and starting before.
+fn resolutions_reading(polling: Polling, polls: Polls, now: UtcMillis) -> Reading {
+    // A later run's polls all ended since the demand began; of the demand's own run, those past
+    // the count it had then. Within one millisecond only the count tells them apart.
+    let ended = if polls.run > polling.base.run {
+        polls.ended
     } else {
-        Polls {
-            run,
-            ..Polls::default()
-        }
+        polls.ended.saturating_sub(polling.base.ended)
     };
-    if polls.failed_in_a_row >= RESOLUTIONS_FAILED_POLLS {
+    let failed = u64::from(polls.failed_in_a_row).min(ended);
+    if failed >= u64::from(RESOLUTIONS_FAILED_POLLS) {
         return noted(
             Condition::Stale,
-            &format!(
-                "{} resolutions polls in a row failed",
-                polls.failed_in_a_row
-            ),
+            &format!("{failed} resolutions polls in a row failed"),
         );
     }
-    let success = polls.last_success.filter(|at| *at > since);
-    let quiet = now.saturating_duration_since(success.unwrap_or(since));
+    // Every poll succeeds or fails: when more polls ended since the demand began than failed in
+    // a row, the latest success is one of them.
+    let success = polls.last_success.filter(|_| ended > failed);
+    let quiet = now.saturating_duration_since(success.unwrap_or(polling.run_seen));
     if quiet < RESOLUTIONS_SILENT_AFTER {
         return match success {
             Some(_) => Reading::from(Condition::Healthy),
@@ -417,7 +427,10 @@ fn resolutions_reading(since: UtcMillis, run: u64, polls: Polls, now: UtcMillis)
     let seconds = quiet.as_secs();
     let note = match success {
         Some(_) => format!("no successful resolutions poll for {seconds} s"),
-        None => format!("no successful resolutions poll in the {seconds} s since it was needed"),
+        None if polling.run_seen == polling.since => {
+            format!("no successful resolutions poll in the {seconds} s since it was needed")
+        }
+        None => format!("no successful resolutions poll in the {seconds} s since its run began"),
     };
     noted(Condition::Stale, &note)
 }
@@ -607,15 +620,32 @@ mod tests {
         assert_eq!(reading.note.as_deref(), Some("syncing"));
     }
 
+    /// Health's reading of a demand that began at `since`, when the poller had `base`.
+    fn polling(since: UtcMillis, base: Polls) -> Polling {
+        Polling {
+            since,
+            base,
+            run: base.run,
+            run_seen: since,
+        }
+    }
+
     #[test]
     fn resolutions_read_healthy_after_a_poll_and_stale_on_failures_or_silence() {
-        let since = at(0);
+        let demand = polling(
+            at(0),
+            Polls {
+                run: 1,
+                ..Polls::default()
+            },
+        );
         let polls = |last: Option<i64>, failed| Polls {
             run: 1,
+            ended: u64::from(failed) + u64::from(last.is_some()),
             last_success: last.map(at),
             failed_in_a_row: failed,
         };
-        let reading = |polls, now| resolutions_reading(since, 1, polls, now);
+        let reading = |polls, now| resolutions_reading(demand, polls, now);
         let condition = |last, failed, now| reading(polls(last, failed), now).condition;
         let waiting = reading(polls(None, 0), at(0));
         assert_eq!(waiting.condition, Condition::Starting);
@@ -649,40 +679,88 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_from_before_the_demand_says_nothing_about_it() {
+    fn polls_that_ended_before_the_demand_say_nothing_about_it() {
         let before = Polls {
             run: 1,
+            ended: 4,
             last_success: Some(at(10)),
-            failed_in_a_row: 0,
+            failed_in_a_row: 3,
         };
-        let reading = resolutions_reading(at(10), 1, before, at(20));
+        let demand = polling(at(10), before);
+        let reading = resolutions_reading(demand, before, at(20));
         assert_eq!(reading.condition, Condition::Starting);
-        let after = Polls {
-            last_success: Some(at(11)),
+        // A poll that ends in the millisecond the demand began is after it: the count says so.
+        let succeeded = Polls {
+            ended: 5,
+            failed_in_a_row: 0,
             ..before
         };
         assert_eq!(
-            resolutions_reading(at(10), 1, after, at(20)).condition,
+            resolutions_reading(demand, succeeded, at(20)).condition,
             Condition::Healthy
+        );
+        // The failures before the demand are not counted with the ones after it.
+        let failed = Polls {
+            ended: 6,
+            failed_in_a_row: 5,
+            ..before
+        };
+        assert_eq!(
+            resolutions_reading(demand, failed, at(20)).condition,
+            Condition::Starting
+        );
+        let failing = Polls {
+            ended: 7,
+            failed_in_a_row: 6,
+            ..before
+        };
+        assert_eq!(
+            resolutions_reading(demand, failing, at(20)).note.as_deref(),
+            Some("3 resolutions polls in a row failed")
         );
     }
 
     #[test]
-    fn an_earlier_runs_polls_say_nothing_about_a_new_run() {
+    fn a_later_run_is_read_whole_and_its_silence_from_when_it_was_seen() {
         let earlier = Polls {
             run: 1,
+            ended: 6,
             last_success: Some(at(5)),
             failed_in_a_row: 5,
         };
-        let reading = resolutions_reading(at(100), 2, earlier, at(100));
+        let restarted = Polling {
+            run: 2,
+            run_seen: at(400),
+            ..polling(at(0), earlier)
+        };
+        let fresh = Polls {
+            run: 2,
+            ..Polls::default()
+        };
+        let reading = resolutions_reading(restarted, fresh, at(400));
         assert_eq!(reading.condition, Condition::Starting);
         assert_eq!(reading.note.as_deref(), Some("waiting for the first poll"));
+        let silent = resolutions_reading(restarted, fresh, at(700));
+        assert_eq!(
+            silent.note.as_deref(),
+            Some("no successful resolutions poll in the 300 s since its run began")
+        );
+        // Its first poll succeeded before the controller saw the run.
+        let succeeded = Polls {
+            ended: 1,
+            last_success: Some(at(399)),
+            ..fresh
+        };
+        assert_eq!(
+            resolutions_reading(restarted, succeeded, at(400)).condition,
+            Condition::Healthy
+        );
     }
 
     /// A controller over clients that reach nothing, which only resolution demand never calls.
     mod running {
-        use polyzing_core::seams::stop_signal;
-        use polyzing_engine::engine::Engine;
+        use polyzing_core::seams::{StopTrigger, stop_signal};
+        use polyzing_engine::engine::{Engine, EngineHandle};
         use polyzing_net::budget::{Budget, CLOB_BOOKS, DATA_API, GAMMA_MARKETS};
         use polyzing_net::http::{ClientKind, HttpClient};
         use polyzing_net::ws::WsConnector;
@@ -702,121 +780,345 @@ mod tests {
         const UNREACHABLE: &str = "http://127.0.0.1:9";
         const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
 
+        /// How long, in real time, a check that changes nothing is given before the test goes on.
+        const QUIET: Duration = Duration::from_millis(100);
+
         type Readings = watch::Receiver<BTreeMap<SourcePart, Reading>>;
 
-        /// Steps the clock a check at a time until the resolutions reading is `condition`, and
-        /// returns it.
-        async fn until(
-            clock: &ManualClock,
-            readings: &mut Readings,
-            condition: Condition,
-        ) -> Reading {
-            for _ in 0..300 {
-                let reached = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    readings.wait_for(|readings| {
-                        readings
-                            .get(&SourcePart::Resolutions)
-                            .is_some_and(|reading| reading.condition == condition)
+        /// A running controller reading a hand-fed `Polls` watch, and the demand it follows.
+        struct Harness {
+            clock: ManualClock,
+            readings: Readings,
+            polls: watch::Sender<Polls>,
+            demand: watch::Sender<Arc<SourceInterest>>,
+            stop: StopTrigger,
+            task: JoinHandle<()>,
+            _engine: (Engine, EngineHandle),
+            _dir: TempDir,
+        }
+
+        /// The interest of a resolution rule when `on`, else of no rule.
+        fn demand(on: bool) -> Arc<SourceInterest> {
+            interest(if on { &[Need::Resolutions] } else { &[] })
+        }
+
+        /// The polls of `run` after `ended` polls, the last `failed` of them failed.
+        fn polls(run: u64, ended: u64, last_success: Option<UtcMillis>, failed: u32) -> Polls {
+            Polls {
+                run,
+                ended,
+                last_success,
+                failed_in_a_row: failed,
+            }
+        }
+
+        impl Harness {
+            async fn start(demanded: bool) -> Self {
+                let clock = ManualClock::new(START);
+                let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+                let dir = TempDir::new().unwrap();
+                let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared))
+                    .await
+                    .unwrap();
+                let (engine, handle) = Engine::new();
+                let families = [DATA_API, GAMMA_MARKETS, CLOB_BOOKS];
+                let budget = Arc::new(Budget::new(Arc::clone(&shared), families).unwrap());
+                let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&shared)).unwrap();
+                let origin = Url::parse(UNREACHABLE).unwrap();
+                let api = DataApiClient::new(
+                    http.clone(),
+                    origin.clone(),
+                    Arc::clone(&budget),
+                    Arc::clone(&shared),
+                )
+                .unwrap();
+                let tokens = TokenResolver::new(api, Arc::new(store), Arc::clone(&shared));
+                let gamma = GammaClient::new(
+                    http.clone(),
+                    origin.clone(),
+                    Arc::clone(&budget),
+                    Arc::clone(&shared),
+                )
+                .unwrap();
+                let catalogue =
+                    Catalogue::new(gamma, tokens, Arc::new(handle.clone()), Arc::clone(&shared));
+                let market_state = MarketState::new(MarketStateDeps {
+                    clock: Arc::clone(&shared),
+                    connector: Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap()),
+                    ws_url: Url::parse("ws://127.0.0.1:9").unwrap(),
+                    resnapshots: Resnapshots::new(http, origin, budget, Arc::clone(&shared))
+                        .unwrap(),
+                    edges: Arc::new(handle.clone()),
+                    hints: broadcast::channel(4).0,
+                });
+                let wanted = demand(demanded);
+                let (effective, _) = watch::channel(Arc::clone(&wanted));
+                let (reports, readings) = watch::channel(BTreeMap::new());
+                let (polls, watched) = watch::channel(Polls::default());
+                let controller = Controller::new(ControllerDeps {
+                    clock: shared,
+                    catalogue,
+                    market_state,
+                    off: BTreeSet::new(),
+                    effective,
+                    reports,
+                })
+                .with_resolutions(watched);
+                let (demand, interest_rx) = watch::channel(wanted);
+                let (stop, signal) = stop_signal();
+                let task = tokio::spawn(controller.run(interest_rx, signal));
+                Self {
+                    clock,
+                    readings,
+                    polls,
+                    demand,
+                    stop,
+                    task,
+                    _engine: (engine, handle),
+                    _dir: dir,
+                }
+            }
+
+            /// Waits, in real time and without moving the clock, for a report `what` accepts.
+            async fn report(&mut self, what: impl Fn(Option<&Reading>) -> bool) -> Option<Reading> {
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.readings
+                        .wait_for(|readings| what(readings.get(&SourcePart::Resolutions))),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .get(&SourcePart::Resolutions)
+                .cloned()
+            }
+
+            /// Sets the demand and returns the first resolutions reading that follows it, or
+            /// `None` once it is gone.
+            async fn demand(&mut self, on: bool) -> Option<Reading> {
+                self.demand.send_replace(demand(on));
+                self.report(|reading| reading.is_some() == on).await
+            }
+
+            /// Steps the clock a check at a time, at most `checks` times, until the resolutions
+            /// reading is not `condition`, and returns it; `None` when it never changed.
+            async fn change_from(&mut self, condition: Condition, checks: u32) -> Option<Reading> {
+                for _ in 0..checks {
+                    self.clock.advance(CHECK_EVERY);
+                    let changed = tokio::time::timeout(
+                        QUIET,
+                        self.readings.wait_for(|readings| {
+                            readings
+                                .get(&SourcePart::Resolutions)
+                                .is_some_and(|reading| reading.condition != condition)
+                        }),
+                    )
+                    .await;
+                    if let Ok(Ok(readings)) = changed {
+                        return readings.get(&SourcePart::Resolutions).cloned();
+                    }
+                }
+                None
+            }
+
+            /// Steps the clock until the resolutions reading is `condition`, at most `checks`
+            /// checks, and returns it.
+            async fn until(&mut self, condition: Condition, checks: u32) -> Reading {
+                for _ in 0..checks {
+                    let reached = tokio::time::timeout(
+                        QUIET,
+                        self.readings.wait_for(|readings| {
+                            readings
+                                .get(&SourcePart::Resolutions)
+                                .is_some_and(|reading| reading.condition == condition)
+                        }),
+                    )
+                    .await;
+                    if let Ok(Ok(readings)) = reached {
+                        return readings[&SourcePart::Resolutions].clone();
+                    }
+                    self.clock.advance(CHECK_EVERY);
+                }
+                let last = self
+                    .readings
+                    .borrow()
+                    .get(&SourcePart::Resolutions)
+                    .cloned();
+                assert_eq!(
+                    last.as_ref().map(|reading| reading.condition),
+                    Some(condition),
+                    "{last:?}"
+                );
+                last.unwrap()
+            }
+
+            /// Whether the resolutions reading stays what it is for a while of real time.
+            async fn quiet(&mut self) -> bool {
+                let shown = self
+                    .readings
+                    .borrow_and_update()
+                    .get(&SourcePart::Resolutions)
+                    .cloned();
+                tokio::time::timeout(
+                    QUIET,
+                    self.readings.wait_for(|readings| {
+                        readings.get(&SourcePart::Resolutions) != shown.as_ref()
                     }),
                 )
-                .await;
-                if let Ok(Ok(readings)) = reached {
-                    return readings[&SourcePart::Resolutions].clone();
-                }
-                clock.advance(CHECK_EVERY);
+                .await
+                .is_err()
             }
-            let last = readings.borrow().get(&SourcePart::Resolutions).cloned();
-            assert_eq!(
-                last.as_ref().map(|reading| reading.condition),
-                Some(condition),
-                "{last:?}"
-            );
-            last.unwrap()
+
+            async fn stop(self) {
+                self.stop.stop();
+                tokio::time::timeout(Duration::from_secs(30), self.task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
         }
 
         #[tokio::test]
         async fn a_demanded_resolutions_poller_is_healthy_after_a_poll_and_stale_on_failures() {
-            let clock = ManualClock::new(START);
-            let shared: Arc<dyn Clock> = Arc::new(clock.clone());
-            let dir = TempDir::new().unwrap();
-            let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared))
-                .await
-                .unwrap();
-            let (_engine, handle) = Engine::new();
-            let families = [DATA_API, GAMMA_MARKETS, CLOB_BOOKS];
-            let budget = Arc::new(Budget::new(Arc::clone(&shared), families).unwrap());
-            let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&shared)).unwrap();
-            let origin = Url::parse(UNREACHABLE).unwrap();
-            let api = DataApiClient::new(
-                http.clone(),
-                origin.clone(),
-                Arc::clone(&budget),
-                Arc::clone(&shared),
-            )
-            .unwrap();
-            let tokens = TokenResolver::new(api, Arc::new(store), Arc::clone(&shared));
-            let gamma = GammaClient::new(
-                http.clone(),
-                origin.clone(),
-                Arc::clone(&budget),
-                Arc::clone(&shared),
-            )
-            .unwrap();
-            let catalogue =
-                Catalogue::new(gamma, tokens, Arc::new(handle.clone()), Arc::clone(&shared));
-            let market_state = MarketState::new(MarketStateDeps {
-                clock: Arc::clone(&shared),
-                connector: Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap()),
-                ws_url: Url::parse("ws://127.0.0.1:9").unwrap(),
-                resnapshots: Resnapshots::new(http, origin, budget, Arc::clone(&shared)).unwrap(),
-                edges: Arc::new(handle),
-                hints: broadcast::channel(4).0,
-            });
-            let wanted = interest(&[Need::Resolutions]);
-            let (effective, _) = watch::channel(Arc::clone(&wanted));
-            let (reports, mut readings) = watch::channel(BTreeMap::new());
-            let (polls, watched) = watch::channel(Polls::default());
-            let controller = Controller::new(ControllerDeps {
-                clock: shared,
-                catalogue,
-                market_state,
-                off: BTreeSet::new(),
-                effective,
-                reports,
-            })
-            .with_resolutions(watched);
-            let (_interest, interest_rx) = watch::channel(wanted);
-            let (stop, signal) = stop_signal();
-            let task = tokio::spawn(controller.run(interest_rx, signal));
-
-            let waiting = until(&clock, &mut readings, Condition::Starting).await;
+            let mut h = Harness::start(true).await;
+            let waiting = h.until(Condition::Starting, 1).await;
             assert_eq!(waiting.note.as_deref(), Some("waiting for the first poll"));
-            clock.advance(CHECK_EVERY);
-            polls.send_replace(Polls {
-                run: 1,
-                last_success: Some(clock.now()),
-                failed_in_a_row: 0,
+            h.clock.advance(CHECK_EVERY);
+            h.polls.send_replace(polls(1, 1, Some(h.clock.now()), 0));
+            h.until(Condition::Healthy, 5).await;
+            h.polls.send_modify(|polls| {
+                polls.ended += u64::from(RESOLUTIONS_FAILED_POLLS);
+                polls.failed_in_a_row = RESOLUTIONS_FAILED_POLLS;
             });
-            until(&clock, &mut readings, Condition::Healthy).await;
-            polls.send_modify(|polls| polls.failed_in_a_row = RESOLUTIONS_FAILED_POLLS);
-            let failing = until(&clock, &mut readings, Condition::Stale).await;
+            let failing = h.until(Condition::Stale, 5).await;
             assert_eq!(
                 failing.note.as_deref(),
                 Some("3 resolutions polls in a row failed")
             );
             // A restarted poller's run starts afresh: the earlier run's failures are not its own.
-            polls.send_replace(Polls {
-                run: 2,
-                ..Polls::default()
-            });
-            until(&clock, &mut readings, Condition::Starting).await;
+            h.polls.send_replace(polls(2, 0, None, 0));
+            h.until(Condition::Starting, 5).await;
+            h.stop().await;
+        }
 
-            stop.stop();
-            tokio::time::timeout(Duration::from_secs(30), task)
-                .await
-                .unwrap()
-                .unwrap();
+        #[tokio::test]
+        async fn a_restart_that_succeeds_between_two_checks_reads_healthy() {
+            let mut h = Harness::start(true).await;
+            h.until(Condition::Starting, 1).await;
+            h.clock.advance(CHECK_EVERY);
+            h.polls.send_replace(polls(1, 3, None, 3));
+            h.until(Condition::Stale, 5).await;
+            // Run 2 starts and its first poll succeeds before the controller looks again.
+            h.polls.send_replace(polls(2, 1, Some(h.clock.now()), 0));
+            let next = h.change_from(Condition::Stale, 5).await;
+            assert_eq!(
+                next.map(|reading| reading.condition),
+                Some(Condition::Healthy)
+            );
+            h.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_success_in_the_millisecond_demand_began_counts_and_an_older_one_does_not() {
+            let mut h = Harness::start(false).await;
+            h.polls.send_replace(polls(1, 1, Some(START), 0));
+            h.clock.advance(CHECK_EVERY);
+            let began = h.clock.now();
+            let entered = h.demand(true).await;
+            assert_eq!(
+                entered.map(|reading| reading.condition),
+                Some(Condition::Starting)
+            );
+            // The next poll ends in the very millisecond the demand began.
+            h.polls.send_replace(polls(1, 2, Some(began), 0));
+            h.until(Condition::Healthy, 3).await;
+            h.stop().await;
+        }
+
+        #[tokio::test]
+        async fn failures_from_before_the_demand_do_not_follow_it_back() {
+            let mut h = Harness::start(true).await;
+            h.until(Condition::Starting, 1).await;
+            h.polls.send_replace(polls(1, 3, None, 3));
+            h.until(Condition::Stale, 5).await;
+            assert_eq!(h.demand(false).await, None);
+            let back = h.demand(true).await;
+            assert_eq!(
+                back.map(|reading| reading.condition),
+                Some(Condition::Starting)
+            );
+            // Two new failures are retried; the third is an outage.
+            h.polls.send_replace(polls(1, 5, None, 5));
+            assert_eq!(h.change_from(Condition::Starting, 3).await, None);
+            h.polls.send_replace(polls(1, 6, None, 6));
+            let failing = h.until(Condition::Stale, 3).await;
+            assert_eq!(
+                failing.note.as_deref(),
+                Some("3 resolutions polls in a row failed")
+            );
+            h.stop().await;
+        }
+
+        #[tokio::test]
+        async fn renewed_demand_without_a_poll_goes_stale_only_after_the_silence() {
+            let mut h = Harness::start(true).await;
+            h.until(Condition::Starting, 1).await;
+            h.polls.send_replace(polls(1, 3, None, 3));
+            h.until(Condition::Stale, 5).await;
+            assert_eq!(h.demand(false).await, None);
+            h.clock.advance(CHECK_EVERY);
+            let began = h.clock.now();
+            h.demand(true).await;
+            h.clock
+                .advance(RESOLUTIONS_SILENT_AFTER.saturating_sub(CHECK_EVERY));
+            assert!(h.quiet().await, "{:?}", *h.readings.borrow());
+            let silent = h.change_from(Condition::Starting, 3).await.unwrap();
+            assert_eq!(silent.condition, Condition::Stale);
+            assert_eq!(
+                h.clock.now().saturating_duration_since(began),
+                RESOLUTIONS_SILENT_AFTER
+            );
+            assert_eq!(
+                silent.note.as_deref(),
+                Some("no successful resolutions poll in the 300 s since it was needed")
+            );
+            h.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_success_while_not_demanded_says_nothing_about_renewed_demand() {
+            let mut h = Harness::start(true).await;
+            h.until(Condition::Starting, 1).await;
+            assert_eq!(h.demand(false).await, None);
+            h.polls.send_replace(polls(1, 1, Some(h.clock.now()), 0));
+            h.clock.advance(CHECK_EVERY);
+            let back = h.demand(true).await;
+            assert_eq!(
+                back.map(|reading| reading.condition),
+                Some(Condition::Starting)
+            );
+            h.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_restart_long_after_the_demand_began_reads_starting_not_stale() {
+            let mut h = Harness::start(true).await;
+            h.until(Condition::Starting, 1).await;
+            h.clock.advance(CHECK_EVERY);
+            h.polls.send_replace(polls(1, 1, Some(h.clock.now()), 0));
+            h.until(Condition::Healthy, 5).await;
+            h.clock.advance(RESOLUTIONS_SILENT_AFTER);
+            h.polls.send_replace(polls(1, 2, Some(h.clock.now()), 0));
+            h.clock.advance(CHECK_EVERY);
+            h.until(Condition::Healthy, 1).await;
+            // The poller restarts, its first poll not ended yet.
+            h.polls.send_replace(polls(2, 0, None, 0));
+            let next = h.change_from(Condition::Healthy, 5).await;
+            assert_eq!(
+                next.map(|reading| reading.condition),
+                Some(Condition::Starting)
+            );
+            h.stop().await;
         }
     }
 

@@ -1099,6 +1099,7 @@ async fn the_poller_reports_each_runs_polls_for_health() {
         seen,
         Polls {
             run: 1,
+            ended: 1,
             last_success: Some(START),
             failed_in_a_row: 0
         }
@@ -1111,6 +1112,7 @@ async fn the_poller_reports_each_runs_polls_for_health() {
             next_polls(&mut polls).await,
             Polls {
                 run: 1,
+                ended: 1 + u64::from(failed),
                 last_success: Some(START),
                 failed_in_a_row: failed
             }
@@ -1139,6 +1141,7 @@ async fn the_poller_reports_each_runs_polls_for_health() {
         seen,
         Polls {
             run: 2,
+            ended: 1,
             last_success: None,
             failed_in_a_row: 1
         }
@@ -1151,6 +1154,7 @@ async fn the_poller_reports_each_runs_polls_for_health() {
         next_polls(&mut polls).await,
         Polls {
             run: 2,
+            ended: 2,
             last_success: Some(healthy),
             failed_in_a_row: 0
         }
@@ -1173,6 +1177,7 @@ async fn a_poll_with_no_watched_market_counts_as_a_success() {
         seen = next_polls(&mut polls).await;
     }
     assert_eq!(seen.run, 1);
+    assert_eq!(seen.ended, 1);
     assert_eq!(seen.last_success, Some(START));
     assert!(world.resolution_calls().is_empty());
     stop.stop();
