@@ -467,20 +467,25 @@ async fn a_row_pruned_between_the_read_and_the_commit_on_every_attempt_drops_no_
             .await
             .unwrap();
     }
-    // Wakes each retry the engine waits for, so every attempt meets its own pruned row.
-    let clock = world.clock.clone();
-    let retries = tokio::spawn(async move {
-        for _ in 0..8 {
-            clock.wait_for_sleepers(1).await;
-            clock.advance(RETRY_MAX);
-        }
-    });
+    // Until the batch commits, the engine's only wait is the one before a retry: waking it
+    // lets every attempt meet its own pruned row. The clock moves only then, never during a read,
+    // since reads stop at a deadline on this clock.
+    let mut committed = world.store.writer().high_water();
     let mut running = world.run(engine, handle, world.store.clone());
-    tokio::select! {
-        stopped = &mut running.task => panic!("the engine stopped: {stopped:?}"),
-        () = world.flush(&running.handle) => {}
+    loop {
+        tokio::select! {
+            biased;
+            stopped = &mut running.task => panic!("the engine stopped: {stopped:?}"),
+            changed = committed.changed() => {
+                changed.unwrap();
+                if world.alert_count().await == legs.len() {
+                    break;
+                }
+            }
+            () = world.clock.wait_for_sleepers(1) => world.clock.advance(RETRY_MAX),
+        }
     }
-    retries.abort();
+    world.flush(&running.handle).await;
 
     assert_eq!(public_rows(&world).await, 6);
     let mut named = Vec::new();
