@@ -565,21 +565,37 @@ const HELD: u32 = 0;
 const ANSWERED: u32 = 1;
 const FAILING: u32 = 2;
 
-/// Moves `manual` on 5 s at a time, so health checks and polls run, until `/readyz` answers
-/// `status`; patient enough for several 30 s poll periods on a loaded host.
-async fn ready_as_polls_pass(app: &App, manual: &ManualClock, status: u16) {
-    wait_for(Duration::from_secs(120), "the readiness", async || {
-        manual.advance(Duration::from_secs(5));
+/// How long a held poll lasts on the manual clock: the Polymarket client's total timeout.
+const HELD_POLL_ENDS: Duration = Duration::from_secs(10);
+
+/// Moves `manual` on a second at a time, so health checks and polls run, until `done` holds
+/// for the app; patient enough for several 30 s poll periods on a loaded host.
+async fn as_polls_pass(
+    app: &App,
+    manual: &ManualClock,
+    what: &str,
+    done: impl AsyncFn(&App) -> bool,
+) {
+    wait_for(Duration::from_secs(180), what, async || {
+        manual.advance(Duration::from_secs(1));
         real_pause(Duration::from_millis(100)).await;
-        let now = app.readiness().await;
-        Ok(if now == status {
+        Ok(if done(app).await {
             Ok(())
         } else {
-            Err(format!("{now}"))
+            Err("not yet".to_owned())
         })
     })
     .await
     .unwrap();
+}
+
+/// Whether only the poller holds readiness back, waiting for its first poll.
+async fn only_the_poller_waits(app: &App) -> bool {
+    let page = app.health_page().await;
+    page.contains(FIRST_POLL)
+        && !page.contains("syncing")
+        && !page.contains("connecting")
+        && app.readiness().await == 503
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -591,7 +607,6 @@ async fn a_resolution_rule_is_ready_after_a_successful_poll_and_not_after_three_
     fakes
         .gamma
         .on("/markets/keyset", move |_| answer(200, page.clone()));
-    // No poll succeeds until the test has seen the poller hold readiness back.
     let gate = Arc::new(AtomicU32::new(HELD));
     let answering = Arc::clone(&gate);
     fakes.data.on("/v2/resolutions", move |_| {
@@ -608,39 +623,68 @@ async fn a_resolution_rule_is_ready_after_a_successful_poll_and_not_after_three_
         &[(SOURCES, RESOLUTION_PARTS)],
     )
     .await;
+    let started = manual.now();
     app.resolution_rule().await;
     lifecycle_sockets(&fakes, 1).await;
-
-    // The catalogue syncs and the socket connects; only the poller, with no poll answered,
-    // holds readiness back. A held poll times out as a failure, and fewer than three keep it
-    // starting.
-    wait_for(
-        PATIENCE,
-        "only the poller to hold readiness back",
-        async || {
-            let page = app.health_page().await;
-            let waiting = page.contains(FIRST_POLL)
-                && !page.contains("syncing")
-                && !page.contains("connecting");
-            if waiting && app.readiness().await == 503 {
-                return Ok(Ok(()));
-            }
-            assert!(!page.contains(FAILED_POLLS), "{page}");
-            manual.advance(Duration::from_secs(1));
-            real_pause(Duration::from_millis(100)).await;
-            Ok(Err("not yet".to_owned()))
-        },
-    )
+    // The catalogue's first round runs at once, in real time, and ends with its closedTime read.
+    wait_for(PATIENCE, "the catalogue's first round", async || {
+        let read = fakes
+            .gamma
+            .requests()
+            .iter()
+            .any(|request| order(request).as_deref() == Some("closedTime"));
+        Ok(if read {
+            Ok(())
+        } else {
+            Err("not yet".to_owned())
+        })
+    })
     .await
     .unwrap();
 
+    // No resolutions poll can end before this observation. The rule exists before the clock
+    // first moves, so every poll from then on asks about its market and is held: it ends only
+    // once its 10 s timeout passes on the manual clock, and the poller's next poll is 30 s after
+    // its first. So the clock stays under 10 s past the rule here, a second at a time, each
+    // check given real time to show.
+    let mut waiting = false;
+    while !waiting {
+        let elapsed = manual.now().saturating_duration_since(started);
+        assert!(
+            elapsed + Duration::from_secs(1) < HELD_POLL_ENDS,
+            "only the poller should wait by now: {}",
+            app.health_page().await
+        );
+        manual.advance(Duration::from_secs(1));
+        waiting = wait_for(
+            Duration::from_secs(3),
+            "only the poller to hold readiness back",
+            async || {
+                Ok(if only_the_poller_waits(&app).await {
+                    Ok(())
+                } else {
+                    Err("not yet".to_owned())
+                })
+            },
+        )
+        .await
+        .is_ok();
+    }
+
+    // Readiness waits for resolutions alone, so a 200 is the poller's first successful poll.
     gate.store(ANSWERED, Ordering::SeqCst);
-    ready_as_polls_pass(&app, &manual, 200).await;
+    as_polls_pass(&app, &manual, "a successful poll", async |app| {
+        app.readiness().await == 200
+    })
+    .await;
 
     gate.store(FAILING, Ordering::SeqCst);
     let before = resolution_polls(&fakes);
-    ready_as_polls_pass(&app, &manual, 503).await;
-    assert!(app.health_page().await.contains(FAILED_POLLS));
+    as_polls_pass(&app, &manual, "three failed polls", async |app| {
+        app.health_page().await.contains(FAILED_POLLS)
+    })
+    .await;
+    assert_eq!(app.readiness().await, 503);
     assert!(resolution_polls(&fakes) >= before + 3);
     app.stop().await;
 }
