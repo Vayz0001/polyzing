@@ -133,7 +133,13 @@ mod tests {
             chain_resolutions: broadcast::channel(4).0,
         };
 
-        let component = start(&ctx, &SourcesConfig {}, &links).await.unwrap();
+        let component = start(
+            &ctx,
+            &SourcesConfig::from_env(&crate::config::Env::default()).unwrap(),
+            &links,
+        )
+        .await
+        .unwrap();
         let names: Vec<&str> = component.tasks.iter().map(|task| task.name).collect();
         assert_eq!(names, ["lifecycle", "resolutions"]);
         assert_eq!(links.market_hints.receiver_count(), 1);

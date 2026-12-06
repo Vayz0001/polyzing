@@ -1,1 +1,475 @@
-//! U45: the normal binary with every Polymarket URL pointed at fakes.
+//! U45a: the sources component in the normal wiring, every Polymarket URL pointed at fakes.
+//!
+//! With zero rules nothing connects; adding, pausing, shadowing and deleting a rule starts and
+//! stops the parts it needs; a shutdown with parts running ends cleanly, closes them and keeps
+//! what they put on the facts lane; and the RPC
+//! section refuses plain schemes off loopback and gives dRPC's keyless endpoint its CU plan.
+//!
+//! Left for U45b, with the chain source: the followed wallet's open alert through the public API
+//! to the fake Discord, positions, the reconciler and failover. Book shards wait for the engine
+//! to share per-rule-version detector registrations.
+
+#![cfg(test)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use polyzing_app::config::core::{BIND, DATA_DIR, DATABASE_FILE};
+use polyzing_app::config::sources::{
+    CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS, SourcesConfig,
+};
+use polyzing_app::config::{ConfigError, Env};
+use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
+use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor};
+use polyzing_e2e::app::{Auth, Client, InProcess, Method, Session};
+use polyzing_e2e::scenario::wait_for;
+use polyzing_store::markets::SourceCursors as _;
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_testkit::clock::ManualClock;
+use polyzing_testkit::fake_clob::FakeClob;
+use polyzing_testkit::fake_data_api::{FakeDataApi, Reply};
+use polyzing_testkit::fake_gamma::FakeGamma;
+use polyzing_testkit::fake_rpc::FakeRpc;
+use polyzing_testkit::tempdir::TempDir;
+use serde_json::{Value, json};
+
+use crate::u25a_skeleton::PASSWORD;
+
+/// The longest a part may take to start or stop, in real time.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long a test watches, in real time, for a connection that must not come.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// A Gamma `/markets/keyset` page recorded by U2F.
+const GAMMA_PAGE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../polyzing-testkit/fixtures/gamma/markets_keyset_updated_p1.json"
+));
+
+/// A fake for every Polymarket URL and both RPC endpoints.
+struct Fakes {
+    data: FakeDataApi,
+    gamma: FakeGamma,
+    clob: FakeClob,
+    rpc: FakeRpc,
+}
+
+impl Fakes {
+    async fn spawn(clock: Arc<dyn Clock>) -> Self {
+        let gamma = FakeGamma::spawn().await.unwrap();
+        // Every connection the app opens must show up as a request.
+        gamma.set_resets(false);
+        Self {
+            data: FakeDataApi::spawn().await.unwrap(),
+            gamma,
+            clob: FakeClob::spawn(Arc::clone(&clock)).await.unwrap(),
+            rpc: FakeRpc::spawn(clock).await.unwrap(),
+        }
+    }
+
+    fn env(&self, data: &Path) -> Vec<(&'static str, String)> {
+        vec![
+            (DATA_DIR, data.to_str().unwrap().to_owned()),
+            (BIND, "127.0.0.1:0".to_owned()),
+            (DATA_API_URL, self.data.origin()),
+            (GAMMA_URL, self.gamma.origin()),
+            (CLOB_URL, self.clob.rest_origin()),
+            (CLOB_WS_URL, self.clob.ws_url()),
+            (RPC_WSS, self.rpc.ws_url()),
+            (RPC_HTTPS, self.rpc.http_url()),
+        ]
+    }
+
+    /// The CLOB sockets open now: the lifecycle socket subscribes no token. A `PONG` is the
+    /// frame every socket takes without effect.
+    fn lifecycle_sockets(&self) -> usize {
+        self.clob.send(
+            |messages| {
+                messages.first().is_some_and(|first| {
+                    first["custom_feature_enabled"] == json!(true)
+                        && first["assets_ids"] == json!([])
+                })
+            },
+            "PONG",
+        )
+    }
+
+    /// What reached any fake, or `None` when nothing did.
+    fn reached(&self) -> Option<String> {
+        let open = self.clob.send(|_| true, "PONG");
+        let seen = [
+            ("data api requests", self.data.requests().len()),
+            ("gamma requests", self.gamma.requests().len()),
+            ("clob requests", self.clob.requests().len()),
+            ("clob messages", self.clob.messages().len()),
+            ("clob sockets", open),
+            ("rpc calls", self.rpc.calls().len()),
+        ];
+        let reached: Vec<String> = seen
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(what, count)| format!("{what}: {count}"))
+            .collect();
+        (!reached.is_empty()).then(|| reached.join(", "))
+    }
+}
+
+/// The app, its client and the Owner's session.
+struct App {
+    app: InProcess,
+    client: Client,
+    session: Session,
+}
+
+async fn start(fakes: &Fakes, data: &Path, clock: Arc<dyn Clock>) -> App {
+    let app = InProcess::start(fakes.env(data), clock).await.unwrap();
+    let client = Client::new(app.addr()).unwrap();
+    let token = std::fs::read_to_string(data.join("setup-token")).unwrap();
+    client.setup(token.trim_end(), PASSWORD).await.unwrap();
+    let session = client.login(PASSWORD).await.unwrap();
+    App {
+        app,
+        client,
+        session,
+    }
+}
+
+impl App {
+    async fn call(&self, method: Method, path: &str, body: Option<&Value>, status: u16) -> Value {
+        let reply = self
+            .client
+            .send(method, path, Auth::Session(&self.session), body)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, status, "{path}: {}", reply.text());
+        if status == 204 {
+            Value::Null
+        } else {
+            reply.json()
+        }
+    }
+
+    /// Creates a rule on new markets, which needs the lifecycle socket and the catalogue;
+    /// paused when `enabled` is false. Returns its id.
+    async fn new_markets_rule(&self, enabled: bool) -> String {
+        let body = json!({
+            "schema": "polyzing.rule/v1",
+            "name": "New markets",
+            "enabled": enabled,
+            "trigger": {"kind": "market.created"},
+            "routes": [],
+        });
+        let rule = self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+        rule["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn set_status(&self, rule: &str, status: &str) {
+        let body = json!({"status": status});
+        let path = format!("/v1/rules/{rule}/status");
+        self.call(Method::POST, &path, Some(&body), 200).await;
+    }
+
+    async fn stop(self) {
+        self.app.stop().await.unwrap().unwrap();
+    }
+}
+
+async fn real_pause(duration: Duration) {
+    SystemClock
+        .sleep_until(SystemClock.now().saturating_add(duration))
+        .await;
+}
+
+/// Waits until `count` lifecycle sockets are open.
+async fn lifecycle_sockets(fakes: &Fakes, count: usize) {
+    wait_for(PATIENCE, "lifecycle socket count", async || {
+        let open = fakes.lifecycle_sockets();
+        Ok(if open == count {
+            Ok(())
+        } else {
+            Err(format!("{open} open"))
+        })
+    })
+    .await
+    .unwrap();
+}
+
+/// Waits until Gamma has had a request.
+async fn gamma_asked(fakes: &Fakes) {
+    wait_for(PATIENCE, "Gamma request", async || {
+        Ok(if fakes.gamma.requests().is_empty() {
+            Err("none".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+fn manual() -> (ManualClock, Arc<dyn Clock>) {
+    let manual = ManualClock::new(UtcMillis::from_millis(1_796_181_499_946));
+    let clock: Arc<dyn Clock> = Arc::new(manual.clone());
+    (manual, clock)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_zero_rules_no_connection_reaches_any_fake() {
+    let dir = TempDir::new().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let ready = app
+        .client
+        .send(Method::GET, "/readyz", Auth::Anonymous, None)
+        .await
+        .unwrap();
+    assert_eq!(ready.status, 200, "{}", ready.text());
+    real_pause(QUIET).await;
+    assert_eq!(fakes.reached(), None);
+    app.stop().await;
+    assert_eq!(fakes.reached(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_and_deleting_a_rule_starts_and_stops_the_parts_it_needs() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+
+    let rule = app.new_markets_rule(true).await;
+    lifecycle_sockets(&fakes, 1).await;
+    gamma_asked(&fakes).await;
+    // Neither the chain, the Data API nor book shards serve a new-markets rule.
+    assert!(fakes.rpc.calls().is_empty());
+    assert!(fakes.data.requests().is_empty());
+    assert!(fakes.clob.requests().is_empty());
+
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    lifecycle_sockets(&fakes, 0).await;
+    // The catalogue stopped with the socket: its next poll would come 10 s on.
+    let asked = fakes.gamma.requests().len();
+    manual.advance(Duration::from_secs(60));
+    real_pause(QUIET).await;
+    assert_eq!(fakes.gamma.requests().len(), asked);
+    assert_eq!(fakes.lifecycle_sockets(), 0);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_rules_count_as_demand() {
+    let dir = TempDir::new().unwrap();
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+
+    let rule = app.new_markets_rule(false).await;
+    real_pause(QUIET).await;
+    assert_eq!(fakes.reached(), None, "a paused rule needs nothing");
+
+    app.set_status(&rule, "shadow").await;
+    lifecycle_sockets(&fakes, 1).await;
+    gamma_asked(&fakes).await;
+
+    app.set_status(&rule, "paused").await;
+    lifecycle_sockets(&fakes, 0).await;
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_with_parts_running_leaves_no_pending_batch() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let mut page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
+    page["next_cursor"] = Value::Null;
+    let page = serde_json::to_vec(&page).unwrap();
+    fakes.gamma.on("/markets/keyset", move |_| Reply::Body {
+        status: 200,
+        headers: Vec::new(),
+        body: page.clone(),
+    });
+    let app = start(&fakes, &data, Arc::clone(&clock)).await;
+    app.new_markets_rule(true).await;
+    gamma_asked(&fakes).await;
+    // The catalogue's first round ends when Gamma hears nothing more: its watermarks are on the
+    // facts lane then, behind the round's facts.
+    let mut asked = 0;
+    wait_for(PATIENCE, "the catalogue's first round to end", async || {
+        let now = fakes.gamma.requests().len();
+        let settled = now == asked;
+        asked = now;
+        real_pause(Duration::from_millis(500)).await;
+        Ok(if settled {
+            Ok(())
+        } else {
+            Err(format!("{now} requests"))
+        })
+    })
+    .await
+    .unwrap();
+    // The engine drains its lanes before the sources stop, and no sources task may end first.
+    app.stop().await;
+    assert_eq!(fakes.lifecycle_sockets(), 0);
+    let asked = fakes.gamma.requests().len();
+    real_pause(QUIET).await;
+    assert_eq!(fakes.gamma.requests().len(), asked);
+
+    // What the catalogue put on the facts lane is committed: its watermark, behind its facts.
+    let store = SqliteStore::open(&data.join(DATABASE_FILE), clock)
+        .await
+        .unwrap();
+    let cursors = store
+        .source_cursors(&[CursorKey::GammaWatermark(GammaOrder::UpdatedAt)])
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    assert!(
+        matches!(
+            cursors.as_slice(),
+            [SourceCursor::GammaWatermark {
+                order: GammaOrder::UpdatedAt,
+                ..
+            }]
+        ),
+        "{cursors:?}"
+    );
+}
+
+/// The section parsed from `pairs`.
+fn sources(pairs: &[(&str, &str)]) -> Result<SourcesConfig, ConfigError> {
+    SourcesConfig::from_env(&Env::from_pairs(pairs.iter().copied()))
+}
+
+#[test]
+fn the_rpc_section_refuses_plain_schemes_off_loopback() {
+    let secure = [
+        (RPC_WSS, "wss://rpc.example.com/v2/s3cr3t-key"),
+        (RPC_HTTPS, "https://rpc.example.com/v2/s3cr3t-key"),
+    ];
+    assert_eq!(sources(&secure).unwrap().providers.len(), 1);
+    let refused = [
+        (
+            RPC_WSS,
+            "ws://rpc.example.com/v2/s3cr3t-key",
+            "https://rpc.example.com/v2/s3cr3t-key",
+        ),
+        (
+            RPC_HTTPS,
+            "wss://rpc.example.com/v2/s3cr3t-key",
+            "http://rpc.example.com/v2/s3cr3t-key",
+        ),
+        (
+            RPC_WSS,
+            "ws://10.0.0.7:8546/s3cr3t-key",
+            "https://10.0.0.7/s3cr3t-key",
+        ),
+        (
+            RPC_HTTPS,
+            "wss://192.168.1.2/s3cr3t-key",
+            "http://192.168.1.2/s3cr3t-key",
+        ),
+        (
+            RPC_WSS,
+            "ws://localhost:8546/s3cr3t-key",
+            "https://localhost/s3cr3t-key",
+        ),
+    ];
+    for (variable, wss, https) in refused {
+        let error = sources(&[(RPC_WSS, wss), (RPC_HTTPS, https)]).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            matches!(&error, ConfigError::Invalid { variable: named, .. } if *named == variable),
+            "{wss} {https}: {text}"
+        );
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(!text.contains("example.com"), "{text}");
+    }
+    // A second provider's plain endpoint is refused as well.
+    let error = sources(&[
+        (RPC_WSS, "wss://a.example.com,ws://b.example.com"),
+        (RPC_HTTPS, "https://a.example.com,https://b.example.com"),
+    ])
+    .unwrap_err();
+    assert!(error.to_string().starts_with(RPC_WSS), "{error}");
+    // Loopback fakes keep plain schemes.
+    for (wss, https) in [
+        ("ws://127.0.0.1:8546", "http://127.0.0.1:8545"),
+        ("ws://[::1]:8546", "http://[::1]:8545"),
+    ] {
+        let config = sources(&[(RPC_WSS, wss), (RPC_HTTPS, https)]).unwrap();
+        assert_eq!(config.providers.len(), 1);
+    }
+}
+
+#[test]
+fn keyless_endpoints_that_bill_compute_units_get_their_plan() {
+    let defaults = sources(&[]).unwrap();
+    let plans: Vec<_> = defaults
+        .providers
+        .iter()
+        .map(|provider| {
+            (
+                provider.name().as_str().to_owned(),
+                format!("{:?}", provider.role()),
+                format!("{:?}", provider.access()),
+                provider
+                    .compute_units()
+                    .map(|plan| (plan.per_call, plan.per_notification, plan.quota)),
+                provider.log_range().get(),
+            )
+        })
+        .collect();
+    let drpc_free = Some((20, 20, 50_000_000));
+    assert_eq!(
+        plans,
+        [
+            (
+                "publicnode".to_owned(),
+                "Hot".to_owned(),
+                "Keyless".to_owned(),
+                None,
+                1_000
+            ),
+            (
+                "drpc".to_owned(),
+                "Standby".to_owned(),
+                "Keyless".to_owned(),
+                drpc_free,
+                100
+            ),
+        ]
+    );
+    // dRPC with a key is a paid plan the governor does not watch.
+    let keyed = sources(&[
+        (
+            RPC_WSS,
+            "wss://lb.drpc.org/ogws?network=polygon&dkey=s3cr3t",
+        ),
+        (
+            RPC_HTTPS,
+            "https://lb.drpc.org/ogrpc?network=polygon&dkey=s3cr3t",
+        ),
+    ])
+    .unwrap();
+    let keyed = &keyed.providers[0];
+    assert_eq!(format!("{:?}", keyed.access()), "Keyed");
+    assert_eq!(keyed.compute_units(), None);
+    // The hot count makes the first providers hot.
+    let both = sources(&[(RPC_HOT, "2")]).unwrap();
+    let roles: Vec<String> = both
+        .providers
+        .iter()
+        .map(|provider| format!("{:?}", provider.role()))
+        .collect();
+    assert_eq!(roles, ["Hot", "Hot"]);
+    for hot in ["0", "3", "-1", "one"] {
+        let error = sources(&[(RPC_HOT, hot)]).unwrap_err();
+        assert!(error.to_string().starts_with(RPC_HOT), "{hot}: {error}");
+    }
+}

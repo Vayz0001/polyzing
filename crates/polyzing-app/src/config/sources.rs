@@ -3,18 +3,109 @@
 //! `POLYZING_DATA_API_URL`, `POLYZING_GAMMA_URL`, `POLYZING_CLOB_URL` and
 //! `POLYZING_CLOB_WS_URL` (A §14, milestone 2).
 //!
-//! Stub: U45 fills [`SourcesConfig`] and sets [`BUILT`]. Frozen by U00b3: the names, and the
-//! signatures of `from_env` and `redacted`.
+//! - `POLYZING_SOURCES`: `auto` (or blank) lets every part run when a rule needs it, `none`
+//!   lets none run, and a comma-separated list of part names (`gamma_catalogue`,
+//!   `clob_lifecycle`, ...; `SourcePart::as_str`) lets only those run. Demand still decides
+//!   whether a part runs, so the variable only ever switches parts off.
+//! - `POLYZING_RPC_WSS` and `POLYZING_RPC_HTTPS`: comma-separated endpoints, one of each per
+//!   provider, paired by position; publicnode then dRPC's keyless endpoint by default. An
+//!   endpoint is `wss` and `https`; `ws` and `http` are refused unless the host is a
+//!   loopback address, because a keyed URL carries its key. An endpoint with a path, a query or
+//!   user info is keyed. A keyless dRPC endpoint bills compute units, so it gets dRPC's free plan,
+//!   which the CU governor watches, and its 100-block log range.
+//! - `POLYZING_RPC_HOT`: how many providers, from the first, run hot (default 1).
+//! - `POLYZING_CONTRACTS_FILE`: a JSON registry replacing the built-in one
+//!   (`ContractRegistry::from_json`); read once at startup.
+//! - The four Polymarket URLs: the Data API, Gamma and CLOB REST origins, and the CLOB market
+//!   socket. Each is `https` or `wss` off loopback, with no user info or query; a REST URL is
+//!   an origin.
+//!
+//! The RPC section is parsed and validated now; the chain source that uses it is wired by U45b.
+//! `Debug` and `polyzing config check` show RPC endpoints as scheme, host and port only. No
+//! error echoes a URL.
+//!
+//! Frozen by U00b3: the names, and the signatures of `from_env` and `redacted`.
+
+use std::collections::BTreeSet;
+use std::io::Read as _;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+
+use polyzing_core::seams::SourcePart;
+use polyzing_sources::chain::ProviderName;
+use polyzing_sources::chain::contracts::ContractRegistry;
+use polyzing_sources::chain::governor::DRPC_FREE;
+use polyzing_sources::chain::provider::{
+    Access, DRPC_FREE_LOG_RANGE, ProviderConfig, ProviderRole,
+};
+use url::{Host, Url};
 
 use super::{ConfigError, ConfigLine, Env};
 
-/// Whether this section is built: it is parsed only while true. U45 sets it when it fills
-/// the section.
-pub const BUILT: bool = false;
+/// Whether this section is built: it is parsed only while true.
+pub const BUILT: bool = true;
 
-/// The Polymarket sources. Fields: U45.
+/// The variable that switches source parts off.
+pub const SOURCES: &str = "POLYZING_SOURCES";
+/// The variable listing the RPC providers' socket endpoints.
+pub const RPC_WSS: &str = "POLYZING_RPC_WSS";
+/// The variable listing the RPC providers' HTTP endpoints.
+pub const RPC_HTTPS: &str = "POLYZING_RPC_HTTPS";
+/// The variable giving how many providers run hot.
+pub const RPC_HOT: &str = "POLYZING_RPC_HOT";
+/// The variable naming the contracts file.
+pub const CONTRACTS_FILE: &str = "POLYZING_CONTRACTS_FILE";
+/// The variable giving the Data API's origin.
+pub const DATA_API_URL: &str = "POLYZING_DATA_API_URL";
+/// The variable giving Gamma's origin.
+pub const GAMMA_URL: &str = "POLYZING_GAMMA_URL";
+/// The variable giving the CLOB's REST origin.
+pub const CLOB_URL: &str = "POLYZING_CLOB_URL";
+/// The variable giving the CLOB market socket's URL.
+pub const CLOB_WS_URL: &str = "POLYZING_CLOB_WS_URL";
+
+/// The default socket endpoints: publicnode (hot), then dRPC's keyless endpoint (A §3.3).
+pub const DEFAULT_RPC_WSS: &str = "wss://polygon-bor-rpc.publicnode.com,wss://polygon.drpc.org";
+/// The default HTTP endpoints, paired with [`DEFAULT_RPC_WSS`].
+pub const DEFAULT_RPC_HTTPS: &str =
+    "https://polygon-bor-rpc.publicnode.com,https://polygon.drpc.org";
+/// The default Data API origin.
+pub const DEFAULT_DATA_API_URL: &str = "https://data-api.polymarket.com";
+/// The default Gamma origin.
+pub const DEFAULT_GAMMA_URL: &str = "https://gamma-api.polymarket.com";
+/// The default CLOB REST origin.
+pub const DEFAULT_CLOB_URL: &str = "https://clob.polymarket.com";
+/// The default CLOB market socket.
+pub const DEFAULT_CLOB_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+
+/// The most RPC providers.
+pub const MAX_PROVIDERS: usize = 8;
+
+/// A contracts file is never longer than this: the registry lists about a dozen contracts.
+pub const MAX_CONTRACTS_FILE_BYTES: usize = 1 << 20;
+
+/// The Polymarket sources. `Debug` shows RPC endpoints without their paths or queries.
 #[derive(Clone, Debug)]
-pub struct SourcesConfig {}
+pub struct SourcesConfig {
+    /// The parts `POLYZING_SOURCES` switched off.
+    pub off: BTreeSet<SourcePart>,
+    /// The RPC providers, hot ones first.
+    pub providers: Vec<ProviderConfig>,
+    /// The contract registry.
+    pub contracts: ContractRegistry,
+    /// The contracts file it was read from; `None` for the built-in registry.
+    pub contracts_file: Option<PathBuf>,
+    /// The Data API's origin.
+    pub data_api_url: Url,
+    /// Gamma's origin.
+    pub gamma_url: Url,
+    /// The CLOB's REST origin.
+    pub clob_url: Url,
+    /// The CLOB market socket.
+    pub clob_ws_url: Url,
+    /// `POLYZING_RPC_WSS` and `_RPC_HTTPS` as `config check` shows them: scheme, host and port.
+    rpc_shown: [String; 2],
+}
 
 impl SourcesConfig {
     /// Parses the section from `env`.
@@ -22,15 +113,496 @@ impl SourcesConfig {
     /// # Errors
     ///
     /// [`ConfigError`] naming the first invalid variable.
-    #[expect(clippy::todo, reason = "stub: U45")]
-    pub fn from_env(_env: &Env) -> Result<Self, ConfigError> {
-        todo!()
+    pub fn from_env(env: &Env) -> Result<Self, ConfigError> {
+        let off = parse_off(value(env, SOURCES).unwrap_or("auto"))?;
+        let (providers, rpc_shown) = parse_providers(env)?;
+        let contracts_file = value(env, CONTRACTS_FILE).map(PathBuf::from);
+        let contracts = match &contracts_file {
+            Some(path) => read_contracts(path)?,
+            None => ContractRegistry::polygon(),
+        };
+        Ok(Self {
+            off,
+            providers,
+            contracts,
+            contracts_file,
+            data_api_url: origin(env, DATA_API_URL, DEFAULT_DATA_API_URL)?,
+            gamma_url: origin(env, GAMMA_URL, DEFAULT_GAMMA_URL)?,
+            clob_url: origin(env, CLOB_URL, DEFAULT_CLOB_URL)?,
+            clob_ws_url: socket(env, CLOB_WS_URL, DEFAULT_CLOB_WS_URL)?,
+            rpc_shown,
+        })
     }
 
-    /// The section's variables for `polyzing config check`, secrets redacted.
+    /// The section's variables for `polyzing config check`, secrets redacted: RPC endpoints as
+    /// scheme, host and port, since a keyed endpoint's path or query carries its key.
     #[must_use]
-    #[expect(clippy::todo, reason = "stub: U45")]
     pub fn redacted(&self) -> Vec<ConfigLine> {
-        todo!()
+        let hot = self
+            .providers
+            .iter()
+            .filter(|provider| provider.role() == ProviderRole::Hot)
+            .count();
+        let line = |variable, value: String| ConfigLine { variable, value };
+        vec![
+            line(SOURCES, self.sources_value()),
+            line(RPC_WSS, self.rpc_shown[0].clone()),
+            line(RPC_HTTPS, self.rpc_shown[1].clone()),
+            line(RPC_HOT, hot.to_string()),
+            line(
+                CONTRACTS_FILE,
+                self.contracts_file
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            ),
+            line(DATA_API_URL, self.data_api_url.to_string()),
+            line(GAMMA_URL, self.gamma_url.to_string()),
+            line(CLOB_URL, self.clob_url.to_string()),
+            line(CLOB_WS_URL, self.clob_ws_url.to_string()),
+        ]
+    }
+
+    /// `POLYZING_SOURCES` as it takes effect.
+    fn sources_value(&self) -> String {
+        if self.off.is_empty() {
+            return "auto".to_owned();
+        }
+        let allowed: Vec<&str> = SourcePart::ALL
+            .iter()
+            .filter(|part| !self.off.contains(part))
+            .map(|part| part.as_str())
+            .collect();
+        if allowed.is_empty() {
+            "none".to_owned()
+        } else {
+            allowed.join(",")
+        }
+    }
+}
+
+/// The trimmed value of `name`; `None` when unset or blank.
+fn value<'a>(env: &'a Env, name: &str) -> Option<&'a str> {
+    env.get(name).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn invalid(variable: &'static str, reason: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        variable,
+        reason: reason.into(),
+    }
+}
+
+/// The parts `text` switches off.
+fn parse_off(text: &str) -> Result<BTreeSet<SourcePart>, ConfigError> {
+    let allowed: BTreeSet<SourcePart> = match text {
+        "auto" => return Ok(BTreeSet::new()),
+        "none" => BTreeSet::new(),
+        list => list
+            .split(',')
+            .map(|name| {
+                let name = name.trim();
+                name.parse::<SourcePart>().map_err(|_| {
+                    let names: Vec<&str> =
+                        SourcePart::ALL.iter().map(|part| part.as_str()).collect();
+                    invalid(
+                        SOURCES,
+                        format!(
+                            "{name:?} is not a source part; use auto, none or names from {}",
+                            names.join(", ")
+                        ),
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    Ok(SourcePart::ALL
+        .into_iter()
+        .filter(|part| !allowed.contains(part))
+        .collect())
+}
+
+/// Whether `url`'s host is a loopback address. Names are not resolved, so `localhost` is not.
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(_)) | None => false,
+    }
+}
+
+/// `text` as a URL of `secure` scheme, or of `plain` scheme on a loopback host, with a host.
+/// Errors name the entry, never the URL, which may carry a key.
+fn endpoint(
+    variable: &'static str,
+    entry: &str,
+    text: &str,
+    (secure, plain): (&str, &str),
+) -> Result<Url, ConfigError> {
+    let url = Url::parse(text).map_err(|error| invalid(variable, format!("{entry}: {error}")))?;
+    if url.host_str().is_none() {
+        return Err(invalid(variable, format!("{entry}: names no host")));
+    }
+    let scheme = url.scheme();
+    if scheme == plain && !is_loopback(&url) {
+        return Err(invalid(
+            variable,
+            format!(
+                "{entry}: {plain}:// is allowed only for a loopback address, since a keyed URL \
+                 carries its key; use {secure}://"
+            ),
+        ));
+    }
+    if scheme != secure && scheme != plain {
+        return Err(invalid(variable, format!("{entry}: use {secure}://")));
+    }
+    Ok(url)
+}
+
+/// The comma-separated entries of `variable`, or of `default` when it is unset or blank.
+fn entries<'a>(env: &'a Env, variable: &str, default: &'a str) -> Vec<&'a str> {
+    value(env, variable)
+        .unwrap_or(default)
+        .split(',')
+        .map(str::trim)
+        .collect()
+}
+
+/// The RPC providers of `POLYZING_RPC_WSS`, `_RPC_HTTPS` and `_RPC_HOT`, and both lists as
+/// `config check` shows them.
+fn parse_providers(env: &Env) -> Result<(Vec<ProviderConfig>, [String; 2]), ConfigError> {
+    let sockets = entries(env, RPC_WSS, DEFAULT_RPC_WSS);
+    let https = entries(env, RPC_HTTPS, DEFAULT_RPC_HTTPS);
+    if sockets.len() > MAX_PROVIDERS {
+        return Err(invalid(
+            RPC_WSS,
+            format!("at most {MAX_PROVIDERS} providers"),
+        ));
+    }
+    if sockets.len() != https.len() {
+        return Err(invalid(
+            RPC_HTTPS,
+            format!(
+                "lists {} endpoints and {RPC_WSS} {}; give one of each per provider",
+                https.len(),
+                sockets.len()
+            ),
+        ));
+    }
+    let hot = match value(env, RPC_HOT) {
+        None => NonZeroUsize::MIN,
+        Some(text) => text
+            .parse::<NonZeroUsize>()
+            .ok()
+            .filter(|hot| hot.get() <= sockets.len())
+            .ok_or_else(|| {
+                invalid(
+                    RPC_HOT,
+                    format!(
+                        "a whole number from 1 to {}, the providers listed",
+                        sockets.len()
+                    ),
+                )
+            })?,
+    };
+    let mut providers: Vec<ProviderConfig> = Vec::with_capacity(sockets.len());
+    let mut shown: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for (index, (socket, http)) in sockets.iter().zip(&https).enumerate() {
+        let entry = format!("entry {}", index.saturating_add(1));
+        let wss = endpoint(RPC_WSS, &entry, socket, ("wss", "ws"))?;
+        let https = endpoint(RPC_HTTPS, &entry, http, ("https", "http"))?;
+        let taken: Vec<&str> = providers
+            .iter()
+            .map(|known| known.name().as_str())
+            .collect();
+        let name = provider_name(&wss, index, &taken)
+            .map_err(|_| invalid(RPC_WSS, format!("{entry}: cannot name the provider")))?;
+        let role = if index < hot.get() {
+            ProviderRole::Hot
+        } else {
+            ProviderRole::Standby
+        };
+        shown[0].push(wss.origin().ascii_serialization());
+        shown[1].push(https.origin().ascii_serialization());
+        let keyed = is_keyed(&wss) || is_keyed(&https);
+        let drpc = is_drpc(&wss) || is_drpc(&https);
+        let config = ProviderConfig::new(name, role, wss, https)
+            .map_err(|error| invalid(RPC_WSS, format!("{entry}: {error}")))?;
+        let config = if keyed {
+            config.with_access(Access::Keyed)
+        } else if drpc {
+            config
+                .with_compute_units(DRPC_FREE)
+                .with_log_range(DRPC_FREE_LOG_RANGE)
+        } else {
+            config
+        };
+        providers.push(config);
+    }
+    Ok((providers, shown.map(|origins| origins.join(","))))
+}
+
+/// Whether `url` carries more than a host: a path, a query or user info, where keys go.
+fn is_keyed(url: &Url) -> bool {
+    !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || !matches!(url.path(), "" | "/")
+}
+
+/// Whether `url` is dRPC's.
+fn is_drpc(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host == "drpc.org" || host.ends_with(".drpc.org"))
+}
+
+/// A provider's name for logs and the health page: `publicnode` and `drpc` by host, otherwise
+/// `rpc-<position>`, never the host itself, which some providers make from the key; a name taken
+/// already gets its position appended.
+fn provider_name(
+    url: &Url,
+    index: usize,
+    taken: &[&str],
+) -> Result<ProviderName, polyzing_sources::chain::InvalidProviderName> {
+    let position = index.saturating_add(1);
+    let host = url.host_str().unwrap_or_default();
+    let known = [("publicnode.com", "publicnode"), ("drpc.org", "drpc")]
+        .into_iter()
+        .find(|(domain, _)| host == *domain || host.ends_with(&format!(".{domain}")))
+        .map(|(_, label)| label);
+    let name = match known {
+        Some(label) if !taken.contains(&label) => label.to_owned(),
+        Some(label) => format!("{label}-{position}"),
+        None => format!("rpc-{position}"),
+    };
+    ProviderName::new(&name)
+}
+
+/// `variable`'s URL as an http(s) origin, `https` off loopback.
+fn origin(env: &Env, variable: &'static str, default: &str) -> Result<Url, ConfigError> {
+    let url = endpoint(
+        variable,
+        "the URL",
+        value(env, variable).unwrap_or(default),
+        ("https", "http"),
+    )?;
+    if is_keyed(&url) {
+        return Err(invalid(
+            variable,
+            "an origin only: no path, query or user info",
+        ));
+    }
+    Ok(url)
+}
+
+/// `variable`'s socket URL, `wss` off loopback, with no query or user info.
+fn socket(env: &Env, variable: &'static str, default: &str) -> Result<Url, ConfigError> {
+    let url = endpoint(
+        variable,
+        "the URL",
+        value(env, variable).unwrap_or(default),
+        ("wss", "ws"),
+    )?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
+        return Err(invalid(variable, "no query or user info"));
+    }
+    Ok(url)
+}
+
+/// The registry in the file at `path`. Blocking: config is read once at startup.
+fn read_contracts(path: &Path) -> Result<ContractRegistry, ConfigError> {
+    let unreadable = |source| ConfigError::Unreadable {
+        variable: CONTRACTS_FILE,
+        source,
+    };
+    // Checked before the open, which would block on a FIFO.
+    if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
+        return Err(invalid(CONTRACTS_FILE, "not a regular file"));
+    }
+    let mut text = String::new();
+    let limit = u64::try_from(MAX_CONTRACTS_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    std::fs::File::open(path)
+        .map_err(unreadable)?
+        .take(limit)
+        .read_to_string(&mut text)
+        .map_err(unreadable)?;
+    if text.len() > MAX_CONTRACTS_FILE_BYTES {
+        return Err(invalid(
+            CONTRACTS_FILE,
+            format!("the file is longer than {MAX_CONTRACTS_FILE_BYTES} bytes"),
+        ));
+    }
+    ContractRegistry::from_json(&text).map_err(|error| invalid(CONTRACTS_FILE, error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_testkit::tempdir::TempDir;
+
+    use super::*;
+
+    fn parse(pairs: &[(&str, &str)]) -> Result<SourcesConfig, ConfigError> {
+        SourcesConfig::from_env(&Env::from_pairs(pairs.iter().copied()))
+    }
+
+    fn refused(pairs: &[(&str, &str)]) -> String {
+        parse(pairs).unwrap_err().to_string()
+    }
+
+    fn shown(config: &SourcesConfig, variable: &str) -> String {
+        config
+            .redacted()
+            .into_iter()
+            .find(|line| line.variable == variable)
+            .unwrap()
+            .value
+    }
+
+    #[test]
+    fn defaults_are_polymarket_publicnode_and_drpc_with_every_part_allowed() {
+        let config = parse(&[]).unwrap();
+        assert!(config.off.is_empty());
+        assert_eq!(
+            config.data_api_url.as_str(),
+            "https://data-api.polymarket.com/"
+        );
+        assert_eq!(config.clob_ws_url.as_str(), DEFAULT_CLOB_WS_URL);
+        assert_eq!(config.contracts, ContractRegistry::polygon());
+        assert_eq!(shown(&config, SOURCES), "auto");
+        assert_eq!(shown(&config, RPC_HOT), "1");
+        // Blank is unset.
+        let blank = parse(&[(SOURCES, " "), (RPC_WSS, ""), (RPC_HOT, "")]).unwrap();
+        assert!(blank.off.is_empty());
+        assert_eq!(blank.providers.len(), 2);
+    }
+
+    #[test]
+    fn sources_can_only_switch_parts_off() {
+        let none = parse(&[(SOURCES, "none")]).unwrap();
+        assert_eq!(none.off, SourcePart::ALL.into_iter().collect());
+        assert_eq!(shown(&none, SOURCES), "none");
+        let some = parse(&[(SOURCES, "clob_lifecycle, gamma_catalogue,clob_lifecycle")]).unwrap();
+        assert_eq!(some.off.len(), SourcePart::ALL.len() - 2);
+        assert!(!some.off.contains(&SourcePart::GammaCatalogue));
+        assert!(!some.off.contains(&SourcePart::ClobLifecycle));
+        assert_eq!(shown(&some, SOURCES), "gamma_catalogue,clob_lifecycle");
+        for bad in ["chain", "auto,none", "gamma_catalogue,", "ALL"] {
+            assert!(refused(&[(SOURCES, bad)]).starts_with(SOURCES), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rpc_lists_pair_up_and_never_show_their_keys() {
+        let keyed = parse(&[
+            (
+                RPC_WSS,
+                "wss://polygon.example.com/v2/k3y,wss://polygon.drpc.org",
+            ),
+            (
+                RPC_HTTPS,
+                "https://polygon.example.com/v2/k3y,https://polygon.drpc.org",
+            ),
+        ])
+        .unwrap();
+        let names: Vec<&str> = keyed
+            .providers
+            .iter()
+            .map(|provider| provider.name().as_str())
+            .collect();
+        assert_eq!(names, ["rpc-1", "drpc"]);
+        assert_eq!(keyed.providers[0].access(), Access::Keyed);
+        let shown_wss = shown(&keyed, RPC_WSS);
+        assert_eq!(
+            shown_wss,
+            "wss://polygon.example.com,wss://polygon.drpc.org"
+        );
+        assert!(!format!("{keyed:?}").contains("k3y"));
+        // A second keyless dRPC endpoint gets its own name and the plan too.
+        let twice = parse(&[
+            (RPC_WSS, "wss://polygon.drpc.org,wss://polygon.drpc.org"),
+            (
+                RPC_HTTPS,
+                "https://polygon.drpc.org,https://polygon.drpc.org",
+            ),
+        ])
+        .unwrap();
+        let names: Vec<&str> = twice
+            .providers
+            .iter()
+            .map(|provider| provider.name().as_str())
+            .collect();
+        assert_eq!(names, ["drpc", "drpc-2"]);
+        assert!(
+            twice
+                .providers
+                .iter()
+                .all(|provider| provider.compute_units() == Some(DRPC_FREE))
+        );
+        let short = refused(&[
+            (RPC_WSS, "wss://a.example.com"),
+            (RPC_HTTPS, "https://a.example.com,https://b.example.com"),
+        ]);
+        assert!(short.starts_with(RPC_HTTPS), "{short}");
+        let many = ["wss://a.example.com"; MAX_PROVIDERS + 1].join(",");
+        assert!(refused(&[(RPC_WSS, many.as_str())]).starts_with(RPC_WSS));
+        for bad in ["not a url", "ftp://a.example.com", "wss://"] {
+            let text = refused(&[(RPC_WSS, bad), (RPC_HTTPS, "https://a.example.com")]);
+            assert!(text.starts_with(RPC_WSS), "{bad}: {text}");
+        }
+    }
+
+    #[test]
+    fn polymarket_urls_are_secure_origins_off_loopback() {
+        let fakes = parse(&[
+            (DATA_API_URL, "http://127.0.0.1:18001"),
+            (CLOB_WS_URL, "ws://127.0.0.1:18002/ws/market"),
+        ])
+        .unwrap();
+        assert_eq!(fakes.data_api_url.as_str(), "http://127.0.0.1:18001/");
+        for (variable, bad) in [
+            (DATA_API_URL, "http://data-api.polymarket.com"),
+            (GAMMA_URL, "https://gamma-api.polymarket.com/markets"),
+            (CLOB_URL, "https://user:pw@clob.polymarket.com"),
+            (
+                CLOB_WS_URL,
+                "ws://ws-subscriptions-clob.polymarket.com/ws/market",
+            ),
+            (
+                CLOB_WS_URL,
+                "wss://ws-subscriptions-clob.polymarket.com/ws/market?k=1",
+            ),
+            (GAMMA_URL, "wss://gamma-api.polymarket.com"),
+        ] {
+            let text = refused(&[(variable, bad)]);
+            assert!(text.starts_with(variable), "{bad}: {text}");
+            assert!(!text.contains("pw@"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_contracts_file_replaces_the_registry_or_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("contracts.json");
+        let text = r#"{"contracts": [{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}]}"#;
+        std::fs::write(&path, text).unwrap();
+        let path_text = path.to_str().unwrap();
+        let config = parse(&[(CONTRACTS_FILE, path_text)]).unwrap();
+        assert_eq!(config.contracts.contracts().len(), 1);
+        assert_eq!(shown(&config, CONTRACTS_FILE), path_text);
+        std::fs::write(&path, r#"{"contracts": []}"#).unwrap();
+        assert!(refused(&[(CONTRACTS_FILE, path_text)]).starts_with(CONTRACTS_FILE));
+        std::fs::write(&path, vec![b' '; MAX_CONTRACTS_FILE_BYTES + 1]).unwrap();
+        assert!(refused(&[(CONTRACTS_FILE, path_text)]).contains("longer than"));
+        let missing = dir.path().join("absent.json");
+        assert!(matches!(
+            parse(&[(CONTRACTS_FILE, missing.to_str().unwrap())]),
+            Err(ConfigError::Unreadable {
+                variable: CONTRACTS_FILE,
+                ..
+            })
+        ));
+        assert!(
+            refused(&[(CONTRACTS_FILE, dir.path().to_str().unwrap())]).contains("regular file")
+        );
     }
 }
