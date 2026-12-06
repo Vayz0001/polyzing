@@ -20,7 +20,8 @@
 //! or is given up, since a position delta must come out in order. A removal
 //! orphans its whole block: the block's held logs are dropped, and a fetch of it is ignored until
 //! a live log of the block arrives again. Held logs and refetches the late floor passes are
-//! discarded and reported, never released out of order.
+//! discarded and reported, never released out of order; each discarded log is handed back whole
+//! ([`Sequencer::take_lapsed`]), so the chain task can ask for it again by its block's hash.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -138,7 +139,9 @@ pub enum Release {
     /// A released log that a reorg removed, as the removal notification carried it.
     Removed(SequencedLog),
     /// A held log's wallet and token, discarded unreleased because the late floor passed its
-    /// block: that position at that block is not known in order.
+    /// block: that position at that block is not known in order until the log comes again late.
+    /// The log itself comes out of [`Sequencer::take_lapsed`], for the chain task to ask for by
+    /// its block's hash when a sweep's range leaves it out.
     Lapsed(HeldPair),
     /// An outstanding refetch the late floor passed, given up; what it would have found is
     /// missing.
@@ -285,6 +288,8 @@ pub struct Sequencer {
     /// Each block hash seen, with its block and its [`SequencedLog::observed`] stamp.
     seen: HashMap<BlockHash, (BlockNumber, u64)>,
     outbox: Vec<Release>,
+    /// Held logs discarded unreleased, until [`Sequencer::take_lapsed`] takes them.
+    lapsed: Vec<SequencedLog>,
     /// Keys below this block are forgotten, and a log arriving there is late.
     forgotten_below: BlockNumber,
     /// The last observation stamp handed out.
@@ -316,6 +321,7 @@ impl Sequencer {
             orphaned: HashMap::new(),
             seen: HashMap::new(),
             outbox: Vec::new(),
+            lapsed: Vec::new(),
             forgotten_below: BlockNumber::new(0),
             observed: 0,
             requests: 0,
@@ -590,6 +596,16 @@ impl Sequencer {
     /// Everything released since the last call, in release order.
     pub fn drain(&mut self) -> Vec<Release> {
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Every held log discarded unreleased since the last call, each once, in block and log index
+    /// order: the logs behind the [`Release::Lapsed`] pairs, with the block hash, subscription and
+    /// provider a refetch by hash needs. Each is kept until taken, so a caller takes them with
+    /// each [`Sequencer::drain`].
+    pub fn take_lapsed(&mut self) -> Vec<SequencedLog> {
+        let mut lapsed = std::mem::take(&mut self.lapsed);
+        lapsed.sort_by_key(|entry| (entry.log.block, entry.log.key.log_index, entry.log.key));
+        lapsed
     }
 
     /// The state of the log `key`, while it is retained.
@@ -1116,6 +1132,7 @@ impl Sequencer {
                         token,
                     }),
             );
+            self.lapsed.push(entry);
         }
         gave_up.sort_by(|a, b| {
             (a.block, a.subscription, a.block_hash).cmp(&(b.block, b.subscription, b.block_hash))

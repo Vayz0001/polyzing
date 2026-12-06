@@ -2948,7 +2948,10 @@ where
             .iter()
             .filter_map(|lacking| match lacking {
                 Lacking::Seen { key, block, .. } if round.confirm.contains(key) => Some(*block),
-                Lacking::Seen { .. } | Lacking::Held(_) | Lacking::Retracted { .. } => None,
+                Lacking::Seen { .. }
+                | Lacking::Held(_)
+                | Lacking::Lapsed(_)
+                | Lacking::Retracted { .. } => None,
             })
             .chain(self.owed_from)
             .min();
@@ -3097,6 +3100,9 @@ where
     ) -> Result<(), ChainError> {
         let confirms =
             |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
+        for log in late.iter().filter(|log| !log.removed) {
+            self.pending.settle_lapsed(log.block, &log.key);
+        }
         late.retain(|log| {
             !log.removed && (!self.late_handed.contains_key(&log.key) || confirms(log))
         });
@@ -3139,10 +3145,11 @@ where
             .await
     }
 
-    /// What the swept range `from..=to` lacks: released logs still pending, and legs
-    /// `seen_facts` holds, current or retracted, that are not pending here. Also the current
-    /// legs from `seen_from` on that S1's cap passed (`Chain::cap_passed`), whose keys come back
-    /// too: once alerted, each still needs confirming or retracting.
+    /// What the swept range `from..=to` lacks: released logs still pending, lapsed held logs
+    /// still owed up to `to`, and legs `seen_facts` holds, current or retracted, that are not
+    /// pending here. Also the current legs from `seen_from` on that S1's cap passed
+    /// (`Chain::cap_passed`), whose keys come back too: once alerted, each still needs confirming
+    /// or retracting.
     ///
     /// Seen facts last two hours, the engine's lookup window: past it the pruner deletes them, so
     /// a leg that alerted live and that finality reaches over two hours later lacks nothing here.
@@ -3166,6 +3173,12 @@ where
             held.extend(leg_key(&log.log));
             if !evidence.keys.contains(&log.log.key) {
                 lacking.push(Lacking::Held(log.clone()));
+            }
+        }
+        // Owed from below the range too: finality stays below each (`Chain::through`).
+        for log in self.pending.lapsed_through(to) {
+            if self.coverage.covers(&log.log) && !evidence.keys.contains(&log.log.key) {
+                lacking.push(Lacking::Lapsed(log.clone()));
             }
         }
         for fact in seen {
@@ -3220,7 +3233,7 @@ where
     fn retry_filter(&self, lacking: &Lacking) -> Option<(Subscription, LogFilter)> {
         let trades = self.coverage.get(ChainFilter::Trades).is_some();
         match lacking {
-            Lacking::Held(log) => match &log.log.event {
+            Lacking::Held(log) | Lacking::Lapsed(log) => match &log.log.event {
                 ChainEvent::Fill(_) if trades && log.subscription.stream == Stream::Trades => {
                     self.filters.trades()
                 }
@@ -3304,8 +3317,9 @@ where
     }
 
     /// Where the finality step of `round` may go: through what it delivered whole, below the
-    /// sequencer's lowest held block, below what the ledger holds, below a leg it still owes a
-    /// confirmation and below every filter that started since it was planned.
+    /// sequencer's lowest held block, below a lapsed held log still owed to the ledger, below what
+    /// the ledger holds, below a leg it still owes a confirmation and below every filter that
+    /// started since it was planned.
     fn through(
         &self,
         round: &Round,
@@ -3323,6 +3337,12 @@ where
             )
             .chain(self.fills_owed.iter().map(|row| row.block))
             .chain(self.doubtful.values().map(|doubt| doubt.block))
+            .chain(
+                self.pending
+                    .lapsed()
+                    .filter(|log| self.coverage.covers(&log.log))
+                    .map(|log| log.log.block),
+            )
             .chain(self.ledger.held_from())
             .chain(round.unconfirmed)
             .chain(
@@ -3365,6 +3385,7 @@ where
             .collect();
         let found = Evidence::of(refetched.iter().map(|(_, _, log)| log));
         let mut missing = 0_u64;
+        let mut lapsed_missing = 0_u64;
         let mut retracted = Vec::new();
         let mut unconfirmed: Option<BlockNumber> = None;
         for lacking in &round.lacking {
@@ -3400,6 +3421,22 @@ where
                         }
                     }
                 }
+                // Never released, so only the ledger lacks it: a canonical hash that still lacks
+                // it leaves the wallets' positions unknown, never `Known` and wrong. A log found
+                // goes on late below, which settles it.
+                Lacking::Lapsed(log) => {
+                    if reorged {
+                        self.pending.settle_lapsed(log.log.block, &log.log.key);
+                    } else if !found.keys.contains(&log.log.key) {
+                        missing = missing.saturating_add(1);
+                        if self.pending.settle_lapsed(log.log.block, &log.log.key) {
+                            lapsed_missing = lapsed_missing.saturating_add(1);
+                            for wallet in wallets_of(&log.log) {
+                                self.stall(wallet);
+                            }
+                        }
+                    }
+                }
                 // The engine holds the leg retracted already; its stored row goes too, also when
                 // its retraction was still owed when the process stopped.
                 Lacking::Retracted { key, block, hash } => {
@@ -3411,6 +3448,12 @@ where
         }
         round.unconfirmed = unconfirmed;
         self.owed_from = unconfirmed;
+        if lapsed_missing > 0 {
+            warn!(
+                lapsed_missing,
+                "lapsed held logs are missing under canonical hashes; their wallets are stalled"
+            );
+        }
         if missing > 0 {
             warn!(
                 missing,
@@ -3835,6 +3878,7 @@ where
     // --- releases and facts ---
 
     async fn release(&mut self) -> Result<(), ChainError> {
+        self.pending.owe(self.sequencer.take_lapsed());
         let mut released = self.sequencer.drain();
         if released.is_empty() {
             return Ok(());
@@ -4723,11 +4767,7 @@ where
         };
         let floor = BlockNumber::new(head.number.get().saturating_sub(PENDING_CAP_BLOCKS));
         for wallet in self.pending.drop_below(floor) {
-            if self.coverage.get(ChainFilter::Wallet(wallet)).is_some()
-                && self.stalled.insert(wallet)
-            {
-                self.ledger.stalled(wallet);
-            }
+            self.stall(wallet);
         }
         let s1_from = self.coverage.get(ChainFilter::Trades);
         let mut dropped = self.trades_dropped;
@@ -4780,6 +4820,14 @@ where
             }
             held
         });
+    }
+
+    /// Makes a followed `wallet`'s positions `Unknown(finality_stalled)` through the ledger, once
+    /// until finality catches up again.
+    fn stall(&mut self, wallet: Wallet) {
+        if self.coverage.get(ChainFilter::Wallet(wallet)).is_some() && self.stalled.insert(wallet) {
+            self.ledger.stalled(wallet);
+        }
     }
 
     /// Waits for `sending`, publishing the heads and providers again on every change of the

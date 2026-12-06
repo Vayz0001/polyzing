@@ -648,6 +648,8 @@ fn is_trades_filter(filter: &Value) -> bool {
 /// What the fake engine booked, across restarts.
 #[derive(Debug, Default)]
 pub(crate) struct Book {
+    /// The block and wallet of every `Release::Lapsed` the ledger got, in order.
+    pub(crate) lapsed: Vec<(u64, Wallet)>,
     /// First sightings and reinstatements, per fact.
     pub(crate) alerts: BTreeMap<FactKey, u32>,
     pub(crate) retracted: Vec<FactKey>,
@@ -950,7 +952,10 @@ impl WalletLedger for Positions {
                         deltas.retain(|(key, ..)| *key != log.log.key);
                     }
                 }
-                Release::Lapsed(_) | Release::GaveUp(_) => {}
+                Release::Lapsed(pair) => lock(&self.book)
+                    .lapsed
+                    .push((pair.block.get(), pair.wallet)),
+                Release::GaveUp(_) => {}
             }
         }
         Vec::new()
@@ -4035,6 +4040,25 @@ async fn follows_from_one_block_still_leave_the_leg_between_them_to_s1_s_cap() {
 /// provider name; the clock one second before a sweep is due; and 406 blocks mined that no
 /// socket announced, block `n` holding `logs`. Returns `n`.
 async fn sockets_406_blocks_behind(rig: &mut Rig, logs: Vec<Spec>) -> u64 {
+    standby_alone_before_a_sweep(rig).await;
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        for _ in 0..404 {
+            model.mine(Vec::new());
+        }
+        let n = model.mine(logs);
+        model.mine(Vec::new());
+        n
+    };
+    assert_eq!(rig.model().head, before + 406);
+    n
+}
+
+/// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
+/// down, so the standby carries the wallet's sockets and serves the sweeps under the same
+/// provider name; and the clock one second before a sweep is due.
+async fn standby_alone_before_a_sweep(rig: &mut Rig) {
     rig.start_live().await;
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
@@ -4081,18 +4105,6 @@ async fn sockets_406_blocks_behind(rig: &mut Rig, logs: Vec<Spec>) -> u64 {
         rig.tick_alive().await;
         rig.settle().await;
     }
-    let before = rig.model().head;
-    let n = {
-        let mut model = rig.model();
-        for _ in 0..404 {
-            model.mine(Vec::new());
-        }
-        let n = model.mine(logs);
-        model.mine(Vec::new());
-        n
-    };
-    assert_eq!(rig.model().head, before + 406);
-    n
 }
 
 /// Sends `spec`, the log at `index` of block `n`, to the one socket subscription that carries
@@ -4122,6 +4134,92 @@ async fn sweep_took_head(rig: &mut Rig, head: u64) -> bool {
         }
     }
     false
+}
+
+/// The standby alone before a sweep (see [`standby_alone_before_a_sweep`]); block `n`, the first
+/// past the sockets' head, holds a transfer into `followed`, which the range `eth_getLogs` leaves
+/// out when `omitted`; 401 empty blocks follow that no socket announced. The socket brings the
+/// transfer, and its group is still open when a sweep takes the HTTPS head `n + 401`: the late
+/// floor passes the group, and its held transfer lapses. Returns `n`.
+async fn an_open_group_lapses_at_an_https_head(
+    rig: &mut Rig,
+    followed: Wallet,
+    omitted: bool,
+) -> u64 {
+    standby_alone_before_a_sweep(rig).await;
+    let into = Spec::transfer(70_001, wallet(60), followed, 9, 5_000_000);
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        let n = model.mine(vec![into.clone()]);
+        for _ in 0..401 {
+            model.mine(Vec::new());
+        }
+        n
+    };
+    assert_eq!(n, before + 1);
+    if omitted {
+        rig.model().range_omit_logs.insert((n, 0));
+    }
+    send_log(rig, n, 0, &into).await;
+    assert!(
+        sweep_took_head(rig, n + 401).await,
+        "precondition: a sweep took the HTTPS head while the group was open"
+    );
+    assert!(
+        rig.book().lapsed.contains(&(n, followed)),
+        "precondition: the held transfer lapsed; {:?}",
+        rig.book().lapsed
+    );
+    n
+}
+
+/// Asserts that the ledger took the transfer into `followed` at `n` once and in order, with
+/// nothing stalled.
+fn took_once_in_order(rig: &Rig, followed: Wallet, n: u64) {
+    let book = rig.book();
+    assert_eq!(
+        book.pair_trace
+            .get(&(followed, TokenId::from_be_bytes(word(9))))
+            .cloned()
+            .unwrap_or_default(),
+        vec![(n, 0, 5_000_000)],
+        "the lapsed transfer reaches the ledger once"
+    );
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}
+
+/// A group an HTTPS head lapsed is owed to the ledger: the range leaves its log out, so the check
+/// asks for its block by hash and hands the log on late before finality passes the block.
+#[tokio::test]
+async fn an_https_head_that_lapses_an_open_group_the_range_omits_recovers_its_log() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    let n = an_open_group_lapses_at_an_https_head(&mut rig, followed, true).await;
+    rig.until("finality passes block n", 400, |rig| rig.cursor() > n)
+        .await;
+    took_once_in_order(&rig, followed, n);
+}
+
+/// The same lapse, with a range that returns the log: the sweep hands it on late, once.
+#[tokio::test]
+async fn an_https_head_that_lapses_an_open_group_hands_its_log_on_late() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    let n = an_open_group_lapses_at_an_https_head(&mut rig, followed, false).await;
+    rig.until("finality passes block n", 400, |rig| rig.cursor() > n)
+        .await;
+    took_once_in_order(&rig, followed, n);
 }
 
 /// A block's two transfers of one wallet and token come on two subscriptions of one socket, the

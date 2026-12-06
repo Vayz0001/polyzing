@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use polyzing_core::clock::Clock as _;
-use polyzing_core::ids::{BlockNumber, TokenId};
+use polyzing_core::ids::{BlockNumber, TokenId, Wallet};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
-use polyzing_core::seams::{ChainFilter, PositionState};
+use polyzing_core::seams::{ChainFilter, PositionState, UnknownReason};
 use polyzing_store::chain::{Fill, FillState, GapReason};
 use polyzing_testkit::fake_rpc::FakeRpc;
 
@@ -2911,6 +2911,169 @@ async fn a_wallet_whose_held_log_lapses_stays_exact_as_the_sweep_hands_the_log_l
         Some(&vec![(m, 0, 1_000_000), (n, 0, 600_000)])
     );
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
+
+/// `followed` holds 1,000,000 of token 18 from a transfer from `wallet(87)` final at `m`. After a
+/// restart its backfill and the sweeps fail, so its live logs are held: block `n` holds `held`
+/// alone. 400 blocks on the sequencer has let `held` lapse; then `fault` is applied to the
+/// model, and the sweeps and the backfill work again. Returns `(m, n)`.
+async fn a_held_log_lapses(
+    rig: &mut Rig,
+    followed: Wallet,
+    held: Spec,
+    fault: impl FnOnce(&Rig, u64),
+) -> (u64, u64) {
+    rig.start_live().await;
+    let earlier = Spec::transfer(held.tx + 1_000, wallet(87), followed, 18, 1_000_000);
+    let m = rig.block(vec![earlier]).await;
+    rig.until("finality passes the first transfer", 30, |rig| {
+        rig.cursor() >= m
+    })
+    .await;
+    assert_eq!(size(rig, followed, 18), 1_000_000);
+    rig.kill().await;
+    rig.down((0..100).map(|_| Vec::new()).collect());
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = true;
+        model.fail_backfill_of = Some(followed);
+    }
+    rig.start_live().await;
+    // The backfill is given up meanwhile; the heads keep the sockets open.
+    for _ in 0..40 {
+        rig.tick_alive().await;
+    }
+    let n = rig.block(vec![held]).await;
+    for _ in 0..400 {
+        rig.block(Vec::new()).await;
+    }
+    rig.until("the held log lapses", 30, |rig| {
+        rig.book().lapsed.contains(&(n, followed))
+    })
+    .await;
+    assert!(rig.cursor() < n, "finality waited for the sweeps");
+    fault(rig, n);
+    {
+        let mut model = rig.model();
+        model.fail_sweeps = false;
+        model.fail_backfill_of = None;
+    }
+    (m, n)
+}
+
+/// A lapsed held log the range leaves out is asked for by its block's hash, and reaches the ledger
+/// late, once and in order, before finality passes its block: the position stays exact.
+#[tokio::test]
+async fn a_held_log_that_lapses_where_the_range_omits_it_is_recovered() {
+    let followed = wallet(88);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let held = Spec::transfer(988, followed, wallet(87), 18, 400_000);
+    let (m, n) = a_held_log_lapses(&mut rig, followed, held, |rig, n| {
+        rig.model().range_omit_logs.insert((n, 0));
+    })
+    .await;
+    rig.until("finality passes the held transfer", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 18), 600_000);
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(18)))
+            .map(|position| &position.state),
+        Some(&PositionState::Known)
+    );
+    assert_eq!(
+        book.pair_trace.get(&(followed, token(18))),
+        Some(&vec![(m, 0, 1_000_000), (n, 0, 600_000)])
+    );
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
+
+/// A lapsed held log no provider returns, by range or by its canonical block's hash, stalls its
+/// wallet, and finality goes on: the position is never left `Known` and wrong.
+#[tokio::test]
+async fn a_held_log_that_lapses_where_no_provider_returns_it_stalls_its_wallet() {
+    let followed = wallet(89);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let held = Spec::transfer(989, followed, wallet(87), 18, 400_000);
+    let (m, n) = a_held_log_lapses(&mut rig, followed, held, |rig, n| {
+        rig.model().omit_logs.insert((n, 0));
+    })
+    .await;
+    rig.until("finality passes the held transfer", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    let book = rig.book();
+    assert!(book.stalled.contains(&followed), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(18)))
+            .map(|position| &position.state),
+        Some(&PositionState::Unknown(UnknownReason::FinalityStalled))
+    );
+    assert_eq!(
+        book.pair_trace.get(&(followed, token(18))),
+        Some(&vec![(m, 0, 1_000_000)])
+    );
+}
+
+/// A followed wallet's fill, held until it lapsed and left out of the range, is asked for by its
+/// block's hash: its leg alerts once, before finality passes its block.
+#[tokio::test]
+async fn a_held_fill_that_lapses_where_the_range_omits_it_alerts_its_leg() {
+    let followed = wallet(91);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let fill = Spec::fill(991, followed, Some(wallet(87)), 18, 2_000_000);
+    let (_, n) = a_held_log_lapses(&mut rig, followed, fill.clone(), |rig, n| {
+        rig.model().range_omit_logs.insert((n, 0));
+    })
+    .await;
+    rig.until("finality passes the held fill", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(rig.alerts(&fill.leg()), 1);
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(
+        book.ledger_legs.contains(&fill.leg()),
+        "{:?}",
+        book.ledger_legs
+    );
+}
+
+/// A lapsed held log whose block a reorg replaced is owed no more: the canonical block lacks it,
+/// nothing is stalled and finality goes on.
+#[tokio::test]
+async fn a_held_log_that_lapses_in_a_block_a_reorg_replaced_is_owed_no_more() {
+    let followed = wallet(89);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let held = Spec::transfer(990, followed, wallet(87), 18, 400_000);
+    let (m, n) = a_held_log_lapses(&mut rig, followed, held, |rig, n| {
+        rig.model().reorg(n, &[990]);
+    })
+    .await;
+    rig.until("finality passes the reorged block", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(size(&rig, followed, 18), 1_000_000);
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(18)))
+            .map(|position| &position.state),
+        Some(&PositionState::Known)
+    );
+    assert_eq!(
+        book.pair_trace.get(&(followed, token(18))),
+        Some(&vec![(m, 0, 1_000_000)])
+    );
 }
 
 /// S1 live while recorded revisions cannot be read, for two hours: its trades' batches wait, the

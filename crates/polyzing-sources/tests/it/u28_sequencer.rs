@@ -1316,6 +1316,48 @@ fn a_refetch_the_late_floor_passes_is_given_up_and_reported() {
     assert!(!sequencer.give_up(&refetches[0]));
 }
 
+/// Each held log the late floor discards is taken back whole and once, in block and log index
+/// order, with the provider and subscription it came in under: a paused wallet's, an open
+/// group's and one an outstanding refetch held. One a removal dropped first is not among them.
+#[test]
+fn the_held_logs_the_late_floor_discards_are_taken_whole_once() {
+    let (clock, mut sequencer) = sequencer();
+    let paused = transfer(at(N, 1, 2), wallet(9), wallet(1), token(1));
+    let dropped = transfer(at(N + 3, 2, 3), wallet(1), wallet(9), token(1));
+    let refetched = transfer(at(N + 1, 3, 1), wallet(8), wallet(3), token(3));
+    let grouped = transfer(at(N + 2, 4, 4), wallet(9), wallet(2), token(2));
+    sequencer.pause_wallet(wallet(1));
+    sequencer.on_log(&alpha(), S3, paused.clone());
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    sequencer.on_log(&alpha(), S3, dropped.clone());
+    assert_eq!(
+        sequencer.on_log(&alpha(), S3, removed(dropped)),
+        Arrival::Removed
+    );
+    sequencer.on_log(&gamma(), S3, refetched.clone());
+    clock.advance(FALLBACK_CLOSE);
+    assert_eq!(sequencer.close_expired().len(), 1);
+    sequencer.on_log(&beta(), S3, grouped.clone());
+    assert!(sequencer.take_lapsed().is_empty());
+
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 4 + RETAINED_BLOCKS));
+    let taken: Vec<(ProviderName, Subscription, DecodedLog)> = sequencer
+        .take_lapsed()
+        .into_iter()
+        .map(|entry| (entry.provider, entry.subscription, entry.log))
+        .collect();
+    assert_eq!(
+        taken,
+        [
+            (alpha(), S3, paused),
+            (gamma(), S3, refetched),
+            (beta(), S3, grouped),
+        ]
+    );
+    assert!(sequencer.take_lapsed().is_empty());
+    assert_eq!(sequencer.lowest_held_block(), None);
+}
+
 /// The fork a leg follows is the one observed last, also when its fill has the lower log index
 /// and so is released first, and whatever the order of one batch.
 #[test]
