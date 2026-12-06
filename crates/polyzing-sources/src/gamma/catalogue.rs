@@ -166,7 +166,8 @@ pub struct Rounds {
     pub run: u64,
     /// When the run's latest round that read every ordering ended without an error, with the
     /// store holding a synced catalogue, whether or not it found anything new. A round after a
-    /// sync that found no market at all is not complete: search has nothing to serve yet.
+    /// sync that found no market at all is not complete, since search has nothing to serve yet,
+    /// until an `updatedAt` poll finds the first market and sets the starting watermark.
     pub last_complete: Option<UtcMillis>,
     /// The run's rounds that failed in a row since then.
     pub failed_in_a_row: u32,
@@ -570,6 +571,11 @@ impl Inner {
                 }))
                 .await?;
             marks.insert(order, newest);
+            // A first `updatedAt` mark set by a poll, after a sync that found no market, is
+            // the starting watermark that sync would have sent: the store is synced from here.
+            if order == GammaOrder::UpdatedAt {
+                self.synced.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }

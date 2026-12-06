@@ -634,6 +634,33 @@ async fn an_empty_first_sync_is_neither_ready_nor_searchable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_first_market_seen_by_a_poll_after_an_empty_sync_makes_the_catalogue_ready() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let empty = br#"{"markets":[],"next_cursor":null}"#.to_vec();
+    let samples = AtomicU32::new(0);
+    fakes.gamma.on("/markets/keyset", move |request| {
+        match order(request).as_deref() {
+            // The sync's first `updatedAt` sample and its walk find nothing; the first market
+            // shows up by the first `updatedAt` poll.
+            Some("updatedAt") if samples.fetch_add(1, Ordering::SeqCst) == 0 => {
+                answer(200, empty.clone())
+            }
+            None => answer(200, empty.clone()),
+            _ => answer(200, keyset_page()),
+        }
+    });
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.new_markets_rule(true).await;
+    lifecycle_sockets(&fakes, 1).await;
+    // Rule demand alone, with no search, brings the catalogue to ready.
+    app.ready_as_time_passes(&manual, 200).await;
+    assert_eq!(app.search("earthquakes").await, 200);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn renewed_demand_reads_starting_while_its_first_round_is_pending() {
     let dir = TempDir::new().unwrap();
     let (manual, clock) = manual();
