@@ -22,8 +22,10 @@
 //! the interest it registers what is new first, then unregisters the versions that went, the order
 //! `Registry::register` asks for, so an edit that keeps its keys keeps their observations and
 //! its socket. A version that stays lets go of only the tokens it lost, so its other tokens keep
-//! their books and open incidents. A key refused for a limit is tried again once the lost keys
-//! are let go, so an edit that swaps one key for another at the limit fits. A registration is checked against its
+//! their books and open incidents. A key refused for a limit takes the place of a lost key on
+//! its token in one step, so an edit that swaps one key for another at the limit fits and the
+//! token, wanted throughout, keeps its socket and book; with no lost key on its token it is tried
+//! again once the lost keys are let go. A registration is checked against its
 //! tenant's limits ([`Controller::with_entitlements`]); a refused one is logged, counted
 //! (`clob_book_registrations_refused_total`) and tried again at the next change of the interest,
 //! and the controller goes on. Registrations name no market, so tokens share sockets in the order
@@ -55,7 +57,7 @@ use std::time::Duration;
 use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::detect::registry::{RegisterError, Registration};
 use polyzing_core::entitlements::{Entitlements, Limits};
-use polyzing_core::ids::{RuleId, RuleVersion, TokenId};
+use polyzing_core::ids::{RuleId, RuleVersion, TenantId, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Need};
 use polyzing_core::seams::{SourcePart, StopSignal, StopTrigger, stop_signal};
 use polyzing_sources::clob::market_state::{MarketState, WatchError};
@@ -561,7 +563,7 @@ impl Controller {
         } else {
             BTreeMap::new()
         };
-        let lost: Vec<BookKey> = self
+        let mut lost: Vec<BookKey> = self
             .books
             .held
             .iter()
@@ -569,8 +571,9 @@ impl Controller {
             .copied()
             .collect();
         // New keys first, so a version that keeps an old version's keys takes their observations
-        // over before the old version lets them go. A key refused for a limit is decided once the
-        // lost keys are let go: an edit that swaps one key for another at the limit fits then.
+        // over before the old version lets them go. A key refused for a limit is decided once
+        // a lost key has made room: an edit that swaps one key for another at the limit fits
+        // then.
         let mut over_limit = Vec::new();
         for (key, registration) in &wanted {
             if !self.books.held.contains(key) {
@@ -580,6 +583,23 @@ impl Controller {
                     }
                     outcome => self.settle(registration, outcome),
                 }
+            }
+        }
+        // A lost key on the same token makes room in one step, so the token, wanted throughout,
+        // keeps its socket and book.
+        let mut after_release = Vec::new();
+        for registration in over_limit {
+            match lost
+                .iter()
+                .position(|(_, _, token)| *token == registration.token)
+            {
+                Some(at) => {
+                    let (rule, version, _) = lost.swap_remove(at);
+                    self.books.held.remove(&(rule, version, registration.token));
+                    let outcome = self.try_replace((rule, version), registration).await;
+                    self.settle(&registration, outcome);
+                }
+                None => after_release.push(registration),
             }
         }
         let staying: BTreeSet<(RuleId, RuleVersion)> = wanted
@@ -603,7 +623,7 @@ impl Controller {
         for (rule, version) in gone {
             self.deps.market_state.unregister(rule, version);
         }
-        for registration in &over_limit {
+        for registration in &after_release {
             let outcome = self.try_register(*registration).await;
             self.settle(registration, outcome);
         }
@@ -612,16 +632,33 @@ impl Controller {
 
     /// Registers `registration` under its tenant's limits.
     async fn try_register(&mut self, registration: Registration) -> Result<(), WatchError> {
-        let limits = self
-            .entitlements
-            .as_ref()
-            .map_or_else(Limits::default, |entitlements| {
-                entitlements.0.limits(registration.tenant)
-            });
+        let limits = self.limits(registration.tenant);
         self.deps
             .market_state
             .register(registration, &limits, None)
             .await
+    }
+
+    /// Registers `registration` in place of rule version `gone`'s key on the same token.
+    async fn try_replace(
+        &mut self,
+        gone: (RuleId, RuleVersion),
+        registration: Registration,
+    ) -> Result<(), WatchError> {
+        let limits = self.limits(registration.tenant);
+        self.deps
+            .market_state
+            .replace(gone, registration, &limits, None)
+            .await
+    }
+
+    /// `tenant`'s limits; the self-host defaults without entitlements.
+    fn limits(&self, tenant: TenantId) -> Limits {
+        self.entitlements
+            .as_ref()
+            .map_or_else(Limits::default, |entitlements| {
+                entitlements.0.limits(tenant)
+            })
     }
 
     /// Records how registering `registration` ended: held, or refused, which is logged and
@@ -1728,6 +1765,7 @@ mod tests {
     /// A controller over a fake CLOB that drives its book shards directly.
     mod books {
         use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+        use polyzing_core::clock::SystemClock;
         use polyzing_core::detect::price_move::PriceMove;
         use polyzing_core::detect::registry::{Detector, DetectorSpec};
         use polyzing_core::detect::window::DetectorWindow;
@@ -1746,7 +1784,7 @@ mod tests {
         use polyzing_sources::gamma::client::GammaClient;
         use polyzing_store_sqlite::store::SqliteStore;
         use polyzing_testkit::clock::ManualClock;
-        use polyzing_testkit::fake_clob::FakeClob;
+        use polyzing_testkit::fake_clob::{FakeClob, SocketMessage};
         use polyzing_testkit::tempdir::TempDir;
         use tokio::sync::broadcast;
         use url::Url;
@@ -1890,6 +1928,24 @@ mod tests {
             registrations.iter().map(book_key).collect()
         }
 
+        /// Whether `message` names `token`.
+        fn names(message: &SocketMessage, token: &str) -> bool {
+            message.message["assets_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(token)))
+        }
+
+        /// Waits on the wall clock, up to 30 s, until `check` holds.
+        async fn until(what: &str, check: impl Fn() -> bool) {
+            let deadline = SystemClock.now().saturating_add(Duration::from_secs(30));
+            while !check() {
+                assert!(SystemClock.now() < deadline, "no {what} within 30 s");
+                SystemClock
+                    .sleep_until(SystemClock.now().saturating_add(Duration::from_millis(20)))
+                    .await;
+            }
+        }
+
         /// The controller's metrics go to a recorder of this test's own, on this thread, so
         /// the process's recorder and its tests see none of them.
         #[test]
@@ -1960,6 +2016,74 @@ mod tests {
             assert_eq!(rig.controller.books.unheld, 0);
             assert_eq!(rig.controller.books.refused, 0);
             assert_eq!(rig.shards(), 1);
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_key_swap_at_the_limit_keeps_the_tokens_socket() {
+            let mut rig = Rig::start(Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            })
+            .await;
+            let v1 = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[v1]), true).await;
+            until("the token's subscription", || {
+                rig.clob.messages().iter().any(|sent| names(sent, "1001"))
+            })
+            .await;
+            // The token is wanted throughout: version 2's key takes version 1's place on the
+            // same socket, so the token keeps its book.
+            let v2 = falls(1, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[v2]), true).await;
+            assert_eq!(rig.held(), keys(&[v2]));
+            assert_eq!(rig.controller.books.refused, 0);
+            // A token added after the swap goes out after anything the swap sent.
+            let other = falls(2, 1, "1002", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[v2, other]), true).await;
+            let open = || rig.clob.send(|_| true, "PONG");
+            until("the second token's subscription or a closed socket", || {
+                open() != 1 || rig.clob.messages().iter().any(|sent| names(sent, "1002"))
+            })
+            .await;
+            let messages = rig.clob.messages();
+            assert_eq!(open(), 1, "{messages:?}");
+            assert!(messages.iter().all(|sent| sent.socket == 0), "{messages:?}");
+            assert!(
+                !messages
+                    .iter()
+                    .any(|sent| sent.message["operation"] == "unsubscribe"),
+                "{messages:?}"
+            );
+            assert_eq!(rig.shards(), 1);
+            // Tokens no longer wanted still close their shard.
+            rig.sync(&detectors(&[]), true).await;
+            assert_eq!(rig.shards(), 0);
+            until("the socket's close", || {
+                rig.clob.send(|_| true, "PONG") == 0
+            })
+            .await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn the_last_token_a_version_lets_go_of_closes_its_shard() {
+            let mut rig = Rig::start(Limits::default()).await;
+            let a = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            let b = falls(1, 1, "1002", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[a, b]), true).await;
+            until("the socket", || rig.clob.send(|_| true, "PONG") == 1).await;
+            let state = &mut rig.controller.deps.market_state;
+            state.unregister_token(a.rule_id, a.rule_version, &a.token);
+            assert_eq!(rig.shards(), 1);
+            let state = &mut rig.controller.deps.market_state;
+            state.unregister_token(b.rule_id, b.rule_version, &b.token);
+            assert_eq!(rig.shards(), 0);
+            assert_eq!(rig.controller.deps.market_state.token_count(), 0);
+            until("the socket's close", || {
+                rig.clob.send(|_| true, "PONG") == 0
+            })
+            .await;
             rig.stop().await;
         }
 
