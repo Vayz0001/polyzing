@@ -31,6 +31,18 @@
 //! counted in `failover_unreconciled_legs_total` (and [`FailoverStats::unreconciled_legs`]), with
 //! one warning per affected episode. The count is exposure: legs that could not be checked, not
 //! legs proven wrong.
+//!
+//! **S1 alone.** Heads can arrive while no fresh provider carries S1: the CU governor moved it off
+//! a keyless standby that carries everything else after a takeover (A §3.3). While a taker-trade
+//! rule runs, the poller then reads at the same cadence, from the same cursor and watermark, but
+//! for S1 only: every taker-feed row, and no followed wallet's maker row, since S2 and S3 still
+//! run on the standby. It starts on the first turn that finds S1 moved off with no fresh provider
+//! carrying it and ends once a fresh provider carries it again; every provider going stale turns
+//! it into a chain-down episode. [`FailoverState`] keeps meaning the chain is down, so these reads
+//! publish no episode there and positions keep their own state; they count in
+//! [`FailoverStats`] like any other. S1's gap backfill brings the chain's legs of the same keys,
+//! which the engine dedups on the leg key. A provider that refuses S1 is not in [`ChainHealth`],
+//! so it is not read for here.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -107,7 +119,8 @@ pub struct Episode {
 /// Whether the poller runs, for positions (U33), health (U37) and the app (U45).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FailoverState {
-    /// The running episode, if any.
+    /// The running chain-down episode, if any. Reads for S1 alone, while heads arrive, publish
+    /// none (see the module doc).
     pub episode: Option<Episode>,
 }
 
@@ -116,7 +129,7 @@ pub struct FailoverState {
 pub struct FailoverStats {
     /// When its last 3 s turn ended, read or not.
     pub checked_at: Option<UtcMillis>,
-    /// Episodes started (`failover_episodes_total`).
+    /// Episodes started, S1-only ones included (`failover_episodes_total`).
     pub episodes: u64,
     /// Reads of both feeds (`failover_reads_total`).
     pub reads: u64,
@@ -189,8 +202,48 @@ fn fresh(health: &ChainHealth) -> bool {
         .any(|provider| provider.state == ProviderState::Fresh)
 }
 
+/// Whether a fresh provider carries S1: it carries the subscriptions and the CU governor has not
+/// moved S1 off it.
+fn trades_carried(health: &ChainHealth) -> bool {
+    health.providers.iter().any(|provider| {
+        provider.state == ProviderState::Fresh && provider.carrying && !provider.trades_moved_off
+    })
+}
+
+/// Whether heads arrive while the CU governor keeps S1 off the standby and no fresh provider
+/// carries it: S1 is read from the Data API (A §3.3).
+fn trades_moved_off(health: &ChainHealth) -> bool {
+    fresh(health)
+        && health
+            .providers
+            .iter()
+            .any(|provider| provider.trades_moved_off)
+        && !trades_carried(health)
+}
+
+/// What an episode reads for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// Every provider is stale: S1 and the followed wallets (A §3.8).
+    ChainDown,
+    /// Heads arrive, but no fresh provider carries S1: S1 only (A §3.3).
+    Trades,
+}
+
+impl Scope {
+    /// Whether `health` ends an episode of this scope: a fresh provider for a chain-down one, a
+    /// fresh provider carrying S1 for an S1 one.
+    fn over(self, health: &ChainHealth) -> bool {
+        match self {
+            Self::ChainDown => fresh(health),
+            Self::Trades => trades_carried(health),
+        }
+    }
+}
+
 /// The running episode, as the poller tracks it.
 struct Running {
+    scope: Scope,
     episode: Episode,
     /// Rows at or before it are not read: the cursor's block time once known, then the newest
     /// row read minus [`WATERMARK_LAG`] when that is later.
@@ -281,23 +334,37 @@ where
     /// runs. An error only when the engine stopped.
     async fn turn(&mut self) -> Result<(), EngineStopped> {
         let now = self.deps.clock.now();
-        let (down, ended, published) = {
+        let takers = self
+            .deps
+            .interest
+            .borrow()
+            .parts
+            .contains(&SourcePart::TakerTrades);
+        let (down, over, moved_off, published) = {
             let health = self.deps.health.borrow();
-            (
-                chain_down(&health, self.started, now),
-                fresh(&health),
-                health.cursor,
-            )
+            let down = chain_down(&health, self.started, now);
+            let over = self
+                .running
+                .as_ref()
+                .is_some_and(|running| match running.scope {
+                    Scope::ChainDown => Scope::ChainDown.over(&health),
+                    // Every provider stale turns it into a chain-down episode.
+                    Scope::Trades => Scope::Trades.over(&health) || !takers || down,
+                });
+            (down, over, trades_moved_off(&health), health.cursor)
         };
-        if ended {
+        if over {
             self.end(now);
-            return Ok(());
         }
         if self.running.is_none() {
-            if !down {
+            let scope = if down {
+                Scope::ChainDown
+            } else if moved_off && takers {
+                Scope::Trades
+            } else {
                 return Ok(());
-            }
-            self.begin(published, now).await;
+            };
+            self.begin(scope, published, now).await;
         }
         let Some(mut running) = self.running.take() else {
             return Ok(());
@@ -307,18 +374,27 @@ where
         outcome
     }
 
-    async fn begin(&mut self, published: Option<ChainBlock>, now: UtcMillis) {
+    async fn begin(&mut self, scope: Scope, published: Option<ChainBlock>, now: UtcMillis) {
         let cursor = self.cursor(published).await;
         let episode = Episode {
             started_at: now,
             cursor,
         };
-        info!(?cursor, "every chain provider is stale: failover starts");
+        match scope {
+            Scope::ChainDown => {
+                info!(?cursor, "every chain provider is stale: failover starts");
+                self.state.send_replace(FailoverState {
+                    episode: Some(episode),
+                });
+            }
+            Scope::Trades => info!(
+                ?cursor,
+                "no fresh chain provider carries S1: failover reads trades for S1"
+            ),
+        }
         self.count(Count::Episode);
-        self.state.send_replace(FailoverState {
-            episode: Some(episode),
-        });
         self.running = Some(Running {
+            scope,
             episode,
             // With no cursor, rows from just before the outage: nothing is sent until one is
             // known, and the reconciler has every row at or before it.
@@ -340,8 +416,13 @@ where
         let Some(running) = self.running.take() else {
             return;
         };
-        info!("chain heads are fresh again: failover ends");
-        self.state.send_replace(FailoverState::default());
+        match running.scope {
+            Scope::ChainDown => {
+                info!("chain heads are fresh again: failover ends");
+                self.state.send_replace(FailoverState::default());
+            }
+            Scope::Trades => info!("S1 runs on a fresh chain provider again: failover ends"),
+        }
         let mut running = running;
         running.fold_unreachable(now);
         let legs = running.unreachable;
@@ -383,13 +464,18 @@ where
             running.episode.cursor = Some(cursor);
             // Rows the watermark passed while legs waited are read again from the cursor.
             running.watermark = Some(cursor.time);
-            self.state.send_replace(FailoverState {
-                episode: Some(running.episode),
-            });
+            if running.scope == Scope::ChainDown {
+                self.state.send_replace(FailoverState {
+                    episode: Some(running.episode),
+                });
+            }
         }
         let interest = Arc::clone(&*self.deps.interest.borrow());
         let takers = interest.parts.contains(&SourcePart::TakerTrades);
-        let followed: BTreeSet<Wallet> = if interest.parts.contains(&SourcePart::WalletActivity) {
+        // S2 and S3 run on the fresh provider: only a chain-down episode reads for the wallets.
+        let followed: BTreeSet<Wallet> = if running.scope == Scope::ChainDown
+            && interest.parts.contains(&SourcePart::WalletActivity)
+        {
             interest.wallets.keys().copied().collect()
         } else {
             BTreeSet::new()
@@ -522,9 +608,9 @@ where
         }
         let failing = self.failures >= DELAYED_FAILURES;
         for mut leg in built.legs {
-            // Heads came back while this turn read: the chain's legs win, and the rows are left
-            // to the reconciler.
-            if fresh(&self.deps.health.borrow()) {
+            // The chain took the rows back while this turn read: its legs win, and the rows are
+            // left to the reconciler.
+            if running.scope.over(&self.deps.health.borrow()) {
                 return Ok(());
             }
             let settles = leg_row(&leg.envelope.fact_key)
@@ -646,5 +732,56 @@ mod tests {
             just_started,
             NOW
         ));
+    }
+
+    #[test]
+    fn s1_is_moved_off_while_heads_arrive_and_no_fresh_provider_carries_it() {
+        use ProviderState::{Down, Fresh, Stale};
+        let member = |state, carrying, moved_off| ProviderHealth {
+            carrying,
+            trades_moved_off: moved_off,
+            ..provider(state)
+        };
+        let with = |providers: Vec<ProviderHealth>| ChainHealth {
+            providers,
+            ..ChainHealth::default()
+        };
+        let cases = [
+            // The standby carries everything but S1 after a takeover.
+            (
+                vec![member(Stale, false, false), member(Fresh, true, true)],
+                true,
+            ),
+            (
+                vec![member(Down, false, false), member(Fresh, true, true)],
+                true,
+            ),
+            // A fresh hot provider not carrying yet, before its fail-back.
+            (
+                vec![member(Fresh, false, false), member(Fresh, true, true)],
+                true,
+            ),
+            // The hot provider carries S1 again.
+            (
+                vec![member(Fresh, true, false), member(Fresh, true, true)],
+                false,
+            ),
+            // The standby carries S1.
+            (
+                vec![member(Stale, false, false), member(Fresh, true, false)],
+                false,
+            ),
+            // No heads: the chain is down, which is not this.
+            (
+                vec![member(Stale, false, false), member(Stale, true, true)],
+                false,
+            ),
+            (vec![member(Fresh, true, false)], false),
+            (Vec::new(), false),
+        ];
+        for (providers, moved_off) in cases {
+            let health = with(providers);
+            assert_eq!(trades_moved_off(&health), moved_off, "{health:?}");
+        }
     }
 }
