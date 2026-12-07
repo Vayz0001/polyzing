@@ -49,7 +49,11 @@
 //! lowest are given up the same way at once, so a cursor that stays put keeps no more. A position
 //! whose lapse finality passed or gave up is owed a balance read at or after that block (the
 //! highest such): no read below it settles the position, through any later probe answer, late
-//! log, row load, retry or audit, until one at or past it does or the wallet is dropped. A lapse the
+//! log, row load, retry or audit, until one at or past it does or the wallet is dropped; each
+//! step stores it `Unknown` through that step meanwhile, so a restart, which forgets what is owed,
+//! still re-baselines past it. A probe's zero counts only at or past every lapse it is for. A
+//! position with no row whose given-up lapse the probe found nothing of after it is not protected
+//! across a restart (no ledger to store a row on). A lapse the
 //! pipeline proved reorged away is not told apart: it goes `Unknown` too, on the safe side. A held fill's pair is
 //! cleared by its fill once the transfer at that block is known. A token the tracker has not seen
 //! has its balance read on both ledgers at the head first, holding finality at the block, to learn
@@ -1102,6 +1106,9 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             (Entry::Vacant(_), None) => return,
         };
         pair.unknown(reason, now);
+        if let Some(&floor) = self.owed.get(&(wallet, token)) {
+            pair.read_past(floor, now);
+        }
         self.unasked.insert((wallet, token));
         self.active.insert((wallet, token));
     }
@@ -1109,7 +1116,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     /// A held log's pair the sweep brought again: nothing of it is missing.
     fn found(&mut self, pair: HeldPair) {
         self.lapsed.remove(&pair);
-        self.probes.remove(&(pair.wallet, pair.token));
+        let probe = self.probes.remove(&(pair.wallet, pair.token));
+        if probe.is_some_and(|probe| probe.given_up.is_some()) {
+            self.hold_owed(pair.wallet, pair.token);
+        }
     }
 
     /// Reads which ledger holds a lapsed token the tracker has not seen.
@@ -1164,14 +1174,19 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         ledger: ProtocolVersion,
         answer: Result<LedgerAnswer, LedgerFailure>,
     ) {
+        let owed = self.owed.get(&(wallet, token)).copied();
         let Some(probe) = self.probes.get_mut(&(wallet, token)) else {
             return;
         };
         probe.out = probe.out.saturating_sub(1);
+        // Some of it at any block names its ledger; none of it is evidence only at or past every
+        // lapse the probe is for.
+        let needed = owed.map_or(probe.block, |owed| owed.max(probe.block));
         let balance = match answer {
-            Ok(LedgerAnswer::Balances { balances, .. }) => {
-                balances.first().and_then(balance_micros)
-            }
+            Ok(LedgerAnswer::Balances { at, balances, .. }) => balances
+                .first()
+                .and_then(balance_micros)
+                .filter(|balance| *balance > 0 || at >= needed),
             Ok(LedgerAnswer::Receipt { .. }) => None,
             Err(error) => {
                 warn!(%error, %wallet, %token, "a lapsed token's balance read failed");
@@ -1248,6 +1263,8 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             && probe.out > 0
         {
             probe.given_up.get_or_insert(pair.block);
+            // A pair the tracker has since made, from a row or a late log, is held now.
+            self.hold_owed(pair.wallet, pair.token);
             return;
         }
         let new = self
@@ -2512,6 +2529,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             }
             let live = book.phase == Phase::Live;
             let settled = pair.ready() && pair.applied_through <= through;
+            // A position owed a read is stored `Unknown` through every step until one comes, so a
+            // restart, which forgets what is owed, re-baselines it past each step it missed.
+            let owed = self.owed.contains_key(&(wallet, token))
+                && !matches!(pair.base, Base::Point { .. });
             // Every log through `through` has arrived, so a settled row written by this step
             // holds through it; one read at a later block waits for the step that reaches its
             // block, and is `Unknown` at each step until then.
@@ -2520,12 +2541,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 rows.extend(pair.row(wallet, token, through, pair.state));
                 pair.dirty = false;
                 pair.stored = true;
-            } else if live && pair.behind(through) {
+            } else if live && (pair.behind(through) || owed) {
                 let state = PositionState::Unknown(pair.reason);
                 rows.extend(pair.row(wallet, token, through, state));
                 pair.stored = true;
             }
-            if !pair.ready() || pair.dirty || !pair.changes.is_empty() {
+            if !pair.ready() || pair.dirty || !pair.changes.is_empty() || owed {
                 self.active.insert((wallet, token));
             }
         }
