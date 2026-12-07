@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -59,7 +60,7 @@ use polyzing_web::server;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
-use crate::support;
+use crate::support::{self, TestStore};
 
 const PASSWORD: &str = "correct horse battery staple";
 const SITE: &str = "http://localhost:18080";
@@ -307,6 +308,8 @@ fn trade(n: u8, notional: i64, ago: Duration) -> TestResult<Envelope> {
 struct Harness {
     app: Router,
     store: SqliteStore,
+    /// The fault switches of the app's store when it is [`Front::Faults`]; over `store`.
+    faults: Arc<TestStore>,
     tenant: TenantId,
     master: MasterKey,
     replay: Arc<FakeReplay>,
@@ -369,9 +372,24 @@ async fn harness_with(replay: bool, limits: Limits) -> TestResult<Harness> {
 
 /// [`harness_with`] with the public replay `replay`.
 async fn harness_over(replay: Replay, limits: Limits) -> TestResult<Harness> {
+    harness_on(replay, limits, Front::Sqlite).await
+}
+
+/// Which store the app's requests reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Front {
+    /// SQLite itself.
+    Sqlite,
+    /// [`TestStore`] over the same SQLite, so a test can flip its fault switches.
+    Faults,
+}
+
+/// [`harness_over`] with the app's requests going to `front`.
+async fn harness_on(replay: Replay, limits: Limits, front: Front) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&clock)).await?;
+    let faults = Arc::new(TestStore::open(dir.path(), Arc::clone(&clock)).await?);
+    let store = faults.sqlite.clone();
     let now = clock.now();
     let tenant = store.ensure_default_tenant(now).await?;
     let hash = PasswordHash::hash(&PASSWORD.to_owned().into())?;
@@ -413,9 +431,14 @@ async fn harness_over(replay: Replay, limits: Limits) -> TestResult<Harness> {
         settings: base.settings,
         metrics: base.metrics,
     };
+    let app = match front {
+        Front::Sqlite => server::app(ctx),
+        Front::Faults => server::app(on_store(ctx, Arc::clone(&faults))),
+    };
     let mut harness = Harness {
-        app: server::app(ctx),
+        app,
         store,
+        faults,
         tenant,
         master,
         replay: fake,
@@ -427,6 +450,29 @@ async fn harness_over(replay: Replay, limits: Limits) -> TestResult<Harness> {
     };
     harness.log_in().await?;
     Ok(harness)
+}
+
+/// `ctx` with its requests going to `store`.
+fn on_store<S, T>(ctx: AppCtx<S>, store: Arc<T>) -> AppCtx<T> {
+    AppCtx {
+        store,
+        clock: ctx.clock,
+        entitlements: ctx.entitlements,
+        ingest: ctx.ingest,
+        engine: ctx.engine,
+        committed: ctx.committed,
+        storage: ctx.storage,
+        enrich: ctx.enrich,
+        discord_setup: ctx.discord_setup,
+        health: ctx.health,
+        market_search: ctx.market_search,
+        wallet_status: ctx.wallet_status,
+        public_replay: ctx.public_replay,
+        destination_kinds: ctx.destination_kinds,
+        api_key_pepper: ctx.api_key_pepper,
+        settings: ctx.settings,
+        metrics: ctx.metrics,
+    }
 }
 
 async fn harness() -> TestResult<Harness> {
@@ -3003,5 +3049,45 @@ async fn explain_reports_the_last_transition_naming_a_content_seen_again_after_a
         .map(|transition| &transition["n"])
         .collect();
     assert_eq!(named, [&json!(1), &json!(3)], "{on_x}");
+    Ok(())
+}
+
+// --- Fix round 6: a rule deleted under the write --------------------------------------------------
+
+#[tokio::test]
+async fn save_as_shadow_on_a_rule_deleted_under_its_write_keeps_the_draft() -> TestResult {
+    let h = harness_on(Replay::Fake, Limits::default(), Front::Faults).await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let (source, _) = h.writer("app").await?;
+    let mut body = connector_rule(
+        source,
+        &json!({"where": {"field": "event.kind", "op": "starts_with", "value": "app."}}),
+    );
+    body["enabled"] = json!(false);
+    let rule = h.rule(&owner, &body).await?;
+    h.set_status(&owner, rule, "shadow").await?.ok()?;
+    let path = format!("/rules/{rule}/edit");
+    let mut form = form_of(&h.page(Method::GET, &path, None).await?.ok()?.text)?;
+    form.set("name", "Edited while it was deleted");
+
+    // Both reads of the post find the rule; it is deleted just before the write.
+    h.faults.delete_before_save_as.store(true, Ordering::SeqCst);
+    let refused = h.press(&path, &form, "save_shadow").await?.ok()?;
+    assert!(
+        !h.faults.delete_before_save_as.load(Ordering::SeqCst),
+        "the write ran"
+    );
+    assert!(refused.text.contains(DELETED), "{}", refused.text);
+    assert!(
+        refused.text.contains("Edited while it was deleted"),
+        "the draft is kept"
+    );
+    assert!(
+        !refused.text.contains("<section id=\"shadow\""),
+        "no shadow panel for a deleted rule"
+    );
+    assert_eq!(h.store.rule(h.tenant, rule).await?, None);
     Ok(())
 }

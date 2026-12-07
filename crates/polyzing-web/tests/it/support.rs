@@ -45,10 +45,10 @@ use polyzing_store::outbox::{
 };
 use polyzing_store::rules::{
     ActiveDestination, ConfigSnapshot, DestinationPatch, DestinationStatusChange, DestinationStore,
-    ListStore, MuteStore, NewDestination, NewSchedule, RuleCounters, RuleStateRow, RuleStateStore,
-    RuleStatusChange, RuleStore, SavedRule, ScheduleStore, StoredDestination, StoredList,
-    StoredMute, StoredRule, StoredRuleVersion, StoredSchedule, SuppressionRow, TenantSettings,
-    TenantSettingsPatch, TenantSettingsStore,
+    GuardedStatus, ListStore, MuteStore, NewDestination, NewSchedule, RuleCounters, RuleStateRow,
+    RuleStateStore, RuleStatusChange, RuleStore, SavedRule, ScheduleStore, StoredDestination,
+    StoredList, StoredMute, StoredRule, StoredRuleVersion, StoredSchedule, SuppressionRow,
+    TenantSettings, TenantSettingsPatch, TenantSettingsStore,
 };
 use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStatus, TenantStore};
 use polyzing_store::usage::{UsageIncrement, UsageRow, UsageStore};
@@ -350,8 +350,9 @@ impl UsageStore for NullStore {
     }
 }
 
-/// SQLite for every store trait, with two switches tests flip: `suspended` makes every tenant
-/// read as suspended, and `refuse_deletes` makes every session delete fail as a full writer would.
+/// SQLite for every store trait, with switches tests flip: `suspended` makes every tenant
+/// read as suspended, `refuse_deletes` makes every session delete fail as a full writer would,
+/// and `delete_before_save_as` makes the next `save_rule_as` find its rule deleted.
 pub struct TestStore {
     /// The store every call goes to.
     pub sqlite: SqliteStore,
@@ -359,6 +360,9 @@ pub struct TestStore {
     pub suspended: AtomicBool,
     /// Every session delete fails with `StoreError::Saturated`.
     pub refuse_deletes: AtomicBool,
+    /// The next `save_rule_as` deletes its rule first, as a delete that won the race with it
+    /// would; then the switch is off again.
+    pub delete_before_save_as: AtomicBool,
 }
 
 impl TestStore {
@@ -368,6 +372,7 @@ impl TestStore {
             sqlite: SqliteStore::open(&dir.join("polyzing.db"), clock).await?,
             suspended: AtomicBool::new(false),
             refuse_deletes: AtomicBool::new(false),
+            delete_before_save_as: AtomicBool::new(false),
         })
     }
 
@@ -578,6 +583,23 @@ impl RuleStore for TestStore {
             at: UtcMillis
         ) -> ();
         fn snapshot(&self, tenant: TenantId) -> ConfigSnapshot;
+    }
+
+    async fn save_rule_as(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        body: &RuleBody,
+        status: &GuardedStatus,
+        limits: &Limits,
+        now: UtcMillis,
+    ) -> StoreResult<SavedRule> {
+        if self.delete_before_save_as.swap(false, Ordering::SeqCst) {
+            self.sqlite.delete_rule(tenant, rule, now).await?;
+        }
+        self.sqlite
+            .save_rule_as(tenant, rule, body, status, limits, now)
+            .await
     }
 }
 

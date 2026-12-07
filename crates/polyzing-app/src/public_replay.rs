@@ -638,6 +638,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_this_tenant_names_again_keeps_its_first_place() {
+        let w = world().await;
+        let x = leg(1, 900, minutes_ago(30));
+        let y = leg(2, 900, minutes_ago(20));
+        // A names X, then Y, then X again by another rule's alert: X stays where A first met it.
+        commit(&w.store, vec![row(&x), alert(w.a, &x)]).await;
+        commit(&w.store, vec![row(&y), alert(w.a, &y)]).await;
+        commit(&w.store, vec![row(&x), alert(w.a, &x)]).await;
+        let page = w
+            .replay
+            .public_between(w.a, NOW.saturating_sub(DAY), NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page.events), vec![x.id, y.id]);
+    }
+
+    #[tokio::test]
     async fn coverage_comes_from_the_whole_window_and_the_limit_reads_one_more() {
         let w = world().await;
         let legs: Vec<Envelope> = (1..=3)
