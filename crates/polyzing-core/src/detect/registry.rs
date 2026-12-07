@@ -299,6 +299,26 @@ impl Registry {
         });
     }
 
+    /// Removes a rule version from `token` only; its other tokens keep their edge state, and the
+    /// key the token no longer needs goes. For a token a version's selector dropped while the
+    /// version stays, such as a list that lost the token.
+    pub fn unregister_token(
+        &mut self,
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: &TokenId,
+    ) {
+        let Some(detectors) = self.tokens.get_mut(token) else {
+            return;
+        };
+        let Detectors { series, rules, .. } = detectors;
+        rules.retain(|rule| rule.rule_id != rule_id || rule.rule_version != rule_version);
+        series.retain(|series| rules.iter().any(|rule| rule.key() == series.key()));
+        if rules.is_empty() {
+            self.tokens.remove(token);
+        }
+    }
+
     /// Whether any detector watches `token`, so its book is needed.
     #[must_use]
     pub fn watches(&self, token: &TokenId) -> bool {
@@ -599,5 +619,109 @@ impl RuleEdge {
         } else {
             Level::Below
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::book::{Level, Origin, Snapshot, Tick};
+    use crate::detect::price_move::PriceMove;
+    use crate::money::Shares;
+    use crate::rules::ast::BookPrice;
+    use crate::rules::compile::MoveDirection;
+
+    use super::*;
+
+    const T0: i64 = 1_764_504_000_000;
+
+    fn at(seconds: i64) -> UtcMillis {
+        UtcMillis::from_millis(T0 + seconds * 1_000)
+    }
+
+    fn token(text: &str) -> TokenId {
+        text.parse().unwrap()
+    }
+
+    fn registration(token: TokenId) -> Registration {
+        Registration {
+            tenant: "ten_00000000000000000000000000000001".parse().unwrap(),
+            rule_id: "rul_00000000000000000000000000000001".parse().unwrap(),
+            rule_version: RuleVersion::new(1).unwrap(),
+            token,
+            spec: DetectorSpec {
+                detector: Detector::PriceMove(PriceMove {
+                    price: BookPrice::BestBid,
+                    direction: MoveDirection::Down,
+                    delta: Price::from_micros(50_000).unwrap(),
+                }),
+                window: DetectorWindow::TenSeconds,
+                rearm: Rearm {
+                    clear_after: Duration::from_secs(10),
+                    clear_ratio: "0.8".parse().unwrap(),
+                },
+            },
+        }
+    }
+
+    /// `token`'s book at `seconds` with its best bid at `bid` micro-dollars, observed.
+    fn bid(
+        registry: &mut Registry,
+        book: &mut Book,
+        token: &TokenId,
+        seconds: i64,
+        bid: u32,
+    ) -> Vec<(Edge, u32)> {
+        let level = |price: u32| Level {
+            price: Price::from_micros(price).unwrap(),
+            size: Shares::from_micros(100_000_000).unwrap(),
+        };
+        let snapshot = Snapshot {
+            timestamp: at(seconds),
+            bids: vec![level(bid)],
+            asks: vec![level(900_000)],
+            tick: None,
+        };
+        book.apply_snapshot(&snapshot, Origin::Socket);
+        let mut edges = Vec::new();
+        registry.observe(token, book, at(seconds), &mut edges);
+        edges
+            .iter()
+            .map(|edge| (edge.edge, edge.incident))
+            .collect()
+    }
+
+    #[test]
+    fn unregistering_one_token_keeps_the_versions_others_and_their_incident() {
+        let (a, b) = (token("1001"), token("1002"));
+        let mut registry = Registry::new();
+        for token in [a, b] {
+            registry
+                .register(registration(token), &Limits::default())
+                .unwrap();
+        }
+        let tick = Tick::new(Price::from_micros(10_000).unwrap()).unwrap();
+        let mut book = Book::new(tick);
+        assert!(bid(&mut registry, &mut book, &a, 0, 600_000).is_empty());
+        assert_eq!(
+            bid(&mut registry, &mut book, &a, 1, 500_000),
+            [(Edge::Crossed, 1)]
+        );
+
+        let version = RuleVersion::new(1).unwrap();
+        registry.unregister_token(registration(b).rule_id, version, &b);
+        assert!(!registry.watches(&b));
+        assert_eq!(registry.key_count(&b), 0);
+        assert!(registry.watches(&a));
+        assert_eq!(registry.key_count(&a), 1);
+        // A keeps its open incident: the window forgets the 0.60 and the clear of incident 1
+        // follows, with no second crossing of incident 1.
+        let mut edges = Vec::new();
+        for second in 2..=40 {
+            edges.extend(bid(&mut registry, &mut book, &a, second, 500_000));
+        }
+        assert_eq!(edges, [(Edge::Cleared, 1)]);
+        // Removing a token the version does not watch changes nothing.
+        registry.unregister_token(registration(b).rule_id, version, &b);
+        assert!(registry.watches(&a));
     }
 }
