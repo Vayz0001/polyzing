@@ -1867,6 +1867,20 @@ mod tests {
             })
         }
 
+        /// `clob_book_registrations_refused_total` as the process's recorder exports it. Only the
+        /// refusal test refuses, so its counts are its own.
+        fn refused_metric() -> u64 {
+            crate::telemetry::metrics()
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("clob_book_registrations_refused_total ")?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0)
+        }
+
         fn keys(registrations: &[Registration]) -> BTreeSet<BookKey> {
             registrations.iter().map(book_key).collect()
         }
@@ -1881,9 +1895,11 @@ mod tests {
             let minute = falls(1, 1, "1001", DetectorWindow::OneMinute);
             // A second key on the same token, past the tenant's one.
             let five = falls(2, 1, "1001", DetectorWindow::FiveMinutes);
+            let exported = refused_metric();
             let first = detectors(&[minute, five]);
             rig.sync(&first, true).await;
             assert_eq!(rig.controller.books.refused, 1);
+            assert_eq!(refused_metric(), exported + 1);
             assert_eq!(rig.held(), keys(&[minute]));
             assert_eq!(rig.controller.books.unheld, 1);
             assert_eq!(rig.shards(), 1);
@@ -1895,6 +1911,7 @@ mod tests {
             let other = falls(3, 1, "1002", DetectorWindow::OneMinute);
             rig.sync(&detectors(&[minute, five, other]), true).await;
             assert_eq!(rig.controller.books.refused, 2);
+            assert_eq!(refused_metric(), exported + 2);
             assert_eq!(rig.held(), keys(&[minute, other]));
             assert_eq!(rig.shards(), 1);
 
