@@ -54,7 +54,8 @@
 //! whose send the stop cut short may be missing from that count.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, Interval, UtcMillis};
@@ -175,6 +176,8 @@ where
     let (state_tx, state) = watch::channel(FailoverState::default());
     let (stats_tx, stats) = watch::channel(FailoverStats::default());
     let started = deps.clock.now();
+    let (scope, published) = watch::channel(None);
+    let registration = Registration::new(deps.health.clone(), published);
     // Made here, not in the task: its turns fall on a grid from the moment it was started.
     let interval = Cadence::Failover.interval(Arc::clone(&deps.clock));
     let poller = Poller {
@@ -183,6 +186,8 @@ where
         stats: stats_tx,
         counts: FailoverStats::default(),
         started,
+        scope,
+        _published: registration,
         failures: 0,
     };
     Failover {
@@ -254,8 +259,8 @@ impl Scope {
 /// What the poller reads for after a turn that finds `health`, from what it read for before
 /// (`current`): a chain-down episode while `down`, and until a provider is fresh; S1 alone while
 /// `takers` (a taker-trade rule runs) and no fresh provider carries S1, from a turn that found it
-/// moved off. Health (U37) runs the same steps on its own checks, so its failover line says what
-/// the poller does.
+/// moved off. Health (U37) follows a running poller's own scope through [`scope_of`], and takes
+/// these steps itself only while none runs.
 pub(crate) fn next_scope(
     current: Option<Scope>,
     health: &ChainHealth,
@@ -270,6 +275,68 @@ pub(crate) fn next_scope(
         _ if takers && trades_moved_off(health) => Some(Scope::Trades),
         _ => None,
     }
+}
+
+/// What a poller reads for, as health (U37) sees it through [`scope_of`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollerScope {
+    /// No poller runs on that chain health.
+    Absent,
+    /// One runs, and reads nothing.
+    Idle,
+    /// One reads for this.
+    Reading(Scope),
+}
+
+/// Each running poller's scope, by the chain health watch it follows: neither [`FailoverDeps`]
+/// nor health's dependencies carry a channel between the two, and both follow the chain task's
+/// one health watch, so health finds its poller by that watch.
+static PUBLISHED: Mutex<Vec<Published>> = Mutex::new(Vec::new());
+
+/// The ids of [`PUBLISHED`]'s entries.
+static NEXT_ENTRY: AtomicU64 = AtomicU64::new(0);
+
+/// One entry of [`PUBLISHED`].
+struct Published {
+    id: u64,
+    health: watch::Receiver<ChainHealth>,
+    scope: watch::Receiver<Option<Scope>>,
+}
+
+/// A poller's entry in [`PUBLISHED`], removed when its task ends or is dropped.
+struct Registration(u64);
+
+impl Registration {
+    fn new(health: watch::Receiver<ChainHealth>, scope: watch::Receiver<Option<Scope>>) -> Self {
+        let id = NEXT_ENTRY.fetch_add(1, Ordering::Relaxed);
+        published().push(Published { id, health, scope });
+        Self(id)
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        published().retain(|entry| entry.id != self.0);
+    }
+}
+
+/// The entries; a panic while one was held leaves them whole, since each change is one call.
+fn published() -> MutexGuard<'static, Vec<Published>> {
+    PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the poller following `health` reads for, the newest when several do.
+pub(crate) fn scope_of(health: &watch::Receiver<ChainHealth>) -> PollerScope {
+    published()
+        .iter()
+        .rev()
+        .find(|entry| entry.health.same_channel(health))
+        .map_or(PollerScope::Absent, |entry| {
+            entry
+                .scope
+                .borrow()
+                .map_or(PollerScope::Idle, PollerScope::Reading)
+        })
 }
 
 /// Why an episode ends.
@@ -330,6 +397,10 @@ struct Poller<S> {
     counts: FailoverStats,
     /// When the poller started: the chain counts as quiet from then while no head has arrived.
     started: UtcMillis,
+    /// What it reads for, as health sees it (see [`scope_of`]).
+    scope: watch::Sender<Option<Scope>>,
+    /// Its entry in [`PUBLISHED`], removed when the task ends.
+    _published: Registration,
     /// Failed reads in a row, the read in progress included.
     failures: u32,
 }
@@ -343,12 +414,15 @@ where
         let mut running: Option<Running> = None;
         loop {
             let stopped = stop.stopped();
+            // A stop ready with a tick or a turn wins: nothing more is read once it is asked.
             let tick = tokio::select! {
+                biased;
                 () = stopped => break,
                 tick = interval.tick() => tick,
             };
             let stopped = stop.stopped();
             let turn = tokio::select! {
+                biased;
                 () = stopped => break,
                 turn = self.turn(&mut running) => turn,
             };
@@ -361,6 +435,7 @@ where
         // Stopped with an episode running: its exposure is reported all the same.
         let now = self.deps.clock.now();
         self.end(&mut running, Ending::Stopped, now);
+        self.scope.send_replace(None);
         self.stats.send_replace(self.counts);
     }
 
@@ -401,6 +476,7 @@ where
                     Ending::Recovered
                 };
                 self.end(slot, ending, now);
+                self.scope.send_if_modified(|scope| scope.take().is_some());
                 return Ok(());
             }
             (None, Some(scope)) => *slot = Some(self.begin(scope, published, now).await),
@@ -411,6 +487,11 @@ where
             }
             (Some(_), Some(_)) => {}
         }
+        self.scope.send_if_modified(|scope| {
+            let changed = *scope != wanted;
+            *scope = wanted;
+            changed
+        });
         let Some(running) = slot.as_mut() else {
             return Ok(());
         };
@@ -656,15 +737,15 @@ where
         if let Some(watermark) = running.watermark {
             running.waiting.retain(|_, at| *at > watermark);
         }
-        // Settled rows stay while a read may return them: after the watermark, and for S1 alone
-        // after the cursor too, from which a widening to a chain-down episode reads again. No
-        // walk reads back past MAX_WALK_BACK.
+        // Settled rows stay while a read may return them: after the watermark, and after the
+        // cursor too, from which a widening to a chain-down episode reads again, whatever the
+        // scope now, since a narrowing may come first. No walk reads back past MAX_WALK_BACK.
         let cursor = published
             .or(running.episode.cursor)
             .map(|cursor| cursor.time);
-        let floor = match (running.scope, running.watermark, cursor) {
-            (Scope::Trades, Some(watermark), Some(cursor)) => Some(watermark.min(cursor)),
-            (_, watermark, _) => watermark,
+        let floor = match (running.watermark, cursor) {
+            (Some(watermark), Some(cursor)) => Some(watermark.min(cursor)),
+            (watermark, _) => watermark,
         };
         if let Some(floor) = floor.map(|floor| floor.max(now.saturating_sub(MAX_WALK_BACK))) {
             running.settled.retain(|_, at| *at > floor);

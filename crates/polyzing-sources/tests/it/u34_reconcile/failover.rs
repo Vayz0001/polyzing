@@ -7,7 +7,7 @@
 //! the recovery, with U34b's reconciler.
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -22,12 +22,13 @@ use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, TokenId, TxHash, W
 use polyzing_core::money::{Price, Rounded, Shares, Side};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
-    ChainBlock, FactSink, FactsItem, FinalizedPosition, StopTrigger, TradeFeed, stop_signal,
+    ChainBlock, FactSink, FactsItem, FinalizedPosition, HealthView, PartHealth, PartState,
+    SourceHealth, StopTrigger, TradeFeed, stop_signal,
 };
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_TRADES};
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::DecodedLog;
-use polyzing_sources::chain::pipeline::{ChainTask, WalletLedger};
+use polyzing_sources::chain::pipeline::{ChainStats, ChainTask, WalletLedger};
 use polyzing_sources::chain::provider::ProviderRole;
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState};
 use polyzing_sources::data_api::MarketResolver;
@@ -38,6 +39,7 @@ use polyzing_sources::data_api::failover::{
 use polyzing_sources::data_api::feeds::{LegBuilder, MAX_WALK_BACK, TradePages};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, Reconciler};
 use polyzing_sources::data_api::types::{DataCursor, Lenient, Page, Rows, TradeRow};
+use polyzing_sources::health::{self, ChainWatches, HealthBoard, HealthDeps};
 use polyzing_store::chain::{ChainStore, Fill, Gap};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::seen::{SeenBlock, SeenChange, SeenFact, SeenFacts, SeenState};
@@ -2406,4 +2408,209 @@ async fn narrowing_to_s1_adopts_a_newer_cursor_and_leaves_rows_at_it_to_the_reco
     let block = traded(&lock(&b.lane.book).legs[0]).block;
     assert_eq!(block, adopted.number, "referenced at the adopted cursor");
     b.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_down_leg_is_not_sent_again_after_narrowing_and_widening() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    *lock(&b.lane.lagging) = true;
+    let early = row(wallet(0x0c), 1, START);
+    b.rows.taker(&early);
+    b.start();
+    b.polls(2).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(b.lane.api_legs(), [key(&early, Role::Taker)]);
+    b.polls(25).await;
+    let later = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&early, Role::Taker), key(&later, Role::Taker)]
+    );
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(6).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&early, Role::Taker), key(&later, Role::Taker)],
+        "no leg twice"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_s1_leg_is_not_sent_again_after_widening_narrowing_and_widening() {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    *lock(&b.lane.lagging) = true;
+    let first = row(wallet(0x0c), 1, START);
+    b.rows.taker(&first);
+    b.start();
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&first, Role::Taker)]);
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(4).await;
+    assert!(b.state().episode.is_some());
+    b.polls(20).await;
+    let later = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&first, Role::Taker), key(&later, Role::Taker)]
+    );
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(6).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&first, Role::Taker), key(&later, Role::Taker)],
+        "no leg twice"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn chain_down_then_s1_then_chain_down_sends_each_key_once_and_a_new_maker_once() {
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(takers_and(&[followed]), down(Some(cursor()))).await;
+    *lock(&b.lane.lagging) = true;
+    b.clock.advance(seconds(45));
+    // 10 s and 100 s after the cursor: a whole read moves the watermark past the first.
+    let near = row(wallet(0x0c), 1, cursor().time.saturating_add(seconds(10)));
+    let far = row(wallet(0x0d), 2, cursor().time.saturating_add(seconds(100)));
+    b.rows.taker(&near);
+    b.rows.taker(&far);
+    b.start();
+    b.polls(2).await;
+    assert!(b.state().episode.is_some());
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    let made = row(followed, 3, b.now());
+    b.rows.add(TradeFeed::Full, made.clone());
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(6).await;
+    assert!(b.state().episode.is_some());
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![
+        key(&near, Role::Taker),
+        key(&far, Role::Taker),
+        key(&made, Role::Maker),
+    ];
+    wanted.sort();
+    assert_eq!(sent, wanted, "each key once");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_stop_ready_with_a_tick_wins_and_nothing_is_read() {
+    // Either order is possible without a bias: twenty runs all stopping first rule chance out.
+    for run in 0..20 {
+        let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+        b.rows.taker(&row(wallet(0x0c), 1, START));
+        b.start();
+        b.clock.advance(POLL);
+        let (poller, stop) = b.poller.take().unwrap();
+        let stats = poller.stats.clone();
+        stop.stop();
+        let ended = tokio::time::timeout(PATIENCE, poller.task).await;
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "run {run}: the poller did not stop"
+        );
+        assert_eq!(b.rows.pages(), 0, "run {run}: read after the stop");
+        assert_eq!(stats.borrow().reads, 0, "run {run}");
+    }
+}
+
+/// The failover part on `board`.
+fn failover_part(board: &HealthBoard) -> Option<PartHealth> {
+    match board.source_health() {
+        SourceHealth::Running(parts) => parts
+            .into_iter()
+            .find(|part| part.part == polyzing_core::seams::SourcePart::Failover),
+        SourceHealth::NotConfigured => None,
+    }
+}
+
+#[tokio::test]
+async fn health_says_the_failover_reads_s1_exactly_while_the_poller_does() {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    let (_stats, stats) = watch::channel(ChainStats::default());
+    let (_reports, reports) = watch::channel(BTreeMap::new());
+    let (stop, signal) = stop_signal();
+    let monitor = health::spawn(
+        HealthDeps {
+            clock: Arc::new(b.clock.clone()),
+            store: Arc::clone(&b.store),
+            facts: Arc::clone(&b.lane) as Arc<dyn FactSink>,
+            interest: b.interest.subscribe(),
+            off: BTreeSet::new(),
+            chain: Some(ChainWatches {
+                health: b.health.subscribe(),
+                stats,
+            }),
+            reconciler: None,
+            reports,
+        },
+        signal,
+    );
+    b.start();
+    let mut turns = 0;
+    loop {
+        b.poll().await;
+        turns += 1;
+        tokio::task::yield_now().await;
+        let part = failover_part(&monitor.board);
+        if part.as_ref().is_some_and(|part| {
+            part.state == PartState::Degraded
+                && part
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|note| note.contains("reads trades every 3 s"))
+        }) {
+            break;
+        }
+        assert!(turns < 5, "health never said the S1 reads: {part:?}");
+    }
+    assert!(b.stats().reads >= 1);
+    // The hot provider carries S1 again: the poller stops reading, and the line says so.
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    let mut turns = 0;
+    loop {
+        b.poll().await;
+        turns += 1;
+        tokio::task::yield_now().await;
+        let part = failover_part(&monitor.board);
+        if part
+            .as_ref()
+            .is_some_and(|part| part.state == PartState::Healthy)
+        {
+            break;
+        }
+        assert!(turns < 5, "health never stood by again: {part:?}");
+    }
+    let reads = b.stats().reads;
+    b.polls(2).await;
+    assert_eq!(b.stats().reads, reads, "no reads while it stands by");
+    b.stop().await;
+    stop.stop();
+    let ended = tokio::time::timeout(PATIENCE, monitor.task).await;
+    assert!(ended.is_ok(), "the health monitor did not stop");
 }

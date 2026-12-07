@@ -79,7 +79,7 @@ use crate::chain::finality::FinalityState;
 use crate::chain::pipeline::ChainStats;
 use crate::chain::provider::ProviderRole;
 use crate::chain::{ChainHealth, ProviderState};
-use crate::data_api::failover;
+use crate::data_api::failover::{self, PollerScope, Scope as FailoverScope};
 use crate::data_api::reconcile::ReconcileStats;
 use crate::gamma::catalogue::Catalogue;
 use crate::positions::tracker::{CHAIN_DOWN_AFTER, WalletBoard, chain_down};
@@ -310,7 +310,8 @@ fn feed(health: &ChainHealth, now: UtcMillis) -> Reading {
 pub struct ChainWatch {
     /// The first check of an unbroken run at which S1 was wanted and heads arrived.
     listening_since: Option<UtcMillis>,
-    /// What the failover poller reads for, stepped as the poller steps it.
+    /// What a failover poller would read for, stepped as one steps it: the failover line's source
+    /// while no poller runs on this chain.
     failover: Option<failover::Scope>,
 }
 
@@ -325,24 +326,35 @@ impl ChainWatch {
         trades_wanted: bool,
         now: UtcMillis,
     ) -> BTreeMap<SourcePart, Reading> {
+        self.read_with(health, stats, trades_wanted, PollerScope::Absent, now)
+    }
+
+    /// [`Self::read`], with the failover line taken from what the poller on this chain reads for
+    /// (`poller`, from [`failover::scope_of`]). With none running, it is what one would read
+    /// for: a chain-down episode while every provider is stale, S1 alone as one would step it.
+    pub(crate) fn read_with(
+        &mut self,
+        health: &ChainHealth,
+        stats: &ChainStats,
+        trades_wanted: bool,
+        poller: PollerScope,
+        now: UtcMillis,
+    ) -> BTreeMap<SourcePart, Reading> {
         let feed = feed(health, now);
         let since = self.listening_since.unwrap_or(now);
         self.listening_since =
             (trades_wanted && feed.condition == Condition::Healthy).then_some(since);
-        self.failover = failover::next_scope(
-            self.failover,
-            health,
-            chain_down(health, now),
-            trades_wanted,
-        );
-        chain_readings(
-            health,
-            stats,
-            feed,
-            self.listening_since,
-            self.failover,
-            now,
-        )
+        let down = chain_down(health, now);
+        self.failover = failover::next_scope(self.failover, health, down, trades_wanted);
+        let failover = match poller {
+            PollerScope::Reading(scope) => Some(scope),
+            PollerScope::Idle => None,
+            PollerScope::Absent if down => Some(FailoverScope::ChainDown),
+            PollerScope::Absent => self
+                .failover
+                .filter(|scope| *scope == FailoverScope::Trades),
+        };
+        chain_readings(health, stats, feed, self.listening_since, failover, now)
     }
 }
 
@@ -353,7 +365,7 @@ fn chain_readings(
     stats: &ChainStats,
     feed: Reading,
     listening_since: Option<UtcMillis>,
-    failover: Option<failover::Scope>,
+    failover: Option<FailoverScope>,
     now: UtcMillis,
 ) -> BTreeMap<SourcePart, Reading> {
     let flowing = feed.condition == Condition::Healthy;
@@ -489,22 +501,20 @@ fn chain_readings(
     }
     readings.insert(SourcePart::Positions, positions);
 
-    let failover = if down {
-        Reading::because(
+    let failover = match failover {
+        Some(FailoverScope::ChainDown) => Reading::because(
             Condition::Degraded,
             "every chain provider is stale: the Data API failover carries trades, provisionally",
-        )
-    } else if failover == Some(failover::Scope::Trades) {
-        Reading::because(
+        ),
+        Some(FailoverScope::Trades) => Reading::because(
             Condition::Degraded,
             "no fresh chain provider carries S1: the Data API failover reads trades every 3 s, \
              provisionally",
-        )
-    } else {
-        Reading::because(
+        ),
+        None => Reading::because(
             Condition::Healthy,
             "standing by while a chain provider is fresh",
-        )
+        ),
     };
     readings.insert(SourcePart::Failover, failover);
     readings
@@ -978,7 +988,8 @@ async fn observe<S: TenantStore>(
             let stats = chain.stats.borrow().clone();
             let trades_wanted = needed.contains(&SourcePart::ChainTrades)
                 && !deps.off.contains(&SourcePart::ChainTrades);
-            readings.extend(chain_watch.read(&health, &stats, trades_wanted, now));
+            let poller = failover::scope_of(&chain.health);
+            readings.extend(chain_watch.read_with(&health, &stats, trades_wanted, poller, now));
             chain_health = Some(health);
         }
         if let Some(stats) = &deps.reconciler {
@@ -1156,5 +1167,117 @@ impl<S: ListStore + 'static> WalletStatusView for TrackedWallets<S> {
                 |status| WalletStatus::clone(&status),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::{ProviderHealth, ProviderName};
+
+    const START: UtcMillis = UtcMillis::from_millis(1_796_181_500_000);
+
+    fn provider(name: &str, role: ProviderRole, state: ProviderState) -> ProviderHealth {
+        ProviderHealth {
+            name: ProviderName::new(name).unwrap(),
+            role,
+            carrying: role == ProviderRole::Hot,
+            state,
+            last_head_at: None,
+            cu_days_left: None,
+            trades_moved_off: false,
+        }
+    }
+
+    /// Both providers in `state`, the newest head received `head_age` before START.
+    fn chain(state: ProviderState, head_age: Duration) -> ChainHealth {
+        ChainHealth {
+            head_received_at: Some(START.saturating_sub(head_age)),
+            providers: vec![
+                provider("hot", ProviderRole::Hot, state),
+                provider("standby", ProviderRole::Standby, state),
+            ],
+            ..ChainHealth::default()
+        }
+    }
+
+    /// The failover line at `seconds` after START while the poller reads for `poller`.
+    fn line(
+        watch: &mut ChainWatch,
+        health: &ChainHealth,
+        poller: PollerScope,
+        seconds: u64,
+    ) -> Reading {
+        let now = START.saturating_add(Duration::from_secs(seconds));
+        watch
+            .read_with(health, &ChainStats::default(), true, poller, now)
+            .remove(&SourcePart::Failover)
+            .unwrap()
+    }
+
+    fn says(reading: &Reading, words: &str) -> bool {
+        reading
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains(words))
+    }
+
+    #[test]
+    fn a_recovery_health_sees_before_the_pollers_turn_shows_the_poller_still_reading() {
+        let mut watch = ChainWatch::default();
+        let recovered = chain(ProviderState::Fresh, Duration::ZERO);
+        for second in 0..3 {
+            let reading = line(
+                &mut watch,
+                &recovered,
+                PollerScope::Reading(FailoverScope::ChainDown),
+                second,
+            );
+            assert_eq!(reading.condition, Condition::Degraded, "at {second} s");
+            assert!(
+                says(&reading, "every chain provider is stale"),
+                "{reading:?}"
+            );
+        }
+        let reading = line(&mut watch, &recovered, PollerScope::Idle, 3);
+        assert_eq!(reading.condition, Condition::Healthy);
+        assert!(says(&reading, "standing by"), "{reading:?}");
+    }
+
+    #[test]
+    fn a_provider_connecting_for_long_shows_the_chain_down_reads_the_poller_makes() {
+        let mut watch = ChainWatch::default();
+        let connecting = chain(ProviderState::Connecting, Duration::from_secs(60));
+        for second in 0..10 {
+            let reading = line(
+                &mut watch,
+                &connecting,
+                PollerScope::Reading(FailoverScope::ChainDown),
+                second,
+            );
+            assert_eq!(reading.condition, Condition::Degraded, "at {second} s");
+        }
+    }
+
+    #[test]
+    fn the_line_follows_the_pollers_s1_reads_not_the_health_it_has_not_turned_on() {
+        let mut watch = ChainWatch::default();
+        // The hot provider carries S1 again; the poller's last turn still read S1.
+        let carried = chain(ProviderState::Fresh, Duration::ZERO);
+        let reading = line(
+            &mut watch,
+            &carried,
+            PollerScope::Reading(FailoverScope::Trades),
+            0,
+        );
+        assert!(says(&reading, "reads trades every 3 s"), "{reading:?}");
+        // S1 moved off, the poller not yet turned on it.
+        let mut moved = chain(ProviderState::Fresh, Duration::ZERO);
+        moved.providers[0].state = ProviderState::Stale;
+        moved.providers[0].carrying = false;
+        moved.providers[1].carrying = true;
+        moved.providers[1].trades_moved_off = true;
+        let reading = line(&mut watch, &moved, PollerScope::Idle, 1);
+        assert!(says(&reading, "standing by"), "{reading:?}");
     }
 }
