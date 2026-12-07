@@ -2364,12 +2364,12 @@ const BOOK_MARKET: &str = "0xddddddddddddddddddddddddddddddddddddddddddddddddddd
 /// The engine's count of detector edges from a rule version no longer installed.
 const STALE_EDGES: &str = "signal_edge_stale_total";
 
-/// [`BOOK_TOKEN`]'s book at `at`: bids at 0.50 and 0.60, an ask at 0.70.
-fn opening_book(at: UtcMillis) -> String {
+/// `token`'s book at `at`: bids at 0.50 and 0.60, an ask at 0.70.
+fn opening_book(token: &str, at: UtcMillis) -> String {
     json!({
         "event_type": "book",
         "market": BOOK_MARKET,
-        "asset_id": BOOK_TOKEN,
+        "asset_id": token,
         "timestamp": at.as_millis().to_string(),
         "hash": "0",
         "bids": [{"price": "0.50", "size": "100"}, {"price": "0.60", "size": "100"}],
@@ -2381,13 +2381,13 @@ fn opening_book(at: UtcMillis) -> String {
 }
 
 /// The 0.60 bid level of [`opening_book`] gone at `at`: the best bid falls to 0.50.
-fn best_bid_gone(at: UtcMillis) -> String {
+fn best_bid_gone(token: &str, at: UtcMillis) -> String {
     json!({
         "event_type": "price_change",
         "market": BOOK_MARKET,
         "timestamp": at.as_millis().to_string(),
         "price_changes": [{
-            "asset_id": BOOK_TOKEN, "price": "0.60", "size": "0", "side": "BUY", "hash": "0",
+            "asset_id": token, "price": "0.60", "size": "0", "side": "BUY", "hash": "0",
             "best_bid": "0.50", "best_ask": "0.70",
         }],
     })
@@ -2423,10 +2423,15 @@ impl Fakes {
     /// Opens [`BOOK_TOKEN`]'s book at a best bid of 0.60, then takes the bid to 0.50: a fall of
     /// 0.10 within the minute, both frames at `at`.
     fn best_bid_falls(&self, at: UtcMillis) {
-        for frame in [opening_book(at), best_bid_gone(at)] {
+        self.best_bid_falls_on(BOOK_TOKEN, at);
+    }
+
+    /// [`Fakes::best_bid_falls`] on `token`.
+    fn best_bid_falls_on(&self, token: &str, at: UtcMillis) {
+        for frame in [opening_book(token, at), best_bid_gone(token, at)] {
             let sent = self
                 .clob
-                .send(|messages| subscribes(messages, BOOK_TOKEN), &frame);
+                .send(|messages| subscribes(messages, token), &frame);
             assert_eq!(sent, 1, "one socket watches the token");
         }
     }
@@ -2777,6 +2782,107 @@ async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incide
     assert!(
         seen.iter().all(|(_, incident)| **incident == json!(1)),
         "{alerts:?}"
+    );
+    assert_eq!(app.counter(STALE_EDGES).await, stale);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_loses_a_token_with_an_open_incident_retires_it_and_keeps_the_others() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let body = json!({"name": "Books", "kind": "tokens"});
+    let list = app.call(Method::POST, "/v1/lists", Some(&body), 201).await;
+    let list = list["id"].as_str().unwrap().to_owned();
+    let members = json!({"members": [
+        {"item": {"token": BOOK_TOKEN}},
+        {"item": {"token": SECOND_TOKEN}},
+    ]});
+    let path = format!("/v1/lists/{list}/members");
+    app.call(Method::POST, &path, Some(&members), 200).await;
+    let rule = json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Bid falling",
+        "trigger": {
+            "kind": "book.price_move",
+            "tokens": {"list": list},
+            "price": "best_bid",
+            "direction": "down",
+            "delta": "0.05",
+            "window": "10s",
+        },
+        "routes": [],
+    });
+    let rule = app.create(&rule).await;
+    until("both tokens' subscriptions", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1 && fakes.book_sockets(SECOND_TOKEN) == 1
+    })
+    .await;
+    let stale = app.counter(STALE_EDGES).await;
+    fakes.best_bid_falls_on(BOOK_TOKEN, manual.now());
+    fakes.best_bid_falls_on(SECOND_TOKEN, manual.now());
+    let of = |alerts: &[Value], kind: &str, token: &str| -> Vec<Value> {
+        alerts
+            .iter()
+            .filter(|alert| alert["type"] == json!(kind) && alert["facts"]["token"] == json!(token))
+            .cloned()
+            .collect()
+    };
+    wait_for(PATIENCE, "both tokens' alerts", async || {
+        let alerts = app.rule_alerts(&rule).await;
+        Ok(
+            if of(&alerts, "alert.fired", BOOK_TOKEN).is_empty()
+                || of(&alerts, "alert.fired", SECOND_TOKEN).is_empty()
+            {
+                Err(format!("{alerts:?}"))
+            } else {
+                Ok(())
+            },
+        )
+    })
+    .await
+    .unwrap();
+
+    // The list loses the second token, whose detector goes with it: its open incident can no
+    // longer clear on its own, so it is retired. The first token keeps its socket and incident.
+    let gone = format!("/v1/lists/{list}/members/{SECOND_TOKEN}");
+    app.call(Method::DELETE, &gone, None, 204).await;
+    until("the second token's release", || {
+        fakes.book_sockets(SECOND_TOKEN) == 0
+    })
+    .await;
+    assert_eq!(fakes.clob_sockets(), 1);
+    assert_eq!(fakes.book_sockets(BOOK_TOKEN), 1);
+    app.as_time_passes(&manual, "the first token's clear", async |app| {
+        let alerts = app.rule_alerts(&rule).await;
+        !of(&alerts, "alert.cleared", BOOK_TOKEN).is_empty()
+    })
+    .await;
+    let alerts = app.rule_alerts(&rule).await;
+    let retired = of(&alerts, "alert.cleared", SECOND_TOKEN);
+    assert_eq!(retired.len(), 1, "{alerts:?}");
+    assert_eq!(retired[0]["facts"]["clear_reason"], json!("superseded"));
+    let cleared = of(&alerts, "alert.cleared", BOOK_TOKEN);
+    assert_eq!(cleared.len(), 1, "{alerts:?}");
+    assert_ne!(cleared[0]["facts"]["clear_reason"], json!("superseded"));
+    assert_eq!(cleared[0]["facts"]["incident"], json!(1));
+    for token in [BOOK_TOKEN, SECOND_TOKEN] {
+        assert_eq!(of(&alerts, "alert.fired", token).len(), 1, "{alerts:?}");
+    }
+    assert!(
+        fakes
+            .clob
+            .messages()
+            .iter()
+            .all(|message| message.socket == 0),
+        "{:?}",
+        fakes.clob.messages()
     );
     assert_eq!(app.counter(STALE_EDGES).await, stale);
     app.stop().await;
