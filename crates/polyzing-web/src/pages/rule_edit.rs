@@ -11,6 +11,14 @@
 //! JSON, which round-trips exactly. A new rule pre-fills its routes with the `auto_route`
 //! destinations, or else the only Human destination.
 //!
+//! "Test against last 24 h" runs the API's dry run on the draft and shows its matches, rendered.
+//! "Save as shadow" saves the rule with status `shadow` in one store write: it is evaluated live
+//! and records its matches as shadow suppressions, never alerts. It checks the rule with the API
+//! and then saves through the store's `create_rule` or `save_rule_as`, because the API's own
+//! saves keep or set the status in a separate step. A shadow rule's editor shows its matches of the
+//! last hour, and "Promote" activates the saved version as it is, keeping its version id
+//! (A §6.8).
+//!
 //! Save, the live check and "+ new" are the API's own handlers (`POST /v1/rules`,
 //! `PUT /v1/rules/{id}`, `POST /v1/rules/validate`, `POST /v1/destinations`), called in process
 //! with the page request's own session cookie, CSRF token and origin headers. So the API's
@@ -21,29 +29,37 @@
 //! schedules (U23) are not edited here: a route only picks its `quiet` behaviour.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use askama::Template;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Bytes, to_bytes};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use polyzing_core::destination::DestinationClass;
-use polyzing_core::ids::{RuleId, SourceId, TenantId};
-use polyzing_core::rules::ast::RuleStatus;
+use polyzing_core::ids::{RuleId, RuleVersion, SourceId, TenantId};
+use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::catalog::TriggerKind;
 use polyzing_core::rules::compile::{MAX_LEAVES, MAX_ROUTES, MAX_TIERS};
 use polyzing_core::severity::Severity;
-use polyzing_store::rules::StoredRule;
+use polyzing_store::auth::ApiScope;
+use polyzing_store::error::StoreError;
+use polyzing_store::rules::{ExpectedRule, GuardedStatus, RuleStatusChange, StoredRule};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api, failed};
 use super::login::page;
 use super::presets::{Preset, PresetError, SourceChoice};
-use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
+use super::rules::{
+    Applied, Notice, PageReply, Stop, apply, page_csrf, refusal_text, store_failure,
+    unreadable_form,
+};
+use crate::api::rules::ApiError;
+use crate::api::rules_dry_run::{ShadowMatches, dry_run_answer, shadow_matches};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{FieldError, about_blank};
@@ -90,6 +106,31 @@ struct Draft {
     extra: String,
     /// The name of a Discord webhook "+ new" adds.
     new_destination: String,
+    /// The version and status of the stored rule the page was read at; `None` for a new rule.
+    /// "Save as shadow" saves only while the rule is still so.
+    based_on: Option<BasedOn>,
+}
+
+/// The version and status of a stored rule as the editor read it, carried in its form as
+/// `<version>/<status>`.
+#[derive(Clone, Copy)]
+struct BasedOn(ExpectedRule);
+
+impl BasedOn {
+    /// The form's `<version>/<status>`; `None` when it does not read.
+    fn parse(text: &str) -> Option<Self> {
+        let (version, status) = text.split_once('/')?;
+        Some(Self(ExpectedRule {
+            version: RuleVersion::new(version.parse().ok()?)?,
+            status: serde_json::from_value(Value::from(status)).ok()?,
+        }))
+    }
+}
+
+impl fmt::Display for BasedOn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.0.version.get(), self.0.status.as_str())
+    }
 }
 
 /// The trigger and where section.
@@ -205,6 +246,12 @@ enum Action {
     Refresh,
     Validate,
     Save,
+    /// "Test against last 24 h": a dry run of the draft.
+    DryRun,
+    /// "Save as shadow": save, with status `shadow`.
+    SaveShadow,
+    /// Activate a shadow rule's saved version.
+    Promote,
     AddCondition,
     RemoveCondition(usize),
     AddTier,
@@ -222,6 +269,9 @@ impl Action {
             "" | "refresh" => Self::Refresh,
             "validate" => Self::Validate,
             "save" => Self::Save,
+            "dry_run" => Self::DryRun,
+            "save_shadow" => Self::SaveShadow,
+            "promote" => Self::Promote,
             "add_condition" => Self::AddCondition,
             "add_tier" => Self::AddTier,
             "add_route" => Self::AddRoute,
@@ -340,6 +390,7 @@ impl Draft {
                 Value::Object(extra).to_string()
             },
             new_destination: String::new(),
+            based_on: None,
         }
     }
 }
@@ -985,6 +1036,10 @@ impl Posted {
             routes: fields.rows("route", MAX_ROUTES, RouteRow::read)?,
             extra: fields.one("extra")?,
             new_destination: fields.one("new_dest_name")?,
+            based_on: match fields.one("based_on")?.as_str() {
+                "" => None,
+                text => Some(BasedOn::parse(text).ok_or_else(unreadable_form)?),
+            },
         };
         let new_destination_url = fields.one("new_dest_url")?;
         fields.finish()?;
@@ -1005,6 +1060,8 @@ struct View {
     errors: Vec<FieldError>,
     /// The rule's summary when the API's check passed.
     valid: Option<String>,
+    /// The draft's dry run, when one was asked for and ran.
+    dry_run: Option<DryRunView>,
 }
 
 impl View {
@@ -1014,6 +1071,7 @@ impl View {
             notice: None,
             errors: Vec::new(),
             valid: None,
+            dry_run: None,
         }
     }
 
@@ -1218,6 +1276,9 @@ struct EditorPage {
     errors: Vec<FieldError>,
     valid: Option<String>,
     trigger_kind: Option<TriggerKind>,
+    dry_run: Option<DryRunView>,
+    /// A shadow rule's matches; `None` for a rule that is not in shadow.
+    shadow: Option<ShadowPanel>,
 }
 
 impl EditorPage {
@@ -1441,19 +1502,143 @@ fn trigger_kind(watch: &Watch) -> Option<TriggerKind> {
     }
 }
 
+/// A dry run's answer as the editor shows it.
+struct DryRunView {
+    coverage: String,
+    scanned: u64,
+    truncated: bool,
+    unreadable: u64,
+    matches: u64,
+    fires: u64,
+    suppressed: u64,
+    per_day: u64,
+    /// Why 0 matches says nothing, when no stored data covers the trigger kind.
+    hint: Option<String>,
+    /// Where the engine, deciding batches, can differ from a dry run's events decided alone.
+    note: String,
+    results: Vec<DryRunRow>,
+}
+
+/// One matched event of a dry run.
+struct DryRunRow {
+    occurred_at: String,
+    /// What the rule would do: fire, or be stopped by a frequency limit.
+    decision: String,
+    reason: Option<String>,
+    /// The alert as it would read; `None` when it could not be rendered.
+    rendered: Option<String>,
+}
+
+impl DryRunView {
+    /// The view of a dry run's answer. The answer is this process's own, so a member that is
+    /// missing is a bug, answered 500.
+    fn of(answer: &Value) -> Result<Self, Stop> {
+        let count = |name: &str| {
+            answer
+                .get(name)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| failed(&format!("a dry run's answer has no {name}")))
+        };
+        let flag = |name: &str| {
+            answer
+                .get(name)
+                .and_then(Value::as_bool)
+                .ok_or_else(|| failed(&format!("a dry run's answer has no {name}")))
+        };
+        let results = answer
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| failed(&"a dry run's answer has no results"))?
+            .iter()
+            .map(DryRunRow::of)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            coverage: text(answer.get("coverage")),
+            scanned: count("scanned")?,
+            truncated: flag("truncated")?,
+            unreadable: count("unreadable")?,
+            matches: count("matches")?,
+            fires: count("fires")?,
+            suppressed: count("suppressed")?,
+            per_day: count("estimated_fires_per_day")?,
+            hint: answer
+                .get("hint")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            note: answer
+                .get("note")
+                .and_then(Value::as_str)
+                .ok_or_else(|| failed(&"a dry run's answer has no note"))?
+                .to_owned(),
+            results,
+        })
+    }
+}
+
+impl DryRunRow {
+    fn of(result: &Value) -> Result<Self, Stop> {
+        let trace = result
+            .get("trace")
+            .ok_or_else(|| failed(&"a dry run's match has no trace"))?;
+        let decision = match trace.get("decision").and_then(Value::as_str) {
+            Some("fires") => "Would fire",
+            Some("suppressed") => "Matched, stopped by the rule's frequency limits",
+            _ => return Err(failed(&"a dry run's match neither fires nor is suppressed")),
+        };
+        Ok(Self {
+            occurred_at: text(result.get("occurred_at")),
+            decision: decision.to_owned(),
+            reason: trace
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            rendered: result
+                .get("rendered")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+}
+
+/// A shadow rule's panel: its matches of the last hour, or why they cannot be shown.
+enum ShadowPanel {
+    Counted(ShadowMatches),
+    /// The read failed or timed out; logged, and the page still shows.
+    Unreadable,
+}
+
+/// The shadow panel of the tenant's rule `id`.
+async fn shadow_panel<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    id: RuleId,
+) -> Result<ShadowPanel, Stop> {
+    let rule = stored_rule(ctx, tenant, id).await?;
+    Ok(match shadow_matches(ctx, tenant, &rule).await {
+        Ok(counted) => ShadowPanel::Counted(counted),
+        Err(error) => {
+            tracing::warn!(%error, rule = %id, "a shadow rule's matches could not be read");
+            ShadowPanel::Unreadable
+        }
+    })
+}
+
 /// Which rule the editor saves.
 #[derive(Clone, Copy)]
 enum Target {
     New,
     /// The rule and its status, which saving keeps.
     Existing(RuleId, RuleStatus),
+    /// A rule deleted since its page was read: "Save as shadow" answers with a notice and keeps
+    /// the draft; every other button is 404, as reading the page is.
+    Deleted(RuleId),
 }
 
 impl Target {
     fn page(self) -> String {
         match self {
             Self::New => "/rules/new".to_owned(),
-            Self::Existing(id, _) => format!("/rules/{id}/edit"),
+            Self::Existing(id, _) | Self::Deleted(id) => format!("/rules/{id}/edit"),
         }
     }
 }
@@ -1465,15 +1650,23 @@ async fn render<S: WebStore>(
     target: Target,
     view: View,
 ) -> PageReply {
-    let refs = Refs::load(ctx, tenant).await?;
+    let shadow = async {
+        match target {
+            Target::Existing(id, RuleStatus::Shadow) => {
+                shadow_panel(ctx, tenant, id).await.map(Some)
+            }
+            _ => Ok(None),
+        }
+    };
+    let (refs, shadow) = tokio::try_join!(Refs::load(ctx, tenant), shadow)?;
     let template = EditorPage {
         csrf,
         heading: match target {
             Target::New => "New rule",
-            Target::Existing(..) => "Edit rule",
+            Target::Existing(..) | Target::Deleted(_) => "Edit rule",
         },
         status: match target {
-            Target::New => None,
+            Target::New | Target::Deleted(_) => None,
             Target::Existing(_, status) => Some(status.as_str()),
         },
         post_to: target.page(),
@@ -1483,6 +1676,8 @@ async fn render<S: WebStore>(
         notice: view.notice,
         errors: view.errors,
         valid: view.valid,
+        dry_run: view.dry_run,
+        shadow,
     };
     Ok(page(StatusCode::OK, &template))
 }
@@ -1513,9 +1708,14 @@ async fn stored_rule<S: WebStore>(
 
 /// The draft of a stored rule's current version.
 fn draft_of(rule: &StoredRule) -> Result<Draft, Stop> {
-    serde_json::to_value(&rule.current.body)
-        .map(|body| Draft::of(&body))
-        .map_err(|error| failed(&error))
+    let body = serde_json::to_value(&rule.current.body).map_err(|error| failed(&error))?;
+    Ok(Draft {
+        based_on: Some(BasedOn(ExpectedRule {
+            version: rule.current.version,
+            status: rule.status,
+        })),
+        ..Draft::of(&body)
+    })
 }
 
 /// The query of `GET /rules/new`: a preset, and the connector source it watches.
@@ -1603,8 +1803,16 @@ async fn post_edit<S: WebStore>(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> PageReply {
-    let rule = stored_rule(&ctx, principal.tenant(), rule_id(&id)?).await?;
-    let target = Target::Existing(rule.id, rule.status);
+    let id = rule_id(&id)?;
+    let target = match ctx
+        .store
+        .rule(principal.tenant(), id)
+        .await
+        .map_err(store_failure)?
+    {
+        Some(rule) => Target::Existing(rule.id, rule.status),
+        None => Target::Deleted(id),
+    };
     submit(&ctx, &principal, &headers, target, body).await
 }
 
@@ -1613,7 +1821,7 @@ async fn submit<S: WebStore>(
     ctx: &AppCtx<S>,
     principal: &Principal,
     headers: &HeaderMap,
-    target: Target,
+    mut target: Target,
     body: Result<Bytes, BytesRejection>,
 ) -> PageReply {
     let csrf = page_csrf(principal)?;
@@ -1624,6 +1832,9 @@ async fn submit<S: WebStore>(
         action,
         new_destination_url,
     } = Posted::read(&body)?;
+    if matches!(target, Target::Deleted(_)) && !matches!(action, Action::SaveShadow) {
+        return Err(not_found());
+    }
     let mut view = View::of(draft);
     match action {
         Action::Refresh => {}
@@ -1632,6 +1843,41 @@ async fn submit<S: WebStore>(
             if let Some(saved) = save(ctx, headers, target, &mut view).await? {
                 return show_saved(ctx, tenant, csrf, saved).await;
             }
+        }
+        Action::DryRun => dry_run(ctx, principal, &mut view).await?,
+        Action::SaveShadow => {
+            match save_shadow(ctx, principal, headers, target, &mut view).await? {
+                Shadowed::Saved(id, applied) => {
+                    return show_rule(ctx, tenant, csrf, id, |rule| {
+                        applied.notice(format!(
+                            "Saved {} as a shadow rule: it records its matches and never alerts.",
+                            rule.current.body.name
+                        ))
+                    })
+                    .await;
+                }
+                Shadowed::NotSaved => {}
+                // Shown without the rule: there is no shadow panel left to read.
+                Shadowed::Deleted(id) => target = Target::Deleted(id),
+            }
+        }
+        Action::Promote => {
+            let Target::Existing(id, _) = target else {
+                return Err(unreadable_form());
+            };
+            let answer = set_status(ctx, headers, id, RuleStatus::Active).await?;
+            if answer.is_success() {
+                let applied = answer.applied();
+                return show_rule(ctx, tenant, csrf, id, |rule| {
+                    applied.notice(format!(
+                        "Promoted {}: version {} is active.",
+                        rule.current.body.name,
+                        rule.current.version.get()
+                    ))
+                })
+                .await;
+            }
+            show_refusal(&answer, &mut view, "The rule was not promoted")?;
         }
         Action::NewDestination => {
             add_destination(ctx, headers, &mut view, &new_destination_url).await?;
@@ -1687,7 +1933,7 @@ async fn save<S: WebStore>(
     };
     let (method, uri) = match target {
         Target::New => (Method::POST, "/v1/rules".to_owned()),
-        Target::Existing(id, _) => (Method::PUT, format!("/v1/rules/{id}")),
+        Target::Existing(id, _) | Target::Deleted(id) => (Method::PUT, format!("/v1/rules/{id}")),
     };
     let answer = call_api(ctx, headers, method, &uri, Some(&rule)).await?;
     if !answer.status.is_success() {
@@ -1710,15 +1956,239 @@ async fn show_saved<S: WebStore>(
     csrf: String,
     (id, applied): (RuleId, Applied),
 ) -> PageReply {
+    show_rule(ctx, tenant, csrf, id, |rule| {
+        applied.notice(format!("Saved {}.", rule.current.body.name))
+    })
+    .await
+}
+
+/// The editor of the rule `id` read back from the store, at its own address, with the notice
+/// `notice` makes of it.
+async fn show_rule<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    csrf: String,
+    id: RuleId,
+    notice: impl FnOnce(&StoredRule) -> Notice,
+) -> PageReply {
     let rule = stored_rule(ctx, tenant, id).await?;
     let mut view = View::of(draft_of(&rule)?);
-    view.notice = Some(applied.notice(format!("Saved {}.", rule.current.body.name)));
+    view.notice = Some(notice(&rule));
     let target = Target::Existing(id, rule.status);
     let mut response = render(ctx, tenant, csrf, target, view).await?;
     if let Ok(address) = HeaderValue::from_str(&target.page()) {
         response.headers_mut().insert(HX_PUSH_URL, address);
     }
     Ok(response)
+}
+
+/// "Test against last 24 h": the API's dry run of the rule the form describes, shown with its
+/// matches. It reads only, so it is called as the page's principal without the CSRF check.
+async fn dry_run<S: WebStore>(
+    ctx: &AppCtx<S>,
+    principal: &Principal,
+    view: &mut View,
+) -> Result<(), Stop> {
+    let rule = match view.draft.rule() {
+        Ok(rule) => rule,
+        Err(errors) => {
+            view.problems(errors);
+            return Ok(());
+        }
+    };
+    let answer = in_process(dry_run_answer(ctx, principal, &json!({"rule": rule})).await).await?;
+    if answer.is_success() {
+        view.dry_run = Some(DryRunView::of(&answer.body)?);
+        return Ok(());
+    }
+    // The request carries the rule at /rule; the sections show pointers into the rule.
+    let mut answer = answer;
+    let errors = answer.body.get_mut("errors").and_then(Value::as_array_mut);
+    for pointer in errors
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error.get_mut("pointer"))
+    {
+        if let Some(inner) = pointer.as_str().and_then(|text| text.strip_prefix("/rule")) {
+            *pointer = Value::from(inner);
+        }
+    }
+    show_refusal(&answer, view, "The rule was not tested")
+}
+
+/// An API answer made in process, read back as the page reads `call_api`'s.
+async fn in_process(result: Result<Value, ApiError>) -> Result<ApiAnswer, Stop> {
+    /// A problem document is a few KiB at most.
+    const PROBLEM_LIMIT: usize = 64 * 1024;
+    let response = match result {
+        Ok(body) => {
+            return Ok(ApiAnswer {
+                status: StatusCode::OK,
+                body,
+            });
+        }
+        Err(error) => error.into_response(),
+    };
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), PROBLEM_LIMIT)
+        .await
+        .map_err(|error| failed(&error))?;
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(|error| failed(&error))?
+    };
+    Ok(ApiAnswer { status, body })
+}
+
+/// "Save as shadow": the rule saved with status `shadow` in one store write, so no version of it
+/// alerts on the way. A new rule is created in shadow. An existing rule's next version and its
+/// shadow status are saved together, and only while the rule is still at the version and status
+/// the page was read at ([`Draft::based_on`]): a save or Promote made since then is a conflict
+/// the page shows, and nothing is saved. A rule deleted since then, found before the write or
+/// by it, is a notice too, and the draft stays on the page. The API's check runs first, so its
+/// problems show in their sections; whatever was not saved, `view` shows why.
+async fn save_shadow<S: WebStore>(
+    ctx: &AppCtx<S>,
+    principal: &Principal,
+    headers: &HeaderMap,
+    target: Target,
+    view: &mut View,
+) -> Result<Shadowed, Stop> {
+    // An existing rule's form must say what it was read at, whatever the rule it holds.
+    let existing = match target {
+        Target::New => {
+            view.draft.enabled = false;
+            None
+        }
+        Target::Existing(id, _) => Some((id, view.draft.based_on.ok_or_else(unreadable_form)?.0)),
+        Target::Deleted(id) => return Ok(deleted(view, id)),
+    };
+    validate(ctx, headers, view).await?;
+    if view.valid.is_none() {
+        return Ok(Shadowed::NotSaved);
+    }
+    view.valid = None;
+    principal
+        .require(ApiScope::RulesWrite)
+        .map_err(|problem| Stop::from(problem.into_response()))?;
+    let body: RuleBody = match view.draft.rule() {
+        Ok(rule) => serde_json::from_value(rule).map_err(|error| failed(&error))?,
+        Err(errors) => {
+            view.problems(errors);
+            return Ok(Shadowed::NotSaved);
+        }
+    };
+    let tenant = principal.tenant();
+    let limits = ctx.entitlements.limits(tenant);
+    let now = ctx.clock.now();
+    let saved = match existing {
+        None => {
+            ctx.store
+                .create_rule(tenant, &body, RuleStatus::Shadow, &limits, now)
+                .await
+        }
+        Some((id, expected)) => {
+            let Some(current) = ctx.store.rule(tenant, id).await.map_err(store_failure)? else {
+                return Ok(deleted(view, id));
+            };
+            if let Some(refused) = unshadowable(&current) {
+                view.notice = Some(Notice::error(refused));
+                return Ok(Shadowed::NotSaved);
+            }
+            let shadow = GuardedStatus {
+                expected,
+                change: RuleStatusChange {
+                    status: RuleStatus::Shadow,
+                    reason: None,
+                },
+            };
+            ctx.store
+                .save_rule_as(tenant, id, &body, &shadow, &limits, now)
+                .await
+        }
+    };
+    match saved {
+        Ok(saved) => Ok(Shadowed::Saved(
+            saved.rule,
+            apply(ctx, tenant, saved.revision).await,
+        )),
+        Err(StoreError::Conflict) => {
+            view.notice = Some(Notice::error(match existing {
+                None => NO_LONGER_COMPILES,
+                Some(_) => CHANGED_SINCE_READ,
+            }));
+            Ok(Shadowed::NotSaved)
+        }
+        // Deleted between the read above and the write.
+        Err(StoreError::NotFound) if let Some((id, _)) = existing => Ok(deleted(view, id)),
+        Err(error) => match refusal_text(&error) {
+            Some(refused) => {
+                view.notice = Some(Notice::error(format!("The rule was not saved: {refused}")));
+                Ok(Shadowed::NotSaved)
+            }
+            None => Err(store_failure(error)),
+        },
+    }
+}
+
+/// What "Save as shadow" did.
+enum Shadowed {
+    /// The rule was saved in shadow: its id and activation.
+    Saved(RuleId, Applied),
+    /// Nothing was saved; the view says why.
+    NotSaved,
+    /// Nothing was saved: the rule was deleted since the page was read, as the view says.
+    Deleted(RuleId),
+}
+
+/// Tells `view` that the rule `id` was deleted since its page was read.
+fn deleted(view: &mut View, id: RuleId) -> Shadowed {
+    view.notice = Some(Notice::error(DELETED_SINCE_READ));
+    Shadowed::Deleted(id)
+}
+
+/// What "Save as shadow" answers for a rule deleted since the page was read.
+const DELETED_SINCE_READ: &str = "Nothing was saved: this rule was deleted since the page was \
+    read. Copy what you need from the form; saving it again needs a new rule.";
+
+/// What "Save as shadow" answers when the rule changed since the page was read, or the config it
+/// compiles against changed under the save.
+const CHANGED_SINCE_READ: &str = "Nothing was saved: this rule changed since the page was read \
+    (it was saved, promoted or paused elsewhere), or a destination or list it uses changed. \
+    Open the rule again to see it as it is now.";
+
+/// What "Save as shadow" answers when a new rule no longer compiles in the save.
+const NO_LONGER_COMPILES: &str = "Nothing was saved: a destination or list the rule uses \
+    changed while it was being saved. Check it again.";
+
+/// Why `rule` cannot be put in shadow, if it cannot.
+const fn unshadowable(rule: &StoredRule) -> Option<&'static str> {
+    if rule.built_in {
+        Some("The built-in system rule cannot be edited.")
+    } else if matches!(rule.status, RuleStatus::Suspended) {
+        Some("The rule is suspended by the plan; its status cannot change.")
+    } else {
+        None
+    }
+}
+
+/// Sets the rule's status through the API: `POST /v1/rules/{id}/status`.
+async fn set_status<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    id: RuleId,
+    status: RuleStatus,
+) -> Result<ApiAnswer, Stop> {
+    let body = json!({"status": status.as_str()});
+    call_api(
+        ctx,
+        headers,
+        Method::POST,
+        &format!("/v1/rules/{id}/status"),
+        Some(&body),
+    )
+    .await
 }
 
 /// "+ new": a Discord webhook made through the destinations API, and a route to it.

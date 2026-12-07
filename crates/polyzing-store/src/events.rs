@@ -323,8 +323,10 @@ pub trait EventStore: Send + Sync {
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<StoredEvent>>> + Send;
 
-    /// The tenant's events that occurred in `[from, to)`, oldest first, at most `limit`. Dry runs
-    /// read stored events through this (A §6.8, U48).
+    /// The tenant's events that occurred in `[from, to)`, in `seq` order, at most `limit`: the
+    /// first ones the engine committed, so a backdated event committed later never displaces
+    /// them. Dry runs read stored events through this and decide them in that order (A §6.8,
+    /// U48).
     fn events_between(
         &self,
         tenant: TenantId,

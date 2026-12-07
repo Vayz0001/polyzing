@@ -321,7 +321,7 @@ impl EventStore for SqliteStore {
                 let mut rows = tx.prepare_cached(&format!(
                     "SELECT {EVENT_COLUMNS} FROM events
                      WHERE tenant_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3
-                     ORDER BY occurred_at, seq LIMIT ?4"
+                     ORDER BY seq LIMIT ?4"
                 ))?;
                 rows.query_map(
                     params![

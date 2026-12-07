@@ -12,9 +12,9 @@
 //!   read of stored public rows for dry runs (U48). A process without the component that
 //!   provides one uses [`NotConfigured`], which says so explicitly instead of answering with an
 //!   empty result.
-//! - Tenant privacy: every tenant-scoped seam answers from that tenant's own lists and follows,
-//!   and none exposes the instance-wide interest, so a tenant never learns what others follow
-//!   (A §6.8, §13).
+//! - Tenant privacy: every tenant-scoped seam answers from that tenant's own lists, follows and
+//!   alerts (public replay reads only the rows the tenant's alerts recorded), and none exposes
+//!   the instance-wide interest, so a tenant never learns what others follow (A §6.8, §13).
 //! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
 //! - Durable progress: [`FactsItem::Finality`] carries a [`FinalityCommit`] (the chain cursor as
 //!   a [`ChainBlock`] and the range's [`FinalizedPosition`]s) from the chain task (U31, U33), and
@@ -45,10 +45,11 @@ use crate::clock::UtcMillis;
 use crate::enrich::EnrichHook;
 use crate::event::connector::{ConnectorEvent, ItemOutcome};
 use crate::event::envelope::Envelope;
+use crate::event::fact::FactKey;
 use crate::event::kinds::{MarketLink, MarketStageKind, SignalEdge, Tag};
 use crate::ids::{
     AlertId, BlockHash, BlockNumber, ConditionId, ConfigRevision, EventId, ProtocolVersion, RuleId,
-    SourceId, TenantId, TokenId, Wallet,
+    SourceId, TenantId, TokenId, TransitionId, Wallet,
 };
 use crate::money::{Shares, Usdc};
 use crate::rules::catalog::TriggerKind;
@@ -1084,12 +1085,12 @@ pub trait WalletStatusView: Send + Sync {
     ) -> BoxFuture<'_, Result<WalletStatus, WalletStatusError>>;
 }
 
-/// One page of stored public rows (chain legs, positions changes, market events) that the
-/// tenant's own lists select, oldest first, with the coverage that tells "no stored data" from
-/// "no match" (A §6.8).
+/// One page of stored public rows that the tenant's own alerts recorded, in the order the engine
+/// decided them for the tenant, with the coverage that tells "no stored data" from "no match" (A §6.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicReplayPage {
-    /// The rows as the envelopes the engine evaluated, oldest first.
+    /// The rows as the envelopes the engine evaluated, in the order it decided them for the
+    /// tenant: by the first of the tenant's transitions that names each row.
     pub events: Vec<Envelope>,
     /// Whether rows of the window were left out because the page reached its limit.
     pub truncated: bool,
@@ -1138,10 +1139,11 @@ impl ReplayCoverage {
 pub enum Coverage {
     /// No row of the kind is stored for the window.
     None,
-    /// Some rows are stored, but not every one a rule could match: only those an alert
-    /// referenced, or the window starts before the wallets' coverage.
+    /// Some rows are stored, but not every one a rule could match: only those the tenant's
+    /// alerts recorded, or the window starts before the wallets' coverage.
     Partial,
-    /// Every row of the kind that the tenant's lists select is stored for the whole window.
+    /// Every row of the kind a rule could match is stored and readable for the whole window.
+    /// A replay that reads only the rows the tenant's alerts recorded never answers it.
     Full,
 }
 
@@ -1168,12 +1170,15 @@ pub enum PublicReplayError {
     Unavailable,
 }
 
-/// Stored public rows for dry runs (`POST /v1/rules/dry-run`, U48), read only through the
-/// tenant's own lists, so a tenant never sees rows stored only because another tenant follows
-/// them (A §6.8).
+/// Stored public rows for dry runs (`POST /v1/rules/dry-run`) and explain (U48); the shadow
+/// panel never reads them, since a shadow match names only its fact. A tenant reads only the rows its own alerts recorded: one of its alert transitions
+/// names that exact row. Current list membership cannot prove the tenant was interested when a
+/// row was stored, so a tenant never sees rows stored only because another tenant follows them
+/// (A §6.8).
 pub trait PublicReplay: Send + Sync {
-    /// The public rows that occurred in `[from, to)` and that the tenant's lists select, oldest
-    /// first, at most `limit`.
+    /// The public rows that occurred in `[from, to)` and that the tenant's alerts recorded, in the
+    /// order the engine decided them for the tenant (by the first of its transitions that names
+    /// each row, never when another tenant's alert first stored it), at most `limit`.
     fn public_between(
         &self,
         tenant: TenantId,
@@ -1181,6 +1186,40 @@ pub trait PublicReplay: Send + Sync {
         to: UtcMillis,
         limit: NonZeroU32,
     ) -> BoxFuture<'_, Result<PublicReplayPage, PublicReplayError>>;
+
+    /// The public row `id` as the engine evaluated it, when the tenant may read it, else
+    /// `None`: explain reads a public event through it (U48). Without an implementation it
+    /// answers `NotConfigured`.
+    fn public_event(
+        &self,
+        _tenant: TenantId,
+        _id: EventId,
+    ) -> BoxFuture<'_, Result<Option<Envelope>, PublicReplayError>> {
+        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
+    }
+
+    /// The fact of the public row `id` and the transitions of `rule` that name that row, when
+    /// the tenant may read it, whatever its fact type, else `None`: explain returns the decision
+    /// recorded on exactly that row with it, never one recorded on another content of the fact
+    /// (U48). Without an implementation it answers `NotConfigured`.
+    fn public_record(
+        &self,
+        _tenant: TenantId,
+        _rule: RuleId,
+        _id: EventId,
+    ) -> BoxFuture<'_, Result<Option<PublicRecord>, PublicReplayError>> {
+        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
+    }
+}
+
+/// What one rule recorded on one public row, as [`PublicReplay::public_record`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicRecord {
+    /// The row's fact.
+    pub fact_key: FactKey,
+    /// The transitions of the rule's alert on that fact that name this row, in order; empty
+    /// when the rule recorded none on it.
+    pub transitions: Vec<TransitionId>,
 }
 
 /// The web part used when no component of this process provides one: every answer says "not

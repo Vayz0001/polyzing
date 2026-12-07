@@ -25,11 +25,11 @@ use crate::batch::{Batch, BatchCommitter, BatchItem, CommitError};
 use crate::contract::{Backend, ContractFailure, Suite, SuiteReport};
 use crate::error::{StoreError, StoreResult};
 use crate::rules::{
-    AllowedMentions, DestinationPatch, DestinationStatusChange, DestinationStore, ListStore,
-    MuteStore, NewDestination, NewSchedule, NewSuppression, RuleCounters, RuleCountersIncrement,
-    RuleStateRow, RuleStateStore, RuleStateWrite, RuleStatusChange, RuleStore,
-    SUPPRESSIONS_PER_RULE, ScheduleStore, SealedConfig, StateChange, StateEntry, TenantSettings,
-    TenantSettingsPatch, TenantSettingsStore,
+    AllowedMentions, DestinationPatch, DestinationStatusChange, DestinationStore, ExpectedRule,
+    GuardedStatus, ListStore, MuteStore, NewDestination, NewSchedule, NewSuppression, RuleCounters,
+    RuleCountersIncrement, RuleStateRow, RuleStateStore, RuleStateWrite, RuleStatusChange,
+    RuleStore, SUPPRESSIONS_PER_RULE, ScheduleStore, SealedConfig, StateChange, StateEntry,
+    TenantSettings, TenantSettingsPatch, TenantSettingsStore,
 };
 use crate::tenancy::{TenantSlug, TenantStore};
 
@@ -1083,6 +1083,329 @@ where
     )?;
 
     Ok(suite.passed())
+}
+
+/// Runs the save-as suite against `backend`: [`RuleStore::save_rule_as`] saves the body and sets
+/// the status together while the rule is as the caller read it; a Promote or a save since, the
+/// built-in system rule, a suspended rule, an unknown rule, another tenant's rule or a refused
+/// body applies nothing.
+///
+/// # Errors
+///
+/// The first case that failed.
+pub async fn run_rule_save_as<B>(backend: &B) -> Result<SuiteReport, ContractFailure>
+where
+    B: Backend,
+    B::Store: RuleStore + TenantStore,
+{
+    let mut suite = Suite::new("rule_save_as");
+    let limits = Limits::default();
+    let store = suite.ok("open", backend.open().await)?;
+    let a = suite.ok(
+        "ensure_default_tenant",
+        store.ensure_default_tenant(T0).await,
+    )?;
+    let other = TenantSlug::new("other").map_err(|error| suite.failure("a slug", error))?;
+    let b = suite.ok("create_tenant", store.create_tenant(&other, T0).await)?;
+    let first = rule_body(&suite, trade_rule(WALLET_A, "1000", Some(json!([]))))?;
+    let second = rule_body(&suite, trade_rule(WALLET_B, "2000", Some(json!([]))))?;
+    let to_shadow = |expected| GuardedStatus {
+        expected,
+        change: RuleStatusChange {
+            status: RuleStatus::Shadow,
+            reason: None,
+        },
+    };
+
+    suite.case("a save expecting the rule as it is saves the body and sets the status together");
+    let created = suite.ok(
+        "create_rule",
+        store
+            .create_rule(a, &first, RuleStatus::Active, &limits, at(1))
+            .await,
+    )?;
+    let as_read = ExpectedRule {
+        version: created.version,
+        status: RuleStatus::Active,
+    };
+    let saved = suite.ok(
+        "save_rule_as",
+        store
+            .save_rule_as(
+                a,
+                created.rule,
+                &second,
+                &to_shadow(as_read),
+                &limits,
+                at(2),
+            )
+            .await,
+    )?;
+    let revision = suite.ok("config_revision", store.config_revision(a).await)?;
+    suite.eq("the revision the save returned", &revision, &saved.revision)?;
+    if saved.revision <= created.revision {
+        return Err(suite.failure("a later revision", format_args!("{:?}", saved.revision)));
+    }
+    let stored = suite.ok("rule", store.rule(a, created.rule).await)?;
+    suite.eq(
+        "version, status and body",
+        &Some((saved.version, RuleStatus::Shadow, second.clone())),
+        &stored.map(|r| (r.current.version, r.status, r.current.body)),
+    )?;
+    if saved.version.get() != created.version.get().saturating_add(1) {
+        return Err(suite.failure("the next version", saved.version.get()));
+    }
+
+    suite.case("a Promote or a save since the read refuses the save and applies nothing");
+    let promote = RuleStatusChange {
+        status: RuleStatus::Active,
+        reason: None,
+    };
+    let promoted = suite.ok(
+        "set_rule_status",
+        store
+            .set_rule_status(a, created.rule, &promote, at(3))
+            .await,
+    )?;
+    let before_promote = ExpectedRule {
+        version: saved.version,
+        status: RuleStatus::Shadow,
+    };
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                a,
+                created.rule,
+                &first,
+                &to_shadow(before_promote),
+                &limits,
+                at(4),
+            )
+            .await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    let before_save = ExpectedRule {
+        version: created.version,
+        status: RuleStatus::Active,
+    };
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                a,
+                created.rule,
+                &first,
+                &to_shadow(before_save),
+                &limits,
+                at(5),
+            )
+            .await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    unchanged(
+        &suite,
+        &store,
+        a,
+        created.rule,
+        promoted,
+        (saved.version, RuleStatus::Active),
+    )
+    .await?;
+
+    suite.case("a body refused in the save applies no status");
+    let any_rule = rule_body(
+        &suite,
+        json!({"schema": "polyzing.rule/v1", "name": "any",
+        "trigger": {"kind": "trade"}, "where": {"field": "trade.notional_usd", "op": "gt", "value": "1000000"}, "routes": []}),
+    )?;
+    let no_any = Limits {
+        any_rules: Cap::AtMost(0),
+        ..Limits::default()
+    };
+    let as_promoted = ExpectedRule {
+        version: saved.version,
+        status: RuleStatus::Active,
+    };
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                a,
+                created.rule,
+                &any_rule,
+                &to_shadow(as_promoted),
+                &no_any,
+                at(6),
+            )
+            .await,
+        "Limit(AnyRules)",
+        |e| {
+            matches!(
+                e,
+                StoreError::Limit(LimitExceeded {
+                    kind: LimitKind::AnyRules,
+                    ..
+                })
+            )
+        },
+    )?;
+    unchanged(
+        &suite,
+        &store,
+        a,
+        created.rule,
+        promoted,
+        (saved.version, RuleStatus::Active),
+    )
+    .await?;
+
+    suite.case("the system rule, an unknown rule and another tenant's rule are refused");
+    let system = suite.ok(
+        "ensure_system_rule",
+        store.ensure_system_rule(a, at(7)).await,
+    )?;
+    let system_rule = suite.ok("rule", store.rule(a, system).await)?;
+    let Some(system_rule) = system_rule else {
+        return Err(suite.failure("the system rule", "none"));
+    };
+    let revision = suite.ok("config_revision", store.config_revision(a).await)?;
+    let as_it_is = ExpectedRule {
+        version: system_rule.current.version,
+        status: system_rule.status,
+    };
+    refused(
+        &suite,
+        store
+            .save_rule_as(a, system, &first, &to_shadow(as_it_is), &limits, at(8))
+            .await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    unchanged(
+        &suite,
+        &store,
+        a,
+        system,
+        revision,
+        (system_rule.current.version, system_rule.status),
+    )
+    .await?;
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                a,
+                RuleId::new(at(9)),
+                &first,
+                &to_shadow(as_promoted),
+                &limits,
+                at(9),
+            )
+            .await,
+        "NotFound",
+        |e| matches!(e, StoreError::NotFound),
+    )?;
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                b,
+                created.rule,
+                &first,
+                &to_shadow(as_promoted),
+                &limits,
+                at(10),
+            )
+            .await,
+        "NotFound",
+        |e| matches!(e, StoreError::NotFound),
+    )?;
+    unchanged(
+        &suite,
+        &store,
+        a,
+        created.rule,
+        revision,
+        (saved.version, RuleStatus::Active),
+    )
+    .await?;
+
+    suite.case("a rule the plan suspended stays suspended whatever the caller expected");
+    let suspend = RuleStatusChange {
+        status: RuleStatus::Suspended,
+        reason: Some(text(&suite, "Over the plan's rules")?),
+    };
+    let revision = suite.ok(
+        "set_rule_status",
+        store
+            .set_rule_status(a, created.rule, &suspend, at(11))
+            .await,
+    )?;
+    let suspended = suite.ok("rule", store.rule(a, created.rule).await)?;
+    let as_suspended = ExpectedRule {
+        version: saved.version,
+        status: RuleStatus::Suspended,
+    };
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                a,
+                created.rule,
+                &first,
+                &to_shadow(as_suspended),
+                &limits,
+                at(12),
+            )
+            .await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    suite.eq(
+        "the suspended rule: status, reason and body",
+        &suspended,
+        &suite.ok("rule", store.rule(a, created.rule).await)?,
+    )?;
+    unchanged(
+        &suite,
+        &store,
+        a,
+        created.rule,
+        revision,
+        (saved.version, RuleStatus::Suspended),
+    )
+    .await?;
+
+    Ok(suite.passed())
+}
+
+/// Checks that `rule` of `tenant` still has `version` and `status`, no other version, and that
+/// the tenant's config revision is still `revision`.
+async fn unchanged<S: RuleStore + TenantStore>(
+    suite: &Suite,
+    store: &S,
+    tenant: TenantId,
+    rule: RuleId,
+    revision: ConfigRevision,
+    (version, status): (RuleVersion, RuleStatus),
+) -> Result<(), ContractFailure> {
+    let stored = suite.ok("rule", store.rule(tenant, rule).await)?;
+    suite.eq(
+        "version and status",
+        &Some((version, status)),
+        &stored.map(|r| (r.current.version, r.status)),
+    )?;
+    let versions = suite.ok("rule_versions", store.rule_versions(tenant, rule).await)?;
+    suite.eq(
+        "the last stored version",
+        &Some(version),
+        &versions.last().map(|v| v.version),
+    )?;
+    let now = suite.ok("config_revision", store.config_revision(tenant).await)?;
+    suite.eq("config revision", &revision, &now)
 }
 
 /// Commits `items` as one batch through `commit`.

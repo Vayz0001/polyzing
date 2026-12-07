@@ -35,6 +35,7 @@ These are the implemented API and operations endpoints, not browser form routes.
 | `/v1/openapi.yaml` | GET | OpenAPI document |
 | `/v1/openapi/{*file}` | GET | Referenced schemas and examples; `file` may include subdirectories |
 | `/v1/events` | GET, POST | Pull or ingest events |
+| `/v1/events/{id}/explain` | GET | Explain one rule's decision on an event (`?rule=`) |
 | `/v1/sources` | GET, POST | List or create sources |
 | `/v1/sources/{id}` | GET, PATCH, DELETE | Inspect, change or delete a source |
 | `/v1/sources/{id}/test-event` | POST | Submit a test event |
@@ -48,6 +49,7 @@ These are the implemented API and operations endpoints, not browser form routes.
 | `/v1/stream` | GET | Follow committed alerts and events over SSE |
 | `/v1/rules` | GET, POST | List or create rules |
 | `/v1/rules/validate` | POST | Validate a rule |
+| `/v1/rules/dry-run` | POST | Run a rule over stored events and legs, with its coverage |
 | `/v1/rules/{id}` | GET, PUT, DELETE | Inspect, replace or delete a rule |
 | `/v1/rules/{id}/status` | POST | Change rule status |
 | `/v1/rules/{id}/versions` | GET | List rule versions |

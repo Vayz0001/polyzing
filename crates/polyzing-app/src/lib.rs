@@ -14,6 +14,7 @@ pub mod config;
 pub mod interest;
 pub mod keys;
 pub mod lock;
+pub mod public_replay;
 pub mod run;
 pub mod shutdown;
 pub mod start;

@@ -32,7 +32,7 @@ pub use events::run_events;
 pub use markets::run_markets;
 pub use outbox::run_outbox;
 pub use positions::run_positions;
-pub use rules::run_rules;
+pub use rules::{run_rule_save_as, run_rules};
 pub use tenancy::run_tenancy;
 
 /// A storage backend under test: opens fresh stores, and reopens one as a restart would.

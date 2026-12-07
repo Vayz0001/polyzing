@@ -7,3 +7,4 @@ mod u23_quiet;
 mod u26_m1;
 mod u39_bench_delivery;
 mod u39_bench_ingest;
+mod u48_public_replay;

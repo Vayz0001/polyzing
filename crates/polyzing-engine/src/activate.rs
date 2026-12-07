@@ -505,7 +505,7 @@ fn ops_route(destination: &StoredDestination) -> CompiledRoute {
 
 /// The route-policy snapshot of `snapshot`: every destination with the quiet schedule its
 /// `inherit` routes follow, and every mute.
-fn policy(snapshot: &ConfigSnapshot) -> PolicySnapshot {
+pub fn policy(snapshot: &ConfigSnapshot) -> PolicySnapshot {
     let schedule = |id: Option<ScheduleId>| {
         id.and_then(|id| snapshot.schedules.iter().find(|stored| stored.id == id))
             .map(|stored| stored.schedule.clone())
@@ -536,14 +536,15 @@ fn policy(snapshot: &ConfigSnapshot) -> PolicySnapshot {
 }
 
 /// What compile reads of the tenant's config, from the snapshot.
-struct SnapshotRefs<'a> {
+pub struct SnapshotRefs<'a> {
     destinations: &'a [StoredDestination],
     lists: &'a [StoredList],
     auto_route: Vec<DestinationId>,
 }
 
 impl<'a> SnapshotRefs<'a> {
-    fn new(snapshot: &'a ConfigSnapshot) -> Self {
+    /// What compile reads of `snapshot`.
+    pub fn new(snapshot: &'a ConfigSnapshot) -> Self {
         Self {
             destinations: &snapshot.destinations,
             lists: &snapshot.lists,
