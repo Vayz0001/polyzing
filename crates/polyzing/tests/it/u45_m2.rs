@@ -2481,6 +2481,13 @@ impl App {
         page["alerts"].as_array().unwrap().clone()
     }
 
+    /// The alerts of `rule`, newest first; system alerts and other rules' are left out.
+    async fn rule_alerts(&self, rule: &str) -> Vec<Value> {
+        let mut alerts = self.alerts().await;
+        alerts.retain(|alert| alert["rule"]["id"] == json!(rule));
+        alerts
+    }
+
     /// The counter `name` on the metrics page; 0 before its first increment.
     async fn counter(&self, name: &str) -> u64 {
         let reply = self
@@ -2684,6 +2691,11 @@ async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incide
     let dir = TempDir::new().unwrap();
     let (manual, clock) = manual();
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // The catalogue completes its rounds, so no feed-stale system alert joins the book rule's.
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     let body = json!({"name": "Books", "kind": "tokens"});
     let list = app.call(Method::POST, "/v1/lists", Some(&body), 201).await;
@@ -2707,7 +2719,7 @@ async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incide
         },
         "routes": [],
     });
-    app.create(&rule).await;
+    let rule = app.create(&rule).await;
     until("both tokens' subscriptions", || {
         fakes.book_sockets(BOOK_TOKEN) == 1 && fakes.book_sockets(SECOND_TOKEN) == 1
     })
@@ -2715,7 +2727,7 @@ async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incide
     let stale = app.counter(STALE_EDGES).await;
     fakes.best_bid_falls(manual.now());
     wait_for(PATIENCE, "incident 1's alert", async || {
-        Ok(if app.alerts().await.is_empty() {
+        Ok(if app.rule_alerts(&rule).await.is_empty() {
             Err("none".to_owned())
         } else {
             Ok(())
@@ -2746,13 +2758,13 @@ async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incide
 
     // The bid stays at 0.50: the window forgets the 0.60, and incident 1 clears.
     app.as_time_passes(&manual, "incident 1's clear", async |app| {
-        app.alerts()
+        app.rule_alerts(&rule)
             .await
             .iter()
             .any(|alert| alert["type"] == json!("alert.cleared"))
     })
     .await;
-    let alerts = app.alerts().await;
+    let alerts = app.rule_alerts(&rule).await;
     let seen: Vec<(&Value, &Value)> = alerts
         .iter()
         .map(|alert| (&alert["type"], &alert["facts"]["incident"]))
