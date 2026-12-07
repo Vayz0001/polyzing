@@ -51,7 +51,8 @@
 //! highest such): no read below it settles the position, through any later probe answer, late
 //! log, row load, retry or audit, until one at or past it does or the wallet is dropped; each
 //! step stores it `Unknown` through that step meanwhile, so a restart, which forgets what is owed,
-//! still re-baselines past it. A probe's zero counts only at or past every lapse it is for. A
+//! still re-baselines past it. A probe's zero counts only at or past every lapse it is for, a
+//! later lapse included, which reads the token again when the zero came before it. A
 //! position with no row whose given-up lapse the probe found nothing of after it is not protected
 //! across a restart (no ledger to store a row on). A lapse the
 //! pipeline proved reorged away is not told apart: it goes `Unknown` too, on the safe side. A held fill's pair is
@@ -326,11 +327,16 @@ struct Snapshot {
 /// A token a lapsed log moved that the tracker has not seen: which ledger holds some of it.
 #[derive(Debug)]
 struct Probe {
-    /// The lapsed log's block, where finality waits while a read is out.
+    /// The lowest lapsed log's block, where finality waits while a read is out.
     block: BlockNumber,
+    /// The highest lapsed log's block: a read finding none of the token is evidence only at or
+    /// past it.
+    covers: BlockNumber,
     /// Reads out.
     out: u8,
     holds: Option<ProtocolVersion>,
+    /// The lowest block a read of this round found none at.
+    none_at: Option<BlockNumber>,
     failed: bool,
     tries: u8,
     /// The block of a lapse given up while its reads were out: once they settle, the position
@@ -1129,15 +1135,35 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             .wallets
             .get(&pair.wallet)
             .is_some_and(|book| !book.pairs.contains_key(&pair.token));
-        if !unseen || self.probes.contains_key(&key) {
+        if !unseen {
+            return;
+        }
+        if let Some(probe) = self.probes.get_mut(&key) {
+            probe.block = probe.block.min(pair.block);
+            if pair.block <= probe.covers {
+                return;
+            }
+            // A later lapse: reads that found none before it say nothing of it, so it is read
+            // again, with tries of its own; reads still out are judged against it as they settle.
+            probe.covers = pair.block;
+            probe.tries = 0;
+            let none_since = if probe.failed { None } else { probe.none_at };
+            if probe.out == 0
+                && probe.holds.is_none()
+                && none_since.is_none_or(|at| at < pair.block)
+            {
+                self.ask_probe(pair.wallet, pair.token);
+            }
             return;
         }
         self.probes.insert(
             key,
             Probe {
                 block: pair.block,
+                covers: pair.block,
                 out: 0,
                 holds: None,
+                none_at: None,
                 failed: false,
                 tries: 0,
                 given_up: None,
@@ -1163,6 +1189,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         }
         if let Some(probe) = self.probes.get_mut(&(wallet, token)) {
             probe.out = 2;
+            probe.none_at = None;
             probe.failed = false;
         }
     }
@@ -1179,14 +1206,11 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             return;
         };
         probe.out = probe.out.saturating_sub(1);
-        // Some of it at any block names its ledger; none of it is evidence only at or past every
-        // lapse the probe is for.
-        let needed = owed.map_or(probe.block, |owed| owed.max(probe.block));
         let balance = match answer {
             Ok(LedgerAnswer::Balances { at, balances, .. }) => balances
                 .first()
                 .and_then(balance_micros)
-                .filter(|balance| *balance > 0 || at >= needed),
+                .map(|balance| (at, balance)),
             Ok(LedgerAnswer::Receipt { .. }) => None,
             Err(error) => {
                 warn!(%error, %wallet, %token, "a lapsed token's balance read failed");
@@ -1194,12 +1218,18 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             }
         };
         match balance {
-            Some(balance) if balance > 0 => probe.holds = Some(ledger),
-            Some(_) => {}
+            Some((_, balance)) if balance > 0 => probe.holds = Some(ledger),
+            Some((at, _)) => probe.none_at = Some(probe.none_at.map_or(at, |none| none.min(at))),
             None => probe.failed = true,
         }
         if probe.out > 0 {
             return;
+        }
+        // Some of it at any block names its ledger; none of it is evidence only at or past every
+        // lapse the probe is for, those that came while its reads were out included.
+        let needed = owed.map_or(probe.covers, |owed| owed.max(probe.covers));
+        if probe.none_at.is_some_and(|at| at < needed) {
+            probe.failed = true;
         }
         if probe.failed && probe.holds.is_none() {
             probe.tries = probe.tries.saturating_add(1);
