@@ -10,10 +10,11 @@
 
 use std::time::Duration;
 
+use polyzing_core::clock::UtcMillis;
 use polyzing_core::destination::{DestinationClass, DestinationStatus};
-use polyzing_core::entitlements::Limits;
+use polyzing_core::entitlements::{Cap, LimitKind, Limits};
 use polyzing_core::event::envelope::Envelope;
-use polyzing_core::event::kinds::EventKind;
+use polyzing_core::event::kinds::{EventKind, MarketLink};
 use polyzing_core::ids::{ConfigRevision, MuteId};
 use polyzing_core::rules::ast::{MuteBody, MuteSubject, MuteTarget};
 use polyzing_core::rules::catalog::TriggerKind;
@@ -36,9 +37,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::u10_eval::{
-    DISCORD, HOOK, at, connector_event, connector_rule, destinations, dst, known, market, rule_id,
-    set_rule, token, trade, wallet,
+    DISCORD, HOOK, S, at, compiled, connector_event, connector_rule, destinations, dst, known,
+    market, rule_id, set_rule, token, trade, wallet,
 };
+
+/// How long the engine remembers a chain fact: `polyzing_store::seen::SEEN_HORIZON`, which this
+/// crate cannot depend on.
+const SEEN: Duration = Duration::from_secs(2 * 3_600);
 
 const KINDS: [&str; 4] = ["app.deploy", "app.fill", "ci.build", "ops.page"];
 const TAGS: [&str; 3] = ["a", "b", "c"];
@@ -222,7 +227,7 @@ proptest! {
             })
             .collect();
         let width = set.rules().len();
-        let traces = dry_run(&set, &events, &Limits::default());
+        let traces = dry_run(&set, &events, &Limits::default(), SEEN);
         prop_assert_eq!(traces.len(), events.len() * width);
         let traced: Vec<(usize, usize, Seen)> = traces
             .iter()
@@ -287,10 +292,11 @@ fn every_gate_stop_and_a_fire_show_in_traces() {
     );
     late.observed_at = at(0);
     let fresh = connector_event(json!({"kind": "app.deploy", "title": "t"}), at(1));
-    let stops: Vec<Option<Option<Suppression>>> = dry_run(&set, &[late, fresh], &Limits::default())
-        .iter()
-        .map(|trace| stopped(&trace.decision))
-        .collect();
+    let stops: Vec<Option<Option<Suppression>>> =
+        dry_run(&set, &[late, fresh], &Limits::default(), SEEN)
+            .iter()
+            .map(|trace| stopped(&trace.decision))
+            .collect();
     assert_eq!(
         stops,
         [
@@ -331,7 +337,7 @@ fn leaves_carry_their_pointers_and_their_own_results() {
         json!({"kind": "app.deploy", "title": "deploy done", "severity": "info"}),
         at(0),
     );
-    let traces = dry_run(&set, std::slice::from_ref(&event), &Limits::default());
+    let traces = dry_run(&set, std::slice::from_ref(&event), &Limits::default(), SEEN);
     assert_eq!(traces.len(), 1, "{traces:?}");
     let trace = &traces[0];
     let leaves: Vec<(&str, String, Tri)> = trace
@@ -370,9 +376,9 @@ fn an_empty_run_and_a_rule_on_another_kind_trace_nothing_or_not_triggered() {
         PolicySnapshot::default(),
     )
     .unwrap();
-    assert!(dry_run(&set, &[], &Limits::default()).is_empty());
+    assert!(dry_run(&set, &[], &Limits::default(), SEEN).is_empty());
     let leg = trade(wallet(1), token(1), known(market(1), &["a"]), 5_000_000, 1);
-    let traces = dry_run(&set, &[leg], &Limits::default());
+    let traces = dry_run(&set, &[leg], &Limits::default(), SEEN);
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].decision, Decision::NotTriggered);
     assert!(traces[0].leaves.is_empty());
@@ -384,7 +390,7 @@ fn an_empty_run_and_a_rule_on_another_kind_trace_nothing_or_not_triggered() {
     )
     .unwrap();
     let event = connector_event(json!({"kind": "app.deploy", "title": "t"}), at(0));
-    assert!(dry_run(&empty, &[event], &Limits::default()).is_empty());
+    assert!(dry_run(&empty, &[event], &Limits::default(), SEEN).is_empty());
 }
 
 #[test]
@@ -403,10 +409,11 @@ fn a_cooldown_stops_repeats_within_its_window_and_frees_after_it() {
     let build = connector_event(json!({"kind": "ci.build", "title": "t"}), at(10));
     // Out of order on purpose: each event is decided at its own observed time, in input order.
     let events = [deploy(0), deploy(30), build, deploy(61), deploy(30)];
-    let decisions: Vec<Option<Option<Suppression>>> = dry_run(&set, &events, &Limits::default())
-        .iter()
-        .map(|trace| stopped(&trace.decision))
-        .collect();
+    let decisions: Vec<Option<Option<Suppression>>> =
+        dry_run(&set, &events, &Limits::default(), SEEN)
+            .iter()
+            .map(|trace| stopped(&trace.decision))
+            .collect();
     assert_eq!(
         decisions,
         [
@@ -464,7 +471,7 @@ fn routes_predict_filters_mutes_digests_and_disabled_destinations() {
             json!({"kind": "app.deploy", "title": "t", "severity": "warn"}),
             at(0),
         );
-        let traces = dry_run(&set, &[event], &Limits::default());
+        let traces = dry_run(&set, &[event], &Limits::default(), SEEN);
         fired_routes(&traces[0].decision)
             .expect("fires")
             .iter()
@@ -498,7 +505,7 @@ fn routes_predict_filters_mutes_digests_and_disabled_destinations() {
     )
     .unwrap();
     let event = connector_event(json!({"kind": "app.deploy", "title": "t"}), at(0));
-    let traces = dry_run(&set, &[event], &Limits::default());
+    let traces = dry_run(&set, &[event], &Limits::default(), SEEN);
     let routes = fired_routes(&traces[0].decision).expect("fires");
     assert_eq!(routes[0].outcome, RouteOutcome::Pending(Notify::Push));
 }
@@ -519,7 +526,7 @@ fn a_flood_of_matches_trips_the_guard_as_the_engine_would() {
     let events: Vec<Envelope> = (0..25)
         .map(|_| connector_event(json!({"kind": "app.deploy", "title": "t"}), at(1)))
         .collect();
-    let outcomes: Vec<RouteOutcome> = dry_run(&set, &events, &Limits::default())
+    let outcomes: Vec<RouteOutcome> = dry_run(&set, &events, &Limits::default(), SEEN)
         .into_iter()
         .filter_map(|trace| {
             fired_routes(&trace.decision)
@@ -577,4 +584,87 @@ fn fires_per_day_rounds_half_up_and_survives_edges() {
     assert_eq!(fires_per_day(11, week), 2);
     assert_eq!(fires_per_day(7, Duration::ZERO), 0);
     assert_eq!(fires_per_day(u64::MAX, Duration::from_millis(1)), u64::MAX);
+}
+
+#[test]
+fn a_chain_facts_max_age_is_measured_against_the_newest_block_as_the_engine_measures_it() {
+    let rule = compiled(json!({
+        "schema": S,
+        "name": "Whales",
+        "trigger": {"kind": "trade", "markets": "any"},
+        "where": {"field": "trade.notional_usd", "op": "gt", "value": "10"},
+        "frequency": {"mode": "every_time", "max_age": "1m"},
+        "routes": [],
+    }));
+    let set = CompiledSet::build(
+        ConfigRevision::new(1),
+        vec![set_rule(1, RuleMode::Active, rule)],
+        Vec::new(),
+        PolicySnapshot::default(),
+    )
+    .unwrap();
+    let leg = |tx: u8, block: UtcMillis, observed: UtcMillis| {
+        let mut event = trade(wallet(1), token(1), MarketLink::Unknown, 900, tx);
+        event.occurred_at = block;
+        event.observed_at = observed;
+        event
+    };
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    let events = [
+        // A feed ten minutes behind: aged against its own block, the newest so far, so fresh.
+        leg(1, at(0), at(600)),
+        // Older than the seen horizon: aged against the time it was taken.
+        leg(2, at(0).saturating_sub(SEEN + minutes(1)), at(601)),
+        // A block time ahead of the clock counts only up to the time it was taken...
+        leg(3, at(3_600), at(660)),
+        // ...so a leg of an older block after it is eleven minutes old.
+        leg(4, at(0), at(720)),
+    ];
+    let stops: Vec<Option<Option<Suppression>>> = dry_run(&set, &events, &Limits::default(), SEEN)
+        .iter()
+        .map(|trace| stopped(&trace.decision))
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            Some(None),
+            Some(Some(Suppression::MaxAge)),
+            Some(None),
+            Some(Some(Suppression::MaxAge)),
+        ]
+    );
+}
+
+#[test]
+fn the_daily_delivery_cap_counts_each_utc_day_from_zero() {
+    let limits = Limits {
+        deliveries_per_day: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let rule = connector_rule(json!({"routes": [{"destination": HOOK}]}));
+    let set = CompiledSet::build(
+        ConfigRevision::new(1),
+        vec![set_rule(1, RuleMode::Active, rule)],
+        Vec::new(),
+        destinations(),
+    )
+    .unwrap();
+    // T0 is noon UTC: two events that day, then one a minute past midnight.
+    let events: Vec<Envelope> = [0, 60, 12 * 3_600 + 60]
+        .into_iter()
+        .map(|seconds| connector_event(json!({"kind": "app.deploy", "title": "t"}), at(seconds)))
+        .collect();
+    let outcomes: Vec<RouteOutcome> = dry_run(&set, &events, &limits, SEEN)
+        .iter()
+        .filter_map(|trace| fired_routes(&trace.decision))
+        .map(|routes| routes[0].outcome)
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            RouteOutcome::Pending(Notify::Push),
+            RouteOutcome::Held(LimitKind::DeliveriesPerDay),
+            RouteOutcome::Pending(Notify::Push),
+        ]
+    );
 }

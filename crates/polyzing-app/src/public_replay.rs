@@ -1,29 +1,30 @@
-//! The store-backed [`PublicReplay`] (A §6.8, U48): a dry run's public rows, read through the
-//! tenant's own interest by `SqliteStore::public_replay_rows` on the web's read connections,
-//! which stop a read after 2 s, and read back as envelopes by
-//! `polyzing_web::api::rules_dry_run::public_envelope`.
+//! The store-backed [`PublicReplay`] (A §6.8, U48): the public rows a tenant may read, read by
+//! `SqliteStore` on the web's read connections, which stop a read after 2 s, and read back as
+//! envelopes by `polyzing_web::api::rules_dry_run::public_envelope`.
 //!
-//! Coverage is never `full`: rows are stored for followed wallets and for facts an alert
-//! references, and nothing records whether every one a rule could match was stored for the
-//! window. Trade rules have `partial` coverage once the tenant follows a wallet or one of its
-//! alerts references a stored leg; market-created rules have it once such a listing is stored.
-//! Every other public kind is `none`, so the dry run suggests a shadow rule.
+//! A tenant reads a public row only when one of its own alert transitions names that exact row
+//! (see `polyzing_store_sqlite::public_replay`): current list membership cannot prove it was
+//! interested when the row was stored. So coverage is never `full`. Trade rules have
+//! `partial` coverage when such a leg occurred in the window, market-created rules when such a
+//! listing did, both decided over the whole window, not the returned page; every other public
+//! kind is `none`, so the dry run suggests a shadow rule.
 
 use std::num::NonZeroU32;
 
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::envelope::Envelope;
-use polyzing_core::event::kinds::EventKind;
-use polyzing_core::ids::TenantId;
+use polyzing_core::event::fact::FactKey;
+use polyzing_core::ids::{EventId, TenantId};
 use polyzing_core::seams::{
     Coverage, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage,
 };
-use polyzing_store_sqlite::public_replay::PublicReplayRows;
+use polyzing_store::error::StoreError;
+use polyzing_store::events::StoredPublicEvent;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_web::api::rules_dry_run::public_envelope;
 
-/// Public rows for dry runs, from the store.
+/// Public rows for dry runs, explain and the shadow panel, from the store.
 #[derive(Clone, Debug)]
 pub struct StoredPublicReplay {
     store: SqliteStore,
@@ -50,49 +51,78 @@ impl PublicReplay for StoredPublicReplay {
                 .store
                 .public_replay_rows(tenant, from, to, limit)
                 .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "a dry run's public rows could not be read");
-                    PublicReplayError::Unavailable
-                })?;
-            Ok(page(found))
+                .map_err(unavailable)?;
+            let stored = |kind: &str| {
+                if found.kinds.iter().any(|stored| stored == kind) {
+                    Coverage::Partial
+                } else {
+                    Coverage::None
+                }
+            };
+            Ok(PublicReplayPage {
+                coverage: ReplayCoverage {
+                    trade: stored("trade_leg"),
+                    position_changed: Coverage::None,
+                    book_price_move: Coverage::None,
+                    book_depth_change: Coverage::None,
+                    market_created: stored("market_listed"),
+                    market_resolution: Coverage::None,
+                },
+                truncated: found.truncated,
+                events: envelopes(&found.rows),
+            })
+        })
+    }
+
+    fn public_event(
+        &self,
+        tenant: TenantId,
+        id: EventId,
+    ) -> BoxFuture<'_, Result<Option<Envelope>, PublicReplayError>> {
+        Box::pin(async move {
+            let row = self
+                .store
+                .public_event_recorded(tenant, id)
+                .await
+                .map_err(unavailable)?;
+            Ok(row.as_ref().and_then(readable))
+        })
+    }
+
+    fn public_facts<'a>(
+        &'a self,
+        tenant: TenantId,
+        keys: &'a [FactKey],
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
+        Box::pin(async move {
+            let rows = self
+                .store
+                .public_facts_recorded(tenant, keys)
+                .await
+                .map_err(unavailable)?;
+            Ok(envelopes(&rows))
         })
     }
 }
 
-/// The page of `found`: its rows as envelopes, and the coverage they give each kind.
-fn page(found: PublicReplayRows) -> PublicReplayPage {
-    let mut events = Vec::with_capacity(found.rows.len());
-    for row in &found.rows {
-        match public_envelope(row) {
-            Ok(event) => events.push(event),
-            // The row is left out and logged: a stored payload event_v1 did not write is a bug.
-            Err(why) => {
-                tracing::warn!(event = %row.id, %why, "a stored public row could not be read back");
-            }
-        }
-    }
-    let any = |kind: fn(&Envelope) -> bool| events.iter().any(kind);
-    let trade = found.follows_wallets || any(|event| matches!(event.kind, EventKind::TradeLeg(_)));
-    let listed = any(|event| matches!(event.kind, EventKind::MarketListed(_)));
-    let seen = |stored: bool| {
-        if stored {
-            Coverage::Partial
-        } else {
-            Coverage::None
-        }
-    };
-    PublicReplayPage {
-        coverage: ReplayCoverage {
-            trade: seen(trade),
-            position_changed: Coverage::None,
-            book_price_move: Coverage::None,
-            book_depth_change: Coverage::None,
-            market_created: seen(listed),
-            market_resolution: Coverage::None,
-        },
-        truncated: found.truncated,
-        events,
-    }
+fn unavailable(error: StoreError) -> PublicReplayError {
+    tracing::warn!(%error, "stored public rows could not be read");
+    PublicReplayError::Unavailable
+}
+
+/// The envelopes of `rows`, in their order, without the rows that do not read back.
+fn envelopes(rows: &[StoredPublicEvent]) -> Vec<Envelope> {
+    rows.iter().filter_map(readable).collect()
+}
+
+/// The envelope of `row`; a row that does not read back is left out and logged, since a
+/// stored payload `event_v1` did not write is a bug.
+fn readable(row: &StoredPublicEvent) -> Option<Envelope> {
+    public_envelope(row)
+        .inspect_err(|why| {
+            tracing::warn!(event = %row.id, %why, "a stored public row could not be read back");
+        })
+        .ok()
 }
 
 #[cfg(test)]
@@ -130,6 +160,7 @@ mod tests {
 
     const NOW: UtcMillis = UtcMillis::from_millis(1_767_614_400_000);
     const DAY: Duration = Duration::from_secs(86_400);
+    const LIMIT: NonZeroU32 = NonZeroU32::MIN.saturating_add(99);
 
     fn minutes_ago(minutes: u64) -> UtcMillis {
         NOW.saturating_sub(Duration::from_secs(minutes * 60))
@@ -139,27 +170,22 @@ mod tests {
         Wallet::from_bytes([n; 20])
     }
 
-    /// A taker buy of 900 USDC by wallet `n`, transaction `n`, `at`.
-    fn leg(n: u8, at: UtcMillis) -> Envelope {
-        leg_in(n, n, at)
-    }
-
-    /// A taker buy of 900 USDC by wallet `n` in transaction `tx`, `at`.
-    fn leg_in(n: u8, tx: u8, at: UtcMillis) -> Envelope {
+    /// A taker buy of `usd` USDC by wallet `n` in transaction `n`, `at`.
+    fn leg(n: u8, usd: i64, at: UtcMillis) -> Envelope {
         let mut token = [0; 32];
         token[31] = n;
         let leg = TradeLeg {
             protocol: ProtocolVersion::PmV2,
             exchange: Wallet::from_bytes([0xe0; 20]),
-            tx: TxHash::from_bytes([tx; 32]),
+            tx: TxHash::from_bytes([n; 32]),
             block: BlockNumber::new(u64::from(n)),
             block_hash: None,
             wallet: wallet(n),
             role: Role::Taker,
             side: Side::Buy,
             token: TokenId::from_be_bytes(token),
-            shares: Shares::from_micros(1_800_000_000).unwrap(),
-            notional: Usdc::from_micros(900_000_000).unwrap(),
+            shares: Shares::from_micros(2 * usd * 1_000_000).unwrap(),
+            notional: Usdc::from_micros(usd * 1_000_000).unwrap(),
             price: Price::from_micros(500_000).unwrap(),
             fills: 1,
             market: MarketLink::Unknown,
@@ -217,9 +243,9 @@ mod tests {
     }
 
     /// `event`'s public row, as the engine stores it.
-    fn row(event: &Envelope) -> NewEvent {
+    fn row(event: &Envelope) -> BatchItem {
         let payload = event_v1(event).unwrap();
-        NewEvent {
+        BatchItem::Event(NewEvent {
             id: event.id,
             origin: EventOrigin::Public,
             fact_key: event.fact_key.clone(),
@@ -229,17 +255,17 @@ mod tests {
             observed_at: event.observed_at,
             content_hash: ContentHash::of_json(&payload["payload"]),
             payload,
-        }
+        })
     }
 
-    /// An alert of `tenant` on `event`'s fact.
-    fn alert(tenant: TenantId, event: &Envelope) -> NewAlert {
+    /// An alert of `tenant` whose fired transition names `event`'s row.
+    fn alert(tenant: TenantId, event: &Envelope) -> BatchItem {
         let rule = RuleId::new(NOW);
         let id = alert_id(tenant, rule, &event.fact_key);
-        NewAlert {
+        BatchItem::Alert(NewAlert {
             tenant,
             fact_key: event.fact_key.clone(),
-            fact_revision: 0,
+            fact_revision: event.revision,
             content_hash: ContentHash::of_json(&event_v1(event).unwrap()["payload"]),
             finality: event.finality,
             origin: AlertOrigin::Rule,
@@ -257,7 +283,17 @@ mod tests {
             },
             event: Some(event.id),
             deliveries: Vec::new(),
-        }
+        })
+    }
+
+    async fn commit(store: &SqliteStore, items: Vec<BatchItem>) {
+        store
+            .commit_batch(Batch {
+                items,
+                lane: BatchLane::Facts,
+            })
+            .await
+            .unwrap();
     }
 
     async fn follow(store: &SqliteStore, tenant: TenantId, followed: Wallet) {
@@ -279,14 +315,10 @@ mod tests {
     struct World {
         _dir: TempDir,
         store: SqliteStore,
+        replay: StoredPublicReplay,
         a: TenantId,
         b: TenantId,
         c: TenantId,
-        /// A's followed wallet's leg, B's, and a leg of a wallet nobody follows that B's alert
-        /// references.
-        legs: [Envelope; 3],
-        /// A listing A's alert references.
-        listed: Envelope,
     }
 
     async fn world() -> World {
@@ -298,46 +330,18 @@ mod tests {
         .await
         .unwrap();
         let a = store.ensure_default_tenant(NOW).await.unwrap();
-        let b = store
-            .create_tenant(&TenantSlug::new("b").unwrap(), NOW)
-            .await
-            .unwrap();
-        let c = store
-            .create_tenant(&TenantSlug::new("c").unwrap(), NOW)
-            .await
-            .unwrap();
-        follow(&store, a, wallet(1)).await;
-        follow(&store, b, wallet(2)).await;
-        let legs = [
-            leg(1, minutes_ago(30)),
-            leg(2, minutes_ago(20)),
-            leg(3, minutes_ago(10)),
-        ];
-        let listed = listing(9, minutes_ago(5));
-        // A's followed wallet also traded long before the window.
-        let old = leg_in(1, 0x81, NOW.saturating_sub(DAY * 3));
-        let mut items: Vec<BatchItem> = legs
-            .iter()
-            .chain([&listed, &old])
-            .map(|event| BatchItem::Event(row(event)))
-            .collect();
-        items.push(BatchItem::Alert(alert(b, &legs[2])));
-        items.push(BatchItem::Alert(alert(a, &listed)));
-        store
-            .commit_batch(Batch {
-                items,
-                lane: BatchLane::Facts,
-            })
-            .await
-            .unwrap();
+        let mut others = Vec::new();
+        for slug in ["b", "c"] {
+            let tenant = TenantSlug::new(slug).unwrap();
+            others.push(store.create_tenant(&tenant, NOW).await.unwrap());
+        }
         World {
             _dir: dir,
+            replay: StoredPublicReplay::new(store.clone()),
             store,
             a,
-            b,
-            c,
-            legs,
-            listed,
+            b: others[0],
+            c: others[1],
         }
     }
 
@@ -345,93 +349,210 @@ mod tests {
         events.iter().map(|event| event.id).collect()
     }
 
-    const LIMIT: NonZeroU32 = NonZeroU32::MIN.saturating_add(99);
-
     #[tokio::test]
-    async fn each_tenant_sees_only_rows_its_own_follows_and_alerts_select() {
+    async fn a_tenant_reads_only_the_rows_its_own_alerts_name() {
         let w = world().await;
-        let replay = StoredPublicReplay::new(w.store.clone());
+        let (mine, theirs, listed) = (
+            leg(1, 900, minutes_ago(30)),
+            leg(2, 900, minutes_ago(20)),
+            listing(9, minutes_ago(5)),
+        );
+        // A follows wallet 1, which never grants a read on its own.
+        follow(&w.store, w.a, wallet(1)).await;
+        let items = vec![
+            row(&mine),
+            row(&theirs),
+            row(&listed),
+            alert(w.a, &mine),
+            alert(w.a, &listed),
+            alert(w.b, &theirs),
+        ];
+        commit(&w.store, items).await;
         let from = NOW.saturating_sub(DAY);
 
-        let a = replay.public_between(w.a, from, NOW, LIMIT).await.unwrap();
-        assert_eq!(ids(&a.events), vec![w.legs[0].id, w.listed.id]);
+        let a = w
+            .replay
+            .public_between(w.a, from, NOW, LIMIT)
+            .await
+            .unwrap();
         // Read back as the envelopes the engine evaluated.
-        assert_eq!(a.events, vec![w.legs[0].clone(), w.listed.clone()]);
+        assert_eq!(a.events, vec![mine.clone(), listed.clone()]);
         assert!(!a.truncated);
         assert_eq!(a.coverage.trade, Coverage::Partial);
         assert_eq!(a.coverage.market_created, Coverage::Partial);
-        assert_eq!(a.coverage.position_changed, Coverage::None);
-        assert_eq!(a.coverage.market_resolution, Coverage::None);
-        assert_eq!(a.coverage.book_price_move, Coverage::None);
-        assert_eq!(a.coverage.book_depth_change, Coverage::None);
+        for other in [
+            a.coverage.position_changed,
+            a.coverage.market_resolution,
+            a.coverage.book_price_move,
+            a.coverage.book_depth_change,
+        ] {
+            assert_eq!(other, Coverage::None);
+        }
 
-        let b = replay.public_between(w.b, from, NOW, LIMIT).await.unwrap();
-        assert_eq!(ids(&b.events), vec![w.legs[1].id, w.legs[2].id]);
-        assert_eq!(b.coverage.trade, Coverage::Partial);
+        let b = w
+            .replay
+            .public_between(w.b, from, NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&b.events), vec![theirs.id]);
         assert_eq!(b.coverage.market_created, Coverage::None);
 
-        // No follows and no alerts: nothing, and no coverage to claim.
-        let c = replay.public_between(w.c, from, NOW, LIMIT).await.unwrap();
+        let c = w
+            .replay
+            .public_between(w.c, from, NOW, LIMIT)
+            .await
+            .unwrap();
         assert!(c.events.is_empty());
         assert_eq!(c.coverage.trade, Coverage::None);
         assert_eq!(c.coverage.market_created, Coverage::None);
+
+        assert_eq!(
+            w.replay.public_event(w.a, mine.id).await.unwrap(),
+            Some(mine.clone())
+        );
+        assert_eq!(w.replay.public_event(w.a, theirs.id).await.unwrap(), None);
+        assert_eq!(w.replay.public_event(w.c, mine.id).await.unwrap(), None);
+        let keys = [mine.fact_key.clone(), theirs.fact_key.clone()];
+        assert_eq!(w.replay.public_facts(w.a, &keys).await.unwrap(), vec![mine]);
+        assert_eq!(
+            w.replay.public_facts(w.b, &keys).await.unwrap(),
+            vec![theirs]
+        );
+        assert!(w.replay.public_facts(w.c, &keys).await.unwrap().is_empty());
+        assert!(w.replay.public_facts(w.a, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn the_window_is_half_open_and_the_limit_truncates_oldest_first() {
+    async fn listing_a_wallet_after_its_leg_was_stored_reveals_nothing() {
         let w = world().await;
-        let replay = StoredPublicReplay::new(w.store.clone());
-        let at = w.legs[0].occurred_at;
-        let from_it = replay.public_between(w.a, at, NOW, LIMIT).await.unwrap();
-        assert_eq!(ids(&from_it.events), vec![w.legs[0].id, w.listed.id]);
-        let up_to_it = replay
-            .public_between(w.a, NOW.saturating_sub(DAY), at, LIMIT)
-            .await
-            .unwrap();
-        assert!(up_to_it.events.is_empty());
-        // Following a wallet is coverage even when it did not trade in the window.
-        assert_eq!(up_to_it.coverage.trade, Coverage::Partial);
-        let week = replay
-            .public_between(w.a, NOW.saturating_sub(DAY * 7), NOW, LIMIT)
-            .await
-            .unwrap();
-        assert_eq!(week.events.len(), 3);
-        let one = replay
-            .public_between(w.a, NOW.saturating_sub(DAY), NOW, NonZeroU32::MIN)
-            .await
-            .unwrap();
-        assert_eq!(ids(&one.events), vec![w.legs[0].id]);
-        assert!(one.truncated);
-    }
-
-    #[tokio::test]
-    async fn fact_types_whose_payload_is_partial_are_not_replayed() {
-        let w = world().await;
-        let mut lifecycle = row(&w.listed);
-        lifecycle.id = EventId::new(minutes_ago(1));
-        lifecycle.fact_key = "mkt:9:closed:0".parse().unwrap();
-        lifecycle.kind = "market_lifecycle".to_owned();
-        w.store
-            .commit_batch(Batch {
-                items: vec![
-                    BatchItem::Event(lifecycle.clone()),
-                    BatchItem::Alert(alert(w.a, &{
-                        let mut stage = w.listed.clone();
-                        stage.id = lifecycle.id;
-                        stage.fact_key = lifecycle.fact_key.clone();
-                        stage
-                    })),
-                ],
-                lane: BatchLane::Facts,
-            })
-            .await
-            .unwrap();
-        let replay = StoredPublicReplay::new(w.store.clone());
-        let a = replay
+        let followed = leg(2, 900, minutes_ago(30));
+        // Only B follows wallet 2 and was alerted when the leg was stored.
+        follow(&w.store, w.b, wallet(2)).await;
+        commit(&w.store, vec![row(&followed), alert(w.b, &followed)]).await;
+        follow(&w.store, w.a, wallet(2)).await;
+        let page = w
+            .replay
             .public_between(w.a, NOW.saturating_sub(DAY), NOW, LIMIT)
             .await
             .unwrap();
-        assert!(!ids(&a.events).contains(&lifecycle.id));
-        assert_eq!(a.coverage.market_resolution, Coverage::None);
+        assert!(page.events.is_empty());
+        assert_eq!(page.coverage.trade, Coverage::None);
+        let keys = [followed.fact_key.clone()];
+        assert!(w.replay.public_facts(w.a, &keys).await.unwrap().is_empty());
+        assert_eq!(w.replay.public_event(w.a, followed.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn two_contents_of_one_fact_are_told_apart_by_their_row() {
+        let w = world().await;
+        let first = leg(1, 900, minutes_ago(30));
+        // The same fact and revision with another content: stored under its own row.
+        let mut second = leg(1, 950, minutes_ago(20));
+        second.fact_key = first.fact_key.clone();
+        commit(
+            &w.store,
+            vec![
+                row(&first),
+                row(&second),
+                alert(w.a, &first),
+                alert(w.b, &second),
+            ],
+        )
+        .await;
+        let from = NOW.saturating_sub(DAY);
+        let a = w
+            .replay
+            .public_between(w.a, from, NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&a.events), vec![first.id]);
+        let b = w
+            .replay
+            .public_between(w.b, from, NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&b.events), vec![second.id]);
+        let keys = [first.fact_key.clone()];
+        assert_eq!(
+            ids(&w.replay.public_facts(w.a, &keys).await.unwrap()),
+            vec![first.id]
+        );
+        assert_eq!(w.replay.public_event(w.a, second.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn coverage_comes_from_the_whole_window_and_the_limit_reads_one_more() {
+        let w = world().await;
+        let legs: Vec<Envelope> = (1..=3)
+            .map(|n| leg(n, 900, minutes_ago(40 - u64::from(n))))
+            .collect();
+        let listed = listing(9, minutes_ago(5));
+        let old = listing(8, NOW.saturating_sub(DAY * 3));
+        let mut items: Vec<BatchItem> = legs.iter().chain([&listed, &old]).map(row).collect();
+        items.extend(
+            legs.iter()
+                .chain([&listed, &old])
+                .map(|event| alert(w.a, event)),
+        );
+        commit(&w.store, items).await;
+        let from = NOW.saturating_sub(DAY);
+
+        // A full page of trades leaves the listing out, and its coverage still counts it.
+        let two = NonZeroU32::MIN.saturating_add(1);
+        let page = w.replay.public_between(w.a, from, NOW, two).await.unwrap();
+        assert_eq!(ids(&page.events), ids(&legs[..2]));
+        assert!(page.truncated);
+        assert_eq!(page.coverage.trade, Coverage::Partial);
+        assert_eq!(page.coverage.market_created, Coverage::Partial);
+
+        // Exactly the limit is not truncated.
+        let four = NonZeroU32::MIN.saturating_add(3);
+        let page = w.replay.public_between(w.a, from, NOW, four).await.unwrap();
+        assert_eq!(page.events.len(), 4);
+        assert!(!page.truncated);
+
+        // The window is half open on occurred_at.
+        let at = legs[0].occurred_at;
+        let page = w.replay.public_between(w.a, at, NOW, LIMIT).await.unwrap();
+        assert_eq!(page.events.first().map(|event| event.id), Some(legs[0].id));
+        let page = w.replay.public_between(w.a, from, at, LIMIT).await.unwrap();
+        assert!(page.events.is_empty());
+
+        // An empty window covers nothing, whatever the tenant recorded before it.
+        let empty = w
+            .replay
+            .public_between(w.a, NOW.saturating_sub(Duration::from_secs(60)), NOW, LIMIT)
+            .await
+            .unwrap();
+        assert!(empty.events.is_empty());
+        assert_eq!(empty.coverage.trade, Coverage::None);
+        assert_eq!(empty.coverage.market_created, Coverage::None);
+    }
+
+    #[tokio::test]
+    async fn fact_types_whose_payload_is_partial_are_not_read() {
+        let w = world().await;
+        let listed = listing(9, minutes_ago(5));
+        let mut stage = listed.clone();
+        stage.id = EventId::new(minutes_ago(1));
+        stage.fact_key = "mkt:9:closed:0".parse().unwrap();
+        let BatchItem::Event(mut lifecycle) = row(&stage) else {
+            unreachable!("row makes an event item")
+        };
+        lifecycle.kind = "market_lifecycle".to_owned();
+        commit(
+            &w.store,
+            vec![BatchItem::Event(lifecycle), alert(w.a, &stage)],
+        )
+        .await;
+        let page = w
+            .replay
+            .public_between(w.a, NOW.saturating_sub(DAY), NOW, LIMIT)
+            .await
+            .unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!(page.coverage.market_resolution, Coverage::None);
+        assert_eq!(page.coverage.market_created, Coverage::None);
+        assert_eq!(w.replay.public_event(w.a, stage.id).await.unwrap(), None);
     }
 }

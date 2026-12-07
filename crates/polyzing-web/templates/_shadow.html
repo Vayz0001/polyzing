@@ -15,8 +15,11 @@
     {%- endfor %}
   </ol>
   {%- endif %}
+  {%- if counted.unrecorded > 0 %}
+  <p>{{ counted.unrecorded }} of the first matches are public events none of your alerts recorded: they are counted, but a public event is shown only once one of your alerts has recorded it.</p>
+  {%- endif %}
   {%- if counted.unshown > 0 %}
-  <p>{{ counted.unshown }} of the first matches cannot be shown: their events are no longer stored, or not readable here.</p>
+  <p>{{ counted.unshown }} of the first matches cannot be shown: their events are no longer stored, or do not render.</p>
   {%- endif %}
   {%- when ShadowPanel::Unreadable %}
   <p role="alert">Its matches could not be read just now. Reload the page to try again.</p>

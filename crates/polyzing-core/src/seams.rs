@@ -45,6 +45,7 @@ use crate::clock::UtcMillis;
 use crate::enrich::EnrichHook;
 use crate::event::connector::{ConnectorEvent, ItemOutcome};
 use crate::event::envelope::Envelope;
+use crate::event::fact::FactKey;
 use crate::event::kinds::{MarketLink, MarketStageKind, SignalEdge, Tag};
 use crate::ids::{
     AlertId, BlockHash, BlockNumber, ConditionId, ConfigRevision, EventId, ProtocolVersion, RuleId,
@@ -1181,6 +1182,28 @@ pub trait PublicReplay: Send + Sync {
         to: UtcMillis,
         limit: NonZeroU32,
     ) -> BoxFuture<'_, Result<PublicReplayPage, PublicReplayError>>;
+
+    /// The public row `id` as the engine evaluated it, when the tenant may read it, else
+    /// `None`: explain reads a public event through it (U48). Without an implementation it
+    /// answers `NotConfigured`.
+    fn public_event(
+        &self,
+        _tenant: TenantId,
+        _id: EventId,
+    ) -> BoxFuture<'_, Result<Option<Envelope>, PublicReplayError>> {
+        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
+    }
+
+    /// The public rows of the facts among `keys` that the tenant may read, as the engine
+    /// evaluated them, in the order it took them: the shadow panel renders a shadow rule's
+    /// public matches with them (U48). Without an implementation it answers `NotConfigured`.
+    fn public_facts<'a>(
+        &'a self,
+        _tenant: TenantId,
+        _keys: &'a [FactKey],
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
+        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
+    }
 }
 
 /// The web part used when no component of this process provides one: every answer says "not

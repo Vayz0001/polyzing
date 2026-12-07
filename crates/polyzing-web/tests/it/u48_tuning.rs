@@ -16,13 +16,15 @@ use futures_util::future::BoxFuture;
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::crypto::{ApiKey, MasterKey, PasswordHash};
 use polyzing_core::destination::DestinationKind;
-use polyzing_core::entitlements::{ConfigEntitlements, Limits};
+use polyzing_core::entitlements::{Cap, ConfigEntitlements, Limits};
+use polyzing_core::event::alert::{AlertTransition, TransitionKind, alert_id, transition_id};
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
-use polyzing_core::event::fact::ChainId;
+use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
+use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, Role, TradeLeg};
 use polyzing_core::ids::{
-    BlockNumber, DestinationId, EventId, ProtocolVersion, RuleId, SourceId, TenantId, TokenId,
-    TxHash, Wallet,
+    BlockNumber, DestinationId, EventId, ProtocolVersion, RuleId, RuleVersion, SourceId, TenantId,
+    TokenId, TxHash, Wallet,
 };
 use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::rules::ast::RuleStatus;
@@ -31,16 +33,20 @@ use polyzing_core::seams::{
     Coverage, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage, StopTrigger,
     stop_signal,
 };
-use polyzing_core::severity::Scope;
+use polyzing_core::severity::{Scope, Severity};
+use polyzing_core::time::format_rfc3339;
 use polyzing_engine::engine::{Engine, EngineDeps};
-use polyzing_store::alerts::{AlertFilter, AlertStore};
+use polyzing_store::alerts::{AlertFilter, AlertOrigin, AlertStore, NewAlert};
 use polyzing_store::auth::{
     ApiKeyStore, ApiScope, AuditActor, KeyGrant, NewApiKey, NewSource, SourceName, SourceStore,
     UserStore,
 };
-use polyzing_store::events::EventStore;
+use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
+use polyzing_store::events::{EventOrigin, EventStore, NewEvent};
+use polyzing_store::outbox::DeliveryStatus;
 use polyzing_store::rules::{
-    AllowedMentions, DestinationStore, NewDestination, RuleStateStore, RuleStore, SealedConfig,
+    AllowedMentions, DestinationStore, NewDestination, NewSuppression, RuleStateStore, RuleStore,
+    SealedConfig,
 };
 use polyzing_store::tenancy::{TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
@@ -48,7 +54,7 @@ use polyzing_testkit::prng::XorShift64;
 use polyzing_testkit::tempdir::TempDir;
 use polyzing_web::ctx::AppCtx;
 use polyzing_web::server;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
 use crate::support;
@@ -58,12 +64,15 @@ const SITE: &str = "http://localhost:18080";
 const HOST_NAME: &str = "localhost:18080";
 const SCHEMA: &str = "polyzing.rule/v1";
 
+/// A Discord role a destination allows and a route mentions.
+const ROLE: &str = "123456789012345678";
+
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 // --- A public replay that keeps tenants apart ---------------------------------------------------
 
-/// Public rows as the tenants' own lists select them: a row is returned only to the tenant it
-/// is stored for. Records which tenant each read was for.
+/// Public rows as each tenant recorded them: a row is returned only to the tenant it is stored
+/// for, as the seam's implementation does. Records which tenant each window read was for.
 #[derive(Default)]
 struct FakeReplay {
     rows: Mutex<Vec<(TenantId, Envelope)>>,
@@ -123,6 +132,38 @@ impl PublicReplay for FakeReplay {
             },
         };
         Box::pin(async move { Ok(page) })
+    }
+
+    fn public_event(
+        &self,
+        tenant: TenantId,
+        id: EventId,
+    ) -> BoxFuture<'_, Result<Option<Envelope>, PublicReplayError>> {
+        let found = self
+            .rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(owner, event)| *owner == tenant && event.id == id)
+            .map(|(_, event)| event.clone());
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn public_facts<'a>(
+        &'a self,
+        tenant: TenantId,
+        keys: &'a [FactKey],
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
+        let mut found: Vec<Envelope> = self
+            .rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(owner, event)| *owner == tenant && keys.contains(&event.fact_key))
+            .map(|(_, event)| event.clone())
+            .collect();
+        found.sort_by_key(|event| (event.observed_at, event.id));
+        Box::pin(async move { Ok(found) })
     }
 }
 
@@ -208,7 +249,7 @@ impl Answer {
 
 /// The production app over a fresh database, the real engine, the fake public replay (or
 /// none) and a logged-in Owner.
-async fn harness_with(replay: bool) -> TestResult<Harness> {
+async fn harness_with(replay: bool, limits: Limits) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&clock)).await?;
@@ -218,7 +259,7 @@ async fn harness_with(replay: bool) -> TestResult<Harness> {
     store
         .create_owner(tenant, &hash, AuditActor::System, now)
         .await?;
-    let entitlements = Arc::new(ConfigEntitlements::new(Limits::default()));
+    let entitlements = Arc::new(ConfigEntitlements::new(limits));
     let (engine, handle) = Engine::new();
     let (stop, signal) = stop_signal();
     drop(tokio::spawn(engine.run(EngineDeps {
@@ -269,7 +310,7 @@ async fn harness_with(replay: bool) -> TestResult<Harness> {
 }
 
 async fn harness() -> TestResult<Harness> {
-    harness_with(true).await
+    harness_with(true, Limits::default()).await
 }
 
 /// The text between the first `start` and the next `end` after it.
@@ -442,19 +483,41 @@ impl Harness {
     /// A Machine webhook destination stored directly: nothing delivers in these tests, so its
     /// delivery rows stay pending.
     async fn webhook(&self) -> TestResult<DestinationId> {
+        self.destination(DestinationKind::Webhook, false).await
+    }
+
+    /// A destination of `kind` in its default class, stored directly, which rules without
+    /// routes get when `auto_route` is set.
+    async fn destination(
+        &self,
+        kind: DestinationKind,
+        auto_route: bool,
+    ) -> TestResult<DestinationId> {
+        self.destination_with(kind, auto_route, AllowedMentions::default(), "")
+            .await
+    }
+
+    /// [`Harness::destination`] that allows `mentions`, its name ending with `tag`.
+    async fn destination_with(
+        &self,
+        kind: DestinationKind,
+        auto_route: bool,
+        mentions: AllowedMentions,
+        tag: &str,
+    ) -> TestResult<DestinationId> {
         let now = SystemClock.now();
         let id = DestinationId::new(now);
         let destination = NewDestination {
             id,
-            kind: DestinationKind::Webhook,
-            class: DestinationKind::Webhook.default_class(),
-            name: "Hook".parse()?,
-            auto_route: false,
+            kind,
+            class: kind.default_class(),
+            name: format!("{kind:?}{}{tag}", if auto_route { " auto" } else { "" }).parse()?,
+            auto_route,
             config: SealedConfig {
                 sealed: b"opaque".to_vec(),
                 target: format!("target {id}"),
             },
-            mentions: AllowedMentions::default(),
+            mentions,
             digest_every: None,
             digest_max_items: None,
             default_format: None,
@@ -605,7 +668,7 @@ fn form_of(html: &str) -> TestResult<Form> {
 #[tokio::test]
 async fn a_trade_rule_without_stored_rows_reports_coverage_none_and_links_to_shadow() -> TestResult
 {
-    let h = harness_with(false).await?;
+    let h = harness_with(false, Limits::default()).await?;
     let key = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
     let rule = json!({"schema": SCHEMA, "name": "Whales", "trigger": {"kind": "trade", "markets": "any"}, "where": {"field": "trade.notional_usd", "op": "gt", "value": "10"}, "routes": []});
     let answer = h.dry_run(&key, &json!({"rule": rule})).await?.ok()?;
@@ -1222,6 +1285,8 @@ async fn the_editor_tests_a_draft_against_the_last_24_hours_and_saves_it_as_shad
         .find(|rule| rule.current.body.name.as_str() == "Deploys")
         .ok_or("not saved")?;
     assert_eq!(rule.status, RuleStatus::Shadow);
+    // Saved paused first, then put in shadow: the new rule never had an active version.
+    assert!(!rule.current.body.enabled, "{:?}", rule.current.body);
 
     // A live match is counted in the panel and never alerts.
     h.ingest(
@@ -1261,7 +1326,7 @@ async fn the_editor_tests_a_draft_against_the_last_24_hours_and_saves_it_as_shad
 
 #[tokio::test]
 async fn the_editor_shows_a_dry_runs_problems_in_their_sections() -> TestResult {
-    let h = harness_with(false).await?;
+    let h = harness_with(false, Limits::default()).await?;
     let page = h.page(Method::GET, "/rules/new", None).await?.ok()?;
     let mut form = form_of(&page.text)?;
     form.set("name", "Whales");
@@ -1309,5 +1374,435 @@ async fn a_shadow_rule_without_matches_says_zero_and_offers_promote() -> TestRes
         .ok()?;
     assert!(page.text.contains("It matched 0 times in the last hour"));
     assert!(page.text.contains("value=\"promote\""));
+    Ok(())
+}
+
+// --- Fix round 1: the engine's order, routes, explain of public events, shadow lookups ----------
+
+/// The decision a dry run's answer predicts for `event`: its trace, when it matched.
+fn predicted(answer: &Value, event: EventId) -> Option<&Value> {
+    answer["results"]
+        .as_array()?
+        .iter()
+        .find(|result| result["event_id"] == event.to_string())
+        .map(|result| &result["trace"])
+}
+
+/// A route outcome's name as delivery rows and dry runs both spell it.
+const fn status_name(status: &DeliveryStatus) -> &'static str {
+    match status {
+        DeliveryStatus::Filtered => "filtered",
+        DeliveryStatus::Skipped(_) => "skipped",
+        DeliveryStatus::Held(_) => "held",
+        DeliveryStatus::Muted(_) => "muted",
+        DeliveryStatus::QuietSkipped => "quiet_skipped",
+        DeliveryStatus::Digested { .. } => "digested",
+        DeliveryStatus::Pending
+        | DeliveryStatus::Leased
+        | DeliveryStatus::Retrying(_)
+        | DeliveryStatus::Sent
+        | DeliveryStatus::Failed(_)
+        | DeliveryStatus::Expired => "pending",
+    }
+}
+
+/// A trade rule on any market above 10 dollars.
+fn trade_rule() -> Value {
+    json!({
+        "schema": SCHEMA,
+        "name": "Whales",
+        "trigger": {"kind": "trade", "markets": "any"},
+        "where": {"field": "trade.notional_usd", "op": "gt", "value": "10"},
+        "routes": [],
+    })
+}
+
+/// `event`'s public row, as the engine stores it.
+fn public_row(event: &Envelope) -> TestResult<BatchItem> {
+    let payload = event_v1(event)?;
+    Ok(BatchItem::Event(NewEvent {
+        id: event.id,
+        origin: EventOrigin::Public,
+        fact_key: event.fact_key.clone(),
+        revision: event.revision,
+        kind: event.kind.type_name().to_owned(),
+        occurred_at: event.occurred_at,
+        observed_at: event.observed_at,
+        content_hash: ContentHash::of_json(&payload["payload"]),
+        payload,
+    }))
+}
+
+/// The alert `rule` of `tenant` raised on `event`, its fired transition naming the row.
+fn public_alert(tenant: TenantId, rule: RuleId, event: &Envelope) -> TestResult<BatchItem> {
+    let id = alert_id(tenant, rule, &event.fact_key);
+    Ok(BatchItem::Alert(NewAlert {
+        tenant,
+        fact_key: event.fact_key.clone(),
+        fact_revision: event.revision,
+        content_hash: ContentHash::of_json(&event_v1(event)?["payload"]),
+        finality: event.finality,
+        origin: AlertOrigin::Rule,
+        fired: AlertTransition {
+            alert_id: id,
+            id: transition_id(id, NonZeroU32::MIN),
+            n: NonZeroU32::MIN,
+            kind: TransitionKind::Fired,
+            at: event.observed_at,
+            rule_id: rule,
+            rule_version: RuleVersion::FIRST,
+            severity: Severity::Info,
+            facts: Map::new(),
+            corrects: None,
+        },
+        event: Some(event.id),
+        deliveries: Vec::new(),
+    }))
+}
+
+impl Harness {
+    async fn commit(&self, items: Vec<BatchItem>) -> TestResult {
+        self.store
+            .commit_batch(Batch {
+                items,
+                lane: BatchLane::Facts,
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_backdated_event_is_decided_in_commit_order_like_the_engine() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let (source, writer) = h.writer("app").await?;
+    let rule = connector_rule(
+        source,
+        &json!({"frequency": {"mode": "cooldown", "window": "1h"}}),
+    );
+    let id = h.rule(&owner, &rule).await?;
+    let first = h
+        .ingest(&writer, &json!({"kind": "app.deploy", "title": "First"}))
+        .await?;
+    // Sent second, but it says it happened an hour before the first.
+    let earlier = format_rfc3339(SystemClock.now().saturating_sub(Duration::from_secs(3_600)))?;
+    let second = h
+        .ingest(
+            &writer,
+            &json!({"kind": "app.deploy", "title": "Second", "occurred_at": earlier}),
+        )
+        .await?;
+    let fact = async |event: EventId| -> TestResult<FactKey> {
+        Ok(h.store
+            .event(h.tenant, event)
+            .await?
+            .ok_or("gone")?
+            .fact_key)
+    };
+    let fired = h
+        .store
+        .alert_for_fact(h.tenant, id, &fact(first).await?)
+        .await?;
+    let stopped = h
+        .store
+        .suppressions_for_fact(h.tenant, id, &fact(second).await?)
+        .await?;
+    assert!(
+        fired.is_some(),
+        "the engine fired on the event it took first"
+    );
+    assert_eq!(
+        stopped.iter().map(|row| row.reason).collect::<Vec<_>>(),
+        [Suppression::Cooldown]
+    );
+
+    let answer = h.dry_run(&owner, &json!({"rule": rule})).await?.ok()?;
+    let first = predicted(&answer.json, first).ok_or("first not matched")?;
+    let second = predicted(&answer.json, second).ok_or("second not matched")?;
+    assert_eq!(first["decision"], "fires", "{}", answer.json);
+    assert_eq!(second["decision"], "suppressed", "{}", answer.json);
+    assert_eq!(second["reason"], "cooldown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitted_routes_go_to_the_auto_route_destinations_like_the_engines() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let auto = h.destination(DestinationKind::Webhook, true).await?;
+    h.webhook().await?;
+    let (source, writer) = h.writer("app").await?;
+    let mut rule = connector_rule(source, &json!({}));
+    rule.as_object_mut()
+        .ok_or("not an object")?
+        .remove("routes");
+    let id = h.rule(&owner, &rule).await?;
+    let event = h
+        .ingest(&writer, &json!({"kind": "app.deploy", "title": "Deployed"}))
+        .await?;
+    let fact = h
+        .store
+        .event(h.tenant, event)
+        .await?
+        .ok_or("gone")?
+        .fact_key;
+    let stored = h
+        .store
+        .alert_for_fact(h.tenant, id, &fact)
+        .await?
+        .ok_or("no alert")?;
+    let engine: Vec<String> = stored
+        .deliveries
+        .iter()
+        .map(|row| row.destination.to_string())
+        .collect();
+    assert_eq!(engine, [auto.to_string()]);
+
+    let answer = h.dry_run(&owner, &json!({"rule": rule})).await?.ok()?;
+    let trace = predicted(&answer.json, event).ok_or("not matched")?;
+    let routes = trace["routes"].as_array().ok_or("no routes")?;
+    let predicted: Vec<&str> = routes
+        .iter()
+        .filter_map(|route| route["destination_id"].as_str())
+        .collect();
+    assert_eq!(predicted, engine);
+    assert_eq!(routes[0]["outcome"], "pending");
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicted_route_outcomes_equal_the_engines_delivery_rows() -> TestResult {
+    let limits = Limits {
+        deliveries_per_day: Cap::AtMost(3),
+        ..Limits::default()
+    };
+    let h = harness_with(true, limits).await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let hook = h.webhook().await?;
+    let chat = h
+        .destination(DestinationKind::DiscordWebhook, false)
+        .await?;
+    let pinged = h
+        .destination_with(
+            DestinationKind::DiscordWebhook,
+            false,
+            AllowedMentions::new(vec![ROLE.parse()?], Vec::new())?,
+            " pinged",
+        )
+        .await?;
+    let (source, writer) = h.writer("app").await?;
+    let rule = connector_rule(
+        source,
+        &json!({
+            "severity": "from_event",
+            "routes": [
+                {"destination": chat.to_string(), "silent_below": "error"},
+                {"destination": hook.to_string()},
+                {
+                    "destination": pinged.to_string(),
+                    "silent_below": "error",
+                    "mention": {"roles": [ROLE]},
+                },
+            ],
+        }),
+    );
+    let id = h.rule(&owner, &rule).await?;
+    let mut sent = Vec::new();
+    for (title, level) in [("One", "info"), ("Two", "error")] {
+        let body = json!({"kind": "app.deploy", "title": title, "severity": level});
+        sent.push(h.ingest(&writer, &body).await?);
+    }
+    let answer = h.dry_run(&owner, &json!({"rule": rule})).await?.ok()?;
+    for event in &sent {
+        let fact = h
+            .store
+            .event(h.tenant, *event)
+            .await?
+            .ok_or("gone")?
+            .fact_key;
+        let stored = h
+            .store
+            .alert_for_fact(h.tenant, id, &fact)
+            .await?
+            .ok_or("no alert")?;
+        let mut engine: Vec<(String, &str)> = stored
+            .deliveries
+            .iter()
+            .map(|row| (row.destination.to_string(), status_name(&row.status)))
+            .collect();
+        let trace = predicted(&answer.json, *event).ok_or("not matched")?;
+        let mut routes: Vec<(String, &str)> = trace["routes"]
+            .as_array()
+            .ok_or("no routes")?
+            .iter()
+            .map(|route| {
+                (
+                    route["destination_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    route["outcome"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        engine.sort();
+        routes.sort();
+        assert_eq!(routes, engine, "{event}: {}", answer.json);
+    }
+    // Spelled out: the first event's three deliveries use up the day, so the second's are held;
+    // the info alert is silent on the chat route below error, but never on one that pings.
+    let first = predicted(&answer.json, sent[0]).ok_or("not matched")?;
+    let reasons: Vec<(&Value, &Value, &Value)> = first["routes"]
+        .as_array()
+        .ok_or("no routes")?
+        .iter()
+        .map(|route| {
+            (
+                &route["destination_id"],
+                &route["outcome"],
+                &route["reason"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (
+                &json!(chat.to_string()),
+                &json!("pending"),
+                &json!("silent")
+            ),
+            (&json!(hook.to_string()), &json!("pending"), &Value::Null),
+            (&json!(pinged.to_string()), &json!("pending"), &Value::Null),
+        ]
+    );
+    let second = predicted(&answer.json, sent[1]).ok_or("not matched")?;
+    for route in second["routes"].as_array().ok_or("no routes")? {
+        assert_eq!(route["outcome"], "held", "{route}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_reads_a_public_event_only_for_the_tenant_whose_alert_names_it() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(
+            h.tenant,
+            &[
+                ApiScope::RulesRead,
+                ApiScope::RulesWrite,
+                ApiScope::AlertsRead,
+            ],
+            None,
+        )
+        .await?;
+    let rule = h.rule(&owner, &trade_rule()).await?;
+    let leg = trade(1, 900, Duration::from_secs(600))?;
+    h.commit(vec![public_row(&leg)?, public_alert(h.tenant, rule, &leg)?])
+        .await?;
+    h.replay.add(h.tenant, leg.clone());
+    let path = |rule: RuleId| format!("/v1/events/{}/explain?rule={rule}", leg.id);
+
+    let answer = h
+        .call(Some(&owner), Method::GET, &path(rule), None)
+        .await?
+        .ok()?;
+    assert_eq!(answer.json["decision"], "recorded", "{}", answer.json);
+    assert_eq!(answer.json["event_id"], leg.id.to_string());
+    assert_eq!(
+        answer.json["recorded"]["alert"]["id"],
+        alert_id(h.tenant, rule, &leg.fact_key).to_string()
+    );
+
+    // Another tenant, with a rule of its own, cannot read the row.
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other")?, SystemClock.now())
+        .await?;
+    let theirs = h
+        .key(other, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let their_rule = h.rule(&theirs, &trade_rule()).await?;
+    let refused = h
+        .call(Some(&theirs), Method::GET, &path(their_rule), None)
+        .await?;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text);
+    // A public id the tenant's alerts do not name is not found either.
+    let unnamed = trade(2, 900, Duration::from_secs(300))?;
+    let refused = h
+        .call(
+            Some(&owner),
+            Method::GET,
+            &format!("/v1/events/{}/explain?rule={rule}", unnamed.id),
+            None,
+        )
+        .await?;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shadow_panel_looks_up_its_public_matches_and_counts_the_ones_it_cannot_show()
+-> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let mut body = trade_rule();
+    body["enabled"] = json!(false);
+    let rule = h.rule(&owner, &body).await?;
+    h.set_status(&owner, rule, "shadow").await?.ok()?;
+    // More of the tenant's public rows than a window read takes, all ahead of the match.
+    for _ in 0..10_001 {
+        h.replay
+            .add(h.tenant, trade(2, 900, Duration::from_secs(1_800))?);
+    }
+    let matched = trade(1, 900, Duration::from_secs(600))?;
+    h.replay.add(h.tenant, matched.clone());
+    // A match with no row the tenant may read: a shadow rule records no alert.
+    let unrecorded = trade(3, 900, Duration::from_secs(300))?;
+    let now = SystemClock.now();
+    let shadow = |fact: &FactKey, ago: u64| {
+        BatchItem::Suppression(NewSuppression {
+            tenant: h.tenant,
+            rule,
+            version: RuleVersion::FIRST,
+            fact: fact.clone(),
+            reason: Suppression::Shadow,
+            at: now.saturating_sub(Duration::from_secs(ago)),
+        })
+    };
+    h.commit(vec![
+        shadow(&matched.fact_key, 600),
+        shadow(&unrecorded.fact_key, 300),
+    ])
+    .await?;
+
+    let page = h
+        .page(Method::GET, &format!("/rules/{rule}/edit"), None)
+        .await?
+        .ok()?;
+    assert!(
+        page.text
+            .contains("It matched 2 times in the last hour, before frequency limits."),
+        "{}",
+        page.text
+    );
+    assert_eq!(page.text.matches("<pre>").count(), 1, "{}", page.text);
+    assert!(
+        page.text
+            .contains("1 of the first matches are public events none of your alerts recorded"),
+        "{}",
+        page.text
+    );
+    assert!(!page.text.contains("no longer stored"), "{}", page.text);
     Ok(())
 }

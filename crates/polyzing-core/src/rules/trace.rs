@@ -4,19 +4,24 @@
 //! trigger index ([`CompiledSet::matches`]), `where` ([`eval`]), the gate
 //! ([`FiringState::gate`]) on an overlay that carries the frequency state and flood guards of the
 //! run's earlier fires, severity, and route policy ([`route_decision`] and [`notify`]). It
-//! stores nothing. Each event is decided at its own `observed_at`, the time the engine took it,
-//! so cooldowns, `max_age` and `expires_at` read as they did then. Two things the engine
-//! reads from storage are left out: a dry run starts with no frequency state or flood history,
-//! and it has no earlier alerts, so a revision of a fact is decided as a new fact.
+//! stores nothing. Events are decided in the order the engine committed them, each at its own
+//! `observed_at`, the time the engine took it, so cooldowns and `expires_at` read as they did
+//! then. A chain fact's `max_age` is measured against the newest block time so far, as the
+//! engine measures it (A §3.9), and the daily delivery count starts again each UTC day. What the
+//! engine reads from storage is left out: a dry run starts with no frequency state, flood
+//! history or deliveries counted today, and it has no earlier alerts, so a revision of a fact is
+//! decided as a new fact.
 //!
 //! [`coverage`] tells "no stored data" from "no match" per trigger kind, so a detector rule
 //! reports `none` and suggests a shadow rule instead of 0 matches.
 
 use std::time::Duration;
 
+use crate::clock::UtcMillis;
 use crate::entitlements::Limits;
 use crate::event::alert::TransitionKind;
 use crate::event::envelope::Envelope;
+use crate::event::kinds::EventKind;
 use crate::ids::{DestinationId, RuleId};
 use crate::render::format::notify;
 use crate::rules::catalog::{FieldId, TriggerKind};
@@ -104,39 +109,84 @@ pub struct RouteTrace {
     pub outcome: RouteOutcome,
 }
 
+/// A UTC day in milliseconds: the daily delivery cap counts per UTC day.
+const DAY_MILLIS: i64 = 86_400_000;
+
 /// Every rule of `set` on every event of `events`, in event order and then rule order, as
 /// the engine would decide them one after another under `limits` (see the module docs).
+/// `events` are in the order the engine committed them. `seen_horizon` is how long the engine
+/// remembers a chain fact (`polyzing_store::seen::SEEN_HORIZON`): it ages an older chain fact
+/// against the event's own time instead of the newest block time.
 #[must_use]
-pub fn dry_run(set: &CompiledSet, events: &[Envelope], limits: &Limits) -> Vec<Trace> {
+pub fn dry_run(
+    set: &CompiledSet,
+    events: &[Envelope],
+    limits: &Limits,
+    seen_horizon: Duration,
+) -> Vec<Trace> {
     let state = FiringState::new();
     let mut run = Run {
         set,
         limits,
         state: &state,
         overlay: Overlay::new(),
+        seen_horizon,
+        newest_block: None,
+        day: None,
         delivered: 0,
     };
     let mut traces = Vec::with_capacity(events.len().saturating_mul(set.rules().len()));
     for (index, event) in events.iter().enumerate() {
+        let times = run.times(event);
         for (slot, rule) in set.rules().iter().enumerate() {
-            traces.push(run.trace(index, slot, rule, event));
+            traces.push(run.trace(index, slot, rule, event, times));
         }
     }
     traces
 }
 
 /// A dry run's state between events: the frequency state and flood guards its fires staged,
-/// and the deliveries it assigned.
+/// the newest block time so far, and the deliveries it assigned on the current UTC day.
 struct Run<'a> {
     set: &'a CompiledSet,
     limits: &'a Limits,
     state: &'a FiringState,
     overlay: Overlay,
+    seen_horizon: Duration,
+    newest_block: Option<UtcMillis>,
+    day: Option<i64>,
     delivered: u32,
 }
 
 impl Run<'_> {
-    fn trace(&mut self, index: usize, slot: usize, rule: &SetRule, event: &Envelope) -> Trace {
+    /// The gate times of `event`, taken at its `observed_at`, as the engine sets them: a chain
+    /// fact within the seen horizon is aged against the newest block time so far, never later
+    /// than the event's own time, and anything else against that time.
+    fn times(&mut self, event: &Envelope) -> GateTimes {
+        let now = event.observed_at;
+        let chain_time = block_time(event);
+        self.newest_block = chain_time
+            .into_iter()
+            .chain(self.newest_block)
+            .max()
+            .map(|newest| newest.min(now));
+        let age_reference = match chain_time {
+            Some(occurred) if occurred >= now.saturating_sub(self.seen_horizon) => {
+                self.newest_block.unwrap_or(now)
+            }
+            Some(_) | None => now,
+        };
+        GateTimes { now, age_reference }
+    }
+
+    fn trace(
+        &mut self,
+        index: usize,
+        slot: usize,
+        rule: &SetRule,
+        event: &Envelope,
+        times: GateTimes,
+    ) -> Trace {
         let mut trace = Trace {
             event: index,
             rule: rule.id,
@@ -158,23 +208,18 @@ impl Run<'_> {
             trace.decision = Decision::NotMatched;
             return trace;
         };
-        let now = event.observed_at;
-        trace.decision =
-            match self
-                .state
-                .gate(&self.overlay, rule, event, matched, GateTimes::batch(now))
-            {
-                Gate::Suppressed(reason) => Decision::Suppressed { matched, reason },
-                Gate::Fire { delta, .. } => {
-                    self.overlay.stage(delta);
-                    let level = severity(&rule.rule.severity, event);
-                    Decision::Fires {
-                        matched,
-                        severity: level,
-                        routes: self.routes(rule, event, level),
-                    }
+        trace.decision = match self.state.gate(&self.overlay, rule, event, matched, times) {
+            Gate::Suppressed(reason) => Decision::Suppressed { matched, reason },
+            Gate::Fire { delta, .. } => {
+                self.overlay.stage(delta);
+                let level = severity(&rule.rule.severity, event);
+                Decision::Fires {
+                    matched,
+                    severity: level,
+                    routes: self.routes(rule, event, level),
                 }
-            };
+            }
+        };
         trace
     }
 
@@ -182,6 +227,11 @@ impl Run<'_> {
     /// run's flood guards as the engine records a batch's deliveries.
     fn routes(&mut self, rule: &SetRule, event: &Envelope, level: Severity) -> Vec<RouteTrace> {
         let now = event.observed_at;
+        let day = now.as_millis().div_euclid(DAY_MILLIS);
+        if self.day != Some(day) {
+            self.day = Some(day);
+            self.delivered = 0;
+        }
         let policy = self.set.policy();
         let subjects = AlertSubjects::of(rule.id, &rule.rule.labels, event);
         let mut routes = Vec::new();
@@ -237,6 +287,15 @@ impl Run<'_> {
             });
         }
         routes
+    }
+}
+
+/// The block time of a chain fact, as the engine reads it (`polyzing_engine::dedup`, which
+/// this crate cannot reach): trade legs and position changes occur at their block's time.
+const fn block_time(event: &Envelope) -> Option<UtcMillis> {
+    match event.kind {
+        EventKind::TradeLeg(_) | EventKind::PositionChanged(_) => Some(event.occurred_at),
+        _ => None,
     }
 }
 
