@@ -48,10 +48,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::event::alert::AlertTransition;
+use polyzing_core::event::fact::FactKey;
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
 use crate::http::{ClientKind, HttpError, Response, TransportError};
@@ -656,6 +658,44 @@ pub struct AlertLine {
     pub severity: String,
     /// The latest transition, such as `alert.fired`.
     pub transition: String,
+}
+
+impl AlertLine {
+    /// The line of an alert of the rule named `rule` with trigger kind `kind` on `fact`, from
+    /// its `first` and `latest` transitions: a detector edge's fact key drops its rule id, the
+    /// evidence comes from the first transition's facts, and the severity and transition from the
+    /// latest.
+    #[must_use]
+    pub fn of(
+        rule: &str,
+        kind: &str,
+        fact: &FactKey,
+        first: &AlertTransition,
+        latest: &AlertTransition,
+    ) -> Self {
+        let key = fact.as_str();
+        let fact = key
+            .strip_prefix(&format!("sig:{}:", first.rule_id))
+            .map_or_else(|| key.to_owned(), |rest| format!("sig:{rest}"));
+        let facts = &first.facts;
+        Self {
+            rule: rule.to_owned(),
+            kind: kind.to_owned(),
+            fact,
+            wallet: text_fact(facts, "wallet"),
+            token: text_fact(facts, "token"),
+            market: text_fact(facts, "market"),
+            tx: text_fact(facts, "tx"),
+            block: facts.get("block").and_then(Value::as_u64),
+            severity: latest.severity.as_str().to_owned(),
+            transition: latest.kind.type_name().to_owned(),
+        }
+    }
+}
+
+/// The fact `name` when it is text.
+fn text_fact(facts: &Map<String, Value>, name: &str) -> Option<String> {
+    facts.get(name).and_then(Value::as_str).map(str::to_owned)
 }
 
 /// Why a recording stopped.

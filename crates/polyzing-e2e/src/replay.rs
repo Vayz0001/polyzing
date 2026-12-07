@@ -2157,22 +2157,11 @@ fn alert_line(rules: &[StoredRule], rows: &[TransitionRow]) -> Option<AlertLine>
         .iter()
         .find(|rule| rule.id == first.transition.rule_id)
         .filter(|rule| !rule.built_in)?;
-    let key = first.fact_key.as_str();
-    let fact = key
-        .strip_prefix(&format!("sig:{}:", first.transition.rule_id))
-        .map_or_else(|| key.to_owned(), |rest| format!("sig:{rest}"));
-    let facts = &first.transition.facts;
-    let text = |name: &str| facts.get(name).and_then(Value::as_str).map(str::to_owned);
-    Some(AlertLine {
-        rule: rule.current.body.name.to_string(),
-        kind: rule.current.body.trigger.kind.as_str().to_owned(),
-        fact,
-        wallet: text("wallet"),
-        token: text("token"),
-        market: text("market"),
-        tx: text("tx"),
-        block: facts.get("block").and_then(Value::as_u64),
-        severity: latest.transition.severity.as_str().to_owned(),
-        transition: latest.transition.kind.type_name().to_owned(),
-    })
+    Some(AlertLine::of(
+        &rule.current.body.name.to_string(),
+        rule.current.body.trigger.kind.as_str(),
+        &first.fact_key,
+        &first.transition,
+        &latest.transition,
+    ))
 }
