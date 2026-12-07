@@ -630,11 +630,23 @@ fn lifecycle_reading(
     waiting_since: &mut Option<UtcMillis>,
     now: UtcMillis,
 ) -> Reading {
-    if stats.connects > stats.disconnects {
+    sockets_reading(stats, 1, waiting_since, now)
+}
+
+/// The reading of `sockets` CLOB sockets from their summed counters at `now`: every one
+/// connected, or waiting since `waiting_since` (wanted and not connected yet, or dropped), which
+/// is down after [`RECONNECT_GRACE`].
+fn sockets_reading(
+    stats: ShardStats,
+    sockets: u64,
+    waiting_since: &mut Option<UtcMillis>,
+    now: UtcMillis,
+) -> Reading {
+    if stats.connects.saturating_sub(stats.disconnects) >= sockets {
         *waiting_since = None;
         return Reading::from(Condition::Healthy);
     }
-    let doing = if stats.connects == 0 {
+    let doing = if stats.connects < sockets {
         "connecting"
     } else {
         "reconnecting"
