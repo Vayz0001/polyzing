@@ -1444,6 +1444,26 @@ impl Log {
         }
     }
 
+    /// A fill of the followed wallet's order buying `shares` of `TOKEN` at 0.5 in `tx`, matched
+    /// against `taker`'s order: a maker fill of the followed wallet.
+    fn made(tx: u64, taker: &str, shares: u64) -> Self {
+        let data: String = [0, TOKEN, shares / 2, shares, 0, 0, 0]
+            .into_iter()
+            .map(word)
+            .collect();
+        Self {
+            address: CTF_EXCHANGE,
+            topics: vec![
+                ORDER_FILLED.to_owned(),
+                format!("0x{}", word(tx)),
+                format!("0x{}", address_word(FOLLOWED)),
+                format!("0x{}", address_word(taker)),
+            ],
+            data: format!("0x{data}"),
+            tx,
+        }
+    }
+
     /// Whether the `eth_getLogs` or `eth_subscribe` filter object `filter` takes it.
     fn matches(&self, filter: &Value) -> bool {
         let same = |text: &Value, ours: &str| {
@@ -2886,4 +2906,143 @@ async fn a_list_that_loses_a_token_with_an_open_incident_retires_it_and_keeps_th
     );
     assert_eq!(app.counter(STALE_EDGES).await, stale);
     app.stop().await;
+}
+
+// U38L: a late fill of a followed wallet's leg.
+
+/// Another wallet whose order a followed wallet's maker fill matched.
+const OTHER_TAKER: &str = "0x8888888888888888888888888888888888888888";
+
+impl Chain {
+    /// The log index the next log added to block `n` takes.
+    fn next_index(&self, n: u64) -> usize {
+        self.ledger.lock().unwrap().blocks[&n].1.len()
+    }
+
+    /// Adds `log` to block `n` at its next log index, from when on `eth_getLogs` returns it;
+    /// returns its index.
+    fn add_late(&self, n: u64, log: Log) -> usize {
+        let mut ledger = self.ledger.lock().unwrap();
+        let (_, logs) = ledger.blocks.get_mut(&n).unwrap();
+        logs.push(log);
+        logs.len() - 1
+    }
+
+    /// Sends `log`, at `index` of block `n`, to the subscriptions that carry it, without adding
+    /// it to the chain `eth_getLogs` reads; says how many did.
+    fn notify_only(rpc: &FakeRpc, n: u64, index: usize, log: &Log) -> usize {
+        rpc.notify(
+            |params| params[0] == "logs" && log.matches(&params[1]),
+            log.json(n, index),
+        )
+    }
+}
+
+impl App {
+    /// Creates a rule on every trade of [`FOLLOWED`]; returns its id.
+    async fn followed_trades_rule(&self) -> String {
+        self.create(&json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Whale trades",
+            "trigger": {"kind": "trade", "wallets": {"ids": [FOLLOWED]}},
+            "routes": [],
+        }))
+        .await
+    }
+}
+
+/// How the second fill of a leg reaches the app.
+#[derive(Clone, Copy, Debug)]
+enum LateFill {
+    /// On the live subscription, after the leg's alert fired.
+    Live,
+    /// Only through `eth_getLogs`: the finality sweep finds it.
+    Swept,
+}
+
+/// The followed wallet's maker fill fires the trade rule's alert; a second fill of the same leg
+/// then comes as `late` says, and updates that alert once, with both fills. A live one stays out
+/// of every `eth_getLogs` answer until its update is committed, so only the live frame can make
+/// it; the sweeps that then find it add no transition.
+async fn a_late_fill_updates_its_alert_once(late: LateFill) {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &data, clock).await;
+    let rule = app.followed_trades_rule().await;
+    chain
+        .until(&fakes.rpc, "the wallet's subscriptions", async || {
+            wallet_subscriptions(&fakes) == 3
+        })
+        .await;
+    let tx = 0x1a7e;
+    let n = chain
+        .step(&fakes.rpc, vec![Log::made(tx, SELLER, 1_000_000)])
+        .await;
+    chain
+        .until(&fakes.rpc, "the first fill's alert", async || {
+            !app.rule_alerts(&rule).await.is_empty()
+        })
+        .await;
+    let fired = app.rule_alerts(&rule).await;
+    assert_eq!(fired.len(), 1, "{fired:#?}");
+    assert_eq!(fired[0]["type"], "alert.fired", "{fired:#?}");
+    let alert_id = fired[0]["alert_id"].clone();
+    let second = Log::made(tx, OTHER_TAKER, 3_000_000);
+    let index = chain.next_index(n);
+    match late {
+        LateFill::Live => assert_eq!(
+            Chain::notify_only(&fakes.rpc, n, index, &second),
+            1,
+            "one subscription carries it"
+        ),
+        LateFill::Swept => assert_eq!(chain.add_late(n, second.clone()), index),
+    }
+    chain
+        .until(&fakes.rpc, "the alert updated", async || {
+            app.rule_alerts(&rule).await.len() > 1
+        })
+        .await;
+    if matches!(late, LateFill::Live) {
+        assert_eq!(chain.add_late(n, second), index);
+    }
+    // Past the next sweeps, which find both fills.
+    for _ in 0..15 {
+        chain.step(&fakes.rpc, Vec::new()).await;
+    }
+    let transitions = app.rule_alerts(&rule).await;
+    let kinds: BTreeMap<&str, usize> =
+        transitions
+            .iter()
+            .fold(BTreeMap::new(), |mut kinds, transition| {
+                *kinds
+                    .entry(transition["type"].as_str().unwrap())
+                    .or_default() += 1;
+                kinds
+            });
+    assert_eq!(
+        kinds,
+        BTreeMap::from([("alert.fired", 1), ("alert.updated", 1)]),
+        "{late:?}: {transitions:#?}"
+    );
+    let updated = transitions
+        .iter()
+        .find(|transition| transition["type"] == "alert.updated")
+        .unwrap();
+    assert_eq!(updated["alert_id"], alert_id, "{transitions:#?}");
+    assert_eq!(updated["facts"]["fills"], json!(2), "{updated:#}");
+    assert_eq!(updated["facts"]["size"], json!("4.000000"), "{updated:#}");
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_live_fill_of_a_followed_wallets_leg_updates_its_alert_once() {
+    a_late_fill_updates_its_alert_once(LateFill::Live).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_fill_only_the_sweep_finds_updates_its_alert_once() {
+    a_late_fill_updates_its_alert_once(LateFill::Swept).await;
 }
