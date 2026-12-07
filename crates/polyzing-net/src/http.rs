@@ -535,6 +535,7 @@ impl HttpClient {
     /// failed in a way that was not retried, the response was too large, or the deadline passed.
     pub async fn send(&self, request: Request) -> Result<Response, HttpError> {
         let client = self.client_for(&request.url)?;
+        crate::tap::report_send(&self.clock, &self.kind, &request.url);
         let host = request.url.host_str().unwrap_or_default();
         let total = self.kind.timeouts().total;
         let deadline = self.clock.now().saturating_add(total);

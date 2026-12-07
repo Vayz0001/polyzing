@@ -488,9 +488,12 @@ where
                         buffer.counters.received.fetch_add(1, Ordering::Relaxed);
                         let frame = Frame { received_at, message };
                         crate::tap::report_frame(&clock, socket, &frame);
+                        let dropped = buffer.counters.dropped.load(Ordering::Relaxed);
                         if buffer.offer(&mut unreported, frame).is_err() {
                             return;
                         }
+                        let now_dropped = buffer.counters.dropped.load(Ordering::Relaxed);
+                        crate::tap::report_reader_drops(&clock, now_dropped.saturating_sub(dropped));
                     }
                     Some(Err(err)) => break ReaderEvent::Failed(err),
                     None => break ReaderEvent::Closed,

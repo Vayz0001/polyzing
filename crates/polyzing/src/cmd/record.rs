@@ -2,43 +2,55 @@
 //! within the 25% budgets (milestone 2).
 //!
 //! The app runs in-process on a throwaway data directory, `<out>/.scratch`, which holds its
-//! master key and database and is deleted at the end. Sources start only for rules, so `record`
-//! first starts the app once to make its tenant, stops it, saves one rule per input (each with no
-//! routes, so nothing is delivered anywhere), and starts it again with the recording tap
-//! installed (`polyzing_net::tap`): every Polymarket and RPC exchange and every socket frame of
-//! that app is written as it arrives. Discord is switched off for the run, whatever
-//! `POLYZING_DISCORD_*` say, and the web server binds a free loopback port.
+//! master key and database and is deleted before the recording completes. Sources start only for
+//! rules, so `record` first starts the app once to make its tenant, stops it, saves one rule per
+//! input (each with no routes, so nothing is delivered anywhere), and starts it again with the
+//! recording tap installed (`polyzing_net::tap`): every Polymarket and RPC exchange and every
+//! socket frame of that app is written as it arrives. Discord is switched off for the run: its
+//! sections are not parsed at all, so `POLYZING_DISCORD_*` are never read, nor the bot token's
+//! file opened. The web server binds a free loopback port.
 //!
-//! The recording stops on SIGINT or SIGTERM, when the duration passes, when the files reach
-//! `--max-bytes`, or when a budget family goes over its limit in a 10 s window, which exits 1.
-//! Then the app shuts down and drains, the alerts it committed are exported to `alerts.jsonl`,
-//! and the manifest is written last. A second signal exits at once, without a manifest, leaving
-//! the recording incomplete.
+//! The recording stops on SIGINT or SIGTERM, when the duration has passed since it started, when
+//! the files would go past `--max-bytes`, or when a budget family's requests outrun a replay of the
+//! app's own limiter, which exits 1, even when found while the app drains after another stop.
+//! Then the app shuts down and drains, the alerts it committed are read, the scratch directory is
+//! deleted, `alerts.jsonl` is written, and the manifest last, through a rename: a failure at any
+//! step leaves no manifest and exits 1. A second signal exits at once, deleting the scratch
+//! directory as best it can and leaving the recording incomplete.
 //!
 //! Frozen by U00b3: [`parse`], [`run`], [`RecordArgs`] and [`BUILT`].
 
+mod budget;
 mod format;
 mod redact;
 
-use std::fs;
-use std::io;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use polyzing_app::config::backup::{self, BackupConfig};
 use polyzing_app::config::core::CoreConfig;
-use polyzing_app::config::discord::DiscordConfig;
-use polyzing_app::config::discord_bot::DiscordBotConfig;
-use polyzing_app::config::sources::{DEFAULT_RPC_HTTPS, DEFAULT_RPC_WSS, RPC_HTTPS, RPC_WSS};
+use polyzing_app::config::discord::{self, DiscordConfig};
+use polyzing_app::config::discord_bot::{self, DiscordBotConfig};
+use polyzing_app::config::limits::{self, LimitsConfig};
+use polyzing_app::config::retention::{self, RetentionConfig};
+use polyzing_app::config::sources::{
+    self, DEFAULT_RPC_HTTPS, DEFAULT_RPC_WSS, RPC_HTTPS, RPC_WSS, SourcesConfig,
+};
+use polyzing_app::config::webhooks::{self, WebhooksConfig};
 use polyzing_app::config::{Config, ConfigError, Env};
 use polyzing_app::run::{Deps, RunError, run_with};
 use polyzing_app::start::StartError;
 use polyzing_app::telemetry;
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::entitlements::Limits;
-use polyzing_core::ids::{TenantId, TokenId, Wallet};
+use polyzing_core::ids::{AlertId, Seq, TenantId, TokenId, Wallet};
 use polyzing_core::money::{Usdc, parse_strict};
 use polyzing_core::rules::ast::{RuleBody, RuleDuration, RuleStatus};
 use polyzing_core::seams::{StopTrigger, stop_signal};
@@ -46,15 +58,15 @@ use polyzing_net::tap::{
     self, ALERTS_FILE, AlertLine, Drops, FORMAT_VERSION, Inputs, MANIFEST_FILE, Manifest,
     ProviderEntry, StopReason,
 };
-use polyzing_store::alerts::{AlertFilter, AlertStore as _};
+use polyzing_store::alerts::{AlertFilter, AlertStore as _, TransitionRow};
 use polyzing_store::error::StoreError;
-use polyzing_store::rules::RuleStore as _;
+use polyzing_store::rules::{RuleStore as _, StoredRule};
 use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use url::Url;
 
-use self::format::{Halt, Targets};
+use self::format::{Halt, SharedOrigin, Targets};
 use super::config::report;
 use crate::cli::{Exit, UsageError};
 
@@ -76,6 +88,9 @@ pub const DEFAULT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The scratch data directory inside `--out`.
 const SCRATCH: &str = ".scratch";
+
+/// The manifest's name while it is written, before the rename that completes the recording.
+const MANIFEST_TEMPORARY: &str = "manifest.json.partial";
 
 /// The alerts read per page when they are exported.
 const ALERT_PAGE: NonZeroU32 = NonZeroU32::MIN.saturating_add(499);
@@ -203,25 +218,52 @@ pub async fn run(env: Env, args: RecordArgs) -> Exit {
         clock: Arc::new(SystemClock),
         shutdown,
     };
-    tokio::select! {
-        recorded = record_with(&env, args, deps) => match recorded {
-            Ok(manifest) => {
-                tracing::info!(stop = ?manifest.stop, truncated = manifest.truncated, "record: done");
-                if manifest.stop == StopReason::Budget {
-                    report(&"stopped: a budget family went over its limit; see the manifest");
-                    Exit::Failure
-                } else {
-                    Exit::Success
-                }
-            }
-            Err(error) => {
-                report(&error);
+    match record_or_abort(&env, args, deps, signals(trigger)).await {
+        Ok(manifest) => {
+            tracing::info!(stop = ?manifest.stop, truncated = manifest.truncated, "record: done");
+            if manifest.stop == StopReason::Budget {
+                report(&"stopped: a budget family outran its limit; see the manifest");
                 Exit::Failure
+            } else {
+                Exit::Success
             }
-        },
-        () = signals(trigger) => {
-            report(&"a second signal: stopped at once; the recording has no manifest");
+        }
+        Err(error @ RecordError::SharedOrigin { .. }) => {
+            report(&error);
+            Exit::Usage
+        }
+        Err(error) => {
+            report(&error);
             Exit::Failure
+        }
+    }
+}
+
+/// [`record_with`] until `abort` completes first: then the recording is dropped where it stands,
+/// its scratch directory deleted, and no manifest written. `run` aborts on a second signal.
+///
+/// # Errors
+///
+/// [`RecordError::Aborted`] on an abort, or [`RecordError::Io`] when the scratch directory then
+/// cannot be deleted; otherwise [`record_with`]'s.
+pub async fn record_or_abort(
+    env: &Env,
+    args: RecordArgs,
+    deps: Deps,
+    abort: impl Future<Output = ()>,
+) -> Result<Manifest, RecordError> {
+    let scratch = args.out.join(SCRATCH);
+    tokio::select! {
+        recorded = record_with(env, args, deps) => recorded,
+        () = abort => {
+            blocking("deleting the scratch directory", move || {
+                match fs::remove_dir_all(&scratch) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    removed => removed,
+                }
+            })
+            .await?;
+            Err(RecordError::Aborted)
         }
     }
 }
@@ -258,6 +300,19 @@ pub enum RecordError {
     /// The configuration was refused.
     #[error(transparent)]
     Config(#[from] ConfigError),
+    /// Two Polymarket sources share one origin, so their requests could not be told apart.
+    #[error(
+        "{first} and {second} share one origin, so a recording could not tell their requests apart"
+    )]
+    SharedOrigin {
+        /// One variable.
+        first: &'static str,
+        /// The other.
+        second: &'static str,
+    },
+    /// A second signal stopped the recording at once: it has no manifest.
+    #[error("stopped at once: the recording has no manifest")]
+    Aborted,
     /// The sources section is not built, so there is nothing to record.
     #[error("the sources are not built")]
     NoSources,
@@ -307,43 +362,106 @@ fn io_error(what: &'static str) -> impl FnOnce(io::Error) -> RecordError {
 ///
 /// # Errors
 ///
-/// [`RecordError`]; the scratch directory is deleted whatever happens, and no manifest is
+/// [`RecordError`]; the scratch directory is deleted as far as it can be, and no manifest is
 /// written.
 pub async fn record_with(env: &Env, args: RecordArgs, deps: Deps) -> Result<Manifest, RecordError> {
-    let cfg = Config::from_env(env)?;
-    let (targets, providers) = targets(env, &cfg)?;
     let scratch = args.out.join(SCRATCH);
+    let cfg = recording_config(env, scratch.clone())?;
+    let (targets, providers) = targets(env, &cfg)?;
     let dirs = [args.out.clone(), scratch.clone()];
     blocking("creating the output directory", move || {
         dirs.iter().try_for_each(fs::create_dir)
     })
     .await?;
-    let cfg = recording_config(cfg, scratch.clone());
-    let recorded = record_in(&cfg, &args, deps, targets, providers).await;
-    let removed = blocking("deleting the scratch directory", move || {
-        fs::remove_dir_all(&scratch)
+    let recorded = match record_in(&cfg, &args, deps, targets, providers).await {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            let removed = blocking("deleting the scratch directory", move || {
+                fs::remove_dir_all(&scratch)
+            })
+            .await;
+            if let Err(cleanup) = removed {
+                tracing::error!(%cleanup, "record: the scratch directory is left behind");
+            }
+            return Err(error);
+        }
+    };
+    let out = args.out.clone();
+    let Recorded { manifest, alerts } = recorded;
+    let alert_lines = alerts
+        .iter()
+        .map(|line| serde_json::to_string(line).map(|line| line + "\n"))
+        .collect::<Result<String, _>>()
+        .map_err(|error| io_error("writing the alerts")(io::Error::other(error)))?;
+    let manifest_json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| io_error("writing the manifest")(io::Error::other(error)))?;
+    blocking("completing the recording", move || {
+        complete(&out, &alert_lines, &manifest_json)
     })
-    .await;
-    let manifest = recorded?;
-    removed?;
+    .await?;
     Ok(manifest)
 }
 
-/// The configuration for the run: data in `scratch`, a free loopback port, no Owner password
-/// file, and Discord switched off as if no `POLYZING_DISCORD_*` were set.
-fn recording_config(mut cfg: Config, scratch: PathBuf) -> Config {
+/// Completes a recording that ran to its end: deletes the scratch directory, writes the alerts
+/// and, last, the manifest, through a temporary file renamed into place, so the manifest appears
+/// whole or not at all and only once every other step succeeded. Blocking file I/O.
+fn complete(out: &Path, alerts: &str, manifest: &[u8]) -> io::Result<()> {
+    fs::remove_dir_all(out.join(SCRATCH))?;
+    fs::write(out.join(ALERTS_FILE), alerts)?;
+    let temporary = out.join(MANIFEST_TEMPORARY);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = file
+        .write_all(manifest)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, out.join(MANIFEST_FILE)));
+    if written.is_err() {
+        // Best effort: the partial file is not a manifest either way.
+        drop(fs::remove_file(&temporary));
+    }
+    written
+}
+
+/// `parse(env)` when its section is `built`, `None` otherwise, as `Config::from_env` does.
+fn section<T>(
+    built: bool,
+    env: &Env,
+    parse: fn(&Env) -> Result<T, ConfigError>,
+) -> Result<Option<T>, ConfigError> {
+    if built {
+        parse(env).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The configuration for the run, parsed section by section as `Config::from_env` does but for
+/// Discord's two, which are never read: Discord is switched off as if no `POLYZING_DISCORD_*` were
+/// set, and its settings can neither fail a recording nor open the bot token's file. Data goes
+/// to `scratch`, the web server binds a free loopback port, and there is no Owner password file.
+fn recording_config(env: &Env, scratch: PathBuf) -> Result<Config, ConfigError> {
+    let mut cfg = Config {
+        core: CoreConfig::from_env(env)?,
+        limits: section(limits::BUILT, env, LimitsConfig::from_env)?,
+        backup: section(backup::BUILT, env, BackupConfig::from_env)?,
+        webhooks: section(webhooks::BUILT, env, WebhooksConfig::from_env)?,
+        discord: discord::BUILT.then(DiscordConfig::default),
+        discord_bot: discord_bot::BUILT.then(DiscordBotConfig::default),
+        retention: section(retention::BUILT, env, RetentionConfig::from_env)?,
+        sources: section(sources::BUILT, env, SourcesConfig::from_env)?,
+    };
     cfg.core.data_dir = scratch;
     cfg.core.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     cfg.core.admin_password_file = None;
-    cfg.discord = cfg.discord.map(|_| DiscordConfig::default());
-    cfg.discord_bot = cfg.discord_bot.map(|_| DiscordBotConfig { token: None });
-    cfg
+    Ok(cfg)
 }
 
 /// Where the app's requests go, and the providers as the manifest shows them. The providers'
 /// URLs are not in the parsed configuration, so they are read from the same variables it was
 /// parsed from, in the same order as its providers.
-fn targets(env: &Env, cfg: &Config) -> Result<(Targets, Vec<ProviderEntry>), RecordError> {
+fn targets(env: &Env, cfg: &Config) -> Result<(Arc<Targets>, Vec<ProviderEntry>), RecordError> {
     let sources = cfg.sources.as_ref().ok_or(RecordError::NoSources)?;
     let list = |name: &str, default: &'static str| -> Vec<Option<Url>> {
         env.get(name)
@@ -376,13 +494,16 @@ fn targets(env: &Env, cfg: &Config) -> Result<(Targets, Vec<ProviderEntry>), Rec
             rpc.push((label, url.clone()));
         }
     }
-    let targets = Targets {
-        data_api: sources.data_api_url.clone(),
-        gamma: sources.gamma_url.clone(),
-        clob: sources.clob_url.clone(),
+    let sockets: Vec<Url> = wss.into_iter().flatten().collect();
+    let targets = Targets::new(
+        sources.data_api_url.clone(),
+        sources.gamma_url.clone(),
+        sources.clob_url.clone(),
         rpc,
-    };
-    Ok((targets, providers))
+        &sockets,
+    )
+    .map_err(|SharedOrigin(first, second)| RecordError::SharedOrigin { first, second })?;
+    Ok((Arc::new(targets), providers))
 }
 
 /// Runs `job` on a blocking thread.
@@ -418,14 +539,26 @@ fn app_outcome(joined: Joined) -> Result<(), RecordError> {
         .map_err(RecordError::Run)
 }
 
-/// Prepares the tenant and rules, records, exports the alerts and writes the manifest.
+/// A run that ended well: its manifest and alerts, not yet written.
+struct Recorded {
+    manifest: Manifest,
+    alerts: Vec<AlertLine>,
+}
+
+/// The stop reason a manifest records: a budget breach wins over any other stop, found at any
+/// time before the tap is uninstalled.
+const fn final_reason(stop: StopReason, breached: bool) -> StopReason {
+    if breached { StopReason::Budget } else { stop }
+}
+
+/// Prepares the tenant and rules, records, and reads the alerts back for the manifest.
 async fn record_in(
     cfg: &Config,
     args: &RecordArgs,
     deps: Deps,
-    targets: Targets,
+    targets: Arc<Targets>,
     providers: Vec<ProviderEntry>,
-) -> Result<Manifest, RecordError> {
+) -> Result<Recorded, RecordError> {
     let Deps { clock, shutdown } = deps;
     let tenant = prepare(cfg, args, &clock).await?;
 
@@ -452,9 +585,10 @@ async fn record_in(
         Ok(app) => {
             let mut running = tokio::spawn(app.wait());
             let mut halt = writer.halt.clone();
+            let deadline = started_at.saturating_add(args.duration);
             let ending = tokio::select! {
                 () = shutdown.stopped() => Ending::Stop(StopReason::Signal),
-                () = clock.sleep(args.duration) => Ending::Stop(StopReason::Duration),
+                () = clock.sleep_until(deadline) => Ending::Stop(StopReason::Duration),
                 halted = halt.wait_for(Option::is_some) => match halted.ok().and_then(|halt| *halt) {
                     Some(Halt::Size) => Ending::Stop(StopReason::Size),
                     Some(Halt::Budget) => Ending::Stop(StopReason::Budget),
@@ -471,14 +605,14 @@ async fn record_in(
         }
     };
     drop(guard);
-    let lost = recorder.lost();
+    let counted = recorder.counted();
     drop(recorder);
     let written = writer
         .finish()
         .await
         .map_err(io_error("writing the recording"));
     let reason = match ending? {
-        Ending::Stop(reason) => reason,
+        Ending::Stop(reason) => final_reason(reason, counted.breached),
         Ending::WriterFailed => {
             written?;
             return Err(RecordError::Io {
@@ -496,6 +630,13 @@ async fn record_in(
     }
     let written = written?;
     let alerts = export_alerts(cfg, &clock, tenant).await?;
+    let drops = Drops {
+        tap: counted.lost,
+        reader: counted.reader_drops,
+        unclassified: written.unclassified,
+        uncleared: written.uncleared,
+        over_size: written.over_size,
+    };
     let manifest = Manifest {
         format: FORMAT_VERSION,
         started_at: started_at.as_millis(),
@@ -510,29 +651,11 @@ async fn record_in(
         inputs: inputs(args),
         providers,
         streams: written.streams,
-        budgets: written.budgets,
-        drops: Drops {
-            tap: lost,
-            unclassified: written.unclassified,
-            over_size: written.over_size,
-        },
-        truncated: lost > 0,
+        budgets: counted.budgets,
+        drops,
+        truncated: drops.truncate(),
     };
-    let out = args.out.clone();
-    let alert_lines = alerts
-        .iter()
-        .map(|line| serde_json::to_string(line).map(|line| line + "\n"))
-        .collect::<Result<String, _>>()
-        .map_err(|error| io_error("writing the alerts")(io::Error::other(error)))?;
-    let manifest_json = serde_json::to_vec_pretty(&manifest)
-        .map_err(|error| io_error("writing the manifest")(io::Error::other(error)))?;
-    blocking("writing the alerts and the manifest", move || {
-        fs::write(out.join(ALERTS_FILE), alert_lines)?;
-        // Last: its presence marks the recording complete.
-        fs::write(out.join(MANIFEST_FILE), manifest_json)
-    })
-    .await?;
-    Ok(manifest)
+    Ok(Recorded { manifest, alerts })
 }
 
 /// Starts the app once so it makes its tenant, stops it, and saves the recording's rules.
@@ -667,40 +790,139 @@ async fn export_alerts(
     Ok(lines)
 }
 
+/// Every alert's first and latest transition, read in commit order.
 async fn read_alerts(store: &SqliteStore, tenant: TenantId) -> Result<Vec<AlertLine>, RecordError> {
     let rules = store.rules(tenant).await?;
-    let mut lines = Vec::new();
-    let mut before = None;
+    let mut alerts: BTreeMap<AlertId, (TransitionRow, Option<TransitionRow>)> = BTreeMap::new();
+    let mut after = Seq::ZERO;
     loop {
         let page = store
-            .recent_alerts(tenant, before, &AlertFilter::default(), ALERT_PAGE)
+            .transitions_after(tenant, after, &AlertFilter::default(), ALERT_PAGE)
             .await?;
-        for alert in &page {
-            let Some(rule) = rules.iter().find(|rule| rule.id == alert.rule) else {
-                continue;
-            };
-            if rule.built_in {
-                continue;
+        let full = page.len() == usize::try_from(ALERT_PAGE.get()).unwrap_or(usize::MAX);
+        let next = page.last().map(|row| row.seq);
+        for row in page {
+            match alerts.get_mut(&row.transition.alert_id) {
+                Some((_, latest)) => *latest = Some(row),
+                None => {
+                    alerts.insert(row.transition.alert_id, (row, None));
+                }
             }
-            let key = alert.fact_key.as_str();
-            let fact = key
-                .strip_prefix(&format!("sig:{}:", alert.rule))
-                .map_or_else(|| key.to_owned(), |rest| format!("sig:{rest}"));
-            lines.push(AlertLine {
-                rule: rule.current.body.name.to_string(),
-                kind: rule.current.body.trigger.kind.as_str().to_owned(),
-                fact,
-                severity: alert.severity.as_str().to_owned(),
-                transition: alert.last_kind.type_name().to_owned(),
-            });
         }
-        match page.last() {
-            Some(last) if page.len() == usize::try_from(ALERT_PAGE.get()).unwrap_or(usize::MAX) => {
-                before = Some(last.last_seq);
-            }
+        match next {
+            Some(seq) if full => after = seq,
             _ => break,
         }
     }
+    Ok(alert_lines(&rules, alerts.into_values()))
+}
+
+/// One line per alert of a recording's rule, sorted: what fired, the evidence of its first
+/// transition, and where its latest one left it.
+fn alert_lines(
+    rules: &[StoredRule],
+    alerts: impl IntoIterator<Item = (TransitionRow, Option<TransitionRow>)>,
+) -> Vec<AlertLine> {
+    let mut lines: Vec<AlertLine> = alerts
+        .into_iter()
+        .filter_map(|(first, latest)| {
+            let rule = rules
+                .iter()
+                .find(|rule| rule.id == first.transition.rule_id)
+                .filter(|rule| !rule.built_in)?;
+            let latest = latest.as_ref().unwrap_or(&first);
+            let key = first.fact_key.as_str();
+            let fact = key
+                .strip_prefix(&format!("sig:{}:", first.transition.rule_id))
+                .map_or_else(|| key.to_owned(), |rest| format!("sig:{rest}"));
+            let facts = &first.transition.facts;
+            Some(AlertLine {
+                rule: rule.current.body.name.to_string(),
+                kind: rule.current.body.trigger.kind.as_str().to_owned(),
+                fact,
+                wallet: text_fact(facts, "wallet"),
+                token: text_fact(facts, "token"),
+                market: text_fact(facts, "market"),
+                tx: text_fact(facts, "tx"),
+                block: facts.get("block").and_then(Value::as_u64),
+                severity: latest.transition.severity.as_str().to_owned(),
+                transition: latest.transition.kind.type_name().to_owned(),
+            })
+        })
+        .collect();
     lines.sort();
-    Ok(lines)
+    lines
+}
+
+/// The fact `name` when it is text.
+fn text_fact(facts: &Map<String, Value>, name: &str) -> Option<String> {
+    facts.get(name).and_then(Value::as_str).map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_testkit::tempdir::TempDir;
+
+    use super::*;
+
+    /// A recording directory as `record_in` leaves it: the streams, and the scratch directory
+    /// with something in it.
+    fn ran(dir: &TempDir) -> PathBuf {
+        let out = dir.path().join("recorded");
+        fs::create_dir_all(out.join(SCRATCH)).unwrap();
+        fs::write(out.join(SCRATCH).join("master.key"), "key").unwrap();
+        out
+    }
+
+    #[test]
+    fn completing_deletes_the_scratch_directory_then_renames_the_manifest_into_place() {
+        let dir = TempDir::new().unwrap();
+        let out = ran(&dir);
+        complete(&out, "alert\n", b"{}").unwrap();
+        assert!(!out.join(SCRATCH).exists());
+        assert!(!out.join(MANIFEST_TEMPORARY).exists());
+        assert_eq!(
+            fs::read_to_string(out.join(ALERTS_FILE)).unwrap(),
+            "alert\n"
+        );
+        assert_eq!(fs::read(out.join(MANIFEST_FILE)).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn a_scratch_directory_that_cannot_be_deleted_leaves_no_manifest() {
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("recorded");
+        fs::create_dir(&out).unwrap();
+        // A file where the scratch directory should be: deleting it as a directory fails.
+        fs::write(out.join(SCRATCH), "not a directory").unwrap();
+        assert!(complete(&out, "", b"{}").is_err());
+        assert!(!out.join(MANIFEST_FILE).exists());
+        assert!(!out.join(ALERTS_FILE).exists());
+    }
+
+    #[test]
+    fn a_manifest_that_cannot_be_written_is_not_there_at_all() {
+        let dir = TempDir::new().unwrap();
+        let out = ran(&dir);
+        fs::create_dir(out.join(MANIFEST_TEMPORARY)).unwrap();
+        assert!(complete(&out, "", b"{}").is_err());
+        assert!(!out.join(MANIFEST_FILE).exists());
+        assert!(
+            !out.join(SCRATCH).exists(),
+            "the scratch directory went first"
+        );
+    }
+
+    #[test]
+    fn a_budget_breach_wins_over_any_other_stop() {
+        for stop in [
+            StopReason::Duration,
+            StopReason::Signal,
+            StopReason::Size,
+            StopReason::Budget,
+        ] {
+            assert_eq!(final_reason(stop, true), StopReason::Budget);
+            assert_eq!(final_reason(stop, false), stop);
+        }
+    }
 }

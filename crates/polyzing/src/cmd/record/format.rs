@@ -1,91 +1,124 @@
 //! The recorder: the [`Tap`] `record` installs, and the writer that turns what it is told into the
 //! recording's files (the format is `polyzing_net::tap`'s).
 //!
-//! The tap offers each report to a bounded buffer and never waits: a report that does not fit is
-//! dropped and counted, and the manifest marks the run truncated. One blocking thread takes the
-//! reports in arrival order, names each one's source, redacts Data API bodies, and appends it to
-//! `http.jsonl` or `ws.jsonl`. RPC entries keep the calls of the request body and never the URL,
-//! where a provider's key lives; Polymarket entries keep the path and query, never the host.
-//! Socket frames are told apart by content: JSON-RPC frames are RPC, CLOB events and its `PONG`
-//! are CLOB, and a frame that says neither (a close frame, an empty array) takes the source its
-//! socket's earlier frames showed.
+//! The tap never waits. It counts each Polymarket request in the budget replay
+//! ([`super::budget`]) as the request starts, and offers each finished exchange and each frame to a
+//! buffer bounded in reports ([`BUFFER`]) and in bytes ([`MAX_QUEUED_BYTES`]), checking the room
+//! before it copies anything: a report that does not fit is dropped and counted, and the manifest
+//! marks the run truncated. One blocking thread takes the reports in arrival order, names each
+//! one's source, clears its body and appends it to `http.jsonl` or `ws.jsonl`:
 //!
-//! The writer also counts requests per budget family in 10 s windows from the start and keeps
-//! each family's busiest window. A window over its family's limit, or an entry that would take
-//! the files past the size asked for, halts the recording: the writer says why on [`Writer`]'s
-//! halt channel, and after a size halt it writes nothing more.
+//! - Polymarket entries keep the path and query, never the host. A Data API body is written only
+//!   once [`super::redact::clear`] vouches for it; one it cannot (not well-formed JSON, not
+//!   UTF-8) is left out and marked, and so is an RPC body that is not UTF-8.
+//! - RPC entries keep the calls of the request body and never the URL, where a provider's key
+//!   lives. The response body and RPC frames are scrubbed of every part of the configured RPC
+//!   URLs that could be a key ([`Targets::new`]), since a provider's error can echo its URL.
+//! - Text frames are told apart by content: JSON-RPC frames are RPC, CLOB events and its `PONG`
+//!   are CLOB, and a text frame that says neither is dropped and counted, whatever socket it came
+//!   on. A close frame, which says nothing, takes the source its socket's earlier frames showed.
+//!
+//! An entry that would take the files past the size asked for halts the recording, and nothing
+//! later is written; a budget breach halts it too. The writer and the tap say why on
+//! [`Writer`]'s halt channel.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_net::budget::{self, Family};
 use polyzing_net::tap::{
     BudgetWindow, HTTP_FILE, HttpEntry, HttpOutcome, HttpSource, RpcCall, StreamStats, Tap,
-    TappedFrame, TappedHttp, TappedOutcome, TappedPayload, WS_FILE, WsEntry, WsKind, WsSource,
-    base64_encode,
+    TappedFrame, TappedHttp, TappedOutcome, TappedPayload, TappedRequest, WS_FILE, WsEntry, WsKind,
+    WsSource, base64_encode,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
-use super::redact::redact;
+use super::budget::BudgetReplay;
+use super::redact::clear;
 
 /// The reports the buffer holds before the tap starts dropping them.
 const BUFFER: usize = 4_096;
 
-/// The length of a budget window, in milliseconds.
-const WINDOW_MS: u64 = 10_000;
+/// The bytes the buffered reports may hold together; a report past it is dropped before it is
+/// copied. A socket frame is at most 16 MiB, so four of the largest fit.
+pub(super) const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Which requests count against a budget family.
-type Counts = fn(&HttpSource, &str) -> bool;
+/// The shortest part of an RPC URL's path or query treated as a possible key: shorter segments,
+/// such as `v2` or `ws`, are route names that bodies may well contain.
+const MIN_KEY_LEN: usize = 8;
 
-/// The request budget families of `polyzing_net::budget` with their limits per 10 s, which the
-/// tests hold to the families' own amounts, and the requests each counts. RPC compute units are
-/// budgeted per provider by the chain parts and are not windowed here.
-const FAMILIES: [(Family, u32, Counts); 5] = [
-    (budget::DATA_API, 200, |source, path| {
-        *source == HttpSource::DataApi && path.starts_with("/v2/")
-    }),
-    (budget::DATA_API_TRADES, 75, |source, path| {
-        *source == HttpSource::DataApi && path == "/v2/trades"
-    }),
-    (budget::DATA_API_POSITIONS, 50, |source, path| {
-        *source == HttpSource::DataApi && path == "/v2/positions"
-    }),
-    (budget::GAMMA_MARKETS, 75, |source, path| {
-        *source == HttpSource::Gamma && path.starts_with("/markets")
-    }),
-    (budget::CLOB_BOOKS, 125, |source, path| {
-        *source == HttpSource::ClobRest && path == "/books"
-    }),
-];
+/// What a part of an RPC URL becomes in a body or frame.
+const SCRUBBED: &str = "redacted";
 
 /// Where the app's requests go: the Polymarket origins and each RPC provider's label and HTTP
-/// endpoint. Held in memory only; nothing of a URL but a Polymarket path and query is written.
-#[derive(Clone)]
+/// endpoint, and what of the RPC URLs must never be written. Held in memory only.
 pub(super) struct Targets {
-    /// The Data API's origin.
-    pub data_api: Url,
-    /// Gamma's origin.
-    pub gamma: Url,
-    /// The CLOB's REST origin.
-    pub clob: Url,
-    /// Each provider's label and HTTP endpoint.
-    pub rpc: Vec<(String, Url)>,
+    data_api: Url,
+    gamma: Url,
+    clob: Url,
+    rpc: Vec<(String, Url)>,
+    /// Longest first, so a whole URL is replaced before any part of it.
+    secrets: Vec<String>,
 }
 
+/// Two Polymarket sources, by variable, configured on one origin: their requests could not be
+/// told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SharedOrigin(pub &'static str, pub &'static str);
+
 impl Targets {
-    /// The source of an exchange, or `None` for a URL the app was not configured with.
-    fn source(&self, exchange: &TappedHttp) -> Option<HttpSource> {
-        let url = &exchange.url;
-        if exchange.rpc {
+    /// The targets of the Polymarket origins and the RPC providers' labelled HTTP endpoints;
+    /// `rpc_sockets` are the providers' socket endpoints, which only add secrets. A secret is any
+    /// RPC URL whole, its host (with and without its port), its path, and each of its user name,
+    /// password, path segments, query and query values of [`MIN_KEY_LEN`] or more.
+    pub(super) fn new(
+        data_api: Url,
+        gamma: Url,
+        clob: Url,
+        rpc: Vec<(String, Url)>,
+        rpc_sockets: &[Url],
+    ) -> Result<Self, SharedOrigin> {
+        let named = [
+            ("POLYZING_DATA_API_URL", &data_api),
+            ("POLYZING_GAMMA_URL", &gamma),
+            ("POLYZING_CLOB_URL", &clob),
+        ];
+        for (index, (first, a)) in named.iter().enumerate() {
+            for (second, b) in named.iter().skip(index + 1) {
+                if a.origin() == b.origin() {
+                    return Err(SharedOrigin(first, second));
+                }
+            }
+        }
+        let mut secrets: Vec<String> = rpc
+            .iter()
+            .map(|(_, url)| url)
+            .chain(rpc_sockets)
+            .flat_map(secrets_of)
+            .filter(|secret| !secret.is_empty())
+            .collect();
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+        Ok(Self {
+            data_api,
+            gamma,
+            clob,
+            rpc,
+            secrets,
+        })
+    }
+
+    /// The source of a request to `url`, or `None` for a URL the app was not configured with.
+    fn source(&self, rpc: bool, url: &Url) -> Option<HttpSource> {
+        if rpc {
             return self
                 .rpc
                 .iter()
@@ -102,113 +135,65 @@ impl Targets {
         .find(|(base, _)| base.origin() == origin)
         .map(|(_, source)| source)
     }
+
+    /// `text` with every secret replaced.
+    fn scrub(&self, text: String) -> String {
+        self.secrets.iter().fold(text, |text, secret| {
+            if text.contains(secret.as_str()) {
+                text.replace(secret.as_str(), SCRUBBED)
+            } else {
+                text
+            }
+        })
+    }
 }
 
-/// Why the writer halted the recording.
+/// The parts of `url` that could carry a key.
+fn secrets_of(url: &Url) -> Vec<String> {
+    let mut found = vec![url.as_str().to_owned()];
+    if let Some(host) = url.host_str() {
+        found.push(host.to_owned());
+        if let Some(port) = url.port() {
+            found.push(format!("{host}:{port}"));
+        }
+    }
+    if url.path().len() > 1 {
+        found.push(url.path().to_owned());
+    }
+    let long = |part: &str| part.len() >= MIN_KEY_LEN;
+    found.extend(
+        Some(url.username())
+            .filter(|part| long(part))
+            .map(str::to_owned),
+    );
+    found.extend(url.password().filter(|part| long(part)).map(str::to_owned));
+    found.extend(
+        url.path_segments()
+            .into_iter()
+            .flatten()
+            .filter(|part| long(part))
+            .map(str::to_owned),
+    );
+    if let Some(query) = url.query() {
+        found.push(query.to_owned());
+        found.extend(
+            url.query_pairs()
+                .map(|(_, value)| value.into_owned())
+                .filter(|value| long(value)),
+        );
+    }
+    found
+}
+
+/// Why the recording halts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Halt {
-    /// The files reached the size asked for.
+    /// The files would go past the size asked for.
     Size,
-    /// A budget window went over its limit.
+    /// A request found its budget family's bucket empty.
     Budget,
     /// Writing failed; [`Writer::finish`] says why.
     Failed,
-}
-
-/// One report of the tap.
-enum Report {
-    Http(TappedHttp),
-    Frame(TappedFrame),
-}
-
-/// The tap: offers every report to the writer's buffer without waiting.
-pub(super) struct Recorder {
-    clock: Arc<dyn Clock>,
-    reports: mpsc::Sender<Report>,
-    lost: AtomicU64,
-}
-
-impl Recorder {
-    /// The reports the buffer had no room for.
-    pub(super) fn lost(&self) -> u64 {
-        self.lost.load(Ordering::Relaxed)
-    }
-
-    fn offer(&self, report: Report) {
-        if self.reports.try_send(report).is_err() {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Tap for Recorder {
-    fn clock(&self) -> &Arc<dyn Clock> {
-        &self.clock
-    }
-
-    fn http(&self, exchange: TappedHttp) {
-        self.offer(Report::Http(exchange));
-    }
-
-    fn frame(&self, frame: TappedFrame) {
-        self.offer(Report::Frame(frame));
-    }
-}
-
-/// What the writer wrote, once every report was taken.
-#[derive(Debug)]
-pub(super) struct Written {
-    /// Each file's entries and bytes.
-    pub streams: Vec<StreamStats>,
-    /// Each budget family's busiest window.
-    pub budgets: Vec<BudgetWindow>,
-    /// Reports of no known source.
-    pub unclassified: u64,
-    /// Entries left out after the size halt.
-    pub over_size: u64,
-}
-
-/// The writer thread and its halt channel.
-pub(super) struct Writer {
-    task: JoinHandle<io::Result<Written>>,
-    /// Set once, when the writer halts the recording.
-    pub halt: watch::Receiver<Option<Halt>>,
-}
-
-impl Writer {
-    /// Waits for the writer to take every report and close its files. Every [`Recorder`] must be
-    /// dropped first, or this waits for them.
-    pub(super) async fn finish(self) -> io::Result<Written> {
-        self.task.await.map_err(io::Error::other)?
-    }
-}
-
-/// Starts the writer on new files in `out` and returns the tap that feeds it; entry times count
-/// from `started_at` on `clock`.
-pub(super) fn start(
-    out: &Path,
-    targets: Targets,
-    clock: Arc<dyn Clock>,
-    started_at: UtcMillis,
-    max_bytes: u64,
-) -> (Arc<Recorder>, Writer) {
-    let (reports_tx, reports) = mpsc::channel(BUFFER);
-    let (halt_tx, halt) = watch::channel(None);
-    let recorder = Arc::new(Recorder {
-        clock,
-        reports: reports_tx,
-        lost: AtomicU64::new(0),
-    });
-    let out = out.to_path_buf();
-    let task = tokio::task::spawn_blocking(move || {
-        let state = State::new(targets, started_at, max_bytes);
-        let result = Files::create(&out).and_then(|files| state.run(reports, files, &halt_tx));
-        if result.is_err() {
-            halt_once(&halt_tx, Halt::Failed);
-        }
-        result
-    });
-    (recorder, Writer { task, halt })
 }
 
 /// Sets the halt reason unless one is set already: the first reason stops the recording.
@@ -220,6 +205,258 @@ fn halt_once(halt: &watch::Sender<Option<Halt>>, reason: Halt) {
         *current = Some(reason);
         true
     });
+}
+
+/// An exchange the tap copied.
+struct Exchange {
+    at: UtcMillis,
+    rpc: bool,
+    method: String,
+    url: Url,
+    request_body: Option<Vec<u8>>,
+    outcome: Outcome,
+}
+
+/// How a copied exchange ended.
+enum Outcome {
+    Response {
+        status: u16,
+        retry_after: Option<String>,
+        content_type: Option<String>,
+        body: Vec<u8>,
+    },
+    Reset,
+    Timeout,
+    Failed,
+}
+
+impl From<&TappedHttp<'_>> for Exchange {
+    fn from(exchange: &TappedHttp<'_>) -> Self {
+        let outcome = match exchange.outcome {
+            TappedOutcome::Response {
+                status,
+                retry_after,
+                content_type,
+                body,
+            } => Outcome::Response {
+                status,
+                retry_after: retry_after.map(str::to_owned),
+                content_type: content_type.map(str::to_owned),
+                body: body.to_vec(),
+            },
+            TappedOutcome::Reset => Outcome::Reset,
+            TappedOutcome::Timeout => Outcome::Timeout,
+            TappedOutcome::Failed => Outcome::Failed,
+        };
+        Self {
+            at: exchange.at,
+            rpc: exchange.rpc,
+            method: exchange.method.to_owned(),
+            url: exchange.url.clone(),
+            request_body: exchange.request_body.map(<[u8]>::to_vec),
+            outcome,
+        }
+    }
+}
+
+/// A frame the tap copied.
+struct Received {
+    at: UtcMillis,
+    socket: u64,
+    payload: Payload,
+}
+
+/// What a copied frame held.
+enum Payload {
+    Text(String),
+    Close(Option<u16>),
+}
+
+impl From<&TappedFrame<'_>> for Received {
+    fn from(frame: &TappedFrame<'_>) -> Self {
+        let payload = match frame.payload {
+            TappedPayload::Text(text) => Payload::Text(text.to_owned()),
+            TappedPayload::Close(code) => Payload::Close(code),
+        };
+        Self {
+            at: frame.at,
+            socket: frame.socket,
+            payload,
+        }
+    }
+}
+
+/// One report of the tap, with the bytes the buffer was charged for it.
+struct Report {
+    size: u64,
+    item: Item,
+}
+
+enum Item {
+    Http(Exchange),
+    Frame(Received),
+}
+
+/// The tap: counts requests in the budget replay and offers every report to the writer's
+/// buffer without waiting.
+pub(super) struct Recorder {
+    clock: Arc<dyn Clock>,
+    targets: Arc<Targets>,
+    reports: mpsc::Sender<Report>,
+    /// The bytes of the reports in the buffer, shared with the writer, which takes them off.
+    queued: Arc<AtomicU64>,
+    max_queued: u64,
+    lost: AtomicU64,
+    reader_drops: AtomicU64,
+    budget: Mutex<BudgetReplay>,
+    halt: Arc<watch::Sender<Option<Halt>>>,
+}
+
+/// What the tap counted, read once it is uninstalled.
+#[derive(Debug)]
+pub(super) struct Counted {
+    /// Reports the buffer had no room for.
+    pub lost: u64,
+    /// Frames the app's readers dropped.
+    pub reader_drops: u64,
+    /// Each budget family's evidence.
+    pub budgets: Vec<BudgetWindow>,
+    /// Whether a request found its bucket empty.
+    pub breached: bool,
+}
+
+impl Recorder {
+    /// What the tap counted so far.
+    pub(super) fn counted(&self) -> Counted {
+        let budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        Counted {
+            lost: self.lost.load(Ordering::Relaxed),
+            reader_drops: self.reader_drops.load(Ordering::Relaxed),
+            budgets: budget.windows(),
+            breached: budget.breached(),
+        }
+    }
+
+    /// Offers a report of `size` bytes, copied by `copy` only once it fits.
+    fn offer(&self, size: usize, copy: impl FnOnce() -> Item) {
+        let size = u64::try_from(size).unwrap_or(u64::MAX);
+        let reserved = self
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                queued
+                    .checked_add(size)
+                    .filter(|total| *total <= self.max_queued)
+            });
+        if reserved.is_err() {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let report = Report { size, item: copy() };
+        if self.reports.try_send(report).is_err() {
+            self.queued.fetch_sub(size, Ordering::AcqRel);
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Tap for Recorder {
+    fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    fn request(&self, request: &TappedRequest<'_>) {
+        if request.rpc {
+            return;
+        }
+        let Some(source) = self.targets.source(false, request.url) else {
+            return;
+        };
+        let breached = self
+            .budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count(&source, request.url.path(), request.at);
+        if breached {
+            halt_once(&self.halt, Halt::Budget);
+        }
+    }
+
+    fn http(&self, exchange: &TappedHttp<'_>) {
+        self.offer(exchange.size(), || Item::Http(Exchange::from(exchange)));
+    }
+
+    fn frame(&self, frame: &TappedFrame<'_>) {
+        self.offer(frame.size(), || Item::Frame(Received::from(frame)));
+    }
+
+    fn reader_dropped(&self, dropped: u64) {
+        self.reader_drops.fetch_add(dropped, Ordering::Relaxed);
+    }
+}
+
+/// What the writer wrote, once every report was taken.
+#[derive(Debug)]
+pub(super) struct Written {
+    /// Each file's entries and bytes.
+    pub streams: Vec<StreamStats>,
+    /// Reports of no known source.
+    pub unclassified: u64,
+    /// Bodies left out because they could not be cleared.
+    pub uncleared: u64,
+    /// Entries left out after the size halt.
+    pub over_size: u64,
+}
+
+/// The writer thread and the halt channel.
+pub(super) struct Writer {
+    task: JoinHandle<io::Result<Written>>,
+    /// Set once, when the writer or the tap halts the recording.
+    pub halt: watch::Receiver<Option<Halt>>,
+}
+
+impl Writer {
+    /// Waits for the writer to take every report and close its files. Every [`Recorder`] must be
+    /// dropped first, or this waits for them.
+    pub(super) async fn finish(self) -> io::Result<Written> {
+        self.task.await.map_err(io::Error::other)?
+    }
+}
+
+/// Starts the writer on new files in `out` and returns the tap that feeds it; entry times and the
+/// budget replay count from `started_at` on `clock`.
+pub(super) fn start(
+    out: &Path,
+    targets: Arc<Targets>,
+    clock: Arc<dyn Clock>,
+    started_at: UtcMillis,
+    max_bytes: u64,
+) -> (Arc<Recorder>, Writer) {
+    let (reports_tx, reports) = mpsc::channel(BUFFER);
+    let (halt_tx, halt) = watch::channel(None);
+    let halt_tx = Arc::new(halt_tx);
+    let queued = Arc::new(AtomicU64::new(0));
+    let recorder = Arc::new(Recorder {
+        clock,
+        targets: Arc::clone(&targets),
+        reports: reports_tx,
+        queued: Arc::clone(&queued),
+        max_queued: MAX_QUEUED_BYTES,
+        lost: AtomicU64::new(0),
+        reader_drops: AtomicU64::new(0),
+        budget: Mutex::new(BudgetReplay::new(started_at)),
+        halt: Arc::clone(&halt_tx),
+    });
+    let out = out.to_path_buf();
+    let task = tokio::task::spawn_blocking(move || {
+        let state = State::new(targets, started_at, max_bytes);
+        let result =
+            Files::create(&out).and_then(|files| state.run(reports, &queued, files, &halt_tx));
+        if result.is_err() {
+            halt_once(&halt_tx, Halt::Failed);
+        }
+        result
+    });
+    (recorder, Writer { task, halt })
 }
 
 /// The two files the writer appends to.
@@ -252,28 +489,18 @@ struct Tally {
     bytes: u64,
 }
 
-/// One budget family's windows.
-struct Window {
-    family: Family,
-    limit: u32,
-    counts: Counts,
-    window: u64,
-    count: u64,
-    busiest: u64,
-}
-
 /// The writer's state between reports.
 struct State {
-    targets: Targets,
+    targets: Arc<Targets>,
     started_at: UtcMillis,
     max_bytes: u64,
     total: u64,
     http: Tally,
     ws: Tally,
-    windows: Vec<Window>,
     /// Each open socket's source, from its frames so far.
     sockets: BTreeMap<u64, WsSource>,
     unclassified: u64,
+    uncleared: u64,
     over_size: u64,
     full: bool,
 }
@@ -286,7 +513,7 @@ enum Stream {
 }
 
 impl State {
-    fn new(targets: Targets, started_at: UtcMillis, max_bytes: u64) -> Self {
+    fn new(targets: Arc<Targets>, started_at: UtcMillis, max_bytes: u64) -> Self {
         Self {
             targets,
             started_at,
@@ -294,19 +521,9 @@ impl State {
             total: 0,
             http: Tally::default(),
             ws: Tally::default(),
-            windows: FAMILIES
-                .iter()
-                .map(|(family, limit, counts)| Window {
-                    family: *family,
-                    limit: *limit,
-                    counts: *counts,
-                    window: 0,
-                    count: 0,
-                    busiest: 0,
-                })
-                .collect(),
             sockets: BTreeMap::new(),
             unclassified: 0,
+            uncleared: 0,
             over_size: 0,
             full: false,
         }
@@ -316,15 +533,17 @@ impl State {
     fn run(
         mut self,
         mut reports: mpsc::Receiver<Report>,
+        queued: &AtomicU64,
         mut files: Files,
         halt: &watch::Sender<Option<Halt>>,
     ) -> io::Result<Written> {
         while let Some(report) = reports.blocking_recv() {
-            let entry = match report {
-                Report::Http(exchange) => self
-                    .http_entry(exchange, halt)
+            queued.fetch_sub(report.size, Ordering::AcqRel);
+            let entry = match report.item {
+                Item::Http(exchange) => self
+                    .http_entry(exchange)
                     .map(|entry| serde_json::to_vec(&entry).map(|line| (Stream::Http, line))),
-                Report::Frame(frame) => self
+                Item::Frame(frame) => self
                     .ws_entry(frame)
                     .map(|entry| serde_json::to_vec(&entry).map(|line| (Stream::Ws, line))),
             };
@@ -347,12 +566,8 @@ impl State {
     }
 
     /// The entry for an exchange, or `None` when its URL is none the app was configured with.
-    fn http_entry(
-        &mut self,
-        exchange: TappedHttp,
-        halt: &watch::Sender<Option<Halt>>,
-    ) -> Option<HttpEntry> {
-        let source = self.targets.source(&exchange)?;
+    fn http_entry(&mut self, exchange: Exchange) -> Option<HttpEntry> {
+        let source = self.targets.source(exchange.rpc, &exchange.url)?;
         let t = self.t(exchange.at);
         let (path, query, rpc) = if matches!(source, HttpSource::Rpc(_)) {
             let calls = rpc_calls(exchange.request_body.as_deref());
@@ -365,9 +580,6 @@ impl State {
                 .collect();
             (Some(url.path().to_owned()), query, Vec::new())
         };
-        if let Some(path) = &path {
-            self.count_request(&source, path, t, halt);
-        }
         let mut entry = HttpEntry {
             seq: self.http.count,
             t,
@@ -382,9 +594,10 @@ impl State {
             content_type: None,
             body: None,
             body_b64: None,
+            body_omitted: false,
         };
         match exchange.outcome {
-            TappedOutcome::Response {
+            Outcome::Response {
                 status,
                 retry_after,
                 content_type,
@@ -394,72 +607,59 @@ impl State {
                 entry.status = Some(status);
                 entry.retry_after = retry_after;
                 entry.content_type = content_type;
-                match String::from_utf8(body) {
-                    Ok(text) if entry.source == HttpSource::DataApi => {
-                        let redacted = match redact(&text) {
-                            Cow::Owned(redacted) => Some(redacted),
-                            Cow::Borrowed(_) => None,
-                        };
-                        entry.body = Some(redacted.unwrap_or(text));
+                match self.cleared(&entry.source, body) {
+                    Body::Text(text) => entry.body = Some(text),
+                    Body::Bytes(bytes) => entry.body_b64 = Some(base64_encode(&bytes)),
+                    Body::Omitted => {
+                        entry.body_omitted = true;
+                        self.uncleared = self.uncleared.saturating_add(1);
                     }
-                    Ok(text) => entry.body = Some(text),
-                    Err(error) => entry.body_b64 = Some(base64_encode(error.as_bytes())),
                 }
             }
-            TappedOutcome::Reset => entry.outcome = HttpOutcome::Reset,
-            TappedOutcome::Timeout => entry.outcome = HttpOutcome::Timeout,
-            TappedOutcome::Failed => entry.outcome = HttpOutcome::Failed,
+            Outcome::Reset => entry.outcome = HttpOutcome::Reset,
+            Outcome::Timeout => entry.outcome = HttpOutcome::Timeout,
+            Outcome::Failed => entry.outcome = HttpOutcome::Failed,
         }
         Some(entry)
     }
 
-    /// Counts a request in its families' current windows; halts on one over its limit.
-    fn count_request(
-        &mut self,
-        source: &HttpSource,
-        path: &str,
-        t: u64,
-        halt: &watch::Sender<Option<Halt>>,
-    ) {
-        let window = t / WINDOW_MS;
-        let mut over = false;
-        for family in &mut self.windows {
-            if !(family.counts)(source, path) {
-                continue;
+    /// A response body of `source` as it may be written.
+    fn cleared(&self, source: &HttpSource, body: Vec<u8>) -> Body {
+        let text = String::from_utf8(body);
+        match (source, text) {
+            (HttpSource::DataApi, Ok(text)) => match clear(&text) {
+                Ok(Cow::Borrowed(_)) => Body::Text(text),
+                Ok(Cow::Owned(redacted)) => Body::Text(redacted),
+                Err(_) => Body::Omitted,
+            },
+            (HttpSource::Rpc(_), Ok(text)) => Body::Text(self.targets.scrub(text)),
+            (HttpSource::DataApi | HttpSource::Rpc(_), Err(_)) => Body::Omitted,
+            (HttpSource::Gamma | HttpSource::ClobRest, Ok(text)) => Body::Text(text),
+            (HttpSource::Gamma | HttpSource::ClobRest, Err(error)) => {
+                Body::Bytes(error.into_bytes())
             }
-            if family.window != window {
-                family.window = window;
-                family.count = 0;
-            }
-            family.count = family.count.saturating_add(1);
-            family.busiest = family.busiest.max(family.count);
-            over |= family.count > u64::from(family.limit);
-        }
-        if over {
-            halt_once(halt, Halt::Budget);
         }
     }
 
-    /// The entry for a frame, or `None` when neither it nor its socket says which source it is.
-    fn ws_entry(&mut self, frame: TappedFrame) -> Option<WsEntry> {
+    /// The entry for a frame, or `None` for a text frame whose content says no source or a
+    /// close frame of a socket that never said one.
+    fn ws_entry(&mut self, frame: Received) -> Option<WsEntry> {
         let t = self.t(frame.at);
-        let (kind, data, code, by_content) = match frame.payload {
-            TappedPayload::Text(text) => {
-                let source = content_source(&text);
-                (WsKind::Text, Some(text), None, source)
-            }
-            TappedPayload::Close(code) => (WsKind::Close, None, code, None),
-        };
-        let source = match by_content {
-            Some(source) => {
+        let (source, kind, data, code) = match frame.payload {
+            Payload::Text(text) => {
+                let source = content_source(&text)?;
                 self.sockets.insert(frame.socket, source);
-                source
+                let text = match source {
+                    WsSource::Rpc => self.targets.scrub(text),
+                    WsSource::Clob => text,
+                };
+                (source, WsKind::Text, Some(text), None)
             }
-            None => *self.sockets.get(&frame.socket)?,
+            Payload::Close(code) => {
+                let source = self.sockets.remove(&frame.socket)?;
+                (source, WsKind::Close, None, code)
+            }
         };
-        if kind == WsKind::Close {
-            self.sockets.remove(&frame.socket);
-        }
         Some(WsEntry {
             seq: self.ws.count,
             t,
@@ -508,19 +708,18 @@ impl State {
         };
         Written {
             streams: vec![stats(HTTP_FILE, self.http), stats(WS_FILE, self.ws)],
-            budgets: self
-                .windows
-                .iter()
-                .map(|family| BudgetWindow {
-                    family: family.family.name().to_owned(),
-                    limit: family.limit,
-                    busiest: family.busiest,
-                })
-                .collect(),
             unclassified: self.unclassified,
+            uncleared: self.uncleared,
             over_size: self.over_size,
         }
     }
+}
+
+/// A response body as it is written.
+enum Body {
+    Text(String),
+    Bytes(Vec<u8>),
+    Omitted,
 }
 
 /// The JSON-RPC calls of a request body: one object or a batch, each call's method and params,
@@ -566,8 +765,9 @@ fn content_source(text: &str) -> Option<WsSource> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::Duration;
 
-    use polyzing_net::budget::{Budget, BudgetError};
+    use polyzing_net::tap::Drops;
     use polyzing_testkit::clock::ManualClock;
     use polyzing_testkit::tempdir::TempDir;
 
@@ -575,130 +775,183 @@ mod tests {
 
     const T0: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
 
+    /// The fake RPC endpoint, its key in the path.
+    const RPC_URL: &str = "http://127.0.0.1:18004/v2/SECRET-KEY";
+
     fn targets() -> Targets {
-        Targets {
-            data_api: Url::parse("http://127.0.0.1:18001").unwrap(),
-            gamma: Url::parse("http://127.0.0.1:18002").unwrap(),
-            clob: Url::parse("http://127.0.0.1:18003").unwrap(),
-            rpc: vec![(
-                "rpc-1".to_owned(),
-                Url::parse("http://127.0.0.1:18004/v2/SECRET-KEY").unwrap(),
-            )],
-        }
+        Targets::new(
+            Url::parse("http://127.0.0.1:18001").unwrap(),
+            Url::parse("http://127.0.0.1:18002").unwrap(),
+            Url::parse("http://127.0.0.1:18003").unwrap(),
+            vec![("rpc-1".to_owned(), Url::parse(RPC_URL).unwrap())],
+            &[Url::parse("ws://127.0.0.1:18005/ws/SOCKET-KEY?token=QUERY-KEY-1").unwrap()],
+        )
+        .unwrap()
     }
 
-    fn get(url: &str, at: UtcMillis, body: &str) -> TappedHttp {
-        TappedHttp {
-            at,
-            rpc: false,
-            method: "GET".to_owned(),
-            url: Url::parse(url).unwrap(),
-            request_body: None,
-            outcome: TappedOutcome::Response {
-                status: 200,
-                retry_after: Some("2".to_owned()),
-                content_type: Some("application/json".to_owned()),
-                body: body.as_bytes().to_vec(),
-            },
-        }
+    /// An exchange a test reports, owned.
+    struct Sent {
+        at: UtcMillis,
+        rpc: bool,
+        method: &'static str,
+        url: Url,
+        request_body: Option<Vec<u8>>,
+        status: Option<u16>,
+        body: Vec<u8>,
     }
 
-    fn frame(socket: u64, payload: TappedPayload) -> TappedFrame {
-        TappedFrame {
-            at: T0.saturating_add(std::time::Duration::from_millis(250)),
-            socket,
-            payload,
-        }
-    }
-
-    /// Runs the writer over `reports` with `max_bytes`; returns what it wrote, its halt and the
-    /// two files.
-    async fn write_all(
-        max_bytes: u64,
-        reports: Vec<Report>,
-    ) -> (Written, Option<Halt>, String, String) {
-        let dir = TempDir::new().unwrap();
-        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(T0));
-        let (recorder, writer) = start(dir.path(), targets(), clock, T0, max_bytes);
-        for report in reports {
-            match report {
-                Report::Http(exchange) => recorder.http(exchange),
-                Report::Frame(frame) => recorder.frame(frame),
+    impl Sent {
+        fn view(&self) -> TappedHttp<'_> {
+            TappedHttp {
+                at: self.at,
+                rpc: self.rpc,
+                method: self.method,
+                url: &self.url,
+                request_body: self.request_body.as_deref(),
+                outcome: match self.status {
+                    Some(status) => TappedOutcome::Response {
+                        status,
+                        retry_after: Some("2"),
+                        content_type: Some("application/json"),
+                        body: &self.body,
+                    },
+                    None => TappedOutcome::Reset,
+                },
             }
         }
-        assert_eq!(recorder.lost(), 0);
+    }
+
+    fn get(url: &str, at: UtcMillis, body: &str) -> Sent {
+        Sent {
+            at,
+            rpc: false,
+            method: "GET",
+            url: Url::parse(url).unwrap(),
+            request_body: None,
+            status: Some(200),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn rpc_call(body: &str) -> Sent {
+        Sent {
+            rpc: true,
+            method: "POST",
+            request_body: Some(
+                br#"{"jsonrpc":"2.0","id":7,"method":"eth_getLogs","params":[{"fromBlock":"0x1"}]}"#
+                    .to_vec(),
+            ),
+            ..get(RPC_URL, T0, body)
+        }
+    }
+
+    /// What a test reports, in order.
+    enum Told {
+        Http(Sent),
+        Frame(u64, Frame),
+    }
+
+    enum Frame {
+        Text(&'static str),
+        Close(Option<u16>),
+    }
+
+    fn frame(socket: u64, text: &'static str) -> Told {
+        Told::Frame(socket, Frame::Text(text))
+    }
+
+    fn close(socket: u64, code: Option<u16>) -> Told {
+        Told::Frame(socket, Frame::Close(code))
+    }
+
+    /// Tells `recorder` what a client would: the request as it starts, then the exchange.
+    fn tell(recorder: &Recorder, told: &Told) {
+        match told {
+            Told::Http(sent) => {
+                recorder.request(&TappedRequest {
+                    at: sent.at,
+                    rpc: sent.rpc,
+                    url: &sent.url,
+                });
+                recorder.http(&sent.view());
+            }
+            Told::Frame(socket, payload) => recorder.frame(&TappedFrame {
+                at: T0.saturating_add(Duration::from_millis(250)),
+                socket: *socket,
+                payload: match payload {
+                    Frame::Text(text) => TappedPayload::Text(text),
+                    Frame::Close(code) => TappedPayload::Close(*code),
+                },
+            }),
+        }
+    }
+
+    /// What one writer run left.
+    struct Run {
+        written: Written,
+        counted: Counted,
+        halt: Option<Halt>,
+        http: String,
+        ws: String,
+    }
+
+    /// Runs the writer over `told` with `max_bytes`.
+    async fn write_all(max_bytes: u64, told: Vec<Told>) -> Run {
+        let dir = TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(T0));
+        let (recorder, writer) = start(dir.path(), Arc::new(targets()), clock, T0, max_bytes);
+        for told in &told {
+            tell(&recorder, told);
+        }
+        let counted = recorder.counted();
+        assert_eq!(counted.lost, 0);
         drop(recorder);
         let halt = writer.halt.clone();
         let written = writer.finish().await.unwrap();
         let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
         let halted = *halt.borrow();
-        (written, halted, read(HTTP_FILE), read(WS_FILE))
+        Run {
+            written,
+            counted,
+            halt: halted,
+            http: read(HTTP_FILE),
+            ws: read(WS_FILE),
+        }
     }
 
-    #[tokio::test]
-    async fn the_limits_are_the_budget_families_own_amounts() {
-        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(T0));
-        for (family, limit, _) in FAMILIES {
-            let budget = Budget::new(Arc::clone(&clock), [family]).unwrap();
-            assert_eq!(
-                budget.acquire(&family, limit + 1).await,
-                Err(BudgetError::OverCapacity {
-                    family: family.name(),
-                    cost: limit + 1
-                }),
-                "{}",
-                family.name()
-            );
-            assert_eq!(
-                budget.acquire(&family, limit).await,
-                Ok(()),
-                "{}",
-                family.name()
-            );
-        }
+    fn entries<T: serde::de::DeserializeOwned>(text: &str) -> Vec<T> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     #[tokio::test]
     async fn entries_keep_paths_and_calls_but_no_host_key_or_request_id() {
-        let rpc_call = TappedHttp {
-            rpc: true,
-            method: "POST".to_owned(),
-            request_body: Some(
-                br#"{"jsonrpc":"2.0","id":7,"method":"eth_getLogs","params":[{"fromBlock":"0x1"}]}"#
-                    .to_vec(),
-            ),
-            ..get("http://127.0.0.1:18004/v2/SECRET-KEY", T0, r#"{"jsonrpc":"2.0","id":7,"result":[]}"#)
-        };
-        let reports = vec![
-            Report::Http(get(
+        let told = vec![
+            Told::Http(get(
                 "http://127.0.0.1:18001/v2/trades?user=0xabc&limit=100",
-                T0.saturating_add(std::time::Duration::from_millis(1_500)),
+                T0.saturating_add(Duration::from_millis(1_500)),
                 r#"[{"name":"Alice","size":1.50,"bio":""}]"#,
             )),
-            Report::Http(rpc_call),
-            Report::Http(get("http://127.0.0.1:18009/elsewhere", T0, "{}")),
-            Report::Http(TappedHttp {
-                outcome: TappedOutcome::Reset,
+            Told::Http(rpc_call(r#"{"jsonrpc":"2.0","id":7,"result":[]}"#)),
+            Told::Http(get("http://127.0.0.1:18009/elsewhere", T0, "{}")),
+            Told::Http(Sent {
+                status: None,
                 ..get("http://127.0.0.1:18002/markets", T0, "")
             }),
-            Report::Frame(frame(1, TappedPayload::Text("PONG".to_owned()))),
-            Report::Frame(frame(1, TappedPayload::Close(Some(1013)))),
-            Report::Frame(frame(
+            frame(1, "PONG"),
+            close(1, Some(1013)),
+            frame(
                 2,
-                TappedPayload::Text(
-                    r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{}}"#.to_owned(),
-                ),
-            )),
-            Report::Frame(frame(3, TappedPayload::Close(None))),
-            Report::Frame(frame(4, TappedPayload::Text("[]".to_owned()))),
+                r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{}}"#,
+            ),
+            close(3, None),
+            frame(4, "[]"),
         ];
-        let (written, halt, http, ws) = write_all(u64::MAX, reports).await;
-        assert_eq!(halt, None);
-        assert_eq!(written.unclassified, 3);
-        let http: Vec<HttpEntry> = http
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let run = write_all(u64::MAX, told).await;
+        assert_eq!(run.halt, None);
+        assert_eq!(run.written.unclassified, 3);
+        let http: Vec<HttpEntry> = entries(&run.http);
         assert_eq!(http.len(), 3);
         assert_eq!(http[0].seq, 0);
         assert_eq!(http[0].t, 1_500);
@@ -722,10 +975,7 @@ mod tests {
         assert_eq!(http[1].rpc[0].method, "eth_getLogs");
         assert_eq!(http[2].source, HttpSource::Gamma);
         assert_eq!(http[2].outcome, HttpOutcome::Reset);
-        let ws: Vec<WsEntry> = ws
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let ws: Vec<WsEntry> = entries(&run.ws);
         let shown: Vec<_> = ws
             .iter()
             .map(|entry| (entry.seq, entry.source, entry.kind, entry.code))
@@ -744,36 +994,167 @@ mod tests {
         }
     }
 
-    fn trades(count: u64, from_ms: u64) -> Vec<Report> {
+    #[tokio::test]
+    async fn rpc_bodies_and_frames_are_scrubbed_of_every_rpc_url_part() {
+        let echo = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"error":{{"code":-32000,"message":"no such key: /v2/SECRET-KEY at {RPC_URL}, or SECRET-KEY on 127.0.0.1:18004"}}}}"#
+        );
+        let told = vec![
+            Told::Http(rpc_call(&echo)),
+            frame(
+                2,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"message":"ws://127.0.0.1:18005/ws/SOCKET-KEY?token=QUERY-KEY-1 refused QUERY-KEY-1"}}"#,
+            ),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        let everything = format!("{}{}", run.http, run.ws);
+        for secret in [
+            "SECRET-KEY",
+            "SOCKET-KEY",
+            "QUERY-KEY-1",
+            "127.0.0.1",
+            "18004",
+            "/v2/",
+        ] {
+            assert!(!everything.contains(secret), "{secret}: {everything}");
+        }
+        let http: Vec<HttpEntry> = entries(&run.http);
+        let body: Value = serde_json::from_str(http[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "no such key: redacted at redacted, or redacted on redacted"
+        );
+        let ws: Vec<WsEntry> = entries(&run.ws);
+        let frame: Value = serde_json::from_str(ws[0].data.as_deref().unwrap()).unwrap();
+        assert_eq!(frame["error"]["message"], "redacted refused redacted");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_cleared_is_left_out_and_counted() {
+        let not_utf8 = Sent {
+            body: vec![b'[', 0xff, b']'],
+            ..get("http://127.0.0.1:18001/v2/positions", T0, "")
+        };
+        let rpc_not_utf8 = Sent {
+            body: vec![0xff],
+            ..rpc_call("")
+        };
+        let gamma_not_utf8 = Sent {
+            body: vec![0xff],
+            ..get("http://127.0.0.1:18002/markets", T0, "")
+        };
+        let told = vec![
+            Told::Http(get(
+                "http://127.0.0.1:18001/v2/trades",
+                T0,
+                r#"[{"name":"Alice"#,
+            )),
+            Told::Http(get(
+                "http://127.0.0.1:18001/v2/trades",
+                T0,
+                "Too Many Requests",
+            )),
+            Told::Http(not_utf8),
+            Told::Http(rpc_not_utf8),
+            Told::Http(gamma_not_utf8),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        assert_eq!(run.written.uncleared, 4);
+        let http: Vec<HttpEntry> = entries(&run.http);
+        let omitted: Vec<_> = http
+            .iter()
+            .map(|entry| {
+                (
+                    entry.body_omitted,
+                    entry.body.is_some(),
+                    entry.body_b64.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            omitted,
+            vec![
+                (true, false, false),
+                (true, false, false),
+                (true, false, false),
+                (true, false, false),
+                (false, false, true),
+            ]
+        );
+        assert!(!run.http.contains("Alice"), "{}", run.http);
+        assert!(run.http.contains(r#""body_omitted":true"#));
+    }
+
+    #[tokio::test]
+    async fn text_frames_of_no_source_are_dropped_even_on_a_known_socket() {
+        let told = vec![
+            frame(1, r#"{"event_type":"book"}"#),
+            frame(1, "[]"),
+            frame(1, r#"{"unknown":true}"#),
+            close(1, None),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        assert_eq!(run.written.unclassified, 2);
+        let ws: Vec<WsEntry> = entries(&run.ws);
+        let kinds: Vec<_> = ws.iter().map(|entry| (entry.source, entry.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (WsSource::Clob, WsKind::Text),
+                (WsSource::Clob, WsKind::Close)
+            ]
+        );
+    }
+
+    #[test]
+    fn two_polymarket_sources_on_one_origin_are_refused() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let shared = Targets::new(
+            url("http://127.0.0.1:18001"),
+            url("http://127.0.0.1:18002"),
+            url("http://127.0.0.1:18001/clob"),
+            vec![],
+            &[],
+        );
+        assert_eq!(
+            shared.err(),
+            Some(SharedOrigin("POLYZING_DATA_API_URL", "POLYZING_CLOB_URL"))
+        );
+    }
+
+    fn trades(count: u64, from_ms: u64) -> Vec<Told> {
         (0..count)
             .map(|n| {
-                let at = T0.saturating_add(std::time::Duration::from_millis(from_ms + n));
-                Report::Http(get("http://127.0.0.1:18001/v2/trades", at, "[]"))
+                let at = T0.saturating_add(Duration::from_millis(from_ms + n));
+                Told::Http(get("http://127.0.0.1:18001/v2/trades", at, "[]"))
             })
             .collect()
     }
 
     #[tokio::test]
     async fn a_full_window_is_within_budget_and_one_more_halts() {
-        let mut reports = trades(75, 0);
-        reports.extend(trades(75, 10_000));
-        let (written, halt, _, _) = write_all(u64::MAX, reports).await;
-        assert_eq!(halt, None);
-        let trades_window = written
+        let mut told = trades(75, 0);
+        told.extend(trades(75, 10_000));
+        let run = write_all(u64::MAX, told).await;
+        assert_eq!(run.halt, None);
+        let trades_window = run
+            .counted
             .budgets
             .iter()
             .find(|window| window.family == "data_api_trades")
             .unwrap();
         assert_eq!((trades_window.limit, trades_window.busiest), (75, 75));
 
-        let (written, halt, http, _) = write_all(u64::MAX, trades(76, 9_000)).await;
-        assert_eq!(halt, Some(Halt::Budget), "76 within 9.0 s to 9.075 s");
+        let run = write_all(u64::MAX, trades(76, 9_000)).await;
+        assert_eq!(run.halt, Some(Halt::Budget), "76 within 9.0 s to 9.075 s");
+        assert!(run.counted.breached);
         assert_eq!(
-            http.lines().count(),
+            run.http.lines().count(),
             76,
             "a budget halt still writes what comes"
         );
-        let busiest: Vec<_> = written
+        let busiest: Vec<_> = run
+            .counted
             .budgets
             .iter()
             .map(|w| (w.family.as_str(), w.busiest))
@@ -785,18 +1166,100 @@ mod tests {
 
     #[tokio::test]
     async fn the_size_limit_halts_and_nothing_later_is_written() {
-        let small = || Report::Frame(frame(1, TappedPayload::Text("PONG".to_owned())));
+        let small = || frame(1, "PONG");
         let line =
             r#"{"seq":0,"t":250,"source":"clob","kind":"text","data":"PONG"}"#.len() as u64 + 1;
-        let (written, halt, _, ws) =
-            write_all(2 * line, vec![small(), small(), small(), small()]).await;
-        assert_eq!(halt, Some(Halt::Size));
-        assert_eq!(ws.lines().count(), 2);
-        assert_eq!(written.over_size, 2);
-        assert_eq!(written.streams[1].bytes, 2 * line);
+        let run = write_all(2 * line, vec![small(), small(), small(), small()]).await;
+        assert_eq!(run.halt, Some(Halt::Size));
+        assert_eq!(run.ws.lines().count(), 2);
+        assert_eq!(run.written.over_size, 2);
+        assert_eq!(run.written.streams[1].bytes, 2 * line);
+        let drops = Drops {
+            over_size: run.written.over_size,
+            ..Drops::default()
+        };
+        assert!(drops.truncate(), "entries left out truncate the recording");
 
-        let (_, halt, _, ws) = write_all(2 * line, vec![small(), small()]).await;
-        assert_eq!(halt, None, "exactly the size asked for fits");
-        assert_eq!(ws.lines().count(), 2);
+        let run = write_all(2 * line, vec![small(), small()]).await;
+        assert_eq!(run.halt, None, "exactly the size asked for fits");
+        assert_eq!(run.ws.lines().count(), 2);
+    }
+
+    /// A recorder whose buffer nobody takes from, holding `reports` reports and `bytes` bytes.
+    fn stalled(reports: usize, bytes: u64) -> (Recorder, mpsc::Receiver<Report>) {
+        let (reports_tx, reports_rx) = mpsc::channel(reports);
+        let recorder = Recorder {
+            clock: Arc::new(ManualClock::new(T0)),
+            targets: Arc::new(targets()),
+            reports: reports_tx,
+            queued: Arc::new(AtomicU64::new(0)),
+            max_queued: bytes,
+            lost: AtomicU64::new(0),
+            reader_drops: AtomicU64::new(0),
+            budget: Mutex::new(BudgetReplay::new(T0)),
+            halt: Arc::new(watch::channel(None).0),
+        };
+        (recorder, reports_rx)
+    }
+
+    #[test]
+    fn a_full_buffer_drops_and_counts_reports_and_the_recording_is_truncated() {
+        // Bounded in reports: two fit, the third and fourth are lost.
+        let (recorder, mut held) = stalled(2, u64::MAX);
+        for _ in 0..4 {
+            tell(&recorder, &frame(1, "PONG"));
+        }
+        let counted = recorder.counted();
+        assert_eq!(counted.lost, 2);
+        let drops = Drops {
+            tap: counted.lost,
+            ..Drops::default()
+        };
+        assert!(drops.truncate());
+        assert_eq!(recorder.queued.load(Ordering::Acquire), 8);
+
+        // Bounded in bytes: a 10-byte budget holds one PONG and then the next 4-byte one, but no
+        // third; the room is checked before anything is copied.
+        let (recorder, _held) = stalled(100, 10);
+        for _ in 0..3 {
+            tell(&recorder, &frame(1, "PONG"));
+        }
+        assert_eq!(recorder.counted().lost, 1);
+        assert_eq!(recorder.queued.load(Ordering::Acquire), 8);
+        let big = Sent {
+            body: vec![b'x'; 64],
+            ..get("http://127.0.0.1:18002/markets", T0, "")
+        };
+        tell(&recorder, &Told::Http(big));
+        assert_eq!(recorder.counted().lost, 2);
+
+        // What the writer takes off frees room again.
+        let taken = held.try_recv().unwrap();
+        assert_eq!(taken.size, 4);
+        assert!(!Drops::default().truncate());
+    }
+
+    #[test]
+    fn reader_drops_are_counted_and_truncate_the_recording() {
+        let (recorder, _held) = stalled(1, u64::MAX);
+        recorder.reader_dropped(2);
+        recorder.reader_dropped(3);
+        let reader = recorder.counted().reader_drops;
+        assert_eq!(reader, 5);
+        assert!(
+            Drops {
+                reader,
+                ..Drops::default()
+            }
+            .truncate()
+        );
+        assert!(
+            !Drops {
+                unclassified: 9,
+                ..Drops::default()
+            }
+            .truncate(),
+            "frames of no source are not the recording's traffic"
+        );
     }
 }

@@ -1,11 +1,15 @@
 //! U45g: `polyzing record` against fakes, with `ManualClock` and never the network.
 //!
-//! A book token recorded while the fake CLOB pushes a fall of its best bid is replayed into
-//! fresh fakes, twice, through `record_with` again: each replay commits the alerts the recording
-//! exported. Every input's rule runs, and nothing written names a host, an RPC key (the fake RPC's
-//! URLs carry one), a request header or Discord. A burst of Data API requests over its 25% budget
-//! stops the recording with `budget`, `--max-bytes` stops it with `size`, the stop signal and
-//! the duration stop it cleanly, and each writes its manifest last.
+//! A book token recorded while the fake CLOB pushes a fall of its best bid, and new markets
+//! recorded as Gamma lists them, are each replayed into fresh fakes, twice, through `record_with`
+//! again: each replay commits the alerts the recording exported, the listings only because the
+//! recorded Gamma answers say so. Every input's rule runs, and nothing written names a host, an
+//! RPC key (the fake RPC's URLs carry one), a request header or Discord; Discord settings that
+//! make the app itself call Discord, or refuse its configuration, neither reach nor stop a
+//! recording. A burst of Data API requests over its 25% budget stops the recording with
+//! `budget`, `--max-bytes` stops it with `size`, the stop signal and the duration stop it
+//! cleanly, and each writes its manifest last; an abort deletes the scratch directory and writes
+//! none.
 //!
 //! The tap is process-wide, so these tests take turns; it records only the app on the
 //! recording's own clock, so the other tests of this binary running beside them never reach it.
@@ -14,20 +18,23 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use polyzing::cli::UsageError;
 use polyzing::cmd::record::{
-    DEFAULT_DURATION, DEFAULT_MAX_BYTES, RecordArgs, RecordError, parse, record_with,
+    DEFAULT_DURATION, DEFAULT_MAX_BYTES, RecordArgs, RecordError, parse, record_or_abort,
+    record_with,
 };
-use polyzing_app::config::Env;
-use polyzing_app::config::core::DATA_DIR;
+use polyzing_app::config::core::{BIND, DATA_DIR};
 use polyzing_app::config::discord::PROXY as DISCORD_PROXY;
+use polyzing_app::config::discord_bot::TOKEN_FILE;
 use polyzing_app::config::sources::{
     CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HTTPS, RPC_WSS,
 };
-use polyzing_app::run::Deps;
+use polyzing_app::config::{Config, Env};
+use polyzing_app::run::{Deps, run_with};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::seams::{StopTrigger, stop_signal};
 use polyzing_e2e::scenario::wait_for;
@@ -38,7 +45,7 @@ use polyzing_net::tap::{
 };
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
-use polyzing_testkit::fake_data_api::{FakeDataApi, Reply};
+use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request as Asked};
 use polyzing_testkit::fake_discord::FakeDiscord;
 use polyzing_testkit::fake_gamma::FakeGamma;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
@@ -67,6 +74,27 @@ const WALLET: &str = "0x1111111111111111111111111111111111111111";
 
 /// The key in the fake RPC's URLs.
 const RPC_KEY: &str = "u45g-rpc-key-0123456789";
+
+/// A Gamma `/markets/keyset` page recorded by U2F: its first market is the one Gamma always
+/// lists here.
+const GAMMA_PAGE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../polyzing-testkit/fixtures/gamma/markets_keyset_updated_p1.json"
+));
+
+/// The markets Gamma lists once the recording runs, in the order it lists them, each with its
+/// condition id and creation time. The first listed sorts last, so only a sorted export puts
+/// the alerts in condition order.
+const NEW_MARKETS: [(&str, &str); 2] = [
+    (
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "2026-12-02T03:19:00Z",
+    ),
+    (
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "2026-12-02T03:19:30Z",
+    ),
+];
 
 fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
@@ -422,32 +450,90 @@ fn the_binary_takes_record_and_refuses_it_without_an_out_directory() {
 
 // ---- recording against fakes ----
 
-/// Serves the recorded HTTP answers of `source` from `fake`'s handlers by path, in order, the
-/// last one again once they run out.
-fn answers(
-    recording: &Recording,
-    source: &HttpSource,
-) -> BTreeMap<String, Arc<Mutex<VecDeque<Reply>>>> {
-    let mut by_path: BTreeMap<String, Arc<Mutex<VecDeque<Reply>>>> = BTreeMap::new();
+/// Recorded answers in order.
+type Queue = Arc<Mutex<VecDeque<Reply>>>;
+
+/// A request's identity in a replay: its path and query but the cache buster, which carries the
+/// clock's time.
+fn request_key(path: &str, query: &[(String, String)]) -> String {
+    let kept: Vec<String> = query
+        .iter()
+        .filter(|(name, _)| name != "_cb")
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    format!("{path}?{}", kept.join("&"))
+}
+
+/// The recorded answers of `source`, by request, as [`request_key`] names it.
+fn answers_by_request(recording: &Recording, source: &HttpSource) -> BTreeMap<String, Queue> {
+    let mut by_request: BTreeMap<String, Queue> = BTreeMap::new();
     for entry in recording
         .http
         .iter()
         .filter(|entry| entry.source == *source)
     {
-        let (Some(path), Some(status)) = (&entry.path, entry.status) else {
+        let (Some(path), Some(reply)) = (&entry.path, reply_of(entry)) else {
             continue;
         };
-        let mut headers = Vec::new();
-        if let Some(value) = &entry.content_type {
-            headers.push(("content-type".to_owned(), value.clone()));
-        }
-        if let Some(value) = &entry.retry_after {
-            headers.push(("retry-after".to_owned(), value.clone()));
-        }
-        let reply = Reply::Body {
-            status,
-            headers,
-            body: entry.body_bytes().unwrap().unwrap_or_default(),
+        by_request
+            .entry(request_key(path, &entry.query))
+            .or_default()
+            .lock()
+            .unwrap()
+            .push_back(reply);
+    }
+    by_request
+}
+
+/// The answer a recorded exchange got, if it got one.
+fn reply_of(entry: &polyzing_net::tap::HttpEntry) -> Option<Reply> {
+    let status = entry.status?;
+    assert!(!entry.body_omitted, "a replayed body was left out");
+    let mut headers = Vec::new();
+    if let Some(value) = &entry.content_type {
+        headers.push(("content-type".to_owned(), value.clone()));
+    }
+    if let Some(value) = &entry.retry_after {
+        headers.push(("retry-after".to_owned(), value.clone()));
+    }
+    Some(Reply::Body {
+        status,
+        headers,
+        body: entry.body_bytes().unwrap().unwrap_or_default(),
+    })
+}
+
+/// Answers each request of `path` as the recording answered the same request, in order, or else
+/// as it answered the path.
+fn replay_handler(
+    by_request: &BTreeMap<String, Queue>,
+    path: &str,
+    by_path: Queue,
+) -> impl Fn(&Asked) -> Reply + Send + Sync + 'static {
+    let by_request: BTreeMap<String, Queue> = by_request
+        .iter()
+        .filter(|(key, _)| key.split('?').next() == Some(path))
+        .map(|(key, queue)| (key.clone(), Arc::clone(queue)))
+        .collect();
+    move |request: &Asked| {
+        let key = request_key(&request.path, &request.query);
+        by_request
+            .get(&key)
+            .map_or_else(|| next(&by_path), |queue| next(queue))
+    }
+}
+
+/// The recorded answers of `source` by path, in order: a fake answers with the next, and the
+/// last one again once they run out.
+fn answers(recording: &Recording, source: &HttpSource) -> BTreeMap<String, Queue> {
+    let mut by_path: BTreeMap<String, Queue> = BTreeMap::new();
+    for entry in recording
+        .http
+        .iter()
+        .filter(|entry| entry.source == *source)
+    {
+        let (Some(path), Some(reply)) = (&entry.path, reply_of(entry)) else {
+            continue;
         };
         by_path
             .entry(path.clone())
@@ -471,11 +557,13 @@ fn next(queue: &Mutex<VecDeque<Reply>>) -> Reply {
 /// Fresh fakes answering as the recording's did.
 async fn replay_fakes(recording: &Recording, clock: &Arc<dyn Clock>) -> Fakes {
     let fakes = Fakes::spawn(clock).await;
+    let data = answers_by_request(recording, &HttpSource::DataApi);
     for (path, queue) in answers(recording, &HttpSource::DataApi) {
-        fakes.data.on(&path, move |_| next(&queue));
+        fakes.data.on(&path, replay_handler(&data, &path, queue));
     }
+    let gamma = answers_by_request(recording, &HttpSource::Gamma);
     for (path, queue) in answers(recording, &HttpSource::Gamma) {
-        fakes.gamma.on(&path, move |_| next(&queue));
+        fakes.gamma.on(&path, replay_handler(&gamma, &path, queue));
     }
     if let Some(queue) = answers(recording, &HttpSource::ClobRest).remove("/books") {
         fakes.clob.on_books(move |_| next(&queue));
@@ -543,6 +631,7 @@ async fn a_recording_replays_into_fresh_fakes_with_the_same_alerts_twice() {
         ("Recorded book", "book.price_move", "alert.fired")
     );
     assert!(!alert.fact.contains("rul_"), "no rule id: {}", alert.fact);
+    assert_eq!(alert.token.as_deref(), Some(BOOK_TOKEN));
     let book_frames = recorded
         .ws
         .iter()
@@ -727,4 +816,347 @@ async fn the_stop_signal_shuts_the_recording_down_cleanly() {
     })
     .await
     .unwrap();
+}
+
+// ---- a recording that hangs on recorded HTTP answers ----
+
+/// The recorded page's first market, the one Gamma always lists here.
+fn recorded_market() -> Value {
+    let page: Value = serde_json::from_slice(GAMMA_PAGE).unwrap();
+    page["markets"][0].clone()
+}
+
+/// New market `n` of [`NEW_MARKETS`], from 1: the recorded market made another.
+fn new_market(n: usize) -> Value {
+    let (condition, created) = NEW_MARKETS[n - 1];
+    let mut market = recorded_market();
+    market["id"] = json!(format!("990000{n}"));
+    market["conditionId"] = json!(condition);
+    market["questionID"] = json!(condition);
+    market["slug"] = json!(format!("u45g-new-market-{n}"));
+    market["question"] = json!(format!("U45g new market {n}?"));
+    market["createdAt"] = json!(created);
+    market["updatedAt"] = json!(created);
+    market["endDate"] = json!("2026-12-31T00:00:00Z");
+    market["clobTokenIds"] = json!(format!(r#"["{n}0001", "{n}0002"]"#));
+    market
+}
+
+/// A `/markets/keyset` answer when Gamma lists the first `shown` of [`NEW_MARKETS`]: the open
+/// orderings show them newest first above the recorded market, the sync only the recorded
+/// market, and `closedTime` nothing.
+fn keyset(request: &Asked, shown: usize) -> Reply {
+    let order = request
+        .query
+        .iter()
+        .find(|(name, _)| name == "order")
+        .map(|(_, value)| value.as_str());
+    let markets: Vec<Value> = match order {
+        Some("closedTime") => Vec::new(),
+        None => vec![recorded_market()],
+        Some(_) => (1..=shown)
+            .rev()
+            .map(new_market)
+            .chain([recorded_market()])
+            .collect(),
+    };
+    Reply::Body {
+        status: 200,
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        body: serde_json::to_vec(&json!({"markets": markets, "next_cursor": null})).unwrap(),
+    }
+}
+
+/// Waits, moving `manual` on a second at each look, until every ordering has read Gamma once:
+/// those first reads are baselines, which list nothing.
+async fn until_every_ordering_read(fakes: &Fakes, manual: &ManualClock, running: &Running) {
+    wait_for(PATIENCE, "every ordering's first read", async || {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(100)).await;
+        assert!(!running.task.is_finished(), "the recording ended first");
+        let orders: Vec<String> = fakes
+            .gamma
+            .requests()
+            .iter()
+            .flat_map(|request| request.query.clone())
+            .filter(|(name, _)| name == "order")
+            .map(|(_, value)| value)
+            .collect();
+        Ok(
+            if ["updatedAt", "createdAt", "closedTime"]
+                .iter()
+                .all(|order| orders.iter().any(|seen| seen == order))
+            {
+                Ok(())
+            } else {
+                Err(format!("read so far: {orders:?}"))
+            },
+        )
+    })
+    .await
+    .unwrap();
+}
+
+fn lifecycle_args(out: &Path) -> RecordArgs {
+    parse(&args(&["--out", out.to_str().unwrap(), "--lifecycle"])).unwrap()
+}
+
+/// Replays `recording`'s HTTP answers through `record_with` into `out`, past the recording's
+/// own length so every recorded answer is served. Returns the replay's own recording.
+async fn replay_listing(recording: &Recording, out: &Path) -> Recording {
+    let manual = ManualClock::new(UtcMillis::from_millis(recording.manifest.started_at));
+    let clock: Arc<dyn Clock> = Arc::new(manual.clone());
+    let fakes = replay_fakes(recording, &clock).await;
+    let dir = TempDir::new().unwrap();
+    let env = fakes.env(&dir.path().join("data"), &[]);
+    let running = Running::start(env, lifecycle_args(out), Arc::clone(&clock));
+    until_every_ordering_read(&fakes, &manual, &running).await;
+    let seconds = recording.manifest.duration_ms / 1_000 + 30;
+    pass(&manual, u32::try_from(seconds).unwrap()).await;
+    running.stopped().await;
+    load(out).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gamma_listings_replay_into_fresh_fakes_with_the_same_sorted_alerts_twice() {
+    let _turn = TAP.lock().await;
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(&clock).await;
+    let shown = Arc::new(AtomicUsize::new(0));
+    let showing = Arc::clone(&shown);
+    fakes.gamma.on("/markets/keyset", move |request| {
+        keyset(request, showing.load(Ordering::SeqCst))
+    });
+    let env = fakes.env(&dir.path().join("data"), &[]);
+    let out = dir.path().join("recorded");
+    let running = Running::start(env, lifecycle_args(&out), Arc::clone(&clock));
+    until_every_ordering_read(&fakes, &manual, &running).await;
+    shown.store(1, Ordering::SeqCst);
+    pass(&manual, 25).await;
+    shown.store(2, Ordering::SeqCst);
+    pass(&manual, 25).await;
+    let manifest = running.stopped().await;
+    assert_eq!(manifest.stop, StopReason::Signal);
+    assert!(!manifest.truncated, "{manifest:?}");
+
+    let recorded = load(&out).unwrap();
+    let listed: Vec<_> = recorded
+        .alerts
+        .iter()
+        .map(|alert| {
+            (
+                alert.rule.as_str(),
+                alert.fact.as_str(),
+                alert.market.as_deref(),
+                alert.tx.as_deref(),
+                alert.wallet.as_deref(),
+            )
+        })
+        .collect();
+    let [(first, _), (second, _)] = NEW_MARKETS;
+    let fact = |condition: &str| format!("mkt:{condition}:listed:0");
+    assert_eq!(
+        listed,
+        vec![
+            (
+                "Recorded new markets",
+                fact(second).as_str(),
+                Some(second),
+                None,
+                None
+            ),
+            (
+                "Recorded new markets",
+                fact(first).as_str(),
+                Some(first),
+                None,
+                None
+            ),
+        ],
+        "listed first, sorted last"
+    );
+    assert!(
+        recorded
+            .alerts
+            .iter()
+            .all(|alert| alert.kind == "market.created" && alert.transition == "alert.fired")
+    );
+    let gamma_reads = recorded
+        .http
+        .iter()
+        .filter(|entry| entry.source == HttpSource::Gamma)
+        .count();
+    assert!(gamma_reads >= 4, "{gamma_reads} Gamma reads recorded");
+
+    for round in ["first", "second"] {
+        let replayed = replay_listing(&recorded, &dir.path().join(round)).await;
+        assert_eq!(replayed.alerts, recorded.alerts, "{round} replay");
+    }
+}
+
+// ---- Discord, aborts and the configuration ----
+
+/// A bot token's shape, for a fake Discord: never a real one.
+const FAKE_BOT_TOKEN: &str = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcDE.u45g-fake-bot-token-0123456789";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discord_settings_neither_reach_discord_nor_stop_a_recording() {
+    let _turn = TAP.lock().await;
+    let dir = TempDir::new().unwrap();
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(&clock).await;
+    let discord = FakeDiscord::spawn().await.unwrap();
+    let token = dir.path().join("discord-token");
+    std::fs::write(&token, FAKE_BOT_TOKEN).unwrap();
+    let discord_env = [
+        (DISCORD_PROXY, discord.origin()),
+        (TOKEN_FILE, token.to_str().unwrap().to_owned()),
+    ];
+
+    // The app itself, with these settings, calls Discord at once.
+    let mut control = discord_env.to_vec();
+    control.push((BIND, "127.0.0.1:0".to_owned()));
+    let control = fakes.env(&dir.path().join("control"), &control);
+    let (stop, shutdown) = stop_signal();
+    let deps = Deps {
+        clock: Arc::clone(&clock),
+        shutdown,
+    };
+    let app = run_with(Config::from_env(&control).unwrap(), deps)
+        .await
+        .unwrap();
+    wait_for(PATIENCE, "the app to call Discord", async || {
+        Ok(if discord.received().is_empty() {
+            Err("nothing yet".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    stop.stop();
+    app.wait().await.unwrap();
+    let called = discord.received().len();
+
+    // A recording with the same settings never does.
+    let out = dir.path().join("recorded");
+    let env = fakes.env(&dir.path().join("data"), &discord_env);
+    let mut running = Running::start(env, book_args(&out), Arc::clone(&clock));
+    fakes.until_watched(&mut running).await;
+    real_pause(Duration::from_secs(2)).await;
+    let manifest = running.stopped().await;
+    assert_eq!(manifest.stop, StopReason::Signal);
+    assert_eq!(
+        discord.received().len(),
+        called,
+        "the recording called Discord"
+    );
+
+    // Settings the app itself refuses do not stop a recording, and the token file is never
+    // opened: a missing one is not noticed.
+    let fresh = Fakes::spawn(&clock).await;
+    let broken = [
+        (DISCORD_PROXY, "not a url".to_owned()),
+        (
+            TOKEN_FILE,
+            dir.path().join("missing").to_str().unwrap().to_owned(),
+        ),
+    ];
+    let env = fresh.env(&dir.path().join("broken-data"), &broken);
+    assert!(Config::from_env(&env).is_err(), "the app refuses them");
+    let out = dir.path().join("broken");
+    let mut running = Running::start(env, book_args(&out), Arc::clone(&clock));
+    fresh.until_watched(&mut running).await;
+    let manifest = running.stopped().await;
+    assert_eq!(manifest.stop, StopReason::Signal);
+    written(&out);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_stops_at_once_deletes_the_scratch_directory_and_writes_no_manifest() {
+    let _turn = TAP.lock().await;
+    let dir = TempDir::new().unwrap();
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(&clock).await;
+    let env = fakes.env(&dir.path().join("data"), &[]);
+    let out = dir.path().join("recorded");
+    let (abort, aborted) = tokio::sync::oneshot::channel::<()>();
+    let (stop, shutdown) = stop_signal();
+    let args = book_args(&out);
+    let deps = Deps {
+        clock: Arc::clone(&clock),
+        shutdown,
+    };
+    let task = tokio::spawn(async move {
+        record_or_abort(&env, args, deps, async {
+            drop(aborted.await);
+        })
+        .await
+    });
+    let mut running = Running { stop, task };
+    fakes.until_watched(&mut running).await;
+    assert!(
+        out.join(".scratch").is_dir(),
+        "the recording runs on its scratch directory"
+    );
+    abort.send(()).unwrap();
+    let ended = tokio::time::timeout(PATIENCE, running.task)
+        .await
+        .expect("the abort to end the recording")
+        .unwrap();
+    assert!(matches!(ended, Err(RecordError::Aborted)), "{ended:?}");
+    assert!(
+        !out.join(".scratch").exists(),
+        "the scratch directory is deleted"
+    );
+    assert!(!out.join(MANIFEST_FILE).exists());
+    assert!(matches!(
+        load(&out),
+        Err(polyzing_net::tap::LoadError::Incomplete(_))
+    ));
+    drop(running.stop);
+}
+
+#[tokio::test]
+async fn two_polymarket_sources_on_one_origin_are_refused_before_anything_is_written() {
+    let dir = TempDir::new().unwrap();
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(&clock).await;
+    let env = fakes.env(
+        &dir.path().join("data"),
+        &[(GAMMA_URL, fakes.data.origin())],
+    );
+    let out = dir.path().join("recorded");
+    let (_stop, shutdown) = stop_signal();
+    let refused = record_with(&env, book_args(&out), Deps { clock, shutdown }).await;
+    assert!(
+        matches!(
+            refused,
+            Err(RecordError::SharedOrigin {
+                first: "POLYZING_DATA_API_URL",
+                second: "POLYZING_GAMMA_URL"
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn the_binary_refuses_two_sources_on_one_origin_as_a_usage_error() {
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("recorded");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_polyzing"))
+        .env_clear()
+        .env(DATA_DIR, dir.path().join("data"))
+        .env(DATA_API_URL, "http://127.0.0.1:9")
+        .env(CLOB_URL, "http://127.0.0.1:9")
+        .args(["record", "--out", out.to_str().unwrap(), "--lifecycle"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("share one origin"), "{stderr}");
+    assert!(!out.exists());
 }

@@ -4,9 +4,14 @@
 //!
 //! It is a text substitution on the body as received, so every other byte, number formatting
 //! included, is kept: the body is scanned for JSON strings, and a string value replaced only when
-//! the key before it is one of those names. A body that is not JSON is left as it is.
+//! the key before it, its escapes decoded, is one of those names. [`redact`] leaves a body that
+//! is not JSON as it is; [`clear`], which the recorder uses, fails closed: it refuses a body that
+//! is not well-formed JSON, and checks the redacted body parses with no profile field left
+//! unredacted, so a mistake of the scanner cannot reach a recording.
 
 use std::borrow::Cow;
+
+use serde_json::Value;
 
 /// What a profile name, pseudonym or bio becomes.
 const REDACTED: &str = "redacted";
@@ -22,6 +27,41 @@ const KEYS: [(&str, &str); 5] = [
     ("profile_image", REDACTED_IMAGE),
     ("profile_image_optimized", REDACTED_IMAGE),
 ];
+
+/// A body [`clear`] cannot vouch for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Uncleared;
+
+/// `body` with its profile fields redacted, once it is known to hold no other profile text:
+/// the redacted body must be well-formed JSON in which every profile field is empty, redacted or
+/// not a string.
+pub(super) fn clear(body: &str) -> Result<Cow<'_, str>, Uncleared> {
+    let redacted = redact(body);
+    let value: Value = serde_json::from_str(&redacted).map_err(|_| Uncleared)?;
+    if leaks(&value) {
+        return Err(Uncleared);
+    }
+    Ok(redacted)
+}
+
+/// Whether `value` holds a profile field with text that is neither empty nor redacted.
+fn leaks(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(leaks),
+        Value::Object(fields) => fields.iter().any(|(key, field)| {
+            let kept = KEYS
+                .iter()
+                .find(|(name, _)| name == key)
+                .is_some_and(|(_, replacement)| {
+                    field
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty() && text != *replacement)
+                });
+            kept || leaks(field)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
 
 /// `body` with its profile fields redacted.
 pub(super) fn redact(body: &str) -> Cow<'_, str> {
@@ -39,7 +79,8 @@ pub(super) fn redact(body: &str) -> Cow<'_, str> {
         };
         at = close + 1;
         let Some(replacement) = body
-            .get(open + 1..close)
+            .get(open..=close)
+            .and_then(decoded)
             .and_then(|key| KEYS.iter().find(|(name, _)| *name == key))
             .map(|(_, replacement)| *replacement)
         else {
@@ -73,6 +114,17 @@ pub(super) fn redact(body: &str) -> Cow<'_, str> {
             Cow::Owned(text)
         }
     }
+}
+
+/// The text of the JSON string literal `literal`, quotes included, its escapes decoded: a key
+/// may spell a letter as `\u006d`.
+fn decoded(literal: &str) -> Option<Cow<'_, str>> {
+    if !literal.contains('\\') {
+        return literal
+            .get(1..literal.len().saturating_sub(1))
+            .map(Cow::Borrowed);
+    }
+    serde_json::from_str::<String>(literal).ok().map(Cow::Owned)
 }
 
 /// The index of the quote closing the string that opens at `open`, skipping escapes.
@@ -128,5 +180,45 @@ mod tests {
     fn a_name_value_cut_off_at_the_end_is_left_as_it_is() {
         let body = r#"{"name":"unterminated"#;
         assert_eq!(redact(body), body);
+    }
+
+    #[test]
+    fn keys_are_matched_with_their_escapes_decoded() {
+        let body = r#"[{"na\u006de":"Alice","\u0062io":"x","p\u0073eudonym" :"y","size":1.50}]"#;
+        let expected = r#"[{"na\u006de":"redacted","\u0062io":"redacted","p\u0073eudonym" :"redacted","size":1.50}]"#;
+        assert_eq!(redact(body), expected);
+        assert_eq!(clear(body).as_deref(), Ok(expected));
+    }
+
+    #[test]
+    fn clear_keeps_number_text_and_refuses_what_it_cannot_vouch_for() {
+        let body = r#"{"name":"Alice","price":0.1000000,"size":1.50,"big":123456789012345678901234567890,"nested":{"bio":"hi"}}"#;
+        let expected = r#"{"name":"redacted","price":0.1000000,"size":1.50,"big":123456789012345678901234567890,"nested":{"bio":"redacted"}}"#;
+        assert_eq!(clear(body).as_deref(), Ok(expected));
+        assert!(matches!(clear("[]"), Ok(Cow::Borrowed("[]"))));
+        for refused in [
+            r#"{"name":"unterminated"#,
+            r#"{"name":"Alice""#,
+            "not json",
+            "",
+            r#"{"name":"Alice"} trailing"#,
+            r#"[{"name":"Alice",}]"#,
+        ] {
+            assert_eq!(clear(refused), Err(Uncleared), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_check_finds_profile_text_anywhere_in_the_parsed_body() {
+        assert!(leaks(
+            &serde_json::json!({"a": [{"profile_image": "https://x/y.png"}]})
+        ));
+        assert!(leaks(&serde_json::json!([[{"pseudonym": "Ali"}]])));
+        assert!(!leaks(
+            &serde_json::json!({"name": 5, "bio": "", "pseudonym": null})
+        ));
+        assert!(!leaks(
+            &serde_json::json!({"name": REDACTED, "profile_image": REDACTED_IMAGE})
+        ));
     }
 }
