@@ -508,6 +508,7 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use polyzing_sources::chain::failover::FeedError;
     use tokio::sync::mpsc;
@@ -519,6 +520,17 @@ mod tests {
             parts: needs.iter().copied().collect(),
             ..SourceInterest::default()
         })
+    }
+
+    /// The longest a unit test waits for what it awaits, in real time, so a regression fails
+    /// rather than hangs.
+    const HANG: Duration = Duration::from_secs(10);
+
+    /// `future`'s output, or a failure naming `what` after [`HANG`].
+    async fn within<F: Future>(what: &str, future: F) -> F::Output {
+        let outcome = tokio::time::timeout(HANG, future).await;
+        assert!(outcome.is_ok(), "{what}: nothing within {HANG:?}");
+        outcome.unwrap()
     }
 
     fn takers(interest: &SourceInterest) -> bool {
@@ -558,7 +570,7 @@ mod tests {
             settle(&done).await;
             assert!(!task.is_finished());
             stop.stop();
-            task.await.unwrap().unwrap();
+            within("the task's end", task).await.unwrap().unwrap();
         }
     }
 
@@ -579,7 +591,7 @@ mod tests {
         settle(&done).await;
         assert!(!task.is_finished());
         stop.stop();
-        task.await.unwrap().unwrap();
+        within("the task's end", task).await.unwrap().unwrap();
     }
 
     /// A part that says on `events` when it starts and stops.
@@ -603,18 +615,30 @@ mod tests {
         let (stop, signal) = stop_signal();
         let task = on_demand(receiver, takers, part(events), signal);
         demand.send_replace(interest(&[Need::TakerTrades]));
-        assert_eq!(seen.recv().await, Some("started"));
+        assert_eq!(
+            within("the part's next event", seen.recv()).await,
+            Some("started")
+        );
         demand.send_replace(interest(&[]));
-        assert_eq!(seen.recv().await, Some("stopped"));
+        assert_eq!(
+            within("the part's next event", seen.recv()).await,
+            Some("stopped")
+        );
         demand.send_replace(interest(&[Need::TakerTrades]));
-        assert_eq!(seen.recv().await, Some("started"));
+        assert_eq!(
+            within("the part's next event", seen.recv()).await,
+            Some("started")
+        );
         // More of what it wants keeps the same run.
         demand.send_replace(interest(&[Need::TakerTrades, Need::Catalogue]));
         stop.stop();
-        task.await.unwrap().unwrap();
-        assert_eq!(seen.recv().await, Some("stopped"));
+        within("the task's end", task).await.unwrap().unwrap();
+        assert_eq!(
+            within("the part's next event", seen.recv()).await,
+            Some("stopped")
+        );
         // The task dropped the part, and no run is left to report.
-        assert_eq!(seen.recv().await, None);
+        assert_eq!(within("the part's next event", seen.recv()).await, None);
     }
 
     #[tokio::test]
@@ -626,8 +650,8 @@ mod tests {
         demand.send_replace(interest(&[Need::WalletActivity, Need::Catalogue]));
         drop(demand);
         stop.stop();
-        task.await.unwrap().unwrap();
-        assert_eq!(seen.recv().await, None);
+        within("the task's end", task).await.unwrap().unwrap();
+        assert_eq!(within("the part's next event", seen.recv()).await, None);
     }
 
     #[tokio::test]
@@ -640,7 +664,7 @@ mod tests {
         settle(&done).await;
         assert!(!task.is_finished());
         stop.stop();
-        task.await.unwrap().unwrap();
+        within("the task's end", task).await.unwrap().unwrap();
     }
 
     #[test]
