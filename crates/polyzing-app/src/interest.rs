@@ -530,18 +530,24 @@ mod tests {
             Need::Lifecycle,
             Need::Catalogue,
         ]);
+        let all_but_books: BTreeSet<SourcePart> = SourcePart::ALL
+            .into_iter()
+            .filter(|part| *part != SourcePart::ClobBooks)
+            .collect();
+        assert_eq!(running(&demanded(&every, false), &none), all_but_books);
+        // A wallet rule alone runs the chain parts that follow wallets.
+        let wallets = interest(&[Need::WalletActivity]);
         assert_eq!(
-            running(&demanded(&every, false), &none),
+            running(&demanded(&wallets, false), &none),
             set(&[
-                SourcePart::Resolutions,
-                SourcePart::GammaCatalogue,
-                SourcePart::ClobLifecycle,
+                SourcePart::ChainWalletFills,
+                SourcePart::ChainWalletTransfers,
+                SourcePart::ChainHeads,
+                SourcePart::Positions,
+                SourcePart::Reconciler,
+                SourcePart::Failover,
             ])
         );
-        // A wallet rule alone needs nothing this build runs.
-        let wallets = interest(&[Need::WalletActivity]);
-        assert!(!demanded(&wallets, false).is_empty());
-        assert!(running(&demanded(&wallets, false), &none).is_empty());
     }
 
     #[test]

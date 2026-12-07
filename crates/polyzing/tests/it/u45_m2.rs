@@ -225,6 +225,24 @@ impl App {
         self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
     }
 
+    /// Creates a rule on a token's best bid, which needs book shards.
+    async fn book_rule(&self) {
+        let body = json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Bid falling",
+            "trigger": {
+                "kind": "book.price_move",
+                "tokens": {"ids": ["12345"]},
+                "price": "best_bid",
+                "direction": "down",
+                "delta": "0.05",
+                "window": "1m",
+            },
+            "routes": [],
+        });
+        self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+    }
+
     /// Creates a rule on a followed wallet's new positions, which needs only the chain parts.
     async fn wallet_rule(&self) {
         let body = json!({
@@ -697,8 +715,8 @@ async fn a_rule_needing_unwired_parts_fails_readiness_without_blaming_the_config
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     app.ready_is(200).await;
-    // A followed wallet needs the chain, which this build does not run.
-    app.wallet_rule().await;
+    // A token's book needs book shards, which this build does not run.
+    app.book_rule().await;
     app.ready_is(503).await;
     let page = app.health_page().await;
     assert!(!page.contains("off (POLYZING_SOURCES)"), "{page}");
