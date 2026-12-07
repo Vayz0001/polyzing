@@ -39,16 +39,19 @@
 //! run on the standby. It starts on the first turn that finds S1 moved off with no fresh provider
 //! carrying it and ends once a fresh provider carries it again or no taker-trade rule is left.
 //! Every provider going stale hands it to a chain-down episode, and fresh heads without S1 hand a
-//! chain-down episode to S1-only reads: a hand-over keeps the watermark and the rows settled, so
-//! a leg the engine has taken but not committed yet is not sent again. Only the taker feed is
+//! chain-down episode to S1-only reads: a hand-over keeps the rows settled, so a leg the engine
+//! has taken but not committed yet is not sent again. Narrowing to S1 keeps the watermark; widening
+//! to a chain-down episode reads both feeds from the cursor again, since the full feed was not read
+//! for S1 alone. Only the taker feed is
 //! read, since no followed wallet's row is wanted. [`FailoverState`] keeps meaning the chain is down, so these reads
 //! publish no episode there and positions keep their own state; they count in
 //! [`FailoverStats`] like any other. S1's gap backfill brings the chain's legs of the same keys,
 //! which the engine dedups on the leg key. A provider that refuses S1 is not in [`ChainHealth`],
 //! so it is not read for here.
 //!
-//! A stopped poller ends its episode as recovery does: the legs past the reconciler's reach are
-//! counted, with the warning, and nothing more is read.
+//! A stopped poller ends its episode as recovery does, even when the stop cut a turn short: the
+//! legs past the reconciler's reach are counted, with the warning, and nothing more is read. A leg
+//! whose send the stop cut short may be missing from that count.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -137,7 +140,8 @@ pub struct FailoverStats {
     pub checked_at: Option<UtcMillis>,
     /// Episodes started, S1-only ones included (`failover_episodes_total`).
     pub episodes: u64,
-    /// Reads of both feeds (`failover_reads_total`).
+    /// Reads of the trade feeds: both in a chain-down episode, the taker feed alone in an S1-only
+    /// one (`failover_reads_total`).
     pub reads: u64,
     /// Reads that failed, or found the store failing, and are made again
     /// (`failover_failed_reads_total`).
@@ -179,7 +183,6 @@ where
         stats: stats_tx,
         counts: FailoverStats::default(),
         started,
-        running: None,
         failures: 0,
     };
     Failover {
@@ -217,9 +220,9 @@ fn trades_carried(health: &ChainHealth) -> bool {
 }
 
 /// Whether heads arrive while the CU governor keeps S1 off the standby and no fresh provider
-/// carries it: while a taker-trade rule runs, the poller reads S1 from the Data API (A §3.3), and
-/// health says so.
-pub(crate) fn trades_moved_off(health: &ChainHealth) -> bool {
+/// carries it: while a taker-trade rule runs, the poller starts reading S1 from the Data API
+/// (A §3.3).
+fn trades_moved_off(health: &ChainHealth) -> bool {
     fresh(health)
         && health
             .providers
@@ -230,7 +233,7 @@ pub(crate) fn trades_moved_off(health: &ChainHealth) -> bool {
 
 /// What an episode reads for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scope {
+pub(crate) enum Scope {
     /// Every provider is stale: S1 and the followed wallets (A §3.8).
     ChainDown,
     /// Heads arrive, but no fresh provider carries S1: S1 only (A §3.3).
@@ -245,6 +248,27 @@ impl Scope {
             Self::ChainDown => fresh(health),
             Self::Trades => trades_carried(health),
         }
+    }
+}
+
+/// What the poller reads for after a turn that finds `health`, from what it read for before
+/// (`current`): a chain-down episode while `down`, and until a provider is fresh; S1 alone while
+/// `takers` (a taker-trade rule runs) and no fresh provider carries S1, from a turn that found it
+/// moved off. Health (U37) runs the same steps on its own checks, so its failover line says what
+/// the poller does.
+pub(crate) fn next_scope(
+    current: Option<Scope>,
+    health: &ChainHealth,
+    down: bool,
+    takers: bool,
+) -> Option<Scope> {
+    match current {
+        _ if down => Some(Scope::ChainDown),
+        // It ends on fresh heads only, not once the 10 s without one no longer hold.
+        Some(Scope::ChainDown) if !fresh(health) => Some(Scope::ChainDown),
+        Some(Scope::Trades) if takers && !Scope::Trades.over(health) => Some(Scope::Trades),
+        _ if takers && trades_moved_off(health) => Some(Scope::Trades),
+        _ => None,
     }
 }
 
@@ -306,7 +330,6 @@ struct Poller<S> {
     counts: FailoverStats,
     /// When the poller started: the chain counts as quiet from then while no head has arrived.
     started: UtcMillis,
-    running: Option<Running>,
     /// Failed reads in a row, the read in progress included.
     failures: u32,
 }
@@ -316,6 +339,8 @@ where
     S: SeenFacts + ChainStore + 'static,
 {
     async fn run(mut self, mut interval: Interval, stop: StopSignal) {
+        // Kept here, out of the turn: a stop that drops a turn mid-read leaves it whole to end.
+        let mut running: Option<Running> = None;
         loop {
             let stopped = stop.stopped();
             let tick = tokio::select! {
@@ -325,7 +350,7 @@ where
             let stopped = stop.stopped();
             let turn = tokio::select! {
                 () = stopped => break,
-                turn = self.turn() => turn,
+                turn = self.turn(&mut running) => turn,
             };
             self.counts.checked_at = Some(tick);
             self.stats.send_replace(self.counts);
@@ -335,7 +360,7 @@ where
         }
         // Stopped with an episode running: its exposure is reported all the same.
         let now = self.deps.clock.now();
-        self.end(Ending::Stopped, now);
+        self.end(&mut running, Ending::Stopped, now);
         self.stats.send_replace(self.counts);
     }
 
@@ -352,9 +377,9 @@ where
         metrics::counter!(name).increment(1);
     }
 
-    /// One 3 s turn: start or end an episode as the chain's health says, and read while one
-    /// runs. An error only when the engine stopped.
-    async fn turn(&mut self) -> Result<(), EngineStopped> {
+    /// One 3 s turn: start, hand over or end the episode in `slot` as the chain's health says,
+    /// and read while one runs. An error only when the engine stopped.
+    async fn turn(&mut self, slot: &mut Option<Running>) -> Result<(), EngineStopped> {
         let now = self.deps.clock.now();
         let takers = self
             .deps
@@ -362,20 +387,11 @@ where
             .borrow()
             .parts
             .contains(&SourcePart::TakerTrades);
-        let current = self.running.as_ref().map(|running| running.scope);
+        let current = slot.as_ref().map(|running| running.scope);
         let (wanted, published) = {
             let health = self.deps.health.borrow();
-            let wanted = match current {
-                _ if chain_down(&health, self.started, now) => Some(Scope::ChainDown),
-                // It ends on fresh heads only, not once the 10 s without one no longer hold.
-                Some(Scope::ChainDown) if !fresh(&health) => Some(Scope::ChainDown),
-                Some(Scope::Trades) if takers && !Scope::Trades.over(&health) => {
-                    Some(Scope::Trades)
-                }
-                _ if takers && trades_moved_off(&health) => Some(Scope::Trades),
-                _ => None,
-            };
-            (wanted, health.cursor)
+            let down = chain_down(&health, self.started, now);
+            (next_scope(current, &health, down, takers), health.cursor)
         };
         match (current, wanted) {
             (_, None) => {
@@ -384,24 +400,29 @@ where
                 } else {
                     Ending::Recovered
                 };
-                self.end(ending, now);
+                self.end(slot, ending, now);
                 return Ok(());
             }
-            (None, Some(scope)) => self.begin(scope, published, now).await,
-            (Some(running), Some(scope)) if running != scope => {
-                self.hand_over(scope, published, now).await;
+            (None, Some(scope)) => *slot = Some(self.begin(scope, published, now).await),
+            (Some(current), Some(scope)) if current != scope => {
+                if let Some(running) = slot.as_mut() {
+                    self.hand_over(running, scope, published, now).await;
+                }
             }
             (Some(_), Some(_)) => {}
         }
-        let Some(mut running) = self.running.take() else {
+        let Some(running) = slot.as_mut() else {
             return Ok(());
         };
-        let outcome = self.poll(&mut running, published, now).await;
-        self.running = Some(running);
-        outcome
+        self.poll(running, published, now).await
     }
 
-    async fn begin(&mut self, scope: Scope, published: Option<ChainBlock>, now: UtcMillis) {
+    async fn begin(
+        &mut self,
+        scope: Scope,
+        published: Option<ChainBlock>,
+        now: UtcMillis,
+    ) -> Running {
         let cursor = self.cursor(published).await;
         let episode = Episode {
             started_at: now,
@@ -420,7 +441,7 @@ where
             ),
         }
         self.count(Count::Episode);
-        self.running = Some(Running {
+        Running {
             scope,
             episode,
             // With no cursor, rows from just before the outage: nothing is sent until one is
@@ -430,18 +451,25 @@ where
             waiting: HashMap::new(),
             sent: Vec::new(),
             unreachable: 0,
-        });
+        }
     }
 
-    /// Hands the running episode to `scope`. Its watermark, the rows it settled and the legs it
-    /// sent go on, so no row is sent twice across the change, and the legs count toward
-    /// [`FailoverStats::unreconciled_legs`] when it finally ends. A newer cursor moves the
-    /// reconciler's share up to it, as a new episode would start from it.
-    async fn hand_over(&mut self, scope: Scope, published: Option<ChainBlock>, now: UtcMillis) {
+    /// Hands `running` to `scope`. The rows it settled and the legs it sent go on, so no row is
+    /// sent twice across the change, and the legs count toward
+    /// [`FailoverStats::unreconciled_legs`] when it finally ends. A newer cursor is adopted, as a
+    /// new episode would start from it. Narrowing to S1 keeps the watermark, raised to that cursor:
+    /// the taker feed was read up to it. Widening to a chain-down episode reads both feeds from the
+    /// cursor again, since the full feed was not read for S1 alone: a followed wallet's row the
+    /// taker reads passed is read, its role told against the taker feed over the same window, and
+    /// the taker rows sent since the cursor stay settled (see `poll`).
+    async fn hand_over(
+        &mut self,
+        running: &mut Running,
+        scope: Scope,
+        published: Option<ChainBlock>,
+        now: UtcMillis,
+    ) {
         let cursor = self.cursor(published).await;
-        let Some(running) = self.running.as_mut() else {
-            return;
-        };
         match scope {
             Scope::ChainDown => info!(
                 "every chain provider is stale: failover goes on for S1 and the followed wallets"
@@ -458,7 +486,12 @@ where
             && cursor.number > old.number
         {
             running.episode.cursor = Some(cursor);
-            running.watermark = running.watermark.max(Some(cursor.time));
+        }
+        if let Some(cursor) = running.episode.cursor {
+            running.watermark = match scope {
+                Scope::ChainDown => Some(cursor.time),
+                Scope::Trades => running.watermark.max(Some(cursor.time)),
+            };
         }
         let episode = (scope == Scope::ChainDown).then_some(running.episode);
         self.state.send_replace(FailoverState { episode });
@@ -471,8 +504,8 @@ where
         self.failures = self.failures.saturating_add(1);
     }
 
-    fn end(&mut self, ending: Ending, now: UtcMillis) {
-        let Some(running) = self.running.take() else {
+    fn end(&mut self, slot: &mut Option<Running>, ending: Ending, now: UtcMillis) {
+        let Some(running) = slot.take() else {
             return;
         };
         match (ending, running.scope) {
@@ -604,19 +637,37 @@ where
         if whole {
             self.failures = 0;
         }
-        if !unseen.is_empty() {
-            self.emit(running, &unseen, now).await?;
-        }
+        let sent = if unseen.is_empty() {
+            Sent::All
+        } else {
+            self.emit(running, &unseen, now).await?
+        };
         // After a read cut short the watermark stays: the pages it missed may hold rows newer
-        // than the watermark would become.
-        if whole && let Some(newest) = newest(&both) {
+        // than the watermark would become. So it does when the chain took the rows back before
+        // all went out: a hand-over to S1 alone reads the unsent ones again.
+        if whole
+            && sent == Sent::All
+            && let Some(newest) = newest(&both)
+        {
             running.watermark = running
                 .watermark
                 .max(Some(newest.saturating_sub(WATERMARK_LAG)));
         }
         if let Some(watermark) = running.watermark {
-            running.settled.retain(|_, at| *at > watermark);
             running.waiting.retain(|_, at| *at > watermark);
+        }
+        // Settled rows stay while a read may return them: after the watermark, and for S1 alone
+        // after the cursor too, from which a widening to a chain-down episode reads again. No
+        // walk reads back past MAX_WALK_BACK.
+        let cursor = published
+            .or(running.episode.cursor)
+            .map(|cursor| cursor.time);
+        let floor = match (running.scope, running.watermark, cursor) {
+            (Scope::Trades, Some(watermark), Some(cursor)) => Some(watermark.min(cursor)),
+            (_, watermark, _) => watermark,
+        };
+        if let Some(floor) = floor.map(|floor| floor.max(now.saturating_sub(MAX_WALK_BACK))) {
+            running.settled.retain(|_, at| *at > floor);
         }
         running.fold_unreachable(now);
         Ok(())
@@ -659,7 +710,7 @@ where
         running: &mut Running,
         groups: &[RowGroup],
         now: UtcMillis,
-    ) -> Result<(), EngineStopped> {
+    ) -> Result<Sent, EngineStopped> {
         let times: HashMap<RowKey, UtcMillis> = groups
             .iter()
             .map(|group| (group.key, group_at(group)))
@@ -675,7 +726,7 @@ where
                     self.count(Count::Waiting);
                 }
             }
-            return Ok(());
+            return Ok(Sent::All);
         };
         for refused in &built.refused {
             match refused.reason {
@@ -694,7 +745,7 @@ where
             // The chain took the rows back while this turn read: its legs win, and the rows are
             // left to the reconciler.
             if running.scope.over(&self.deps.health.borrow()) {
-                return Ok(());
+                return Ok(Sent::Interrupted);
             }
             let settles = leg_row(&leg.envelope.fact_key)
                 .and_then(|key| times.get_key_value(&key))
@@ -714,8 +765,17 @@ where
                 running.settled.insert(key, at);
             }
         }
-        Ok(())
+        Ok(Sent::All)
     }
+}
+
+/// Whether every leg a turn built went out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    /// Each went out, or none was built.
+    All,
+    /// The chain took the rows back before the rest went out.
+    Interrupted,
 }
 
 /// The full feed of an S1-only read, which is not asked for: no page and no row, over an empty

@@ -310,6 +310,8 @@ fn feed(health: &ChainHealth, now: UtcMillis) -> Reading {
 pub struct ChainWatch {
     /// The first check of an unbroken run at which S1 was wanted and heads arrived.
     listening_since: Option<UtcMillis>,
+    /// What the failover poller reads for, stepped as the poller steps it.
+    failover: Option<failover::Scope>,
 }
 
 impl ChainWatch {
@@ -327,25 +329,31 @@ impl ChainWatch {
         let since = self.listening_since.unwrap_or(now);
         self.listening_since =
             (trades_wanted && feed.condition == Condition::Healthy).then_some(since);
+        self.failover = failover::next_scope(
+            self.failover,
+            health,
+            chain_down(health, now),
+            trades_wanted,
+        );
         chain_readings(
             health,
             stats,
             feed,
             self.listening_since,
-            trades_wanted,
+            self.failover,
             now,
         )
     }
 }
 
 /// The chain parts' readings at `now` from `feed`; S1 has been listened to while heads arrive
-/// since `listening_since`, and is wanted when `trades_wanted`.
+/// since `listening_since`, and the failover poller reads for `failover`.
 fn chain_readings(
     health: &ChainHealth,
     stats: &ChainStats,
     feed: Reading,
     listening_since: Option<UtcMillis>,
-    trades_wanted: bool,
+    failover: Option<failover::Scope>,
     now: UtcMillis,
 ) -> BTreeMap<SourcePart, Reading> {
     let flowing = feed.condition == Condition::Healthy;
@@ -486,8 +494,7 @@ fn chain_readings(
             Condition::Degraded,
             "every chain provider is stale: the Data API failover carries trades, provisionally",
         )
-    } else if trades_wanted && failover::trades_moved_off(health) {
-        // The poller's own test, so this line says what it does.
+    } else if failover == Some(failover::Scope::Trades) {
         Reading::because(
             Condition::Degraded,
             "no fresh chain provider carries S1: the Data API failover reads trades every 3 s, \

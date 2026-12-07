@@ -2201,3 +2201,209 @@ async fn a_stopped_poller_counts_its_episodes_exposure_once_and_reads_no_more() 
     tokio::task::yield_now().await;
     assert_eq!(b.rows.pages(), pages, "no read after the stop");
 }
+
+/// A market resolver that lets builds through while `open`, counting in `entered` the builds
+/// that asked.
+struct Valve {
+    open: watch::Sender<bool>,
+    entered: watch::Sender<u32>,
+}
+
+impl MarketResolver for Valve {
+    fn markets<'a>(&'a self, tokens: &'a [TokenId]) -> BoxFuture<'a, Vec<MarketLink>> {
+        Box::pin(async move {
+            self.entered.send_modify(|entered| *entered += 1);
+            let mut open = self.open.subscribe();
+            let opened = open.wait_for(|open| *open).await.is_ok();
+            assert!(opened, "the valve was dropped");
+            vec![MarketLink::Unknown; tokens.len()]
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stop_that_cuts_a_turn_short_still_ends_the_episode_and_counts_its_exposure() {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&warnings)));
+    let valve = Arc::new(Valve {
+        open: watch::Sender::new(true),
+        entered: watch::Sender::new(0),
+    });
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let early = row(wallet(0x0c), 1, START);
+    b.rows.taker(&early);
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&valve) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&early, Role::Taker)]);
+    // The outage outlasts the reconciler's reach of the leg's row.
+    b.polls(2_400).await;
+    assert!(b.state().episode.is_some());
+    // The next turn's build waits on its market lookup when the stop comes.
+    valve.open.send_replace(false);
+    let entered = *valve.entered.borrow();
+    b.rows.taker(&row(wallet(0x0d), 2, b.now()));
+    b.clock.advance(POLL);
+    let mut asked = valve.entered.subscribe();
+    let held = tokio::time::timeout(PATIENCE, asked.wait_for(|asked| *asked > entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the turn never reached its build");
+    let stats = b.poller.as_ref().unwrap().0.stats.clone();
+    let state = b.poller.as_ref().unwrap().0.state.clone();
+    let pages = b.rows.pages();
+    b.stop().await;
+    assert_eq!(stats.borrow().unreconciled_legs, 1, "{:?}", *stats.borrow());
+    assert_eq!(*state.borrow(), FailoverState::default());
+    assert_eq!(lock(&warnings).len(), 1, "{:?}", lock(&warnings));
+    valve.open.send_replace(true);
+    b.clock.advance(seconds(30));
+    tokio::task::yield_now().await;
+    assert_eq!(b.rows.pages(), pages, "no read after the stop");
+    assert_eq!(b.lane.api_legs().len(), 1);
+}
+
+#[tokio::test]
+async fn widening_to_chain_down_reads_a_followed_makers_row_the_taker_reads_passed() {
+    let followed = wallet(0x0f);
+    // The cursor stays at START - 60 s throughout: finality stalls while heads arrive.
+    let mut b = Bench::new(takers_and(&[followed]), s1_moved_off(START)).await;
+    *lock(&b.lane.lagging) = true;
+    let first = row(wallet(0x0c), 1, START);
+    let made = row(followed, 2, START.saturating_add(seconds(3)));
+    b.rows.taker(&first);
+    b.rows.add(TradeFeed::Full, made.clone());
+    b.start();
+    // Over a minute of taker traffic: the watermark passes the maker's row.
+    b.polls(30).await;
+    let later = row(wallet(0x0d), 3, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&first, Role::Taker), key(&later, Role::Taker)],
+        "S2 carries the maker's fill while heads arrive"
+    );
+    // Every provider goes stale: after 10 s the reads widen to a chain-down episode.
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(4).await;
+    assert!(b.state().episode.is_some());
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [
+            key(&first, Role::Taker),
+            key(&later, Role::Taker),
+            key(&made, Role::Maker)
+        ],
+        "the maker once, no taker again"
+    );
+    for sent in [
+        key(&first, Role::Taker),
+        key(&later, Role::Taker),
+        key(&made, Role::Maker),
+    ] {
+        assert_eq!(b.lane.alerts(&sent), 1, "{sent:?}");
+    }
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_down_turn_cut_short_by_fresh_heads_leaves_its_unsent_rows_to_s1_reads() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    b.clock.advance(seconds(100));
+    // Over a minute apart: a whole read would move the watermark past the older one.
+    let older = row(wallet(0x0c), 1, START);
+    let newer = row(wallet(0x0d), 2, START.saturating_add(seconds(95)));
+    b.rows.taker(&older);
+    b.rows.taker(&newer);
+    let gate = Arc::new(Gate {
+        entered: watch::Sender::new(false),
+        open: tokio::sync::Semaphore::new(0),
+    });
+    let mut entered = gate.entered.subscribe();
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&gate) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    let due = b.next_poll.unwrap();
+    b.clock.advance(POLL);
+    let held = tokio::time::timeout(PATIENCE, entered.wait_for(|entered| *entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the build never asked for markets");
+    // The standby is fresh again before the legs go out, with S1 moved off it.
+    b.set_health(s1_moved_off(b.now()));
+    gate.open.add_permits(100);
+    let (poller, _) = b.poller.as_ref().unwrap();
+    let turned = waited(&poller.stats, PATIENCE, |stats| {
+        stats.checked_at >= Some(due)
+    })
+    .await;
+    assert!(turned);
+    b.next_poll = Some(due.saturating_add(POLL));
+    assert!(b.lane.api_legs().is_empty());
+    b.polls(2).await;
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![key(&older, Role::Taker), key(&newer, Role::Taker)];
+    wanted.sort();
+    assert_eq!(sent, wanted, "both, once, from the S1 reads");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn narrowing_to_s1_keeps_the_watermark() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    // The engine takes legs but commits none: a read from the cursor again would repeat them.
+    *lock(&b.lane.lagging) = true;
+    b.clock.advance(seconds(100));
+    let older = row(wallet(0x0c), 1, START);
+    let newer = row(wallet(0x0d), 2, START.saturating_add(seconds(95)));
+    b.rows.taker(&older);
+    b.rows.taker(&newer);
+    b.start();
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs().len(), 2);
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(3).await;
+    assert_eq!(b.state(), FailoverState::default());
+    assert_eq!(b.stats().reads, 5);
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![key(&older, Role::Taker), key(&newer, Role::Taker)];
+    wanted.sort();
+    assert_eq!(sent, wanted, "nothing read again from the cursor");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn narrowing_to_s1_adopts_a_newer_cursor_and_leaves_rows_at_it_to_the_reconciler() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    b.start();
+    b.poll().await;
+    assert_eq!(b.state().episode.unwrap().cursor, Some(cursor()));
+    let adopted = block(70_000_050, START);
+    let mut moved = s1_moved_off(b.now());
+    moved.cursor = Some(adopted);
+    b.set_health(moved);
+    let at = row(wallet(0x0c), 1, adopted.time);
+    let after = row(wallet(0x0d), 2, adopted.time.saturating_add(SECOND));
+    b.rows.taker(&at);
+    b.rows.taker(&after);
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&after, Role::Taker)]);
+    let block = traded(&lock(&b.lane.book).legs[0]).block;
+    assert_eq!(block, adopted.number, "referenced at the adopted cursor");
+    b.stop().await;
+}

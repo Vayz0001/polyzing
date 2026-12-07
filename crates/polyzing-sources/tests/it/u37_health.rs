@@ -2276,3 +2276,39 @@ fn the_failover_line_stands_by_for_s1_moved_off_with_no_taker_rule() {
         PartState::Healthy
     );
 }
+
+#[test]
+fn the_failover_line_follows_s1_reads_through_the_last_fresh_providers_loss() {
+    let mut probe = Probe::new(&[Needed::TakerTrades]);
+    let mut chain = Chain::new().unwrap();
+    let mut number = 100;
+    chain.health.providers[0].state = ProviderState::Stale;
+    chain.health.providers[0].carrying = false;
+    chain.health.providers[1].carrying = true;
+    chain.health.providers[1].trades_moved_off = true;
+    steady(&mut probe, &mut chain, &mut number, (0, 20), 900);
+    assert_eq!(
+        probe.part(SourcePart::Failover).unwrap().state,
+        PartState::Degraded
+    );
+    // The standby goes stale too: the poller reads S1 on, then for the chain-down episode.
+    chain.health.providers[1].state = ProviderState::Stale;
+    let mut notes = Vec::new();
+    for second in 20..40 {
+        probe.check(at(second), &chain);
+        let reading = probe.part(SourcePart::Failover).unwrap();
+        assert_eq!(reading.state, PartState::Degraded, "at {second} s");
+        notes.push(reading.last_error.unwrap_or_default());
+    }
+    assert!(
+        notes.iter().all(|note| !note.contains("standing by")),
+        "{notes:?}"
+    );
+    assert!(notes[0].contains("reads trades every 3 s"), "{notes:?}");
+    assert!(
+        notes
+            .last()
+            .is_some_and(|note| note.contains("every chain provider is stale")),
+        "{notes:?}"
+    );
+}
