@@ -55,6 +55,7 @@ use polyzing_app::config::discord::PROXY as DISCORD_PROXY;
 use polyzing_app::config::sources::{
     CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HTTPS, RPC_WSS, SOURCES,
 };
+use polyzing_app::config::webhooks::ALLOWED_CIDRS as WEBHOOK_CIDRS;
 use polyzing_app::config::{Config, Env};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::entitlements::Limits;
@@ -75,6 +76,7 @@ use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
 use polyzing_testkit::fake_discord::{FakeDiscord, Received};
 use polyzing_testkit::fake_gamma::FakeGamma;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
+use polyzing_testkit::fake_webhook::{FakeWebhook, Received as Hooked};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Map, Value, json};
 
@@ -97,6 +99,9 @@ pub const DISCORD_WEBHOOK: u64 = 1_200_000_000_000_000_238;
 
 /// Its token.
 const DISCORD_TOKEN: &str = "u38-replay-token_0123456789";
+
+/// The signed webhook's path at its fake.
+const WEBHOOK_PATH: &str = "/replay";
 
 /// The longest the replay waits, in real time, for the app to take a frame, settle or subscribe.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -1179,6 +1184,9 @@ pub struct Options {
     /// Source parts besides [`RECORDED_PARTS`], such as the failover poller, which the recording
     /// ran without.
     pub extra_parts: Vec<SourcePart>,
+    /// Whether every rule also routes to a signed webhook, whose payloads carry the committed
+    /// `polyzing.event/v1` event ([`Replay::webhook_until`]).
+    pub webhook: bool,
 }
 
 /// One alert of the replay's rules, read back after it ran.
@@ -1234,6 +1242,7 @@ struct Fakes {
     /// One per recorded provider, in the recording's order.
     rpc: Vec<FakeRpc>,
     discord: FakeDiscord,
+    webhook: FakeWebhook,
 }
 
 /// A recording replayed into fresh fakes through `run_with` (see the module docs).
@@ -1303,8 +1312,12 @@ impl Replay {
         let fakes = spawn_fakes(&recording, &clock, &shared).await?;
         let dir = TempDir::new()?;
         let pairs = env_pairs(&fakes, &dir.path().join("data"), &options.extra_parts);
-        let chat = owner_setup(&pairs, &clock).await?;
-        let tenant = save_rules(&recording, &pairs, &clock, &chat, options).await?;
+        let made = owner_setup(&pairs, &clock, &fakes.webhook.url(WEBHOOK_PATH)).await?;
+        fakes
+            .webhook
+            .trust(&made.secret)
+            .map_err(|error| ReplayError::App(format!("the webhook secret: {error}")))?;
+        let tenant = save_rules(&recording, &pairs, &clock, &made, options).await?;
         let tap = Arc::new(Pushed {
             clock: Arc::clone(&clock),
             shared: Arc::clone(&shared),
@@ -1390,6 +1403,34 @@ impl Replay {
         let order = self.scheduled_count;
         self.scheduled_count = self.scheduled_count.saturating_add(1);
         self.scheduled.insert((at, order), Scheduled { log });
+    }
+
+    /// The `polyzing.alert/v1` payloads the webhook received ([`Options::webhook`]), once
+    /// `done` holds for them. Deliveries go out in real time whatever the replay's clock, so
+    /// this waits in real time too, without moving the clock.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::Stuck`] when `done` never holds within the patience;
+    /// [`ReplayError::App`] for a body that is not JSON.
+    pub async fn webhook_until(
+        &self,
+        done: impl Fn(&[Value]) -> bool,
+    ) -> Result<Vec<Value>, ReplayError> {
+        let deadline = SystemClock.now().saturating_add(PATIENCE);
+        loop {
+            let received = payloads(&self.fakes.webhook.received())?;
+            if done(&received) {
+                return Ok(received);
+            }
+            if SystemClock.now() >= deadline {
+                return Err(ReplayError::Stuck(format!(
+                    "the webhook payloads awaited; {} came",
+                    received.len()
+                )));
+            }
+            SystemClock.sleep(SETTLE_SAMPLE).await;
+        }
     }
 
     /// Freezes every RPC provider: sockets stay open, nothing is answered or notified (HTTP calls
@@ -1935,12 +1976,14 @@ async fn spawn_fakes(
     });
     let discord = FakeDiscord::spawn().await?;
     discord.add_webhook(DISCORD_WEBHOOK, DISCORD_TOKEN);
+    let webhook = FakeWebhook::spawn(Arc::clone(clock)).await?;
     Ok(Fakes {
         data,
         gamma,
         clob,
         rpc,
         discord,
+        webhook,
     })
 }
 
@@ -1969,15 +2012,38 @@ fn env_pairs(fakes: &Fakes, data: &Path, extra: &[SourcePart]) -> Vec<(String, S
         ),
         (SOURCES.to_owned(), parts),
         (DISCORD_PROXY.to_owned(), fakes.discord.origin()),
+        (WEBHOOK_CIDRS.to_owned(), "127.0.0.1/32".to_owned()),
     ]
 }
 
-/// Starts the app once to make its tenant and the Owner, creates the Discord destination, and
-/// stops it. Returns the destination's id.
+/// The JSON bodies of the webhook requests `received`.
+fn payloads(received: &[Hooked]) -> Result<Vec<Value>, ReplayError> {
+    received
+        .iter()
+        .map(|request| {
+            serde_json::from_slice(&request.body)
+                .map_err(|error| ReplayError::App(format!("a webhook body: {error}")))
+        })
+        .collect()
+}
+
+/// The destinations every replay has: the fake Discord's webhook and the signed webhook.
+struct Made {
+    /// The Discord destination's id.
+    chat: String,
+    /// The signed webhook destination's id.
+    hook: String,
+    /// Its signing secret.
+    secret: String,
+}
+
+/// Starts the app once to make its tenant and the Owner, creates the Discord destination and
+/// the signed webhook at `hook_url`, and stops it.
 async fn owner_setup(
     pairs: &[(String, String)],
     clock: &Arc<dyn Clock>,
-) -> Result<String, ReplayError> {
+    hook_url: &str,
+) -> Result<Made, ReplayError> {
     let app = InProcess::start(pairs.to_vec(), Arc::clone(clock)).await?;
     let made = async {
         let client = Client::new(app.addr())?;
@@ -1992,23 +2058,39 @@ async fn owner_setup(
             .map_err(|_| ReplayError::App("the token reader panicked".to_owned()))??;
         client.setup(token.trim_end(), PASSWORD).await?;
         let session: Session = client.login(PASSWORD).await?;
-        let body = json!({
+        let destination = async |body: Value| {
+            expect(
+                &client,
+                &session,
+                (Method::POST, "/v1/destinations"),
+                &body,
+                201,
+            )
+            .await
+        };
+        let text = |made: &Value, field: &str| {
+            made[field]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| ReplayError::App(format!("no {field} in {made}")))
+        };
+        let chat = destination(json!({
             "kind": "discord_webhook",
             "name": "Replay chat",
             "config": {"url": discord_url(DISCORD_WEBHOOK, DISCORD_TOKEN)},
-        });
-        let made = expect(
-            &client,
-            &session,
-            (Method::POST, "/v1/destinations"),
-            &body,
-            201,
-        )
+        }))
         .await?;
-        made["id"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| ReplayError::App(format!("no destination id in {made}")))
+        let hook = destination(json!({
+            "kind": "webhook",
+            "name": "Replay receiver",
+            "config": {"url": hook_url},
+        }))
+        .await?;
+        Ok(Made {
+            chat: text(&chat, "id")?,
+            hook: text(&hook, "id")?,
+            secret: text(&hook, "secret")?,
+        })
     }
     .await;
     let stopped = app.stop().await?;
@@ -2016,8 +2098,10 @@ async fn owner_setup(
     made
 }
 
-/// The recording's rules, as `polyzing record` saves them, plus `extra`, each routed to `chat`.
-fn rule_bodies(recording: &Recording, chat: &str, extra: &[Value]) -> Vec<Value> {
+/// The recording's rules, as `polyzing record` saves them, plus the options' extra rules, each
+/// routed to the Discord destination, and to the webhook with the event for
+/// [`Options::webhook`].
+fn rule_bodies(recording: &Recording, made: &Made, options: &Options) -> Vec<Value> {
     let rule = |name: &str, trigger: Value| {
         json!({
             "schema": "polyzing.rule/v1",
@@ -2046,9 +2130,13 @@ fn rule_bodies(recording: &Recording, chat: &str, extra: &[Value]) -> Vec<Value>
             }),
         ));
     }
-    rules.extend(extra.iter().cloned());
+    rules.extend(options.extra_rules.iter().cloned());
+    let mut routes = vec![json!({"destination": made.chat})];
+    if options.webhook {
+        routes.push(json!({"destination": made.hook, "format": {"include_event": true}}));
+    }
     for body in &mut rules {
-        body["routes"] = json!([{"destination": chat}]);
+        body["routes"] = json!(routes);
     }
     rules
 }
@@ -2059,7 +2147,7 @@ async fn save_rules(
     recording: &Recording,
     pairs: &[(String, String)],
     clock: &Arc<dyn Clock>,
-    chat: &str,
+    made: &Made,
     options: &Options,
 ) -> Result<TenantId, ReplayError> {
     let cfg = Config::from_env(&Env::from_pairs(pairs.to_vec())).map_err(HarnessError::from)?;
@@ -2067,7 +2155,7 @@ async fn save_rules(
     let saved = async {
         let now = clock.now();
         let tenant = store.ensure_default_tenant(now).await?;
-        for body in rule_bodies(recording, chat, &options.extra_rules) {
+        for body in rule_bodies(recording, made, options) {
             let parsed: RuleBody = serde_json::from_value(body.clone())
                 .map_err(|error| ReplayError::App(format!("rule {body}: {error}")))?;
             store

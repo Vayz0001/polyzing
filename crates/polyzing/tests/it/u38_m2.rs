@@ -7,7 +7,7 @@
 
 #![cfg(test)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -505,6 +505,7 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
     let recording = recording().await;
     let options = Options {
         extra_parts: vec![SourcePart::Failover],
+        webhook: true,
         ..wallet_trades(&recording)
     };
     let mut replay = Replay::start(Arc::clone(&recording), &options)
@@ -518,17 +519,13 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         .iter()
         .map(|wallet| wallet.to_lowercase())
         .collect();
-    let rows: Vec<FeedRow> = replay
+    let fills: Vec<(Duration, Value)> = replay
         .live_logs()
         .into_iter()
-        .map(|(_, log)| log)
-        .filter(|log| log["topics"][0] == ORDER_FILLED)
-        .filter(|log| {
-            let maker = log["topics"][2].as_str().unwrap_or_default();
-            wallets.iter().any(|wallet| maker.ends_with(&wallet[2..]))
-        })
-        .map(|log| FeedRow::of(&log))
+        .filter(|(_, log)| log["topics"][0] == ORDER_FILLED)
+        .filter(|(_, log)| wallets.contains(&maker(log)))
         .collect();
+    let rows: Vec<FeedRow> = fills.iter().map(|(_, log)| FeedRow::of(log)).collect();
     let blocks: Vec<u64> = OUTAGE_TXS
         .iter()
         .map(|tx| quantity(&live_log(&replay, tx).1["blockNumber"]))
@@ -538,13 +535,53 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         let now_s = u64::try_from(clock.now().as_millis() / 1_000).unwrap();
         trades_page(&rows, request, now_s)
     });
-
     // Both providers go quiet from 284 s to 372 s; the poller starts 10 s after the last head.
-    replay.play_until(Duration::from_secs(284)).await.unwrap();
+    let (freeze, thaw) = (Duration::from_secs(284), Duration::from_secs(372));
+    // Every followed wallet's fill meanwhile, by transaction and wallet, with its block.
+    let quiet: BTreeMap<(String, String), u64> = fills
+        .iter()
+        .filter(|(at, _)| (freeze..thaw).contains(at))
+        .map(|(_, log)| {
+            let tx = log["transactionHash"].as_str().unwrap().to_lowercase();
+            ((tx, maker(log)), quantity(&log["blockNumber"]))
+        })
+        .collect();
+    // The recording has 15: the window covers them all.
+    assert_eq!(quiet.len(), 15, "{quiet:#?}");
+
+    replay.play_until(freeze).await.unwrap();
     replay.freeze_rpc();
-    replay.play_until(Duration::from_secs(372)).await.unwrap();
+    replay.play_until(thaw).await.unwrap();
+    // Still frozen: each of those fills fired from the Data API, provisional, at the episode's
+    // reference block, before any of their own blocks.
+    let fired = replay
+        .webhook_until(|payloads| {
+            quiet
+                .keys()
+                .all(|leg| of_leg(payloads, leg, "alert.fired").is_some())
+        })
+        .await
+        .unwrap();
+    let mut episode_blocks = BTreeSet::new();
+    for (leg, block) in &quiet {
+        let firing = of_leg(&fired, leg, "alert.fired").unwrap();
+        assert_eq!(firing["event"]["source"]["kind"], "data_api", "{firing:#}");
+        assert_eq!(firing["event"]["finality"], "provisional", "{firing:#}");
+        let fired_at = firing["facts"]["block"].as_u64().unwrap();
+        assert!(fired_at < *block, "{firing:#}");
+        episode_blocks.insert(fired_at);
+    }
+    assert_eq!(episode_blocks.len(), 1, "{episode_blocks:?}");
     replay.thaw_rpc();
     replay.play_until(Duration::from_secs(420)).await.unwrap();
+    let recovered = replay
+        .webhook_until(|payloads| {
+            quiet
+                .keys()
+                .all(|leg| of_leg(payloads, leg, "alert.updated").is_some())
+        })
+        .await
+        .unwrap();
     let outcome = replay.finish().await.unwrap();
 
     // Each fill of the outage alerted once, from the Data API's provisional leg at the episode's
@@ -562,6 +599,33 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         );
         assert_eq!(alert.finality, "final", "{alert:#?}");
     }
+    // Every fill of the outage: its one alert, updated from the chain at its own block, final.
+    for ((tx, wallet), block) in &quiet {
+        let alerts: Vec<&&Replayed> = trades
+            .iter()
+            .filter(|alert| {
+                alert.line.tx.as_deref() == Some(tx.as_str())
+                    && alert.line.wallet.as_deref() == Some(wallet.as_str())
+            })
+            .collect();
+        assert_eq!(alerts.len(), 1, "{tx} {wallet}: {alerts:#?}");
+        let alert = alerts[0];
+        assert_eq!(
+            alert.transitions,
+            ["alert.fired", "alert.updated"],
+            "{alert:#?}"
+        );
+        assert_eq!(alert.finality, "final", "{alert:#?}");
+        let firing = of_leg(&fired, &(tx.clone(), wallet.clone()), "alert.fired").unwrap();
+        let update = of_leg(&recovered, &(tx.clone(), wallet.clone()), "alert.updated").unwrap();
+        assert_eq!(update["alert_id"], firing["alert_id"], "{update:#}");
+        assert_eq!(update["event"]["source"]["kind"], "chain", "{update:#}");
+        assert_eq!(
+            update["facts"]["block"].as_u64(),
+            Some(*block),
+            "{update:#}"
+        );
+    }
     let mut standing: BTreeMap<Leg, usize> = BTreeMap::new();
     for alert in &trades {
         if alert.transitions.last().map(String::as_str) != Some("alert.retracted") {
@@ -574,4 +638,27 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         }
     }
     assert!(standing.values().all(|count| *count == 1), "{standing:#?}");
+}
+
+/// The maker of the `OrderFilled` log `log`, lowercase.
+fn maker(log: &Value) -> String {
+    let topic = log["topics"][2].as_str().unwrap().to_lowercase();
+    format!("0x{}", &topic[topic.len() - 40..])
+}
+
+/// The webhook payload of type `kind` for the leg of transaction and wallet `leg`.
+fn of_leg<'a>(payloads: &'a [Value], leg: &(String, String), kind: &str) -> Option<&'a Value> {
+    payloads.iter().find(|payload| {
+        payload["type"] == kind
+            && payload["facts"]["tx"]
+                .as_str()
+                .map(str::to_lowercase)
+                .as_ref()
+                == Some(&leg.0)
+            && payload["facts"]["wallet"]
+                .as_str()
+                .map(str::to_lowercase)
+                .as_ref()
+                == Some(&leg.1)
+    })
 }
