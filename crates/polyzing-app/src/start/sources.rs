@@ -8,49 +8,71 @@
 //! resolver; it calls the Data API only when a connector event names a market or a market needs
 //! resolving. Market search is the catalogue, and a search is demand for it.
 //!
-//! Tasks: `controller` starts and stops the parts on demand, and on stop halts the catalogue and
-//! closes every socket before it ends; `health` is the monitor. Neither ends before its stop
-//! signal, so an engine that stops first during shutdown is not taken for a failed task.
-//!
-//! **Not started here yet (U45b).** The chain task (`polyzing_sources::chain::pipeline`) with its
-//! positions ledger, the reconciler and the failover poller start here once the chain source is
-//! approved: from `SourcesConfig::providers` and `::contracts`, with this module's token
-//! resolver as their market resolver, `SourceLinks::chain_resolutions` as the chain's resolution
-//! sender, `HealthDeps::chain` and `::reconciler` filled from their watches, the position
-//! tracker's health link attached to `ChainTask::health`, and the `wallet_status` web part from
-//! its wallet board. Until then those parts are `crate::interest::NOT_WIRED`, which health shows
-//! down, "not available in this build", while a rule needs them. Book shards wait for the engine to share per-rule-version detector registrations; the
+//! The chain task (A §3.3) runs on `SourcesConfig::providers` and `::contracts`, with the token
+//! resolver as its market resolver, the position tracker as its ledger (the tracker's health link
+//! attached to the task's health, so its audits start) and `SourceLinks::chain_resolutions` as
+//! its resolution sender. The reconciler asks it for receipts, and the failover poller watches
+//! its health (A §3.8). All three follow the interest by themselves: the controller hands each
+//! the rules' interest less what `POLYZING_SOURCES` switched off (`crate::interest::served`), so
+//! with no rule that needs them nothing connects or reads. The health monitor reads the chain
+//! task's and the reconciler's watches, and the `wallet_status` web part the tracker's wallet
+//! board. Book shards wait for the engine to share per-rule-version detector registrations; the
 //! market-state task runs only its lifecycle socket meanwhile.
+//!
+//! Tasks: `controller` starts and stops the parts on demand, and on stop halts the catalogue and
+//! closes every socket before it ends; `health` is the monitor; `chain`, `reconciler` and
+//! `failover` are those parts. None ends before its stop signal, so an engine that stops first
+//! during shutdown is not taken for a failed task.
+//!
+//! **Shutdown order.** `run_with` stops the engine before this component, and the engine drains
+//! its lanes first, so everything already sent to it is committed. Then this component's stop
+//! signal ends every task at once: the failover poller and the reconciler at their next await,
+//! the chain task with its jobs, which closes its provider sockets, and the controller once it
+//! has halted the catalogue and closed the CLOB sockets. A chain fact sent after the engine
+//! stopped is not lost: the chain cursor only moves with a committed finality step, so the next
+//! start backfills and sweeps from there.
 //!
 //! Frozen by U00b3: the signature of `start`, the name `SourceLinks` and `BUILT`; by U2C: the
 //! fields of `SourceLinks`, which lifecycle (U36) reads. `SourceLinks::resolution_polls` was
 //! added by U45c with the owner's approval (2026-12-06), so health reads the resolutions poller.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use polyzing_core::seams::{EdgeSink, FactSink};
+use polyzing_core::clock::Clock;
+use polyzing_core::rules::interest::SourceInterest;
+use polyzing_core::seams::{EdgeSink, FactSink, SourcePart, StopSignal};
 use polyzing_net::budget::{
     Budget, CLOB_BOOKS, DATA_API, DATA_API_POSITIONS, DATA_API_TRADES, GAMMA_MARKETS,
 };
 use polyzing_net::http::{ClientKind, HttpClient};
 use polyzing_net::ws::WsConnector;
 use polyzing_sources::chain::ChainResolution;
+use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainError};
+use polyzing_sources::chain::provider::Provider;
 use polyzing_sources::clob::MarketHint;
 use polyzing_sources::clob::market_state::{MarketState, MarketStateDeps};
 use polyzing_sources::clob::resnapshot::Resnapshots;
-use polyzing_sources::data_api::client::DataApiClient;
+use polyzing_sources::data_api::MarketResolver;
+use polyzing_sources::data_api::client::{DataApiClient, PageLimit};
+use polyzing_sources::data_api::failover::{self, FailoverDeps};
+use polyzing_sources::data_api::feeds::{LegBuilder, TradePages};
+use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, ReconcileStats};
 use polyzing_sources::data_api::resolutions::Polls;
 use polyzing_sources::data_api::tokens::TokenResolver;
 use polyzing_sources::gamma::catalogue::Catalogue;
 use polyzing_sources::gamma::client::GammaClient;
-use polyzing_sources::health::{self, HealthDeps};
+use polyzing_sources::health::{self, ChainWatches, HealthDeps, TrackedWallets};
+use polyzing_sources::positions::tracker::{PositionTracker, WalletBoard};
 use polyzing_store::error::BackendError;
+use polyzing_store_sqlite::store::SqliteStore;
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 
 use super::{Component, ComponentName, StartCtx, StartError, Task, TaskError, WebParts};
 use crate::config::sources::SourcesConfig;
-use crate::interest::{Controller, ControllerDeps};
+use crate::interest::{CHAIN_TASK, Controller, ControllerDeps, Served, served};
 
 /// Whether this component is built: `run_with` starts it only while true.
 pub const BUILT: bool = true;
@@ -60,6 +82,34 @@ const HINTS: usize = 1_024;
 
 /// The chain resolutions a slow receiver may fall behind by.
 const RESOLUTIONS: usize = 1_024;
+
+/// The heads and logs the chain feed holds for the chain task: minutes of S1 at about 11 logs a
+/// second, so a slow engine marks a gap only after a long stall (A §3.9).
+const FEED_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
+
+/// The parts the reconciler serves: its own, and the chain task's, whose receipts and cursor it
+/// reads.
+const RECONCILER: [SourcePart; 7] = [
+    SourcePart::ChainTrades,
+    SourcePart::ChainWalletFills,
+    SourcePart::ChainWalletTransfers,
+    SourcePart::ChainResolutions,
+    SourcePart::ChainHeads,
+    SourcePart::Positions,
+    SourcePart::Reconciler,
+];
+
+/// The parts the failover poller serves: its own, and the chain task's, whose health it
+/// watches.
+const FAILOVER: [SourcePart; 7] = [
+    SourcePart::ChainTrades,
+    SourcePart::ChainWalletFills,
+    SourcePart::ChainWalletTransfers,
+    SourcePart::ChainResolutions,
+    SourcePart::ChainHeads,
+    SourcePart::Positions,
+    SourcePart::Failover,
+];
 
 /// What the sources component shares with the lifecycle component (U36): the token resolver, the
 /// market catalogue, the CLOB lifecycle socket's hints and the chain's finalized resolutions, so
@@ -94,12 +144,179 @@ fn failed(what: &str, error: impl std::fmt::Display) -> StartError {
     }
 }
 
+/// What the chain parts share with the rest of the component.
+struct Shared {
+    clock: Arc<dyn Clock>,
+    store: Arc<SqliteStore>,
+    facts: Arc<dyn FactSink>,
+    /// The Data API client: the tracker's OPEN positions, and the trade feeds.
+    api: DataApiClient,
+    /// The token resolver.
+    resolver: Arc<dyn MarketResolver>,
+}
+
+/// The running chain task, reconciler and failover poller, and what the rest of the component
+/// reads of them.
+struct ChainParts {
+    watches: ChainWatches,
+    reconciler: watch::Receiver<ReconcileStats>,
+    wallets: WalletBoard,
+    served: Vec<Served>,
+    tasks: Vec<Task>,
+}
+
+/// Starts the chain task, the reconciler and the failover poller on `cfg`'s providers and
+/// contracts, each following what it serves of `interest` (see the module doc).
+fn start_chain(
+    shared: Shared,
+    cfg: &SourcesConfig,
+    sockets: &Arc<WsConnector>,
+    resolutions: broadcast::Sender<ChainResolution>,
+    interest: &Arc<SourceInterest>,
+    stop: &StopSignal,
+) -> Result<ChainParts, StartError> {
+    let Shared {
+        clock,
+        store,
+        facts,
+        api,
+        resolver,
+    } = shared;
+    let providers = cfg
+        .providers
+        .iter()
+        .map(|config| {
+            Provider::new(config.clone(), Arc::clone(&clock), Arc::clone(sockets)).map(Arc::new)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| failed("an RPC provider", error))?;
+    let builder = LegBuilder::new(&cfg.contracts, Arc::clone(&resolver))
+        .map_err(|error| failed("the contracts", error))?;
+    let tracker = PositionTracker::new(cfg.contracts.clone(), Arc::clone(&store), api.clone());
+    let link = tracker.health_link();
+    let wallets = tracker.wallet_board();
+    let follow = |parts: &'static [SourcePart]| {
+        let (interest, receiver) = watch::channel(served(interest, parts, &cfg.off));
+        (Served { parts, interest }, receiver)
+    };
+    let (chain_served, chain_interest) = follow(&CHAIN_TASK);
+    let (reconciler_served, reconciler_interest) = follow(&RECONCILER);
+    let (failover_served, failover_interest) = follow(&FAILOVER);
+    let chain = pipeline::spawn(
+        ChainDeps {
+            clock: Arc::clone(&clock),
+            providers,
+            registry: cfg.contracts.clone(),
+            resolver,
+            facts: Arc::clone(&facts),
+            store: Arc::clone(&store),
+            interest: chain_interest,
+            ledger: Box::new(tracker),
+            resolutions: Some(resolutions),
+            feed_capacity: FEED_CAPACITY,
+        },
+        stop.clone(),
+    );
+    // Audits start only once the tracker sees the chain's health.
+    if !link.attach(chain.health.clone()) {
+        chain.task.abort();
+        return Err(failed(
+            "the position tracker",
+            "its health link was attached already",
+        ));
+    }
+    let feeds: Arc<dyn TradePages> = Arc::new(api);
+    let reconciler = reconcile::spawn(
+        ReconcileDeps {
+            clock: Arc::clone(&clock),
+            feeds: Arc::clone(&feeds),
+            limit: PageLimit::MAX,
+            store: Arc::clone(&store),
+            facts: Arc::clone(&facts),
+            interest: reconciler_interest,
+            builder: builder.clone(),
+        },
+        &chain,
+        stop.clone(),
+    );
+    let failover = failover::spawn(
+        FailoverDeps {
+            clock,
+            health: chain.health.clone(),
+            feeds,
+            limit: PageLimit::MAX,
+            store,
+            facts,
+            interest: failover_interest,
+            builder,
+        },
+        stop.clone(),
+    );
+    let tasks = vec![
+        Task {
+            name: "chain",
+            handle: chain_task(chain.task, stop.clone()),
+        },
+        Task {
+            name: "reconciler",
+            handle: until_stopped(reconciler.task, stop.clone()),
+        },
+        Task {
+            name: "failover",
+            handle: until_stopped(failover.task, stop.clone()),
+        },
+    ];
+    Ok(ChainParts {
+        watches: ChainWatches {
+            health: chain.health,
+            stats: chain.stats,
+        },
+        reconciler: reconciler.stats,
+        wallets,
+        served: vec![chain_served, reconciler_served, failover_served],
+        tasks,
+    })
+}
+
+/// The chain task as a component task, ending with `stop`. It also ends once the engine has
+/// stopped, which during shutdown comes first; it then waits for its turn.
+fn chain_task(
+    task: JoinHandle<Result<(), ChainError>>,
+    stop: StopSignal,
+) -> JoinHandle<Result<(), TaskError>> {
+    tokio::spawn(async move {
+        match task.await {
+            Ok(Ok(()) | Err(ChainError::EngineStopped)) => {
+                stop.stopped().await;
+                Ok(())
+            }
+            Ok(Err(error)) => Err(TaskError::Failed(Box::new(error))),
+            Err(error) => Err(TaskError::Failed(BackendError::from(error))),
+        }
+    })
+}
+
+/// `task`, which ends on stop or once the engine has stopped, as a component task ending with
+/// `stop`: during shutdown the engine stops first, and the task then waits for its turn.
+fn until_stopped(task: JoinHandle<()>, stop: StopSignal) -> JoinHandle<Result<(), TaskError>> {
+    tokio::spawn(async move {
+        match task.await {
+            Ok(()) => {
+                stop.stopped().await;
+                Ok(())
+            }
+            Err(error) => Err(TaskError::Failed(BackendError::from(error))),
+        }
+    })
+}
+
 /// Starts this component, and returns the links `run_with` hands to `lifecycle::start`.
 ///
 /// # Errors
 ///
-/// [`StartError::Component`] when a client cannot be built: no TLS provider, or a URL the
-/// clients refuse.
+/// [`StartError::Component`] when a client cannot be built: no TLS provider, a URL the clients
+/// refuse, an RPC provider whose budget allows nothing, or a contract registry without an
+/// exchange of each protocol.
 pub async fn start(
     ctx: &StartCtx,
     cfg: &SourcesConfig,
@@ -118,8 +335,10 @@ pub async fn start(
     );
     let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&clock))
         .map_err(|error| failed("the HTTP client", error))?;
-    let connector = WsConnector::new(Arc::clone(&clock))
-        .map_err(|error| failed("the socket connector", error))?;
+    let sockets = Arc::new(
+        WsConnector::new(Arc::clone(&clock))
+            .map_err(|error| failed("the socket connector", error))?,
+    );
     let api = DataApiClient::new(
         http.clone(),
         cfg.data_api_url.clone(),
@@ -140,7 +359,7 @@ pub async fn start(
     let store = Arc::new(ctx.store.clone());
     let facts: Arc<dyn FactSink> = Arc::new(ctx.engine.clone());
     let edges: Arc<dyn EdgeSink> = Arc::new(ctx.engine.clone());
-    let tokens = TokenResolver::new(api, Arc::clone(&store), Arc::clone(&clock));
+    let tokens = TokenResolver::new(api.clone(), Arc::clone(&store), Arc::clone(&clock));
     let catalogue = Catalogue::new(
         gamma,
         tokens.clone(),
@@ -151,7 +370,7 @@ pub async fn start(
     let (chain_resolutions, _) = broadcast::channel(RESOLUTIONS);
     let market_state = MarketState::new(MarketStateDeps {
         clock: Arc::clone(&clock),
-        connector: Arc::new(connector),
+        connector: Arc::clone(&sockets),
         ws_url: cfg.clob_ws_url.clone(),
         resnapshots,
         edges,
@@ -159,17 +378,32 @@ pub async fn start(
     });
 
     let interest = ctx.engine.source_interest();
-    let (effective, wanted) = watch::channel(Arc::clone(&interest.borrow()));
+    let initial = Arc::clone(&interest.borrow());
+    let chain = start_chain(
+        Shared {
+            clock: Arc::clone(&clock),
+            store: Arc::clone(&store),
+            facts: Arc::clone(&facts),
+            api,
+            resolver: Arc::new(tokens.clone()),
+        },
+        cfg,
+        &sockets,
+        chain_resolutions.clone(),
+        &initial,
+        &stop,
+    )?;
+    let (effective, wanted) = watch::channel(initial);
     let (reports, readings) = watch::channel(BTreeMap::new());
     let monitor = health::spawn(
         HealthDeps {
             clock: Arc::clone(&clock),
-            store,
+            store: Arc::clone(&store),
             facts,
             interest: wanted,
             off: cfg.off.clone(),
-            chain: None,
-            reconciler: None,
+            chain: Some(chain.watches),
+            reconciler: Some(chain.reconciler),
             reports: readings,
         },
         stop.clone(),
@@ -183,7 +417,8 @@ pub async fn start(
         effective,
         reports,
     })
-    .with_resolutions(polls);
+    .with_resolutions(polls)
+    .with_served(chain.served);
     let controlling = stop.clone();
     component.tasks.push(Task {
         name: "controller",
@@ -192,24 +427,16 @@ pub async fn start(
             Ok(())
         }),
     });
-    let checks = monitor.task;
     component.tasks.push(Task {
         name: "health",
-        handle: tokio::spawn(async move {
-            // The monitor also ends once the engine has stopped; the task waits for its turn.
-            match checks.await {
-                Ok(()) => {
-                    stop.stopped().await;
-                    Ok(())
-                }
-                Err(error) => Err(TaskError::Failed(BackendError::from(error))),
-            }
-        }),
+        handle: until_stopped(monitor.task, stop),
     });
+    component.tasks.extend(chain.tasks);
     component.web = WebParts {
         health: Some(Arc::new(monitor.board)),
         market_search: Some(Arc::new(catalogue.clone())),
         enrich: Some(Arc::new(tokens.clone())),
+        wallet_status: Some(Arc::new(TrackedWallets::new(chain.wallets, store))),
         ..WebParts::default()
     };
     let links = SourceLinks {

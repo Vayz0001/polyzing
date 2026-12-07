@@ -6,7 +6,10 @@
 //! - `POLYZING_SOURCES`: `auto` (or blank) lets every part run when a rule needs it, `none`
 //!   lets none run, and a comma-separated list of part names (`gamma_catalogue`,
 //!   `clob_lifecycle`, ...; `SourcePart::as_str`) lets only those run. Demand still decides
-//!   whether a part runs, so the variable only ever switches parts off.
+//!   whether a part runs, so the variable only ever switches parts off. A chain part switched
+//!   off takes from the chain task every need it serves: `chain_heads` all of them, and either
+//!   of `chain_wallet_fills` and `chain_wallet_transfers` the followed wallets, S2 and S3
+//!   together (`crate::interest::served`).
 //! - `POLYZING_RPC_WSS` and `POLYZING_RPC_HTTPS`: comma-separated endpoints, one of each per
 //!   provider, paired by position; publicnode then dRPC's keyless endpoint by default. An
 //!   endpoint is `wss` and `https`; `ws` and `http` are refused unless the host is a
@@ -20,13 +23,13 @@
 //!   watches, and its 100-block log range.
 //! - `POLYZING_RPC_HOT`: how many providers, from the first, run hot (default 1).
 //! - `POLYZING_CONTRACTS_FILE`: a JSON registry replacing the built-in one
-//!   (`ContractRegistry::from_json`); read once at startup.
+//!   (`ContractRegistry::from_json`); read once at startup. The sources start only with an
+//!   exchange of each protocol in it, since Data API legs name one.
 //! - The four Polymarket URLs: the Data API, Gamma and CLOB REST origins, and the CLOB market
 //!   socket. Each is `https` or `wss` off loopback, with no user info or query; a REST URL is
 //!   an origin.
 //! - No URL has a fragment.
 //!
-//! The RPC section is parsed and validated now; the chain source that uses it is wired by U45b.
 //! `Debug` and `polyzing config check` show an RPC endpoint only as its provider's label
 //! (`publicnode`, `drpc`, `rpc-<position>`) and its scheme, never its host, path or query,
 //! since some providers put the key in the host name. No error echoes a URL. `ProviderConfig`'s

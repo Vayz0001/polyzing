@@ -11,15 +11,21 @@
 //! runs for the app's life in the lifecycle component (U36), unless `POLYZING_SOURCES` switched
 //! it off, and asks only about the markets resolution rules watch, so it follows demand by itself.
 //!
-//! [`NOT_WIRED`] parts do not run in this build: the chain parts, positions, the reconciler and
-//! failover hang off the chain task (U45b); book shards need per-rule-version detector
+//! The chain task, the reconciler and the failover poller follow the interest by themselves: the
+//! controller hands each one the engine's interest less the needs `POLYZING_SOURCES` switched
+//! off for it ([`served`]), given their watches ([`Controller::with_served`]). With no rule
+//! that needs them they read nothing and open no connection.
+//!
+//! [`NOT_WIRED`] parts do not run in this build: book shards need per-rule-version detector
 //! registrations, which the engine does not share yet.
 //!
 //! **Health.** The controller publishes the interest health reads, the engine's plus the
 //! catalogue while a picker searched, so health needs what runs. Each turn it hands the monitor
 //! a reading, from evidence, for every demanded part not switched off: a [`NOT_WIRED`] part is
 //! down, "not available in this build", so a rule it cannot serve fails `/readyz` and is never
-//! put on `POLYZING_SOURCES`; the catalogue from the results of its rounds (see
+//! put on `POLYZING_SOURCES`; the chain parts, positions, the reconciler and failover have none
+//! from it, since the monitor reads those from the chain task's and the reconciler's watches; the
+//! catalogue from the results of its rounds (see
 //! [`catalogue_reading`]); the lifecycle socket from its counters; and the resolutions poller
 //! from the polls it reports (see [`resolutions_reading`]) once given their watch
 //! ([`Controller::with_resolutions`]), and as starting without one. It ends only with its stop
@@ -66,17 +72,54 @@ pub const RESOLUTIONS_SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
 pub const RESOLUTIONS_FAILED_POLLS: u32 = 3;
 
 /// The parts this build does not run (see the module doc).
-pub const NOT_WIRED: [SourcePart; 9] = [
+pub const NOT_WIRED: [SourcePart; 1] = [SourcePart::ClobBooks];
+
+/// The parts the chain task serves itself: its subscriptions, and the positions it tracks.
+pub const CHAIN_TASK: [SourcePart; 6] = [
     SourcePart::ChainTrades,
     SourcePart::ChainWalletFills,
     SourcePart::ChainWalletTransfers,
     SourcePart::ChainResolutions,
     SourcePart::ChainHeads,
     SourcePart::Positions,
-    SourcePart::Reconciler,
-    SourcePart::Failover,
-    SourcePart::ClobBooks,
 ];
+
+/// `interest` less every need that a part of `parts` serves while it is switched `off`: what
+/// a source that follows the interest by itself is handed, so `POLYZING_SOURCES` stops it as it
+/// stops the controller's own parts. A need goes whole: the chain task follows a wallet on S2
+/// and S3 together, so switching either off stops both.
+#[must_use]
+pub fn served(
+    interest: &Arc<SourceInterest>,
+    parts: &[SourcePart],
+    off: &BTreeSet<SourcePart>,
+) -> Arc<SourceInterest> {
+    let switched_off = |need: &Need| {
+        let alone = SourceInterest {
+            parts: BTreeSet::from([*need]),
+            ..SourceInterest::default()
+        };
+        needed(&alone)
+            .iter()
+            .any(|part| parts.contains(part) && off.contains(part))
+    };
+    if !interest.parts.iter().any(switched_off) {
+        return Arc::clone(interest);
+    }
+    let mut kept = SourceInterest::clone(interest);
+    kept.parts.retain(|need| !switched_off(need));
+    Arc::new(kept)
+}
+
+/// A source that follows the interest by itself, such as the chain task: the parts it serves,
+/// and the watch it follows, on which the controller hands it what it serves (see [`served`]).
+#[derive(Debug)]
+pub struct Served {
+    /// The parts it serves.
+    pub parts: &'static [SourcePart],
+    /// Its interest.
+    pub interest: watch::Sender<Arc<SourceInterest>>,
+}
 
 /// The rules' `interest`, needing the catalogue as well while `picker_open`: what health reads.
 #[must_use]
@@ -168,6 +211,8 @@ pub struct Controller {
     resolutions: Option<watch::Receiver<Polls>>,
     /// The poller's run health reads, while it is demanded.
     polling: Option<Polling>,
+    /// The sources that follow the interest by themselves.
+    served: Vec<Served>,
 }
 
 impl Controller {
@@ -180,6 +225,7 @@ impl Controller {
             waiting_since: None,
             resolutions: None,
             polling: None,
+            served: Vec::new(),
         }
     }
 
@@ -190,6 +236,13 @@ impl Controller {
     #[must_use]
     pub fn with_resolutions(mut self, polls: watch::Receiver<Polls>) -> Self {
         self.resolutions = Some(polls);
+        self
+    }
+
+    /// The controller handing each of `served` the interest it serves, at each turn.
+    #[must_use]
+    pub fn with_served(mut self, served: Vec<Served>) -> Self {
+        self.served = served;
         self
     }
 
@@ -211,6 +264,7 @@ impl Controller {
                 .map(|at| at.saturating_add(SEARCH_DEMAND))
                 .filter(|until| *until > now);
             let engine = Arc::clone(&interest.borrow_and_update());
+            self.serve(&engine);
             let wanted = effective(&engine, picker_until.is_some());
             let demanded = needed(&wanted);
             self.publish(wanted);
@@ -235,6 +289,20 @@ impl Controller {
             syncing.halt().await;
         }
         self.deps.market_state.shutdown().await;
+    }
+
+    /// Hands each served source what it serves of the engine's interest, when that changed.
+    fn serve(&self, engine: &Arc<SourceInterest>) {
+        for source in &self.served {
+            let kept = served(engine, source.parts, &self.deps.off);
+            source.interest.send_if_modified(|current| {
+                let changed = !Arc::ptr_eq(current, &kept) && **current != *kept;
+                if changed {
+                    *current = kept;
+                }
+                changed
+            });
+        }
     }
 
     /// Hands health `wanted` when it differs from what health has.
@@ -347,12 +415,10 @@ impl Controller {
 
 /// A demanded [`NOT_WIRED`] part's reading: down, since nothing serves it.
 fn unwired(part: SourcePart) -> Reading {
-    let why = if part == SourcePart::ClobBooks {
-        "not available in this build: book shards are not wired yet"
-    } else {
-        "not available in this build: the chain source is not wired yet"
-    };
-    noted(Condition::Down, why)
+    noted(
+        Condition::Down,
+        &format!("not available in this build: {part} is not wired yet"),
+    )
 }
 
 /// The running catalogue's reading at `now`, from when it `started` and how its `rounds` went:
@@ -547,6 +613,73 @@ mod tests {
                 SourcePart::Reconciler,
                 SourcePart::Failover,
             ])
+        );
+    }
+
+    #[test]
+    fn served_sources_follow_the_interest_unchanged_while_nothing_is_switched_off() {
+        let every = interest(&[
+            Need::TakerTrades,
+            Need::WalletActivity,
+            Need::Resolutions,
+            Need::Catalogue,
+        ]);
+        let none = BTreeSet::new();
+        assert!(Arc::ptr_eq(&served(&every, &CHAIN_TASK, &none), &every));
+        // A part the source does not serve leaves it alone.
+        let catalogue_off = set(&[SourcePart::GammaCatalogue, SourcePart::Reconciler]);
+        assert!(Arc::ptr_eq(
+            &served(&every, &CHAIN_TASK, &catalogue_off),
+            &every
+        ));
+        let idle = interest(&[]);
+        assert!(
+            served(&idle, &CHAIN_TASK, &set(&SourcePart::ALL))
+                .parts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_switched_off_part_takes_every_need_it_serves_from_the_source() {
+        let every = interest(&[
+            Need::TakerTrades,
+            Need::WalletActivity,
+            Need::Resolutions,
+            Need::Catalogue,
+        ]);
+        let parts = |off: &[SourcePart], serves: &[SourcePart]| {
+            served(&every, serves, &set(off)).parts.clone()
+        };
+        let all = |needs: &[Need]| needs.iter().copied().collect::<BTreeSet<Need>>();
+        // Heads serve every chain need: only the catalogue is left.
+        assert_eq!(
+            parts(&[SourcePart::ChainHeads], &CHAIN_TASK),
+            all(&[Need::Catalogue])
+        );
+        // Either wallet stream takes the followed wallets, S2 and S3 together.
+        assert_eq!(
+            parts(&[SourcePart::ChainWalletTransfers], &CHAIN_TASK),
+            all(&[Need::TakerTrades, Need::Resolutions, Need::Catalogue])
+        );
+        assert_eq!(
+            parts(&[SourcePart::ChainTrades], &CHAIN_TASK),
+            all(&[Need::WalletActivity, Need::Resolutions, Need::Catalogue])
+        );
+        // The reconciler switched off keeps the chain following wallets, and stops itself.
+        let reconciler = [&CHAIN_TASK[..], &[SourcePart::Reconciler]].concat();
+        assert_eq!(
+            parts(&[SourcePart::Reconciler], &CHAIN_TASK),
+            all(&[
+                Need::TakerTrades,
+                Need::WalletActivity,
+                Need::Resolutions,
+                Need::Catalogue,
+            ])
+        );
+        assert_eq!(
+            parts(&[SourcePart::Reconciler], &reconciler),
+            all(&[Need::Resolutions, Need::Catalogue])
         );
     }
 
