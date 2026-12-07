@@ -3380,6 +3380,94 @@ async fn a_later_transfer_a_removal_names_after_it_passed_a_given_up_lapse_is_ta
     assert!(book.after_final.is_empty(), "{:?}", book.after_final);
 }
 
+/// The earlier transfer of a pair, given up once the later one went to the ledger past it, comes
+/// back canonical in the next sweep's range while a sibling lapsed log of its block keeps finality
+/// below both. The ledger then takes it after the later one, on a wallet already stalled: the
+/// position stays unknown, each transfer is taken once, and finality passes both.
+#[tokio::test]
+async fn a_given_up_lapse_a_later_sweep_returns_after_the_later_transfer_leaves_the_position_unknown()
+ {
+    let followed = wallet(81);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let first = Spec::transfer(970, wallet(87), followed, 18, 400_000);
+    let beside = Spec::transfer(972, followed, wallet(87), 19, 50_000);
+    let second = Spec::transfer(971, followed, wallet(87), 18, 100_000);
+    let (_, n) = a_removal_defers_a_lapsed_transfer(
+        &mut rig,
+        followed,
+        vec![first, beside],
+        vec![second],
+        true,
+        false,
+    )
+    .await;
+    let later = n + 1;
+    assert!(
+        rig.cursor() < n,
+        "precondition: the deferred transfer beside keeps finality below block {n}"
+    );
+    assert!(
+        rig.book().stalled.contains(&followed),
+        "precondition: the earlier transfer was given up"
+    );
+    assert!(
+        taken_at(&rig, n).is_empty(),
+        "precondition: the earlier one was not taken"
+    );
+    assert_eq!(
+        taken_at(&rig, later).len(),
+        1,
+        "precondition: the later one was taken"
+    );
+    let head = rig.model().head;
+    let stalled_size = size(&rig, followed, 18);
+    rig.model().range_omit_logs.clear();
+    for _ in 0..120 {
+        if rig.cursor() > later && rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert_eq!(rig.model().head, head, "the head stayed where it was");
+    assert!(
+        rig.cursor() > later,
+        "finality passed both transfers: {}",
+        rig.cursor()
+    );
+    assert_eq!(
+        size(&rig, followed, 18),
+        stalled_size,
+        "the stalled position counts neither transfer again"
+    );
+    let earlier: Vec<LogKey> = taken_at(&rig, n)
+        .into_iter()
+        .filter(|key| key.log_index == 0)
+        .collect();
+    assert_eq!(
+        earlier.len(),
+        1,
+        "precondition: the range returned the earlier transfer and the ledger took it once"
+    );
+    let taken_later = taken_at(&rig, later);
+    assert_eq!(taken_later.len(), 1, "the later transfer was taken once");
+    let book = rig.book();
+    let at = |wanted: LogKey| book.ledger_trace.iter().position(|key| *key == wanted);
+    assert!(
+        at(taken_later[0]) < at(earlier[0]),
+        "precondition: the ledger took the earlier transfer after the later one"
+    );
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(18)))
+            .map(|position| &position.state),
+        Some(&PositionState::Unknown(UnknownReason::FinalityStalled)),
+        "{:?}",
+        book.positions.get(&(followed, token(18)))
+    );
+    assert_eq!(rig.stats().lapsed_owed, 0);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
+
 /// One trade leg's two fills with a transfer between them, all of one transaction, were missed
 /// live and come late below the floor while an earlier lapsed transfer of the transferring
 /// wallet's is deferred: that transfer is given up and its wallet stalled, and the leg goes out
