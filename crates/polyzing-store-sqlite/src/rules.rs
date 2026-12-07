@@ -541,7 +541,10 @@ impl RuleStore for SqliteStore {
                 )
                 .optional()?
                 .ok_or(Fail::Store(StoreError::NotFound))?;
-            if built_in || version != expected.version.get() || status != expected.status.as_str() {
+            // A suspension is the plan's: no save lifts it, whatever the caller read.
+            let suspended = status == RuleStatus::Suspended.as_str();
+            let changed = version != expected.version.get() || status != expected.status.as_str();
+            if built_in || suspended || changed {
                 return Err(Fail::Store(StoreError::Conflict));
             }
             tx.execute(
@@ -938,7 +941,7 @@ mod tests {
         let report = contract::run_rule_save_as(&Stores::default()).await;
         let expected = SuiteReport {
             suite: "rule_save_as",
-            cases: 4,
+            cases: 5,
         };
         assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
     }

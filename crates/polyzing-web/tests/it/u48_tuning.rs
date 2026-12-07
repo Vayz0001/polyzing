@@ -31,13 +31,13 @@ use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::rules::ast::RuleStatus;
 use polyzing_core::rules::firing::Suppression;
 use polyzing_core::seams::{
-    Coverage, PublicRecord, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage,
-    StopTrigger, stop_signal,
+    Coverage, FactSink, FactsItem, PublicRecord, PublicReplay, PublicReplayError, PublicReplayPage,
+    ReplayCoverage, StopTrigger, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_core::time::format_rfc3339;
-use polyzing_engine::engine::{Engine, EngineDeps};
-use polyzing_store::alerts::{AlertFilter, AlertOrigin, AlertStore, NewAlert};
+use polyzing_engine::engine::{Engine, EngineDeps, EngineHandle};
+use polyzing_store::alerts::{AlertFilter, AlertOrigin, AlertStore, NewAlert, NewTransition};
 use polyzing_store::auth::{
     ApiKeyStore, ApiScope, AuditActor, KeyGrant, NewApiKey, NewSource, SourceName, SourceStore,
     UserStore,
@@ -53,6 +53,7 @@ use polyzing_store::tenancy::{TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::prng::XorShift64;
 use polyzing_testkit::tempdir::TempDir;
+use polyzing_web::api::rules_dry_run::public_envelope;
 use polyzing_web::ctx::AppCtx;
 use polyzing_web::server;
 use serde_json::{Map, Value, json};
@@ -74,6 +75,7 @@ const UNSHOWN_PUBLIC: &str =
 
 /// How "Save as shadow" refuses a rule that changed since its page was read.
 const CHANGED: &str = "Nothing was saved: this rule changed since the page was read";
+const BUSY: &str = "The rule was not saved: PolyZing is busy right now. Try again in a moment.";
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -81,13 +83,17 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Public rows as each tenant recorded them: a row is returned only to the tenant it is stored
 /// for, as the seam's implementation does. Records which tenant each window read was for.
+/// A transition naming a public row: the tenant, the rule whose alert it is on, the row's id and
+/// fact, and the transition's number.
+type Naming = (TenantId, RuleId, EventId, FactKey, NonZeroU32);
+
 #[derive(Default)]
 struct FakeReplay {
     rows: Mutex<Vec<(TenantId, Envelope)>>,
     /// Rows a tenant recorded whose fact type does not replay: id and fact.
     opaque: Mutex<Vec<(TenantId, EventId, FactKey)>>,
-    /// Which rule's alert names which row, as the transition the fake reports.
-    named: Mutex<Vec<(TenantId, RuleId, EventId, FactKey)>>,
+    /// Which rule's alert names which row in which of its transitions.
+    named: Mutex<Vec<Naming>>,
     asked: Mutex<Vec<TenantId>>,
 }
 
@@ -109,10 +115,15 @@ impl FakeReplay {
 
     /// `rule`'s alert of `tenant` names the row `id` of `fact` in its fired transition.
     fn name(&self, tenant: TenantId, rule: RuleId, id: EventId, fact: FactKey) {
+        self.name_nth(tenant, rule, id, fact, NonZeroU32::MIN);
+    }
+
+    /// `rule`'s alert of `tenant` names the row `id` of `fact` in its transition `n`.
+    fn name_nth(&self, tenant: TenantId, rule: RuleId, id: EventId, fact: FactKey, n: NonZeroU32) {
         self.named
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((tenant, rule, id, fact));
+            .push((tenant, rule, id, fact, n));
     }
 
     fn asked(&self) -> Vec<TenantId> {
@@ -136,7 +147,7 @@ impl PublicReplay for FakeReplay {
             .unwrap_or_else(PoisonError::into_inner)
             .push(tenant);
         let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        // In the order they were added, which the tests choose: the web must order them itself.
+        // In the order they were added: the order the engine committed them, which the web keeps.
         let mut events: Vec<Envelope> = rows
             .iter()
             .filter(|(owner, event)| {
@@ -177,23 +188,6 @@ impl PublicReplay for FakeReplay {
         Box::pin(async move { Ok(found) })
     }
 
-    fn public_facts<'a>(
-        &'a self,
-        tenant: TenantId,
-        keys: &'a [FactKey],
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
-        let mut found: Vec<Envelope> = self
-            .rows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(owner, event)| *owner == tenant && keys.contains(&event.fact_key))
-            .map(|(_, event)| event.clone())
-            .collect();
-        found.sort_by_key(|event| (event.observed_at, event.id));
-        Box::pin(async move { Ok(found) })
-    }
-
     fn public_record(
         &self,
         tenant: TenantId,
@@ -221,12 +215,50 @@ impl PublicReplay for FakeReplay {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
-                .filter(|(owner, by, row, _)| *owner == tenant && *by == rule && *row == id)
-                .map(|(_, _, _, fact)| transition_id(alert_id(tenant, rule, fact), NonZeroU32::MIN))
+                .filter(|(owner, by, row, _, _)| *owner == tenant && *by == rule && *row == id)
+                .map(|(_, _, _, fact, n)| transition_id(alert_id(tenant, rule, fact), *n))
                 .collect(),
             fact_key,
         });
         Box::pin(async move { Ok(record) })
+    }
+}
+
+/// The public rows the engine committed, read from the store as the app's store-backed replay
+/// reads them: those the tenant's alerts recorded, in the order the engine committed them.
+struct StoredRows(SqliteStore);
+
+impl PublicReplay for StoredRows {
+    fn public_between(
+        &self,
+        tenant: TenantId,
+        from: UtcMillis,
+        to: UtcMillis,
+        limit: NonZeroU32,
+    ) -> BoxFuture<'_, Result<PublicReplayPage, PublicReplayError>> {
+        Box::pin(async move {
+            let found = self
+                .0
+                .public_replay_rows(tenant, from, to, limit)
+                .await
+                .map_err(|_| PublicReplayError::Unavailable)?;
+            Ok(PublicReplayPage {
+                events: found
+                    .rows
+                    .iter()
+                    .filter_map(|row| public_envelope(row).ok())
+                    .collect(),
+                truncated: found.truncated,
+                coverage: ReplayCoverage {
+                    trade: Coverage::Partial,
+                    position_changed: Coverage::None,
+                    book_price_move: Coverage::None,
+                    book_depth_change: Coverage::None,
+                    market_created: Coverage::None,
+                    market_resolution: Coverage::None,
+                },
+            })
+        })
     }
 }
 
@@ -277,6 +309,8 @@ struct Harness {
     tenant: TenantId,
     master: MasterKey,
     replay: Arc<FakeReplay>,
+    /// The engine's facts lane, where public facts arrive.
+    facts: EngineHandle,
     session: String,
     csrf: String,
     _engine: StopTrigger,
@@ -310,9 +344,30 @@ impl Answer {
     }
 }
 
+/// Which public replay a harness wires.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    /// [`FakeReplay`], whose rows the test adds.
+    Fake,
+    /// None: every read answers `NotConfigured`.
+    NotConfigured,
+    /// [`StoredRows`], the rows the engine committed to the store.
+    Stored,
+}
+
 /// The production app over a fresh database, the real engine, the fake public replay (or
 /// none) and a logged-in Owner.
 async fn harness_with(replay: bool, limits: Limits) -> TestResult<Harness> {
+    let replay = if replay {
+        Replay::Fake
+    } else {
+        Replay::NotConfigured
+    };
+    harness_over(replay, limits).await
+}
+
+/// [`harness_with`] with the public replay `replay`.
+async fn harness_over(replay: Replay, limits: Limits) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&clock)).await?;
@@ -339,7 +394,7 @@ async fn harness_with(replay: bool, limits: Limits) -> TestResult<Harness> {
         clock,
         entitlements,
         ingest: Arc::new(handle.clone()),
-        engine: Arc::new(handle),
+        engine: Arc::new(handle.clone()),
         committed: base.committed,
         storage: base.storage,
         enrich: base.enrich,
@@ -347,10 +402,10 @@ async fn harness_with(replay: bool, limits: Limits) -> TestResult<Harness> {
         health: base.health,
         market_search: base.market_search,
         wallet_status: base.wallet_status,
-        public_replay: if replay {
-            Arc::clone(&fake) as Arc<dyn PublicReplay>
-        } else {
-            base.public_replay
+        public_replay: match replay {
+            Replay::Fake => Arc::clone(&fake) as Arc<dyn PublicReplay>,
+            Replay::NotConfigured => base.public_replay,
+            Replay::Stored => Arc::new(StoredRows(store.clone())),
         },
         destination_kinds: base.destination_kinds,
         api_key_pepper: Arc::new(master.api_key_pepper_subkey()?),
@@ -363,6 +418,7 @@ async fn harness_with(replay: bool, limits: Limits) -> TestResult<Harness> {
         tenant,
         master,
         replay: fake,
+        facts: handle,
         session: String::new(),
         csrf: String::new(),
         _engine: stop,
@@ -2013,8 +2069,7 @@ async fn explain_reads_a_public_event_only_for_the_tenant_whose_alert_names_it()
 }
 
 #[tokio::test]
-async fn a_shadow_panel_looks_up_its_public_matches_and_counts_the_ones_it_cannot_show()
--> TestResult {
+async fn a_shadow_panel_counts_its_public_matches_and_shows_none_of_them() -> TestResult {
     let h = harness().await?;
     let owner = h
         .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
@@ -2030,7 +2085,8 @@ async fn a_shadow_panel_looks_up_its_public_matches_and_counts_the_ones_it_canno
     }
     let matched = trade(1, 900, Duration::from_secs(600))?;
     h.replay.add(h.tenant, matched.clone());
-    // A match with no row the tenant may read: a shadow rule records no alert.
+    // A match with no row the tenant may read: a shadow rule records no alert. Neither is shown:
+    // a suppression names only its fact, not which content of it matched.
     let unrecorded = trade(3, 900, Duration::from_secs(300))?;
     let now = SystemClock.now();
     let shadow = |fact: &FactKey, ago: u64| {
@@ -2059,9 +2115,9 @@ async fn a_shadow_panel_looks_up_its_public_matches_and_counts_the_ones_it_canno
         "{}",
         page.text
     );
-    assert_eq!(page.text.matches("<pre>").count(), 1, "{}", page.text);
+    assert_eq!(page.text.matches("<pre>").count(), 0, "{}", page.text);
     assert!(
-        page.text.contains(&format!("1 {UNSHOWN_PUBLIC}")),
+        page.text.contains(&format!("2 {UNSHOWN_PUBLIC}")),
         "{}",
         page.text
     );
@@ -2105,11 +2161,12 @@ async fn a_full_window_keeps_the_first_committed_events_when_a_backdated_one_arr
     let (source, _) = h.writer("app").await?;
     let now = SystemClock.now();
     let ago = |seconds: u64| now.saturating_sub(Duration::from_secs(seconds));
-    // The first event committed occurred last in the window; a full page of others follows it,
-    // then one backdated to the start of the window.
+    // The first event committed occurred last in the window; more than a full page of others
+    // follows it, two past the limit, so ordering by occurrence anywhere before the limit would
+    // leave it out; then one backdated to the start of the window.
     let first = connector_row(h.tenant, source, ago(60), ago(60));
     h.commit(vec![BatchItem::Event(first.clone())]).await?;
-    let fillers: Vec<BatchItem> = (0..9_999_u64)
+    let fillers: Vec<BatchItem> = (0..10_000_u64)
         .map(|n| BatchItem::Event(connector_row(h.tenant, source, ago(7_200 + n), ago(50))))
         .collect();
     for chunk in fillers.chunks(1_000) {
@@ -2153,13 +2210,14 @@ fn once_trade_rule() -> Value {
 }
 
 #[tokio::test]
-async fn public_rows_are_decided_in_the_order_they_were_observed_not_their_block_order()
+async fn public_rows_are_decided_in_the_replays_commit_order_not_by_observation_or_block()
 -> TestResult {
     let h = harness().await?;
     let reader = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
     let now = SystemClock.now();
     let ago = |minutes: u64| now.saturating_sub(Duration::from_secs(minutes * 60));
-    // The older block was observed later; the replay hands the rows over out of order.
+    // The engine committed the older block first though it was observed later, as a source can
+    // stamp an event and hand it over after one it observed later.
     let older_block = seen(trade(1, 900, Duration::ZERO)?, ago(20), ago(5));
     let newer_block = seen(trade(2, 900, Duration::ZERO)?, ago(10), ago(15));
     h.replay.add(h.tenant, older_block.clone());
@@ -2170,15 +2228,15 @@ async fn public_rows_are_decided_in_the_order_they_were_observed_not_their_block
         .ok()?;
     let decision =
         |event: &Envelope| predicted(&answer.json, event.id).map(|trace| trace["decision"].clone());
-    // The engine took the leg observed first, so its once fire went there.
+    // The engine took the leg it committed first, so its once fire went there.
     assert_eq!(
-        decision(&newer_block),
+        decision(&older_block),
         Some(json!("fires")),
         "{}",
         answer.json
     );
     assert_eq!(
-        decision(&older_block),
+        decision(&newer_block),
         Some(json!("suppressed")),
         "{}",
         answer.json
@@ -2403,5 +2461,314 @@ async fn explain_returns_the_decision_recorded_on_a_public_row_that_does_not_rep
         .call(Some(&theirs), Method::GET, &path(their_rule), None)
         .await?;
     assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text);
+    Ok(())
+}
+
+// --- Fix round 4: engine order, shadow evidence, explain metadata -------------------------------
+
+impl Harness {
+    /// Waits until `rule` has an alert on `event`'s fact: the engine committed the batch.
+    async fn alerted(&self, rule: RuleId, event: &Envelope) -> TestResult {
+        let deadline = SystemClock.now().saturating_add(Duration::from_secs(30));
+        while self
+            .store
+            .alert_for_fact(self.tenant, rule, &event.fact_key)
+            .await?
+            .is_none()
+        {
+            if SystemClock.now() > deadline {
+                return Err(format!("no alert of {rule} on {}", event.fact_key).into());
+            }
+            SystemClock
+                .sleep_until(SystemClock.now().saturating_add(Duration::from_millis(20)))
+                .await;
+        }
+        Ok(())
+    }
+
+    /// The shadow panel of `rule`'s editor.
+    async fn shadow_panel(&self, rule: RuleId) -> TestResult<String> {
+        let page = self
+            .page(Method::GET, &format!("/rules/{rule}/edit"), None)
+            .await?
+            .ok()?;
+        Ok(between(&page.text, "<section id=\"shadow\"", "</section>")
+            .ok_or_else(|| page.text.clone())?
+            .to_owned())
+    }
+}
+
+#[tokio::test]
+async fn a_dry_run_gives_a_once_fire_to_the_leg_the_engine_took_first_not_the_one_observed_first()
+-> TestResult {
+    let h = harness_over(Replay::Stored, Limits::default()).await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    // Every leg alerts, so the tenant records both rows; the once rule fires on the first taken.
+    let every = h.rule(&owner, &trade_rule()).await?;
+    let once = h.rule(&owner, &once_trade_rule()).await?;
+    // Chain facts older than a rule's first activation are recorded, not alerted: both legs come
+    // after it.
+    SystemClock
+        .sleep_until(
+            SystemClock
+                .now()
+                .saturating_add(Duration::from_millis(1_500)),
+        )
+        .await;
+    // A source stamped the first leg, then handed it over after a leg it observed earlier.
+    let taken_first = trade(1, 900, Duration::ZERO)?;
+    let mut observed_first = trade(2, 900, Duration::ZERO)?;
+    observed_first.observed_at = taken_first
+        .observed_at
+        .saturating_sub(Duration::from_secs(1));
+    for leg in [&taken_first, &observed_first] {
+        h.facts.send(FactsItem::Fact(Box::new(leg.clone()))).await?;
+        h.alerted(every, leg).await?;
+    }
+    let engine_fired = |leg: &Envelope| {
+        let fact = leg.fact_key.clone();
+        let store = h.store.clone();
+        let tenant = h.tenant;
+        async move { store.alert_for_fact(tenant, once, &fact).await }
+    };
+    assert!(engine_fired(&taken_first).await?.is_some());
+    assert!(engine_fired(&observed_first).await?.is_none());
+
+    let answer = h
+        .dry_run(&owner, &json!({"rule": once_trade_rule()}))
+        .await?
+        .ok()?;
+    let decision =
+        |event: &Envelope| predicted(&answer.json, event.id).map(|trace| trace["decision"].clone());
+    assert_eq!(
+        decision(&taken_first),
+        Some(json!("fires")),
+        "{}",
+        answer.json
+    );
+    assert_eq!(
+        decision(&observed_first),
+        Some(json!("suppressed")),
+        "{}",
+        answer.json
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shadow_match_is_not_shown_as_the_content_another_rule_alerted_on_in_its_batch()
+-> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let mut body = trade_rule();
+    body["enabled"] = json!(false);
+    let shadow = h.rule(&owner, &body).await?;
+    h.set_status(&owner, shadow, "shadow").await?.ok()?;
+    let alerting = h.rule(&owner, &trade_rule()).await?;
+    // One batch: the shadow rule matched X, and the active rule alerted on Y, another content of
+    // the same fact. Both were observed before the batch's time, and only Y has a row.
+    let now = SystemClock.now();
+    let x = trade(1, 900, Duration::from_secs(120))?;
+    let y = trade(1, 950, Duration::from_secs(60))?;
+    assert_eq!(x.fact_key, y.fact_key);
+    h.commit(vec![
+        public_row(&y)?,
+        public_alert(h.tenant, alerting, &y)?,
+        BatchItem::Suppression(NewSuppression {
+            tenant: h.tenant,
+            rule: shadow,
+            version: RuleVersion::FIRST,
+            fact: x.fact_key.clone(),
+            reason: Suppression::Shadow,
+            at: now,
+        }),
+    ])
+    .await?;
+    h.replay.add(h.tenant, y.clone());
+    h.replay.name(h.tenant, alerting, y.id, y.fact_key.clone());
+
+    let panel = h.shadow_panel(shadow).await?;
+    assert!(panel.contains("It matched 1 times"), "{panel}");
+    assert_eq!(panel.matches("<pre>").count(), 0, "{panel}");
+    assert!(panel.contains(&format!("1 {UNSHOWN_PUBLIC}")), "{panel}");
+
+    // A content of the fact that only another tenant recorded changes nothing.
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other")?, now)
+        .await?;
+    let z = trade(1, 990, Duration::from_secs(30))?;
+    h.commit(vec![
+        public_row(&z)?,
+        public_alert(other, RuleId::new(now), &z)?,
+    ])
+    .await?;
+    h.replay.add(other, z.clone());
+    assert_eq!(h.shadow_panel(shadow).await?, panel);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_reports_the_version_severity_and_state_of_the_transitions_naming_the_event()
+-> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(
+            h.tenant,
+            &[
+                ApiScope::RulesRead,
+                ApiScope::RulesWrite,
+                ApiScope::AlertsRead,
+            ],
+            None,
+        )
+        .await?;
+    let rule = h.rule(&owner, &trade_rule()).await?;
+    // One alert of the rule: fired on X under version 1, updated by Y under version 2, then
+    // retracted.
+    let x = trade(1, 900, Duration::from_secs(600))?;
+    let y = trade(1, 950, Duration::from_secs(300))?;
+    let alert = alert_id(h.tenant, rule, &x.fact_key);
+    let transition =
+        |n: u32, kind: TransitionKind, event: Option<&Envelope>| -> TestResult<BatchItem> {
+            let n = NonZeroU32::new(n).ok_or("n")?;
+            Ok(BatchItem::Transition(NewTransition {
+                tenant: h.tenant,
+                fact_revision: 0,
+                content_hash: ContentHash::of_json(&event_v1(&y)?["payload"]),
+                finality: y.finality,
+                transition: AlertTransition {
+                    alert_id: alert,
+                    id: transition_id(alert, n),
+                    n,
+                    kind,
+                    at: y.observed_at,
+                    rule_id: rule,
+                    rule_version: RuleVersion::new(2).ok_or("version")?,
+                    severity: Severity::Warn,
+                    facts: Map::new(),
+                    corrects: None,
+                },
+                event: event.map(|event| event.id),
+                deliveries: Vec::new(),
+            }))
+        };
+    h.commit(vec![
+        public_row(&x)?,
+        public_row(&y)?,
+        public_alert(h.tenant, rule, &x)?,
+    ])
+    .await?;
+    h.commit(vec![transition(2, TransitionKind::Updated, Some(&y))?])
+        .await?;
+    h.commit(vec![transition(3, TransitionKind::Retracted, None)?])
+        .await?;
+    for event in [&x, &y] {
+        h.replay.add(h.tenant, event.clone());
+    }
+    h.replay.name(h.tenant, rule, x.id, x.fact_key.clone());
+    h.replay.name_nth(
+        h.tenant,
+        rule,
+        y.id,
+        y.fact_key.clone(),
+        NonZeroU32::new(2).ok_or("n")?,
+    );
+    let explain = async |event: &Envelope| -> TestResult<Value> {
+        let answer = h
+            .call(
+                Some(&owner),
+                Method::GET,
+                &format!("/v1/events/{}/explain?rule={rule}", event.id),
+                None,
+            )
+            .await?
+            .ok()?;
+        Ok(answer.json["recorded"]["alert"].clone())
+    };
+
+    let on_x = explain(&x).await?;
+    assert_eq!(on_x["rule_version"], 1, "{on_x}");
+    assert_eq!(on_x["severity"], "info", "{on_x}");
+    assert_eq!(on_x["state"], "open", "{on_x}");
+    assert_eq!(
+        on_x["transitions"].as_array().map(Vec::len),
+        Some(1),
+        "{on_x}"
+    );
+    let on_y = explain(&y).await?;
+    assert_eq!(on_y["rule_version"], 2, "{on_y}");
+    assert_eq!(on_y["severity"], "warn", "{on_y}");
+    assert_eq!(on_y["state"], "open", "{on_y}");
+    assert_eq!(on_y["transitions"][0]["n"], 2, "{on_y}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_editor_form_without_a_readable_version_and_status_is_refused_before_the_rule_is_checked()
+-> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let rule = h.rule(&owner, &trade_rule()).await?;
+    let path = format!("/rules/{rule}/edit");
+    let mut form = form_of(&h.page(Method::GET, &path, None).await?.ok()?.text)?;
+    // A rule with a problem: refused for the form, not checked.
+    form.set("name", "");
+    for based_on in ["1/promoted", "0/active", "active", ""] {
+        form.set("based_on", based_on);
+        let answer = h.press(&path, &form, "save_shadow").await?;
+        assert_eq!(
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{based_on:?}: {}",
+            answer.text
+        );
+    }
+    // Malformed, it does not read whatever the button.
+    form.set("based_on", "1/promoted");
+    let answer = h.press(&path, &form, "validate").await?;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn save_as_shadow_shows_a_closed_writer_as_a_notice_and_keeps_the_draft() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let (source, _) = h.writer("app").await?;
+    let body = connector_rule(
+        source,
+        &json!({"where": {"field": "event.kind", "op": "starts_with", "value": "app."}}),
+    );
+    let rule = h.rule(&owner, &body).await?;
+    let path = format!("/rules/{rule}/edit");
+    let mut form = form_of(&h.page(Method::GET, &path, None).await?.ok()?.text)?;
+    form.set("name", "Edited while the writer was down");
+    let mut fresh = form_of(&h.page(Method::GET, "/rules/new", None).await?.ok()?.text)?;
+    fresh.set("name", "Created while the writer was down");
+    fresh.set("source", &source.to_string());
+    fresh.set("event_kinds", "app.*");
+    let before = h.store.rule(h.tenant, rule).await?.ok_or("gone")?;
+
+    // A closed writer answers `StoreError::Closed`, the busy-writer refusal a test can bring
+    // about without filling the writer's queue.
+    h.store.close().await?;
+    for (at, form, draft) in [
+        (path.as_str(), &form, "Edited while the writer was down"),
+        ("/rules/new", &fresh, "Created while the writer was down"),
+    ] {
+        let refused = h.press(at, form, "save_shadow").await?.ok()?;
+        assert!(refused.text.contains(BUSY), "{at}: {}", refused.text);
+        assert!(refused.text.contains(draft), "{at}: the draft is kept");
+    }
+    assert_eq!(h.store.rule(h.tenant, rule).await?, Some(before));
     Ok(())
 }

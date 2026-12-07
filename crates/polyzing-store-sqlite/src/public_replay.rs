@@ -16,15 +16,18 @@
 //! on fields that read as unknown. A recorded decision needs no replay, so
 //! [`SqliteStore::public_record`] answers for any fact type.
 //!
-//! Rows come in the order the engine committed them: `observed_at`, then the rowid, which the
-//! single writer assigns in commit order (never the event id, which is random within a
-//! millisecond). Window reads start from the tenant's own transitions, so other tenants' rows
-//! never cost them time.
+//! Rows come in the order the engine committed them: by rowid, which the single writer assigns
+//! in commit order. The engine writes a row in the batch that first raised an alert on its
+//! content, as it decides that batch's items in order, so rowid order is the engine's decision
+//! order. Never `observed_at`, a source's timestamp that a later-observed event can carry while
+//! reaching the engine first, nor the event id, which is random within a millisecond. A row the
+//! pruner removed and a later batch wrote again takes a new rowid, the time it was decided
+//! again. Window reads start from the tenant's own transitions, so other tenants' rows never
+//! cost them time.
 
 use std::num::NonZeroU32;
 
 use polyzing_core::clock::UtcMillis;
-use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{EventId, RuleId, TenantId, TransitionId};
 use polyzing_core::seams::PublicRecord;
 use polyzing_store::error::StoreResult;
@@ -32,7 +35,6 @@ use polyzing_store::events::StoredPublicEvent;
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::batch::col;
-use crate::batch::col::Query;
 use crate::store::SqliteStore;
 use crate::tenancy::tenant_key;
 
@@ -54,7 +56,7 @@ const RECORDED: &str = "EXISTS (SELECT 1 FROM alert_transitions t \
                                 WHERE t.event_id = p.id AND t.tenant_id = ?1)";
 
 /// The order the engine committed rows in.
-const COMMIT_ORDER: &str = "p.observed_at, p.rowid";
+const COMMIT_ORDER: &str = "p.rowid";
 
 /// A window's public rows as one tenant may read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,44 +141,6 @@ impl SqliteStore {
                 ))?
                 .query_row(params![tenant_key(tenant), id.as_uuid().as_bytes()], stored)
                 .optional()
-            })
-            .await
-    }
-
-    /// The rows of the facts among `keys` that `tenant` recorded (see the module docs), in the
-    /// order the engine committed them, leaving out every fact with more than one stored
-    /// content: a shadow match names only its fact, so which content it was cannot be told.
-    /// Meant for a page of facts, such as a shadow panel's first matches: every key is one bound
-    /// parameter.
-    ///
-    /// # Errors
-    ///
-    /// `StoreError::TimedOut` past the read connections' time limit, and any other store error.
-    pub async fn public_facts_recorded(
-        &self,
-        tenant: TenantId,
-        keys: &[FactKey],
-    ) -> StoreResult<Vec<StoredPublicEvent>> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let keys: Vec<String> = keys.iter().map(|key| key.as_str().to_owned()).collect();
-        self.reads()
-            .with(move |tx| {
-                let mut query = Query::new(&format!(
-                    "SELECT {COLUMNS} FROM public_events p
-                     WHERE {REPLAYABLE}
-                       AND NOT EXISTS (SELECT 1 FROM public_events o
-                                       WHERE o.fact_key = p.fact_key AND o.id <> p.id)
-                       AND EXISTS (SELECT 1 FROM alert_transitions t
-                                   WHERE t.event_id = p.id AND t.tenant_id = "
-                ));
-                query
-                    .bind(tenant_key(tenant).to_vec())
-                    .sql(")")
-                    .any_of("p.fact_key", keys)
-                    .sql(&format!(" ORDER BY {COMMIT_ORDER}"));
-                query.rows(tx, stored)
             })
             .await
     }

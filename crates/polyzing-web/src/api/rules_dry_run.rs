@@ -13,8 +13,8 @@
 //! rule instead of reporting 0 matches. Reads run on the web's read connections, which stop a
 //! read after 2 s (`StoreError::TimedOut`, answered 503).
 //!
-//! Every event is decided alone, at the time it was committed: the engine decides batches, and
-//! stored rows do not keep them, so each answer says where the engine can differ.
+//! Every event is decided alone, at its recorded observation time: the engine decides batches,
+//! and stored rows do not keep them, so each answer says where the engine can differ.
 //!
 //! Explain answers the recorded decision of one rule on one event, the tenant's own or a public
 //! row one of its alerts recorded: the alert or suppressions the engine committed on the event
@@ -27,9 +27,10 @@
 //!
 //! [`shadow_matches`] is the rule editor's shadow panel: a shadow rule's matches in the last
 //! hour, before frequency limits, with the first 20 rendered in the rule's first route's format,
-//! looked up by their facts. A public match whose content cannot be established (no alert of the
-//! tenant recorded it, or its fact has another stored content) is counted and said to be
-//! unshowable, never left out silently or shown as another content.
+//! looked up by their facts. A suppression names only its fact, never which content of it
+//! matched, so a public match is counted and said to be unshowable: never left out silently, and
+//! never shown as a content it may not have been. The tenant's own events have one content per
+//! fact, `evt:<id>`, so they are shown.
 //!
 //! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
@@ -73,7 +74,7 @@ use polyzing_core::seams::{Coverage, PublicRecord, PublicReplayError};
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_core::time::parse_rfc3339;
 use polyzing_engine::activate::{SnapshotRefs, policy};
-use polyzing_store::alerts::{AlertDetail, AlertState};
+use polyzing_store::alerts::AlertDetail;
 use polyzing_store::auth::ApiScope;
 use polyzing_store::error::StoreError;
 use polyzing_store::events::{StoredEvent, StoredPublicEvent};
@@ -110,8 +111,8 @@ const SHADOW_HOW: &str = "A shadow rule counts its live matches without alerts; 
                           shadow\" in the editor.";
 
 /// What a dry run cannot tell from stored rows, in every answer.
-pub(crate) const DECIDED_ALONE: &str = "Each event is decided on its own, at the time it was \
-    committed. The engine decides events in batches: it measures a chain event's max_age against \
+pub(crate) const DECIDED_ALONE: &str = "Each event is decided on its own, at its recorded \
+    observation time. The engine decides events in batches: it measures a chain event's max_age against \
     the newest block of its whole batch and counts the daily delivery cap on the batch's clock. \
     Stored rows do not keep their batches, so near a burst of blocks or midnight the engine can \
     decide differently.";
@@ -335,17 +336,14 @@ async fn rows<S: WebStore>(
             .public_between(tenant, from, to, SCAN_LIMIT)
             .await
         {
-            Ok(mut page) => {
-                // Stable: rows observed at the same time keep the replay's order, the order they
-                // were committed in; their ids are random within a millisecond.
-                page.events.sort_by_key(|event| event.observed_at);
-                Ok(Rows {
-                    coverage: coverage(kind, Some(&page.coverage)),
-                    events: page.events,
-                    truncated: page.truncated,
-                    unreadable: 0,
-                })
-            }
+            // In the replay's order, the order the engine committed them: never re-sorted by a
+            // source's timestamp, which a later-observed event can carry while arriving first.
+            Ok(page) => Ok(Rows {
+                coverage: coverage(kind, Some(&page.coverage)),
+                events: page.events,
+                truncated: page.truncated,
+                unreadable: 0,
+            }),
             Err(PublicReplayError::NotConfigured) => Ok(Rows {
                 events: Vec::new(),
                 coverage: coverage(kind, None),
@@ -671,7 +669,9 @@ fn version_at(
         })
 }
 
-/// The recorded alert, its delivery rows when `detail` allows, and the suppressions.
+/// The recorded alert, its delivery rows when `detail` allows, and the suppressions. The alert's
+/// `rule_version`, `severity` and `state` are those of the last of its transitions given, the
+/// ones that name the event explained.
 fn recorded_json(
     alert: Option<&AlertDetail>,
     suppressions: &[SuppressionRow],
@@ -681,6 +681,14 @@ fn recorded_json(
         None => Value::Null,
         Some(alert) => {
             let summary = &alert.summary;
+            // The decision on this event is its own transitions, the last of them: never the
+            // alert's summary, which follows its latest transition on any content of its fact.
+            let last = alert
+                .transitions
+                .iter()
+                .map(|row| &row.transition)
+                .max_by_key(|transition| transition.n)
+                .ok_or_else(|| internal("a recorded alert has no transition"))?;
             let transitions = alert
                 .transitions
                 .iter()
@@ -695,15 +703,15 @@ fn recorded_json(
                     }))
                 })
                 .collect::<Result<Vec<_>, ApiError>>()?;
-            let state = match summary.state {
-                AlertState::Open => "open",
-                AlertState::Cleared => "cleared",
-                AlertState::Retracted => "retracted",
+            let state = match last.kind {
+                TransitionKind::Fired | TransitionKind::Updated => "open",
+                TransitionKind::Cleared => "cleared",
+                TransitionKind::Retracted => "retracted",
             };
             json!({
                 "id": summary.id.to_string(),
-                "rule_version": summary.rule_version.get(),
-                "severity": summary.severity.as_str(),
+                "rule_version": last.rule_version.get(),
+                "severity": last.severity.as_str(),
                 "state": state,
                 "created_at": time(summary.created_at)?,
                 "transitions": transitions,
@@ -959,21 +967,9 @@ pub(crate) struct ShadowMatches {
     /// How many of the first ones could not be shown because their event is no longer stored or
     /// does not render.
     pub(crate) unshown: usize,
-    /// How many of the first ones are public facts whose matched content cannot be shown:
-    /// counted, but a public match is shown only when one of the tenant's own alerts recorded
-    /// it and it is the only content of its fact stored, observed by the time of the match.
+    /// How many of the first ones are public facts: counted, never shown, since a suppression
+    /// names only its fact and not which of its contents matched.
     pub(crate) public_unshown: usize,
-}
-
-/// Why a shadow panel could not be read.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ShadowError {
-    /// A store read failed or timed out.
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    /// The public rows could not be read just now.
-    #[error(transparent)]
-    Public(#[from] PublicReplayError),
 }
 
 /// The shadow panel of `rule` at `now`: its recorded shadow suppressions of the last hour, the
@@ -982,7 +978,7 @@ pub(crate) async fn shadow_matches<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
     rule: &StoredRule,
-) -> Result<ShadowMatches, ShadowError> {
+) -> Result<ShadowMatches, StoreError> {
     let now = ctx.clock.now();
     let from = now.saturating_sub(SHADOW_WINDOW);
     let kept = ctx
@@ -1044,62 +1040,23 @@ pub(crate) async fn shadow_matches<S: WebStore>(
     })
 }
 
-/// The events of `rows` that can still be read, in their order, and how many public facts
-/// among them have no content the panel can show as the one matched. The tenant's own events are read by id, at most
-/// [`RENDERED_MAX`] point reads run together; public facts are looked up by key, in one read
-/// through [`PublicReplay`] that returns only rows the tenant's own alerts recorded.
+/// The tenant's own events of `rows` that can still be read, in their order, and how many of
+/// `rows` are public facts, which are not shown: a suppression names only its fact, and nothing
+/// links it to the content that matched. The tenant's own events are read by id, at most
+/// [`RENDERED_MAX`] point reads run together.
 async fn shadow_events<S: WebStore>(
     ctx: &AppCtx<S>,
     tenant: TenantId,
     rows: &[&SuppressionRow],
-) -> Result<(Vec<Envelope>, usize), ShadowError> {
+) -> Result<(Vec<Envelope>, usize), StoreError> {
     let own: Vec<EventId> = rows.iter().filter_map(|row| own_event(row)).collect();
-    let mut keys: Vec<FactKey> = rows
-        .iter()
-        .filter(|row| own_event(row).is_none())
-        .map(|row| row.fact.clone())
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let (stored, public) = tokio::try_join!(
-        async {
-            try_join_all(own.iter().map(|id| ctx.store.event(tenant, *id)))
-                .await
-                .map_err(ShadowError::from)
-        },
-        async {
-            if keys.is_empty() {
-                return Ok(Vec::new());
-            }
-            match ctx.public_replay.public_facts(tenant, &keys).await {
-                Ok(found) => Ok(found),
-                Err(PublicReplayError::NotConfigured) => Ok(Vec::new()),
-                Err(error) => Err(ShadowError::from(error)),
-            }
-        }
-    )?;
-    let own: Vec<Envelope> = stored
+    let stored = try_join_all(own.iter().map(|id| ctx.store.event(tenant, *id))).await?;
+    let events = stored
         .iter()
         .flatten()
         .filter_map(|row| envelope_of(row).ok())
         .collect();
-    let mut events = Vec::with_capacity(rows.len());
-    let mut public_unshown = 0;
-    for row in rows {
-        if let Some(id) = own_event(row) {
-            events.extend(own.iter().find(|event| event.id == id).cloned());
-            continue;
-        }
-        // A suppression names only its fact. The content it matched is known only when the fact
-        // has a single content, observed by the time of the match; a later content, or one of
-        // several, could be another event than the one matched.
-        let mut contents = public.iter().filter(|event| event.fact_key == row.fact);
-        match (contents.next(), contents.next()) {
-            (Some(only), None) if only.observed_at <= row.at => events.push(only.clone()),
-            _ => public_unshown += 1,
-        }
-    }
-    Ok((events, public_unshown))
+    Ok((events, rows.len() - own.len()))
 }
 
 /// The tenant's own event a suppression names: connector and system facts are `evt:<id>`.

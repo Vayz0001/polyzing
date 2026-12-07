@@ -14,7 +14,6 @@ use std::num::NonZeroU32;
 use futures_util::future::BoxFuture;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::envelope::Envelope;
-use polyzing_core::event::fact::FactKey;
 use polyzing_core::ids::{EventId, RuleId, TenantId};
 use polyzing_core::seams::{
     Coverage, PublicRecord, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage,
@@ -86,21 +85,6 @@ impl PublicReplay for StoredPublicReplay {
                 .await
                 .map_err(unavailable)?;
             Ok(row.as_ref().and_then(readable))
-        })
-    }
-
-    fn public_facts<'a>(
-        &'a self,
-        tenant: TenantId,
-        keys: &'a [FactKey],
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
-        Box::pin(async move {
-            let rows = self
-                .store
-                .public_facts_recorded(tenant, keys)
-                .await
-                .map_err(unavailable)?;
-            Ok(envelopes(&rows))
         })
     }
 
@@ -430,14 +414,6 @@ mod tests {
         );
         assert_eq!(w.replay.public_event(w.a, theirs.id).await.unwrap(), None);
         assert_eq!(w.replay.public_event(w.c, mine.id).await.unwrap(), None);
-        let keys = [mine.fact_key.clone(), theirs.fact_key.clone()];
-        assert_eq!(w.replay.public_facts(w.a, &keys).await.unwrap(), vec![mine]);
-        assert_eq!(
-            w.replay.public_facts(w.b, &keys).await.unwrap(),
-            vec![theirs]
-        );
-        assert!(w.replay.public_facts(w.c, &keys).await.unwrap().is_empty());
-        assert!(w.replay.public_facts(w.a, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -455,8 +431,6 @@ mod tests {
             .unwrap();
         assert!(page.events.is_empty());
         assert_eq!(page.coverage.trade, Coverage::None);
-        let keys = [followed.fact_key.clone()];
-        assert!(w.replay.public_facts(w.a, &keys).await.unwrap().is_empty());
         assert_eq!(w.replay.public_event(w.a, followed.id).await.unwrap(), None);
     }
 
@@ -490,9 +464,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&b.events), vec![second.id]);
-        // Which of the two contents a shadow match was cannot be told, so neither is returned.
-        let keys = [first.fact_key.clone()];
-        assert!(w.replay.public_facts(w.a, &keys).await.unwrap().is_empty());
         assert_eq!(w.replay.public_event(w.a, second.id).await.unwrap(), None);
     }
 
@@ -605,10 +576,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&page.events), expected);
-        let keys: Vec<FactKey> = order.iter().map(|event| event.fact_key.clone()).collect();
+    }
+
+    #[tokio::test]
+    async fn a_row_observed_earlier_but_committed_later_comes_later() {
+        let w = world().await;
+        let seen = |mut event: Envelope, observed: UtcMillis| {
+            event.observed_at = observed;
+            event
+        };
+        // The engine took the later observation first: a source can stamp an event and hand it
+        // over after another one observed after it.
+        let observed_later = seen(leg(1, 900, minutes_ago(30)), minutes_ago(5));
+        let observed_earlier = seen(leg(2, 900, minutes_ago(30)), minutes_ago(10));
+        for event in [&observed_later, &observed_earlier] {
+            commit(&w.store, vec![row(event), alert(w.a, event)]).await;
+        }
+        let page = w
+            .replay
+            .public_between(w.a, NOW.saturating_sub(DAY), NOW, LIMIT)
+            .await
+            .unwrap();
         assert_eq!(
-            ids(&w.replay.public_facts(w.a, &keys).await.unwrap()),
-            expected
+            ids(&page.events),
+            vec![observed_later.id, observed_earlier.id]
         );
     }
 

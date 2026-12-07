@@ -542,11 +542,16 @@ pub trait RuleStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<ConfigRevision>> + Send;
 
     /// Saves `body` as the rule's next version and sets its status to `status.change` in one
-    /// transaction, only while the rule is still at `status.expected`: `StoreError::Conflict`
-    /// when its version or status changed since the caller read it, or for the built-in system
-    /// rule, and nothing is applied then. Routes, limits and the other errors as for
-    /// [`save_rule`](Self::save_rule). The editor's "Save as shadow" saves through this, so a
-    /// concurrent Promote cannot land between the body and the status (A §6.8).
+    /// transaction, only while the rule's current version and status are `status.expected`:
+    /// `StoreError::Conflict` when they differ, for the built-in system rule, and for a rule the
+    /// plan suspended, whatever `status.expected` says; nothing is applied then. Routes, limits
+    /// and the other errors as for [`save_rule`](Self::save_rule). The editor's "Save as
+    /// shadow" saves through this, so a Promote cannot land between the body and the status
+    /// (A §6.8).
+    ///
+    /// It compares the current version and status, not their history: a status changed and
+    /// changed back since the caller read the rule, such as a Promote and then a return to
+    /// shadow, is not detected.
     ///
     /// A backend without it answers `StoreError::Backend` and changes nothing.
     fn save_rule_as(

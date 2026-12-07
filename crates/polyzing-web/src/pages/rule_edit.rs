@@ -29,6 +29,7 @@
 //! schedules (U23) are not edited here: a route only picks its `quiet` behaviour.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use askama::Template;
 use axum::Router;
@@ -54,7 +55,8 @@ use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api, failed};
 use super::login::page;
 use super::presets::{Preset, PresetError, SourceChoice};
 use super::rules::{
-    Applied, Notice, PageReply, Stop, apply, limit_text, page_csrf, store_failure, unreadable_form,
+    Applied, Notice, PageReply, Stop, apply, page_csrf, refusal_text, store_failure,
+    unreadable_form,
 };
 use crate::api::rules::ApiError;
 use crate::api::rules_dry_run::{ShadowMatches, dry_run_answer, shadow_matches};
@@ -104,9 +106,31 @@ struct Draft {
     extra: String,
     /// The name of a Discord webhook "+ new" adds.
     new_destination: String,
-    /// The version and status of the stored rule the page was read at, as `<version>/<status>`;
-    /// empty for a new rule. "Save as shadow" saves only while the rule is still so.
-    based_on: String,
+    /// The version and status of the stored rule the page was read at; `None` for a new rule.
+    /// "Save as shadow" saves only while the rule is still so.
+    based_on: Option<BasedOn>,
+}
+
+/// The version and status of a stored rule as the editor read it, carried in its form as
+/// `<version>/<status>`.
+#[derive(Clone, Copy)]
+struct BasedOn(ExpectedRule);
+
+impl BasedOn {
+    /// The form's `<version>/<status>`; `None` when it does not read.
+    fn parse(text: &str) -> Option<Self> {
+        let (version, status) = text.split_once('/')?;
+        Some(Self(ExpectedRule {
+            version: RuleVersion::new(version.parse().ok()?)?,
+            status: serde_json::from_value(Value::from(status)).ok()?,
+        }))
+    }
+}
+
+impl fmt::Display for BasedOn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.0.version.get(), self.0.status.as_str())
+    }
 }
 
 /// The trigger and where section.
@@ -366,18 +390,8 @@ impl Draft {
                 Value::Object(extra).to_string()
             },
             new_destination: String::new(),
-            based_on: String::new(),
+            based_on: None,
         }
-    }
-
-    /// The rule as the page read it, from [`based_on`](Self::based_on); `None` when it does not
-    /// read.
-    fn expected(&self) -> Option<ExpectedRule> {
-        let (version, status) = self.based_on.split_once('/')?;
-        Some(ExpectedRule {
-            version: RuleVersion::new(version.parse().ok()?)?,
-            status: serde_json::from_value(Value::from(status)).ok()?,
-        })
     }
 }
 
@@ -1022,7 +1036,10 @@ impl Posted {
             routes: fields.rows("route", MAX_ROUTES, RouteRow::read)?,
             extra: fields.one("extra")?,
             new_destination: fields.one("new_dest_name")?,
-            based_on: fields.one("based_on")?,
+            based_on: match fields.one("based_on")?.as_str() {
+                "" => None,
+                text => Some(BasedOn::parse(text).ok_or_else(unreadable_form)?),
+            },
         };
         let new_destination_url = fields.one("new_dest_url")?;
         fields.finish()?;
@@ -1690,7 +1707,10 @@ async fn stored_rule<S: WebStore>(
 fn draft_of(rule: &StoredRule) -> Result<Draft, Stop> {
     let body = serde_json::to_value(&rule.current.body).map_err(|error| failed(&error))?;
     Ok(Draft {
-        based_on: format!("{}/{}", rule.current.version.get(), rule.status.as_str()),
+        based_on: Some(BasedOn(ExpectedRule {
+            version: rule.current.version,
+            status: rule.status,
+        })),
         ..Draft::of(&body)
     })
 }
@@ -2018,9 +2038,14 @@ async fn save_shadow<S: WebStore>(
     target: Target,
     view: &mut View,
 ) -> Result<Option<(RuleId, Applied)>, Stop> {
-    if matches!(target, Target::New) {
-        view.draft.enabled = false;
-    }
+    // An existing rule's form must say what it was read at, whatever the rule it holds.
+    let existing = match target {
+        Target::New => {
+            view.draft.enabled = false;
+            None
+        }
+        Target::Existing(id, _) => Some((id, view.draft.based_on.ok_or_else(unreadable_form)?.0)),
+    };
     validate(ctx, headers, view).await?;
     if view.valid.is_none() {
         return Ok(None);
@@ -2039,14 +2064,13 @@ async fn save_shadow<S: WebStore>(
     let tenant = principal.tenant();
     let limits = ctx.entitlements.limits(tenant);
     let now = ctx.clock.now();
-    let saved = match target {
-        Target::New => {
+    let saved = match existing {
+        None => {
             ctx.store
                 .create_rule(tenant, &body, RuleStatus::Shadow, &limits, now)
                 .await
         }
-        Target::Existing(id, _) => {
-            let expected = view.draft.expected().ok_or_else(unreadable_form)?;
+        Some((id, expected)) => {
             let current = stored_rule(ctx, tenant, id).await?;
             if let Some(refused) = unshadowable(&current) {
                 view.notice = Some(Notice::error(refused));
@@ -2073,14 +2097,13 @@ async fn save_shadow<S: WebStore>(
             }));
             Ok(None)
         }
-        Err(StoreError::Limit(exceeded)) => {
-            view.notice = Some(Notice::error(format!(
-                "The rule was not saved: {}",
-                limit_text(exceeded)
-            )));
-            Ok(None)
-        }
-        Err(error) => Err(store_failure(error)),
+        Err(error) => match refusal_text(&error) {
+            Some(refused) => {
+                view.notice = Some(Notice::error(format!("The rule was not saved: {refused}")));
+                Ok(None)
+            }
+            None => Err(store_failure(error)),
+        },
     }
 }
 

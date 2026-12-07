@@ -1087,8 +1087,8 @@ where
 
 /// Runs the save-as suite against `backend`: [`RuleStore::save_rule_as`] saves the body and sets
 /// the status together while the rule is as the caller read it; a Promote or a save since, the
-/// built-in system rule, an unknown rule, another tenant's rule or a refused body applies
-/// nothing.
+/// built-in system rule, a suspended rule, an unknown rule, another tenant's rule or a refused
+/// body applies nothing.
 ///
 /// # Errors
 ///
@@ -1330,6 +1330,52 @@ where
         created.rule,
         revision,
         (saved.version, RuleStatus::Active),
+    )
+    .await?;
+
+    suite.case("a rule the plan suspended stays suspended whatever the caller expected");
+    let suspend = RuleStatusChange {
+        status: RuleStatus::Suspended,
+        reason: Some(text(&suite, "Over the plan's rules")?),
+    };
+    let revision = suite.ok(
+        "set_rule_status",
+        store
+            .set_rule_status(a, created.rule, &suspend, at(11))
+            .await,
+    )?;
+    let suspended = suite.ok("rule", store.rule(a, created.rule).await)?;
+    let as_suspended = ExpectedRule {
+        version: saved.version,
+        status: RuleStatus::Suspended,
+    };
+    refused(
+        &suite,
+        store
+            .save_rule_as(
+                a,
+                created.rule,
+                &first,
+                &to_shadow(as_suspended),
+                &limits,
+                at(12),
+            )
+            .await,
+        "Conflict",
+        |e| matches!(e, StoreError::Conflict),
+    )?;
+    suite.eq(
+        "the suspended rule: status, reason and body",
+        &suspended,
+        &suite.ok("rule", store.rule(a, created.rule).await)?,
+    )?;
+    unchanged(
+        &suite,
+        &store,
+        a,
+        created.rule,
+        revision,
+        (saved.version, RuleStatus::Suspended),
     )
     .await?;
 

@@ -2527,8 +2527,8 @@ components:
         note:
           type: string
           description: |-
-            Where the engine can decide differently: a dry run decides each event alone, at the
-            time it was committed, while the engine decides batches, measuring max_age against a
+            Where the engine can decide differently: a dry run decides each event alone, at its
+            recorded observation time, while the engine decides batches, measuring max_age against a
             batch's newest block and counting the daily delivery cap on the batch's clock
         shadow:
           description: How to make the rule a shadow rule once saved; null unless suggested

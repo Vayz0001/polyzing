@@ -1196,19 +1196,6 @@ pub trait PublicReplay: Send + Sync {
         Box::pin(ready(Err(PublicReplayError::NotConfigured)))
     }
 
-    /// The public rows of the facts among `keys` that the tenant may read, as the engine
-    /// evaluated them, in the order it took them: the shadow panel renders a shadow rule's
-    /// public matches with them (U48). A fact with more than one stored content is left out,
-    /// since a match names only its fact and which content it was cannot be told. Without an
-    /// implementation it answers `NotConfigured`.
-    fn public_facts<'a>(
-        &'a self,
-        _tenant: TenantId,
-        _keys: &'a [FactKey],
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
-        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
-    }
-
     /// The fact of the public row `id` and the transitions of `rule` that name that row, when
     /// the tenant may read it, whatever its fact type, else `None`: explain returns the decision
     /// recorded on exactly that row with it, never one recorded on another content of the fact
