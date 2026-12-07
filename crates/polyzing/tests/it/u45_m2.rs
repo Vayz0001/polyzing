@@ -2981,7 +2981,11 @@ async fn a_late_fill_updates_its_alert_once(late: LateFill) {
         .await;
     let index = chain.add_late(n, Log::made(tx, OTHER_TAKER, 3_000_000));
     if matches!(late, LateFill::Live) {
-        assert_eq!(chain.notify_log(&fakes.rpc, n, index), 1, "one subscription carries it");
+        assert_eq!(
+            chain.notify_log(&fakes.rpc, n, index),
+            1,
+            "one subscription carries it"
+        );
     }
     chain
         .until(&fakes.rpc, "the alert updated", async || {
@@ -3011,7 +3015,10 @@ async fn a_late_fill_updates_its_alert_once(late: LateFill) {
         .iter()
         .find(|transition| transition["type"] == "alert.updated")
         .unwrap();
-    assert_eq!(updated["alert_id"], transitions[0]["alert_id"], "{transitions:#?}");
+    assert_eq!(
+        updated["alert_id"], transitions[0]["alert_id"],
+        "{transitions:#?}"
+    );
     assert_eq!(updated["facts"]["fills"], json!(2), "{updated:#}");
     assert_eq!(updated["facts"]["size"], json!("4.000000"), "{updated:#}");
     app.stop().await;
