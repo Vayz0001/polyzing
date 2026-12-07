@@ -7,7 +7,7 @@
 //! the recovery, with U34b's reconciler.
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -22,12 +22,13 @@ use polyzing_core::ids::{BlockHash, BlockNumber, ConditionId, TokenId, TxHash, W
 use polyzing_core::money::{Price, Rounded, Shares, Side};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{
-    ChainBlock, FactSink, FactsItem, FinalizedPosition, StopTrigger, TradeFeed, stop_signal,
+    ChainBlock, FactSink, FactsItem, FinalizedPosition, HealthView, PartHealth, PartState,
+    SourceHealth, StopTrigger, TradeFeed, stop_signal,
 };
 use polyzing_net::budget::{Budget, DATA_API, DATA_API_TRADES};
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::decode::DecodedLog;
-use polyzing_sources::chain::pipeline::{ChainTask, WalletLedger};
+use polyzing_sources::chain::pipeline::{ChainStats, ChainTask, WalletLedger};
 use polyzing_sources::chain::provider::ProviderRole;
 use polyzing_sources::chain::{ChainHealth, ProviderHealth, ProviderName, ProviderState};
 use polyzing_sources::data_api::MarketResolver;
@@ -38,6 +39,7 @@ use polyzing_sources::data_api::failover::{
 use polyzing_sources::data_api::feeds::{LegBuilder, MAX_WALK_BACK, TradePages};
 use polyzing_sources::data_api::reconcile::{self, ReconcileDeps, Reconciler};
 use polyzing_sources::data_api::types::{DataCursor, Lenient, Page, Rows, TradeRow};
+use polyzing_sources::health::{self, ChainWatches, HealthBoard, HealthDeps};
 use polyzing_store::chain::{ChainStore, Fill, Gap};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::seen::{SeenBlock, SeenChange, SeenFact, SeenFacts, SeenState};
@@ -1811,4 +1813,804 @@ async fn a_mislabelled_maker_is_retracted_on_recovery_and_the_chain_leg_alerts_o
     assert_eq!(h.lane.alerts(&maker), 1);
     assert!(h.state().episode.is_none());
     h.stop().await;
+}
+
+/// What the chain task publishes once the CU governor moved S1 off the standby (U27): the hot
+/// provider stale and carrying nothing, the standby fresh and carrying the heads, S2, S3 and S4,
+/// its newest head received at `head_at`.
+fn s1_moved_off(head_at: UtcMillis) -> ChainHealth {
+    let mut hot = provider("hot", ProviderRole::Hot, ProviderState::Stale);
+    hot.carrying = false;
+    let mut standby = provider("standby", ProviderRole::Standby, ProviderState::Fresh);
+    standby.carrying = true;
+    standby.cu_days_left = Some(9);
+    standby.trades_moved_off = true;
+    ChainHealth {
+        head: Some(block(70_000_100, head_at)),
+        head_received_at: Some(head_at),
+        cursor: Some(cursor()),
+        providers: vec![hot, standby],
+        ..ChainHealth::default()
+    }
+}
+
+/// The chain's own leg of the provisional leg `key` the lane took: what S1's backfill sends once
+/// a fresh provider carries S1 again.
+fn chain_leg_of(lane: &Lane, key: &FactKey) -> Envelope {
+    let mut leg = lock(&lane.book)
+        .legs
+        .iter()
+        .find(|leg| leg.fact_key == *key)
+        .unwrap()
+        .clone();
+    leg.source = polyzing_core::event::envelope::SourceRef::Chain {
+        provider: "hot".to_owned(),
+    };
+    leg.finality = Finality::Pending;
+    if let EventKind::TradeLeg(trade) = &mut leg.kind {
+        trade.block_hash = Some(BlockHash::from_bytes([0x5d; 32]));
+    }
+    leg
+}
+
+#[tokio::test]
+async fn s1_moved_off_a_fresh_standby_is_read_every_three_seconds_until_a_fresh_provider_carries_it()
+ {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    let one = row(wallet(0x0c), 1, START);
+    b.rows.taker(&one);
+    b.start();
+    b.poll().await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&one, Role::Taker)],
+        "read on the first turn"
+    );
+    assert_eq!(
+        b.state(),
+        FailoverState::default(),
+        "heads, S2 and S3 still run: no chain-down episode, positions keep their state"
+    );
+    b.polls(4).await;
+    let stats = b.stats();
+    assert_eq!(
+        (stats.episodes, stats.reads, stats.legs, stats.failed_reads),
+        (1, 5, 1, 0),
+        "{stats:?}"
+    );
+    assert_eq!(
+        b.rows.pages(),
+        5,
+        "the taker feed, one page, every 3 s: no followed wallet's row is wanted"
+    );
+    let two = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&two);
+    b.poll().await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&one, Role::Taker), key(&two, Role::Taker)]
+    );
+    // The hot provider is back and carries S1: the reads stop.
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    b.poll().await;
+    let pages = b.rows.pages();
+    // S1's backfill brings the chain's legs of the same keys: they alert no second time.
+    for sent in [key(&one, Role::Taker), key(&two, Role::Taker)] {
+        let chain = chain_leg_of(&b.lane, &sent);
+        b.lane.take(FactsItem::Fact(Box::new(chain))).await.unwrap();
+        assert!(b.lane.chain_leg(&sent));
+        assert_eq!(b.lane.alerts(&sent), 1, "{sent:?}");
+    }
+    let three = row(wallet(0x0e), 3, b.now());
+    b.rows.taker(&three);
+    b.polls(3).await;
+    assert_eq!(
+        b.rows.pages(),
+        pages,
+        "no reads once a fresh provider carries S1"
+    );
+    assert_eq!(b.lane.api_legs().len(), 2);
+    // Moved off again: the rows the chain has are not sent again.
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [
+            key(&one, Role::Taker),
+            key(&two, Role::Taker),
+            key(&three, Role::Taker)
+        ]
+    );
+    for one in [&one, &two, &three] {
+        assert_eq!(b.lane.alerts(&key(one, Role::Taker)), 1);
+    }
+    assert_eq!(b.stats().episodes, 2);
+    assert_eq!(b.state(), FailoverState::default());
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn while_a_fresh_provider_carries_s1_nothing_is_read() {
+    // The hot provider fresh and carrying; the standby fresh and carrying after a takeover; and
+    // the hot provider carrying S1 again while the standby still shows it moved off, as in a
+    // fail-back.
+    let hot = health(ProviderState::Fresh, Some(START), Some(cursor()));
+    let mut taken_over = s1_moved_off(START);
+    taken_over.providers[1].trades_moved_off = false;
+    let mut failing_back = s1_moved_off(START);
+    failing_back.providers[0].state = ProviderState::Fresh;
+    failing_back.providers[0].carrying = true;
+    for carried in [hot, taken_over, failing_back] {
+        let mut b = Bench::new(takers_and(&[wallet(0x0f)]), carried.clone()).await;
+        b.rows.taker(&row(wallet(0x0c), 1, START));
+        b.start();
+        b.polls(5).await;
+        assert_eq!(b.rows.pages(), 0, "{carried:?}");
+        assert!(b.lane.api_legs().is_empty());
+        assert_eq!(b.state(), FailoverState::default());
+        assert_eq!(b.stats().episodes, 0);
+        b.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn with_s1_moved_off_followed_wallets_stay_on_the_chain() {
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(takers_and(&[followed]), s1_moved_off(START)).await;
+    let other = row(wallet(0x0c), 1, START);
+    let made = row(followed, 2, START);
+    b.rows.taker(&other);
+    b.rows.add(TradeFeed::Full, made.clone());
+    b.start();
+    b.polls(3).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&other, Role::Taker)],
+        "S1's taker legs only: S2 still carries the followed wallet's maker fill"
+    );
+    assert_eq!(b.lane.alerts(&key(&made, Role::Maker)), 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn with_s1_moved_off_and_no_taker_rule_nothing_is_read() {
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(following(&[followed]), s1_moved_off(START)).await;
+    b.rows.taker(&row(followed, 1, START));
+    b.start();
+    b.polls(5).await;
+    assert_eq!(b.rows.pages(), 0);
+    assert!(b.lane.api_legs().is_empty());
+    assert_eq!(b.stats().episodes, 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_down_episode_ends_into_s1_reads_when_the_standby_returns_without_s1() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let during = row(wallet(0x0c), 1, START);
+    b.rows.taker(&during);
+    b.start();
+    b.poll().await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(b.lane.api_legs(), [key(&during, Role::Taker)]);
+    // The standby is fresh again, with S1 moved off it.
+    b.set_health(s1_moved_off(b.now()));
+    b.poll().await;
+    assert_eq!(
+        b.state(),
+        FailoverState::default(),
+        "the chain-down episode ends"
+    );
+    let after = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&after);
+    b.poll().await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&during, Role::Taker), key(&after, Role::Taker)],
+        "S1 is still read, and nothing goes out twice"
+    );
+    assert_eq!(b.stats().episodes, 2);
+    // Then every provider goes stale: after 10 s, a chain-down episode again.
+    let since = b.now();
+    let mut stale = s1_moved_off(since);
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    let late = row(wallet(0x0e), 3, b.now());
+    b.rows.taker(&late);
+    b.poll().await;
+    assert!(b.state().episode.is_none(), "3 s without a head");
+    assert_eq!(
+        b.lane.api_legs().len(),
+        3,
+        "S1 is read while no fresh provider carries it"
+    );
+    b.polls(3).await;
+    let episode = b.state().episode.expect("a chain-down episode");
+    assert!(episode.started_at >= since.saturating_add(STALE_FOR));
+    assert_eq!(b.stats().episodes, 3);
+    assert_eq!(b.lane.api_legs().len(), 3);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn s1_only_reads_leave_the_full_feed_alone() {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    *lock(&b.rows.failing) = Some(TradeFeed::Full);
+    let one = row(wallet(0x0c), 1, START);
+    b.rows.taker(&one);
+    b.start();
+    b.polls(6).await;
+    let stats = b.stats();
+    assert_eq!(
+        (stats.reads, stats.failed_reads, stats.legs),
+        (6, 0, 1),
+        "a failing full feed is never asked: {stats:?}"
+    );
+    assert_eq!(b.rows.pages(), 6);
+    assert_eq!(b.lane.api_legs(), [key(&one, Role::Taker)]);
+    assert!(!delayed(&b.lane, &key(&one, Role::Taker)));
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_hand_over_between_chain_down_and_s1_only_sends_no_leg_twice() {
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(takers_and(&[followed]), down(Some(cursor()))).await;
+    // The engine takes legs but commits none, so only the poller's own memory stops a repeat.
+    *lock(&b.lane.lagging) = true;
+    let early = row(wallet(0x0c), 1, START);
+    b.rows.taker(&early);
+    b.start();
+    b.polls(2).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(b.lane.api_legs(), [key(&early, Role::Taker)]);
+    // Fresh heads, without S1: the chain-down episode hands over to S1-only reads.
+    b.set_health(s1_moved_off(b.now()));
+    // A taker row the API publishes late, timed before the hand-over, after the watermark.
+    let late = row(wallet(0x0d), 2, b.now().saturating_sub(seconds(5)));
+    b.rows.taker(&late);
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&early, Role::Taker), key(&late, Role::Taker)]
+    );
+    // Every provider goes stale: S1-only reads go on, then hand over to a chain-down episode,
+    // where a followed wallet's maker row becomes wanted.
+    let since = b.now();
+    let mut stale = s1_moved_off(since);
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    let made = row(followed, 3, b.now());
+    b.rows.add(TradeFeed::Full, made.clone());
+    b.polls(3).await;
+    assert!(b.state().episode.is_none(), "9 s without a head");
+    assert_eq!(b.lane.api_legs().len(), 2, "S2 had the maker row");
+    b.poll().await;
+    let episode = b.state().episode.expect("a chain-down episode");
+    assert!(episode.started_at >= since.saturating_add(STALE_FOR));
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [
+            key(&early, Role::Taker),
+            key(&late, Role::Taker),
+            key(&made, Role::Maker)
+        ]
+    );
+    for sent in [
+        key(&early, Role::Taker),
+        key(&late, Role::Taker),
+        key(&made, Role::Maker),
+    ] {
+        assert_eq!(b.lane.alerts(&sent), 1, "{sent:?}");
+    }
+    let stats = b.stats();
+    assert_eq!((stats.episodes, stats.legs), (3, 3), "{stats:?}");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_s1_only_episode_ends_when_no_taker_rule_is_left() {
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    b.start();
+    b.poll().await;
+    assert_eq!((b.stats().episodes, b.stats().reads), (1, 1));
+    b.interest.send_replace(Arc::new(following(&[followed])));
+    b.polls(3).await;
+    assert_eq!(b.stats().reads, 1, "S2 carries the followed wallet");
+    b.interest.send_replace(Arc::new(trades()));
+    b.poll().await;
+    let stats = b.stats();
+    assert_eq!(
+        (stats.episodes, stats.reads),
+        (2, 2),
+        "the first ended with its rule: {stats:?}"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_s1_only_turn_that_finds_s1_carried_again_before_it_sends_sends_nothing() {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    let one = row(wallet(0x0c), 1, START);
+    b.rows.taker(&one);
+    let gate = Arc::new(Gate {
+        entered: watch::Sender::new(false),
+        open: tokio::sync::Semaphore::new(0),
+    });
+    let mut entered = gate.entered.subscribe();
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&gate) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    let due = b.next_poll.unwrap();
+    b.clock.advance(POLL);
+    let held = tokio::time::timeout(PATIENCE, entered.wait_for(|entered| *entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the build never asked for markets");
+    // The hot provider carries S1 again while the turn builds.
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    gate.open.add_permits(100);
+    let (poller, _) = b.poller.as_ref().unwrap();
+    let turned = waited(&poller.stats, PATIENCE, |stats| {
+        stats.checked_at >= Some(due)
+    })
+    .await;
+    assert!(turned);
+    b.next_poll = Some(due.saturating_add(POLL));
+    assert!(b.lane.api_legs().is_empty(), "S1 is the chain's again");
+    let pages = b.rows.pages();
+    b.polls(2).await;
+    assert_eq!(b.rows.pages(), pages);
+    assert!(b.lane.api_legs().is_empty());
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_stopped_poller_counts_its_episodes_exposure_once_and_reads_no_more() {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&warnings)));
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let early = row(wallet(0x0c), 1, START);
+    b.rows.taker(&early);
+    b.start();
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&early, Role::Taker)]);
+    // The outage outlasts the reconciler's reach of the leg's row.
+    b.polls(2_400).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(
+        b.stats().unreconciled_legs,
+        0,
+        "counted when the episode ends"
+    );
+    assert!(lock(&warnings).is_empty());
+    let stats = b.poller.as_ref().unwrap().0.stats.clone();
+    let state = b.poller.as_ref().unwrap().0.state.clone();
+    let pages = b.rows.pages();
+    b.stop().await;
+    assert_eq!(stats.borrow().unreconciled_legs, 1, "{:?}", *stats.borrow());
+    assert_eq!(*state.borrow(), FailoverState::default());
+    assert_eq!(lock(&warnings).len(), 1, "{:?}", lock(&warnings));
+    b.clock.advance(seconds(30));
+    tokio::task::yield_now().await;
+    assert_eq!(b.rows.pages(), pages, "no read after the stop");
+}
+
+/// A market resolver that lets builds through while `open`, counting in `entered` the builds
+/// that asked.
+struct Valve {
+    open: watch::Sender<bool>,
+    entered: watch::Sender<u32>,
+}
+
+impl MarketResolver for Valve {
+    fn markets<'a>(&'a self, tokens: &'a [TokenId]) -> BoxFuture<'a, Vec<MarketLink>> {
+        Box::pin(async move {
+            self.entered.send_modify(|entered| *entered += 1);
+            let mut open = self.open.subscribe();
+            let opened = open.wait_for(|open| *open).await.is_ok();
+            assert!(opened, "the valve was dropped");
+            vec![MarketLink::Unknown; tokens.len()]
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stop_that_cuts_a_turn_short_still_ends_the_episode_and_counts_its_exposure() {
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&warnings)));
+    let valve = Arc::new(Valve {
+        open: watch::Sender::new(true),
+        entered: watch::Sender::new(0),
+    });
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    let early = row(wallet(0x0c), 1, START);
+    b.rows.taker(&early);
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&valve) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&early, Role::Taker)]);
+    // The outage outlasts the reconciler's reach of the leg's row.
+    b.polls(2_400).await;
+    assert!(b.state().episode.is_some());
+    // The next turn's build waits on its market lookup when the stop comes.
+    valve.open.send_replace(false);
+    let entered = *valve.entered.borrow();
+    b.rows.taker(&row(wallet(0x0d), 2, b.now()));
+    b.clock.advance(POLL);
+    let mut asked = valve.entered.subscribe();
+    let held = tokio::time::timeout(PATIENCE, asked.wait_for(|asked| *asked > entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the turn never reached its build");
+    let stats = b.poller.as_ref().unwrap().0.stats.clone();
+    let state = b.poller.as_ref().unwrap().0.state.clone();
+    let pages = b.rows.pages();
+    b.stop().await;
+    assert_eq!(stats.borrow().unreconciled_legs, 1, "{:?}", *stats.borrow());
+    assert_eq!(*state.borrow(), FailoverState::default());
+    assert_eq!(lock(&warnings).len(), 1, "{:?}", lock(&warnings));
+    valve.open.send_replace(true);
+    b.clock.advance(seconds(30));
+    tokio::task::yield_now().await;
+    assert_eq!(b.rows.pages(), pages, "no read after the stop");
+    assert_eq!(b.lane.api_legs().len(), 1);
+}
+
+#[tokio::test]
+async fn widening_to_chain_down_reads_a_followed_makers_row_the_taker_reads_passed() {
+    let followed = wallet(0x0f);
+    // The cursor stays at START - 60 s throughout: finality stalls while heads arrive.
+    let mut b = Bench::new(takers_and(&[followed]), s1_moved_off(START)).await;
+    *lock(&b.lane.lagging) = true;
+    let first = row(wallet(0x0c), 1, START);
+    let made = row(followed, 2, START.saturating_add(seconds(3)));
+    b.rows.taker(&first);
+    b.rows.add(TradeFeed::Full, made.clone());
+    b.start();
+    // Over a minute of taker traffic: the watermark passes the maker's row.
+    b.polls(30).await;
+    let later = row(wallet(0x0d), 3, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&first, Role::Taker), key(&later, Role::Taker)],
+        "S2 carries the maker's fill while heads arrive"
+    );
+    // Every provider goes stale: after 10 s the reads widen to a chain-down episode.
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(4).await;
+    assert!(b.state().episode.is_some());
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [
+            key(&first, Role::Taker),
+            key(&later, Role::Taker),
+            key(&made, Role::Maker)
+        ],
+        "the maker once, no taker again"
+    );
+    for sent in [
+        key(&first, Role::Taker),
+        key(&later, Role::Taker),
+        key(&made, Role::Maker),
+    ] {
+        assert_eq!(b.lane.alerts(&sent), 1, "{sent:?}");
+    }
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_down_turn_cut_short_by_fresh_heads_leaves_its_unsent_rows_to_s1_reads() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    b.clock.advance(seconds(100));
+    // Over a minute apart: a whole read would move the watermark past the older one.
+    let older = row(wallet(0x0c), 1, START);
+    let newer = row(wallet(0x0d), 2, START.saturating_add(seconds(95)));
+    b.rows.taker(&older);
+    b.rows.taker(&newer);
+    let gate = Arc::new(Gate {
+        entered: watch::Sender::new(false),
+        open: tokio::sync::Semaphore::new(0),
+    });
+    let mut entered = gate.entered.subscribe();
+    b.start_with(
+        LegBuilder::new(
+            &ContractRegistry::polygon(),
+            Arc::clone(&gate) as Arc<dyn MarketResolver>,
+        )
+        .unwrap(),
+    );
+    let due = b.next_poll.unwrap();
+    b.clock.advance(POLL);
+    let held = tokio::time::timeout(PATIENCE, entered.wait_for(|entered| *entered))
+        .await
+        .is_ok_and(|held| held.is_ok());
+    assert!(held, "the build never asked for markets");
+    // The standby is fresh again before the legs go out, with S1 moved off it.
+    b.set_health(s1_moved_off(b.now()));
+    gate.open.add_permits(100);
+    let (poller, _) = b.poller.as_ref().unwrap();
+    let turned = waited(&poller.stats, PATIENCE, |stats| {
+        stats.checked_at >= Some(due)
+    })
+    .await;
+    assert!(turned);
+    b.next_poll = Some(due.saturating_add(POLL));
+    assert!(b.lane.api_legs().is_empty());
+    b.polls(2).await;
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![key(&older, Role::Taker), key(&newer, Role::Taker)];
+    wanted.sort();
+    assert_eq!(sent, wanted, "both, once, from the S1 reads");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn narrowing_to_s1_keeps_the_watermark() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    // The engine takes legs but commits none: a read from the cursor again would repeat them.
+    *lock(&b.lane.lagging) = true;
+    b.clock.advance(seconds(100));
+    let older = row(wallet(0x0c), 1, START);
+    let newer = row(wallet(0x0d), 2, START.saturating_add(seconds(95)));
+    b.rows.taker(&older);
+    b.rows.taker(&newer);
+    b.start();
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs().len(), 2);
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(3).await;
+    assert_eq!(b.state(), FailoverState::default());
+    assert_eq!(b.stats().reads, 5);
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![key(&older, Role::Taker), key(&newer, Role::Taker)];
+    wanted.sort();
+    assert_eq!(sent, wanted, "nothing read again from the cursor");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn narrowing_to_s1_adopts_a_newer_cursor_and_leaves_rows_at_it_to_the_reconciler() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    b.start();
+    b.poll().await;
+    assert_eq!(b.state().episode.unwrap().cursor, Some(cursor()));
+    let adopted = block(70_000_050, START);
+    let mut moved = s1_moved_off(b.now());
+    moved.cursor = Some(adopted);
+    b.set_health(moved);
+    let at = row(wallet(0x0c), 1, adopted.time);
+    let after = row(wallet(0x0d), 2, adopted.time.saturating_add(SECOND));
+    b.rows.taker(&at);
+    b.rows.taker(&after);
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&after, Role::Taker)]);
+    let block = traded(&lock(&b.lane.book).legs[0]).block;
+    assert_eq!(block, adopted.number, "referenced at the adopted cursor");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_chain_down_leg_is_not_sent_again_after_narrowing_and_widening() {
+    let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+    *lock(&b.lane.lagging) = true;
+    let early = row(wallet(0x0c), 1, START);
+    b.rows.taker(&early);
+    b.start();
+    b.polls(2).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(b.lane.api_legs(), [key(&early, Role::Taker)]);
+    b.polls(25).await;
+    let later = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&early, Role::Taker), key(&later, Role::Taker)]
+    );
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(6).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&early, Role::Taker), key(&later, Role::Taker)],
+        "no leg twice"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_s1_leg_is_not_sent_again_after_widening_narrowing_and_widening() {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    *lock(&b.lane.lagging) = true;
+    let first = row(wallet(0x0c), 1, START);
+    b.rows.taker(&first);
+    b.start();
+    b.polls(2).await;
+    assert_eq!(b.lane.api_legs(), [key(&first, Role::Taker)]);
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(4).await;
+    assert!(b.state().episode.is_some());
+    b.polls(20).await;
+    let later = row(wallet(0x0d), 2, b.now());
+    b.rows.taker(&later);
+    b.polls(2).await;
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&first, Role::Taker), key(&later, Role::Taker)]
+    );
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(6).await;
+    assert!(b.state().episode.is_some());
+    assert_eq!(
+        b.lane.api_legs(),
+        [key(&first, Role::Taker), key(&later, Role::Taker)],
+        "no leg twice"
+    );
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn chain_down_then_s1_then_chain_down_sends_each_key_once_and_a_new_maker_once() {
+    let followed = wallet(0x0f);
+    let mut b = Bench::new(takers_and(&[followed]), down(Some(cursor()))).await;
+    *lock(&b.lane.lagging) = true;
+    b.clock.advance(seconds(45));
+    // 10 s and 100 s after the cursor: a whole read moves the watermark past the first.
+    let near = row(wallet(0x0c), 1, cursor().time.saturating_add(seconds(10)));
+    let far = row(wallet(0x0d), 2, cursor().time.saturating_add(seconds(100)));
+    b.rows.taker(&near);
+    b.rows.taker(&far);
+    b.start();
+    b.polls(2).await;
+    assert!(b.state().episode.is_some());
+    b.set_health(s1_moved_off(b.now()));
+    b.polls(2).await;
+    assert_eq!(b.state(), FailoverState::default());
+    let made = row(followed, 3, b.now());
+    b.rows.add(TradeFeed::Full, made.clone());
+    let mut stale = s1_moved_off(b.now());
+    stale.providers[1].state = ProviderState::Stale;
+    b.set_health(stale);
+    b.polls(6).await;
+    assert!(b.state().episode.is_some());
+    let mut sent = b.lane.api_legs();
+    sent.sort();
+    let mut wanted = vec![
+        key(&near, Role::Taker),
+        key(&far, Role::Taker),
+        key(&made, Role::Maker),
+    ];
+    wanted.sort();
+    assert_eq!(sent, wanted, "each key once");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_stop_ready_with_a_tick_wins_and_nothing_is_read() {
+    // Either order is possible without a bias: twenty runs all stopping first rule chance out.
+    for run in 0..20 {
+        let mut b = Bench::new(trades(), down(Some(cursor()))).await;
+        b.rows.taker(&row(wallet(0x0c), 1, START));
+        b.start();
+        b.clock.advance(POLL);
+        let (poller, stop) = b.poller.take().unwrap();
+        let stats = poller.stats.clone();
+        stop.stop();
+        let ended = tokio::time::timeout(PATIENCE, poller.task).await;
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "run {run}: the poller did not stop"
+        );
+        assert_eq!(b.rows.pages(), 0, "run {run}: read after the stop");
+        assert_eq!(stats.borrow().reads, 0, "run {run}");
+    }
+}
+
+/// The failover part on `board`.
+fn failover_part(board: &HealthBoard) -> Option<PartHealth> {
+    match board.source_health() {
+        SourceHealth::Running(parts) => parts
+            .into_iter()
+            .find(|part| part.part == polyzing_core::seams::SourcePart::Failover),
+        SourceHealth::NotConfigured => None,
+    }
+}
+
+#[tokio::test]
+async fn health_says_the_failover_reads_s1_exactly_while_the_poller_does() {
+    let mut b = Bench::new(trades(), s1_moved_off(START)).await;
+    let (_stats, stats) = watch::channel(ChainStats::default());
+    let (_reports, reports) = watch::channel(BTreeMap::new());
+    let (stop, signal) = stop_signal();
+    let monitor = health::spawn(
+        HealthDeps {
+            clock: Arc::new(b.clock.clone()),
+            store: Arc::clone(&b.store),
+            facts: Arc::clone(&b.lane) as Arc<dyn FactSink>,
+            interest: b.interest.subscribe(),
+            off: BTreeSet::new(),
+            chain: Some(ChainWatches {
+                health: b.health.subscribe(),
+                stats,
+            }),
+            reconciler: None,
+            reports,
+        },
+        signal,
+    );
+    b.start();
+    let mut turns = 0;
+    loop {
+        b.poll().await;
+        turns += 1;
+        tokio::task::yield_now().await;
+        let part = failover_part(&monitor.board);
+        if part.as_ref().is_some_and(|part| {
+            part.state == PartState::Degraded
+                && part
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|note| note.contains("reads trades every 3 s"))
+        }) {
+            break;
+        }
+        assert!(turns < 5, "health never said the S1 reads: {part:?}");
+    }
+    assert!(b.stats().reads >= 1);
+    // The hot provider carries S1 again: the poller stops reading, and the line says so.
+    b.set_health(health(ProviderState::Fresh, Some(b.now()), Some(cursor())));
+    let mut turns = 0;
+    loop {
+        b.poll().await;
+        turns += 1;
+        tokio::task::yield_now().await;
+        let part = failover_part(&monitor.board);
+        if part
+            .as_ref()
+            .is_some_and(|part| part.state == PartState::Healthy)
+        {
+            break;
+        }
+        assert!(turns < 5, "health never stood by again: {part:?}");
+    }
+    let reads = b.stats().reads;
+    b.polls(2).await;
+    assert_eq!(b.stats().reads, reads, "no reads while it stands by");
+    b.stop().await;
+    stop.stop();
+    let ended = tokio::time::timeout(PATIENCE, monitor.task).await;
+    assert!(ended.is_ok(), "the health monitor did not stop");
 }
