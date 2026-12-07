@@ -681,11 +681,11 @@ mod tests {
     fn a_contracts_file_replaces_the_registry_or_is_refused() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("contracts.json");
-        let text = r#"{"contracts": [{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}]}"#;
+        let text = r#"{"contracts": [{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}, {"name": "ExchangeV3", "address": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "role": "exchange", "protocol": "pm_v2"}]}"#;
         std::fs::write(&path, text).unwrap();
         let path_text = path.to_str().unwrap();
         let config = parse(&[(CONTRACTS_FILE, path_text)]).unwrap();
-        assert_eq!(config.contracts.contracts().len(), 1);
+        assert_eq!(config.contracts.contracts().len(), 2);
         assert_eq!(shown(&config, CONTRACTS_FILE), path_text);
         std::fs::write(&path, r#"{"contracts": []}"#).unwrap();
         assert!(refused(&[(CONTRACTS_FILE, path_text)]).starts_with(CONTRACTS_FILE));
