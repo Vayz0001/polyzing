@@ -12,9 +12,9 @@
 //!   read of stored public rows for dry runs (U48). A process without the component that
 //!   provides one uses [`NotConfigured`], which says so explicitly instead of answering with an
 //!   empty result.
-//! - Tenant privacy: every tenant-scoped seam answers from that tenant's own lists and follows,
-//!   and none exposes the instance-wide interest, so a tenant never learns what others follow
-//!   (A §6.8, §13).
+//! - Tenant privacy: every tenant-scoped seam answers from that tenant's own lists, follows and
+//!   alerts (public replay reads only the rows the tenant's alerts recorded), and none exposes
+//!   the instance-wide interest, so a tenant never learns what others follow (A §6.8, §13).
 //! - Shutdown: [`stop_signal`] makes a [`StopTrigger`] and the [`StopSignal`]s that watch it.
 //! - Durable progress: [`FactsItem::Finality`] carries a [`FinalityCommit`] (the chain cursor as
 //!   a [`ChainBlock`] and the range's [`FinalizedPosition`]s) from the chain task (U31, U33), and
@@ -1085,12 +1085,11 @@ pub trait WalletStatusView: Send + Sync {
     ) -> BoxFuture<'_, Result<WalletStatus, WalletStatusError>>;
 }
 
-/// One page of stored public rows (chain legs, positions changes, market events) that the
-/// tenant's own lists select, oldest first, with the coverage that tells "no stored data" from
-/// "no match" (A §6.8).
+/// One page of stored public rows that the tenant's own alerts recorded, in the order the engine
+/// committed them, with the coverage that tells "no stored data" from "no match" (A §6.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicReplayPage {
-    /// The rows as the envelopes the engine evaluated, oldest first.
+    /// The rows as the envelopes the engine evaluated, in the order it committed them.
     pub events: Vec<Envelope>,
     /// Whether rows of the window were left out because the page reached its limit.
     pub truncated: bool,
@@ -1139,10 +1138,11 @@ impl ReplayCoverage {
 pub enum Coverage {
     /// No row of the kind is stored for the window.
     None,
-    /// Some rows are stored, but not every one a rule could match: only those an alert
-    /// referenced, or the window starts before the wallets' coverage.
+    /// Some rows are stored, but not every one a rule could match: only those the tenant's
+    /// alerts recorded, or the window starts before the wallets' coverage.
     Partial,
-    /// Every row of the kind that the tenant's lists select is stored for the whole window.
+    /// Every row of the kind a rule could match is stored and readable for the whole window.
+    /// A replay that reads only the rows the tenant's alerts recorded never answers it.
     Full,
 }
 
@@ -1169,12 +1169,14 @@ pub enum PublicReplayError {
     Unavailable,
 }
 
-/// Stored public rows for dry runs (`POST /v1/rules/dry-run`, U48), read only through the
-/// tenant's own lists, so a tenant never sees rows stored only because another tenant follows
-/// them (A §6.8).
+/// Stored public rows for dry runs (`POST /v1/rules/dry-run`), explain and the shadow panel
+/// (U48). A tenant reads only the rows its own alerts recorded: one of its alert transitions
+/// names that exact row. Current list membership cannot prove the tenant was interested when a
+/// row was stored, so a tenant never sees rows stored only because another tenant follows them
+/// (A §6.8).
 pub trait PublicReplay: Send + Sync {
-    /// The public rows that occurred in `[from, to)` and that the tenant's lists select, oldest
-    /// first, at most `limit`.
+    /// The public rows that occurred in `[from, to)` and that the tenant's alerts recorded, in the
+    /// order the engine committed them, at most `limit`.
     fn public_between(
         &self,
         tenant: TenantId,
