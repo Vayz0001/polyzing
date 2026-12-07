@@ -154,12 +154,8 @@ async fn every_answer_carries_the_security_headers() -> TestResult {
         (Method::GET, htmx.as_str(), StatusCode::OK),
         (Method::GET, "/nope", StatusCode::NOT_FOUND),
         (Method::POST, "/healthz", StatusCode::METHOD_NOT_ALLOWED),
-        // The 501 example must be an endpoint that is still unbuilt.
-        (
-            Method::POST,
-            "/v1/rules/dry-run",
-            StatusCode::NOT_IMPLEMENTED,
-        ),
+        // No unbuilt endpoint is left to answer 501; a refused API post stands in for it.
+        (Method::POST, "/v1/rules/dry-run", StatusCode::FORBIDDEN),
         (Method::GET, "/readyz", StatusCode::SERVICE_UNAVAILABLE),
     ] {
         let request = Request::builder()
