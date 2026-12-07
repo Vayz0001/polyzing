@@ -21,10 +21,9 @@
 //! off, the controller keeps the market state's registrations equal to them: at each change of
 //! the interest it registers what is new first, then unregisters the versions that went, the order
 //! `Registry::register` asks for, so an edit that keeps its keys keeps their observations and
-//! its socket. The market state unregisters a version whole, so a version that only lost tokens
-//! is unregistered and its other tokens registered again. A key refused for a limit is tried again
-//! once the versions that went have let theirs go, so an edit that swaps one key for another at
-//! the limit fits. A registration is checked against its
+//! its socket. A version that stays lets go of only the tokens it lost, so its other tokens keep
+//! their books and open incidents. A key refused for a limit is tried again once the lost keys
+//! are let go, so an edit that swaps one key for another at the limit fits. A registration is checked against its
 //! tenant's limits ([`Controller::with_entitlements`]); a refused one is logged, counted
 //! (`clob_book_registrations_refused_total`) and tried again at the next change of the interest,
 //! and the controller goes on. Registrations name no market, so tokens share sockets in the order
@@ -562,41 +561,47 @@ impl Controller {
         } else {
             BTreeMap::new()
         };
-        let gone: BTreeSet<(RuleId, RuleVersion)> = self
+        let lost: Vec<BookKey> = self
             .books
             .held
             .iter()
             .filter(|key| !wanted.contains_key(key))
-            .map(|(rule, version, _)| (*rule, *version))
+            .copied()
             .collect();
-        // New versions first, so one that keeps an old version's keys takes their observations
-        // over before the old version lets them go. A key refused for a limit is decided once
-        // the versions that went have let theirs go: an edit that swaps one key for another at
-        // the limit fits then.
+        // New keys first, so a version that keeps an old version's keys takes their observations
+        // over before the old version lets them go. A key refused for a limit is decided once the
+        // lost keys are let go: an edit that swaps one key for another at the limit fits then.
         let mut over_limit = Vec::new();
         for (key, registration) in &wanted {
-            if !self.books.held.contains(key) && !gone.contains(&(key.0, key.1)) {
+            if !self.books.held.contains(key) {
                 match self.try_register(*registration).await {
-                    Err(WatchError::Register(RegisterError::Limit(_))) if !gone.is_empty() => {
+                    Err(WatchError::Register(RegisterError::Limit(_))) if !lost.is_empty() => {
                         over_limit.push(*registration);
                     }
                     outcome => self.settle(registration, outcome),
                 }
             }
         }
+        let staying: BTreeSet<(RuleId, RuleVersion)> = wanted
+            .keys()
+            .map(|(rule, version, _)| (*rule, *version))
+            .collect();
+        let mut gone = BTreeSet::new();
+        for key in &lost {
+            let (rule, version, token) = key;
+            self.books.held.remove(key);
+            // A version that stays lets go of only the tokens it lost: its others keep their
+            // books, windows and open incidents.
+            if staying.contains(&(*rule, *version)) {
+                self.deps
+                    .market_state
+                    .unregister_token(*rule, *version, token);
+            } else {
+                gone.insert((*rule, *version));
+            }
+        }
         for (rule, version) in gone {
             self.deps.market_state.unregister(rule, version);
-            self.books
-                .held
-                .retain(|(held, at, _)| (*held, *at) != (rule, version));
-            // The version went whole: the tokens it still watches come back.
-            let kept = wanted.values().filter(|registration| {
-                (registration.rule_id, registration.rule_version) == (rule, version)
-            });
-            for registration in kept {
-                let outcome = self.try_register(*registration).await;
-                self.settle(registration, outcome);
-            }
         }
         for registration in &over_limit {
             let outcome = self.try_register(*registration).await;

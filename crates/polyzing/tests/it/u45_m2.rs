@@ -2678,3 +2678,94 @@ async fn a_shadow_book_rule_records_its_crossing_and_sends_nothing() {
         [Suppression::Shadow]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incident() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let body = json!({"name": "Books", "kind": "tokens"});
+    let list = app.call(Method::POST, "/v1/lists", Some(&body), 201).await;
+    let list = list["id"].as_str().unwrap().to_owned();
+    let members = json!({"members": [
+        {"item": {"token": BOOK_TOKEN}},
+        {"item": {"token": SECOND_TOKEN}},
+    ]});
+    let path = format!("/v1/lists/{list}/members");
+    app.call(Method::POST, &path, Some(&members), 200).await;
+    let rule = json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Bid falling",
+        "trigger": {
+            "kind": "book.price_move",
+            "tokens": {"list": list},
+            "price": "best_bid",
+            "direction": "down",
+            "delta": "0.05",
+            "window": "10s",
+        },
+        "routes": [],
+    });
+    app.create(&rule).await;
+    until("both tokens' subscriptions", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1 && fakes.book_sockets(SECOND_TOKEN) == 1
+    })
+    .await;
+    let stale = app.counter(STALE_EDGES).await;
+    fakes.best_bid_falls(manual.now());
+    wait_for(PATIENCE, "incident 1's alert", async || {
+        Ok(if app.alerts().await.is_empty() {
+            Err("none".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    // The list loses the second token; the rule keeps its version, and the first token its
+    // socket, its book and its open incident.
+    let gone = format!("/v1/lists/{list}/members/{SECOND_TOKEN}");
+    app.call(Method::DELETE, &gone, None, 204).await;
+    until("the second token's release", || {
+        fakes.book_sockets(SECOND_TOKEN) == 0
+    })
+    .await;
+    assert_eq!(fakes.clob_sockets(), 1);
+    assert_eq!(fakes.book_sockets(BOOK_TOKEN), 1);
+    assert!(
+        fakes
+            .clob
+            .messages()
+            .iter()
+            .all(|message| message.socket == 0),
+        "{:?}",
+        fakes.clob.messages()
+    );
+
+    // The bid stays at 0.50: the window forgets the 0.60, and incident 1 clears.
+    app.as_time_passes(&manual, "incident 1's clear", async |app| {
+        app.alerts()
+            .await
+            .iter()
+            .any(|alert| alert["type"] == json!("alert.cleared"))
+    })
+    .await;
+    let alerts = app.alerts().await;
+    let seen: Vec<(&Value, &Value)> = alerts
+        .iter()
+        .map(|alert| (&alert["type"], &alert["facts"]["incident"]))
+        .collect();
+    let fired = seen
+        .iter()
+        .filter(|(kind, _)| **kind == json!("alert.fired"))
+        .count();
+    assert_eq!(fired, 1, "{alerts:?}");
+    assert!(
+        seen.iter().all(|(_, incident)| **incident == json!(1)),
+        "{alerts:?}"
+    );
+    assert_eq!(app.counter(STALE_EDGES).await, stale);
+    app.stop().await;
+}
