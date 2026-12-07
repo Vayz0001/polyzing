@@ -3110,7 +3110,9 @@ where
     /// goes again: the cap may have kept its earlier hand-off from being sent. No wallet filter
     /// covers it, so it never reaches the ledger. A lapsed log still owed that one of them passes
     /// in a followed (wallet, token) pair's order is given up and its wallets stalled first
-    /// ([`Chain::give_up_passed`]): nothing waits for it, and nothing passes it unflagged.
+    /// ([`Chain::give_up_passed`]): nothing waits for it, and nothing passes it unflagged. A
+    /// transfer whose block is still above the late floor counts as released from then on
+    /// ([`Chain::track_retained_late`]).
     async fn apply_late(
         &mut self,
         mut late: Vec<DecodedLog>,
@@ -3140,6 +3142,7 @@ where
             })
             .collect();
         self.give_up_passed(&passed);
+        self.track_retained_late(&late, provider);
         let confirms =
             |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
         for log in &late {
@@ -3174,6 +3177,31 @@ where
         let blocks = bounds(late.iter().map(|log| log.block));
         self.emit(Made::Swept, updates, out.facts, times, blocks)
             .await
+    }
+
+    /// Takes the late transfers of `late` whose block is still above the late floor (their block's
+    /// S3 refetch was given up before they were seen) as released, in the sequencer and among the
+    /// pending logs, before they reach the ledger. A removal of one is then retracted from the
+    /// ledger before any copy that includes it again, under its own hash or another, is handed
+    /// on, and a sweep whose checked header shows another hash removes it as it does a released
+    /// log: the ledger never holds it twice. A fill is never late above the floor.
+    fn track_retained_late(&mut self, late: &[DecodedLog], provider: &ProviderName) {
+        let retained: Vec<Release> = late
+            .iter()
+            .filter(|log| {
+                matches!(log.event, ChainEvent::Transfer(_)) && self.sequencer.released_late(log)
+            })
+            .map(|log| {
+                Release::Log(SequencedLog {
+                    provider: provider.clone(),
+                    subscription: fetch_subscription(Stream::WalletTransfers),
+                    log: log.clone(),
+                    delayed: true,
+                    observed: 0,
+                })
+            })
+            .collect();
+        self.pending.track(&retained);
     }
 
     /// Gives up each lapsed log still owed in `passed`, whose followed (wallet, token) pair a

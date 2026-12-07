@@ -1041,6 +1041,68 @@ fn giving_up_on_a_refetch_releases_later_blocks() {
     assert!(!sequencer.give_up(&refetches[0]));
 }
 
+/// A late S3 log of a block whose refetch was given up, which the caller hands on while its
+/// block is above the late floor, counts as released: another copy is a duplicate, its removal is
+/// retracted, and a copy that includes it again is released again.
+#[test]
+fn a_late_log_handed_on_above_the_floor_counts_as_released() {
+    let (clock, mut sequencer) = sequencer();
+    sequencer.on_log(
+        &alpha(),
+        S3,
+        transfer(at(N, 1, 2), wallet(9), wallet(1), token(1)),
+    );
+    clock.advance(FALLBACK_CLOSE);
+    let refetches = sequencer.close_expired();
+    assert!(sequencer.give_up(&refetches[0]));
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 2)]);
+    let late = transfer(at(N, 2, 5), wallet(1), wallet(9), token(1));
+    assert_eq!(
+        sequencer.on_fetched(&beta(), S3, hash(N, 0), vec![late.clone()]),
+        Fetched {
+            new: 0,
+            late: vec![late.clone()]
+        }
+    );
+    assert_eq!(sequencer.state(&late.key), None);
+    assert!(sequencer.released_late(&late));
+    assert!(!sequencer.released_late(&late), "known already");
+    assert_eq!(sequencer.state(&late.key), Some(LogState::Live));
+    assert_eq!(
+        sequencer.on_log(&beta(), S3, late.clone()),
+        Arrival::Duplicate
+    );
+    assert!(sequencer.drain().is_empty());
+
+    assert_eq!(
+        sequencer.on_log(&alpha(), S3, removed(late.clone())),
+        Arrival::Removed
+    );
+    let retracted = sequencer.drain();
+    assert!(
+        matches!(retracted.as_slice(), [Release::Removed(entry)] if entry.log.key == late.key),
+        "{retracted:?}"
+    );
+    assert_eq!(sequencer.on_log(&alpha(), S3, late.clone()), Arrival::Held);
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 1));
+    assert_eq!(released_keys(&sequencer.drain()), [(N, 5)]);
+    assert_eq!(sequencer.state(&late.key), Some(LogState::Reincluded));
+}
+
+/// A late log below the floor, whose key would be forgotten at once, and a removal are never
+/// taken as released.
+#[test]
+fn a_late_log_below_the_floor_or_a_removal_is_not_taken_as_released() {
+    let (_clock, mut sequencer) = sequencer();
+    sequencer.on_head(&alpha(), BlockNumber::new(N + 500));
+    let old = transfer(at(N + 50, 1, 3), wallet(1), wallet(9), token(1));
+    assert!(!sequencer.released_late(&old));
+    let retained = transfer(at(N + 150, 2, 3), wallet(1), wallet(9), token(1));
+    assert!(!sequencer.released_late(&removed(retained)));
+    assert_eq!(sequencer.retained_keys(), 0);
+    assert!(sequencer.drain().is_empty());
+}
+
 /// With three forks of a leg seen, removing the newest hands the leg to the one seen before it.
 #[test]
 fn a_leg_falls_back_to_the_fork_seen_most_recently() {

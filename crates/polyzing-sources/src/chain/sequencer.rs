@@ -11,7 +11,9 @@
 //! wallet and token never overtakes an earlier block's on another provider), and no earlier held
 //! log or paused backfill shares its wallet and token. A released log keeps only its key, until
 //! finality prunes it or it falls [`RETAINED_BLOCKS`] behind the newest head; a log arriving
-//! below either bound is late, so a forgotten log is never released twice.
+//! below either bound is late, so a forgotten log is never released twice. A late log the chain
+//! task hands on while its block is above the floor counts as released from then on
+//! ([`Sequencer::released_late`]), so a removal of it is retracted like any released log's.
 //!
 //! When the fallback timer closes a group, its block is refetched by hash, however many providers
 //! held part of it: one request per S2 subscription and block, and one per S3 block hash across
@@ -628,6 +630,27 @@ impl Sequencer {
             return false;
         }
         self.release_ready();
+        true
+    }
+
+    /// The caller handed `log` on late (see [`Arrival::Late`]) while its block is above the late
+    /// floor, as for a new S3 log of a block whose refetch was given up: from here on it counts as
+    /// released. A removal of it is then retracted ([`Release::Removed`]), a copy that includes it
+    /// again after that is released again, and any other copy is a duplicate, so it reaches the
+    /// caller once by its key, whether late or released. Returns whether it was taken: a removal,
+    /// a log below the floor, whose key is forgotten anyway, or a key known already is not.
+    pub fn released_late(&mut self, log: &DecodedLog) -> bool {
+        if log.removed || log.block < self.forgotten_below || self.tracked.contains_key(&log.key) {
+            return false;
+        }
+        self.tracked.insert(
+            log.key,
+            Tracked {
+                state: LogState::Live,
+                place: Place::Settled,
+            },
+        );
+        self.index_settled(log.block, log.key);
         true
     }
 
