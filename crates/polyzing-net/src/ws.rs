@@ -357,6 +357,8 @@ pub struct Reader {
     events: mpsc::Receiver<ReaderEvent>,
     counters: Arc<Counters>,
     task: JoinHandle<()>,
+    /// The reader's clock, for the recording tap's hook.
+    clock: Arc<dyn Clock>,
 }
 
 impl Reader {
@@ -374,11 +376,12 @@ impl Reader {
             counters: Arc::clone(&counters),
             byte_limit: limits.bytes,
         };
-        let task = tokio::spawn(read(stream, buffer, clock));
+        let task = tokio::spawn(read(stream, buffer, Arc::clone(&clock)));
         Self {
             events,
             counters,
             task,
+            clock,
         }
     }
 
@@ -389,6 +392,7 @@ impl Reader {
             self.counters
                 .buffered
                 .fetch_sub(frame.message.as_payload().len(), Ordering::Relaxed);
+            crate::tap::report_taken(&self.clock);
         }
         event
     }
@@ -470,6 +474,7 @@ where
     S: Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
 {
     let mut unreported: u64 = 0;
+    let socket = crate::tap::next_socket();
     let end = loop {
         tokio::select! {
             biased;
@@ -486,9 +491,13 @@ where
                     Some(Ok(message)) => {
                         buffer.counters.received.fetch_add(1, Ordering::Relaxed);
                         let frame = Frame { received_at, message };
+                        crate::tap::report_frame(&clock, socket, &frame);
+                        let dropped = buffer.counters.dropped.load(Ordering::Relaxed);
                         if buffer.offer(&mut unreported, frame).is_err() {
                             return;
                         }
+                        let now_dropped = buffer.counters.dropped.load(Ordering::Relaxed);
+                        crate::tap::report_reader_drops(&clock, now_dropped.saturating_sub(dropped));
                     }
                     Some(Err(err)) => break ReaderEvent::Failed(err),
                     None => break ReaderEvent::Closed,
