@@ -192,6 +192,61 @@ impl MarketState {
         }
     }
 
+    /// Removes one token from a rule version that keeps its other tokens, so their books and open
+    /// incidents go on; the token is unsubscribed if no rule version holds it any more, and its
+    /// shard closes if that was its last token.
+    pub fn unregister_token(
+        &mut self,
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: &TokenId,
+    ) {
+        let holder = (rule_id, rule_version);
+        self.forget(holder, token);
+        let shard = match self.subscriptions.release(token, &holder) {
+            Released::Unsubscribed { shard, empty: true } => {
+                // Dropping the handle stops the shard and closes its socket.
+                self.shards.remove(&shard);
+                return;
+            }
+            Released::Kept(shard) | Released::Unsubscribed { shard, .. } => shard,
+            Released::NotHeld => return,
+        };
+        if let Some(handle) = self.shards.get(&shard) {
+            let command = Command::UnregisterToken {
+                rule_id,
+                rule_version,
+                token: *token,
+            };
+            if handle.send(command).is_err() {
+                tracing::warn!("a stopped market-state shard missed an unregistration");
+            }
+        }
+    }
+
+    /// Removes a rule version's detector from `token` but keeps its hold, so the token stays
+    /// subscribed with its book: room under the tenant's limits is made before what takes the
+    /// detector's place registers. [`MarketState::unregister_token`] lets go of the token after.
+    pub fn detach(&mut self, rule_id: RuleId, rule_version: RuleVersion, token: &TokenId) {
+        let holds = self
+            .held
+            .get(&(rule_id, rule_version))
+            .is_some_and(|tokens| tokens.contains(token));
+        let Some(shard) = self.subscriptions.shard_of(token).filter(|_| holds) else {
+            return;
+        };
+        if let Some(handle) = self.shards.get(&shard) {
+            let command = Command::Detach {
+                rule_id,
+                rule_version,
+                token: *token,
+            };
+            if handle.send(command).is_err() {
+                tracing::warn!("a stopped market-state shard missed a detach");
+            }
+        }
+    }
+
     /// Drops `token` from what `holder` holds.
     fn forget(&mut self, holder: Holder, token: &TokenId) {
         if let Some(tokens) = self.held.get_mut(&holder) {

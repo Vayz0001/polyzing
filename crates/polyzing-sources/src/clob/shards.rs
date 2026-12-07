@@ -291,6 +291,21 @@ pub(crate) enum Command {
         rule_id: RuleId,
         rule_version: RuleVersion,
     },
+    /// Remove one token from a rule version that keeps its others; the token is unsubscribed if
+    /// no detector watches it any more.
+    UnregisterToken {
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: TokenId,
+    },
+    /// Remove a rule version's detector from one token but keep reading the token, so what
+    /// takes the detector's place under the tenant's limits finds its book;
+    /// [`Command::UnregisterToken`] lets the token go after.
+    Detach {
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: TokenId,
+    },
 }
 
 /// The shard's task has ended.
@@ -916,6 +931,33 @@ impl Shard {
                     self.to_unsubscribe.push(token);
                 }
             }
+            Command::UnregisterToken {
+                rule_id,
+                rule_version,
+                token,
+            } => {
+                self.registry
+                    .unregister_token(rule_id, rule_version, &token);
+                self.drop_if_unwatched(token);
+            }
+            Command::Detach {
+                rule_id,
+                rule_version,
+                token,
+            } => {
+                self.registry
+                    .unregister_token(rule_id, rule_version, &token);
+            }
+        }
+    }
+
+    /// Stops reading `token` once no detector watches it.
+    fn drop_if_unwatched(&mut self, token: TokenId) {
+        if self.tokens.contains_key(&token) && !self.registry.watches(&token) {
+            self.tokens.remove(&token);
+            self.queue.remove(&token);
+            self.to_subscribe.retain(|other| *other != token);
+            self.to_unsubscribe.push(token);
         }
     }
 

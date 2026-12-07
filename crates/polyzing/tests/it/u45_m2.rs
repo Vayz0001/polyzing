@@ -9,12 +9,18 @@
 //! health and `/readyz` follow the chain, and read off the parts a switched-off wallet stream
 //! leaves with nothing to serve; the failover poller counts the chain quiet from the first
 //! demand; and the RPC section refuses plain schemes off loopback and gives dRPC's keyless
-//! endpoint its CU plan. Book shards wait for the engine to share per-rule-version detector registrations.
+//! endpoint its CU plan.
+//!
+//! U45f: a book rule made through the API subscribes its token on the fake CLOB, and a pushed
+//! fall of its best bid opens an alert at the fake Discord; deleting it closes the socket;
+//! editing it keeps the socket and moves its registrations with no stale-version edge; and a
+//! shadow book rule records its crossing as a shadow suppression and sends nothing.
 
 #![cfg(test)]
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,11 +34,14 @@ use polyzing_app::config::sources::{
 };
 use polyzing_app::config::{Config, ConfigError, Env};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
+use polyzing_core::rules::firing::Suppression;
 use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor, SourcePart};
 use polyzing_e2e::app::{Auth, Client, HarnessError, InProcess, Method, Session};
 use polyzing_e2e::scenario::{discord_url, wait_for};
 use polyzing_store::chain::ChainStore as _;
 use polyzing_store::markets::SourceCursors as _;
+use polyzing_store::rules::RuleStateStore as _;
+use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
@@ -777,18 +786,44 @@ async fn a_resolution_rule_is_ready_after_a_successful_poll_and_not_after_three_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rule_needing_unwired_parts_fails_readiness_without_blaming_the_config() {
+async fn a_book_rule_runs_its_book_shard_without_blaming_the_config() {
     let dir = TempDir::new().unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // The catalogue a book rule also needs completes its rounds, so readiness turns on the books.
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     app.ready_is(200).await;
-    // A token's book needs book shards, which this build does not run.
+    // A token's book needs book shards, which this build runs: the shard subscribes the token.
     app.book_rule().await;
-    app.ready_is(503).await;
+    until("the token's subscription", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1
+    })
+    .await;
     let page = app.health_page().await;
     assert!(!page.contains("off (POLYZING_SOURCES)"), "{page}");
-    assert!(page.contains("not available in this build"), "{page}");
+    assert!(!page.contains("not available in this build"), "{page}");
+    // Served, the book rule is ready: health reads its shard healthy, and the catalogue synced.
+    wait_for(PATIENCE, "book shards read healthy", async || {
+        let page = app.health_page().await;
+        let books = page
+            .split("<code>clob_books</code>")
+            .nth(1)
+            .and_then(|row| row.split("</tr>").next())
+            .unwrap_or_default()
+            .to_owned();
+        Ok(if books.contains("<td>healthy</td>") {
+            Ok(())
+        } else {
+            Err(books)
+        })
+    })
+    .await
+    .unwrap();
+    app.ready_is(200).await;
     app.stop().await;
 }
 
@@ -2315,4 +2350,540 @@ async fn config_check_and_serve_agree_on_a_contracts_file_even_with_every_part_o
     Config::from_env(&Env::from_pairs(env.clone())).unwrap();
     let app = InProcess::start(env, clock).await.unwrap();
     app.stop().await.unwrap().unwrap();
+}
+
+// ---- U45f: book shards from the engine's detector registrations ----
+
+/// The tokens the book rules watch.
+const BOOK_TOKEN: &str = "12345";
+const SECOND_TOKEN: &str = "67890";
+
+/// The market the book frames name.
+const BOOK_MARKET: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+/// The engine's count of detector edges from a rule version no longer installed.
+const STALE_EDGES: &str = "signal_edge_stale_total";
+
+/// `token`'s book at `at`: bids at 0.50 and 0.60, an ask at 0.70.
+fn opening_book(token: &str, at: UtcMillis) -> String {
+    json!({
+        "event_type": "book",
+        "market": BOOK_MARKET,
+        "asset_id": token,
+        "timestamp": at.as_millis().to_string(),
+        "hash": "0",
+        "bids": [{"price": "0.50", "size": "100"}, {"price": "0.60", "size": "100"}],
+        "asks": [{"price": "0.70", "size": "100"}],
+        "tick_size": "0.01",
+        "last_trade_price": "0.6",
+    })
+    .to_string()
+}
+
+/// The 0.60 bid level of [`opening_book`] gone at `at`: the best bid falls to 0.50.
+fn best_bid_gone(token: &str, at: UtcMillis) -> String {
+    json!({
+        "event_type": "price_change",
+        "market": BOOK_MARKET,
+        "timestamp": at.as_millis().to_string(),
+        "price_changes": [{
+            "asset_id": token, "price": "0.60", "size": "0", "side": "BUY", "hash": "0",
+            "best_bid": "0.50", "best_ask": "0.70",
+        }],
+    })
+    .to_string()
+}
+
+/// Whether a socket's messages so far leave `token` subscribed.
+fn subscribes(messages: &[Value], token: &str) -> bool {
+    let mut subscribed = false;
+    for message in messages {
+        let names = message["assets_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(token)));
+        if names {
+            subscribed = message["operation"] != "unsubscribe";
+        }
+    }
+    subscribed
+}
+
+impl Fakes {
+    /// The CLOB sockets open now that watch `token`.
+    fn book_sockets(&self, token: &str) -> usize {
+        self.clob
+            .send(|messages| subscribes(messages, token), "PONG")
+    }
+
+    /// The CLOB sockets open now.
+    fn clob_sockets(&self) -> usize {
+        self.clob.send(|_| true, "PONG")
+    }
+
+    /// Opens [`BOOK_TOKEN`]'s book at a best bid of 0.60, then takes the bid to 0.50: a fall of
+    /// 0.10 within the minute, both frames at `at`.
+    fn best_bid_falls(&self, at: UtcMillis) {
+        self.best_bid_falls_on(BOOK_TOKEN, at);
+    }
+
+    /// [`Fakes::best_bid_falls`] on `token`.
+    fn best_bid_falls_on(&self, token: &str, at: UtcMillis) {
+        for frame in [opening_book(token, at), best_bid_gone(token, at)] {
+            let sent = self
+                .clob
+                .send(|messages| subscribes(messages, token), &frame);
+            assert_eq!(sent, 1, "one socket watches the token");
+        }
+    }
+}
+
+/// Waits until `check` holds.
+async fn until(what: &str, check: impl Fn() -> bool) {
+    wait_for(PATIENCE, what, async || {
+        Ok(if check() {
+            Ok(())
+        } else {
+            Err("not yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+/// A `book.price_move` rule: the best bid of `tokens` falling by `delta` within a minute,
+/// routed to `destinations`.
+fn bid_rule(tokens: &[&str], delta: &str, enabled: bool, destinations: &[&str]) -> Value {
+    let routes: Vec<Value> = destinations
+        .iter()
+        .map(|destination| json!({"destination": destination}))
+        .collect();
+    json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Bid falling",
+        "enabled": enabled,
+        "trigger": {
+            "kind": "book.price_move",
+            "tokens": {"ids": tokens},
+            "price": "best_bid",
+            "direction": "down",
+            "delta": delta,
+            "window": "1m",
+        },
+        "routes": routes,
+    })
+}
+
+impl App {
+    /// Creates `body`; returns the rule's id.
+    async fn create(&self, body: &Value) -> String {
+        let rule = self.call(Method::POST, "/v1/rules", Some(body), 201).await;
+        rule["id"].as_str().unwrap().to_owned()
+    }
+
+    /// The alerts, newest first.
+    async fn alerts(&self) -> Vec<Value> {
+        let page = self.call(Method::GET, "/v1/alerts", None, 200).await;
+        page["alerts"].as_array().unwrap().clone()
+    }
+
+    /// The alerts of `rule`, newest first; system alerts and other rules' are left out.
+    async fn rule_alerts(&self, rule: &str) -> Vec<Value> {
+        let mut alerts = self.alerts().await;
+        alerts.retain(|alert| alert["rule"]["id"] == json!(rule));
+        alerts
+    }
+
+    /// The counter `name` on the metrics page; 0 before its first increment.
+    async fn counter(&self, name: &str) -> u64 {
+        let reply = self
+            .client
+            .send(Method::GET, "/metrics", Auth::Anonymous, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply
+            .text()
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The rules page.
+    async fn rules_page(&self) -> String {
+        let reply = self
+            .client
+            .send(Method::GET, "/rules", Auth::Session(&self.session), None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.text()
+    }
+
+    /// Moves `manual` on a second at a time until `done` holds for the app.
+    async fn as_time_passes(
+        &self,
+        manual: &ManualClock,
+        what: &str,
+        done: impl AsyncFn(&Self) -> bool,
+    ) {
+        wait_for(PATIENCE, what, async || {
+            manual.advance(Duration::from_secs(1));
+            real_pause(Duration::from_millis(100)).await;
+            Ok(if done(self).await {
+                Ok(())
+            } else {
+                Err("not yet".to_owned())
+            })
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_book_rule_watches_its_token_and_its_crossing_reaches_the_fake_discord() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let discord = FakeDiscord::spawn().await.unwrap();
+    discord.add_webhook(DISCORD_WEBHOOK, DISCORD_TOKEN);
+    let proxy = discord.origin();
+    let data = dir.path().join("data");
+    let app = start_with(&fakes, &data, clock, &[(DISCORD_PROXY, &proxy)]).await;
+    let chat = app.discord_destination().await;
+    let rule = app
+        .create(&bid_rule(&[BOOK_TOKEN], "0.05", true, &[&chat]))
+        .await;
+    until("the token's subscription", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1
+    })
+    .await;
+    assert_eq!(
+        fakes.clob_sockets(),
+        1,
+        "no lifecycle socket for a book rule"
+    );
+
+    fakes.best_bid_falls(manual.now());
+    app.as_time_passes(&manual, "the open alert on Discord", async |_| {
+        !discord.received().is_empty()
+    })
+    .await;
+    assert_eq!(discord.received().len(), 1, "{:?}", discord.received());
+    let alerts = app.alerts().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0]["rule"], json!({"id": rule, "version": 1}));
+    assert_eq!(alerts[0]["type"], json!("alert.fired"));
+    assert_eq!(alerts[0]["facts"]["move"], json!("0.100000"));
+
+    // Deleted, the rule lets its token go: the shard closes with its only token.
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    until("the book socket to close", || fakes.clob_sockets() == 0).await;
+    real_pause(QUIET).await;
+    assert_eq!(fakes.clob_sockets(), 0);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_a_book_rule_keeps_its_socket_and_moves_its_registrations() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let rule = app
+        .create(&bid_rule(&[BOOK_TOKEN], "0.05", true, &[]))
+        .await;
+    until("the token's subscription", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1
+    })
+    .await;
+    let stale = app.counter(STALE_EDGES).await;
+
+    // Version 2 watches a second token as well: its subscription shows the new version
+    // registered, the first token's taken over before version 1 let it go.
+    let edited = bid_rule(&[BOOK_TOKEN, SECOND_TOKEN], "0.04", true, &[]);
+    let path = format!("/v1/rules/{rule}");
+    app.call(Method::PUT, &path, Some(&edited), 200).await;
+    until("the second token's subscription", || {
+        fakes.book_sockets(SECOND_TOKEN) == 1
+    })
+    .await;
+    assert_eq!(fakes.clob_sockets(), 1, "the edit keeps the socket");
+    assert!(
+        fakes
+            .clob
+            .messages()
+            .iter()
+            .all(|message| message.socket == 0),
+        "{:?}",
+        fakes.clob.messages()
+    );
+    assert_eq!(fakes.book_sockets(BOOK_TOKEN), 1);
+
+    fakes.best_bid_falls(manual.now());
+    app.as_time_passes(&manual, "the open alert", async |app| {
+        !app.alerts().await.is_empty()
+    })
+    .await;
+    let alerts = app.alerts().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0]["rule"], json!({"id": rule, "version": 2}));
+    assert_eq!(alerts[0]["type"], json!("alert.fired"));
+    assert_eq!(app.counter(STALE_EDGES).await, stale);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shadow_book_rule_records_its_crossing_and_sends_nothing() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let discord = FakeDiscord::spawn().await.unwrap();
+    discord.add_webhook(DISCORD_WEBHOOK, DISCORD_TOKEN);
+    let proxy = discord.origin();
+    let app = start_with(
+        &fakes,
+        &data,
+        Arc::clone(&clock),
+        &[(DISCORD_PROXY, &proxy)],
+    )
+    .await;
+    let chat = app.discord_destination().await;
+    let rule = app
+        .create(&bid_rule(&[BOOK_TOKEN], "0.05", false, &[&chat]))
+        .await;
+    real_pause(QUIET).await;
+    assert_eq!(fakes.clob_sockets(), 0, "a paused rule watches nothing");
+    app.set_status(&rule, "shadow").await;
+    until("the token's subscription", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1
+    })
+    .await;
+
+    fakes.best_bid_falls(manual.now());
+    // The rules page counts the match as stopped, and nothing as fired.
+    app.as_time_passes(&manual, "the shadow suppression", async |app| {
+        app.rules_page().await.contains("<td>0</td><td>1</td>")
+    })
+    .await;
+    real_pause(QUIET).await;
+    assert!(app.alerts().await.is_empty());
+    assert!(discord.received().is_empty(), "{:?}", discord.received());
+    app.stop().await;
+
+    let store = SqliteStore::open(&data.join(DATABASE_FILE), clock)
+        .await
+        .unwrap();
+    let tenants = store.tenants().await.unwrap();
+    let suppressions = store
+        .suppressions(tenants[0].id, rule.parse().unwrap(), NonZeroU32::MIN)
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    assert_eq!(
+        suppressions
+            .iter()
+            .map(|row| row.reason)
+            .collect::<Vec<_>>(),
+        [Suppression::Shadow]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_loses_a_token_keeps_the_other_tokens_socket_and_open_incident() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // The catalogue completes its rounds, so no feed-stale system alert joins the book rule's.
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let body = json!({"name": "Books", "kind": "tokens"});
+    let list = app.call(Method::POST, "/v1/lists", Some(&body), 201).await;
+    let list = list["id"].as_str().unwrap().to_owned();
+    let members = json!({"members": [
+        {"item": {"token": BOOK_TOKEN}},
+        {"item": {"token": SECOND_TOKEN}},
+    ]});
+    let path = format!("/v1/lists/{list}/members");
+    app.call(Method::POST, &path, Some(&members), 200).await;
+    let rule = json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Bid falling",
+        "trigger": {
+            "kind": "book.price_move",
+            "tokens": {"list": list},
+            "price": "best_bid",
+            "direction": "down",
+            "delta": "0.05",
+            "window": "10s",
+        },
+        "routes": [],
+    });
+    let rule = app.create(&rule).await;
+    until("both tokens' subscriptions", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1 && fakes.book_sockets(SECOND_TOKEN) == 1
+    })
+    .await;
+    let stale = app.counter(STALE_EDGES).await;
+    fakes.best_bid_falls(manual.now());
+    wait_for(PATIENCE, "incident 1's alert", async || {
+        Ok(if app.rule_alerts(&rule).await.is_empty() {
+            Err("none".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    // The list loses the second token; the rule keeps its version, and the first token its
+    // socket, its book and its open incident.
+    let gone = format!("/v1/lists/{list}/members/{SECOND_TOKEN}");
+    app.call(Method::DELETE, &gone, None, 204).await;
+    until("the second token's release", || {
+        fakes.book_sockets(SECOND_TOKEN) == 0
+    })
+    .await;
+    assert_eq!(fakes.clob_sockets(), 1);
+    assert_eq!(fakes.book_sockets(BOOK_TOKEN), 1);
+    assert!(
+        fakes
+            .clob
+            .messages()
+            .iter()
+            .all(|message| message.socket == 0),
+        "{:?}",
+        fakes.clob.messages()
+    );
+
+    // The bid stays at 0.50: the window forgets the 0.60, and incident 1 clears.
+    app.as_time_passes(&manual, "incident 1's clear", async |app| {
+        app.rule_alerts(&rule)
+            .await
+            .iter()
+            .any(|alert| alert["type"] == json!("alert.cleared"))
+    })
+    .await;
+    let alerts = app.rule_alerts(&rule).await;
+    let seen: Vec<(&Value, &Value)> = alerts
+        .iter()
+        .map(|alert| (&alert["type"], &alert["facts"]["incident"]))
+        .collect();
+    let fired = seen
+        .iter()
+        .filter(|(kind, _)| **kind == json!("alert.fired"))
+        .count();
+    assert_eq!(fired, 1, "{alerts:?}");
+    assert!(
+        seen.iter().all(|(_, incident)| **incident == json!(1)),
+        "{alerts:?}"
+    );
+    assert_eq!(app.counter(STALE_EDGES).await, stale);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_loses_a_token_with_an_open_incident_retires_it_and_keeps_the_others() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let body = json!({"name": "Books", "kind": "tokens"});
+    let list = app.call(Method::POST, "/v1/lists", Some(&body), 201).await;
+    let list = list["id"].as_str().unwrap().to_owned();
+    let members = json!({"members": [
+        {"item": {"token": BOOK_TOKEN}},
+        {"item": {"token": SECOND_TOKEN}},
+    ]});
+    let path = format!("/v1/lists/{list}/members");
+    app.call(Method::POST, &path, Some(&members), 200).await;
+    let rule = json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Bid falling",
+        "trigger": {
+            "kind": "book.price_move",
+            "tokens": {"list": list},
+            "price": "best_bid",
+            "direction": "down",
+            "delta": "0.05",
+            "window": "10s",
+        },
+        "routes": [],
+    });
+    let rule = app.create(&rule).await;
+    until("both tokens' subscriptions", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1 && fakes.book_sockets(SECOND_TOKEN) == 1
+    })
+    .await;
+    let stale = app.counter(STALE_EDGES).await;
+    fakes.best_bid_falls_on(BOOK_TOKEN, manual.now());
+    fakes.best_bid_falls_on(SECOND_TOKEN, manual.now());
+    let of = |alerts: &[Value], kind: &str, token: &str| -> Vec<Value> {
+        alerts
+            .iter()
+            .filter(|alert| alert["type"] == json!(kind) && alert["facts"]["token"] == json!(token))
+            .cloned()
+            .collect()
+    };
+    wait_for(PATIENCE, "both tokens' alerts", async || {
+        let alerts = app.rule_alerts(&rule).await;
+        Ok(
+            if of(&alerts, "alert.fired", BOOK_TOKEN).is_empty()
+                || of(&alerts, "alert.fired", SECOND_TOKEN).is_empty()
+            {
+                Err(format!("{alerts:?}"))
+            } else {
+                Ok(())
+            },
+        )
+    })
+    .await
+    .unwrap();
+
+    // The list loses the second token, whose detector goes with it: its open incident can no
+    // longer clear on its own, so it is retired. The first token keeps its socket and incident.
+    let gone = format!("/v1/lists/{list}/members/{SECOND_TOKEN}");
+    app.call(Method::DELETE, &gone, None, 204).await;
+    until("the second token's release", || {
+        fakes.book_sockets(SECOND_TOKEN) == 0
+    })
+    .await;
+    assert_eq!(fakes.clob_sockets(), 1);
+    assert_eq!(fakes.book_sockets(BOOK_TOKEN), 1);
+    app.as_time_passes(&manual, "the first token's clear", async |app| {
+        let alerts = app.rule_alerts(&rule).await;
+        !of(&alerts, "alert.cleared", BOOK_TOKEN).is_empty()
+    })
+    .await;
+    let alerts = app.rule_alerts(&rule).await;
+    let retired = of(&alerts, "alert.cleared", SECOND_TOKEN);
+    assert_eq!(retired.len(), 1, "{alerts:?}");
+    assert_eq!(retired[0]["facts"]["clear_reason"], json!("superseded"));
+    let cleared = of(&alerts, "alert.cleared", BOOK_TOKEN);
+    assert_eq!(cleared.len(), 1, "{alerts:?}");
+    assert_ne!(cleared[0]["facts"]["clear_reason"], json!("superseded"));
+    assert_eq!(cleared[0]["facts"]["incident"], json!(1));
+    for token in [BOOK_TOKEN, SECOND_TOKEN] {
+        assert_eq!(of(&alerts, "alert.fired", token).len(), 1, "{alerts:?}");
+    }
+    assert!(
+        fakes
+            .clob
+            .messages()
+            .iter()
+            .all(|message| message.socket == 0),
+        "{:?}",
+        fakes.clob.messages()
+    );
+    assert_eq!(app.counter(STALE_EDGES).await, stale);
+    app.stop().await;
 }

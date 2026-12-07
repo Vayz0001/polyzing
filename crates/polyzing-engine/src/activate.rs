@@ -778,17 +778,31 @@ impl<S: EngineStore> Core<S> {
     }
 
     /// Clears, as `superseded`, every open detector incident of the tenant whose rule version is
-    /// no longer installed: its detector state went with that version (A §6.4).
+    /// no longer installed, or whose group, a token, the installed version no longer selects: its
+    /// detector state went with that version or that token, so no clear can come (A §6.4).
     async fn retire_superseded(&mut self, tenant: TenantId) -> Result<(), EngineError> {
         let installed = self.tenants.get(&tenant);
+        let mut selected: HashMap<RuleId, HashSet<String>> = HashMap::new();
+        if let Some(installed) = installed {
+            for registration in installed.set.detector_registrations(tenant) {
+                selected
+                    .entry(registration.rule_id)
+                    .or_default()
+                    .insert(registration.token.to_string());
+            }
+        }
         let superseded: Vec<SignalKey> = self
             .signals
             .iter()
             .filter(|(_, open)| open.tenant == tenant)
-            .filter(|((rule, _), open)| {
-                installed
+            .filter(|((rule, group), open)| {
+                let version_gone = installed
                     .and_then(|installed| installed.rule(*rule))
-                    .is_none_or(|(_, rule)| rule.version != open.rule_version)
+                    .is_none_or(|(_, rule)| rule.version != open.rule_version);
+                let group_gone = selected
+                    .get(rule)
+                    .is_none_or(|groups| !groups.contains(group.as_str()));
+                version_gone || group_gone
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -962,13 +976,20 @@ impl<S: EngineStore> Core<S> {
     /// Publishes the union of every installed set's source interest (A §3.12).
     fn publish_interest(&self) {
         let mut total = SourceInterest::default();
-        for installed in self.tenants.values() {
+        for (tenant, installed) in &self.tenants {
             let interest = installed.set.interest();
             total.parts.extend(interest.parts);
             add_counts(&mut total.wallets, interest.wallets);
             add_counts(&mut total.tokens, interest.tokens);
             add_counts(&mut total.markets, interest.markets);
+            total
+                .detectors
+                .extend(installed.set.detector_registrations(*tenant));
         }
+        // Each set's registrations are sorted; the tenants come in no order.
+        total
+            .detectors
+            .sort_unstable_by_key(|one| (one.tenant, one.rule_id, one.rule_version, one.token));
         self.interest.send_replace(Arc::new(total));
     }
 }

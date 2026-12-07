@@ -16,8 +16,22 @@
 //! off for it ([`served`]), given their watches ([`Controller::with_served`]). With no rule
 //! that needs them they read nothing and open no connection.
 //!
-//! [`NOT_WIRED`] parts do not run in this build: book shards need per-rule-version detector
-//! registrations, which the engine does not share yet.
+//! **Book shards.** The engine's interest carries every detector rule version's registrations,
+//! one per token ([`SourceInterest::detectors`]). While book shards are demanded and not switched
+//! off, the controller keeps the market state's registrations equal to them: at each change of
+//! the interest it registers what is new first, then unregisters the versions that went, the order
+//! `Registry::register` asks for, so an edit that keeps its keys keeps their observations and
+//! its socket. A version that stays lets go of only the tokens it lost, so its other tokens keep
+//! their books and open incidents. A key refused for a limit is tried again once the lost keys
+//! have let go of their detectors, which they do while still holding their tokens, so an edit
+//! that swaps one key for another at the limit fits and a token wanted throughout keeps its
+//! socket and book; only then do the lost keys let go of their tokens. A registration is checked against its
+//! tenant's limits ([`Controller::with_entitlements`]); a refused one is logged, counted
+//! (`clob_book_registrations_refused_total`) and tried again at the next change of the interest,
+//! and the controller goes on. Registrations name no market, so tokens share sockets in the order
+//! they come. With no detector rule no shard opens and nothing connects.
+//!
+//! [`NOT_WIRED`] parts do not run in this build; there is none left.
 //!
 //! **Health.** The controller publishes the interest health reads, the engine's less the needs
 //! no source serves ([`still_served`]) plus the catalogue while a picker searched, so health
@@ -28,20 +42,25 @@
 //! put on `POLYZING_SOURCES`; the chain parts, positions, the reconciler and failover have none
 //! from it, since the monitor reads those from the chain task's and the reconciler's watches; the
 //! catalogue from the results of its rounds (see
-//! [`catalogue_reading`]); the lifecycle socket from its counters; and the resolutions poller
-//! from the polls it reports (see [`resolutions_reading`]) once given their watch
-//! ([`Controller::with_resolutions`]), and as starting without one. It ends only with its stop
+//! [`catalogue_reading`]); the lifecycle socket from its counters; book shards from the counters
+//! of every CLOB socket and the registrations refused (see [`books_reading`]); and the
+//! resolutions poller from the polls it reports (see [`resolutions_reading`]) once given their
+//! watch ([`Controller::with_resolutions`]), and as starting without one. It ends only with its stop
 //! signal, after stopping the catalogue and closing every socket.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::detect::registry::{RegisterError, Registration};
+use polyzing_core::entitlements::{Entitlements, Limits};
+use polyzing_core::ids::{RuleId, RuleVersion, TenantId, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Need};
 use polyzing_core::seams::{SourcePart, StopSignal, StopTrigger, stop_signal};
-use polyzing_sources::clob::market_state::MarketState;
+use polyzing_sources::clob::market_state::{MarketState, WatchError};
 use polyzing_sources::clob::shards::ShardStats;
 use polyzing_sources::data_api::resolutions::Polls;
 use polyzing_sources::gamma::catalogue::{Catalogue, Rounds};
@@ -74,7 +93,7 @@ pub const RESOLUTIONS_SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
 pub const RESOLUTIONS_FAILED_POLLS: u32 = 3;
 
 /// The parts this build does not run (see the module doc).
-pub const NOT_WIRED: [SourcePart; 1] = [SourcePart::ClobBooks];
+pub const NOT_WIRED: [SourcePart; 0] = [];
 
 /// The parts the chain task serves itself: its subscriptions, and the positions it tracks.
 pub const CHAIN_TASK: [SourcePart; 6] = [
@@ -308,7 +327,7 @@ pub struct ControllerDeps {
     pub clock: Arc<dyn Clock>,
     /// The catalogue.
     pub catalogue: Catalogue,
-    /// The market state, of which only the lifecycle socket runs.
+    /// The market state: book shards and the lifecycle socket.
     pub market_state: MarketState,
     /// The parts `POLYZING_SOURCES` switched off.
     pub off: BTreeSet<SourcePart>,
@@ -316,6 +335,44 @@ pub struct ControllerDeps {
     pub effective: watch::Sender<Arc<SourceInterest>>,
     /// The readings health reads.
     pub reports: watch::Sender<BTreeMap<SourcePart, Reading>>,
+}
+
+/// A detector registration as the market state knows it: its rule version and token.
+type BookKey = (RuleId, RuleVersion, TokenId);
+
+const fn book_key(registration: &Registration) -> BookKey {
+    (
+        registration.rule_id,
+        registration.rule_version,
+        registration.token,
+    )
+}
+
+/// The tenant limits detector registrations are checked against.
+#[derive(Clone)]
+struct TenantLimits(Arc<dyn Entitlements>);
+
+impl fmt::Debug for TenantLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TenantLimits")
+    }
+}
+
+/// The book shards' detector registrations, as the market state holds them.
+#[derive(Debug)]
+struct Books {
+    /// The registrations the market state took.
+    held: BTreeSet<BookKey>,
+    /// The registrations wanted at the last sync that it did not take.
+    unheld: usize,
+    /// The engine's interest at the last sync, and whether book shards ran then. A turn that
+    /// finds both unchanged registers nothing, so a refused registration is tried again only
+    /// once the interest changes.
+    synced: Option<(Arc<SourceInterest>, bool)>,
+    /// The registrations refused since the controller started.
+    refused: u64,
+    /// Since when the CLOB sockets have been wanted and not all connected.
+    waiting_since: Option<UtcMillis>,
 }
 
 /// Starts and stops the parts it runs as demand changes; see the module doc.
@@ -331,6 +388,10 @@ pub struct Controller {
     polling: Option<Polling>,
     /// The sources that follow the interest by themselves.
     served: Vec<Served>,
+    /// The tenant limits; without them every tenant has the self-host defaults.
+    entitlements: Option<TenantLimits>,
+    /// The book shards' registrations.
+    books: Books,
 }
 
 impl Controller {
@@ -344,7 +405,23 @@ impl Controller {
             resolutions: None,
             polling: None,
             served: Vec::new(),
+            entitlements: None,
+            books: Books {
+                held: BTreeSet::new(),
+                unheld: 0,
+                synced: None,
+                refused: 0,
+                waiting_since: None,
+            },
         }
+    }
+
+    /// The controller checking each detector registration against its tenant's limits from
+    /// `entitlements`.
+    #[must_use]
+    pub fn with_entitlements(mut self, entitlements: Arc<dyn Entitlements>) -> Self {
+        self.entitlements = Some(TenantLimits(entitlements));
+        self
     }
 
     /// The controller reading the resolutions poller's health from `polls`, the watch the
@@ -390,7 +467,7 @@ impl Controller {
             let demanded = needed(&wanted);
             self.publish(wanted);
             let running = running(&demanded, &self.deps.off);
-            self.apply(&running).await;
+            self.apply(&engine, &running).await;
             self.report(&demanded, &running, self.deps.clock.now());
             let expiry = picker_until.map(|until| self.deps.clock.sleep_until(until));
             tokio::select! {
@@ -437,8 +514,9 @@ impl Controller {
         });
     }
 
-    /// Starts what `running` holds and stops the rest.
-    async fn apply(&mut self, running: &BTreeSet<SourcePart>) {
+    /// Starts what `running` holds and stops the rest; book shards follow `engine`'s detector
+    /// registrations.
+    async fn apply(&mut self, engine: &Arc<SourceInterest>, running: &BTreeSet<SourcePart>) {
         let catalogue = running.contains(&SourcePart::GammaCatalogue);
         if catalogue && self.syncing.is_none() {
             let (stop, signal) = stop_signal();
@@ -459,6 +537,111 @@ impl Controller {
         self.deps.market_state.set_lifecycle(lifecycle);
         if !lifecycle {
             self.waiting_since = None;
+        }
+        let books = running.contains(&SourcePart::ClobBooks);
+        self.sync_books(engine, books).await;
+    }
+
+    /// Brings the market state's registrations to `engine`'s while book shards `run`, and to
+    /// none otherwise; see the module doc.
+    async fn sync_books(&mut self, engine: &Arc<SourceInterest>, run: bool) {
+        let unchanged = self
+            .books
+            .synced
+            .as_ref()
+            .is_some_and(|(synced, ran)| *ran == run && Arc::ptr_eq(synced, engine));
+        if unchanged {
+            return;
+        }
+        self.books.synced = Some((Arc::clone(engine), run));
+        let wanted: BTreeMap<BookKey, Registration> = if run {
+            engine
+                .detectors
+                .iter()
+                .map(|registration| (book_key(registration), *registration))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let lost: Vec<BookKey> = self
+            .books
+            .held
+            .iter()
+            .filter(|key| !wanted.contains_key(key))
+            .copied()
+            .collect();
+        // New keys first, so a version that keeps an old version's keys takes their observations
+        // over before the old version lets them go. A key refused for a limit is decided once
+        // the lost keys have made room: an edit that swaps one key for another at the limit fits
+        // then.
+        let mut over_limit = Vec::new();
+        for (key, registration) in &wanted {
+            if !self.books.held.contains(key) {
+                match self.try_register(*registration).await {
+                    Err(WatchError::Register(RegisterError::Limit(_))) if !lost.is_empty() => {
+                        over_limit.push(*registration);
+                    }
+                    outcome => self.settle(registration, outcome),
+                }
+            }
+        }
+        // The lost keys let go of their detectors but keep holding their tokens while the
+        // refused keys are tried again, so a token wanted throughout keeps its socket and book.
+        // Only then do they let go of the tokens; a version that stays keeps its other tokens'
+        // books, windows and open incidents, and a shard left with no token closes.
+        for (rule, version, token) in &lost {
+            self.deps.market_state.detach(*rule, *version, token);
+        }
+        for registration in &over_limit {
+            let outcome = self.try_register(*registration).await;
+            self.settle(registration, outcome);
+        }
+        for key in &lost {
+            let (rule, version, token) = key;
+            self.deps
+                .market_state
+                .unregister_token(*rule, *version, token);
+            self.books.held.remove(key);
+        }
+        self.books.unheld = wanted.len().saturating_sub(self.books.held.len());
+    }
+
+    /// Registers `registration` under its tenant's limits.
+    async fn try_register(&mut self, registration: Registration) -> Result<(), WatchError> {
+        let limits = self.limits(registration.tenant);
+        self.deps
+            .market_state
+            .register(registration, &limits, None)
+            .await
+    }
+
+    /// `tenant`'s limits; the self-host defaults without entitlements.
+    fn limits(&self, tenant: TenantId) -> Limits {
+        self.entitlements
+            .as_ref()
+            .map_or_else(Limits::default, |entitlements| {
+                entitlements.0.limits(tenant)
+            })
+    }
+
+    /// Records how registering `registration` ended: held, or refused, which is logged and
+    /// counted and leaves it unheld until the interest changes.
+    fn settle(&mut self, registration: &Registration, outcome: Result<(), WatchError>) {
+        match outcome {
+            Ok(()) => {
+                self.books.held.insert(book_key(registration));
+            }
+            Err(error) => {
+                self.books.refused = self.books.refused.saturating_add(1);
+                metrics::counter!("clob_book_registrations_refused_total").increment(1);
+                tracing::warn!(
+                    rule = %registration.rule_id,
+                    version = registration.rule_version.get(),
+                    token = %registration.token,
+                    %error,
+                    "the market state refused a detector registration"
+                );
+            }
         }
     }
 
@@ -483,10 +666,20 @@ impl Controller {
             };
             readings.insert(SourcePart::GammaCatalogue, reading);
         }
-        if running.contains(&SourcePart::ClobLifecycle) {
-            let stats = self.deps.market_state.stats();
+        let stats = self.deps.market_state.stats();
+        let lifecycle = running.contains(&SourcePart::ClobLifecycle);
+        if lifecycle {
             let reading = lifecycle_reading(stats, &mut self.waiting_since, now);
             readings.insert(SourcePart::ClobLifecycle, reading);
+        }
+        if running.contains(&SourcePart::ClobBooks) {
+            // A shard count past u64::MAX cannot happen; saturating keeps the reading honest.
+            let shards = u64::try_from(self.deps.market_state.shard_count()).unwrap_or(u64::MAX);
+            let sockets = shards.saturating_add(u64::from(lifecycle));
+            let reading = books_reading(stats, sockets, &mut self.books, now);
+            readings.insert(SourcePart::ClobBooks, reading);
+        } else {
+            self.books.waiting_since = None;
         }
         if running.contains(&SourcePart::Resolutions) {
             readings.insert(SourcePart::Resolutions, self.resolutions_now(now));
@@ -630,11 +823,47 @@ fn lifecycle_reading(
     waiting_since: &mut Option<UtcMillis>,
     now: UtcMillis,
 ) -> Reading {
-    if stats.connects > stats.disconnects {
+    sockets_reading(stats, 1, waiting_since, now)
+}
+
+/// The book shards' reading at `now`: down while the market state took none of the wanted
+/// registrations; otherwise read from `stats`, the counters of every CLOB socket summed, with
+/// `sockets` of them open when all are connected (see [`sockets_reading`]), and degraded
+/// while connected with some registrations refused. The market state sums its sockets'
+/// counters, so the lifecycle socket reads connected while any CLOB socket is, and book shards
+/// once every one is.
+fn books_reading(stats: ShardStats, sockets: u64, books: &mut Books, now: UtcMillis) -> Reading {
+    if books.held.is_empty() && books.unheld > 0 {
+        books.waiting_since = None;
+        return noted(
+            Condition::Down,
+            &format!("every detector registration was refused ({})", books.unheld),
+        );
+    }
+    let reading = sockets_reading(stats, sockets, &mut books.waiting_since, now);
+    if books.unheld > 0 && reading.condition == Condition::Healthy {
+        return noted(
+            Condition::Degraded,
+            &format!("{} detector registrations refused", books.unheld),
+        );
+    }
+    reading
+}
+
+/// The reading of `sockets` CLOB sockets from their summed counters at `now`: every one
+/// connected, or waiting since `waiting_since` (wanted and not connected yet, or dropped), which
+/// is down after [`RECONNECT_GRACE`].
+fn sockets_reading(
+    stats: ShardStats,
+    sockets: u64,
+    waiting_since: &mut Option<UtcMillis>,
+    now: UtcMillis,
+) -> Reading {
+    if stats.connects.saturating_sub(stats.disconnects) >= sockets {
         *waiting_since = None;
         return Reading::from(Condition::Healthy);
     }
-    let doing = if stats.connects == 0 {
+    let doing = if stats.connects < sockets {
         "connecting"
     } else {
         "reconnecting"
@@ -719,11 +948,8 @@ mod tests {
             Need::Lifecycle,
             Need::Catalogue,
         ]);
-        let all_but_books: BTreeSet<SourcePart> = SourcePart::ALL
-            .into_iter()
-            .filter(|part| *part != SourcePart::ClobBooks)
-            .collect();
-        assert_eq!(running(&demanded(&every, false), &none), all_but_books);
+        let all: BTreeSet<SourcePart> = SourcePart::ALL.into_iter().collect();
+        assert_eq!(running(&demanded(&every, false), &none), all);
         // A wallet rule alone runs the chain parts that follow wallets.
         let wallets = interest(&[Need::WalletActivity]);
         assert_eq!(
@@ -1422,6 +1648,564 @@ mod tests {
             h.step(CHECK_EVERY).await;
             assert_eq!(h.condition(), Some(Condition::Starting));
             h.stop().await;
+        }
+    }
+
+    fn book_key_of(rule: u32, token: &str) -> BookKey {
+        (
+            format!("rul_{rule:032x}").parse().unwrap(),
+            RuleVersion::new(1).unwrap(),
+            token.parse().unwrap(),
+        )
+    }
+
+    /// Book shards holding `held` registrations, with `unheld` refused.
+    fn holding(held: u32, unheld: usize) -> Books {
+        Books {
+            held: (0..held).map(|rule| book_key_of(rule, "1001")).collect(),
+            unheld,
+            synced: None,
+            refused: 0,
+            waiting_since: None,
+        }
+    }
+
+    fn open(connects: u64, disconnects: u64) -> ShardStats {
+        ShardStats {
+            connects,
+            disconnects,
+            ..ShardStats::default()
+        }
+    }
+
+    #[test]
+    fn book_shards_read_healthy_once_every_clob_socket_is_connected() {
+        let mut books = holding(2, 0);
+        // Two book shards and the lifecycle socket, one of them still connecting.
+        let connecting = books_reading(open(2, 0), 3, &mut books, at(0));
+        assert_eq!(connecting.condition, Condition::Starting);
+        assert_eq!(connecting.note.as_deref(), Some("connecting"));
+        assert_eq!(
+            books_reading(open(3, 0), 3, &mut books, at(1)).condition,
+            Condition::Healthy
+        );
+        // A dropped socket is no outage until the grace has passed.
+        assert_eq!(
+            books_reading(open(3, 1), 3, &mut books, at(2)).condition,
+            Condition::Starting
+        );
+        let down = books_reading(open(3, 1), 3, &mut books, at(32));
+        assert_eq!(down.condition, Condition::Down);
+        assert_eq!(down.note.as_deref(), Some("reconnecting for 30 s"));
+        // Nothing to watch, so no socket to wait for.
+        assert_eq!(
+            books_reading(open(0, 0), 0, &mut holding(0, 0), at(0)).condition,
+            Condition::Healthy
+        );
+    }
+
+    #[test]
+    fn refused_registrations_degrade_book_shards_or_take_them_down() {
+        let some = books_reading(open(1, 0), 1, &mut holding(1, 2), at(0));
+        assert_eq!(some.condition, Condition::Degraded);
+        assert_eq!(
+            some.note.as_deref(),
+            Some("2 detector registrations refused")
+        );
+        // Not connected yet: that is the reading until it is.
+        assert_eq!(
+            books_reading(open(0, 0), 1, &mut holding(1, 2), at(0)).condition,
+            Condition::Starting
+        );
+        let all = books_reading(open(0, 0), 0, &mut holding(0, 1), at(0));
+        assert_eq!(all.condition, Condition::Down);
+        assert_eq!(
+            all.note.as_deref(),
+            Some("every detector registration was refused (1)")
+        );
+    }
+
+    /// A controller over a fake CLOB that drives its book shards directly.
+    mod books {
+        use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+        use polyzing_core::clock::SystemClock;
+        use polyzing_core::detect::price_move::PriceMove;
+        use polyzing_core::detect::registry::{Detector, DetectorSpec};
+        use polyzing_core::detect::window::DetectorWindow;
+        use polyzing_core::entitlements::{Cap, ConfigEntitlements};
+        use polyzing_core::money::Price;
+        use polyzing_core::rules::ast::BookPrice;
+        use polyzing_core::rules::compile::{MoveDirection, Rearm};
+        use polyzing_engine::engine::{Engine, EngineHandle};
+        use polyzing_net::budget::{Budget, CLOB_BOOKS, DATA_API, GAMMA_MARKETS};
+        use polyzing_net::http::{ClientKind, HttpClient};
+        use polyzing_net::ws::WsConnector;
+        use polyzing_sources::clob::market_state::MarketStateDeps;
+        use polyzing_sources::clob::resnapshot::Resnapshots;
+        use polyzing_sources::data_api::client::DataApiClient;
+        use polyzing_sources::data_api::tokens::TokenResolver;
+        use polyzing_sources::gamma::client::GammaClient;
+        use polyzing_store_sqlite::store::SqliteStore;
+        use polyzing_testkit::clock::ManualClock;
+        use polyzing_testkit::fake_clob::{FakeClob, SocketMessage};
+        use polyzing_testkit::tempdir::TempDir;
+        use tokio::sync::broadcast;
+        use url::Url;
+
+        use super::*;
+
+        const UNREACHABLE: &str = "http://127.0.0.1:9";
+        const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
+
+        struct Rig {
+            controller: Controller,
+            clob: FakeClob,
+            _engine: (Engine, EngineHandle),
+            _dir: TempDir,
+        }
+
+        impl Rig {
+            /// A controller whose tenants have `limits`, its market state on a fake CLOB.
+            async fn start(limits: Limits) -> Self {
+                let shared: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+                let clob = FakeClob::spawn(Arc::clone(&shared)).await.unwrap();
+                let dir = TempDir::new().unwrap();
+                let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::clone(&shared))
+                    .await
+                    .unwrap();
+                let (engine, handle) = Engine::new();
+                let families = [DATA_API, GAMMA_MARKETS, CLOB_BOOKS];
+                let budget = Arc::new(Budget::new(Arc::clone(&shared), families).unwrap());
+                let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&shared)).unwrap();
+                let origin = Url::parse(UNREACHABLE).unwrap();
+                let api = DataApiClient::new(
+                    http.clone(),
+                    origin.clone(),
+                    Arc::clone(&budget),
+                    Arc::clone(&shared),
+                )
+                .unwrap();
+                let tokens = TokenResolver::new(api, Arc::new(store), Arc::clone(&shared));
+                let gamma = GammaClient::new(
+                    http.clone(),
+                    origin,
+                    Arc::clone(&budget),
+                    Arc::clone(&shared),
+                )
+                .unwrap();
+                let catalogue =
+                    Catalogue::new(gamma, tokens, Arc::new(handle.clone()), Arc::clone(&shared));
+                let rest = Url::parse(&clob.rest_origin()).unwrap();
+                let market_state = MarketState::new(MarketStateDeps {
+                    clock: Arc::clone(&shared),
+                    connector: Arc::new(WsConnector::new(Arc::clone(&shared)).unwrap()),
+                    ws_url: Url::parse(&clob.ws_url()).unwrap(),
+                    resnapshots: Resnapshots::new(http, rest, budget, Arc::clone(&shared)).unwrap(),
+                    edges: Arc::new(handle.clone()),
+                    hints: broadcast::channel(4).0,
+                });
+                let (effective, _) = watch::channel(Arc::new(SourceInterest::default()));
+                let (reports, _) = watch::channel(BTreeMap::new());
+                let controller = Controller::new(ControllerDeps {
+                    clock: shared,
+                    catalogue,
+                    market_state,
+                    off: BTreeSet::new(),
+                    effective,
+                    reports,
+                })
+                .with_entitlements(Arc::new(ConfigEntitlements::new(limits)));
+                Self {
+                    controller,
+                    clob,
+                    _engine: (engine, handle),
+                    _dir: dir,
+                }
+            }
+
+            async fn sync(&mut self, interest: &Arc<SourceInterest>, run: bool) {
+                self.controller.sync_books(interest, run).await;
+            }
+
+            fn held(&self) -> BTreeSet<BookKey> {
+                self.controller.books.held.clone()
+            }
+
+            fn shards(&self) -> usize {
+                self.controller.deps.market_state.shard_count()
+            }
+
+            /// Waits until the first socket subscribes `token`.
+            async fn subscribed(&self, token: &str) {
+                until("the token's subscription", || {
+                    self.clob.messages().iter().any(|sent| names(sent, token))
+                })
+                .await;
+            }
+
+            /// Adds `probe`, on a token of its own, to `wanted` and waits for its subscription,
+            /// which goes out after anything earlier syncs sent; then checks that the first socket
+            /// is the only one, still open, and unsubscribed nothing.
+            async fn first_socket_kept(&mut self, wanted: &[Registration], probe: Registration) {
+                let mut with_probe = wanted.to_vec();
+                with_probe.push(probe);
+                self.sync(&detectors(&with_probe), true).await;
+                let token = probe.token.to_string();
+                let open = || self.clob.send(|_| true, "PONG");
+                until("the probe's subscription or a closed socket", || {
+                    open() != 1 || self.clob.messages().iter().any(|sent| names(sent, &token))
+                })
+                .await;
+                let messages = self.clob.messages();
+                assert_eq!(open(), 1, "{messages:?}");
+                assert!(messages.iter().all(|sent| sent.socket == 0), "{messages:?}");
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|sent| sent.message["operation"] == "unsubscribe"),
+                    "{messages:?}"
+                );
+                assert_eq!(self.shards(), 1);
+            }
+
+            async fn stop(self) {
+                let Self {
+                    controller, clob, ..
+                } = self;
+                controller.deps.market_state.shutdown().await;
+                clob.shutdown().await.unwrap();
+            }
+        }
+
+        /// Rule `rule`'s version `version`: the best bid falling 0.05 within `window` on `token`.
+        fn falls(rule: u32, version: u32, token: &str, window: DetectorWindow) -> Registration {
+            falls_for(1, rule, version, token, window)
+        }
+
+        /// [`falls`] for tenant `tenant`.
+        fn falls_for(
+            tenant: u32,
+            rule: u32,
+            version: u32,
+            token: &str,
+            window: DetectorWindow,
+        ) -> Registration {
+            Registration {
+                tenant: format!("ten_{tenant:032x}").parse().unwrap(),
+                rule_id: format!("rul_{rule:032x}").parse().unwrap(),
+                rule_version: RuleVersion::new(version).unwrap(),
+                token: token.parse().unwrap(),
+                spec: DetectorSpec {
+                    detector: Detector::PriceMove(PriceMove {
+                        price: BookPrice::BestBid,
+                        direction: MoveDirection::Down,
+                        delta: Price::from_micros(50_000).unwrap(),
+                    }),
+                    window,
+                    rearm: Rearm {
+                        clear_after: Duration::from_secs(30),
+                        clear_ratio: "0.8".parse().unwrap(),
+                    },
+                },
+            }
+        }
+
+        fn detectors(registrations: &[Registration]) -> Arc<SourceInterest> {
+            Arc::new(SourceInterest {
+                parts: BTreeSet::from([Need::BookShards, Need::Catalogue]),
+                detectors: registrations.to_vec(),
+                ..SourceInterest::default()
+            })
+        }
+
+        /// `clob_book_registrations_refused_total` as `exported` renders it.
+        fn refused_metric(exported: &PrometheusHandle) -> u64 {
+            exported
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("clob_book_registrations_refused_total ")?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0)
+        }
+
+        fn keys(registrations: &[Registration]) -> BTreeSet<BookKey> {
+            registrations.iter().map(book_key).collect()
+        }
+
+        /// Whether `message` names `token`.
+        fn names(message: &SocketMessage, token: &str) -> bool {
+            message.message["assets_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(token)))
+        }
+
+        /// Waits on the wall clock, up to 30 s, until `check` holds.
+        async fn until(what: &str, check: impl Fn() -> bool) {
+            let deadline = SystemClock.now().saturating_add(Duration::from_secs(30));
+            while !check() {
+                assert!(SystemClock.now() < deadline, "no {what} within 30 s");
+                SystemClock
+                    .sleep_until(SystemClock.now().saturating_add(Duration::from_millis(20)))
+                    .await;
+            }
+        }
+
+        /// The controller's metrics go to a recorder of this test's own, on this thread, so
+        /// the process's recorder and its tests see none of them.
+        #[test]
+        fn a_refused_registration_is_counted_and_the_controller_goes_on() {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let exported = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(refusals_are_counted(&exported));
+            });
+        }
+
+        async fn refusals_are_counted(exported: &PrometheusHandle) {
+            let mut rig = Rig::start(Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            })
+            .await;
+            let minute = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            // A second key on the same token, past the tenant's one.
+            let five = falls(2, 1, "1001", DetectorWindow::FiveMinutes);
+            let first = detectors(&[minute, five]);
+            rig.sync(&first, true).await;
+            assert_eq!(rig.controller.books.refused, 1);
+            assert_eq!(refused_metric(exported), 1);
+            assert_eq!(rig.held(), keys(&[minute]));
+            assert_eq!(rig.controller.books.unheld, 1);
+            assert_eq!(rig.shards(), 1);
+            // The same interest again tries nothing again.
+            rig.sync(&first, true).await;
+            assert_eq!(rig.controller.books.refused, 1);
+
+            // A later interest registers a new token and tries the refused one again.
+            let other = falls(3, 1, "1002", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[minute, five, other]), true).await;
+            assert_eq!(rig.controller.books.refused, 2);
+            assert_eq!(refused_metric(exported), 2);
+            assert_eq!(rig.held(), keys(&[minute, other]));
+            assert_eq!(rig.shards(), 1);
+
+            // An edit: version 2 takes version 1's place on the same shard.
+            let edited = falls(1, 2, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[edited, other]), true).await;
+            assert_eq!(rig.held(), keys(&[edited, other]));
+            assert_eq!(rig.controller.books.unheld, 0);
+            assert_eq!(rig.shards(), 1);
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn an_edit_that_changes_its_key_at_the_limit_takes_the_old_versions_place() {
+            let mut rig = Rig::start(Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            })
+            .await;
+            let v1 = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[v1]), true).await;
+            assert_eq!(rig.held(), keys(&[v1]));
+            // Version 2 watches another window: one key in place of one, which fits once version
+            // 1 has let its key go, with no further change of the interest.
+            let v2 = falls(1, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[v2]), true).await;
+            assert_eq!(rig.held(), keys(&[v2]));
+            assert_eq!(rig.controller.books.unheld, 0);
+            assert_eq!(rig.controller.books.refused, 0);
+            assert_eq!(rig.shards(), 1);
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_key_swap_at_the_limit_keeps_the_tokens_socket() {
+            let mut rig = Rig::start(Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            })
+            .await;
+            let v1 = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[v1]), true).await;
+            until("the token's subscription", || {
+                rig.clob.messages().iter().any(|sent| names(sent, "1001"))
+            })
+            .await;
+            // The token is wanted throughout: version 2's key takes version 1's place on the
+            // same socket, so the token keeps its book.
+            let v2 = falls(1, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[v2]), true).await;
+            assert_eq!(rig.held(), keys(&[v2]));
+            assert_eq!(rig.controller.books.refused, 0);
+            // A token added after the swap goes out after anything the swap sent.
+            let other = falls(2, 1, "1002", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[v2, other]), true).await;
+            let open = || rig.clob.send(|_| true, "PONG");
+            until("the second token's subscription or a closed socket", || {
+                open() != 1 || rig.clob.messages().iter().any(|sent| names(sent, "1002"))
+            })
+            .await;
+            let messages = rig.clob.messages();
+            assert_eq!(open(), 1, "{messages:?}");
+            assert!(messages.iter().all(|sent| sent.socket == 0), "{messages:?}");
+            assert!(
+                !messages
+                    .iter()
+                    .any(|sent| sent.message["operation"] == "unsubscribe"),
+                "{messages:?}"
+            );
+            assert_eq!(rig.shards(), 1);
+            // Tokens no longer wanted still close their shard.
+            rig.sync(&detectors(&[]), true).await;
+            assert_eq!(rig.shards(), 0);
+            until("the socket's close", || {
+                rig.clob.send(|_| true, "PONG") == 0
+            })
+            .await;
+            rig.stop().await;
+        }
+
+        fn one_per_token() -> Limits {
+            Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn two_rules_sharing_a_key_at_the_limit_both_swap_it() {
+            let mut rig = Rig::start(one_per_token()).await;
+            let a1 = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            let b1 = falls(2, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[a1, b1]), true).await;
+            assert_eq!(rig.held(), keys(&[a1, b1]));
+            rig.subscribed("1001").await;
+            // One change edits both: the 1m key both share goes, the 5m key both want comes.
+            let a2 = falls(1, 2, "1001", DetectorWindow::FiveMinutes);
+            let b2 = falls(2, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[a2, b2]), true).await;
+            assert_eq!(rig.held(), keys(&[a2, b2]));
+            assert_eq!(rig.controller.books.refused, 0);
+            let probe = falls(3, 1, "1002", DetectorWindow::OneMinute);
+            rig.first_socket_kept(&[a2, b2], probe).await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn one_tenants_leaving_key_makes_no_room_for_anothers() {
+            let mut rig = Rig::start(one_per_token()).await;
+            let first = falls_for(1, 1, 1, "1001", DetectorWindow::OneMinute);
+            let second = falls_for(2, 2, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[first, second]), true).await;
+            assert_eq!(rig.held(), keys(&[first, second]));
+            rig.subscribed("1001").await;
+            // Tenant 1 deletes its rule while tenant 2 edits its own to another key: only tenant
+            // 2's old key makes room for its new one.
+            let edited = falls_for(2, 2, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[edited]), true).await;
+            assert_eq!(rig.held(), keys(&[edited]));
+            assert_eq!(rig.controller.books.refused, 0);
+            let probe = falls_for(2, 3, 1, "1002", DetectorWindow::OneMinute);
+            rig.first_socket_kept(&[edited], probe).await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_refused_key_fits_once_every_rule_sharing_the_old_key_lets_go() {
+            let mut rig = Rig::start(one_per_token()).await;
+            // Two list rules share the 1m key on 1001; a third wants 5m there, past the limit.
+            let shared = [
+                falls(1, 1, "1001", DetectorWindow::OneMinute),
+                falls(1, 1, "1002", DetectorWindow::OneMinute),
+                falls(2, 1, "1001", DetectorWindow::OneMinute),
+                falls(2, 1, "1002", DetectorWindow::OneMinute),
+            ];
+            let five = falls(3, 1, "1001", DetectorWindow::FiveMinutes);
+            let mut first = shared.to_vec();
+            first.push(five);
+            rig.sync(&detectors(&first), true).await;
+            assert_eq!(rig.held(), keys(&shared));
+            assert_eq!(rig.controller.books.refused, 1);
+            rig.subscribed("1001").await;
+            // The list loses 1001: both rules let its 1m key go, and the 5m key fits.
+            let kept = [shared[1], shared[3], five];
+            rig.sync(&detectors(&kept), true).await;
+            assert_eq!(rig.held(), keys(&kept));
+            assert_eq!(rig.controller.books.refused, 1);
+            assert_eq!(rig.controller.books.unheld, 0);
+            let probe = falls(4, 1, "1003", DetectorWindow::OneMinute);
+            rig.first_socket_kept(&kept, probe).await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn the_last_token_a_version_lets_go_of_closes_its_shard() {
+            let mut rig = Rig::start(Limits::default()).await;
+            let a = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            let b = falls(1, 1, "1002", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[a, b]), true).await;
+            until("the socket", || rig.clob.send(|_| true, "PONG") == 1).await;
+            let state = &mut rig.controller.deps.market_state;
+            state.unregister_token(a.rule_id, a.rule_version, &a.token);
+            assert_eq!(rig.shards(), 1);
+            let state = &mut rig.controller.deps.market_state;
+            state.unregister_token(b.rule_id, b.rule_version, &b.token);
+            assert_eq!(rig.shards(), 0);
+            assert_eq!(rig.controller.deps.market_state.token_count(), 0);
+            until("the socket's close", || {
+                rig.clob.send(|_| true, "PONG") == 0
+            })
+            .await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn book_shards_close_when_not_running_or_without_detectors() {
+            let mut rig = Rig::start(Limits::default()).await;
+            let one = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            let wanted = detectors(&[one]);
+            // Switched off, the same interest registers nothing.
+            rig.sync(&wanted, false).await;
+            assert!(rig.held().is_empty());
+            assert_eq!(rig.shards(), 0);
+            rig.sync(&wanted, true).await;
+            assert_eq!(rig.held(), keys(&[one]));
+            assert_eq!(rig.shards(), 1);
+            rig.sync(&wanted, false).await;
+            assert!(rig.held().is_empty());
+            assert_eq!(rig.shards(), 0);
+            rig.sync(&wanted, true).await;
+            rig.sync(&detectors(&[]), true).await;
+            assert!(rig.held().is_empty());
+            assert_eq!(rig.shards(), 0);
+            assert_eq!(rig.controller.books.refused, 0);
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_version_that_loses_a_token_keeps_its_others() {
+            let mut rig = Rig::start(Limits::default()).await;
+            let a = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            let b = falls(1, 1, "1002", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[a, b]), true).await;
+            assert_eq!(rig.held(), keys(&[a, b]));
+            rig.sync(&detectors(&[a]), true).await;
+            assert_eq!(rig.held(), keys(&[a]));
+            assert_eq!(rig.controller.deps.market_state.token_count(), 1);
+            assert_eq!(rig.shards(), 1);
+            // A duplicate in the interest is one registration.
+            rig.sync(&detectors(&[a, a]), true).await;
+            assert_eq!(rig.held(), keys(&[a]));
+            assert_eq!(rig.controller.books.refused, 0);
+            rig.stop().await;
         }
     }
 
