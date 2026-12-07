@@ -23,13 +23,13 @@ use std::time::Duration;
 use polyzing_app::config::core::{BIND, DATA_DIR, DATABASE_FILE};
 use polyzing_app::config::discord::PROXY as DISCORD_PROXY;
 use polyzing_app::config::sources::{
-    CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS, SOURCES,
-    SourcesConfig,
+    CLOB_URL, CLOB_WS_URL, CONTRACTS_FILE, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS,
+    SOURCES, SourcesConfig,
 };
-use polyzing_app::config::{ConfigError, Env};
+use polyzing_app::config::{Config, ConfigError, Env};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor, SourcePart};
-use polyzing_e2e::app::{Auth, Client, InProcess, Method, Session};
+use polyzing_e2e::app::{Auth, Client, HarnessError, InProcess, Method, Session};
 use polyzing_e2e::scenario::{discord_url, wait_for};
 use polyzing_store::chain::ChainStore as _;
 use polyzing_store::markets::SourceCursors as _;
@@ -2273,4 +2273,46 @@ async fn a_rule_on_an_empty_wallet_list_needs_no_chain_until_the_list_has_a_wall
         })
         .await;
     app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_check_and_serve_agree_on_a_contracts_file_even_with_every_part_off() {
+    let dir = TempDir::new().unwrap();
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let contracts = dir.path().join("contracts.json");
+    let contracts_text = contracts.to_str().unwrap().to_owned();
+    let mut env = fakes.env(&dir.path().join("data"));
+    env.extend([
+        (CONTRACTS_FILE, contracts_text),
+        (SOURCES, "none".to_owned()),
+    ]);
+    let ctf = r#"{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}"#;
+    let v3 = r#"{"name": "ExchangeV3", "address": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "role": "exchange", "protocol": "pm_v2"}"#;
+
+    // No pm_v2 exchange: `config check`, which loads what serve loads, and serve both refuse it,
+    // naming the variable.
+    std::fs::write(&contracts, format!(r#"{{"contracts": [{ctf}]}}"#)).unwrap();
+    let checked = Config::from_env(&Env::from_pairs(env.clone())).unwrap_err();
+    assert!(
+        matches!(&checked, ConfigError::Invalid { variable, .. } if *variable == CONTRACTS_FILE),
+        "{checked}"
+    );
+    let served = InProcess::start(env.clone(), Arc::clone(&clock))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &served,
+            HarnessError::Config(ConfigError::Invalid { variable, .. }) if *variable == CONTRACTS_FILE
+        ),
+        "{served}"
+    );
+
+    // An exchange of each protocol: both accept it, and serve runs.
+    std::fs::write(&contracts, format!(r#"{{"contracts": [{ctf}, {v3}]}}"#)).unwrap();
+    Config::from_env(&Env::from_pairs(env.clone())).unwrap();
+    let app = InProcess::start(env, clock).await.unwrap();
+    app.stop().await.unwrap().unwrap();
 }
