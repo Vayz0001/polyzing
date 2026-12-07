@@ -633,6 +633,65 @@ fn a_chain_facts_max_age_is_measured_against_the_newest_block_as_the_engine_meas
             Some(Some(Suppression::MaxAge)),
         ]
     );
+    let stops = |events: &[Envelope]| -> Vec<Option<Option<Suppression>>> {
+        dry_run(&set, events, &Limits::default(), SEEN)
+            .iter()
+            .map(|trace| stopped(&trace.decision))
+            .collect()
+    };
+    // The block ahead of the clock is counted only up to the time it was taken, so a leg of a
+    // block just before its own time stays fresh after it.
+    assert_eq!(
+        stops(&[leg(3, at(3_600), at(660)), leg(5, at(690), at(700))]),
+        [Some(None), Some(None)]
+    );
+    // A leg older than the seen horizon is aged against the time it was taken, never against
+    // the newest block, which is only thirty seconds newer than its own.
+    assert_eq!(
+        stops(&[
+            leg(6, at(0), at(0)),
+            leg(
+                7,
+                at(0).saturating_sub(Duration::from_secs(30)),
+                at(0).saturating_add(SEEN + minutes(10)),
+            ),
+        ]),
+        [Some(None), Some(Some(Suppression::MaxAge))]
+    );
+}
+
+#[test]
+fn each_event_is_decided_alone_not_with_the_rest_of_its_batch() {
+    let rule = compiled(json!({
+        "schema": S,
+        "name": "Whales",
+        "trigger": {"kind": "trade", "markets": "any"},
+        "where": {"field": "trade.notional_usd", "op": "gt", "value": "10"},
+        "frequency": {"mode": "every_time", "max_age": "1m"},
+        "routes": [],
+    }));
+    let set = CompiledSet::build(
+        ConfigRevision::new(1),
+        vec![set_rule(1, RuleMode::Active, rule)],
+        Vec::new(),
+        PolicySnapshot::default(),
+    )
+    .unwrap();
+    let leg = |tx: u8, block: UtcMillis, observed: UtcMillis| {
+        let mut event = trade(wallet(1), token(1), MarketLink::Unknown, 900, tx);
+        event.occurred_at = block;
+        event.observed_at = observed;
+        event
+    };
+    // Two legs two minutes apart, taken together. The engine measures both against the newest
+    // block of their batch and stops the first as two minutes old; stored rows do not keep the
+    // batch, so the dry run measures the first against its own block and says so in its answer.
+    let events = [leg(1, at(0), at(120)), leg(2, at(120), at(120))];
+    let stops: Vec<Option<Option<Suppression>>> = dry_run(&set, &events, &Limits::default(), SEEN)
+        .iter()
+        .map(|trace| stopped(&trace.decision))
+        .collect();
+    assert_eq!(stops, [Some(None), Some(None)]);
 }
 
 #[test]

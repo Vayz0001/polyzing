@@ -15,8 +15,8 @@
     {%- endfor %}
   </ol>
   {%- endif %}
-  {%- if counted.unrecorded > 0 %}
-  <p>{{ counted.unrecorded }} of the first matches are public events none of your alerts recorded: they are counted, but a public event is shown only once one of your alerts has recorded it.</p>
+  {%- if counted.public_unshown > 0 %}
+  <p>{{ counted.public_unshown }} of the first matches are public events that are counted but cannot be shown: a public match is shown only when one of your alerts recorded it and no other version of it is stored.</p>
   {%- endif %}
   {%- if counted.unshown > 0 %}
   <p>{{ counted.unshown }} of the first matches cannot be shown: their events are no longer stored, or do not render.</p>

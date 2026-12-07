@@ -15,9 +15,9 @@ use futures_util::future::BoxFuture;
 use polyzing_core::clock::UtcMillis;
 use polyzing_core::event::envelope::Envelope;
 use polyzing_core::event::fact::FactKey;
-use polyzing_core::ids::{EventId, TenantId};
+use polyzing_core::ids::{EventId, RuleId, TenantId};
 use polyzing_core::seams::{
-    Coverage, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage,
+    Coverage, PublicRecord, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage,
 };
 use polyzing_store::error::StoreError;
 use polyzing_store::events::StoredPublicEvent;
@@ -103,6 +103,20 @@ impl PublicReplay for StoredPublicReplay {
             Ok(envelopes(&rows))
         })
     }
+
+    fn public_record(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        id: EventId,
+    ) -> BoxFuture<'_, Result<Option<PublicRecord>, PublicReplayError>> {
+        Box::pin(async move {
+            self.store
+                .public_record(tenant, rule, id)
+                .await
+                .map_err(unavailable)
+        })
+    }
 }
 
 fn unavailable(error: StoreError) -> PublicReplayError {
@@ -144,7 +158,7 @@ mod tests {
     };
     use polyzing_core::money::{Price, Shares, Side, Usdc};
     use polyzing_core::rules::ast::{ListBody, ListItem, ListKind, ListMember};
-    use polyzing_core::seams::{Coverage, PublicReplay};
+    use polyzing_core::seams::{Coverage, PublicRecord, PublicReplay};
     use polyzing_core::severity::{Scope, Severity};
     use polyzing_store::alerts::{AlertOrigin, NewAlert};
     use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
@@ -258,9 +272,13 @@ mod tests {
         })
     }
 
-    /// An alert of `tenant` whose fired transition names `event`'s row.
+    /// An alert of `tenant`, by a rule of its own, whose fired transition names `event`'s row.
     fn alert(tenant: TenantId, event: &Envelope) -> BatchItem {
-        let rule = RuleId::new(NOW);
+        alert_by(tenant, RuleId::new(NOW), event)
+    }
+
+    /// The alert of `rule` of `tenant` whose fired transition names `event`'s row.
+    fn alert_by(tenant: TenantId, rule: RuleId, event: &Envelope) -> BatchItem {
         let id = alert_id(tenant, rule, &event.fact_key);
         BatchItem::Alert(NewAlert {
             tenant,
@@ -472,12 +490,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&b.events), vec![second.id]);
+        // Which of the two contents a shadow match was cannot be told, so neither is returned.
         let keys = [first.fact_key.clone()];
+        assert!(w.replay.public_facts(w.a, &keys).await.unwrap().is_empty());
+        assert_eq!(w.replay.public_event(w.a, second.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_rules_record_names_only_the_rows_its_own_transitions_name() {
+        let w = world().await;
+        let (rule_a, rule_b) = (RuleId::new(NOW), RuleId::new(NOW));
+        let first = leg(1, 900, minutes_ago(30));
+        let mut second = leg(1, 950, minutes_ago(20));
+        second.fact_key = first.fact_key.clone();
+        // A market stage, whose fact type does not replay.
+        let mut stage = listing(9, minutes_ago(10));
+        stage.fact_key = "mkt:9:closed:0".parse().unwrap();
+        let BatchItem::Event(mut lifecycle) = row(&stage) else {
+            unreachable!("row makes an event item")
+        };
+        lifecycle.kind = "market_lifecycle".to_owned();
+        commit(
+            &w.store,
+            vec![
+                row(&first),
+                row(&second),
+                BatchItem::Event(lifecycle),
+                alert_by(w.a, rule_a, &first),
+                alert_by(w.a, rule_b, &second),
+                alert_by(w.a, rule_a, &stage),
+            ],
+        )
+        .await;
+        let fired = |rule: RuleId, event: &Envelope| {
+            vec![transition_id(
+                alert_id(w.a, rule, &event.fact_key),
+                NonZeroU32::MIN,
+            )]
+        };
+        let record = |fact_key: &FactKey, transitions: Vec<_>| {
+            Some(PublicRecord {
+                fact_key: fact_key.clone(),
+                transitions,
+            })
+        };
+
+        let read = async |tenant, rule, event: &Envelope| {
+            w.replay
+                .public_record(tenant, rule, event.id)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            read(w.a, rule_a, &first).await,
+            record(&first.fact_key, fired(rule_a, &first))
+        );
+        // Rule B's alert on the fact names the other content.
+        assert_eq!(
+            read(w.a, rule_b, &first).await,
+            record(&first.fact_key, Vec::new())
+        );
+        assert_eq!(
+            read(w.a, rule_b, &second).await,
+            record(&second.fact_key, fired(rule_b, &second))
+        );
+        // A recorded decision needs no replay, so a stage reads too, though it never replays.
+        assert_eq!(
+            read(w.a, rule_a, &stage).await,
+            record(&stage.fact_key, fired(rule_a, &stage))
+        );
+        assert_eq!(w.replay.public_event(w.a, stage.id).await.unwrap(), None);
+        // Other tenants read nothing of the tenant's rows.
+        for tenant in [w.b, w.c] {
+            assert_eq!(read(tenant, rule_a, &first).await, None);
+            assert_eq!(read(tenant, rule_a, &stage).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_come_in_the_order_they_were_committed() {
+        let w = world().await;
+        let seen = |mut event: Envelope, observed: UtcMillis| {
+            event.observed_at = observed;
+            event
+        };
+        // Its block is the oldest, but it was observed and committed last.
+        let late = seen(leg(1, 900, minutes_ago(30)), minutes_ago(5));
+        let early = seen(leg(2, 900, minutes_ago(20)), minutes_ago(15));
+        // Observed together and committed in this order, the first with the larger id.
+        let mut ids_at = [EventId::new(minutes_ago(10)), EventId::new(minutes_ago(10))];
+        ids_at.sort_unstable();
+        let mut tie_first = seen(leg(3, 900, minutes_ago(12)), minutes_ago(10));
+        tie_first.id = ids_at[1];
+        let mut tie_second = seen(leg(4, 900, minutes_ago(11)), minutes_ago(10));
+        tie_second.id = ids_at[0];
+        let order = [&early, &tie_first, &tie_second, &late];
+        commit(&w.store, vec![row(&early), alert(w.a, &early)]).await;
+        commit(
+            &w.store,
+            vec![
+                row(&tie_first),
+                row(&tie_second),
+                alert(w.a, &tie_first),
+                alert(w.a, &tie_second),
+            ],
+        )
+        .await;
+        commit(&w.store, vec![row(&late), alert(w.a, &late)]).await;
+        let expected: Vec<EventId> = order.iter().map(|event| event.id).collect();
+
+        let page = w
+            .replay
+            .public_between(w.a, NOW.saturating_sub(DAY), NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page.events), expected);
+        let keys: Vec<FactKey> = order.iter().map(|event| event.fact_key.clone()).collect();
         assert_eq!(
             ids(&w.replay.public_facts(w.a, &keys).await.unwrap()),
-            vec![first.id]
+            expected
         );
-        assert_eq!(w.replay.public_event(w.a, second.id).await.unwrap(), None);
     }
 
     #[tokio::test]

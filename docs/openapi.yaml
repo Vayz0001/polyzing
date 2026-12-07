@@ -2328,10 +2328,14 @@ components:
       type: object
       description: |-
         One rule's decision on one stored event (A §6.8; U48): the alert or suppressions the
-        engine recorded, else a simulation with the rule version active when the event was
-        committed and the tenant's current lists and mutes, labelled as one. Delivery rows and
-        predicted route outcomes need alerts:read as well; `deliveries_shown` says whether they
-        were included.
+        engine recorded on that event, else a simulation with the rule version active when the
+        event was committed and the tenant's current lists and mutes, labelled as one. On a
+        public event the recorded decision is the rule's alert transitions that name that very
+        event; a suppression names only its fact, so on a public fact it is `ambiguous`, shown
+        in `recorded` beside a simulation. A public event whose fact type does not replay is
+        never simulated: with nothing recorded it is `not_recorded`. Delivery rows and predicted
+        route outcomes need alerts:read as well; `deliveries_shown` says whether they were
+        included.
       required: [event_id, fact_key, rule_id, decision, label, deliveries_shown, recorded, simulation]
       additionalProperties: false
       properties:
@@ -2343,7 +2347,7 @@ components:
           type: string
         decision:
           type: string
-          enum: [recorded, simulated]
+          enum: [recorded, simulated, ambiguous, not_recorded]
         label:
           type: string
           description: What the decision is and what a simulation used
@@ -2472,10 +2476,10 @@ components:
       description: |-
         The rule decided by the engine's own evaluator over the window's stored rows, frequency
         limits simulated from an empty state (A §6.8; U48). Connector and system rules read the
-        tenant's own events; other kinds read public rows only through the tenant's own lists.
+        tenant's own events; other kinds read only the public rows the tenant's own alerts recorded.
         `coverage: none` means no stored data covers the window, so 0 matches says nothing:
         `suggest_shadow` is true and `shadow` names the status change that makes a shadow rule.
-      required: [trigger, window, from, to, coverage, scanned, truncated, unreadable, matches, fires, suppressed, estimated_fires_per_day, suggest_shadow, hint, shadow, results]
+      required: [trigger, window, from, to, coverage, scanned, truncated, unreadable, matches, fires, suppressed, estimated_fires_per_day, suggest_shadow, hint, note, shadow, results]
       additionalProperties: false
       properties:
         trigger:
@@ -2495,7 +2499,7 @@ components:
         scanned:
           type: integer
           minimum: 0
-          description: Stored rows read; at most 10,000
+          description: Stored rows read, the first ones the engine committed in the window; at most 10,000
         truncated:
           type: boolean
           description: More rows were stored than were read, so the counts are a lower bound
@@ -2520,6 +2524,12 @@ components:
           type: boolean
         hint:
           type: [string, 'null']
+        note:
+          type: string
+          description: |-
+            Where the engine can decide differently: a dry run decides each event alone, at the
+            time it was committed, while the engine decides batches, measuring max_age against a
+            batch's newest block and counting the daily delivery cap on the batch's clock
         shadow:
           description: How to make the rule a shadow rule once saved; null unless suggested
           oneOf:

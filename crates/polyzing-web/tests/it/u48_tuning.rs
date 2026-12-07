@@ -18,6 +18,7 @@ use polyzing_core::crypto::{ApiKey, MasterKey, PasswordHash};
 use polyzing_core::destination::DestinationKind;
 use polyzing_core::entitlements::{Cap, ConfigEntitlements, Limits};
 use polyzing_core::event::alert::{AlertTransition, TransitionKind, alert_id, transition_id};
+use polyzing_core::event::connector::DedupKey;
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
@@ -30,8 +31,8 @@ use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::rules::ast::RuleStatus;
 use polyzing_core::rules::firing::Suppression;
 use polyzing_core::seams::{
-    Coverage, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage, StopTrigger,
-    stop_signal,
+    Coverage, PublicRecord, PublicReplay, PublicReplayError, PublicReplayPage, ReplayCoverage,
+    StopTrigger, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_core::time::format_rfc3339;
@@ -67,6 +68,10 @@ const SCHEMA: &str = "polyzing.rule/v1";
 /// A Discord role a destination allows and a route mentions.
 const ROLE: &str = "123456789012345678";
 
+/// How the shadow panel counts public matches it cannot show.
+const UNSHOWN_PUBLIC: &str =
+    "of the first matches are public events that are counted but cannot be shown";
+
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 // --- A public replay that keeps tenants apart ---------------------------------------------------
@@ -76,6 +81,10 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 #[derive(Default)]
 struct FakeReplay {
     rows: Mutex<Vec<(TenantId, Envelope)>>,
+    /// Rows a tenant recorded whose fact type does not replay: id and fact.
+    opaque: Mutex<Vec<(TenantId, EventId, FactKey)>>,
+    /// Which rule's alert names which row, as the transition the fake reports.
+    named: Mutex<Vec<(TenantId, RuleId, EventId, FactKey)>>,
     asked: Mutex<Vec<TenantId>>,
 }
 
@@ -85,6 +94,22 @@ impl FakeReplay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((tenant, event));
+    }
+
+    /// A row of `tenant` whose fact type does not replay.
+    fn add_opaque(&self, tenant: TenantId, id: EventId, fact: FactKey) {
+        self.opaque
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((tenant, id, fact));
+    }
+
+    /// `rule`'s alert of `tenant` names the row `id` of `fact` in its fired transition.
+    fn name(&self, tenant: TenantId, rule: RuleId, id: EventId, fact: FactKey) {
+        self.named
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((tenant, rule, id, fact));
     }
 
     fn asked(&self) -> Vec<TenantId> {
@@ -108,6 +133,7 @@ impl PublicReplay for FakeReplay {
             .unwrap_or_else(PoisonError::into_inner)
             .push(tenant);
         let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        // In the order they were added, which the tests choose: the web must order them itself.
         let mut events: Vec<Envelope> = rows
             .iter()
             .filter(|(owner, event)| {
@@ -115,7 +141,6 @@ impl PublicReplay for FakeReplay {
             })
             .map(|(_, event)| event.clone())
             .collect();
-        events.sort_by_key(|event| event.occurred_at);
         let cap = usize::try_from(limit.get()).unwrap_or(usize::MAX);
         let truncated = events.len() > cap;
         events.truncate(cap);
@@ -164,6 +189,41 @@ impl PublicReplay for FakeReplay {
             .collect();
         found.sort_by_key(|event| (event.observed_at, event.id));
         Box::pin(async move { Ok(found) })
+    }
+
+    fn public_record(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        id: EventId,
+    ) -> BoxFuture<'_, Result<Option<PublicRecord>, PublicReplayError>> {
+        let fact = self
+            .rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(owner, event)| *owner == tenant && event.id == id)
+            .map(|(_, event)| event.fact_key.clone())
+            .or_else(|| {
+                self.opaque
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .find(|(owner, row, _)| *owner == tenant && *row == id)
+                    .map(|(_, _, fact)| fact.clone())
+            });
+        let record = fact.map(|fact_key| PublicRecord {
+            transitions: self
+                .named
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(owner, by, row, _)| *owner == tenant && *by == rule && *row == id)
+                .map(|(_, _, _, fact)| transition_id(alert_id(tenant, rule, fact), NonZeroU32::MIN))
+                .collect(),
+            fact_key,
+        });
+        Box::pin(async move { Ok(record) })
     }
 }
 
@@ -691,6 +751,13 @@ async fn a_trade_rule_without_stored_rows_reports_coverage_none_and_links_to_sha
     assert_eq!(answer.json["suggest_shadow"], false);
     assert_eq!(answer.json["hint"], Value::Null);
     assert_eq!(answer.json["shadow"], Value::Null);
+    // Every answer says where the engine, deciding whole batches, can differ.
+    let note = answer.json["note"].as_str().ok_or("no note")?;
+    assert!(
+        note.starts_with("Each event is decided on its own"),
+        "{note}"
+    );
+    assert!(note.contains("newest block of its whole batch"), "{note}");
     Ok(())
 }
 
@@ -748,6 +815,10 @@ async fn dry_runs_equal_the_engines_decisions_on_generated_events() -> TestResul
         .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
         .await?;
     let reader = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
+    let hook = h.webhook().await?;
+    let chat = h
+        .destination(DestinationKind::DiscordWebhook, false)
+        .await?;
     for seed in [48_u64, 4_800, 480_000] {
         let mut prng = XorShift64::new(seed);
         let mut draw = |bound: u64| prng.below(NonZeroU64::new(bound).unwrap_or(NonZeroU64::MIN));
@@ -763,6 +834,10 @@ async fn dry_runs_equal_the_engines_decisions_on_generated_events() -> TestResul
                 "on_unknown": if draw(2) == 0 { "skip" } else { "fire" },
                 "severity": "from_event",
                 "frequency": {"mode": "cooldown", "window": "1h", "group_by": ["event.kind"]},
+                "routes": [
+                    {"destination": hook.to_string()},
+                    {"destination": chat.to_string(), "silent_below": "error"},
+                ],
             }),
         );
         let id = h.rule(&owner, &rule).await?;
@@ -800,10 +875,21 @@ async fn dry_runs_equal_the_engines_decisions_on_generated_events() -> TestResul
                 .find(|result| result["event_id"] == event.to_string());
             let decision = traced.map(|result| &result["trace"]);
             match (alert, suppressions.as_slice(), decision) {
-                (Some(_), [], Some(trace)) => {
+                (Some(alert), [], Some(trace)) => {
                     fires += 1;
                     matches += 1;
                     assert_eq!(trace["decision"], "fires", "seed {seed}: {event}");
+                    // Every predicted route outcome is a delivery row the engine committed.
+                    let mut engine: Vec<(String, &str)> = alert
+                        .deliveries
+                        .iter()
+                        .map(|row| (row.destination.to_string(), status_name(&row.status)))
+                        .collect();
+                    let mut routes = route_outcomes(trace)?;
+                    assert_eq!(routes.len(), 2, "seed {seed}: {event}: {trace}");
+                    engine.sort();
+                    routes.sort();
+                    assert_eq!(routes, engine, "seed {seed}: {event}");
                 }
                 (None, [row], Some(trace)) => {
                     matches += 1;
@@ -1263,6 +1349,11 @@ async fn the_editor_tests_a_draft_against_the_last_24_hours_and_saves_it_as_shad
     assert!(tested.text.contains("Deployed web"));
     assert!(tested.text.contains("Deployed api"));
     assert!(!tested.text.contains("Noted"));
+    assert!(
+        tested.text.contains("Each event is decided on its own"),
+        "{}",
+        tested.text
+    );
     // Nothing was saved, and the draft is still the form's.
     assert_eq!(h.store.rules(h.tenant).await?.len(), 1);
     let again = form_of(&tested.text)?;
@@ -1386,6 +1477,24 @@ fn predicted(answer: &Value, event: EventId) -> Option<&Value> {
         .iter()
         .find(|result| result["event_id"] == event.to_string())
         .map(|result| &result["trace"])
+}
+
+/// The destination and outcome of each route a trace predicts.
+fn route_outcomes(trace: &Value) -> TestResult<Vec<(String, &str)>> {
+    Ok(trace["routes"]
+        .as_array()
+        .ok_or("no routes")?
+        .iter()
+        .map(|route| {
+            (
+                route["destination_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                route["outcome"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect())
 }
 
 /// A route outcome's name as delivery rows and dry runs both spell it.
@@ -1638,20 +1747,7 @@ async fn predicted_route_outcomes_equal_the_engines_delivery_rows() -> TestResul
             .map(|row| (row.destination.to_string(), status_name(&row.status)))
             .collect();
         let trace = predicted(&answer.json, *event).ok_or("not matched")?;
-        let mut routes: Vec<(String, &str)> = trace["routes"]
-            .as_array()
-            .ok_or("no routes")?
-            .iter()
-            .map(|route| {
-                (
-                    route["destination_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    route["outcome"].as_str().unwrap_or_default(),
-                )
-            })
-            .collect();
+        let mut routes = route_outcomes(trace)?;
         engine.sort();
         routes.sort();
         assert_eq!(routes, engine, "{event}: {}", answer.json);
@@ -1709,6 +1805,7 @@ async fn explain_reads_a_public_event_only_for_the_tenant_whose_alert_names_it()
     h.commit(vec![public_row(&leg)?, public_alert(h.tenant, rule, &leg)?])
         .await?;
     h.replay.add(h.tenant, leg.clone());
+    h.replay.name(h.tenant, rule, leg.id, leg.fact_key.clone());
     let path = |rule: RuleId| format!("/v1/events/{}/explain?rule={rule}", leg.id);
 
     let answer = h
@@ -1798,11 +1895,347 @@ async fn a_shadow_panel_looks_up_its_public_matches_and_counts_the_ones_it_canno
     );
     assert_eq!(page.text.matches("<pre>").count(), 1, "{}", page.text);
     assert!(
-        page.text
-            .contains("1 of the first matches are public events none of your alerts recorded"),
+        page.text.contains(&format!("1 {UNSHOWN_PUBLIC}")),
         "{}",
         page.text
     );
     assert!(!page.text.contains("no longer stored"), "{}", page.text);
+    Ok(())
+}
+
+/// A connector event of `source` that occurred at `occurred`, committed with id minted at
+/// `observed`, as the engine stores one.
+fn connector_row(
+    tenant: TenantId,
+    source: SourceId,
+    occurred: UtcMillis,
+    observed: UtcMillis,
+) -> NewEvent {
+    let id = EventId::new(observed);
+    let payload = json!({"payload": {"kind": "app.deploy", "title": "Deploy"}});
+    NewEvent {
+        id,
+        origin: EventOrigin::Connector {
+            tenant,
+            source,
+            dedup_key: DedupKey::assigned(id),
+            severity: Severity::Info,
+        },
+        fact_key: FactKey::event(id),
+        revision: 0,
+        kind: "app.deploy".to_owned(),
+        occurred_at: occurred,
+        observed_at: observed,
+        content_hash: ContentHash::of_json(&payload),
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_keeps_the_first_committed_events_when_a_backdated_one_arrives_late()
+-> TestResult {
+    let h = harness().await?;
+    let reader = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
+    let (source, _) = h.writer("app").await?;
+    let now = SystemClock.now();
+    let ago = |seconds: u64| now.saturating_sub(Duration::from_secs(seconds));
+    // The first event committed occurred last in the window; a full page of others follows it,
+    // then one backdated to the start of the window.
+    let first = connector_row(h.tenant, source, ago(60), ago(60));
+    h.commit(vec![BatchItem::Event(first.clone())]).await?;
+    let fillers: Vec<BatchItem> = (0..9_999_u64)
+        .map(|n| BatchItem::Event(connector_row(h.tenant, source, ago(7_200 + n), ago(50))))
+        .collect();
+    for chunk in fillers.chunks(1_000) {
+        h.commit(chunk.to_vec()).await?;
+    }
+    let backdated = connector_row(h.tenant, source, ago(23 * 3_600), ago(40));
+    h.commit(vec![BatchItem::Event(backdated.clone())]).await?;
+
+    let rule = connector_rule(source, &json!({"frequency": {"mode": "once"}}));
+    let answer = h
+        .dry_run(&reader, &json!({"rule": rule, "limit": 1}))
+        .await?
+        .ok()?;
+    assert_eq!(answer.json["truncated"], true, "{}", answer.json);
+    assert_eq!(answer.json["scanned"], 10_000, "{}", answer.json);
+    assert_eq!(answer.json["fires"], 1, "{}", answer.json);
+    // The engine's once fire went to the first event committed, and so does the dry run's.
+    assert_eq!(
+        answer.json["results"][0]["event_id"],
+        first.id.to_string(),
+        "{}",
+        answer.json
+    );
+    assert_eq!(answer.json["results"][0]["trace"]["decision"], "fires");
+    assert!(!answer.text.contains(&backdated.id.to_string()));
+    Ok(())
+}
+
+/// `event` observed at `observed`, with `occurred` as its block time.
+fn seen(mut event: Envelope, occurred: UtcMillis, observed: UtcMillis) -> Envelope {
+    event.occurred_at = occurred;
+    event.observed_at = observed;
+    event
+}
+
+/// A trade rule that fires once.
+fn once_trade_rule() -> Value {
+    let mut rule = trade_rule();
+    rule["frequency"] = json!({"mode": "once"});
+    rule
+}
+
+#[tokio::test]
+async fn public_rows_are_decided_in_the_order_they_were_observed_not_their_block_order()
+-> TestResult {
+    let h = harness().await?;
+    let reader = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
+    let now = SystemClock.now();
+    let ago = |minutes: u64| now.saturating_sub(Duration::from_secs(minutes * 60));
+    // The older block was observed later; the replay hands the rows over out of order.
+    let older_block = seen(trade(1, 900, Duration::ZERO)?, ago(20), ago(5));
+    let newer_block = seen(trade(2, 900, Duration::ZERO)?, ago(10), ago(15));
+    h.replay.add(h.tenant, older_block.clone());
+    h.replay.add(h.tenant, newer_block.clone());
+    let answer = h
+        .dry_run(&reader, &json!({"rule": once_trade_rule()}))
+        .await?
+        .ok()?;
+    let decision =
+        |event: &Envelope| predicted(&answer.json, event.id).map(|trace| trace["decision"].clone());
+    // The engine took the leg observed first, so its once fire went there.
+    assert_eq!(
+        decision(&newer_block),
+        Some(json!("fires")),
+        "{}",
+        answer.json
+    );
+    assert_eq!(
+        decision(&older_block),
+        Some(json!("suppressed")),
+        "{}",
+        answer.json
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rows_observed_at_the_same_time_keep_the_replays_commit_order_not_their_ids() -> TestResult
+{
+    let h = harness().await?;
+    let reader = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
+    let at = SystemClock.now().saturating_sub(Duration::from_secs(600));
+    let mut ids = [EventId::new(at), EventId::new(at)];
+    ids.sort_unstable();
+    // Committed first, with the larger id.
+    let mut first = seen(trade(1, 900, Duration::ZERO)?, at, at);
+    first.id = ids[1];
+    let mut second = seen(trade(2, 900, Duration::ZERO)?, at, at);
+    second.id = ids[0];
+    h.replay.add(h.tenant, first.clone());
+    h.replay.add(h.tenant, second.clone());
+    let answer = h
+        .dry_run(&reader, &json!({"rule": once_trade_rule()}))
+        .await?
+        .ok()?;
+    let decision =
+        |event: &Envelope| predicted(&answer.json, event.id).map(|trace| trace["decision"].clone());
+    assert_eq!(decision(&first), Some(json!("fires")), "{}", answer.json);
+    assert_eq!(
+        decision(&second),
+        Some(json!("suppressed")),
+        "{}",
+        answer.json
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shadow_match_is_never_shown_with_a_later_content_of_its_fact() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let mut body = trade_rule();
+    body["enabled"] = json!(false);
+    let rule = h.rule(&owner, &body).await?;
+    h.set_status(&owner, rule, "shadow").await?.ok()?;
+    let now = SystemClock.now();
+    let matched_at = now.saturating_sub(Duration::from_secs(600));
+    // The content the shadow rule matched was never recorded; a later content of the same fact,
+    // with another payload, was, by an alert of the tenant.
+    let later = trade(1, 950, Duration::from_secs(300))?;
+    h.replay.add(h.tenant, later.clone());
+    h.commit(vec![BatchItem::Suppression(NewSuppression {
+        tenant: h.tenant,
+        rule,
+        version: RuleVersion::FIRST,
+        fact: later.fact_key.clone(),
+        reason: Suppression::Shadow,
+        at: matched_at,
+    })])
+    .await?;
+
+    let page = h
+        .page(Method::GET, &format!("/rules/{rule}/edit"), None)
+        .await?
+        .ok()?;
+    assert!(
+        page.text
+            .contains("It matched 1 times in the last hour, before frequency limits."),
+        "{}",
+        page.text
+    );
+    assert_eq!(page.text.matches("<pre>").count(), 0, "{}", page.text);
+    assert!(page.text.contains(UNSHOWN_PUBLIC), "{}", page.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_reports_only_the_decision_recorded_on_the_very_content_asked_about() -> TestResult
+{
+    let h = harness().await?;
+    let owner = h
+        .key(
+            h.tenant,
+            &[
+                ApiScope::RulesRead,
+                ApiScope::RulesWrite,
+                ApiScope::AlertsRead,
+            ],
+            None,
+        )
+        .await?;
+    let [a, b, c] = [
+        h.rule(&owner, &trade_rule()).await?,
+        h.rule(&owner, &trade_rule()).await?,
+        h.rule(&owner, &trade_rule()).await?,
+    ];
+    // Two contents of one fact: rule A alerted on the first, rule B on the second, and rule C
+    // recorded only a suppression on the fact.
+    let first = trade(1, 900, Duration::from_secs(600))?;
+    let second = trade(1, 950, Duration::from_secs(300))?;
+    assert_eq!(first.fact_key, second.fact_key);
+    h.commit(vec![
+        public_row(&first)?,
+        public_row(&second)?,
+        public_alert(h.tenant, a, &first)?,
+        public_alert(h.tenant, b, &second)?,
+        BatchItem::Suppression(NewSuppression {
+            tenant: h.tenant,
+            rule: c,
+            version: RuleVersion::FIRST,
+            fact: first.fact_key.clone(),
+            reason: Suppression::Cooldown,
+            at: second.observed_at,
+        }),
+    ])
+    .await?;
+    for event in [&first, &second] {
+        h.replay.add(h.tenant, event.clone());
+    }
+    h.replay.name(h.tenant, a, first.id, first.fact_key.clone());
+    h.replay
+        .name(h.tenant, b, second.id, second.fact_key.clone());
+    let explain = async |event: &Envelope, rule: RuleId| {
+        h.call(
+            Some(&owner),
+            Method::GET,
+            &format!("/v1/events/{}/explain?rule={rule}", event.id),
+            None,
+        )
+        .await?
+        .ok()
+    };
+
+    let answer = explain(&first, a).await?;
+    assert_eq!(answer.json["decision"], "recorded", "{}", answer.json);
+    assert_eq!(
+        answer.json["recorded"]["alert"]["id"],
+        alert_id(h.tenant, a, &first.fact_key).to_string()
+    );
+    let answer = explain(&second, b).await?;
+    assert_eq!(answer.json["decision"], "recorded", "{}", answer.json);
+    // B's alert is on the fact, but on the other content: not this event's decision.
+    let answer = explain(&first, b).await?;
+    assert_eq!(answer.json["decision"], "simulated", "{}", answer.json);
+    assert_eq!(answer.json["recorded"], Value::Null, "{}", answer.json);
+    // A suppression names only the fact, so it is not this content's decision for certain.
+    let answer = explain(&first, c).await?;
+    assert_eq!(answer.json["decision"], "ambiguous", "{}", answer.json);
+    assert_eq!(
+        answer.json["recorded"]["alert"],
+        Value::Null,
+        "{}",
+        answer.json
+    );
+    assert_eq!(
+        answer.json["recorded"]["suppressions"][0]["reason"], "cooldown",
+        "{}",
+        answer.json
+    );
+    assert_eq!(answer.json["simulation"]["version"], 1, "{}", answer.json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_returns_the_decision_recorded_on_a_public_row_that_does_not_replay() -> TestResult
+{
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let rule = h.rule(&owner, &trade_rule()).await?;
+    let quiet = h.rule(&owner, &trade_rule()).await?;
+    // A market stage the rule alerted on: its stored payload leaves out fields rules read, so it
+    // is never replayed, but its recorded decision needs no replay.
+    let mut stage = trade(9, 900, Duration::from_secs(600))?;
+    stage.fact_key = "mkt:9:closed:0".parse()?;
+    let BatchItem::Event(mut row) = public_row(&stage)? else {
+        return Err("public_row makes an event item".into());
+    };
+    row.kind = "market_lifecycle".to_owned();
+    h.commit(vec![
+        BatchItem::Event(row),
+        public_alert(h.tenant, rule, &stage)?,
+    ])
+    .await?;
+    h.replay
+        .add_opaque(h.tenant, stage.id, stage.fact_key.clone());
+    h.replay
+        .name(h.tenant, rule, stage.id, stage.fact_key.clone());
+    let path = |rule: RuleId| format!("/v1/events/{}/explain?rule={rule}", stage.id);
+
+    let answer = h
+        .call(Some(&owner), Method::GET, &path(rule), None)
+        .await?
+        .ok()?;
+    assert_eq!(answer.json["decision"], "recorded", "{}", answer.json);
+    assert_eq!(answer.json["fact_key"], "mkt:9:closed:0", "{}", answer.json);
+    assert_eq!(
+        answer.json["recorded"]["alert"]["id"],
+        alert_id(h.tenant, rule, &stage.fact_key).to_string()
+    );
+    // Another rule recorded nothing on it, and it cannot be simulated.
+    let answer = h
+        .call(Some(&owner), Method::GET, &path(quiet), None)
+        .await?
+        .ok()?;
+    assert_eq!(answer.json["decision"], "not_recorded", "{}", answer.json);
+    assert_eq!(answer.json["simulation"], Value::Null, "{}", answer.json);
+    // Another tenant cannot read the row.
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other")?, SystemClock.now())
+        .await?;
+    let theirs = h
+        .key(other, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let their_rule = h.rule(&theirs, &trade_rule()).await?;
+    let refused = h
+        .call(Some(&theirs), Method::GET, &path(their_rule), None)
+        .await?;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text);
     Ok(())
 }

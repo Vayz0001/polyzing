@@ -1,6 +1,6 @@
 //! U48: the wired app reads stored public rows only through the tenant's own records. A dry run
 //! of a public trigger replays the legs the tenant's alerts named and reports partial coverage,
-//! never another leg; and a shadow book rule's crossing, with its book shard on the fake CLOB,
+//! never another leg, and decides them in the order the engine committed them; and a shadow book rule's crossing, with its book shard on the fake CLOB,
 //! shows on the editor's shadow panel as counted but not shown, with no alert and no delivery.
 
 #![cfg(test)]
@@ -20,7 +20,7 @@ use polyzing_core::event::fact::{ChainId, ContentHash};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, Role, TradeLeg};
 use polyzing_core::ids::{
-    BlockNumber, EventId, ProtocolVersion, RuleId, RuleVersion, TokenId, TxHash, Wallet,
+    BlockNumber, EventId, ProtocolVersion, RuleId, RuleVersion, TenantId, TokenId, TxHash, Wallet,
 };
 use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::rules::firing::Suppression;
@@ -104,7 +104,7 @@ fn row(event: &Envelope) -> BatchItem {
 }
 
 /// The alert a rule of the only tenant raised on `event`, its fired transition naming the row.
-fn alert(tenant: polyzing_core::ids::TenantId, event: &Envelope) -> BatchItem {
+fn alert(tenant: TenantId, event: &Envelope) -> BatchItem {
     let rule = RuleId::new(event.observed_at);
     let id = alert_id(tenant, rule, &event.fact_key);
     BatchItem::Alert(NewAlert {
@@ -145,8 +145,9 @@ async fn logged_in(app: &InProcess) -> (Client, Session) {
     (client, session)
 }
 
-#[tokio::test]
-async fn a_dry_run_replays_only_the_legs_the_tenants_alerts_named() {
+/// The app over a fresh data dir with its setup done and the rows `rows` makes for its tenant
+/// committed while it was stopped, started again; its clock stands at noon on 2026-01-05.
+async fn with_rows(rows: impl FnOnce(TenantId) -> Vec<BatchItem>) -> (TempDir, InProcess) {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     let clock = ManualClock::new(parse_rfc3339("2026-01-05T12:00:00Z").unwrap());
@@ -164,16 +165,13 @@ async fn a_dry_run_replays_only_the_legs_the_tenants_alerts_named() {
     app.stop().await.unwrap().unwrap();
 
     // Public rows land only through the single writer, so they go in while the app is stopped.
-    let now = clock.now();
-    let alerted = leg(1, now.saturating_sub(Duration::from_secs(3_600)));
-    let unnamed = leg(2, now.saturating_sub(Duration::from_secs(1_800)));
     let store = SqliteStore::open(&data.join(DATABASE_FILE), Arc::new(clock.clone()))
         .await
         .unwrap();
     let tenant = store.tenants().await.unwrap()[0].id;
     store
         .commit_batch(Batch {
-            items: vec![row(&alerted), row(&unnamed), alert(tenant, &alerted)],
+            items: rows(tenant),
             lane: BatchLane::Facts,
         })
         .await
@@ -183,21 +181,35 @@ async fn a_dry_run_replays_only_the_legs_the_tenants_alerts_named() {
     let app = InProcess::start(env, Arc::new(clock.clone()))
         .await
         .unwrap();
+    (dir, app)
+}
+
+/// A dry run of `rule` posted with `session`.
+async fn post_dry_run(client: &Client, session: &Session, rule: &Value) -> Value {
+    let body = json!({"rule": rule});
+    let answer = client
+        .send(
+            Method::POST,
+            "/v1/rules/dry-run",
+            Auth::Session(session),
+            Some(&body),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    answer.json()
+}
+
+#[tokio::test]
+async fn a_dry_run_replays_only_the_legs_the_tenants_alerts_named() {
+    let now = parse_rfc3339("2026-01-05T12:00:00Z").unwrap();
+    let alerted = leg(1, now.saturating_sub(Duration::from_secs(3_600)));
+    let unnamed = leg(2, now.saturating_sub(Duration::from_secs(1_800)));
+    let (_dir, app) =
+        with_rows(|tenant| vec![row(&alerted), row(&unnamed), alert(tenant, &alerted)]).await;
     let (client, session) = logged_in(&app).await;
-    let dry_run = async |trigger: Value| {
-        let body = json!({"rule": rule("Tuning", &trigger)});
-        let answer = client
-            .send(
-                Method::POST,
-                "/v1/rules/dry-run",
-                Auth::Session(&session),
-                Some(&body),
-            )
-            .await
-            .unwrap();
-        assert_eq!(answer.status, 200, "{}", answer.text());
-        answer.json()
-    };
+    let dry_run =
+        async |trigger: Value| post_dry_run(&client, &session, &rule("Tuning", &trigger)).await;
 
     let trades = dry_run(json!({"kind": "trade", "markets": "any"})).await;
     assert_eq!(trades["coverage"], "partial", "{trades}");
@@ -220,6 +232,60 @@ async fn a_dry_run_replays_only_the_legs_the_tenants_alerts_named() {
     assert_eq!(resolutions["matches"], 0, "{resolutions}");
     assert_eq!(resolutions["suggest_shadow"], true, "{resolutions}");
 
+    app.stop().await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_dry_run_decides_public_rows_in_the_order_the_engine_committed_them() {
+    let now = parse_rfc3339("2026-01-05T12:00:00Z").unwrap();
+    let ago = |minutes: u64| now.saturating_sub(Duration::from_secs(minutes * 60));
+    let observed = |mut event: Envelope, at: UtcMillis| {
+        event.observed_at = at;
+        event
+    };
+    // The newer block was observed first; the older one later, and then two legs observed
+    // together, committed in this order, the first with the larger id.
+    let newer_block = observed(leg(1, ago(20)), ago(15));
+    let older_block = observed(leg(2, ago(30)), ago(10));
+    let mut ids = [EventId::new(ago(5)), EventId::new(ago(5))];
+    ids.sort_unstable();
+    let mut tie_first = observed(leg(3, ago(6)), ago(5));
+    tie_first.id = ids[1];
+    let mut tie_second = observed(leg(4, ago(7)), ago(5));
+    tie_second.id = ids[0];
+    let order = [&newer_block, &older_block, &tie_first, &tie_second];
+    let (_dir, app) = with_rows(|tenant| {
+        let mut items: Vec<BatchItem> = order.iter().map(|event| row(event)).collect();
+        items.extend(order.iter().map(|event| alert(tenant, event)));
+        items
+    })
+    .await;
+    let (client, session) = logged_in(&app).await;
+    let mut once = rule("Once", &json!({"kind": "trade", "markets": "any"}));
+    once["frequency"] = json!({"mode": "once"});
+    let answer = post_dry_run(&client, &session, &once).await;
+    let decided: Vec<(&str, &str)> = answer["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            (
+                result["event_id"].as_str().unwrap(),
+                result["trace"]["decision"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let ids: Vec<String> = order.iter().map(|event| event.id.to_string()).collect();
+    assert_eq!(
+        decided,
+        [
+            (ids[0].as_str(), "fires"),
+            (ids[1].as_str(), "suppressed"),
+            (ids[2].as_str(), "suppressed"),
+            (ids[3].as_str(), "suppressed"),
+        ],
+        "{answer}"
+    );
     app.stop().await.unwrap().unwrap();
 }
 
@@ -359,7 +425,9 @@ async fn a_shadow_book_rules_crossing_shows_on_its_panel_as_counted_but_not_show
     .await
     .unwrap();
     assert!(
-        page.contains("1 of the first matches are public events none of your alerts recorded"),
+        page.contains(
+            "1 of the first matches are public events that are counted but cannot be shown"
+        ),
         "{page}"
     );
     assert!(!page.contains("<pre>"), "{page}");

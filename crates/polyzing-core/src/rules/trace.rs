@@ -4,13 +4,15 @@
 //! trigger index ([`CompiledSet::matches`]), `where` ([`eval`]), the gate
 //! ([`FiringState::gate`]) on an overlay that carries the frequency state and flood guards of the
 //! run's earlier fires, severity, and route policy ([`route_decision`] and [`notify`]). It
-//! stores nothing. Events are decided in the order the engine committed them, each at its own
-//! `observed_at`, the time the engine took it, so cooldowns and `expires_at` read as they did
-//! then. A chain fact's `max_age` is measured against the newest block time so far, as the
-//! engine measures it (A §3.9), and the daily delivery count starts again each UTC day. What the
-//! engine reads from storage is left out: a dry run starts with no frequency state, flood
-//! history or deliveries counted today, and it has no earlier alerts, so a revision of a fact is
-//! decided as a new fact.
+//! stores nothing. Events are decided in the order the engine committed them, each alone at its
+//! own `observed_at`, the time the engine took it, so cooldowns and `expires_at` read as they did
+//! then. A chain fact's `max_age` is measured against the newest block time so far and the daily
+//! delivery count starts again each UTC day of that time. The engine decides a batch at once: it
+//! measures `max_age` against the newest block of the whole batch and counts the day on the
+//! batch's clock (A §3.9). Stored rows do not keep their batches, so there a dry run can differ,
+//! and its answer says so. What the engine reads from storage is left out: a dry run starts with
+//! no frequency state, flood history or deliveries counted today, and it has no earlier alerts,
+//! so a revision of a fact is decided as a new fact.
 //!
 //! [`coverage`] tells "no stored data" from "no match" per trigger kind, so a detector rule
 //! reports `none` and suggests a shadow rule instead of 0 matches.

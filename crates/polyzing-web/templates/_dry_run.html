@@ -13,6 +13,7 @@
   <p role="alert">{{ run.unreadable }} stored events could not be read back and were left out.</p>
   {%- endif %}
   <p>{{ run.matches }} matches: {{ run.fires }} would fire and {{ run.suppressed }} would be stopped by the rule's frequency limits. About {{ run.per_day }} fires a day.</p>
+  <p>{{ run.note }}</p>
   {%- if !run.results.is_empty() %}
   <ol class="dry-run-results">
     {%- for row in run.results %}

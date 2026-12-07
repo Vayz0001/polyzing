@@ -1476,6 +1476,8 @@ struct DryRunView {
     per_day: u64,
     /// Why 0 matches says nothing, when no stored data covers the trigger kind.
     hint: Option<String>,
+    /// Where the engine, deciding batches, can differ from a dry run's events decided alone.
+    note: String,
     results: Vec<DryRunRow>,
 }
 
@@ -1525,6 +1527,11 @@ impl DryRunView {
                 .get("hint")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            note: answer
+                .get("note")
+                .and_then(Value::as_str)
+                .ok_or_else(|| failed(&"a dry run's answer has no note"))?
+                .to_owned(),
             results,
         })
     }

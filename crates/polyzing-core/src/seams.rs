@@ -49,7 +49,7 @@ use crate::event::fact::FactKey;
 use crate::event::kinds::{MarketLink, MarketStageKind, SignalEdge, Tag};
 use crate::ids::{
     AlertId, BlockHash, BlockNumber, ConditionId, ConfigRevision, EventId, ProtocolVersion, RuleId,
-    SourceId, TenantId, TokenId, Wallet,
+    SourceId, TenantId, TokenId, TransitionId, Wallet,
 };
 use crate::money::{Shares, Usdc};
 use crate::rules::catalog::TriggerKind;
@@ -1196,7 +1196,9 @@ pub trait PublicReplay: Send + Sync {
 
     /// The public rows of the facts among `keys` that the tenant may read, as the engine
     /// evaluated them, in the order it took them: the shadow panel renders a shadow rule's
-    /// public matches with them (U48). Without an implementation it answers `NotConfigured`.
+    /// public matches with them (U48). A fact with more than one stored content is left out,
+    /// since a match names only its fact and which content it was cannot be told. Without an
+    /// implementation it answers `NotConfigured`.
     fn public_facts<'a>(
         &'a self,
         _tenant: TenantId,
@@ -1204,6 +1206,29 @@ pub trait PublicReplay: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<Envelope>, PublicReplayError>> {
         Box::pin(ready(Err(PublicReplayError::NotConfigured)))
     }
+
+    /// The fact of the public row `id` and the transitions of `rule` that name that row, when
+    /// the tenant may read it, whatever its fact type, else `None`: explain returns the decision
+    /// recorded on exactly that row with it, never one recorded on another content of the fact
+    /// (U48). Without an implementation it answers `NotConfigured`.
+    fn public_record(
+        &self,
+        _tenant: TenantId,
+        _rule: RuleId,
+        _id: EventId,
+    ) -> BoxFuture<'_, Result<Option<PublicRecord>, PublicReplayError>> {
+        Box::pin(ready(Err(PublicReplayError::NotConfigured)))
+    }
+}
+
+/// What one rule recorded on one public row, as [`PublicReplay::public_record`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicRecord {
+    /// The row's fact.
+    pub fact_key: FactKey,
+    /// The transitions of the rule's alert on that fact that name this row, in order; empty
+    /// when the rule recorded none on it.
+    pub transitions: Vec<TransitionId>,
 }
 
 /// The web part used when no component of this process provides one: every answer says "not
