@@ -691,3 +691,68 @@ async fn the_bot_page_lists_adds_and_removes_allowed_roles_and_users() -> TestRe
     assert_eq!(h.allowed(), [user(USER)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn noncanonical_spellings_of_a_guild_or_an_entry_are_refused_on_every_route() -> TestResult {
+    let h = harness(Mode::Ready).await?;
+    h.setup.list().insert(role(ROLE));
+    let user_body = json!({"kind": "user", "id": USER.to_string()});
+    for guild in [
+        format!("0{GUILD}"),
+        format!("00{GUILD}"),
+        format!("+{GUILD}"),
+    ] {
+        let api = format!("/v1/discord/guilds/{guild}/button-allowlist");
+        let page = format!("/discord/guilds/{guild}/button-allowlist");
+        let answers = [
+            h.api(Method::GET, &api, None).await?,
+            h.api(Method::POST, &api, Some(&user_body)).await?,
+            h.api(Method::DELETE, &format!("{api}/role/{ROLE}"), None)
+                .await?,
+            h.send(
+                As::Owner,
+                Method::POST,
+                &page,
+                Some(Sent::Form(&format!("kind=user&id={USER}"))),
+            )
+            .await?,
+            h.send(
+                As::Owner,
+                Method::POST,
+                &format!("{page}/role/{ROLE}/delete"),
+                Some(Sent::Form("")),
+            )
+            .await?,
+        ];
+        for (n, answer) in answers.iter().enumerate() {
+            assert_eq!(
+                answer.status,
+                StatusCode::NOT_FOUND,
+                "{guild} #{n}: {}",
+                answer.text
+            );
+        }
+    }
+    for id in [format!("0{ROLE}"), format!("00{ROLE}"), format!("+{ROLE}")] {
+        let api = format!("{}/role/{id}", list_path(GUILD));
+        let answer = h.api(Method::DELETE, &api, None).await?;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{id}: {}",
+            answer.text
+        );
+        let page = format!("/discord/guilds/{GUILD}/button-allowlist/role/{id}/delete");
+        let answer = h
+            .send(As::Owner, Method::POST, &page, Some(Sent::Form("")))
+            .await?;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{id}: {}",
+            answer.text
+        );
+    }
+    assert_eq!(h.allowed(), [role(ROLE)], "nothing changed");
+    Ok(())
+}

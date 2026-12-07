@@ -41,7 +41,7 @@ use polyzing_delivery::registry::{SendOutcome, SendRequest, Sender as _};
 use polyzing_discord::authz::{Authority, Authorizer, Grant, Principal, allowed, authority};
 use polyzing_discord::buttons::{Applied, Buttons, Done, Interaction, Refusal};
 use polyzing_discord::gateway::{
-    DRAIN_WAIT, Gateway, Handled, Ignored, MAX_PRESSES_IN_FLIGHT, SEEN_FOR,
+    AUTHORIZE_WAIT, DRAIN_WAIT, Gateway, Handled, Ignored, MAX_PRESSES_IN_FLIGHT, SEEN_FOR,
 };
 use polyzing_discord::installations::{DiscordBotChannelKind, Installations};
 use polyzing_discord::sender::{BotToken, DiscordBot, DiscordSender, RuleVersions};
@@ -51,6 +51,7 @@ use polyzing_store::alerts::{AlertOrigin, AlertStore as _, NewAlert};
 use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter as _, BatchItem, BatchLane};
 use polyzing_store::discord::{AllowOutcome, DiscordInstallationStore as _};
+use polyzing_store::error::StoreError;
 use polyzing_store::outbox::{ClaimedDelivery, DeliveryContent};
 use polyzing_store::rules::{
     AllowedMentions, DestinationStatusChange, DestinationStore as _, MuteStore as _,
@@ -58,7 +59,9 @@ use polyzing_store::rules::{
 };
 use polyzing_store::tenancy::TenantSlug;
 use polyzing_store::tenancy::TenantStore as _;
+use polyzing_store_sqlite::read_pool::READ_CONNECTIONS;
 use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_discord::{FakeDiscord, Received, Reply};
 use polyzing_testkit::fake_gateway::{FakeGateway, SESSION_ID, Seen};
@@ -1865,4 +1868,164 @@ async fn a_full_allowlist_is_refused_through_the_setup_helpers() {
             .map(|list| list.len()),
         Ok(MAX_BUTTON_ALLOWS)
     );
+}
+
+/// Holds every read connection of `store` until the returned sender is dropped, so a read waits.
+async fn hold_reads(
+    store: &SqliteStore,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let (started, mut holding) = tokio::sync::mpsc::unbounded_channel();
+    let mut holds = Vec::new();
+    for _ in 0..READ_CONNECTIONS {
+        let store = store.clone();
+        let released = Arc::clone(&released);
+        let started = started.clone();
+        holds.push(tokio::spawn(async move {
+            let held = store
+                .reads()
+                .with(move |_tx| {
+                    let _ = started.send(());
+                    let _ = released
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    Ok(())
+                })
+                .await;
+            // The pool's own read deadline may end a hold first, on the advanced clock.
+            assert!(
+                matches!(held, Ok(()) | Err(StoreError::TimedOut)),
+                "{held:?}"
+            );
+        }));
+    }
+    for _ in 0..READ_CONNECTIONS {
+        assert_eq!(
+            within(holding.recv()).await,
+            Some(()),
+            "a hold never started"
+        );
+    }
+    (release, holds)
+}
+
+#[tokio::test]
+async fn an_authorization_lookup_past_its_deadline_is_refused_as_unavailable_without_a_defer() {
+    let h = harness().await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let press = h.press_with_roles(
+        1,
+        SEND_MESSAGES,
+        &[ALLOWED_ROLE],
+        &h.custom_id(ButtonAction::MuteHere, alert),
+    );
+    let (release, holds) = hold_reads(&h.store).await;
+    h.fake.reply([Reply::status(204)]);
+    let gateway = Arc::clone(&h.gateway);
+    let mut handled = tokio::spawn(async move { gateway.handle(press).await });
+    let step = Duration::from_millis(250);
+    let mut waited = Duration::ZERO;
+    let outcome = loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(50), &mut handled).await {
+            break done.unwrap();
+        }
+        assert!(
+            waited <= AUTHORIZE_WAIT + step * 4,
+            "the lookup was still waiting after {waited:?}"
+        );
+        h.clock.advance(step);
+        waited += step;
+    };
+    assert_eq!(outcome, Handled::Answered(Err(Refusal::Unavailable)));
+    assert!(waited >= AUTHORIZE_WAIT, "refused after {waited:?}");
+    drop(release);
+    for hold in holds {
+        within(hold).await.unwrap();
+    }
+    let answers = h.answers();
+    assert_eq!(answers.len(), 1, "one answer, and no deferral");
+    let body = answers[0].json();
+    assert_eq!(body["type"], 4, "a message, not a deferral: {body}");
+    assert_eq!(body["data"]["flags"], 64, "{body}");
+    assert_eq!(body["data"]["content"], Refusal::Unavailable.message());
+    assert!(h.followups().is_empty());
+    assert!(h.mutes().await.is_empty());
+    assert_eq!(h.engine.activated(), 0);
+}
+
+#[tokio::test]
+async fn an_allowlist_that_cannot_be_read_refuses_as_unavailable_and_never_opens() {
+    let h = harness().await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    h.allow(GUILD, allowed_role(ALLOWED_ROLE)).await;
+    // Ownership still reads; the allowlist no longer does.
+    h.store
+        .writer()
+        .run(WriteLane::Control, |tx, _| {
+            tx.execute_batch("DROP TABLE discord_button_allows")
+                .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap();
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    for (n, roles) in [(1, vec![ALLOWED_ROLE]), (2, Vec::new())] {
+        let press = h.press_with_roles(n, SEND_MESSAGES, &roles, &custom_id);
+        assert_eq!(
+            h.handle(press).await,
+            Handled::Answered(Err(Refusal::Unavailable)),
+            "{roles:?}"
+        );
+    }
+    let answers = h.answers();
+    assert_eq!(answers.len(), 2);
+    for answer in answers {
+        let body = answer.json();
+        assert_eq!(body["type"], 4, "a message, not a deferral: {body}");
+        assert_eq!(body["data"]["flags"], 64, "{body}");
+        assert_eq!(body["data"]["content"], Refusal::Unavailable.message());
+    }
+    assert!(h.mutes().await.is_empty());
+    assert_eq!(h.engine.activated(), 0);
+    // Manage Server needs no allowlist read.
+    let press = h.press_with_roles(3, MANAGE_GUILD, &[], &custom_id);
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
+    );
+}
+
+#[tokio::test]
+async fn a_guild_press_without_the_members_own_user_has_no_principal() {
+    let h = harness().await;
+    h.allow(GUILD, allowed_user(MEMBER)).await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    let before = h.fake.received().len();
+    for (n, permissions) in [(1, SEND_MESSAGES), (2, MANAGE_GUILD)] {
+        let mut press = press_json(
+            snowflake(h.clock.now(), n),
+            Some(GUILD),
+            CHANNEL,
+            permissions,
+            &custom_id,
+        );
+        // The member's user is missing; a top-level user is no stand-in inside a guild.
+        let user = press["member"]["user"].take();
+        press["member"].as_object_mut().unwrap().remove("user");
+        press["user"] = user;
+        let press = interaction(press);
+        assert_eq!(h.gateway_principal(&press).await, None);
+        assert_eq!(
+            within(h.gateway.handle(press)).await,
+            Handled::Ignored(Ignored::NotOwned),
+            "{permissions}"
+        );
+    }
+    assert_eq!(h.fake.received().len(), before, "nothing answered");
+    assert!(h.mutes().await.is_empty());
 }

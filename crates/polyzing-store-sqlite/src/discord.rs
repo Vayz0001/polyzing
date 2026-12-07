@@ -539,7 +539,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(migrate(&mut conn, MIGRATIONS, T0).unwrap(), [17]);
+        let through_17: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version <= 17)
+            .collect();
+        assert_eq!(migrate(&mut conn, &through_17, T0).unwrap(), [17]);
         let installed: i64 = conn
             .query_row("SELECT count(*) FROM discord_installations", [], |row| {
                 row.get(0)

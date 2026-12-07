@@ -17,8 +17,6 @@
 //! handler, called in process with the page request's credentials (`api_call::call_api`), so its
 //! Owner-only and CSRF checks apply unchanged and its refusals are shown on the page.
 
-use std::num::NonZeroU64;
-
 use askama::Template;
 use axum::Router;
 use axum::extract::rejection::FormRejection;
@@ -27,14 +25,14 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{get, post};
 use futures_util::future::join_all;
 use polyzing_core::ids::TenantId;
-use polyzing_core::seams::{BotStatus, ButtonAllow, DiscordGuildId, DiscordSetupError};
+use polyzing_core::seams::{BotStatus, ButtonAllow, DiscordSetupError};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::api_call::call_api;
-use super::destinations::api_path;
 use super::login::page;
 use super::rules::{NoFields, Notice, PageReply, Stop, page_csrf, unreadable_form};
+use crate::api::discord_setup::snowflake;
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::about_blank;
@@ -180,10 +178,16 @@ struct AllowIn {
     id: String,
 }
 
-/// The API path of `guild`'s allowlist, or 404 for a segment that is no guild id.
+/// 404, for a path segment that names nothing.
+fn not_found() -> Stop {
+    Stop::from(about_blank(StatusCode::NOT_FOUND, None))
+}
+
+/// The API path of `guild`'s allowlist, the segment checked as sent with the API's own rule, or
+/// 404.
 fn allowlist_path(guild: &str) -> Result<String, Stop> {
-    api_path::<DiscordGuildId>("/v1/discord/guilds", guild)
-        .map(|path| format!("{path}/button-allowlist"))
+    snowflake(guild).ok_or_else(not_found)?;
+    Ok(format!("/v1/discord/guilds/{guild}/button-allowlist"))
 }
 
 /// `POST /discord/guilds/{guild}/button-allowlist`: allows a role or user to press the buttons.
@@ -218,11 +222,10 @@ async fn disallow<S: WebStore>(
 ) -> PageReply {
     let csrf = page_csrf(&principal)?;
     let base = allowlist_path(&guild)?;
-    let kind = match kind.as_str() {
-        kind @ ("role" | "user") => kind,
-        _ => return Err(Stop::from(about_blank(StatusCode::NOT_FOUND, None))),
-    };
-    let uri = api_path::<NonZeroU64>(&format!("{base}/{kind}"), &id)?;
+    if !matches!(kind.as_str(), "role" | "user") || snowflake(&id).is_none() {
+        return Err(not_found());
+    }
+    let uri = format!("{base}/{kind}/{id}");
     let Form(NoFields {}) = form.map_err(|_| unreadable_form())?;
     let answer = call_api(&ctx, &headers, Method::DELETE, &uri, None).await?;
     let notice = if answer.is_success() {
