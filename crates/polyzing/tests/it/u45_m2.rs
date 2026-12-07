@@ -1937,3 +1937,82 @@ async fn a_wallet_stream_switched_off_reads_off_on_every_part_that_only_followed
     assert_eq!(wallet_subscriptions(&fakes), 0);
     app.stop().await;
 }
+
+/// The `/v2/trades` reads so far.
+fn trade_reads(fakes: &Fakes) -> usize {
+    fakes
+        .data
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v2/trades")
+        .count()
+}
+
+/// Moves `manual` on `seconds`, a second at a time, letting the app run between.
+async fn pass(manual: &ManualClock, seconds: u32) {
+    for _ in 0..seconds {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_failover_counts_the_chain_quiet_from_the_first_demand_and_stops_with_it() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // The chain answers calls but sends no head.
+    serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    // Idle far past the failover's 10 s of quiet.
+    pass(&manual, 30).await;
+    let rule = app.wallet_rule().await;
+    wait_for(PATIENCE, "the wallet's subscriptions", async || {
+        let open = wallet_subscriptions(&fakes);
+        Ok(if open == 3 {
+            Ok(())
+        } else {
+            Err(format!("{open}"))
+        })
+    })
+    .await
+    .unwrap();
+    pass(&manual, 5).await;
+    real_pause(QUIET).await;
+    assert_eq!(trade_reads(&fakes), 0, "the chain was quiet for 5 s only");
+    // Quiet for 10 s since the demand: the failover reads the trade feeds.
+    wait_for(CHAIN_PATIENCE, "a failover read", async || {
+        pass(&manual, 1).await;
+        Ok(if trade_reads(&fakes) > 0 {
+            Ok(())
+        } else {
+            Err("none yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    wait_for(PATIENCE, "no subscription left", async || {
+        pass(&manual, 1).await;
+        let open = fakes.rpc.subscriptions().len();
+        Ok(if open == 0 {
+            Ok(())
+        } else {
+            Err(format!("{open} subscriptions"))
+        })
+    })
+    .await
+    .unwrap();
+    real_pause(QUIET).await;
+    let requests = fakes.data.requests().len();
+    pass(&manual, 60).await;
+    real_pause(QUIET).await;
+    assert_eq!(
+        fakes.data.requests().len(),
+        requests,
+        "a read after the last rule went"
+    );
+    app.stop().await;
+}
