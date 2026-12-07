@@ -2,13 +2,14 @@
 //!
 //! Each request budget family of `polyzing_net::budget` is a token bucket of its limit, refilled
 //! evenly over 10 s, that starts full. The tap counts every Polymarket request as its client
-//! starts sending it, after the app's own budget let it go, in the order the hooks run and before
-//! anything is queued, so no drop can hide one. The replay feeds each family's bucket with the
-//! same arithmetic as `polyzing_net::budget` (the level in tokens times the period in
-//! milliseconds; a clock that went back adds nothing): a request that finds its bucket empty is
-//! more than the app's limiter allows, a breach. Two requests whose hooks run out of order credit
-//! at most the refill between them, so the replay errs on the lenient side, never towards a false
-//! breach. RPC compute units are budgeted per provider by the chain parts and are not replayed.
+//! starts sending it, after the app's own budget let it go, before anything is queued, so no drop
+//! can hide one; it reads the clock while it holds the replay's lock, as the budget reads it under
+//! its account lock, so requests are replayed in the order of their times. The replay feeds each
+//! family's bucket with the same arithmetic as `polyzing_net::budget` (the level in tokens times
+//! the period in milliseconds): a request that finds its bucket empty is more than the app's
+//! limiter allows, a breach. A time earlier than the bucket's last, which a clock stepping back
+//! can give, adds nothing and leaves the bucket's time where it was, so no refill is ever counted
+//! twice. RPC compute units are budgeted per provider by the chain parts and are not replayed.
 //!
 //! The replay also keeps each family's busiest 10 s, as evidence; a full bucket lets up to twice
 //! the limit through in some 10 s, so that alone is no breach.
@@ -68,14 +69,17 @@ impl Bucket {
         }
     }
 
-    /// Takes one request at `now`; false when the bucket did not hold it, which it then owes.
+    /// Takes one request at `now`; false when the bucket did not hold it, which it then owes. A
+    /// `now` before the bucket's last time adds nothing and does not move that time back.
     fn take(&mut self, now: UtcMillis) -> bool {
-        let elapsed = now.saturating_duration_since(self.last).as_millis();
-        let added =
-            i128::try_from(elapsed.saturating_mul(u128::from(self.amount))).unwrap_or(i128::MAX);
-        let cap = i128::from(self.amount) * i128::from(self.period_ms);
-        self.level = self.level.saturating_add(added).min(cap);
-        self.last = now;
+        if now > self.last {
+            let elapsed = now.saturating_duration_since(self.last).as_millis();
+            let added = i128::try_from(elapsed.saturating_mul(u128::from(self.amount)))
+                .unwrap_or(i128::MAX);
+            let cap = i128::from(self.amount) * i128::from(self.period_ms);
+            self.level = self.level.saturating_add(added).min(cap);
+            self.last = now;
+        }
         let need = i128::from(self.period_ms);
         let held = self.level >= need;
         self.level = self.level.saturating_sub(need);
@@ -285,13 +289,46 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_that_went_back_adds_nothing() {
+    fn a_clock_that_went_back_adds_nothing_and_never_moves_the_bucket_back() {
         let mut bucket = Bucket::full(1, at(1_000));
         assert!(bucket.take(at(1_000)));
         assert!(!bucket.take(at(0)), "going back refills nothing");
-        // Refills count from the earlier time again, as polyzing_net::budget does, and pay the
-        // debt first.
-        assert!(!bucket.take(at(10_000)));
-        assert!(bucket.take(at(30_000)));
+        assert_eq!(bucket.last, at(1_000), "nor moves the bucket's time back");
+        // The debt of the request at 0 is paid from 1 s on: a token by 11 s, two by 21 s.
+        assert!(!bucket.take(at(11_000)));
+        assert!(bucket.take(at(31_000)));
+    }
+
+    #[test]
+    fn a_late_earlier_time_credits_no_refill_twice() {
+        let mut replay = BudgetReplay::new(T0);
+        // In time order: 71 at 0 and 2 at 1 s leave 9.5 tokens, so the tenth of the last ten
+        // at 1 s is one too many.
+        let mut times = vec![0; 70];
+        times.extend([1_000, 0, 1_000]);
+        times.extend([1_000; 10]);
+        let breaches = trades(&mut replay, times);
+        assert_eq!(
+            breaches.iter().filter(|breach| **breach).count(),
+            1,
+            "{breaches:?}"
+        );
+        assert_eq!(breaches.last(), Some(&true));
+    }
+
+    #[test]
+    fn a_later_time_seen_first_makes_no_false_breach_for_an_earlier_burst() {
+        // 75 at 10 s and one stamped 0 seen after them: the replay counts the late one at 10 s,
+        // a 76th there, which is a breach; the tap avoids this by reading the clock under the
+        // replay's lock, so times reach it in order. In order, the two bursts fit.
+        let mut in_order = BudgetReplay::new(T0);
+        let mut times = vec![0];
+        times.extend([10_000; 75]);
+        assert!(trades(&mut in_order, times).iter().all(|breach| !breach));
+
+        let mut late = BudgetReplay::new(T0);
+        let mut times = vec![10_000; 75];
+        times.push(0);
+        assert_eq!(trades(&mut late, times).last(), Some(&true));
     }
 }

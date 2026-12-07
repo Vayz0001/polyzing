@@ -12,8 +12,11 @@
 //!   once [`super::redact::clear`] vouches for it; one it cannot (not well-formed JSON, not
 //!   UTF-8) is left out and marked, and so is an RPC body that is not UTF-8.
 //! - RPC entries keep the calls of the request body and never the URL, where a provider's key
-//!   lives. The response body and RPC frames are scrubbed of every part of the configured RPC
-//!   URLs that could be a key ([`Targets::new`]), since a provider's error can echo its URL.
+//!   lives. A provider's error can echo its URL, key included and spelled any way JSON allows,
+//!   so an RPC body or frame is written only as well-formed JSON, every error's message and data
+//!   omitted (its code kept); one that is not JSON is left out and counted. What is written is
+//!   then scrubbed of every part of the configured RPC URLs that could be a key
+//!   ([`Targets::new`]), as a second layer.
 //! - Text frames are told apart by content: JSON-RPC frames are RPC, CLOB events and its `PONG`
 //!   are CLOB, and a text frame that says neither is dropped and counted, whatever socket it came
 //!   on. A close frame, which says nothing, takes the source its socket's earlier frames showed.
@@ -57,6 +60,9 @@ const MIN_KEY_LEN: usize = 8;
 
 /// What a part of an RPC URL becomes in a body or frame.
 const SCRUBBED: &str = "redacted";
+
+/// What a JSON-RPC error's message and data become.
+const OMITTED: &str = "omitted";
 
 /// Where the app's requests go: the Polymarket origins and each RPC provider's label and HTTP
 /// endpoint, and what of the RPC URLs must never be written. Held in memory only.
@@ -337,9 +343,14 @@ impl Recorder {
         }
     }
 
-    /// Offers a report of `size` bytes, copied by `copy` only once it fits.
+    /// Offers a report of `size` bytes, copied by `copy` only once a buffer slot and the bytes
+    /// are both reserved for it.
     fn offer(&self, size: usize, copy: impl FnOnce() -> Item) {
         let size = u64::try_from(size).unwrap_or(u64::MAX);
+        let Ok(slot) = self.reports.try_reserve() else {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let reserved = self
             .queued
             .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
@@ -351,11 +362,7 @@ impl Recorder {
             self.lost.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let report = Report { size, item: copy() };
-        if self.reports.try_send(report).is_err() {
-            self.queued.fetch_sub(size, Ordering::AcqRel);
-            self.lost.fetch_add(1, Ordering::Relaxed);
-        }
+        slot.send(Report { size, item: copy() });
     }
 }
 
@@ -371,11 +378,11 @@ impl Tap for Recorder {
         let Some(source) = self.targets.source(false, request.url) else {
             return;
         };
-        let breached = self
-            .budget
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .count(&source, request.url.path(), request.at);
+        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock, as the budget reads its clock: the replay sees times in order.
+        let at = self.clock.now();
+        let breached = budget.count(&source, request.url.path(), at);
+        drop(budget);
         if breached {
             halt_once(&self.halt, Halt::Budget);
         }
@@ -431,6 +438,18 @@ pub(super) fn start(
     started_at: UtcMillis,
     max_bytes: u64,
 ) -> (Arc<Recorder>, Writer) {
+    start_with(out, targets, clock, started_at, max_bytes, MAX_QUEUED_BYTES)
+}
+
+/// [`start`] with a buffer of `max_queued` bytes.
+fn start_with(
+    out: &Path,
+    targets: Arc<Targets>,
+    clock: Arc<dyn Clock>,
+    started_at: UtcMillis,
+    max_bytes: u64,
+    max_queued: u64,
+) -> (Arc<Recorder>, Writer) {
     let (reports_tx, reports) = mpsc::channel(BUFFER);
     let (halt_tx, halt) = watch::channel(None);
     let halt_tx = Arc::new(halt_tx);
@@ -440,7 +459,7 @@ pub(super) fn start(
         targets: Arc::clone(&targets),
         reports: reports_tx,
         queued: Arc::clone(&queued),
-        max_queued: MAX_QUEUED_BYTES,
+        max_queued,
         lost: AtomicU64::new(0),
         reader_drops: AtomicU64::new(0),
         budget: Mutex::new(BudgetReplay::new(started_at)),
@@ -547,12 +566,9 @@ impl State {
                     .ws_entry(frame)
                     .map(|entry| serde_json::to_vec(&entry).map(|line| (Stream::Ws, line))),
             };
-            match entry {
-                None => self.unclassified = self.unclassified.saturating_add(1),
-                Some(line) => {
-                    let (stream, line) = line.map_err(io::Error::other)?;
-                    self.append(&mut files, stream, &line, halt)?;
-                }
+            if let Some(line) = entry {
+                let (stream, line) = line.map_err(io::Error::other)?;
+                self.append(&mut files, stream, &line, halt)?;
             }
         }
         files.http.flush()?;
@@ -565,9 +581,13 @@ impl State {
         u64::try_from(at.saturating_duration_since(self.started_at).as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// The entry for an exchange, or `None` when its URL is none the app was configured with.
+    /// The entry for an exchange, or `None`, counted as unclassified, when its URL is none the app
+    /// was configured with.
     fn http_entry(&mut self, exchange: Exchange) -> Option<HttpEntry> {
-        let source = self.targets.source(exchange.rpc, &exchange.url)?;
+        let Some(source) = self.targets.source(exchange.rpc, &exchange.url) else {
+            self.unclassified = self.unclassified.saturating_add(1);
+            return None;
+        };
         let t = self.t(exchange.at);
         let (path, query, rpc) = if matches!(source, HttpSource::Rpc(_)) {
             let calls = rpc_calls(exchange.request_body.as_deref());
@@ -632,7 +652,9 @@ impl State {
                 Ok(Cow::Owned(redacted)) => Body::Text(redacted),
                 Err(_) => Body::Omitted,
             },
-            (HttpSource::Rpc(_), Ok(text)) => Body::Text(self.targets.scrub(text)),
+            (HttpSource::Rpc(_), Ok(text)) => {
+                self.cleared_rpc(text).map_or(Body::Omitted, Body::Text)
+            }
             (HttpSource::DataApi | HttpSource::Rpc(_), Err(_)) => Body::Omitted,
             (HttpSource::Gamma | HttpSource::ClobRest, Ok(text)) => Body::Text(text),
             (HttpSource::Gamma | HttpSource::ClobRest, Err(error)) => {
@@ -641,22 +663,48 @@ impl State {
         }
     }
 
-    /// The entry for a frame, or `None` for a text frame whose content says no source or a
-    /// close frame of a socket that never said one.
+    /// An RPC body or frame as it may be written: well-formed JSON whose every error has its
+    /// message and data omitted, as a provider's error can echo the request's URL and its key,
+    /// spelled any way JSON allows; then scrubbed of the RPC URLs' parts as a second layer.
+    /// `None` for text that is not JSON, which cannot be vouched for.
+    fn cleared_rpc(&self, text: String) -> Option<String> {
+        let mut value: Value = serde_json::from_str(&text).ok()?;
+        let text = if omit_errors(&mut value) {
+            serde_json::to_string(&value).ok()?
+        } else {
+            text
+        };
+        Some(self.targets.scrub(text))
+    }
+
+    /// The entry for a frame, or `None`, counted, for a text frame whose content says no source,
+    /// an RPC frame that cannot be cleared, or a close frame of a socket that never said one.
     fn ws_entry(&mut self, frame: Received) -> Option<WsEntry> {
         let t = self.t(frame.at);
         let (source, kind, data, code) = match frame.payload {
             Payload::Text(text) => {
-                let source = content_source(&text)?;
+                let Some(source) = content_source(&text) else {
+                    self.unclassified = self.unclassified.saturating_add(1);
+                    return None;
+                };
                 self.sockets.insert(frame.socket, source);
                 let text = match source {
-                    WsSource::Rpc => self.targets.scrub(text),
+                    WsSource::Rpc => {
+                        let Some(cleared) = self.cleared_rpc(text) else {
+                            self.uncleared = self.uncleared.saturating_add(1);
+                            return None;
+                        };
+                        cleared
+                    }
                     WsSource::Clob => text,
                 };
                 (source, WsKind::Text, Some(text), None)
             }
             Payload::Close(code) => {
-                let source = self.sockets.remove(&frame.socket)?;
+                let Some(source) = self.sockets.remove(&frame.socket) else {
+                    self.unclassified = self.unclassified.saturating_add(1);
+                    return None;
+                };
                 (source, WsKind::Close, None, code)
             }
         };
@@ -722,6 +770,39 @@ enum Body {
     Omitted,
 }
 
+/// Replaces the message and data of every JSON-RPC error in `value`, one response or a batch,
+/// with [`OMITTED`], and an error that is not an object whole; its code stays. Whether it changed
+/// anything.
+fn omit_errors(value: &mut Value) -> bool {
+    match value {
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= omit_errors(item);
+            }
+            changed
+        }
+        Value::Object(fields) => match fields.get_mut("error") {
+            Some(Value::Object(error)) => {
+                let mut changed = false;
+                for key in ["message", "data"] {
+                    if let Some(field) = error.get_mut(key) {
+                        *field = Value::String(OMITTED.to_owned());
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            Some(Value::Null) | None => false,
+            Some(other) => {
+                *other = Value::String(OMITTED.to_owned());
+                true
+            }
+        },
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
 /// The JSON-RPC calls of a request body: one object or a batch, each call's method and params,
 /// never its id.
 fn rpc_calls(body: Option<&[u8]>) -> Vec<RpcCall> {
@@ -767,6 +848,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use polyzing_core::clock::SystemClock;
     use polyzing_net::tap::Drops;
     use polyzing_testkit::clock::ManualClock;
     use polyzing_testkit::tempdir::TempDir;
@@ -778,12 +860,18 @@ mod tests {
     /// The fake RPC endpoint, its key in the path.
     const RPC_URL: &str = "http://127.0.0.1:18004/v2/SECRET-KEY";
 
+    /// Another, with a key too short for the scrub to treat as one.
+    const SHORT_KEY_URL: &str = "http://127.0.0.1:18006/v2/abc123";
+
     fn targets() -> Targets {
         Targets::new(
             Url::parse("http://127.0.0.1:18001").unwrap(),
             Url::parse("http://127.0.0.1:18002").unwrap(),
             Url::parse("http://127.0.0.1:18003").unwrap(),
-            vec![("rpc-1".to_owned(), Url::parse(RPC_URL).unwrap())],
+            vec![
+                ("rpc-1".to_owned(), Url::parse(RPC_URL).unwrap()),
+                ("rpc-2".to_owned(), Url::parse(SHORT_KEY_URL).unwrap()),
+            ],
             &[Url::parse("ws://127.0.0.1:18005/ws/SOCKET-KEY?token=QUERY-KEY-1").unwrap()],
         )
         .unwrap()
@@ -869,7 +957,6 @@ mod tests {
         match told {
             Told::Http(sent) => {
                 recorder.request(&TappedRequest {
-                    at: sent.at,
                     rpc: sent.rpc,
                     url: &sent.url,
                 });
@@ -895,12 +982,18 @@ mod tests {
         ws: String,
     }
 
-    /// Runs the writer over `told` with `max_bytes`.
+    /// Runs the writer over `told` with `max_bytes`, moving the clock on to each exchange's time
+    /// before its request starts.
     async fn write_all(max_bytes: u64, told: Vec<Told>) -> Run {
         let dir = TempDir::new().unwrap();
-        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(T0));
+        let manual = ManualClock::new(T0);
+        let clock: Arc<dyn Clock> = Arc::new(manual.clone());
         let (recorder, writer) = start(dir.path(), Arc::new(targets()), clock, T0, max_bytes);
         for told in &told {
+            if let Told::Http(sent) = told {
+                let ahead = sent.at.saturating_duration_since(manual.now());
+                manual.advance(ahead);
+            }
             tell(&recorder, told);
         }
         let counted = recorder.counted();
@@ -997,13 +1090,18 @@ mod tests {
     #[tokio::test]
     async fn rpc_bodies_and_frames_are_scrubbed_of_every_rpc_url_part() {
         let echo = format!(
-            r#"{{"jsonrpc":"2.0","id":7,"error":{{"code":-32000,"message":"no such key: /v2/SECRET-KEY at {RPC_URL}, or SECRET-KEY on 127.0.0.1:18004"}}}}"#
+            r#"no such key: /v2/SECRET-KEY at {RPC_URL}, or SECRET-KEY on 127.0.0.1:18004"#
         );
         let told = vec![
-            Told::Http(rpc_call(&echo)),
+            Told::Http(rpc_call(&format!(
+                r#"{{"jsonrpc":"2.0","id":7,"error":{{"code":-32000,"message":"{echo}"}}}}"#
+            ))),
+            Told::Http(rpc_call(&format!(
+                r#"{{"jsonrpc":"2.0","id":8,"result":"{echo}"}}"#
+            ))),
             frame(
                 2,
-                r#"{"jsonrpc":"2.0","id":1,"error":{"message":"ws://127.0.0.1:18005/ws/SOCKET-KEY?token=QUERY-KEY-1 refused QUERY-KEY-1"}}"#,
+                r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"result":"ws://127.0.0.1:18005/ws/SOCKET-KEY?token=QUERY-KEY-1 refused QUERY-KEY-1"}}"#,
             ),
         ];
         let run = write_all(u64::MAX, told).await;
@@ -1019,14 +1117,92 @@ mod tests {
             assert!(!everything.contains(secret), "{secret}: {everything}");
         }
         let http: Vec<HttpEntry> = entries(&run.http);
-        let body: Value = serde_json::from_str(http[0].body.as_deref().unwrap()).unwrap();
+        let error: Value = serde_json::from_str(http[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(
-            body["error"]["message"],
+            error,
+            serde_json::json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32000, "message": "omitted"}}),
+            "an error keeps its code and id"
+        );
+        let result: Value = serde_json::from_str(http[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            result["result"],
             "no such key: redacted at redacted, or redacted on redacted"
         );
         let ws: Vec<WsEntry> = entries(&run.ws);
         let frame: Value = serde_json::from_str(ws[0].data.as_deref().unwrap()).unwrap();
-        assert_eq!(frame["error"]["message"], "redacted refused redacted");
+        assert_eq!(frame["params"]["result"], "redacted refused redacted");
+    }
+
+    /// An exchange with the provider whose key is short.
+    fn short_key_call(body: &str) -> Sent {
+        Sent {
+            url: Url::parse(SHORT_KEY_URL).unwrap(),
+            ..rpc_call(body)
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_errors_are_written_without_message_or_data_and_rpc_text_that_is_not_json_not_at_all()
+     {
+        let told = vec![
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"invalid key abc123","data":{"key":"abc123"}}}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"invalid key \u0061bc123"}}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"[{"jsonrpc":"2.0","id":3,"result":"0x1"},{"jsonrpc":"2.0","id":4,"error":"abc123"}]"#,
+            )),
+            Told::Http(short_key_call(
+                "<html><body>401: no such key abc123</body></html>",
+            )),
+            frame(
+                5,
+                r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32000,"message":"key abc123 over its limit"}}"#,
+            ),
+            frame(5, "abc123 refused"),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        let everything = format!("{}{}", run.http, run.ws);
+        assert!(!everything.contains("abc123"), "{everything}");
+        assert!(!everything.contains("bc123"), "{everything}");
+        let http: Vec<HttpEntry> = entries(&run.http);
+        let bodies: Vec<Option<Value>> = http
+            .iter()
+            .map(|entry| {
+                entry
+                    .body
+                    .as_deref()
+                    .map(|body| serde_json::from_str(body).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                Some(
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "omitted", "data": "omitted"}})
+                ),
+                Some(
+                    serde_json::json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32001, "message": "omitted"}})
+                ),
+                Some(
+                    serde_json::json!([{"jsonrpc": "2.0", "id": 3, "result": "0x1"}, {"jsonrpc": "2.0", "id": 4, "error": "omitted"}])
+                ),
+                None,
+            ]
+        );
+        assert!(http[3].body_omitted, "the HTML page is left out");
+        assert_eq!(run.written.uncleared, 1);
+        let ws: Vec<WsEntry> = entries(&run.ws);
+        assert_eq!(ws.len(), 1);
+        let frame: Value = serde_json::from_str(ws[0].data.as_deref().unwrap()).unwrap();
+        assert_eq!(frame["error"]["message"], "omitted");
+        assert_eq!(frame["error"]["code"], -32000);
+        assert_eq!(
+            run.written.unclassified, 1,
+            "a frame that is no JSON says no source"
+        );
     }
 
     #[tokio::test]
@@ -1054,12 +1230,17 @@ mod tests {
                 T0,
                 "Too Many Requests",
             )),
+            Told::Http(get(
+                "http://127.0.0.1:18001/v2/trades",
+                T0,
+                r#"[{"name":"A\q","size":1}]"#,
+            )),
             Told::Http(not_utf8),
             Told::Http(rpc_not_utf8),
             Told::Http(gamma_not_utf8),
         ];
         let run = write_all(u64::MAX, told).await;
-        assert_eq!(run.written.uncleared, 4);
+        assert_eq!(run.written.uncleared, 5);
         let http: Vec<HttpEntry> = entries(&run.http);
         let omitted: Vec<_> = http
             .iter()
@@ -1074,6 +1255,7 @@ mod tests {
         assert_eq!(
             omitted,
             vec![
+                (true, false, false),
                 (true, false, false),
                 (true, false, false),
                 (true, false, false),
@@ -1233,10 +1415,88 @@ mod tests {
         tell(&recorder, &Told::Http(big));
         assert_eq!(recorder.counted().lost, 2);
 
-        // What the writer takes off frees room again.
+        // Each report carries the bytes it was charged, for the writer to give back.
         let taken = held.try_recv().unwrap();
         assert_eq!(taken.size, 4);
-        assert!(!Drops::default().truncate());
+    }
+
+    #[test]
+    fn a_report_either_limit_refuses_is_never_copied() {
+        let copies = std::cell::Cell::new(0);
+        let copy = || {
+            copies.set(copies.get() + 1);
+            Item::Frame(Received {
+                at: T0,
+                socket: 1,
+                payload: Payload::Text("PONG".to_owned()),
+            })
+        };
+        // A slot for one report, and plenty of bytes.
+        let (recorder, _held) = stalled(1, u64::MAX);
+        recorder.offer(4, copy);
+        recorder.offer(4, copy);
+        assert_eq!((copies.get(), recorder.counted().lost), (1, 1));
+        assert_eq!(
+            recorder.queued.load(Ordering::Acquire),
+            4,
+            "no bytes held for it"
+        );
+
+        // Plenty of slots, and bytes for one report: the refused one holds no slot either.
+        copies.set(0);
+        let (recorder, mut held) = stalled(100, 4);
+        recorder.offer(4, copy);
+        recorder.offer(4, copy);
+        assert_eq!((copies.get(), recorder.counted().lost), (1, 1));
+        drop(held.try_recv().unwrap());
+        assert!(held.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_report_the_writer_took_admits_another_of_its_size() {
+        let dir = TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(T0));
+        let (recorder, writer) =
+            start_with(dir.path(), Arc::new(targets()), clock, T0, u64::MAX, 4);
+        for _ in 0..3 {
+            tell(&recorder, &frame(1, "PONG"));
+            let mut waited = 0;
+            while recorder.queued.load(Ordering::Acquire) > 0 && waited < 400 {
+                SystemClock.sleep(Duration::from_millis(5)).await;
+                waited += 1;
+            }
+        }
+        assert_eq!(recorder.counted().lost, 0);
+        drop(recorder);
+        writer.finish().await.unwrap();
+        let ws = fs::read_to_string(dir.path().join(WS_FILE)).unwrap();
+        assert_eq!(ws.lines().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn requests_are_timed_by_the_clock_read_under_the_replays_lock() {
+        let dir = TempDir::new().unwrap();
+        let manual = ManualClock::new(T0);
+        let clock: Arc<dyn Clock> = Arc::new(manual.clone());
+        let (recorder, writer) = start(dir.path(), Arc::new(targets()), clock, T0, u64::MAX);
+        let url = Url::parse("http://127.0.0.1:18001/v2/trades").unwrap();
+        let request = TappedRequest {
+            rpc: false,
+            url: &url,
+        };
+        for _ in 0..75 {
+            recorder.request(&request);
+        }
+        manual.advance(Duration::from_secs(10));
+        for _ in 0..75 {
+            recorder.request(&request);
+        }
+        assert!(!recorder.counted().breached, "a full bucket again 10 s on");
+        recorder.request(&request);
+        assert!(recorder.counted().breached);
+        assert_eq!(*writer.halt.borrow(), Some(Halt::Budget));
+        drop(recorder);
+        writer.finish().await.unwrap();
     }
 
     #[test]

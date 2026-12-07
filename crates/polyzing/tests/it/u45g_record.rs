@@ -789,6 +789,7 @@ async fn max_bytes_stops_the_recording_with_size_and_it_still_writes_a_manifest(
     let bytes: u64 = manifest.streams.iter().map(|stream| stream.bytes).sum();
     assert!(bytes <= 600, "{manifest:?}");
     assert!(manifest.drops.over_size >= 1, "{manifest:?}");
+    assert!(manifest.truncated, "{manifest:?}");
     written(&out);
 }
 

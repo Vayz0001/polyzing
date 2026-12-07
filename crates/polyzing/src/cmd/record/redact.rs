@@ -6,8 +6,8 @@
 //! included, is kept: the body is scanned for JSON strings, and a string value replaced only when
 //! the key before it, its escapes decoded, is one of those names. [`redact`] leaves a body that
 //! is not JSON as it is; [`clear`], which the recorder uses, fails closed: it refuses a body that
-//! is not well-formed JSON, and checks the redacted body parses with no profile field left
-//! unredacted, so a mistake of the scanner cannot reach a recording.
+//! is not well-formed JSON as received, and checks the redacted body parses with no profile field
+//! left unredacted, so a mistake of the scanner cannot reach a recording.
 
 use std::borrow::Cow;
 
@@ -36,6 +36,8 @@ pub(super) struct Uncleared;
 /// the redacted body must be well-formed JSON in which every profile field is empty, redacted or
 /// not a string.
 pub(super) fn clear(body: &str) -> Result<Cow<'_, str>, Uncleared> {
+    // The body as received first: a substitution could replace a malformed value and hide it.
+    serde_json::from_str::<serde::de::IgnoredAny>(body).map_err(|_| Uncleared)?;
     let redacted = redact(body);
     let value: Value = serde_json::from_str(&redacted).map_err(|_| Uncleared)?;
     if leaks(&value) {
@@ -203,6 +205,8 @@ mod tests {
             "",
             r#"{"name":"Alice"} trailing"#,
             r#"[{"name":"Alice",}]"#,
+            r#"{"name":"A\q"}"#,
+            r#"{"bio":"x\u12"}"#,
         ] {
             assert_eq!(clear(refused), Err(Uncleared), "{refused}");
         }

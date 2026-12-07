@@ -31,7 +31,7 @@ use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use polyzing_app::config::backup::{self, BackupConfig};
@@ -66,7 +66,7 @@ use polyzing_store_sqlite::store::SqliteStore;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use self::format::{Halt, SharedOrigin, Targets};
+use self::format::{Counted, Halt, SharedOrigin, Targets, Written};
 use super::config::report;
 use crate::cli::{Exit, UsageError};
 
@@ -240,7 +240,9 @@ pub async fn run(env: Env, args: RecordArgs) -> Exit {
 }
 
 /// [`record_with`] until `abort` completes first: then the recording is dropped where it stands,
-/// its scratch directory deleted, and no manifest written. `run` aborts on a second signal.
+/// the scratch directory it created deleted, and no manifest published, even by a completion
+/// already under way, unless the manifest was in place already: then that is returned. `run`
+/// aborts on a second signal.
 ///
 /// # Errors
 ///
@@ -253,17 +255,17 @@ pub async fn record_or_abort(
     abort: impl Future<Output = ()>,
 ) -> Result<Manifest, RecordError> {
     let scratch = args.out.join(SCRATCH);
+    let publication = Arc::new(Publication::new());
+    let aborting = Arc::clone(&publication);
     tokio::select! {
-        recorded = record_with(env, args, deps) => recorded,
+        recorded = record_published(env, args, deps, publication) => recorded,
         () = abort => {
-            blocking("deleting the scratch directory", move || {
-                match fs::remove_dir_all(&scratch) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    removed => removed,
-                }
+            let published = blocking("deleting the scratch directory", move || {
+                aborting.abort(&scratch)
             })
             .await?;
-            Err(RecordError::Aborted)
+            // An abort that came once the manifest was in place finds the recording complete.
+            published.ok_or(RecordError::Aborted)
         }
     }
 }
@@ -365,12 +367,23 @@ fn io_error(what: &'static str) -> impl FnOnce(io::Error) -> RecordError {
 /// [`RecordError`]; the scratch directory is deleted as far as it can be, and no manifest is
 /// written.
 pub async fn record_with(env: &Env, args: RecordArgs, deps: Deps) -> Result<Manifest, RecordError> {
+    record_published(env, args, deps, Arc::new(Publication::new())).await
+}
+
+/// [`record_with`], deciding with an abort through `publication` whether the manifest is
+/// published.
+async fn record_published(
+    env: &Env,
+    args: RecordArgs,
+    deps: Deps,
+    publication: Arc<Publication>,
+) -> Result<Manifest, RecordError> {
     let scratch = args.out.join(SCRATCH);
     let cfg = recording_config(env, scratch.clone())?;
     let (targets, providers) = targets(env, &cfg)?;
-    let dirs = [args.out.clone(), scratch.clone()];
+    let (out, creating, created) = (args.out.clone(), scratch.clone(), Arc::clone(&publication));
     blocking("creating the output directory", move || {
-        dirs.iter().try_for_each(fs::create_dir)
+        created.create(&out, &creating)
     })
     .await?;
     let recorded = match record_in(&cfg, &args, deps, targets, providers).await {
@@ -393,19 +406,103 @@ pub async fn record_with(env: &Env, args: RecordArgs, deps: Deps) -> Result<Mani
         .map(|line| serde_json::to_string(line).map(|line| line + "\n"))
         .collect::<Result<String, _>>()
         .map_err(|error| io_error("writing the alerts")(io::Error::other(error)))?;
-    let manifest_json = serde_json::to_vec_pretty(&manifest)
-        .map_err(|error| io_error("writing the manifest")(io::Error::other(error)))?;
+    let published = manifest.clone();
     blocking("completing the recording", move || {
-        complete(&out, &alert_lines, &manifest_json)
+        complete(&out, &alert_lines, &published, &publication, &|| {})
     })
     .await?;
     Ok(manifest)
 }
 
+/// Where a run stands, for an abort.
+#[derive(Debug)]
+enum Stage {
+    /// Nothing of the run is on disk yet.
+    Starting,
+    /// The run created its output and scratch directories.
+    Scratch,
+    /// The manifest is in place: the recording is complete.
+    Published(Box<Manifest>),
+    /// An abort stopped the run: nothing more is created or published.
+    Aborted,
+}
+
+/// The one decision between completing a recording and aborting it, taken under one lock: the
+/// abort deletes only a scratch directory this run created, and the manifest is renamed into
+/// place only while the run is not aborted, so an abort never returns while a detached
+/// completion can still publish.
+#[derive(Debug)]
+struct Publication(Mutex<Stage>);
+
+/// The error of a step an abort forbade.
+fn aborted() -> io::Error {
+    io::Error::other("the recording was aborted")
+}
+
+impl Publication {
+    const fn new() -> Self {
+        Self(Mutex::new(Stage::Starting))
+    }
+
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        // Every step leaves the stage consistent, so a poisoned lock is still safe to use.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Creates `out` and `scratch`, which must not exist, unless the run was aborted.
+    fn create(&self, out: &Path, scratch: &Path) -> io::Result<()> {
+        let mut stage = self.stage();
+        if matches!(*stage, Stage::Aborted) {
+            return Err(aborted());
+        }
+        fs::create_dir(out)?;
+        fs::create_dir(scratch)?;
+        *stage = Stage::Scratch;
+        Ok(())
+    }
+
+    /// Renames `temporary` to `manifest`'s place unless the run was aborted.
+    fn publish(&self, temporary: &Path, out: &Path, manifest: &Manifest) -> io::Result<()> {
+        let mut stage = self.stage();
+        if matches!(*stage, Stage::Aborted) {
+            return Err(aborted());
+        }
+        fs::rename(temporary, out.join(MANIFEST_FILE))?;
+        *stage = Stage::Published(Box::new(manifest.clone()));
+        Ok(())
+    }
+
+    /// Aborts the run unless its manifest is in place already, which it then returns, and
+    /// deletes `scratch` when this run created it. Blocking file I/O.
+    fn abort(&self, scratch: &Path) -> io::Result<Option<Manifest>> {
+        let mut stage = self.stage();
+        match std::mem::replace(&mut *stage, Stage::Aborted) {
+            Stage::Published(manifest) => {
+                let published = (*manifest).clone();
+                *stage = Stage::Published(manifest);
+                Ok(Some(published))
+            }
+            Stage::Scratch => match fs::remove_dir_all(scratch) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                Ok(()) | Err(_) => Ok(None),
+            },
+            Stage::Starting | Stage::Aborted => Ok(None),
+        }
+    }
+}
+
 /// Completes a recording that ran to its end: deletes the scratch directory, writes the alerts
-/// and, last, the manifest, through a temporary file renamed into place, so the manifest appears
-/// whole or not at all and only once every other step succeeded. Blocking file I/O.
-fn complete(out: &Path, alerts: &str, manifest: &[u8]) -> io::Result<()> {
+/// and the manifest to a temporary file, and, unless the run was aborted meanwhile, renames it
+/// into place, so the manifest appears whole or not at all and only once every other step
+/// succeeded. `before_rename` runs just before the rename; tests abort there. Blocking file I/O.
+fn complete(
+    out: &Path,
+    alerts: &str,
+    manifest: &Manifest,
+    publication: &Publication,
+    before_rename: &dyn Fn(),
+) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     fs::remove_dir_all(out.join(SCRATCH))?;
     fs::write(out.join(ALERTS_FILE), alerts)?;
     let temporary = out.join(MANIFEST_TEMPORARY);
@@ -414,9 +511,12 @@ fn complete(out: &Path, alerts: &str, manifest: &[u8]) -> io::Result<()> {
         .create_new(true)
         .open(&temporary)?;
     let written = file
-        .write_all(manifest)
+        .write_all(&json)
         .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, out.join(MANIFEST_FILE)));
+        .and_then(|()| {
+            before_rename();
+            publication.publish(&temporary, out, manifest)
+        });
     if written.is_err() {
         // Best effort: the partial file is not a manifest either way.
         drop(fs::remove_file(&temporary));
@@ -551,6 +651,31 @@ const fn final_reason(stop: StopReason, breached: bool) -> StopReason {
     if breached { StopReason::Budget } else { stop }
 }
 
+/// How a run ended, as its manifest says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Outcome {
+    stop: StopReason,
+    drops: Drops,
+    truncated: bool,
+}
+
+/// The manifest's stop reason, drops and truncation, from the stop `selected` and what the tap
+/// and the writer counted.
+const fn outcome(selected: StopReason, counted: &Counted, written: &Written) -> Outcome {
+    let drops = Drops {
+        tap: counted.lost,
+        reader: counted.reader_drops,
+        unclassified: written.unclassified,
+        uncleared: written.uncleared,
+        over_size: written.over_size,
+    };
+    Outcome {
+        stop: final_reason(selected, counted.breached),
+        drops,
+        truncated: drops.truncate(),
+    }
+}
+
 /// Prepares the tenant and rules, records, and reads the alerts back for the manifest.
 async fn record_in(
     cfg: &Config,
@@ -611,8 +736,8 @@ async fn record_in(
         .finish()
         .await
         .map_err(io_error("writing the recording"));
-    let reason = match ending? {
-        Ending::Stop(reason) => final_reason(reason, counted.breached),
+    let selected = match ending? {
+        Ending::Stop(reason) => reason,
         Ending::WriterFailed => {
             written?;
             return Err(RecordError::Io {
@@ -630,13 +755,11 @@ async fn record_in(
     }
     let written = written?;
     let alerts = export_alerts(cfg, &clock, tenant).await?;
-    let drops = Drops {
-        tap: counted.lost,
-        reader: counted.reader_drops,
-        unclassified: written.unclassified,
-        uncleared: written.uncleared,
-        over_size: written.over_size,
-    };
+    let Outcome {
+        stop,
+        drops,
+        truncated,
+    } = outcome(selected, &counted, &written);
     let manifest = Manifest {
         format: FORMAT_VERSION,
         started_at: started_at.as_millis(),
@@ -647,13 +770,13 @@ async fn record_in(
                 .as_millis(),
         )
         .unwrap_or(u64::MAX),
-        stop: reason,
+        stop,
         inputs: inputs(args),
         providers,
         streams: written.streams,
         budgets: counted.budgets,
         drops,
-        truncated: drops.truncate(),
+        truncated,
     };
     Ok(Recorded { manifest, alerts })
 }
@@ -793,7 +916,9 @@ async fn export_alerts(
 /// Every alert's first and latest transition, read in commit order.
 async fn read_alerts(store: &SqliteStore, tenant: TenantId) -> Result<Vec<AlertLine>, RecordError> {
     let rules = store.rules(tenant).await?;
-    let mut alerts: BTreeMap<AlertId, (TransitionRow, Option<TransitionRow>)> = BTreeMap::new();
+    // In the order the alerts fired, so a missing sort shows.
+    let mut alerts: Vec<(TransitionRow, Option<TransitionRow>)> = Vec::new();
+    let mut places: BTreeMap<AlertId, usize> = BTreeMap::new();
     let mut after = Seq::ZERO;
     loop {
         let page = store
@@ -802,10 +927,14 @@ async fn read_alerts(store: &SqliteStore, tenant: TenantId) -> Result<Vec<AlertL
         let full = page.len() == usize::try_from(ALERT_PAGE.get()).unwrap_or(usize::MAX);
         let next = page.last().map(|row| row.seq);
         for row in page {
-            match alerts.get_mut(&row.transition.alert_id) {
+            match places
+                .get(&row.transition.alert_id)
+                .and_then(|place| alerts.get_mut(*place))
+            {
                 Some((_, latest)) => *latest = Some(row),
                 None => {
-                    alerts.insert(row.transition.alert_id, (row, None));
+                    places.insert(row.transition.alert_id, alerts.len());
+                    alerts.push((row, None));
                 }
             }
         }
@@ -814,7 +943,7 @@ async fn read_alerts(store: &SqliteStore, tenant: TenantId) -> Result<Vec<AlertL
             _ => break,
         }
     }
-    Ok(alert_lines(&rules, alerts.into_values()))
+    Ok(alert_lines(&rules, alerts))
 }
 
 /// One line per alert of a recording's rule, sorted: what fired, the evidence of its first
@@ -874,18 +1003,45 @@ mod tests {
         out
     }
 
+    fn manifest() -> Manifest {
+        Manifest {
+            format: FORMAT_VERSION,
+            started_at: 1_000,
+            duration_ms: 5_000,
+            stop: StopReason::Duration,
+            inputs: Inputs {
+                wallets: vec![],
+                book_token: None,
+                lifecycle: true,
+                large_trade_usd: None,
+            },
+            providers: vec![],
+            streams: vec![],
+            budgets: vec![],
+            drops: Drops::default(),
+            truncated: false,
+        }
+    }
+
+    fn completed(out: &Path, alerts: &str) -> io::Result<()> {
+        complete(out, alerts, &manifest(), &Publication::new(), &|| {})
+    }
+
     #[test]
     fn completing_deletes_the_scratch_directory_then_renames_the_manifest_into_place() {
         let dir = TempDir::new().unwrap();
         let out = ran(&dir);
-        complete(&out, "alert\n", b"{}").unwrap();
+        completed(&out, "alert\n").unwrap();
         assert!(!out.join(SCRATCH).exists());
         assert!(!out.join(MANIFEST_TEMPORARY).exists());
         assert_eq!(
             fs::read_to_string(out.join(ALERTS_FILE)).unwrap(),
             "alert\n"
         );
-        assert_eq!(fs::read(out.join(MANIFEST_FILE)).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(out.join(MANIFEST_FILE)).unwrap(),
+            serde_json::to_vec_pretty(&manifest()).unwrap()
+        );
     }
 
     #[test]
@@ -895,7 +1051,7 @@ mod tests {
         fs::create_dir(&out).unwrap();
         // A file where the scratch directory should be: deleting it as a directory fails.
         fs::write(out.join(SCRATCH), "not a directory").unwrap();
-        assert!(complete(&out, "", b"{}").is_err());
+        assert!(completed(&out, "").is_err());
         assert!(!out.join(MANIFEST_FILE).exists());
         assert!(!out.join(ALERTS_FILE).exists());
     }
@@ -905,12 +1061,153 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let out = ran(&dir);
         fs::create_dir(out.join(MANIFEST_TEMPORARY)).unwrap();
-        assert!(complete(&out, "", b"{}").is_err());
+        assert!(completed(&out, "").is_err());
         assert!(!out.join(MANIFEST_FILE).exists());
         assert!(
             !out.join(SCRATCH).exists(),
             "the scratch directory went first"
         );
+    }
+
+    /// A run that created its directories under `dir`, with the abort's scratch path.
+    fn created(dir: &TempDir) -> (Publication, PathBuf, PathBuf) {
+        let publication = Publication::new();
+        let out = dir.path().join("recorded");
+        let scratch = out.join(SCRATCH);
+        publication.create(&out, &scratch).unwrap();
+        fs::write(scratch.join("master.key"), "key").unwrap();
+        (publication, out, scratch)
+    }
+
+    #[test]
+    fn an_abort_after_the_scratch_is_gone_and_before_the_rename_leaves_no_manifest() {
+        let dir = TempDir::new().unwrap();
+        let (publication, out, scratch) = created(&dir);
+        let aborted = std::cell::RefCell::new(None);
+        let completed = complete(&out, "alert\n", &manifest(), &publication, &|| {
+            assert!(!scratch.exists(), "the scratch directory went first");
+            *aborted.borrow_mut() = Some(publication.abort(&scratch).unwrap());
+        });
+        assert!(completed.is_err());
+        assert_eq!(aborted.into_inner(), Some(None), "nothing was published");
+        assert!(!out.join(MANIFEST_FILE).exists());
+        assert!(!out.join(MANIFEST_TEMPORARY).exists());
+        // Nothing publishes later either.
+        assert!(completed_again(&out, &publication).is_err());
+        assert!(!out.join(MANIFEST_FILE).exists());
+    }
+
+    fn completed_again(out: &Path, publication: &Publication) -> io::Result<()> {
+        fs::create_dir(out.join(SCRATCH))?;
+        complete(out, "", &manifest(), publication, &|| {})
+    }
+
+    #[test]
+    fn an_abort_after_the_rename_finds_the_recording_complete() {
+        let dir = TempDir::new().unwrap();
+        let (publication, out, scratch) = created(&dir);
+        complete(&out, "", &manifest(), &publication, &|| {}).unwrap();
+        assert_eq!(publication.abort(&scratch).unwrap(), Some(manifest()));
+        assert!(out.join(MANIFEST_FILE).exists());
+        assert_eq!(
+            publication.abort(&scratch).unwrap(),
+            Some(manifest()),
+            "and keeps finding it"
+        );
+    }
+
+    #[test]
+    fn an_abort_deletes_only_a_scratch_directory_its_run_created() {
+        let dir = TempDir::new().unwrap();
+        let (publication, _, scratch) = created(&dir);
+        assert_eq!(publication.abort(&scratch).unwrap(), None);
+        assert!(!scratch.exists());
+
+        // A run aborted before it created anything leaves an existing directory alone, and
+        // creates nothing afterwards.
+        let other = dir.path().join("someone-elses");
+        let theirs = other.join(SCRATCH);
+        fs::create_dir_all(&theirs).unwrap();
+        let starting = Publication::new();
+        assert_eq!(starting.abort(&theirs).unwrap(), None);
+        assert!(theirs.exists());
+        let fresh = dir.path().join("fresh");
+        assert!(starting.create(&fresh, &fresh.join(SCRATCH)).is_err());
+        assert!(!fresh.exists());
+    }
+
+    fn counted(lost: u64, reader_drops: u64, breached: bool) -> Counted {
+        Counted {
+            lost,
+            reader_drops,
+            budgets: vec![],
+            breached,
+        }
+    }
+
+    fn written(unclassified: u64, uncleared: u64, over_size: u64) -> Written {
+        Written {
+            streams: vec![],
+            unclassified,
+            uncleared,
+            over_size,
+        }
+    }
+
+    #[test]
+    fn the_manifest_counts_every_drop_and_is_truncated_by_any_but_unclassified() {
+        let whole = outcome(StopReason::Signal, &counted(0, 0, false), &written(0, 0, 0));
+        assert_eq!(
+            whole,
+            Outcome {
+                stop: StopReason::Signal,
+                drops: Drops::default(),
+                truncated: false,
+            }
+        );
+        let drops = |tap, reader, unclassified, uncleared, over_size| Drops {
+            tap,
+            reader,
+            unclassified,
+            uncleared,
+            over_size,
+        };
+        for (counted, written, expected) in [
+            (counted(3, 0, false), written(0, 0, 0), drops(3, 0, 0, 0, 0)),
+            (counted(0, 4, false), written(0, 0, 0), drops(0, 4, 0, 0, 0)),
+            (counted(0, 0, false), written(0, 5, 0), drops(0, 0, 0, 5, 0)),
+            (counted(0, 0, false), written(0, 0, 6), drops(0, 0, 0, 0, 6)),
+        ] {
+            assert_eq!(
+                outcome(StopReason::Size, &counted, &written),
+                Outcome {
+                    stop: StopReason::Size,
+                    drops: expected,
+                    truncated: true,
+                },
+                "{expected:?}"
+            );
+        }
+        // A report of no known source is not traffic the recording was meant to hold.
+        assert_eq!(
+            outcome(
+                StopReason::Duration,
+                &counted(0, 0, false),
+                &written(7, 0, 0)
+            ),
+            Outcome {
+                stop: StopReason::Duration,
+                drops: drops(0, 0, 7, 0, 0),
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_breach_found_while_draining_makes_the_manifest_say_budget() {
+        let drained = outcome(StopReason::Signal, &counted(0, 0, true), &written(0, 0, 0));
+        assert_eq!(drained.stop, StopReason::Budget);
+        assert!(!drained.truncated);
     }
 
     #[test]

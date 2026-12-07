@@ -68,10 +68,10 @@ pub trait Tap: Send + Sync {
     fn reader_dropped(&self, dropped: u64);
 }
 
-/// A request as a client starts sending it. `Debug` hides the URL: an RPC URL can carry a key.
+/// A request as a client starts sending it. It carries no time: a tap that orders requests by
+/// time reads its clock under its own lock, as the budget does. `Debug` hides the URL: an RPC URL
+/// can carry a key.
 pub struct TappedRequest<'a> {
-    /// When it starts, on the client's clock.
-    pub at: UtcMillis,
     /// Whether an RPC client sends it; otherwise a Polymarket one does.
     pub rpc: bool,
     /// The URL, which may carry a key.
@@ -81,7 +81,6 @@ pub struct TappedRequest<'a> {
 impl fmt::Debug for TappedRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TappedRequest")
-            .field("at", &self.at)
             .field("rpc", &self.rpc)
             .finish_non_exhaustive()
     }
@@ -287,11 +286,7 @@ pub(crate) fn report_send(clock: &Arc<dyn Clock>, kind: &ClientKind, url: &Url) 
     let Some(tap) = tap_for(clock) else {
         return;
     };
-    tap.request(&TappedRequest {
-        at: clock.now(),
-        rpc,
-        url,
-    });
+    tap.request(&TappedRequest { rpc, url });
 }
 
 /// The hook at the end of [`crate::http::HttpClient::send`]: reports a Polymarket or RPC
@@ -808,7 +803,8 @@ pub fn load(dir: &Path) -> Result<Recording, LoadError> {
     })
 }
 
-/// The entries of the stream file `path`, which must match the manifest's stats of `name`.
+/// The entries of the stream file `path`, which must match the manifest's one stats entry of
+/// `name`.
 fn stream<T: serde::de::DeserializeOwned>(
     manifest: &Manifest,
     path: &Path,
@@ -816,11 +812,14 @@ fn stream<T: serde::de::DeserializeOwned>(
 ) -> Result<Vec<T>, LoadError> {
     let text = read(path)?;
     let entries = lines(path, &text)?;
-    let matches = manifest.streams.iter().any(|stats| {
-        stats.file == name
-            && usize::try_from(stats.count).is_ok_and(|count| count == entries.len())
-            && usize::try_from(stats.bytes).is_ok_and(|bytes| bytes == text.len())
-    });
+    let mut named = manifest.streams.iter().filter(|stats| stats.file == name);
+    let matches = match (named.next(), named.next()) {
+        (Some(stats), None) => {
+            usize::try_from(stats.count).is_ok_and(|count| count == entries.len())
+                && usize::try_from(stats.bytes).is_ok_and(|bytes| bytes == text.len())
+        }
+        _ => false,
+    };
     if matches {
         Ok(entries)
     } else {
@@ -1097,6 +1096,28 @@ mod tests {
     }
 
     #[test]
+    fn with_no_tap_installed_a_hook_never_waits_for_the_slot() {
+        let _turn = INSTALLING.blocking_lock();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // A writer holding the slot, as install or a guard's drop does.
+        let writer = std::thread::spawn(move || {
+            let slot = SLOT.write().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(slot);
+        });
+        held_rx.recv().unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let hook = std::thread::spawn(move || seen_tx.send(tap_for(&clock()).is_none()).unwrap());
+        let seen = seen_rx.recv_timeout(std::time::Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        hook.join().unwrap();
+        assert_eq!(seen, Ok(true), "the hook waited for the slot's lock");
+    }
+
+    #[test]
     fn no_tap_installed_is_one_flag() {
         // Nothing else installs in this test binary while INSTALLING is held, and the flag is
         // what every hook reads first.
@@ -1253,6 +1274,34 @@ mod tests {
                 "{cut:?}"
             );
         }
+        // The right bytes but another count, or the stats given twice: refused too.
+        for streams in [
+            vec![
+                StreamStats {
+                    count: 2,
+                    ..stats(HTTP_FILE, 1, &http)
+                },
+                stats(WS_FILE, 0, ""),
+            ],
+            vec![
+                stats(HTTP_FILE, 1, &http),
+                stats(HTTP_FILE, 0, ""),
+                stats(WS_FILE, 0, ""),
+            ],
+        ] {
+            fs::write(path.join(HTTP_FILE), &http).unwrap();
+            fs::write(
+                path.join(MANIFEST_FILE),
+                serde_json::to_vec(&manifest(streams)).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(load(path), Err(LoadError::Mismatch(_))));
+        }
+        fs::write(
+            path.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest(streams.clone())).unwrap(),
+        )
+        .unwrap();
         fs::write(path.join(WS_FILE), "\n").unwrap();
         fs::write(path.join(HTTP_FILE), &http).unwrap();
         assert!(matches!(load(path), Err(LoadError::Parse { .. })));
