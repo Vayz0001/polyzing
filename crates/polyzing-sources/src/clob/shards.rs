@@ -298,15 +298,13 @@ pub(crate) enum Command {
         rule_version: RuleVersion,
         token: TokenId,
     },
-    /// Remove rule version `gone`'s detector from the registration's token, then add the
-    /// registration, in one step: the token keeps its book while it stays watched, even when the
-    /// swap is what makes room under the tenant's limits.
-    Replace {
-        gone: (RuleId, RuleVersion),
-        registration: Registration,
-        /// Boxed like [`Command::Register`]'s.
-        limits: Box<Limits>,
-        reply: oneshot::Sender<Result<(), RegisterError>>,
+    /// Remove a rule version's detector from one token but keep reading the token, so what
+    /// takes the detector's place under the tenant's limits finds its book;
+    /// [`Command::UnregisterToken`] lets the token go after.
+    Detach {
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: TokenId,
     },
 }
 
@@ -942,34 +940,14 @@ impl Shard {
                     .unregister_token(rule_id, rule_version, &token);
                 self.drop_if_unwatched(token);
             }
-            Command::Replace {
-                gone: (rule_id, rule_version),
-                registration,
-                limits,
-                reply,
+            Command::Detach {
+                rule_id,
+                rule_version,
+                token,
             } => {
-                let token = registration.token;
                 self.registry
                     .unregister_token(rule_id, rule_version, &token);
-                let registered = self.registry.register(registration, &limits);
-                if registered.is_ok() {
-                    self.watch(token);
-                } else {
-                    self.drop_if_unwatched(token);
-                }
-                // The caller may have given up waiting: nothing to undo then, it unregisters.
-                let _ = reply.send(registered);
             }
-        }
-    }
-
-    /// Starts reading `token` if it is new to the shard.
-    fn watch(&mut self, token: TokenId) {
-        if !self.tokens.contains_key(&token) {
-            self.tokens
-                .insert(token, TokenState::new(self.deps.clock.now()));
-            self.to_unsubscribe.retain(|other| *other != token);
-            self.to_subscribe.push(token);
         }
     }
 

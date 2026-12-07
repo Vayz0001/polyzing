@@ -22,10 +22,10 @@
 //! the interest it registers what is new first, then unregisters the versions that went, the order
 //! `Registry::register` asks for, so an edit that keeps its keys keeps their observations and
 //! its socket. A version that stays lets go of only the tokens it lost, so its other tokens keep
-//! their books and open incidents. A key refused for a limit takes the place of a lost key on
-//! its token in one step, so an edit that swaps one key for another at the limit fits and the
-//! token, wanted throughout, keeps its socket and book; with no lost key on its token it is tried
-//! again once the lost keys are let go. A registration is checked against its
+//! their books and open incidents. A key refused for a limit is tried again once the lost keys
+//! have let go of their detectors, which they do while still holding their tokens, so an edit
+//! that swaps one key for another at the limit fits and a token wanted throughout keeps its
+//! socket and book; only then do the lost keys let go of their tokens. A registration is checked against its
 //! tenant's limits ([`Controller::with_entitlements`]); a refused one is logged, counted
 //! (`clob_book_registrations_refused_total`) and tried again at the next change of the interest,
 //! and the controller goes on. Registrations name no market, so tokens share sockets in the order
@@ -563,7 +563,7 @@ impl Controller {
         } else {
             BTreeMap::new()
         };
-        let mut lost: Vec<BookKey> = self
+        let lost: Vec<BookKey> = self
             .books
             .held
             .iter()
@@ -572,7 +572,7 @@ impl Controller {
             .collect();
         // New keys first, so a version that keeps an old version's keys takes their observations
         // over before the old version lets them go. A key refused for a limit is decided once
-        // a lost key has made room: an edit that swaps one key for another at the limit fits
+        // the lost keys have made room: an edit that swaps one key for another at the limit fits
         // then.
         let mut over_limit = Vec::new();
         for (key, registration) in &wanted {
@@ -585,47 +585,23 @@ impl Controller {
                 }
             }
         }
-        // A lost key on the same token makes room in one step, so the token, wanted throughout,
-        // keeps its socket and book.
-        let mut after_release = Vec::new();
-        for registration in over_limit {
-            match lost
-                .iter()
-                .position(|(_, _, token)| *token == registration.token)
-            {
-                Some(at) => {
-                    let (rule, version, _) = lost.swap_remove(at);
-                    self.books.held.remove(&(rule, version, registration.token));
-                    let outcome = self.try_replace((rule, version), registration).await;
-                    self.settle(&registration, outcome);
-                }
-                None => after_release.push(registration),
-            }
+        // The lost keys let go of their detectors but keep holding their tokens while the
+        // refused keys are tried again, so a token wanted throughout keeps its socket and book.
+        // Only then do they let go of the tokens; a version that stays keeps its other tokens'
+        // books, windows and open incidents, and a shard left with no token closes.
+        for (rule, version, token) in &lost {
+            self.deps.market_state.detach(*rule, *version, token);
         }
-        let staying: BTreeSet<(RuleId, RuleVersion)> = wanted
-            .keys()
-            .map(|(rule, version, _)| (*rule, *version))
-            .collect();
-        let mut gone = BTreeSet::new();
-        for key in &lost {
-            let (rule, version, token) = key;
-            self.books.held.remove(key);
-            // A version that stays lets go of only the tokens it lost: its others keep their
-            // books, windows and open incidents.
-            if staying.contains(&(*rule, *version)) {
-                self.deps
-                    .market_state
-                    .unregister_token(*rule, *version, token);
-            } else {
-                gone.insert((*rule, *version));
-            }
-        }
-        for (rule, version) in gone {
-            self.deps.market_state.unregister(rule, version);
-        }
-        for registration in &after_release {
+        for registration in &over_limit {
             let outcome = self.try_register(*registration).await;
             self.settle(registration, outcome);
+        }
+        for key in &lost {
+            let (rule, version, token) = key;
+            self.deps
+                .market_state
+                .unregister_token(*rule, *version, token);
+            self.books.held.remove(key);
         }
         self.books.unheld = wanted.len().saturating_sub(self.books.held.len());
     }
@@ -636,19 +612,6 @@ impl Controller {
         self.deps
             .market_state
             .register(registration, &limits, None)
-            .await
-    }
-
-    /// Registers `registration` in place of rule version `gone`'s key on the same token.
-    async fn try_replace(
-        &mut self,
-        gone: (RuleId, RuleVersion),
-        registration: Registration,
-    ) -> Result<(), WatchError> {
-        let limits = self.limits(registration.tenant);
-        self.deps
-            .market_state
-            .replace(gone, registration, &limits, None)
             .await
     }
 
@@ -1872,6 +1835,39 @@ mod tests {
                 self.controller.deps.market_state.shard_count()
             }
 
+            /// Waits until the first socket subscribes `token`.
+            async fn subscribed(&self, token: &str) {
+                until("the token's subscription", || {
+                    self.clob.messages().iter().any(|sent| names(sent, token))
+                })
+                .await;
+            }
+
+            /// Adds `probe`, on a token of its own, to `wanted` and waits for its subscription,
+            /// which goes out after anything earlier syncs sent; then checks that the first socket
+            /// is the only one, still open, and unsubscribed nothing.
+            async fn first_socket_kept(&mut self, wanted: &[Registration], probe: Registration) {
+                let mut with_probe = wanted.to_vec();
+                with_probe.push(probe);
+                self.sync(&detectors(&with_probe), true).await;
+                let token = probe.token.to_string();
+                let open = || self.clob.send(|_| true, "PONG");
+                until("the probe's subscription or a closed socket", || {
+                    open() != 1 || self.clob.messages().iter().any(|sent| names(sent, &token))
+                })
+                .await;
+                let messages = self.clob.messages();
+                assert_eq!(open(), 1, "{messages:?}");
+                assert!(messages.iter().all(|sent| sent.socket == 0), "{messages:?}");
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|sent| sent.message["operation"] == "unsubscribe"),
+                    "{messages:?}"
+                );
+                assert_eq!(self.shards(), 1);
+            }
+
             async fn stop(self) {
                 let Self {
                     controller, clob, ..
@@ -1883,8 +1879,19 @@ mod tests {
 
         /// Rule `rule`'s version `version`: the best bid falling 0.05 within `window` on `token`.
         fn falls(rule: u32, version: u32, token: &str, window: DetectorWindow) -> Registration {
+            falls_for(1, rule, version, token, window)
+        }
+
+        /// [`falls`] for tenant `tenant`.
+        fn falls_for(
+            tenant: u32,
+            rule: u32,
+            version: u32,
+            token: &str,
+            window: DetectorWindow,
+        ) -> Registration {
             Registration {
-                tenant: format!("ten_{:032x}", 1).parse().unwrap(),
+                tenant: format!("ten_{tenant:032x}").parse().unwrap(),
                 rule_id: format!("rul_{rule:032x}").parse().unwrap(),
                 rule_version: RuleVersion::new(version).unwrap(),
                 token: token.parse().unwrap(),
@@ -2063,6 +2070,79 @@ mod tests {
                 rig.clob.send(|_| true, "PONG") == 0
             })
             .await;
+            rig.stop().await;
+        }
+
+        fn one_per_token() -> Limits {
+            Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn two_rules_sharing_a_key_at_the_limit_both_swap_it() {
+            let mut rig = Rig::start(one_per_token()).await;
+            let a1 = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            let b1 = falls(2, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[a1, b1]), true).await;
+            assert_eq!(rig.held(), keys(&[a1, b1]));
+            rig.subscribed("1001").await;
+            // One change edits both: the 1m key both share goes, the 5m key both want comes.
+            let a2 = falls(1, 2, "1001", DetectorWindow::FiveMinutes);
+            let b2 = falls(2, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[a2, b2]), true).await;
+            assert_eq!(rig.held(), keys(&[a2, b2]));
+            assert_eq!(rig.controller.books.refused, 0);
+            let probe = falls(3, 1, "1002", DetectorWindow::OneMinute);
+            rig.first_socket_kept(&[a2, b2], probe).await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn one_tenants_leaving_key_makes_no_room_for_anothers() {
+            let mut rig = Rig::start(one_per_token()).await;
+            let first = falls_for(1, 1, 1, "1001", DetectorWindow::OneMinute);
+            let second = falls_for(2, 2, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[first, second]), true).await;
+            assert_eq!(rig.held(), keys(&[first, second]));
+            rig.subscribed("1001").await;
+            // Tenant 1 deletes its rule while tenant 2 edits its own to another key: only tenant
+            // 2's old key makes room for its new one.
+            let edited = falls_for(2, 2, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[edited]), true).await;
+            assert_eq!(rig.held(), keys(&[edited]));
+            assert_eq!(rig.controller.books.refused, 0);
+            let probe = falls_for(2, 3, 1, "1002", DetectorWindow::OneMinute);
+            rig.first_socket_kept(&[edited], probe).await;
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_refused_key_fits_once_every_rule_sharing_the_old_key_lets_go() {
+            let mut rig = Rig::start(one_per_token()).await;
+            // Two list rules share the 1m key on 1001; a third wants 5m there, past the limit.
+            let shared = [
+                falls(1, 1, "1001", DetectorWindow::OneMinute),
+                falls(1, 1, "1002", DetectorWindow::OneMinute),
+                falls(2, 1, "1001", DetectorWindow::OneMinute),
+                falls(2, 1, "1002", DetectorWindow::OneMinute),
+            ];
+            let five = falls(3, 1, "1001", DetectorWindow::FiveMinutes);
+            let mut first = shared.to_vec();
+            first.push(five);
+            rig.sync(&detectors(&first), true).await;
+            assert_eq!(rig.held(), keys(&shared));
+            assert_eq!(rig.controller.books.refused, 1);
+            rig.subscribed("1001").await;
+            // The list loses 1001: both rules let its 1m key go, and the 5m key fits.
+            let kept = [shared[1], shared[3], five];
+            rig.sync(&detectors(&kept), true).await;
+            assert_eq!(rig.held(), keys(&kept));
+            assert_eq!(rig.controller.books.refused, 1);
+            assert_eq!(rig.controller.books.unheld, 0);
+            let probe = falls(4, 1, "1003", DetectorWindow::OneMinute);
+            rig.first_socket_kept(&kept, probe).await;
             rig.stop().await;
         }
 

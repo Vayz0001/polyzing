@@ -224,63 +224,27 @@ impl MarketState {
         }
     }
 
-    /// Registers `registration` in place of rule version `gone`'s detector on the same token, in
-    /// one step on the token's shard: the token stays subscribed with its book, even when the
-    /// swap is what makes room under the tenant's limits. `gone` lets go of the token whatever
-    /// the outcome; a shard left with no token closes.
-    ///
-    /// # Errors
-    ///
-    /// [`WatchError`] when the shard refused `registration` or has stopped; it holds nothing
-    /// then.
-    pub async fn replace(
-        &mut self,
-        gone: (RuleId, RuleVersion),
-        registration: Registration,
-        limits: &Limits,
-        market: Option<ConditionId>,
-    ) -> Result<(), WatchError> {
-        let holder = (registration.rule_id, registration.rule_version);
-        let token = registration.token;
-        let shard = match self.subscriptions.acquire(token, market, holder) {
-            Acquired::New(shard) | Acquired::Shared(shard) => shard,
-            Acquired::Duplicate(_) => {
-                self.unregister_token(gone.0, gone.1, &token);
-                return Err(RegisterError::Duplicate.into());
+    /// Removes a rule version's detector from `token` but keeps its hold, so the token stays
+    /// subscribed with its book: room under the tenant's limits is made before what takes the
+    /// detector's place registers. [`MarketState::unregister_token`] lets go of the token after.
+    pub fn detach(&mut self, rule_id: RuleId, rule_version: RuleVersion, token: &TokenId) {
+        let holds = self
+            .held
+            .get(&(rule_id, rule_version))
+            .is_some_and(|tokens| tokens.contains(token));
+        let Some(shard) = self.subscriptions.shard_of(token).filter(|_| holds) else {
+            return;
+        };
+        if let Some(handle) = self.shards.get(&shard) {
+            let command = Command::Detach {
+                rule_id,
+                rule_version,
+                token: *token,
+            };
+            if handle.send(command).is_err() {
+                tracing::warn!("a stopped market-state shard missed a detach");
             }
-        };
-        self.held.entry(holder).or_default().insert(token);
-        let deps = &self.deps;
-        let handle = self
-            .shards
-            .entry(shard)
-            .or_insert_with(|| ShardHandle::spawn(Arc::clone(deps), Role::Books));
-        let (reply, answer) = oneshot::channel();
-        let command = Command::Replace {
-            gone,
-            registration,
-            limits: Box::new(limits.clone()),
-            reply,
-        };
-        let registered = match handle.send(command) {
-            Ok(()) => match answer.await {
-                Ok(registered) => registered.map_err(WatchError::from),
-                Err(_) => Err(WatchError::Stopped),
-            },
-            Err(_) => Err(WatchError::Stopped),
-        };
-        // The shard dropped `gone`'s detector on the token, so its hold goes either way; while
-        // `holder` holds the token too, that release leaves it subscribed.
-        self.forget(gone, &token);
-        let mut released = self.subscriptions.release(&token, &gone);
-        if registered.is_err() {
-            self.forget(holder, &token);
-            released = self.subscriptions.release(&token, &holder);
         }
-        if let Released::Unsubscribed { shard, empty: true } = released {
-            self.shards.remove(&shard);
-        }
-        registered
     }
 
     /// Drops `token` from what `holder` holds.
