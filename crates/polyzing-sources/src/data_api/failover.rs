@@ -37,12 +37,18 @@
 //! rule runs, the poller then reads at the same cadence, from the same cursor and watermark, but
 //! for S1 only: every taker-feed row, and no followed wallet's maker row, since S2 and S3 still
 //! run on the standby. It starts on the first turn that finds S1 moved off with no fresh provider
-//! carrying it and ends once a fresh provider carries it again; every provider going stale turns
-//! it into a chain-down episode. [`FailoverState`] keeps meaning the chain is down, so these reads
+//! carrying it and ends once a fresh provider carries it again or no taker-trade rule is left.
+//! Every provider going stale hands it to a chain-down episode, and fresh heads without S1 hand a
+//! chain-down episode to S1-only reads: a hand-over keeps the watermark and the rows settled, so
+//! a leg the engine has taken but not committed yet is not sent again. Only the taker feed is
+//! read, since no followed wallet's row is wanted. [`FailoverState`] keeps meaning the chain is down, so these reads
 //! publish no episode there and positions keep their own state; they count in
 //! [`FailoverStats`] like any other. S1's gap backfill brings the chain's legs of the same keys,
 //! which the engine dedups on the leg key. A provider that refuses S1 is not in [`ChainHealth`],
 //! so it is not read for here.
+//!
+//! A stopped poller ends its episode as recovery does: the legs past the reconciler's reach are
+//! counted, with the warning, and nothing more is read.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -53,7 +59,7 @@ use polyzing_core::event::fact::{ChainId, FactKey};
 use polyzing_core::event::kinds::Role;
 use polyzing_core::ids::Wallet;
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
-use polyzing_core::seams::{ChainBlock, EngineStopped, FactSink, FactsItem, StopSignal};
+use polyzing_core::seams::{ChainBlock, EngineStopped, FactSink, FactsItem, StopSignal, TradeFeed};
 use polyzing_store::chain::ChainStore;
 use polyzing_store::seen::SeenFacts;
 use tokio::sync::watch;
@@ -64,8 +70,8 @@ use crate::chain::finality::leg_identity;
 use crate::chain::{ChainHealth, ProviderState};
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
-    Cadence, LegBuilder, LegError, MAX_WALK_BACK, Read, RowGroup, RowKey, TradePages, Watermarks,
-    group, read,
+    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey,
+    TradePages, Walk, WalkOutcome, Watermarks, group, read, walk,
 };
 
 /// How long every provider must go without a head before an episode starts (A §3.8, §3.9).
@@ -211,8 +217,9 @@ fn trades_carried(health: &ChainHealth) -> bool {
 }
 
 /// Whether heads arrive while the CU governor keeps S1 off the standby and no fresh provider
-/// carries it: S1 is read from the Data API (A §3.3).
-fn trades_moved_off(health: &ChainHealth) -> bool {
+/// carries it: while a taker-trade rule runs, the poller reads S1 from the Data API (A §3.3), and
+/// health says so.
+pub(crate) fn trades_moved_off(health: &ChainHealth) -> bool {
     fresh(health)
         && health
             .providers
@@ -239,6 +246,17 @@ impl Scope {
             Self::Trades => trades_carried(health),
         }
     }
+}
+
+/// Why an episode ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// The chain carries what the episode read for again.
+    Recovered,
+    /// No taker-trade rule is left for an S1-only episode.
+    NoTakerRule,
+    /// The poller stops.
+    Stopped,
 }
 
 /// The running episode, as the poller tracks it.
@@ -301,20 +319,24 @@ where
         loop {
             let stopped = stop.stopped();
             let tick = tokio::select! {
-                () = stopped => return,
+                () = stopped => break,
                 tick = interval.tick() => tick,
             };
             let stopped = stop.stopped();
             let turn = tokio::select! {
-                () = stopped => return,
+                () = stopped => break,
                 turn = self.turn() => turn,
             };
             self.counts.checked_at = Some(tick);
             self.stats.send_replace(self.counts);
             if turn.is_err() {
-                return;
+                break;
             }
         }
+        // Stopped with an episode running: its exposure is reported all the same.
+        let now = self.deps.clock.now();
+        self.end(Ending::Stopped, now);
+        self.stats.send_replace(self.counts);
     }
 
     fn count(&mut self, what: Count) {
@@ -340,31 +362,36 @@ where
             .borrow()
             .parts
             .contains(&SourcePart::TakerTrades);
-        let (down, over, moved_off, published) = {
+        let current = self.running.as_ref().map(|running| running.scope);
+        let (wanted, published) = {
             let health = self.deps.health.borrow();
-            let down = chain_down(&health, self.started, now);
-            let over = self
-                .running
-                .as_ref()
-                .is_some_and(|running| match running.scope {
-                    Scope::ChainDown => Scope::ChainDown.over(&health),
-                    // Every provider stale turns it into a chain-down episode.
-                    Scope::Trades => Scope::Trades.over(&health) || !takers || down,
-                });
-            (down, over, trades_moved_off(&health), health.cursor)
-        };
-        if over {
-            self.end(now);
-        }
-        if self.running.is_none() {
-            let scope = if down {
-                Scope::ChainDown
-            } else if moved_off && takers {
-                Scope::Trades
-            } else {
-                return Ok(());
+            let wanted = match current {
+                _ if chain_down(&health, self.started, now) => Some(Scope::ChainDown),
+                // It ends on fresh heads only, not once the 10 s without one no longer hold.
+                Some(Scope::ChainDown) if !fresh(&health) => Some(Scope::ChainDown),
+                Some(Scope::Trades) if takers && !Scope::Trades.over(&health) => {
+                    Some(Scope::Trades)
+                }
+                _ if takers && trades_moved_off(&health) => Some(Scope::Trades),
+                _ => None,
             };
-            self.begin(scope, published, now).await;
+            (wanted, health.cursor)
+        };
+        match (current, wanted) {
+            (_, None) => {
+                let ending = if current == Some(Scope::Trades) && !takers {
+                    Ending::NoTakerRule
+                } else {
+                    Ending::Recovered
+                };
+                self.end(ending, now);
+                return Ok(());
+            }
+            (None, Some(scope)) => self.begin(scope, published, now).await,
+            (Some(running), Some(scope)) if running != scope => {
+                self.hand_over(scope, published, now).await;
+            }
+            (Some(_), Some(_)) => {}
         }
         let Some(mut running) = self.running.take() else {
             return Ok(());
@@ -406,22 +433,60 @@ where
         });
     }
 
+    /// Hands the running episode to `scope`. Its watermark, the rows it settled and the legs it
+    /// sent go on, so no row is sent twice across the change, and the legs count toward
+    /// [`FailoverStats::unreconciled_legs`] when it finally ends. A newer cursor moves the
+    /// reconciler's share up to it, as a new episode would start from it.
+    async fn hand_over(&mut self, scope: Scope, published: Option<ChainBlock>, now: UtcMillis) {
+        let cursor = self.cursor(published).await;
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        match scope {
+            Scope::ChainDown => info!(
+                "every chain provider is stale: failover goes on for S1 and the followed wallets"
+            ),
+            Scope::Trades => info!(
+                "chain heads are fresh again, but no fresh provider carries S1: failover goes on \
+                 for S1 only"
+            ),
+        }
+        running.scope = scope;
+        running.episode.started_at = now;
+        // With no cursor yet, the read that finds one sets the watermark (see `poll`).
+        if let (Some(old), Some(cursor)) = (running.episode.cursor, cursor)
+            && cursor.number > old.number
+        {
+            running.episode.cursor = Some(cursor);
+            running.watermark = running.watermark.max(Some(cursor.time));
+        }
+        let episode = (scope == Scope::ChainDown).then_some(running.episode);
+        self.state.send_replace(FailoverState { episode });
+        self.count(Count::Episode);
+    }
+
     /// Counts a failed read, and one more in a row.
     fn fail(&mut self) {
         self.count(Count::FailedRead);
         self.failures = self.failures.saturating_add(1);
     }
 
-    fn end(&mut self, now: UtcMillis) {
+    fn end(&mut self, ending: Ending, now: UtcMillis) {
         let Some(running) = self.running.take() else {
             return;
         };
-        match running.scope {
-            Scope::ChainDown => {
+        match (ending, running.scope) {
+            (Ending::Recovered, Scope::ChainDown) => {
                 info!("chain heads are fresh again: failover ends");
-                self.state.send_replace(FailoverState::default());
             }
-            Scope::Trades => info!("S1 runs on a fresh chain provider again: failover ends"),
+            (Ending::Recovered, Scope::Trades) => {
+                info!("S1 runs on a fresh chain provider again: failover ends");
+            }
+            (Ending::NoTakerRule, _) => info!("no rule needs S1 any more: failover ends"),
+            (Ending::Stopped, _) => info!("the failover poller stops: its episode ends"),
+        }
+        if running.scope == Scope::ChainDown {
+            self.state.send_replace(FailoverState::default());
         }
         let mut running = running;
         running.fold_unreachable(now);
@@ -431,8 +496,8 @@ where
             metrics::counter!("failover_unreconciled_legs_total").increment(legs);
             warn!(
                 legs,
-                "failover legs have rows at or before recovery minus 2 h: the reconciler cannot \
-                 check their role, so a wrong-role provisional alert may stay"
+                "failover legs have rows at or before the episode's end minus 2 h: the reconciler \
+                 cannot check their role, so a wrong-role provisional alert may stay"
             );
         }
     }
@@ -483,17 +548,35 @@ where
         if !takers && followed.is_empty() {
             return Ok(());
         }
-        let watermarks = Watermarks {
-            full: running.watermark,
-            taker: running.watermark,
+        let both = match running.scope {
+            Scope::ChainDown => {
+                let watermarks = Watermarks {
+                    full: running.watermark,
+                    taker: running.watermark,
+                };
+                read(
+                    &*self.deps.feeds,
+                    &*self.deps.clock,
+                    self.deps.limit,
+                    watermarks,
+                )
+                .await
+            }
+            Scope::Trades => {
+                let taker = walk(
+                    &*self.deps.feeds,
+                    &*self.deps.clock,
+                    TradeFeed::Taker,
+                    self.deps.limit,
+                    running.watermark,
+                )
+                .await;
+                Read {
+                    full: unread_full(&taker),
+                    taker,
+                }
+            }
         };
-        let both = read(
-            &*self.deps.feeds,
-            &*self.deps.clock,
-            self.deps.limit,
-            watermarks,
-        )
-        .await;
         self.count(Count::Read);
         let whole = both.full.covered().is_some() && both.taker.covered().is_some();
         if !whole {
@@ -632,6 +715,35 @@ where
             }
         }
         Ok(())
+    }
+}
+
+/// The full feed of an S1-only read, which is not asked for: no page and no row, over an empty
+/// window at the taker walk's time, so it neither cuts the read short nor moves the watermark.
+/// [`group`] keeps full-feed rows of followed wallets only, and an S1-only read follows none.
+fn unread_full(taker: &Walk) -> Walk {
+    let at = match &taker.outcome {
+        WalkOutcome::Covered(covered) => covered.through,
+        WalkOutcome::Failed(_) => taker
+            .rows
+            .iter()
+            .map(|row| row.at)
+            .max()
+            .unwrap_or(UtcMillis::from_millis(0)),
+    };
+    Walk {
+        feed: TradeFeed::Full,
+        rows: Vec::new(),
+        pages: 0,
+        rejected: 0,
+        truncated_at: None,
+        blind: Vec::new(),
+        merged: 0,
+        outcome: WalkOutcome::Covered(Covered {
+            after: at,
+            through: at,
+            reached: Reached::Watermark,
+        }),
     }
 }
 

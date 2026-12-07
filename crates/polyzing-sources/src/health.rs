@@ -79,6 +79,7 @@ use crate::chain::finality::FinalityState;
 use crate::chain::pipeline::ChainStats;
 use crate::chain::provider::ProviderRole;
 use crate::chain::{ChainHealth, ProviderState};
+use crate::data_api::failover;
 use crate::data_api::reconcile::ReconcileStats;
 use crate::gamma::catalogue::Catalogue;
 use crate::positions::tracker::{CHAIN_DOWN_AFTER, WalletBoard, chain_down};
@@ -313,8 +314,8 @@ pub struct ChainWatch {
 
 impl ChainWatch {
     /// The chain parts' readings at `now`, from the chain task's health and counters: heads, the
-    /// four log subscriptions, positions, and the failover standing by. `trades_wanted` says
-    /// whether the chain trades part is needed and not switched off.
+    /// four log subscriptions, positions, and the failover, standing by or reading. `trades_wanted`
+    /// says whether the chain trades part is needed and not switched off.
     pub fn read(
         &mut self,
         health: &ChainHealth,
@@ -326,17 +327,25 @@ impl ChainWatch {
         let since = self.listening_since.unwrap_or(now);
         self.listening_since =
             (trades_wanted && feed.condition == Condition::Healthy).then_some(since);
-        chain_readings(health, stats, feed, self.listening_since, now)
+        chain_readings(
+            health,
+            stats,
+            feed,
+            self.listening_since,
+            trades_wanted,
+            now,
+        )
     }
 }
 
 /// The chain parts' readings at `now` from `feed`; S1 has been listened to while heads arrive
-/// since `listening_since`.
+/// since `listening_since`, and is wanted when `trades_wanted`.
 fn chain_readings(
     health: &ChainHealth,
     stats: &ChainStats,
     feed: Reading,
     listening_since: Option<UtcMillis>,
+    trades_wanted: bool,
     now: UtcMillis,
 ) -> BTreeMap<SourcePart, Reading> {
     let flowing = feed.condition == Condition::Healthy;
@@ -476,6 +485,13 @@ fn chain_readings(
         Reading::because(
             Condition::Degraded,
             "every chain provider is stale: the Data API failover carries trades, provisionally",
+        )
+    } else if trades_wanted && failover::trades_moved_off(health) {
+        // The poller's own test, so this line says what it does.
+        Reading::because(
+            Condition::Degraded,
+            "no fresh chain provider carries S1: the Data API failover reads trades every 3 s, \
+             provisionally",
         )
     } else {
         Reading::because(

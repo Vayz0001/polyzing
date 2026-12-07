@@ -2220,3 +2220,59 @@ async fn the_wallet_view_follows_each_seeding_stage() {
     let status = tracked.view.wallet_status(tenant, SOMEONE).await.unwrap();
     assert!(status.positions.is_empty());
 }
+
+#[test]
+fn the_failover_line_says_it_reads_s1_while_no_fresh_provider_carries_it() {
+    let mut probe = Probe::new(&[Needed::TakerTrades]);
+    let mut chain = Chain::new().unwrap();
+    let mut number = 100;
+    assert!(steady(&mut probe, &mut chain, &mut number, (0, 4), 900).is_empty());
+    let standing_by = probe.part(SourcePart::Failover).unwrap();
+    assert_eq!(standing_by.state, PartState::Healthy);
+    // A takeover, and the CU governor moves S1 off the standby: the poller reads S1.
+    chain.health.providers[0].state = ProviderState::Stale;
+    chain.health.providers[0].carrying = false;
+    chain.health.providers[1].carrying = true;
+    chain.health.providers[1].cu_days_left = Some(9);
+    chain.health.providers[1].trades_moved_off = true;
+    let events = steady(&mut probe, &mut chain, &mut number, (4, 20), 900);
+    assert!(
+        events
+            .iter()
+            .any(|event| summary(event).3.contains(&"failover".to_owned())),
+        "{events:?}"
+    );
+    let reading = probe.part(SourcePart::Failover).unwrap();
+    assert_eq!(reading.state, PartState::Degraded);
+    let note = reading.last_error.unwrap();
+    assert!(
+        note.contains("reads trades every 3 s") && !note.contains("standing by"),
+        "{note}"
+    );
+    // The hot provider carries S1 again: the poller stops, and so does the line.
+    chain.health.providers[0].state = ProviderState::Fresh;
+    chain.health.providers[0].carrying = true;
+    chain.health.providers[1].carrying = false;
+    chain.health.providers[1].trades_moved_off = false;
+    steady(&mut probe, &mut chain, &mut number, (20, 40), 900);
+    assert_eq!(
+        probe.part(SourcePart::Failover).unwrap().state,
+        PartState::Healthy
+    );
+}
+
+#[test]
+fn the_failover_line_stands_by_for_s1_moved_off_with_no_taker_rule() {
+    let mut probe = Probe::new(&[Needed::WalletActivity]);
+    let mut chain = Chain::new().unwrap();
+    let mut number = 100;
+    chain.health.providers[0].state = ProviderState::Stale;
+    chain.health.providers[0].carrying = false;
+    chain.health.providers[1].carrying = true;
+    chain.health.providers[1].trades_moved_off = true;
+    steady(&mut probe, &mut chain, &mut number, (0, 20), 900);
+    assert_eq!(
+        probe.part(SourcePart::Failover).unwrap().state,
+        PartState::Healthy
+    );
+}
