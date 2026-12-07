@@ -46,7 +46,8 @@
 //! pair's log at that block through [`LedgerLogs::Late`] clears it, and a finality step at or
 //! past the block that finds it still there makes the position `Unknown(finality_stalled)` and
 //! re-baselines it. While more than [`PENDING_CAP_BLOCKS`] blocks hold such pairs, those of the
-//! lowest are given up the same way at once, so a cursor that stays put keeps no more. A lapse the
+//! lowest are given up the same way at once, so a cursor that stays put keeps no more; only a
+//! re-baseline read at or after a given-up block makes its position known again. A lapse the
 //! pipeline proved reorged away is not told apart: it goes `Unknown` too, on the safe side. A held fill's pair is
 //! cleared by its fill once the transfer at that block is known. A token the tracker has not seen
 //! has its balance read on both ledgers at the head first, holding finality at the block, to learn
@@ -580,6 +581,24 @@ impl Pair {
         }
     }
 
+    /// Makes its re-baseline read at or after `block`, a log's that never arrives: a read before
+    /// it, out or waiting to resolve, would make it known without that log's change.
+    fn read_past(&mut self, block: BlockNumber, now: UtcMillis) {
+        match &mut self.base {
+            Base::Latest { since, .. } => *since = (*since).max(block),
+            Base::Resolving { at, .. } if *at < block => {
+                self.base = Base::Latest {
+                    request: None,
+                    tries: 0,
+                    due: now,
+                    since: block,
+                    mode: Mode::Rebaseline,
+                };
+            }
+            Base::Ready | Base::Point { .. } | Base::Resolving { .. } => {}
+        }
+    }
+
     /// Sets the finalized fields to `balance` through `through`, read at `read`, and makes it
     /// known.
     fn settle(&mut self, balance: i64, through: BlockNumber, read: BlockNumber) {
@@ -1083,7 +1102,15 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     /// A held log's pair the sweep brought again: nothing of it is missing.
     fn found(&mut self, pair: HeldPair) {
         self.lapsed.remove(&pair);
-        self.probes.remove(&(pair.wallet, pair.token));
+        let key = (pair.wallet, pair.token);
+        // A probe that carries a given-up lapse keeps it: this log settles only its own block.
+        if self
+            .probes
+            .get(&key)
+            .is_some_and(|probe| probe.given_up.is_none())
+        {
+            self.probes.remove(&key);
+        }
     }
 
     /// Reads which ledger holds a lapsed token the tracker has not seen.
@@ -1171,10 +1198,25 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         if let Some(block) = probe.given_up {
             let holds = probe.holds;
             self.probes.remove(&(wallet, token));
-            if let Some(protocol) = holds {
-                let new = Some((protocol, before(block)));
-                self.unknown(wallet, token, UnknownReason::FinalityStalled, new);
-            }
+            // A late log may have brought the token meanwhile: it is `Unknown` whatever was found.
+            let new = holds.map(|protocol| (protocol, before(block)));
+            self.stall_lapse(wallet, token, block, new);
+        }
+    }
+
+    /// Makes a position whose log at `block` was given up `Unknown(finality_stalled)`, read
+    /// again at or after that block.
+    fn stall_lapse(
+        &mut self,
+        wallet: Wallet,
+        token: TokenId,
+        block: BlockNumber,
+        new: Option<(ProtocolVersion, BlockNumber)>,
+    ) {
+        self.unknown(wallet, token, UnknownReason::FinalityStalled, new);
+        let now = self.now;
+        if let Some(pair) = self.pair_mut(wallet, token) {
+            pair.read_past(block, now);
         }
     }
 
@@ -1193,7 +1235,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             .remove(&key)
             .and_then(|probe| probe.holds)
             .map(|protocol| (protocol, before(pair.block)));
-        self.unknown(pair.wallet, pair.token, UnknownReason::FinalityStalled, new);
+        self.stall_lapse(pair.wallet, pair.token, pair.block, new);
     }
 
     /// Gives up the lapsed pairs of the lowest blocks while more than [`PENDING_CAP_BLOCKS`]
@@ -1930,7 +1972,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             let (id, read) = match joined {
                 Ok((id, read)) => (id, Some(read)),
                 Err(error) => {
-                    warn!(%error, "a position read ended without a result");
+                    // A dropped wallet's read is cancelled on purpose.
+                    if !error.is_cancelled() {
+                        warn!(%error, "a position read ended without a result");
+                    }
                     (error.id(), None)
                 }
             };
@@ -2582,6 +2627,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         let mut redraft = BTreeSet::new();
         match logs {
             LedgerLogs::Released(released) => {
+                let mut lapses = false;
                 for release in released {
                     match release {
                         Release::Log(log) => {
@@ -2597,14 +2643,16 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
                                 .get(&pair.wallet)
                                 .is_some_and(|book| book.from <= pair.block)
                             {
-                                self.lapsed.insert(*pair);
+                                lapses |= self.lapsed.insert(*pair);
                                 self.probe(*pair);
                             }
                         }
                         Release::GaveUp(_) => {}
                     }
                 }
-                self.give_up_lapsed();
+                if lapses {
+                    self.give_up_lapsed();
+                }
             }
             LedgerLogs::Late { provider, logs } => {
                 let mut fills = Vec::new();

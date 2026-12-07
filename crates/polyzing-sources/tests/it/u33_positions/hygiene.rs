@@ -96,21 +96,21 @@ async fn seeded_behind_a_gate() -> (Harness, Wallet, Arc<Gate>) {
     (harness, followed, gate)
 }
 
-/// How long a read the tracker should have stopped gets to ask again.
-const NO_MORE_WITHIN: Duration = Duration::from_millis(500);
-
-/// Whether the gated wallet is asked for anything past `asked` requests within
-/// [`NO_MORE_WITHIN`].
-async fn asked_again(gate: &Gate, asked: usize) -> bool {
-    let mut seen = gate.asked.subscribe();
-    tokio::time::timeout(NO_MORE_WITHIN, seen.wait_for(|now| *now > asked))
-        .await
-        .is_ok()
+/// Ticks until no read task of the tracker's holds its Data API budget beyond `idle` holders:
+/// every read task it started has ended and its future is dropped, whether it ran to its end or
+/// was stopped. Only a hung task makes the harness's watchdog fail it.
+async fn reads_ended(harness: &mut Harness, idle: usize) {
+    harness
+        .until("the tracker's read tasks end", |harness| {
+            Arc::strong_count(&harness.budget) == idle
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_audit_in_flight_when_its_wallet_is_dropped_asks_nothing_more() {
     let (mut harness, followed, gate) = seeded_behind_a_gate().await;
+    let idle = Arc::strong_count(&harness.budget);
     // OPEN now leaves token 1 out: an audit that goes on looks it up by its market.
     harness.open.lock().unwrap().clear();
     let before = gate.asked();
@@ -121,20 +121,21 @@ async fn an_audit_in_flight_when_its_wallet_is_dropped_asks_nothing_more() {
     harness
         .until("the audit asks for OPEN", |_| gate.asked() > before)
         .await;
+    assert!(
+        Arc::strong_count(&harness.budget) > idle,
+        "the audit holds the budget"
+    );
     harness.tracker.dropped(followed);
     let asked = gate.asked();
     gate.open();
-    assert!(
-        !asked_again(&gate, asked).await,
-        "the dropped wallet's audit read on"
-    );
-    harness.tick();
-    assert_eq!(gate.asked(), asked);
+    reads_ended(&mut harness, idle).await;
+    assert_eq!(gate.asked(), asked, "the dropped wallet's audit read on");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seed_walk_in_flight_when_its_wallet_is_dropped_asks_nothing_more() {
     let mut harness = Harness::new().await;
+    let idle = Arc::strong_count(&harness.budget);
     let followed = wallet(0x11);
     let gate = Gate::new(followed);
     let served = Arc::clone(&harness.open);
@@ -157,11 +158,17 @@ async fn a_seed_walk_in_flight_when_its_wallet_is_dropped_asks_nothing_more() {
     harness
         .until("the seed asks for OPEN", |_| gate.asked() > 0)
         .await;
+    assert!(
+        Arc::strong_count(&harness.budget) > idle,
+        "the walk holds the budget"
+    );
     harness.tracker.dropped(followed);
     let asked = gate.asked();
     gate.open();
-    assert!(
-        !asked_again(&gate, asked).await,
+    reads_ended(&mut harness, idle).await;
+    assert_eq!(
+        gate.asked(),
+        asked,
         "the dropped wallet's OPEN walk read on"
     );
 }
@@ -321,4 +328,87 @@ async fn a_token_never_seen_given_up_while_its_ledger_is_read_is_finality_stalle
         harness.stored(followed, token(2)).map(|(_, state)| state),
         Some(unknown(UnknownReason::FinalityStalled))
     );
+}
+
+/// Whether `stored` is `Unknown(finality_stalled)`, or known at `size` from a read that covers
+/// the given-up lapse.
+fn stalled_or(stored: Option<(i64, PositionState)>, size: i64) -> bool {
+    matches!(
+        stored,
+        Some((_, PositionState::Unknown(UnknownReason::FinalityStalled)))
+    ) || stored == Some((size, KNOWN))
+}
+
+/// A token never seen, 3 shares of which `followed` receives at `SEED + 10`, then moves by
+/// `at_lapse` at `SEED + 20` in a log that lapses and is given up while its ledger is read; the
+/// sweep then hands the earlier log late. The position after a step through `SEED + 20`.
+async fn late_below_a_given_up_lapse(at_lapse: Move) -> (Harness, Wallet) {
+    let (mut harness, followed) = resumed().await;
+    // Token 2 is on the CTF ledger: the V2 one reads none of it.
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    let earlier = harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.mine(SEED + 20, 2, &[at_lapse]);
+    harness.answering = false;
+    let lapsed: Vec<Release> = std::iter::once(lapse(followed, 2, SEED + 20))
+        .chain((1..=PENDING_CAP_BLOCKS).map(|n| lapse(followed, 1, SEED + 20 + n)))
+        .collect();
+    harness.apply_released(&lapsed);
+    harness.late(&earlier);
+    harness.answer();
+    harness.finalize(SEED + 20);
+    (harness, followed)
+}
+
+#[tokio::test]
+async fn a_late_log_below_a_given_up_lapse_of_a_token_never_seen_keeps_the_lapse_owed() {
+    let followed = wallet(0x11);
+    let (harness, followed) =
+        late_below_a_given_up_lapse(Move::trade(wallet(0x99), followed, token(2), shares(2))).await;
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(5)), "{stored:?}");
+}
+
+#[tokio::test]
+async fn a_given_up_lapse_whose_token_no_ledger_holds_any_more_still_stalls_the_position() {
+    let followed = wallet(0x11);
+    let (harness, followed) =
+        late_below_a_given_up_lapse(Move::trade(followed, wallet(0x99), token(2), shares(3))).await;
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, 0), "{stored:?}");
+}
+
+#[tokio::test]
+async fn a_re_baseline_read_below_a_given_up_lapse_does_not_make_it_known_past_the_lapse() {
+    let (mut harness, followed) = resumed().await;
+    harness.chain.head = SEED + 20;
+    // A re-baseline read at SEED + 20, which waits for every log through it.
+    harness.tracker.stalled(followed);
+    harness.tick();
+    // The lapsed log: a sale of 1 at SEED + 30, given up at once.
+    harness.mine(
+        SEED + 30,
+        1,
+        &[Move::trade(followed, wallet(0x99), token(1), shares(1))],
+    );
+    harness.answering = false;
+    let lapsed: Vec<Release> = (0..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 1, SEED + 30 + n))
+        .collect();
+    harness.apply_released(&lapsed);
+    harness.finalize(SEED + 20);
+    harness.finalize(SEED + 30);
+    let stored = harness.stored(followed, token(1));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    // A read at or past the lapse makes it known again.
+    harness.answering = true;
+    harness.answer();
+    harness.finalize(SEED + 30);
+    assert_eq!(harness.stored(followed, token(1)), Some((shares(3), KNOWN)));
 }

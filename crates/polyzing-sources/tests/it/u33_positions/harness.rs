@@ -329,6 +329,9 @@ pub(crate) struct Harness {
     next_index: u32,
     /// The Data API client's clock.
     clock: ManualClock,
+    /// The tracker's Data API budget: each read task of the tracker's holds it through its
+    /// client, so its count falls back once the task has ended and its future is dropped.
+    pub(crate) budget: Arc<Budget>,
 }
 
 fn health(state: ProviderState, cursor: u64, now: UtcMillis) -> ChainHealth {
@@ -359,7 +362,7 @@ impl Harness {
         let rows = Arc::new(Rows::default());
         let (health, _) = watch::channel(health(ProviderState::Fresh, SEED, START));
         let clock = ManualClock::new(START);
-        let tracker = tracker(&rows, &api, &health, &clock);
+        let (tracker, budget) = tracker(&rows, &api, &health, &clock);
         Self {
             tracker,
             rows,
@@ -377,12 +380,13 @@ impl Harness {
             through: SEED,
             next_index: 0,
             clock,
+            budget,
         }
     }
 
     /// A new tracker over the same store, as after a restart.
     pub(crate) fn restart(&mut self) {
-        self.tracker = tracker(&self.rows, &self.api, &self.health, &self.clock);
+        (self.tracker, self.budget) = tracker(&self.rows, &self.api, &self.health, &self.clock);
         self.requests.clear();
     }
 
@@ -694,16 +698,21 @@ fn tracker(
     api: &FakeDataApi,
     health: &watch::Sender<ChainHealth>,
     clock: &ManualClock,
-) -> PositionTracker<Rows> {
+) -> (PositionTracker<Rows>, Arc<Budget>) {
     let clock: Arc<dyn Clock> = Arc::new(clock.clone());
     let families = [DATA_API, DATA_API_TRADES, DATA_API_POSITIONS, GAMMA_MARKETS];
     let budget = Arc::new(Budget::new(Arc::clone(&clock), families).unwrap());
     let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&clock)).unwrap();
-    let client =
-        DataApiClient::new(http, Url::parse(&api.origin()).unwrap(), budget, clock).unwrap();
+    let client = DataApiClient::new(
+        http,
+        Url::parse(&api.origin()).unwrap(),
+        Arc::clone(&budget),
+        clock,
+    )
+    .unwrap();
     let tracker = PositionTracker::new(ContractRegistry::polygon(), Arc::clone(rows), client);
     assert!(tracker.health_link().attach(health.subscribe()));
-    tracker
+    (tracker, budget)
 }
 
 /// A known row of `size` micro-shares applied through `through`.
