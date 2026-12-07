@@ -46,8 +46,10 @@
 //! pair's log at that block through [`LedgerLogs::Late`] clears it, and a finality step at or
 //! past the block that finds it still there makes the position `Unknown(finality_stalled)` and
 //! re-baselines it. While more than [`PENDING_CAP_BLOCKS`] blocks hold such pairs, those of the
-//! lowest are given up the same way at once, so a cursor that stays put keeps no more; only a
-//! re-baseline read at or after a given-up block makes its position known again. A lapse the
+//! lowest are given up the same way at once, so a cursor that stays put keeps no more. A position
+//! whose lapse finality passed or gave up is owed a balance read at or after that block (the
+//! highest such): no read below it settles the position, through any later probe answer, late
+//! log, row load, retry or audit, until one at or past it does or the wallet is dropped. A lapse the
 //! pipeline proved reorged away is not told apart: it goes `Unknown` too, on the safe side. A held fill's pair is
 //! cleared by its fill once the transfer at that block is known. A token the tracker has not seen
 //! has its balance read on both ledgers at the head first, holding finality at the block, to learn
@@ -227,6 +229,10 @@ pub struct PositionTracker<S> {
     /// Settlement receipts by transaction: one read serves every followed wallet in it.
     receipts: BTreeMap<TxHash, Receipt>,
     lapsed: BTreeSet<HeldPair>,
+    /// Positions owed a balance read at or past a block, the highest of their given-up lapses:
+    /// whatever becomes of the pair meanwhile, no read below it makes them known, and only one
+    /// at or past it, or the wallet's drop, clears it.
+    owed: BTreeMap<(Wallet, TokenId), BlockNumber>,
     /// Lapsed tokens not seen before, whose ledger is being read.
     probes: BTreeMap<(Wallet, TokenId), Probe>,
     /// The highest block through which every log has reached the tracker.
@@ -952,6 +958,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             judged: HashMap::new(),
             evidence: BTreeMap::new(),
             lapsed: BTreeSet::new(),
+            owed: BTreeMap::new(),
             probes: BTreeMap::new(),
             receipts: BTreeMap::new(),
             complete: None,
@@ -1102,15 +1109,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     /// A held log's pair the sweep brought again: nothing of it is missing.
     fn found(&mut self, pair: HeldPair) {
         self.lapsed.remove(&pair);
-        let key = (pair.wallet, pair.token);
-        // A probe that carries a given-up lapse keeps it: this log settles only its own block.
-        if self
-            .probes
-            .get(&key)
-            .is_some_and(|probe| probe.given_up.is_none())
-        {
-            self.probes.remove(&key);
-        }
+        self.probes.remove(&(pair.wallet, pair.token));
     }
 
     /// Reads which ledger holds a lapsed token the tracker has not seen.
@@ -1213,16 +1212,37 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         block: BlockNumber,
         new: Option<(ProtocolVersion, BlockNumber)>,
     ) {
+        self.owe(wallet, token, block);
         self.unknown(wallet, token, UnknownReason::FinalityStalled, new);
+        self.hold_owed(wallet, token);
+    }
+
+    /// Owes the position a read at or past `block`.
+    fn owe(&mut self, wallet: Wallet, token: TokenId, block: BlockNumber) {
+        let floor = self.owed.entry((wallet, token)).or_insert(block);
+        *floor = (*floor).max(block);
+    }
+
+    /// Makes a position owed a read `Unknown(finality_stalled)`, its re-baseline reading at or
+    /// past the block owed.
+    fn hold_owed(&mut self, wallet: Wallet, token: TokenId) {
+        let Some(&floor) = self.owed.get(&(wallet, token)) else {
+            return;
+        };
         let now = self.now;
-        if let Some(pair) = self.pair_mut(wallet, token) {
-            pair.read_past(block, now);
-        }
+        let Some(pair) = self.pair_mut(wallet, token) else {
+            return;
+        };
+        pair.unknown(UnknownReason::FinalityStalled, now);
+        pair.read_past(floor, now);
+        self.unasked.insert((wallet, token));
+        self.active.insert((wallet, token));
     }
 
     /// The lapsed `pair` is given up: its position is `Unknown(finality_stalled)`, a token the
     /// tracker has not seen on the ledger its probe found, once the probe's reads settle.
     fn lapse_unknown(&mut self, pair: HeldPair) {
+        self.owe(pair.wallet, pair.token, pair.block);
         let key = (pair.wallet, pair.token);
         if let Some(probe) = self.probes.get_mut(&key)
             && probe.out > 0
@@ -1707,6 +1727,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         read: Option<(BlockNumber, i64)>,
     ) {
         let (now, complete) = (self.now, self.complete);
+        let floor = self.owed.get(&(wallet, token)).copied();
         let Some(pair) = self
             .wallets
             .get_mut(&wallet)
@@ -1716,14 +1737,17 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         };
         match pair.base {
             Base::Point { at, request } if request == Some(id) => match read {
-                Some((read_at, balance)) if read_at == at => {
+                Some((read_at, balance))
+                    if read_at == at && floor.is_none_or(|floor| at >= floor) =>
+                {
                     pair.settle(balance, at, at);
+                    self.owed.remove(&(wallet, token));
                     self.active.insert((wallet, token));
                     self.draft(wallet, token);
                 }
                 _ => {
                     // Past the provider's state window, or failing: read at its head instead,
-                    // without holding finality.
+                    // without holding finality. Below a read owed, re-baseline past it.
                     pair.base = Base::Latest {
                         request: None,
                         tries: 0,
@@ -1731,6 +1755,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                         since: at,
                         mode: Mode::FirstSeen,
                     };
+                    if let Some(floor) = floor.filter(|floor| at < *floor) {
+                        pair.unknown(UnknownReason::FinalityStalled, now);
+                        pair.read_past(floor, now);
+                    }
                     self.unasked.insert((wallet, token));
                 }
             },
@@ -1741,7 +1769,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 mode,
                 ..
             } if request == Some(id) => match read {
-                Some((at, balance)) if at >= since => {
+                Some((at, balance)) if at >= since && floor.is_none_or(|floor| at >= floor) => {
                     pair.base = Base::Resolving { at, balance, mode };
                     if complete.is_some_and(|complete| complete >= at) {
                         self.resolve(wallet, token);
@@ -1784,6 +1812,13 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let Base::Resolving { at, balance, mode } = pair.base else {
             return;
         };
+        if let Some(&floor) = self.owed.get(&(wallet, token))
+            && at < floor
+        {
+            pair.read_past(floor, now);
+            self.unasked.insert((wallet, token));
+            return;
+        }
         match mode {
             Mode::FirstSeen => {
                 let logged = pair
@@ -1809,6 +1844,9 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 pair.changes.retain(|change| change.block > at);
                 pair.settle(balance, at, at);
             }
+        }
+        if pair.known() {
+            self.owed.remove(&(wallet, token));
         }
         self.active.insert((wallet, token));
         self.draft(wallet, token);
@@ -2175,6 +2213,16 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 };
             }
         }
+        // A row or seed put in place of a pair owed a read is owed it still.
+        let owed: Vec<(Wallet, TokenId)> = self
+            .owed
+            .keys()
+            .filter(|(held, _)| wallets.iter().any(|(loaded, _)| loaded == held))
+            .copied()
+            .collect();
+        for (wallet, token) in owed {
+            self.hold_owed(wallet, token);
+        }
         // A transfer that arrived while the rows were read is drafted on its row.
         for (wallet, token) in buffered {
             self.draft(wallet, token);
@@ -2527,7 +2575,15 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
 
 impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
     fn covered(&mut self, wallet: Wallet, from: BlockNumber) {
+        // A read owed outlives the coverage it was owed in: only the wallet's drop forgets it.
+        let owed: Vec<((Wallet, TokenId), BlockNumber)> = self
+            .owed
+            .iter()
+            .filter(|((held, _), _)| *held == wallet)
+            .map(|(key, floor)| (*key, *floor))
+            .collect();
         self.dropped(wallet);
+        self.owed.extend(owed);
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
         self.wallets.insert(wallet, Book::new(from, generation));
@@ -2549,6 +2605,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
         self.unasked.retain(|(held, _)| *held != wallet);
         self.active.retain(|(held, _)| *held != wallet);
         self.lapsed.retain(|pair| pair.wallet != wallet);
+        self.owed.retain(|(held, _), _| *held != wallet);
         self.probes.retain(|(held, _), _| *held != wallet);
         self.waiting.retain(|(held, _)| *held != wallet);
         for positions in self.evidence.values_mut() {
