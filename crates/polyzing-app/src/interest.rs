@@ -925,11 +925,8 @@ mod tests {
             Need::Lifecycle,
             Need::Catalogue,
         ]);
-        let all_but_books: BTreeSet<SourcePart> = SourcePart::ALL
-            .into_iter()
-            .filter(|part| *part != SourcePart::ClobBooks)
-            .collect();
-        assert_eq!(running(&demanded(&every, false), &none), all_but_books);
+        let all: BTreeSet<SourcePart> = SourcePart::ALL.into_iter().collect();
+        assert_eq!(running(&demanded(&every, false), &none), all);
         // A wallet rule alone runs the chain parts that follow wallets.
         let wallets = interest(&[Need::WalletActivity]);
         assert_eq!(

@@ -15,8 +15,6 @@
 //! fall of its best bid opens an alert at the fake Discord; deleting it closes the socket;
 //! editing it keeps the socket and moves its registrations with no stale-version edge; and a
 //! shadow book rule records its crossing as a shadow suppression and sends nothing.
-//!
-//! Book shards wait for the engine to share per-rule-version detector registrations.
 
 #![cfg(test)]
 
@@ -788,18 +786,21 @@ async fn a_resolution_rule_is_ready_after_a_successful_poll_and_not_after_three_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rule_needing_unwired_parts_fails_readiness_without_blaming_the_config() {
+async fn a_book_rule_runs_its_book_shard_without_blaming_the_config() {
     let dir = TempDir::new().unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     app.ready_is(200).await;
-    // A token's book needs book shards, which this build does not run.
+    // A token's book needs book shards, which this build runs: the shard subscribes the token.
     app.book_rule().await;
-    app.ready_is(503).await;
+    until("the token's subscription", || {
+        fakes.book_sockets(BOOK_TOKEN) == 1
+    })
+    .await;
     let page = app.health_page().await;
     assert!(!page.contains("off (POLYZING_SOURCES)"), "{page}");
-    assert!(page.contains("not available in this build"), "{page}");
+    assert!(!page.contains("not available in this build"), "{page}");
     app.stop().await;
 }
 
