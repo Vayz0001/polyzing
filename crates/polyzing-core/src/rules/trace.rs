@@ -7,14 +7,14 @@
 //! stores nothing. Events are decided in the order the engine decided them, each alone at its
 //! recorded observation time (`observed_at`, a source's timestamp, not the time the engine took
 //! it), so cooldowns and `expires_at` read as at that time. A chain fact's `max_age` is measured
-//! against the newest block time so far, and deliveries are counted per UTC day of that time
-//! for the whole run: that order can go back to a day it already left, which keeps what it
-//! spent. The engine decides a batch at once: it
-//! measures `max_age` against the newest block of the whole batch and counts the day on the
-//! batch's clock (A §3.9). Stored rows do not keep their batches, so there a dry run can differ,
-//! and its answer says so. What the engine reads from storage is left out: a dry run starts with
-//! no frequency state, flood history or deliveries counted today, and it has no earlier alerts,
-//! so a revision of a fact is decided as a new fact.
+//! against the newest block time so far. Deliveries are counted per UTC day of each event's
+//! `observed_at`, for the whole run: that order can go back to a day it already left, which
+//! keeps what it spent. The engine decides a batch at once: it measures `max_age` against the
+//! newest block of the whole batch and counts the day on the batch's clock (A §3.9). Stored
+//! rows do not keep their batches, so there a dry run can differ, and its answer says so. What
+//! the engine reads from storage is left out: a dry run starts with no frequency state, flood
+//! history or deliveries counted today, and it has no earlier alerts, so a revision of a fact is
+//! decided as a new fact.
 //!
 //! [`coverage`] tells "no stored data" from "no match" per trigger kind, so a detector rule
 //! reports `none` and suggests a shadow rule instead of 0 matches.
@@ -150,7 +150,8 @@ pub fn dry_run(
 }
 
 /// A dry run's state between events: the frequency state and flood guards its fires staged,
-/// the newest block time so far, and the deliveries it assigned on the current UTC day.
+/// the newest block time so far, and the deliveries it assigned on each UTC day its events were
+/// observed on.
 struct Run<'a> {
     set: &'a CompiledSet,
     limits: &'a Limits,

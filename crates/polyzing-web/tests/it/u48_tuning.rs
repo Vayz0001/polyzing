@@ -2950,7 +2950,8 @@ async fn save_as_shadow_on_a_rule_deleted_since_the_page_was_read_keeps_the_draf
     .await?
     .ok()?;
 
-    let refused = h.press(&path, &form, "save_shadow").await?.ok()?;
+    let refused = h.press(&path, &form, "save_shadow").await?;
+    assert_eq!(refused.status, StatusCode::OK, "{}", refused.text);
     assert!(refused.text.contains(DELETED), "{}", refused.text);
     assert!(
         refused.text.contains("Edited after it was deleted"),
@@ -3074,7 +3075,8 @@ async fn save_as_shadow_on_a_rule_deleted_under_its_write_keeps_the_draft() -> T
 
     // Both reads of the post find the rule; it is deleted just before the write.
     h.faults.delete_before_save_as.store(true, Ordering::SeqCst);
-    let refused = h.press(&path, &form, "save_shadow").await?.ok()?;
+    let refused = h.press(&path, &form, "save_shadow").await?;
+    assert_eq!(refused.status, StatusCode::OK, "{}", refused.text);
     assert!(
         !h.faults.delete_before_save_as.load(Ordering::SeqCst),
         "the write ran"
