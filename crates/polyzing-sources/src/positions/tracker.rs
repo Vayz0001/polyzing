@@ -51,7 +51,13 @@
 //! highest such): no read below it settles the position, through any later probe answer, late
 //! log, row load, retry or audit, until one at or past it does or the wallet is dropped; each
 //! step stores it `Unknown` through that step meanwhile, so a restart, which forgets what is owed,
-//! still re-baselines past it. A probe's zero counts only at or past every lapse it is for. A
+//! still re-baselines past it. A probe's zero counts only at or past every lapse it is for, a
+//! later lapse included, which reads the token again when the zero came before it. A probe
+//! holds finality only at its lapses not given up yet. Reads that ran out prove nothing absent:
+//! a given-up lapse's token whose ledger they never named is read again at audits of its wallet,
+//! [`AUDIT_PROBES`] at most per audit, those asked longest ago first, until one does, or reads
+//! none of it past every lapse; until then it has no row. Once the wallet has a position of the
+//! token, or a read past every given-up lapse paid what was owed, those reads stop. A
 //! position with no row whose given-up lapse the probe found nothing of after it is not protected
 //! across a restart (no ledger to store a row on). A lapse the
 //! pipeline proved reorged away is not told apart: it goes `Unknown` too, on the safe side. A held fill's pair is
@@ -147,6 +153,10 @@ const LEDGERS: [ProtocolVersion; 2] = [ProtocolVersion::CtfV1, ProtocolVersion::
 
 /// How long a failed read waits before it is tried again.
 pub const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// How many tokens, at most, one audit of a wallet reads the ledgers of again: tokens of given-up
+/// lapses whose ledger reads ran out, those asked longest ago first. Each gets [`MAX_TRIES`].
+pub const AUDIT_PROBES: usize = 8;
 
 /// Whether the chain is down for positions at `now` (A §3.8): every configured provider is
 /// stale or down and the newest head arrived more than [`CHAIN_DOWN_AFTER`] ago, or never. Read
@@ -326,15 +336,26 @@ struct Snapshot {
 /// A token a lapsed log moved that the tracker has not seen: which ledger holds some of it.
 #[derive(Debug)]
 struct Probe {
-    /// The lapsed log's block, where finality waits while a read is out.
-    block: BlockNumber,
+    /// The lowest block of its lapses not given up, where finality waits while a read is out:
+    /// none once every one is.
+    hold: Option<BlockNumber>,
+    /// The highest lapsed log's block: a read finding none of the token is evidence only at or
+    /// past it.
+    covers: BlockNumber,
     /// Reads out.
     out: u8,
     holds: Option<ProtocolVersion>,
+    /// The lowest block a read of this round found none at.
+    none_at: Option<BlockNumber>,
     failed: bool,
     tries: u8,
-    /// The block of a lapse given up while its reads were out: once they settle, the position
-    /// goes `Unknown` on the ledger found, as a finality step past that block would make it.
+    /// When its ledgers were last asked, as the count of requests the tracker had made: audits
+    /// read again those asked longest ago first.
+    turn: u64,
+    /// The block of a lapse given up while its reads were out or after they ran out: once they
+    /// settle, the position goes `Unknown` on the ledger found, as a finality step past that
+    /// block would make it. Reads that ran out prove nothing absent: the wallet's audits read the
+    /// token again until one names its ledger or reads none of it past every lapse.
     given_up: Option<BlockNumber>,
 }
 
@@ -1084,6 +1105,13 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         self.wallets.get_mut(&wallet)?.pairs.get_mut(&token)
     }
 
+    /// Whether a followed wallet has no pair of `token`.
+    fn unseen(&self, wallet: Wallet, token: TokenId) -> bool {
+        self.wallets
+            .get(&wallet)
+            .is_some_and(|book| !book.pairs.contains_key(&token))
+    }
+
     /// Makes a position `Unknown(reason)` and asks its re-baseline; one the tracker has not
     /// seen is added on the ledger and block `new` names, if any.
     fn unknown(
@@ -1125,21 +1153,38 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     /// Reads which ledger holds a lapsed token the tracker has not seen.
     fn probe(&mut self, pair: HeldPair) {
         let key = (pair.wallet, pair.token);
-        let unseen = self
-            .wallets
-            .get(&pair.wallet)
-            .is_some_and(|book| !book.pairs.contains_key(&pair.token));
-        if !unseen || self.probes.contains_key(&key) {
+        if !self.unseen(pair.wallet, pair.token) {
+            return;
+        }
+        if let Some(probe) = self.probes.get_mut(&key) {
+            probe.hold = Some(probe.hold.map_or(pair.block, |hold| hold.min(pair.block)));
+            if pair.block <= probe.covers {
+                return;
+            }
+            // A later lapse: reads that found none before it say nothing of it, so it is read
+            // again, with tries of its own; reads still out are judged against it as they settle.
+            probe.covers = pair.block;
+            probe.tries = 0;
+            let none_since = if probe.failed { None } else { probe.none_at };
+            if probe.out == 0
+                && probe.holds.is_none()
+                && none_since.is_none_or(|at| at < pair.block)
+            {
+                self.ask_probe(pair.wallet, pair.token);
+            }
             return;
         }
         self.probes.insert(
             key,
             Probe {
-                block: pair.block,
+                hold: Some(pair.block),
+                covers: pair.block,
                 out: 0,
                 holds: None,
+                none_at: None,
                 failed: false,
                 tries: 0,
+                turn: 0,
                 given_up: None,
             },
         );
@@ -1161,9 +1206,12 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 },
             );
         }
+        let turn = self.next_request;
         if let Some(probe) = self.probes.get_mut(&(wallet, token)) {
             probe.out = 2;
+            probe.none_at = None;
             probe.failed = false;
+            probe.turn = turn;
         }
     }
 
@@ -1175,18 +1223,16 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         answer: Result<LedgerAnswer, LedgerFailure>,
     ) {
         let owed = self.owed.get(&(wallet, token)).copied();
+        let unseen = self.unseen(wallet, token);
         let Some(probe) = self.probes.get_mut(&(wallet, token)) else {
             return;
         };
         probe.out = probe.out.saturating_sub(1);
-        // Some of it at any block names its ledger; none of it is evidence only at or past every
-        // lapse the probe is for.
-        let needed = owed.map_or(probe.block, |owed| owed.max(probe.block));
         let balance = match answer {
             Ok(LedgerAnswer::Balances { at, balances, .. }) => balances
                 .first()
                 .and_then(balance_micros)
-                .filter(|balance| *balance > 0 || at >= needed),
+                .map(|balance| (at, balance)),
             Ok(LedgerAnswer::Receipt { .. }) => None,
             Err(error) => {
                 warn!(%error, %wallet, %token, "a lapsed token's balance read failed");
@@ -1194,25 +1240,41 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             }
         };
         match balance {
-            Some(balance) if balance > 0 => probe.holds = Some(ledger),
-            Some(_) => {}
+            Some((_, balance)) if balance > 0 => probe.holds = Some(ledger),
+            Some((at, _)) => probe.none_at = Some(probe.none_at.map_or(at, |none| none.min(at))),
             None => probe.failed = true,
         }
         if probe.out > 0 {
             return;
         }
-        if probe.failed && probe.holds.is_none() {
+        // A read at or past every given-up lapse paid what was owed meanwhile, or the wallet has
+        // a position of the token since, whose own reads honour what is owed (a read already out
+        // for it included): nothing is left for these reads to find.
+        if probe.given_up.is_some() && (owed.is_none() || !unseen) {
+            self.probes.remove(&(wallet, token));
+            return;
+        }
+        // Some of it at any block names its ledger; none of it is evidence only at or past every
+        // lapse the probe is for, those that came while its reads were out included.
+        let needed = owed.map_or(probe.covers, |owed| owed.max(probe.covers));
+        if probe.none_at.is_some_and(|at| at < needed) {
+            probe.failed = true;
+        }
+        let ran_out = probe.failed && probe.holds.is_none();
+        if ran_out {
             probe.tries = probe.tries.saturating_add(1);
             if probe.tries < MAX_TRIES {
                 self.ask_probe(wallet, token);
                 return;
             }
-            warn!(%wallet, %token, "a lapsed token's ledger is not known; it is not tracked");
+            warn!(%wallet, %token, "a lapsed token's ledger is not known; it is read again later");
         }
         if let Some(block) = probe.given_up {
+            if ran_out {
+                return;
+            }
             let holds = probe.holds;
             self.probes.remove(&(wallet, token));
-            // A late log may have brought the token meanwhile: it is `Unknown` whatever was found.
             let new = holds.map(|protocol| (protocol, before(block)));
             self.stall_lapse(wallet, token, block, new);
         }
@@ -1259,10 +1321,18 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
     fn lapse_unknown(&mut self, pair: HeldPair) {
         self.owe(pair.wallet, pair.token, pair.block);
         let key = (pair.wallet, pair.token);
+        let unseen = self.unseen(pair.wallet, pair.token);
+        // The set is ordered by block first, and this lapse has left it.
+        let next = self
+            .lapsed
+            .iter()
+            .find(|lapsed| (lapsed.wallet, lapsed.token) == key)
+            .map(|lapsed| lapsed.block);
         if let Some(probe) = self.probes.get_mut(&key)
-            && probe.out > 0
+            && (probe.out > 0 || (unseen && probe.failed && probe.holds.is_none()))
         {
             probe.given_up.get_or_insert(pair.block);
+            probe.hold = next;
             // A pair the tracker has since made, from a row or a late log, is held now.
             self.hold_owed(pair.wallet, pair.token);
             return;
@@ -2329,6 +2399,43 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         book.seeded(now);
     }
 
+    /// Reads again the ledgers of at most [`AUDIT_PROBES`] of `wallet`'s tokens whose given-up
+    /// lapses' reads ran out, those asked longest ago first, as a read given up is at an audit. One
+    /// the wallet has a position of since is left to that position's own reads.
+    fn probe_again(&mut self, wallet: Wallet) {
+        let Some(book) = self.wallets.get(&wallet) else {
+            return;
+        };
+        let mut ran_out: Vec<(u64, TokenId)> = Vec::new();
+        let mut seen = Vec::new();
+        // The map is ordered by wallet first: only this wallet's probes are visited.
+        let first = (wallet, TokenId::from_be_bytes([0; 32]));
+        let mine = self
+            .probes
+            .range(first..)
+            .take_while(|((held, _), _)| *held == wallet);
+        for ((_, token), probe) in mine {
+            if probe.out > 0 || probe.given_up.is_none() {
+                continue;
+            }
+            if book.pairs.contains_key(token) {
+                seen.push(*token);
+            } else {
+                ran_out.push((probe.turn, *token));
+            }
+        }
+        for token in seen {
+            self.probes.remove(&(wallet, token));
+        }
+        ran_out.sort_unstable();
+        for (_, token) in ran_out.into_iter().take(AUDIT_PROBES) {
+            if let Some(probe) = self.probes.get_mut(&(wallet, token)) {
+                probe.tries = 0;
+            }
+            self.ask_probe(wallet, token);
+        }
+    }
+
     fn start_audits(&mut self) {
         let Some(cursor) = self.health.cursor() else {
             return;
@@ -2380,6 +2487,9 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 .collect();
             book.audit.running = Some(Snapshot { held, settled_by });
             starts.push((*wallet, book.generation, nonzero));
+        }
+        for (wallet, _, _) in &starts {
+            self.probe_again(*wallet);
         }
         for (wallet, generation, nonzero) in starts {
             let api = self.api.clone();
@@ -2867,7 +2977,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
             .probes
             .values()
             .filter(|probe| probe.out > 0)
-            .map(|probe| probe.block);
+            .filter_map(|probe| probe.hold);
         seeding
             .chain(receipts)
             .chain(points)

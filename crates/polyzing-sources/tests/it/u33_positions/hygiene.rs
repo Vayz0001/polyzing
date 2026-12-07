@@ -7,10 +7,12 @@ use std::time::Duration;
 use polyzing_core::ids::{BlockNumber, ProtocolVersion, Wallet};
 use polyzing_core::seams::{PositionState, UnknownReason};
 use polyzing_sources::chain::finality::PENDING_CAP_BLOCKS;
-use polyzing_sources::chain::pipeline::{LedgerRequest, LedgerRequestId, WalletLedger};
+use polyzing_sources::chain::pipeline::{
+    LedgerFailure, LedgerRequest, LedgerRequestId, WalletLedger,
+};
 use polyzing_sources::chain::sequencer::{HeldPair, Release};
 use polyzing_sources::positions::audit::AUDIT_EVERY;
-use polyzing_sources::positions::tracker::MAX_TRIES;
+use polyzing_sources::positions::tracker::{AUDIT_PROBES, MAX_TRIES};
 use polyzing_testkit::fake_data_api::{Reply, Request};
 use tokio::sync::watch;
 
@@ -864,4 +866,781 @@ async fn a_first_balance_read_past_a_given_up_lapse_clears_what_it_owed() {
     assert_eq!(harness.stored(followed, token(2)), Some((shares(2), KNOWN)));
     harness.finalize(SEED + 31);
     assert_eq!(harness.stored(followed, token(2)), Some((shares(2), KNOWN)));
+}
+
+/// When the read of a token never seen answers again, after a later lapse of it.
+#[derive(Clone, Copy)]
+enum Reread {
+    /// Before the lapses are given up.
+    BeforeGiveUp,
+    /// After the lapses are given up.
+    AfterGiveUp,
+}
+
+/// A token never seen that `followed` buys and sells back at `SEED + 10`, in a log that lapses;
+/// its ledgers read none of it at `SEED + 15`. Then `at_later` moves it at `SEED + 20` in a log
+/// that lapses too, and both lapses are given up past the cap. The position after a step through
+/// `SEED + 20`.
+async fn a_later_lapse_after_a_zero_read(at_later: Move, reread: Reread) -> (Harness, Wallet) {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 10,
+        1,
+        &[
+            Move::trade(wallet(0x99), followed, token(2), shares(2)),
+            Move::trade(followed, wallet(0x99), token(2), shares(2)),
+        ],
+    );
+    harness.mine(SEED + 20, 2, &[at_later]);
+    // The first lapse's reads answer at once, at SEED + 15: none of token 2 on either ledger.
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    assert!(
+        harness.requests.is_empty(),
+        "the first lapse's reads answered"
+    );
+    harness.chain.head = SEED + 20;
+    match reread {
+        Reread::BeforeGiveUp => {
+            harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+            harness.answering = false;
+        }
+        Reread::AfterGiveUp => {
+            harness.answering = false;
+            harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+        }
+    }
+    // Lapses at the cap of blocks after it give up both of token 2's.
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    harness.apply_released(&others);
+    harness.answer();
+    harness.finalize(SEED + 20);
+    (harness, followed)
+}
+
+#[tokio::test]
+async fn a_later_lapse_of_a_token_read_as_none_before_it_reads_again_before_its_give_up() {
+    let followed = wallet(0x11);
+    let (mut harness, followed) = a_later_lapse_after_a_zero_read(
+        Move::trade(wallet(0x99), followed, token(2), shares(3)),
+        Reread::BeforeGiveUp,
+    )
+    .await;
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    harness.finalize(SEED + 21);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_later_lapse_of_a_token_read_as_none_before_it_reads_again_after_its_give_up() {
+    let followed = wallet(0x11);
+    let (mut harness, followed) = a_later_lapse_after_a_zero_read(
+        Move::trade(wallet(0x99), followed, token(2), shares(3)),
+        Reread::AfterGiveUp,
+    )
+    .await;
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    harness.finalize(SEED + 21);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_later_lapse_of_a_token_none_of_which_is_held_after_it_still_tracks_nothing() {
+    // The later log moves other wallets' shares: none of it is held after either lapse.
+    let (harness, followed) = a_later_lapse_after_a_zero_read(
+        Move::trade(wallet(0x99), wallet(0x98), token(2), shares(3)),
+        Reread::AfterGiveUp,
+    )
+    .await;
+    assert_eq!(harness.stored(followed, token(2)), None);
+}
+
+#[tokio::test]
+async fn reads_out_when_a_later_lapse_comes_that_find_none_before_it_are_read_again() {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 10,
+        1,
+        &[
+            Move::trade(wallet(0x99), followed, token(2), shares(2)),
+            Move::trade(followed, wallet(0x99), token(2), shares(2)),
+        ],
+    );
+    harness.mine(
+        SEED + 20,
+        2,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    let first = hold_requests(&mut harness);
+    // The later lapse comes while the first one's reads are out.
+    harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+    // A lagging provider answers them at SEED + 15: none of token 2, before the later lapse.
+    harness.chain.head = SEED + 15;
+    for (id, request) in first {
+        let answer = harness.read(&request);
+        let out = harness.tracker.answered(id, answer);
+        harness.take(out);
+    }
+    harness.chain.head = SEED + 20;
+    harness.answer();
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    harness.apply_released(&others);
+    harness.answer();
+    harness.finalize(SEED + 20);
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    harness.finalize(SEED + 21);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+/// Answers each request out once, each ledger at the head `at` gives it, and keeps the requests
+/// the answers make out.
+fn answer_at(harness: &mut Harness, at: impl Fn(ProtocolVersion) -> u64) {
+    for (id, request) in hold_requests(harness) {
+        if let LedgerRequest::Balances { ledger, .. } = &request {
+            harness.chain.head = at(*ledger);
+        }
+        let answer = harness.read(&request);
+        let out = harness.tracker.answered(id, answer);
+        harness.take(out);
+    }
+}
+
+#[tokio::test]
+async fn later_lapses_that_keep_a_tokens_reads_going_do_not_hold_finality_at_a_given_up_one() {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 10,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    // A lagging provider: every read is at SEED + 9, before every lapse.
+    harness.chain.head = SEED + 9;
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    // Each round of reads gets one stale answer, then a higher lapse, then its last stale answer:
+    // the round is read again, and the lowest lapses are given up past the cap.
+    for n in 1..=PENDING_CAP_BLOCKS + 5 {
+        let mut round = hold_requests(&mut harness);
+        let last = round.pop().unwrap();
+        harness.requests = round;
+        answer_at(&mut harness, |_| SEED + 9);
+        harness.apply_released(&[lapse(followed, 2, SEED + 10 + n)]);
+        harness.requests.push(last);
+        answer_at(&mut harness, |_| SEED + 9);
+    }
+    let held = harness.tracker.held_from();
+    assert!(
+        held.is_none_or(|held| held.get() > SEED + 15),
+        "finality is held at {held:?}"
+    );
+    // The lowest lapse not given up still holds it.
+    assert_eq!(held, Some(BlockNumber::new(SEED + 16)));
+    // The provider catches up: the position is read past every given-up lapse.
+    harness.chain.head = SEED + 20 + PENDING_CAP_BLOCKS;
+    harness.answering = true;
+    harness.answer();
+    harness.finalize(SEED + 15);
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    harness.finalize(SEED + 20 + PENDING_CAP_BLOCKS);
+    harness.finalize(SEED + 21 + PENDING_CAP_BLOCKS);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+/// When a token's reads run out on a lagging provider.
+#[derive(Clone, Copy)]
+enum RanOut {
+    /// Before its lapses are given up.
+    BeforeGiveUp,
+    /// After, the reads being out when they are.
+    AfterGiveUp,
+}
+
+/// A token never seen that `followed` buys and sells back at `SEED + 10`, then gets 3 of at
+/// `SEED + 20`, both in logs that lapse; every read of it is at `SEED + 15` until they run out,
+/// and both lapses are given up past the cap. Then the provider catches up, and with no further
+/// lapse of the token the wallet's next audit reads it again.
+async fn reads_ran_out(ran_out: RanOut) {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 10,
+        1,
+        &[
+            Move::trade(wallet(0x99), followed, token(2), shares(2)),
+            Move::trade(followed, wallet(0x99), token(2), shares(2)),
+        ],
+    );
+    harness.mine(
+        SEED + 20,
+        2,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    match ran_out {
+        RanOut::BeforeGiveUp => {
+            harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+            assert!(harness.requests.is_empty(), "the reads ran out");
+            harness.chain.head = SEED + 20;
+            harness.apply_released(&others);
+        }
+        RanOut::AfterGiveUp => {
+            harness.answering = false;
+            harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+            let reads = hold_requests(&mut harness);
+            harness.apply_released(&others);
+            harness.requests = reads;
+            harness.answering = true;
+            harness.answer();
+            harness.chain.head = SEED + 20;
+        }
+    }
+    harness.finalize(SEED + 20);
+    harness.now = harness
+        .now
+        .saturating_add(AUDIT_EVERY.saturating_mul(2) + Duration::from_secs(1));
+    harness.tick();
+    harness.finalize(SEED + 21);
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    harness.finalize(SEED + 22);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_given_up_lapse_whose_tokens_reads_ran_out_before_is_read_again_at_the_next_audit() {
+    reads_ran_out(RanOut::BeforeGiveUp).await;
+}
+
+#[tokio::test]
+async fn a_given_up_lapse_whose_tokens_reads_run_out_after_is_read_again_at_the_next_audit() {
+    reads_ran_out(RanOut::AfterGiveUp).await;
+}
+
+/// Which ledger answers first.
+#[derive(Clone, Copy)]
+enum FirstLedger {
+    Ctf,
+    V2,
+}
+
+/// The later lapse's reads: the CTF ledger, which holds the credit, answers none at
+/// `SEED + 15`, before it, and the V2 one none at `SEED + 20`, `first` first.
+async fn a_later_lapse_read_on_two_heads(first: FirstLedger) {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 10,
+        1,
+        &[
+            Move::trade(wallet(0x99), followed, token(2), shares(2)),
+            Move::trade(followed, wallet(0x99), token(2), shares(2)),
+        ],
+    );
+    harness.mine(
+        SEED + 20,
+        2,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+    let mut round = hold_requests(&mut harness);
+    round.sort_by_key(|(_, request)| match (request, first) {
+        (LedgerRequest::Balances { ledger, .. }, FirstLedger::Ctf) => {
+            *ledger != ProtocolVersion::CtfV1
+        }
+        (LedgerRequest::Balances { ledger, .. }, FirstLedger::V2) => {
+            *ledger == ProtocolVersion::CtfV1
+        }
+        (LedgerRequest::Receipt { .. }, _) => true,
+    });
+    harness.requests = round;
+    answer_at(&mut harness, |ledger| match ledger {
+        ProtocolVersion::CtfV1 => SEED + 15,
+        ProtocolVersion::PmV2 => SEED + 20,
+    });
+    harness.chain.head = SEED + 20;
+    harness.answering = true;
+    harness.answer();
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    harness.apply_released(&others);
+    harness.finalize(SEED + 20);
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    harness.finalize(SEED + 21);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_stale_none_from_the_ledger_holding_a_credit_first_is_no_evidence_beside_a_later_one() {
+    a_later_lapse_read_on_two_heads(FirstLedger::Ctf).await;
+}
+
+#[tokio::test]
+async fn a_stale_none_from_the_ledger_holding_a_credit_last_is_no_evidence_beside_a_later_one() {
+    a_later_lapse_read_on_two_heads(FirstLedger::V2).await;
+}
+
+#[tokio::test]
+async fn a_later_lapse_reads_a_token_again_with_tries_of_its_own_after_failed_reads() {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(2), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 20,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(2), shares(3))],
+    );
+    harness.chain.head = SEED + 25;
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    // Every try: the CTF read fails, the V2 one reads none at SEED + 25.
+    for _ in 0..MAX_TRIES {
+        for (id, request) in hold_requests(&mut harness) {
+            let answer = match &request {
+                LedgerRequest::Balances {
+                    ledger: ProtocolVersion::CtfV1,
+                    ..
+                } => Err(LedgerFailure::JobEnded),
+                _ => harness.read(&request),
+            };
+            let out = harness.tracker.answered(id, answer);
+            harness.take(out);
+        }
+    }
+    assert!(harness.requests.is_empty(), "the reads ran out");
+    // A later lapse; its first round lags at SEED + 15.
+    harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+    answer_at(&mut harness, |_| SEED + 15);
+    harness.chain.head = SEED + 25;
+    harness.answering = true;
+    harness.answer();
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    harness.apply_released(&others);
+    harness.finalize(SEED + 20);
+    let stored = harness.stored(followed, token(2));
+    assert!(stalled_or(stored, shares(3)), "{stored:?}");
+    // The covering read was at SEED + 25.
+    harness.finalize(SEED + 25);
+    assert_eq!(harness.stored(followed, token(2)), Some((shares(3), KNOWN)));
+}
+
+#[tokio::test]
+async fn a_lower_lapse_coming_after_a_higher_one_lowers_the_hold_of_its_tokens_reads() {
+    let (mut harness, followed) = resumed().await;
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 20)]);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 20))
+    );
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 10))
+    );
+}
+
+#[tokio::test]
+async fn a_higher_lapse_coming_after_a_lower_one_keeps_the_hold_of_its_tokens_reads() {
+    let (mut harness, followed) = resumed().await;
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    harness.apply_released(&[lapse(followed, 2, SEED + 11)]);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 10))
+    );
+    // Other lapses past the cap give SEED + 10 up: SEED + 11 holds now, below every other read.
+    let others: Vec<Release> = (1..PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 11 + n))
+        .collect();
+    harness.apply_released(&others);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 11))
+    );
+    // A higher lapse, at a block already held, gives nothing else up and keeps the hold.
+    harness.apply_released(&[lapse(followed, 2, SEED + 300)]);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 11))
+    );
+}
+
+#[tokio::test]
+async fn a_read_below_a_given_up_lapse_from_a_transfer_at_its_block_still_owes_one_past_it() {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(12), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 20,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(12), shares(3))],
+    );
+    // The credit's log lapses; its ledger reads, at SEED + 15, run out; the lapse is given up.
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(followed, 12, SEED + 20)]);
+    assert!(harness.requests.is_empty(), "the reads ran out");
+    harness.chain.head = SEED + 20;
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    harness.apply_released(&others);
+    harness.finalize(SEED + 19);
+    // A buy of 1 in another transaction at the same block is released while the audit reads the
+    // token's ledgers; its point read at SEED + 19 is below the lapse.
+    let bought = harness.mine(
+        SEED + 20,
+        2,
+        &[Move::trade(wallet(0x99), followed, token(12), shares(1))],
+    );
+    harness.answering = false;
+    audit(&mut harness);
+    assert_eq!(
+        probed_tokens(&harness, followed),
+        [12, 12],
+        "the audit reads"
+    );
+    let reads = hold_requests(&mut harness);
+    harness.release(&bought);
+    let point = hold_requests(&mut harness);
+    // The audit's reads find the ledger first; then the point read answers.
+    harness.requests = reads;
+    answer_at(&mut harness, |_| SEED + 20);
+    harness.requests.extend(point);
+    harness.answering = true;
+    harness.answer();
+    harness.finalize(SEED + 20);
+    let stored = harness.stored(followed, token(12));
+    assert!(stalled_or(stored, shares(4)), "{stored:?}");
+    harness.finalize(SEED + 21);
+    assert_eq!(
+        harness.stored(followed, token(12)),
+        Some((shares(4), KNOWN))
+    );
+}
+
+#[tokio::test]
+async fn each_wallets_audit_reads_the_ledgers_of_its_own_ran_out_tokens_only() {
+    let (mut harness, first) = resumed().await;
+    let second = wallet(0x22);
+    harness.follow(second).await;
+    for (wallet_of, token_n, tx_n) in [(first, 12, 1), (second, 13, 2)] {
+        harness
+            .chain
+            .ledgers
+            .insert(token(token_n), ProtocolVersion::CtfV1);
+        harness.mine(
+            SEED + 20,
+            tx_n,
+            &[Move::trade(
+                wallet(0x99),
+                wallet_of,
+                token(token_n),
+                shares(3),
+            )],
+        );
+    }
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(first, 12, SEED + 20), lapse(second, 13, SEED + 20)]);
+    assert!(harness.requests.is_empty(), "the reads ran out");
+    harness.chain.head = SEED + 20;
+    give_up_at_seed_20(&mut harness, first);
+    harness.answering = false;
+    audit(&mut harness);
+    assert_eq!(probed_tokens(&harness, first), [12, 12]);
+    assert_eq!(probed_tokens(&harness, second), [13, 13]);
+}
+
+/// Lets the wallets' audits come due, and polls.
+fn audit(harness: &mut Harness) {
+    harness.now = harness
+        .now
+        .saturating_add(AUDIT_EVERY.saturating_mul(2) + Duration::from_secs(1));
+    harness.tick();
+}
+
+/// The tokens of `followed` the requests out read alone at the head, as a token's ledger is.
+fn probed_tokens(harness: &Harness, followed: Wallet) -> Vec<u16> {
+    harness
+        .requests
+        .iter()
+        .filter_map(|(_, request)| match request {
+            LedgerRequest::Balances { holdings, .. } => match holdings.as_slice() {
+                [(wallet, read)] if *wallet == followed => {
+                    (10..100).find(|token_n| token(*token_n) == *read)
+                }
+                _ => None,
+            },
+            LedgerRequest::Receipt { .. } => None,
+        })
+        .collect()
+}
+
+/// Gives the lapses of `followed` at `SEED + 20` up, past the cap, with other lapses after it.
+fn give_up_at_seed_20(harness: &mut Harness, followed: Wallet) {
+    let others: Vec<Release> = (1..=PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 20 + n))
+        .collect();
+    harness.apply_released(&others);
+    harness.finalize(SEED + 20);
+}
+
+/// When a covering read of a token restores it while its ledger reads ran out.
+#[derive(Clone, Copy)]
+enum Covered {
+    /// Before the next audit reads the token's ledgers again.
+    BeforeTheAudit,
+    /// While the audit's reads are out.
+    WhileReadsAreOut,
+    /// After the audit's reads, which find the token's ledger, while the covering read is out.
+    BeforeItsAnswer,
+}
+
+/// A token never seen that `followed` gets 3 of at `SEED + 20`, in a log that lapses, while
+/// every read is at `SEED + 15`: its ledger reads run out and the lapse is given up. A buy of 1
+/// at `SEED + 30` is released, and its point read at `SEED + 29` covers the lapse. The next
+/// audit reads the token's ledgers again; `covered` says when the covering read comes, and from
+/// then on every read fails until the step through `SEED + 30`: the audit's ledger reads too,
+/// except in [`Covered::BeforeItsAnswer`], where they succeed first.
+async fn covered_after_reads_ran_out(covered: Covered) {
+    let (mut harness, followed) = resumed().await;
+    harness
+        .chain
+        .ledgers
+        .insert(token(12), ProtocolVersion::CtfV1);
+    harness.mine(
+        SEED + 20,
+        1,
+        &[Move::trade(wallet(0x99), followed, token(12), shares(3))],
+    );
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(followed, 12, SEED + 20)]);
+    assert!(harness.requests.is_empty(), "the reads ran out");
+    harness.chain.head = SEED + 20;
+    give_up_at_seed_20(&mut harness, followed);
+    let bought = harness.mine(
+        SEED + 30,
+        2,
+        &[Move::trade(wallet(0x99), followed, token(12), shares(1))],
+    );
+    match covered {
+        Covered::BeforeTheAudit => {
+            harness.release(&bought);
+            harness.chain.failing = true;
+            harness.answering = false;
+            audit(&mut harness);
+            assert_eq!(probed_tokens(&harness, followed), Vec::<u16>::new());
+            harness.answering = true;
+            harness.answer();
+        }
+        Covered::WhileReadsAreOut => {
+            harness.answering = false;
+            audit(&mut harness);
+            assert_eq!(
+                probed_tokens(&harness, followed),
+                [12, 12],
+                "the audit reads"
+            );
+            let reads = hold_requests(&mut harness);
+            harness.answering = true;
+            harness.release(&bought);
+            harness.chain.failing = true;
+            harness.answering = false;
+            harness.requests = reads;
+            answer_at(&mut harness, |_| SEED + 30);
+            assert_eq!(probed_tokens(&harness, followed), Vec::<u16>::new());
+            harness.answering = true;
+            harness.answer();
+        }
+        Covered::BeforeItsAnswer => {
+            harness.answering = false;
+            audit(&mut harness);
+            assert_eq!(
+                probed_tokens(&harness, followed),
+                [12, 12],
+                "the audit reads"
+            );
+            let reads = hold_requests(&mut harness);
+            harness.release(&bought);
+            let point = hold_requests(&mut harness);
+            harness.requests = reads;
+            answer_at(&mut harness, |_| SEED + 30);
+            // Then the covering answer; every read after it fails.
+            let answers: Vec<_> = point
+                .iter()
+                .map(|(id, request)| (*id, harness.read(request)))
+                .collect();
+            harness.chain.failing = true;
+            for (id, answer) in answers {
+                let out = harness.tracker.answered(id, answer);
+                harness.take(out);
+            }
+            harness.answering = true;
+            harness.answer();
+        }
+    }
+    harness.finalize(SEED + 30);
+    assert_eq!(
+        harness.stored(followed, token(12)),
+        Some((shares(4), KNOWN))
+    );
+    harness.chain.failing = false;
+    harness.finalize(SEED + 31);
+    assert_eq!(
+        harness.stored(followed, token(12)),
+        Some((shares(4), KNOWN))
+    );
+}
+
+#[tokio::test]
+async fn a_covering_read_before_the_audit_retires_a_tokens_ran_out_ledger_reads() {
+    covered_after_reads_ran_out(Covered::BeforeTheAudit).await;
+}
+
+#[tokio::test]
+async fn a_covering_read_while_the_audits_ledger_reads_are_out_retires_them() {
+    covered_after_reads_ran_out(Covered::WhileReadsAreOut).await;
+}
+
+#[tokio::test]
+async fn a_covering_read_answered_after_the_audits_ledger_reads_still_settles_its_position() {
+    covered_after_reads_ran_out(Covered::BeforeItsAnswer).await;
+}
+
+#[tokio::test]
+async fn an_audit_reads_the_ledgers_of_at_most_its_share_of_ran_out_tokens_oldest_first() {
+    let (mut harness, followed) = resumed().await;
+    let idle = Arc::strong_count(&harness.budget);
+    let deferred = 3;
+    let tokens: Vec<u16> = (10..).take(AUDIT_PROBES + deferred).collect();
+    for (tx_n, token_n) in (1..).zip(&tokens) {
+        harness
+            .chain
+            .ledgers
+            .insert(token(*token_n), ProtocolVersion::CtfV1);
+        harness.mine(
+            SEED + 20,
+            tx_n,
+            &[Move::trade(
+                wallet(0x99),
+                followed,
+                token(*token_n),
+                shares(3),
+            )],
+        );
+    }
+    // A lagging provider: every read is at SEED + 15, before the lapses, so the reads run out.
+    harness.chain.head = SEED + 15;
+    let lapses: Vec<Release> = tokens
+        .iter()
+        .map(|token_n| lapse(followed, *token_n, SEED + 20))
+        .collect();
+    harness.apply_released(&lapses);
+    assert!(harness.requests.is_empty(), "the reads ran out");
+    give_up_at_seed_20(&mut harness, followed);
+    harness.answering = false;
+    audit(&mut harness);
+    let first = probed_tokens(&harness, followed);
+    assert_eq!(first.len(), AUDIT_PROBES * 2, "{first:?}");
+    // Each read again with tries of its own, and no more.
+    let mut asked = 0;
+    while !harness.requests.is_empty() {
+        asked += probed_tokens(&harness, followed).len();
+        answer_at(&mut harness, |_| SEED + 15);
+    }
+    assert_eq!(asked, AUDIT_PROBES * 2 * usize::from(MAX_TRIES));
+    // Nothing more until the next audit.
+    reads_ended(&mut harness, idle).await;
+    for _ in 0..3 {
+        harness.tick();
+    }
+    assert!(harness.requests.is_empty(), "read again before an audit");
+    // The next audit reads the tokens the first one left first.
+    audit(&mut harness);
+    let mut second = probed_tokens(&harness, followed);
+    second.dedup();
+    assert_eq!(second.len(), AUDIT_PROBES, "{second:?}");
+    for token_n in tokens.iter().filter(|token_n| !first.contains(token_n)) {
+        assert!(
+            second.contains(token_n),
+            "token {token_n} waits: {second:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_audit_reading_a_tokens_ledgers_judges_each_round_by_its_own_answers() {
+    let (mut harness, followed) = resumed().await;
+    let idle = Arc::strong_count(&harness.budget);
+    harness.mine(
+        SEED + 20,
+        1,
+        &[Move::trade(
+            wallet(0x99),
+            wallet(0x98),
+            token(12),
+            shares(3),
+        )],
+    );
+    // Its reads run out on a lagging provider; none of it is held at any block.
+    harness.chain.head = SEED + 15;
+    harness.apply_released(&[lapse(followed, 12, SEED + 20)]);
+    assert!(harness.requests.is_empty(), "the reads ran out");
+    give_up_at_seed_20(&mut harness, followed);
+    harness.answering = false;
+    audit(&mut harness);
+    // A stale round, then one past the lapse: none of it, so it is done.
+    let mut asked = probed_tokens(&harness, followed).len();
+    answer_at(&mut harness, |_| SEED + 15);
+    asked += probed_tokens(&harness, followed).len();
+    answer_at(&mut harness, |_| SEED + 25);
+    assert!(harness.requests.is_empty(), "read on: {asked}");
+    assert_eq!(asked, 4);
+    reads_ended(&mut harness, idle).await;
+    audit(&mut harness);
+    assert_eq!(probed_tokens(&harness, followed), Vec::<u16>::new());
+    assert_eq!(harness.stored(followed, token(12)), None);
 }
