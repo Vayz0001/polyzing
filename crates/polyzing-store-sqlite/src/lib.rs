@@ -27,6 +27,7 @@ pub mod migrate;
 pub mod outbox;
 pub mod positions;
 pub mod pragmas;
+pub mod public_replay;
 pub mod read_pool;
 pub mod retention;
 pub mod rules;

@@ -29,7 +29,7 @@ use axum::serve::{Listener, ListenerExt as _};
 use metrics_exporter_prometheus::PrometheusHandle;
 use polyzing_core::clock::{Clock, Sleep, UtcMillis};
 use polyzing_core::ids::Seq;
-use polyzing_core::seams::{NotConfigured, StopSignal, StopTrigger, stop_signal};
+use polyzing_core::seams::{StopSignal, StopTrigger, stop_signal};
 use polyzing_delivery::kinds::KindOpsRegistry;
 use polyzing_web::api::reader::CommittedReader;
 use polyzing_web::ctx::{AppCtx, StorageStatus, StorageView, WebSettings, WriterState};
@@ -41,6 +41,7 @@ use tokio::sync::watch;
 
 use super::{CompleteWebParts, Component, ComponentName, StartCtx, StartError, Task, TaskError};
 use crate::config::core::CoreConfig;
+use crate::public_replay::StoredPublicReplay;
 
 /// How long a write may make no progress before the connection is closed.
 pub const WRITE_STALL: Duration = Duration::from_secs(30);
@@ -100,7 +101,7 @@ pub async fn start(
         health: parts.health,
         market_search: parts.market_search,
         wallet_status: parts.wallet_status,
-        public_replay: Arc::new(NotConfigured),
+        public_replay: Arc::new(StoredPublicReplay::new(ctx.store.clone())),
         destination_kinds: Arc::new(kinds),
         api_key_pepper: Arc::new(SecretBox::new(Box::new(
             *ctx.keys.api_key_pepper.expose_secret(),

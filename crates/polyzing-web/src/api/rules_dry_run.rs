@@ -39,11 +39,12 @@ use polyzing_core::event::alert::{AlertTransition, TransitionKind, alert_id, tra
 use polyzing_core::event::connector::ConnectorEventIn;
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::json::alert_v1;
-use polyzing_core::event::kinds::{EventKind, MarketLink, MarketRef, SystemEvent};
+use polyzing_core::event::kinds::{EventKind, MarketLink, MarketRef, Role, SystemEvent, TradeLeg};
 use polyzing_core::ids::{
-    ConfigRevision, DestinationId, EventId, ListId, ProtocolVersion, RuleId, RuleVersion, SourceId,
-    StateGeneration, TenantId,
+    BlockNumber, ConfigRevision, DestinationId, EventId, ListId, ProtocolVersion, RuleId,
+    RuleVersion, SourceId, StateGeneration, TenantId,
 };
+use polyzing_core::money::{FixedPoint, Side, parse_strict};
 use polyzing_core::render::format::{HumanAlert, RenderSpec};
 use polyzing_core::render::text;
 use polyzing_core::rules::ast::{ListKind, RuleBody, RuleStatus};
@@ -65,7 +66,7 @@ use polyzing_core::time::parse_rfc3339;
 use polyzing_store::alerts::{AlertDetail, AlertState};
 use polyzing_store::auth::ApiScope;
 use polyzing_store::error::StoreError;
-use polyzing_store::events::StoredEvent;
+use polyzing_store::events::{StoredEvent, StoredPublicEvent};
 use polyzing_store::outbox::{DeliveryRecord, DeliveryStatus};
 use polyzing_store::rules::{ConfigSnapshot, StoredRule, StoredRuleVersion, SuppressionRow};
 use serde::Deserialize;
@@ -998,8 +999,146 @@ impl RefResolver for TenantConfig {
 // --- Stored events back to envelopes -----------------------------------------------------------
 
 /// Why a stored event could not be read back: its payload does not have the shape
-/// `event_v1` writes.
-struct Unreadable(&'static str);
+/// `event_v1` writes, or its fact type is not replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Unreadable(pub &'static str);
+
+/// The envelope the engine evaluated for a stored public row: a trade leg or a listed market,
+/// read back from its `polyzing.event/v1` payload. The store-backed `PublicReplay` reads rows
+/// with it. Other fact types are refused: their stored payload leaves out fields the evaluator
+/// reads (a position change's fill and costs, a lifecycle stage's tags).
+///
+/// # Errors
+///
+/// [`Unreadable`] for a payload `event_v1` did not write, or another fact type.
+pub fn public_envelope(row: &StoredPublicEvent) -> Result<Envelope, Unreadable> {
+    let top = row
+        .payload
+        .as_object()
+        .ok_or(Unreadable("the payload is not an object"))?;
+    let payload = top
+        .get("payload")
+        .and_then(Value::as_object)
+        .ok_or(Unreadable("no payload object"))?;
+    let kind = match row.kind.as_str() {
+        "trade_leg" => EventKind::TradeLeg(trade_leg(payload)?),
+        "market_listed" => EventKind::MarketListed(market_ref(payload)?),
+        _ => return Err(Unreadable("a public fact type that is not replayed")),
+    };
+    let finality = match top.get("finality").and_then(Value::as_str) {
+        Some("pending") => Finality::Pending,
+        Some("provisional") => Finality::Provisional,
+        Some("final") => Finality::Final,
+        Some("not_applicable") => Finality::NotApplicable,
+        _ => return Err(Unreadable("an unknown finality")),
+    };
+    Ok(Envelope {
+        schema: SchemaVersion::V1,
+        id: row.id,
+        fact_key: row.fact_key.clone(),
+        revision: row.revision,
+        scope: Scope::Public,
+        source: public_source(top.get("source"))?,
+        occurred_at: row.occurred_at,
+        observed_at: row.observed_at,
+        finality,
+        delayed: top
+            .get("delayed")
+            .and_then(Value::as_bool)
+            .ok_or(Unreadable("no delayed flag"))?,
+        kind,
+    })
+}
+
+/// A public row's source: a chain provider, the Data API, Gamma or the CLOB.
+fn public_source(source: Option<&Value>) -> Result<SourceRef, Unreadable> {
+    let source = source
+        .and_then(Value::as_object)
+        .ok_or(Unreadable("no source"))?;
+    match source.get("kind").and_then(Value::as_str) {
+        Some("chain") => Ok(SourceRef::Chain {
+            provider: source
+                .get("provider")
+                .and_then(Value::as_str)
+                .ok_or(Unreadable("a chain source without its provider"))?
+                .to_owned(),
+        }),
+        Some("data_api") => Ok(SourceRef::DataApi),
+        Some("gamma") => Ok(SourceRef::Gamma),
+        Some("clob") => Ok(SourceRef::Clob),
+        _ => Err(Unreadable("not a public source")),
+    }
+}
+
+/// A trade leg's payload, every member as `event_v1` writes it.
+fn trade_leg(leg: &Map<String, Value>) -> Result<TradeLeg, Unreadable> {
+    fn parsed<T: std::str::FromStr>(
+        leg: &Map<String, Value>,
+        key: &str,
+        why: &'static str,
+    ) -> Result<T, Unreadable> {
+        leg.get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| text.parse().ok())
+            .ok_or(Unreadable(why))
+    }
+    fn amount<T: FixedPoint>(
+        leg: &Map<String, Value>,
+        key: &str,
+        why: &'static str,
+    ) -> Result<T, Unreadable> {
+        leg.get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| parse_strict(text).ok())
+            .ok_or(Unreadable(why))
+    }
+    let text = |key| leg.get(key).and_then(Value::as_str);
+    let block_hash = match leg.get("block_hash") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(parsed(leg, "block_hash", "a bad block hash")?),
+    };
+    Ok(TradeLeg {
+        protocol: protocol(text("protocol"))?,
+        exchange: parsed(leg, "exchange", "a bad exchange")?,
+        tx: parsed(leg, "tx", "a bad transaction")?,
+        block: BlockNumber::new(
+            leg.get("block")
+                .and_then(Value::as_u64)
+                .ok_or(Unreadable("a bad block"))?,
+        ),
+        block_hash,
+        wallet: parsed(leg, "wallet", "a bad wallet")?,
+        role: match text("role") {
+            Some("taker") => Role::Taker,
+            Some("maker") => Role::Maker,
+            _ => return Err(Unreadable("an unknown role")),
+        },
+        side: match text("side") {
+            Some("buy") => Side::Buy,
+            Some("sell") => Side::Sell,
+            _ => return Err(Unreadable("an unknown side")),
+        },
+        token: parsed(leg, "token", "a bad token")?,
+        shares: amount(leg, "shares", "bad shares")?,
+        notional: amount(leg, "notional", "a bad notional")?,
+        price: amount(leg, "price", "a bad price")?,
+        fills: leg
+            .get("fills")
+            .and_then(Value::as_u64)
+            .and_then(|fills| u16::try_from(fills).ok())
+            .ok_or(Unreadable("a bad fill count"))?,
+        market: market_link(leg.get("market"))?,
+    })
+}
+
+fn protocol(name: Option<&str>) -> Result<ProtocolVersion, Unreadable> {
+    match name {
+        Some("ctf_v1") => Ok(ProtocolVersion::CtfV1),
+        Some("pm_v2") => Ok(ProtocolVersion::PmV2),
+        _ => Err(Unreadable("an unknown protocol")),
+    }
+}
 
 /// The envelope the engine evaluated for a stored connector or system event, read back from its
 /// `polyzing.event/v1` payload with its market enrichment.
@@ -1118,35 +1257,37 @@ fn market_link(link: Option<&Value>) -> Result<MarketLink, Unreadable> {
         .ok_or(Unreadable("a market link without a condition"))?;
     match text("link") {
         Some("combo") => Ok(MarketLink::Combo { condition_id }),
-        Some("known") => {
-            let tags = link
-                .get("tags")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|tag| tag.as_str().and_then(|tag| tag.parse().ok()))
-                .collect::<Option<Vec<_>>>()
-                .ok_or(Unreadable("a market tag does not parse"))?;
-            let end_date = match text("end_date") {
-                None => None,
-                Some(at) => Some(parse_rfc3339(at).map_err(|_| Unreadable("a bad end date"))?),
-            };
-            let protocol = match text("protocol") {
-                Some("ctf_v1") => ProtocolVersion::CtfV1,
-                Some("pm_v2") => ProtocolVersion::PmV2,
-                _ => return Err(Unreadable("an unknown protocol")),
-            };
-            Ok(MarketLink::Known(MarketRef {
-                condition_id,
-                question: text("question").unwrap_or_default().to_owned(),
-                outcome: text("outcome").map(str::to_owned),
-                tags,
-                end_date,
-                protocol,
-            }))
-        }
+        Some("known") => market_ref(link).map(MarketLink::Known),
         _ => Err(Unreadable("an unknown market link")),
     }
+}
+
+/// A market as `event_v1` writes it: a known market link's members, or a listed market.
+fn market_ref(market: &Map<String, Value>) -> Result<MarketRef, Unreadable> {
+    let text = |key| market.get(key).and_then(Value::as_str);
+    let condition_id = text("condition_id")
+        .and_then(|id| id.parse().ok())
+        .ok_or(Unreadable("a market without a condition"))?;
+    let tags = market
+        .get("tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|tag| tag.as_str().and_then(|tag| tag.parse().ok()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Unreadable("a market tag does not parse"))?;
+    let end_date = match text("end_date") {
+        None => None,
+        Some(at) => Some(parse_rfc3339(at).map_err(|_| Unreadable("a bad end date"))?),
+    };
+    Ok(MarketRef {
+        condition_id,
+        question: text("question").unwrap_or_default().to_owned(),
+        outcome: text("outcome").map(str::to_owned),
+        tags,
+        end_date,
+        protocol: protocol(text("protocol"))?,
+    })
 }
 
 #[cfg(test)]
