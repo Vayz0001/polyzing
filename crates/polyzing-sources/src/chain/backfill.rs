@@ -13,14 +13,18 @@
 //!
 //! A held log the sequencer lets lapse, its block [`RETAINED_BLOCKS`] below the head while its
 //! wallet waited ([`Release::Lapsed`]), was never released, so nothing of it reached the ledger,
-//! and finality stayed below its block while it was held. Its key forgotten, the sweep finality
-//! waits for takes it as a late log, once and in block order with the other late logs, as any log
-//! below the floor, and the position stays exact. The ledger records each lapsed wallet, token and
-//! block, and clears it when [`LedgerLogs::Late`] hands that pair's log at that block; a finality
-//! step at or past the block that still finds it makes the position `Unknown(finality_stalled)`,
-//! so a sweep that missed the log never leaves a wrong size `Known`. Pending state the cap drops
-//! is different: those logs were released, so a late copy could not be told from them, and their
-//! wallets are stalled.
+//! and finality stayed below its block while it was held. The chain task keeps the log owed to
+//! the ledger, and finality below its block, until it arrives. Its key forgotten, the sweep of its
+//! block takes it as a late log, once and in block order with the other late logs, as any log
+//! below the floor, and the position stays exact. A range that leaves it out does not settle it:
+//! the sweep's check asks the providers for its block by hash, and what they return goes on late
+//! the same way. When none returns it under the block's canonical hash, its followed wallets are
+//! stalled (`Unknown(finality_stalled)`) and finality goes on; another hash there means a reorg
+//! took it, and nothing is owed. The ledger also records each lapsed wallet, token and block, and
+//! clears it when [`LedgerLogs::Late`] hands that pair's log at that block; a finality step at or
+//! past the block that still finds it makes the position `Unknown(finality_stalled)`, so a missed
+//! log never leaves a wrong size `Known`. Pending state the cap drops is different: those logs
+//! were released, so a late copy could not be told from them, and their wallets are stalled.
 //!
 //! [`Release::Lapsed`]: crate::chain::sequencer::Release::Lapsed
 //! [`LedgerLogs::Late`]: crate::chain::pipeline::LedgerLogs::Late

@@ -295,6 +295,15 @@ pub(crate) struct Model {
     pub(crate) range_omit_logs: HashSet<(u64, usize)>,
     /// Logs, by block and index in it, both providers leave out of every `eth_getLogs`.
     pub(crate) omit_logs: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, the next `eth_getLogs` by block hash whose filter matches
+    /// them leaves out, on whichever provider asks; each is left out once, then taken off.
+    pub(crate) hash_omit_once: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, the hot provider returns marked removed from every
+    /// `eth_getLogs` by block hash whose filter matches them.
+    pub(crate) hot_hash_removed: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, the hot provider returns from every `eth_getLogs` by
+    /// block hash whose filter matches them with their data cut in half: valid hex, no event.
+    pub(crate) hot_hash_malformed: HashSet<(u64, usize)>,
     /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
     /// backfill.
     pub(crate) fail_sweeps: bool,
@@ -572,6 +581,7 @@ impl Model {
             }
         };
         let mut found = Vec::new();
+        let mut omitted_once = Vec::new();
         for n in range {
             let Some(mined) = self.mined_on(n, hot) else {
                 continue;
@@ -587,10 +597,28 @@ impl Model {
                     || (hot
                         && (self.hot_omit.contains(&spec.tx)
                             || self.hot_omit_logs.contains(&(n, index))));
-                if !omitted && matches(filter, spec) {
-                    found.push(self.log_json(n, index, spec, false, &hash));
+                if omitted || !matches(filter, spec) {
+                    continue;
                 }
+                if filter.get("blockHash").is_some() && self.hash_omit_once.contains(&(n, index)) {
+                    omitted_once.push((n, index));
+                    continue;
+                }
+                let removed = hot
+                    && filter.get("blockHash").is_some()
+                    && self.hot_hash_removed.contains(&(n, index));
+                let mut log = self.log_json(n, index, spec, removed, &hash);
+                if hot
+                    && filter.get("blockHash").is_some()
+                    && self.hot_hash_malformed.contains(&(n, index))
+                {
+                    log["data"] = Value::from(hex(&spec.data[..spec.data.len() / 2]));
+                }
+                found.push(log);
             }
+        }
+        for once in omitted_once {
+            self.hash_omit_once.remove(&once);
         }
         RpcReply::Result(Value::Array(found))
     }
@@ -648,6 +676,8 @@ fn is_trades_filter(filter: &Value) -> bool {
 /// What the fake engine booked, across restarts.
 #[derive(Debug, Default)]
 pub(crate) struct Book {
+    /// The block and wallet of every `Release::Lapsed` the ledger got, in order.
+    pub(crate) lapsed: Vec<(u64, Wallet)>,
     /// First sightings and reinstatements, per fact.
     pub(crate) alerts: BTreeMap<FactKey, u32>,
     pub(crate) retracted: Vec<FactKey>,
@@ -950,7 +980,10 @@ impl WalletLedger for Positions {
                         deltas.retain(|(key, ..)| *key != log.log.key);
                     }
                 }
-                Release::Lapsed(_) | Release::GaveUp(_) => {}
+                Release::Lapsed(pair) => lock(&self.book)
+                    .lapsed
+                    .push((pair.block.get(), pair.wallet)),
+                Release::GaveUp(_) => {}
             }
         }
         Vec::new()
@@ -1924,6 +1957,27 @@ impl Rig {
             self.sent += notify_log(&[&self.hot], &spec, &note).await;
         }
         self.settle().await;
+    }
+
+    /// As [`Rig::removed_at`], sent to whichever fake carries each log, and waiting only until
+    /// the chain task read the removals, not for its jobs, which may be held up on purpose.
+    pub(crate) async fn removed_quietly(&mut self, n: u64, hash: &str, logs: &[(usize, Spec)]) {
+        let notes: Vec<(Spec, Value)> = {
+            let model = self.model();
+            logs.iter()
+                .map(|(index, spec)| (spec.clone(), model.log_json(n, *index, spec, true, hash)))
+                .collect()
+        };
+        for (spec, note) in notes {
+            self.sent += notify_log(&[&self.hot, &self.standby], &spec, &note).await;
+        }
+        let sent = self.sent;
+        let read = self.until_stats(|stats| stats.logs_read >= sent).await;
+        assert!(
+            matches!(read, Waited::Done),
+            "the chain task never read the removals: {:?}",
+            self.stats()
+        );
     }
 
     /// Blocks pass, two seconds each, until `check` holds, for at most `blocks` blocks.
@@ -4035,6 +4089,25 @@ async fn follows_from_one_block_still_leave_the_leg_between_them_to_s1_s_cap() {
 /// provider name; the clock one second before a sweep is due; and 406 blocks mined that no
 /// socket announced, block `n` holding `logs`. Returns `n`.
 async fn sockets_406_blocks_behind(rig: &mut Rig, logs: Vec<Spec>) -> u64 {
+    standby_alone_before_a_sweep(rig).await;
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        for _ in 0..404 {
+            model.mine(Vec::new());
+        }
+        let n = model.mine(logs);
+        model.mine(Vec::new());
+        n
+    };
+    assert_eq!(rig.model().head, before + 406);
+    n
+}
+
+/// S1 refused, so its gap stays open and every sweep reads the head over HTTPS; the hot provider
+/// down, so the standby carries the wallet's sockets and serves the sweeps under the same
+/// provider name; and the clock one second before a sweep is due.
+async fn standby_alone_before_a_sweep(rig: &mut Rig) {
     rig.start_live().await;
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
@@ -4081,18 +4154,6 @@ async fn sockets_406_blocks_behind(rig: &mut Rig, logs: Vec<Spec>) -> u64 {
         rig.tick_alive().await;
         rig.settle().await;
     }
-    let before = rig.model().head;
-    let n = {
-        let mut model = rig.model();
-        for _ in 0..404 {
-            model.mine(Vec::new());
-        }
-        let n = model.mine(logs);
-        model.mine(Vec::new());
-        n
-    };
-    assert_eq!(rig.model().head, before + 406);
-    n
 }
 
 /// Sends `spec`, the log at `index` of block `n`, to the one socket subscription that carries
@@ -4122,6 +4183,146 @@ async fn sweep_took_head(rig: &mut Rig, head: u64) -> bool {
         }
     }
     false
+}
+
+/// The standby alone before a sweep (see [`standby_alone_before_a_sweep`]); block `n`, the first
+/// past the sockets' head, holds a transfer into `followed`, which the range `eth_getLogs` leaves
+/// out when `omitted`; 401 empty blocks follow that no socket announced. The socket brings the
+/// transfer, and its group is still open when a sweep takes the HTTPS head `n + 401`: the late
+/// floor passes the group, and its held transfer lapses. Returns `n`.
+async fn an_open_group_lapses_at_an_https_head(
+    rig: &mut Rig,
+    followed: Wallet,
+    omitted: bool,
+) -> u64 {
+    standby_alone_before_a_sweep(rig).await;
+    let into = Spec::transfer(70_001, wallet(60), followed, 9, 5_000_000);
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        let n = model.mine(vec![into.clone()]);
+        for _ in 0..401 {
+            model.mine(Vec::new());
+        }
+        n
+    };
+    assert_eq!(n, before + 1);
+    if omitted {
+        rig.model().range_omit_logs.insert((n, 0));
+    }
+    send_log(rig, n, 0, &into).await;
+    assert!(
+        sweep_took_head(rig, n + 401).await,
+        "precondition: a sweep took the HTTPS head while the group was open"
+    );
+    assert!(
+        rig.book().lapsed.contains(&(n, followed)),
+        "precondition: the held transfer lapsed; {:?}",
+        rig.book().lapsed
+    );
+    n
+}
+
+/// Asserts that the ledger took the transfer into `followed` at `n` once and in order, with
+/// nothing stalled.
+fn took_once_in_order(rig: &Rig, followed: Wallet, n: u64) {
+    let book = rig.book();
+    assert_eq!(
+        book.pair_trace
+            .get(&(followed, TokenId::from_be_bytes(word(9))))
+            .cloned()
+            .unwrap_or_default(),
+        vec![(n, 0, 5_000_000)],
+        "the lapsed transfer reaches the ledger once"
+    );
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}
+
+/// A group an HTTPS head lapsed is owed to the ledger: the range leaves its log out, so the check
+/// asks for its block by hash and hands the log on late before finality passes the block.
+#[tokio::test]
+async fn an_https_head_that_lapses_an_open_group_the_range_omits_recovers_its_log() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    let n = an_open_group_lapses_at_an_https_head(&mut rig, followed, true).await;
+    rig.until("finality passes block n", 400, |rig| rig.cursor() > n)
+        .await;
+    took_once_in_order(&rig, followed, n);
+}
+
+/// The same lapse, with a range that returns the log: the sweep hands it on late, once.
+#[tokio::test]
+async fn an_https_head_that_lapses_an_open_group_hands_its_log_on_late() {
+    let followed = wallet(45);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    let n = an_open_group_lapses_at_an_https_head(&mut rig, followed, false).await;
+    rig.until("finality passes block n", 400, |rig| rig.cursor() > n)
+        .await;
+    took_once_in_order(&rig, followed, n);
+}
+
+/// A group an HTTPS head lapsed at `n`, the range leaving its log out, while the next block's
+/// transfer of the same wallet and token is retained and comes on the socket after the lapse: the
+/// ledger takes the lapsed transfer first, whenever the next one is released.
+#[tokio::test]
+async fn a_lapsed_transfer_reaches_the_ledger_before_the_next_block_of_its_pair() {
+    let followed = wallet(46);
+    let mut rig = Rig::new(interest(
+        &[SourcePart::TakerTrades, SourcePart::WalletActivity],
+        &[followed],
+    ))
+    .await;
+    standby_alone_before_a_sweep(&mut rig).await;
+    let into = Spec::transfer(70_011, wallet(60), followed, 9, 5_000_000);
+    let out = Spec::transfer(70_012, followed, wallet(61), 9, 5_000_000);
+    let before = rig.model().head;
+    let n = {
+        let mut model = rig.model();
+        let n = model.mine(vec![into.clone()]);
+        model.mine(vec![out.clone()]);
+        for _ in 0..400 {
+            model.mine(Vec::new());
+        }
+        n
+    };
+    assert_eq!(n, before + 1);
+    rig.model().range_omit_logs.insert((n, 0));
+    send_log(&mut rig, n, 0, &into).await;
+    assert!(
+        sweep_took_head(&mut rig, n + 401).await,
+        "precondition: a sweep took the HTTPS head while the group was open"
+    );
+    assert!(
+        rig.book().lapsed.contains(&(n, followed)),
+        "precondition: the transfer at {n} lapsed; {:?}",
+        rig.book().lapsed
+    );
+    send_log(&mut rig, n + 1, 0, &out).await;
+    rig.until("finality passes both blocks", 400, |rig| {
+        rig.cursor() > n + 1
+    })
+    .await;
+    let book = rig.book();
+    assert_eq!(
+        book.pair_trace
+            .get(&(followed, TokenId::from_be_bytes(word(9))))
+            .cloned()
+            .unwrap_or_default(),
+        vec![(n, 0, 5_000_000), (n + 1, 0, 0)],
+        "the ledger takes the lapsed transfer before the next block's"
+    );
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
 }
 
 /// A block's two transfers of one wallet and token come on two subscriptions of one socket, the

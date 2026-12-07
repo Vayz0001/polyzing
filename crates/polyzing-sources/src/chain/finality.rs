@@ -7,11 +7,13 @@
 //! stale, the range's last header
 //! and every running filter's logs over the range, and the facts `seen_facts` holds in it. The
 //! chain task then hands the logs to the sequencer, so a log missed live goes out `delayed`, and
-//! lists what it released or the engine recorded in the range that the sweep lacks. The second
-//! phase reads the canonical header of each such block: another hash is positive evidence of a
-//! reorg, and the fact is retracted; the same hash means a provider left a log out, so another
-//! provider is asked for the block and a log still missing is counted, never retracted. Only then
-//! does the finality step go out, never past the sequencer's lowest held block.
+//! lists what it released or the engine recorded in the range, and the held logs the sequencer
+//! let lapse that it still owes the ledger, that the sweep lacks. The second phase reads the
+//! canonical header of each such block: another hash is positive evidence of a reorg, and the
+//! fact is retracted; the same hash means a provider left a log out, so another provider is asked
+//! for the block and a log still missing is counted, never retracted, and a lapsed one stalls its
+//! wallets. Only then does the finality step go out, never past the sequencer's lowest held block
+//! or a lapsed log still owed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
@@ -29,7 +31,7 @@ use tracing::warn;
 
 use crate::chain::backfill::{FetchError, on_first};
 use crate::chain::coverage::capped_start;
-use crate::chain::decode::{ChainEvent, DecodedLog};
+use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
 use crate::chain::legs::LegId;
 use crate::chain::provider::Provider;
 use crate::chain::rpc::{BlockTag, LogFilter};
@@ -130,13 +132,15 @@ pub fn leg_identity(key: &FactKey) -> Option<(TxHash, Wallet, TokenId, Side, Rol
     ))
 }
 
-/// What finality has not confirmed yet: every log released from a block not yet swept, and the
-/// newest pending envelope of every leg.
+/// What finality has not confirmed yet: every log released from a block not yet swept, the
+/// newest pending envelope of every leg, and every held log the sequencer let lapse that is
+/// still owed to the ledger.
 #[derive(Debug, Default)]
 pub struct Pending {
     logs: BTreeMap<BlockNumber, Vec<SequencedLog>>,
     legs: BTreeMap<BlockNumber, HashMap<FactKey, Envelope>>,
     leg_blocks: HashMap<FactKey, BlockNumber>,
+    lapsed: BTreeMap<BlockNumber, Vec<SequencedLog>>,
 }
 
 impl Pending {
@@ -166,6 +170,67 @@ impl Pending {
                 Release::Lapsed(_) | Release::GaveUp(_) => {}
             }
         }
+    }
+
+    /// Owes the ledger each held log the sequencer let lapse ([`Sequencer::take_lapsed`]): it
+    /// was never released, so it must reach the ledger late before finality passes its block.
+    /// The pending cap never drops one, since the late floor that lapsed it is that far back
+    /// already; the chain task gives one up only once more blocks are owed than the cap allows
+    /// ([`Pending::take_lapsed_over`]).
+    ///
+    /// [`Sequencer::take_lapsed`]: crate::chain::sequencer::Sequencer::take_lapsed
+    pub fn owe(&mut self, lapsed: Vec<SequencedLog>) {
+        for log in lapsed {
+            let owed = self.lapsed.entry(log.log.block).or_default();
+            if owed.iter().all(|held| held.log.key != log.log.key) {
+                owed.push(log);
+            }
+        }
+    }
+
+    /// The lapsed logs still owed, of blocks up to `to`.
+    pub fn lapsed_through(&self, to: BlockNumber) -> impl Iterator<Item = &SequencedLog> + '_ {
+        self.lapsed.range(..=to).flat_map(|(_, logs)| logs)
+    }
+
+    /// Every lapsed log still owed.
+    pub fn lapsed(&self) -> impl Iterator<Item = &SequencedLog> + '_ {
+        self.lapsed.values().flatten()
+    }
+
+    /// How many lapsed logs are still owed.
+    #[must_use]
+    pub fn lapsed_count(&self) -> usize {
+        self.lapsed.values().map(Vec::len).sum()
+    }
+
+    /// Takes the lapsed logs still owed of the lowest blocks while more than `blocks` blocks
+    /// owe some: they are given up, which bounds what a long stall keeps. The bound counts owed
+    /// blocks, not their distance from the head, so a head that jumps after an outage leaves what
+    /// is owed to the sweeps that resume.
+    pub fn take_lapsed_over(&mut self, blocks: u64) -> Vec<SequencedLog> {
+        let mut given_up = Vec::new();
+        while u64::try_from(self.lapsed.len()).is_ok_and(|owed| owed > blocks) {
+            if let Some((_, logs)) = self.lapsed.pop_first() {
+                given_up.extend(logs);
+            }
+        }
+        given_up
+    }
+
+    /// Owes the lapsed log `key` of `block` no more: it reached the ledger late, or its block
+    /// turned out to hold it under no canonical hash. Returns whether it was owed.
+    pub fn settle_lapsed(&mut self, block: BlockNumber, key: &LogKey) -> bool {
+        let Some(owed) = self.lapsed.get_mut(&block) else {
+            return false;
+        };
+        let before = owed.len();
+        owed.retain(|log| log.log.key != *key);
+        let settled = owed.len() < before;
+        if owed.is_empty() {
+            self.lapsed.remove(&block);
+        }
+        settled
     }
 
     /// Records the leg envelope just sent for `block`: a pending one waits for its confirmation,
@@ -226,10 +291,11 @@ impl Pending {
     /// Forgets every log up to `through`, which finality has swept.
     pub fn prune_through(&mut self, through: BlockNumber) {
         self.logs = self.logs.split_off(&next(through));
+        self.lapsed = self.lapsed.split_off(&next(through));
     }
 
-    /// Drops everything below `floor`, past the pending cap; returns the wallets whose S2/S3
-    /// state was dropped.
+    /// Drops everything below `floor`, past the pending cap, but the lapsed logs still owed;
+    /// returns the wallets whose S2/S3 state was dropped.
     pub fn drop_below(&mut self, floor: BlockNumber) -> BTreeSet<Wallet> {
         let kept = self.logs.split_off(&floor);
         let dropped = std::mem::replace(&mut self.logs, kept);
@@ -313,6 +379,10 @@ impl Evidence {
 pub enum Lacking {
     /// A log the sequencer released, still pending.
     Held(SequencedLog),
+    /// A held log the sequencer let lapse, owed to the ledger (`Pending::owe`). The check asks
+    /// for its block by hash; a canonical block that still lacks it stalls its wallets, and
+    /// another hash there owes it no more.
+    Lapsed(SequencedLog),
     /// A leg `seen_facts` holds at `hash` that is not pending here, such as after a restart.
     Seen {
         /// The leg.
@@ -340,7 +410,7 @@ impl Lacking {
     #[must_use]
     pub const fn block(&self) -> BlockNumber {
         match self {
-            Self::Held(log) => log.log.block,
+            Self::Held(log) | Self::Lapsed(log) => log.log.block,
             Self::Seen { block, .. } | Self::Retracted { block, .. } => *block,
         }
     }
@@ -349,7 +419,7 @@ impl Lacking {
     #[must_use]
     pub const fn hash(&self) -> BlockHash {
         match self {
-            Self::Held(log) => log.log.key.block_hash,
+            Self::Held(log) | Self::Lapsed(log) => log.log.key.block_hash,
             Self::Seen { hash, .. } | Self::Retracted { hash, .. } => *hash,
         }
     }
@@ -708,9 +778,16 @@ fn last_swept(from: BlockNumber, finalized: BlockNumber) -> BlockNumber {
 pub struct Checks {
     /// The blocks whose canonical header to read.
     pub headers: BTreeSet<BlockNumber>,
-    /// Blocks to ask another provider for, with the subscription its logs go in under and the
-    /// filter of what is missing, when their hash turns out canonical.
-    pub retries: Vec<(BlockNumber, BlockHash, Subscription, LogFilter)>,
+    /// Blocks to ask another provider for, with the subscription its logs go in under, the
+    /// filter of what is missing and the keys of the lapsed logs it must bring, when their hash
+    /// turns out canonical.
+    pub retries: Vec<(
+        BlockNumber,
+        BlockHash,
+        Subscription,
+        LogFilter,
+        BTreeSet<LogKey>,
+    )>,
 }
 
 /// What the second phase found.
@@ -718,9 +795,9 @@ pub struct Checks {
 pub struct Checked {
     /// The canonical headers read.
     pub headers: BTreeMap<BlockNumber, ChainBlock>,
-    /// What the other providers returned for the retried blocks: by whom, and the subscription
-    /// it goes in under.
-    pub refetched: Vec<(ProviderName, Subscription, RawLog)>,
+    /// What the other providers returned for the retried blocks that decodes: by whom, and the
+    /// subscription it goes in under.
+    pub refetched: Vec<(ProviderName, Subscription, DecodedLog)>,
 }
 
 /// The second phase: canonical headers from the first provider that is final through every one
@@ -729,7 +806,11 @@ pub struct Checked {
 /// a provider that does not count its block as final: one on another fork shows another hash. A
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
 /// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
-/// `Round::unconfirmed`).
+/// `Round::unconfirmed`). A lapsed held log it still lacks stalls its wallets instead, so an
+/// answer that brings other logs of the block, or a lapsed key only marked removed or in a copy
+/// `decoder` cannot decode, but not a usable copy of every lapsed key asked for is no proof: the
+/// next provider is asked too, until every one came or none is left. A log that does not decode
+/// is counted by `decoder` and left out.
 ///
 /// # Errors
 ///
@@ -739,6 +820,7 @@ pub async fn check(
     providers: &[Arc<Provider>],
     swept_by: &ProviderName,
     checks: &Checks,
+    decoder: &Decoder,
 ) -> Result<Checked, FetchError> {
     let last = checks.headers.last().copied();
     let (_, headers) = on_first(providers, |provider| async move {
@@ -775,11 +857,12 @@ pub async fn check(
     let mut retry_on = providers.to_vec();
     retry_on.sort_by_key(|provider| provider.config().name() == swept_by);
     let mut refetched = Vec::new();
-    for (block, hash, subscription, filter) in &checks.retries {
+    for (block, hash, subscription, filter, wanted) in &checks.retries {
         let canonical = headers.get(block).map(|header: &ChainBlock| header.hash);
         if canonical != Some(*hash) {
             continue;
         }
+        let mut outstanding = wanted.clone();
         for provider in &retry_on {
             let name = provider.config().name();
             match provider.get_logs_at(filter, *hash).await {
@@ -787,11 +870,26 @@ pub async fn check(
                 // too: no evidence either way, so the next provider is asked.
                 Ok(logs) if logs.is_empty() => {}
                 Ok(logs) => {
+                    let decoded: Vec<DecodedLog> = logs
+                        .iter()
+                        .filter_map(|raw| decoder.decode(raw).ok())
+                        .collect();
+                    // A log marked removed under a canonical hash, or one that does not decode,
+                    // recovers nothing: only a live copy of the block asked for is handed on.
+                    for log in decoded
+                        .iter()
+                        .filter(|log| !log.removed && log.key.block_hash == *hash)
+                    {
+                        outstanding.remove(&log.key);
+                    }
                     refetched.extend(
-                        logs.into_iter()
-                            .map(|raw| (name.clone(), *subscription, raw)),
+                        decoded
+                            .into_iter()
+                            .map(|log| (name.clone(), *subscription, log)),
                     );
-                    break;
+                    if outstanding.is_empty() {
+                        break;
+                    }
                 }
                 Err(error) => warn!(
                     provider = %name,
@@ -807,10 +905,11 @@ pub async fn check(
 
 #[cfg(test)]
 mod tests {
-    use polyzing_core::ids::{TokenId, TxHash};
-    use polyzing_core::money::Side;
+    use polyzing_core::ids::{ProtocolVersion, TokenId, TxHash};
+    use polyzing_core::money::{Shares, Side};
 
     use super::*;
+    use crate::chain::decode::{Transfer, TransferItem};
 
     fn n(number: u64) -> BlockNumber {
         BlockNumber::new(number)
@@ -876,6 +975,87 @@ mod tests {
         assert_eq!(last_swept(n(100), n(1_000)), n(399));
         assert_eq!(last_swept(n(100), n(399)), n(399));
         assert_eq!(last_swept(n(u64::MAX - 5), n(u64::MAX)), n(u64::MAX));
+    }
+
+    fn lapsed(block: u64, index: u32) -> SequencedLog {
+        let wallet = Wallet::from_bytes([7; 20]);
+        SequencedLog {
+            provider: ProviderName::new("alpha").unwrap(),
+            subscription: Subscription {
+                stream: Stream::WalletTransfers,
+                chunk: 0,
+            },
+            log: DecodedLog {
+                key: LogKey {
+                    block_hash: BlockHash::from_bytes([u8::try_from(block % 256).unwrap(); 32]),
+                    tx: TxHash::from_bytes([3; 32]),
+                    log_index: index,
+                },
+                block: n(block),
+                removed: false,
+                event: ChainEvent::Transfer(Transfer {
+                    ledger: wallet,
+                    protocol: ProtocolVersion::CtfV1,
+                    operator: wallet,
+                    from: wallet,
+                    to: Wallet::from_bytes([8; 20]),
+                    items: vec![TransferItem {
+                        token: TokenId::from_be_bytes([2; 32]),
+                        amount: Shares::from_micros(1).unwrap(),
+                    }],
+                }),
+            },
+            delayed: false,
+            observed: 0,
+        }
+    }
+
+    #[test]
+    fn a_lapsed_log_is_owed_once_until_it_settles_or_finality_passes_it_never_past_the_cap() {
+        let mut pending = Pending::new();
+        let (first, second, later) = (lapsed(10, 1), lapsed(10, 2), lapsed(12, 0));
+        pending.owe(vec![first.clone(), second.clone()]);
+        pending.owe(vec![first.clone(), later.clone()]);
+        assert_eq!(pending.lapsed().count(), 3);
+        assert_eq!(
+            pending.lapsed_through(n(11)).cloned().collect::<Vec<_>>(),
+            [first.clone(), second.clone()]
+        );
+        // The pending cap drops what was released, never what is owed.
+        assert!(pending.drop_below(n(20)).is_empty());
+        assert_eq!(pending.lapsed().count(), 3);
+        assert!(pending.settle_lapsed(n(10), &first.log.key));
+        assert!(!pending.settle_lapsed(n(10), &first.log.key));
+        assert!(!pending.settle_lapsed(n(12), &second.log.key));
+        pending.prune_through(n(10));
+        assert_eq!(pending.lapsed().collect::<Vec<_>>(), [&later]);
+        assert!(pending.settle_lapsed(n(12), &later.log.key));
+        assert_eq!(pending.lapsed().count(), 0);
+    }
+
+    #[test]
+    fn owed_past_the_block_bound_the_lowest_blocks_are_given_up_whole() {
+        let mut pending = Pending::new();
+        assert!(pending.take_lapsed_over(0).is_empty());
+        let (first, second, middle, last) = (
+            lapsed(10, 1),
+            lapsed(10, 2),
+            lapsed(5_000, 0),
+            lapsed(90_000, 3),
+        );
+        pending.owe(vec![
+            last.clone(),
+            first.clone(),
+            middle.clone(),
+            second.clone(),
+        ]);
+        assert!(pending.take_lapsed_over(3).is_empty());
+        assert_eq!(pending.lapsed_count(), 4);
+        assert_eq!(pending.take_lapsed_over(2), [first, second]);
+        assert_eq!(pending.take_lapsed_over(1), [middle]);
+        assert_eq!(pending.lapsed().collect::<Vec<_>>(), [&last]);
+        assert_eq!(pending.take_lapsed_over(0), [last]);
+        assert_eq!(pending.lapsed_count(), 0);
     }
 
     #[test]

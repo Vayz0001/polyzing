@@ -20,7 +20,8 @@
 //! or is given up, since a position delta must come out in order. A removal
 //! orphans its whole block: the block's held logs are dropped, and a fetch of it is ignored until
 //! a live log of the block arrives again. Held logs and refetches the late floor passes are
-//! discarded and reported, never released out of order.
+//! discarded and reported, never released out of order; each discarded log is handed back whole
+//! ([`Sequencer::take_lapsed`]), so the chain task can ask for it again by its block's hash.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -138,7 +139,9 @@ pub enum Release {
     /// A released log that a reorg removed, as the removal notification carried it.
     Removed(SequencedLog),
     /// A held log's wallet and token, discarded unreleased because the late floor passed its
-    /// block: that position at that block is not known in order.
+    /// block: that position at that block is not known in order until the log comes again late.
+    /// The log itself comes out of [`Sequencer::take_lapsed`], for the chain task to ask for by
+    /// its block's hash when a sweep's range leaves it out.
     Lapsed(HeldPair),
     /// An outstanding refetch the late floor passed, given up; what it would have found is
     /// missing.
@@ -285,6 +288,12 @@ pub struct Sequencer {
     /// Each block hash seen, with its block and its [`SequencedLog::observed`] stamp.
     seen: HashMap<BlockHash, (BlockNumber, u64)>,
     outbox: Vec<Release>,
+    /// Held logs discarded unreleased, until [`Sequencer::take_lapsed`] takes them.
+    lapsed: Vec<SequencedLog>,
+    /// The block and the (wallet, token) pairs of each discarded held log not settled yet
+    /// ([`Sequencer::settle_lapsed`]): a later log of one of those pairs waits, so it never
+    /// reaches the ledger before the lapsed one comes late.
+    lapsed_pairs: BTreeMap<LogKey, (BlockNumber, Vec<(Wallet, TokenId)>)>,
     /// Keys below this block are forgotten, and a log arriving there is late.
     forgotten_below: BlockNumber,
     /// The last observation stamp handed out.
@@ -316,6 +325,8 @@ impl Sequencer {
             orphaned: HashMap::new(),
             seen: HashMap::new(),
             outbox: Vec::new(),
+            lapsed: Vec::new(),
+            lapsed_pairs: BTreeMap::new(),
             forgotten_below: BlockNumber::new(0),
             observed: 0,
             requests: 0,
@@ -580,16 +591,60 @@ impl Sequencer {
         true
     }
 
-    /// Forgets every released log at or below `block`, which finality has swept; a log arriving
-    /// there later is [`Arrival::Late`].
+    /// Forgets every released log at or below `block`, which finality has swept, and the lapsed
+    /// logs there; a log arriving there later is [`Arrival::Late`].
     pub fn prune_through(&mut self, block: BlockNumber) {
         self.forget_below(BlockNumber::new(block.get().saturating_add(1)));
+        self.lapsed_pairs.retain(|_, (lapsed, _)| *lapsed > block);
         self.release_ready();
+    }
+
+    /// The keys of the lapsed logs not settled yet that come before `log`, by block and log
+    /// index, and move one of its (wallet, token) pairs whose wallet `counts`: handed on now,
+    /// `log` passes each of them in that pair's order.
+    pub fn lapses_before(&self, log: &DecodedLog, counts: impl Fn(Wallet) -> bool) -> Vec<LogKey> {
+        let pairs: Vec<(Wallet, TokenId)> = self
+            .pairs(&log.event)
+            .into_iter()
+            .filter(|(wallet, _)| counts(*wallet))
+            .collect();
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let at = (log.block, log.key.log_index);
+        self.lapsed_pairs
+            .iter()
+            .filter(|(key, (block, lapsed))| {
+                (*block, key.log_index) < at && lapsed.iter().any(|pair| pairs.contains(pair))
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// The lapsed log `key` came late, or is owed no more: the later logs of its wallets and
+    /// tokens it held back go out in order. Returns whether it held any back.
+    pub fn settle_lapsed(&mut self, key: &LogKey) -> bool {
+        if self.lapsed_pairs.remove(key).is_none() {
+            return false;
+        }
+        self.release_ready();
+        true
     }
 
     /// Everything released since the last call, in release order.
     pub fn drain(&mut self) -> Vec<Release> {
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Every held log discarded unreleased since the last call, each once, in block and log index
+    /// order: the logs behind the [`Release::Lapsed`] pairs, with the block hash, subscription and
+    /// provider a refetch by hash needs. Each is kept until taken, so a caller takes them with
+    /// each [`Sequencer::drain`]. Until [`Sequencer::settle_lapsed`] settles it, or finality
+    /// passes its block, a lapsed log holds back the later logs of its wallets and tokens.
+    pub fn take_lapsed(&mut self) -> Vec<SequencedLog> {
+        let mut lapsed = std::mem::take(&mut self.lapsed);
+        lapsed.sort_by_key(|entry| (entry.log.block, entry.log.key.log_index, entry.log.key));
+        lapsed
     }
 
     /// The state of the log `key`, while it is retained.
@@ -989,7 +1044,8 @@ impl Sequencer {
 
     /// Releases closed logs in block order while no group of their block or an earlier one is
     /// open and no refetch of an earlier block is outstanding, skipping (and then blocking)
-    /// wallet-token pairs that an earlier held log or a paused wallet holds back. While an S3
+    /// wallet-token pairs that an earlier held log, an unsettled lapsed log or a paused wallet
+    /// holds back. While an S3
     /// refetch of a block is out, nothing of the block goes out.
     fn release_ready(&mut self) {
         self.release_ready_past(None);
@@ -1010,7 +1066,11 @@ impl Sequencer {
                 .iter()
                 .any(|(scope, request)| scope.waits() && request.refetch.block == *floor)
         });
-        let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
+        let mut blocked: HashSet<(Wallet, TokenId)> = self
+            .lapsed_pairs
+            .values()
+            .flat_map(|(_, pairs)| pairs.iter().copied())
+            .collect();
         let mut going: Vec<ReadyKey> = Vec::new();
         for (ready_key, entry) in &self.ready {
             let block = ready_key.0;
@@ -1107,15 +1167,15 @@ impl Sequencer {
         let mut lapsed: BTreeSet<HeldPair> = BTreeSet::new();
         for entry in discarded {
             self.tracked.remove(&entry.log.key);
-            lapsed.extend(
-                self.pairs(&entry.log.event)
-                    .into_iter()
-                    .map(|(wallet, token)| HeldPair {
-                        block: entry.log.block,
-                        wallet,
-                        token,
-                    }),
-            );
+            let pairs = self.pairs(&entry.log.event);
+            lapsed.extend(pairs.iter().map(|(wallet, token)| HeldPair {
+                block: entry.log.block,
+                wallet: *wallet,
+                token: *token,
+            }));
+            self.lapsed_pairs
+                .insert(entry.log.key, (entry.log.block, pairs));
+            self.lapsed.push(entry);
         }
         gave_up.sort_by(|a, b| {
             (a.block, a.subscription, a.block_hash).cmp(&(b.block, b.subscription, b.block_hash))
