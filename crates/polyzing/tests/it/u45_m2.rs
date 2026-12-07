@@ -790,6 +790,11 @@ async fn a_book_rule_runs_its_book_shard_without_blaming_the_config() {
     let dir = TempDir::new().unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // The catalogue a book rule also needs completes its rounds, so readiness turns on the books.
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     app.ready_is(200).await;
     // A token's book needs book shards, which this build runs: the shard subscribes the token.
@@ -801,6 +806,24 @@ async fn a_book_rule_runs_its_book_shard_without_blaming_the_config() {
     let page = app.health_page().await;
     assert!(!page.contains("off (POLYZING_SOURCES)"), "{page}");
     assert!(!page.contains("not available in this build"), "{page}");
+    // Served, the book rule is ready: health reads its shard healthy, and the catalogue synced.
+    wait_for(PATIENCE, "book shards read healthy", async || {
+        let page = app.health_page().await;
+        let books = page
+            .split("<code>clob_books</code>")
+            .nth(1)
+            .and_then(|row| row.split("</tr>").next())
+            .unwrap_or_default()
+            .to_owned();
+        Ok(if books.contains("<td>healthy</td>") {
+            Ok(())
+        } else {
+            Err(books)
+        })
+    })
+    .await
+    .unwrap();
+    app.ready_is(200).await;
     app.stop().await;
 }
 
