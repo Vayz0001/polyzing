@@ -278,10 +278,13 @@ pub struct ChainEdit {
     pub replace: BTreeMap<(String, String), Vec<Value>>,
     /// Logs added to the chain.
     pub add: Vec<Value>,
-    /// Receipts answered for transactions the recording has none of, by lowercase hash.
+    /// Receipts answered in place of the recording's, by lowercase transaction hash.
     pub receipts: BTreeMap<String, Value>,
     /// Block headers answered by hash besides the recorded ones, such as a reorged-out block's.
     pub headers: Vec<Value>,
+    /// Block headers answered by number (and hash) in place of the recorded ones of their
+    /// numbers: the chain is on their fork for as long as they stay.
+    pub canonical: Vec<Value>,
 }
 
 /// An ERC-1155 balance's holder and id: the account's 40 hex digits and the id's 64, lowercase.
@@ -391,18 +394,19 @@ impl Chain {
     }
 
     /// The logs `filter` asks for: the recorded `answer` when there is one, else every log the
-    /// chain holds, edited, with the scenario's added logs.
+    /// chain holds, edited, with the scenario's added logs. The blocks are checked after the
+    /// edit, which can move a log to another block.
     fn logs(&self, filter: &Value, answer: Option<&Value>) -> Value {
-        let base: Vec<Value> = match answer.and_then(Value::as_array) {
-            Some(answer) => answer.clone(),
+        let mut found: Vec<Value> = match answer.and_then(Value::as_array) {
+            Some(answer) => answer.iter().flat_map(|log| self.edited(log)).collect(),
             None => self
                 .logs
                 .values()
-                .filter(|log| in_range(filter, log) && filter_takes(filter, log))
-                .cloned()
+                .filter(|log| filter_takes(filter, log))
+                .flat_map(|log| self.edited(log))
                 .collect(),
         };
-        let mut found: Vec<Value> = base.iter().flat_map(|log| self.edited(log)).collect();
+        found.retain(|log| in_range(filter, log));
         found.extend(
             self.edit
                 .add
@@ -414,8 +418,11 @@ impl Chain {
         Value::Array(found)
     }
 
-    /// The receipt of `tx`: the recorded `answer` with its logs edited, or the scenario's.
+    /// The receipt of `tx`: the scenario's, else the recorded `answer` with its logs edited.
     fn receipt(&self, tx: &str, answer: Option<&Value>) -> Option<Value> {
+        if let Some(receipt) = self.edit.receipts.get(&tx.to_lowercase()) {
+            return Some(receipt.clone());
+        }
         match answer {
             Some(receipt) if !receipt.is_null() => {
                 let mut receipt = receipt.clone();
@@ -437,7 +444,7 @@ impl Chain {
                 }
                 Some(receipt)
             }
-            _ => self.edit.receipts.get(&tx.to_lowercase()).cloned(),
+            _ => None,
         }
     }
 
@@ -453,6 +460,8 @@ impl Chain {
             return self
                 .headers
                 .values()
+                .chain(&self.edit.headers)
+                .chain(&self.edit.canonical)
                 .find(|header| same(&header["hash"]))
                 .or_else(|| self.logs.values().find(|log| same(&log["blockHash"])))
                 .and_then(|found| quantity(found.get("number").unwrap_or(&found["blockNumber"])));
@@ -500,6 +509,7 @@ impl Chain {
                 .headers
                 .values()
                 .chain(&self.edit.headers)
+                .chain(&self.edit.canonical)
                 .find(|header| {
                     header["hash"]
                         .as_str()
@@ -507,7 +517,13 @@ impl Chain {
                 })
                 .cloned();
         }
-        self.headers.get(&quantity(at)?).cloned()
+        let number = quantity(at)?;
+        self.edit
+            .canonical
+            .iter()
+            .find(|header| quantity(&header["number"]) == Some(number))
+            .or_else(|| self.headers.get(&number))
+            .cloned()
     }
 }
 

@@ -312,25 +312,76 @@ async fn a_reorged_fill_included_again_ends_confirmed() {
     let mut replay = Replay::start(Arc::clone(&recording), &wallet_trades(&recording))
         .await
         .unwrap();
-    // The fill comes first in a block that is reorged out, then again in the canonical one.
-    let (at, fill) = live_log(&replay, REORG_TX);
-    let log_index = fill["logIndex"].as_str().unwrap().to_owned();
-    replay.skip_live_log(REORG_TX, &log_index);
+    // The fill's transaction comes first in a block that is reorged out, then again in the
+    // canonical one. Until the reorg, every answer shows the orphaned block: its header by
+    // number, the transaction's logs and its receipt.
+    let tx_live: Vec<(Duration, Value)> = replay
+        .live_logs()
+        .into_iter()
+        .filter(|(_, log)| log["transactionHash"] == REORG_TX)
+        .collect();
+    let (at, fill) = tx_live.last().cloned().unwrap();
     let uncle_hash = json!(format!("0x{}", "ab".repeat(32)));
-    let mut uncle = fill.clone();
-    uncle["blockHash"] = uncle_hash.clone();
+    let orphaned = |log: &Value| {
+        let mut log = log.clone();
+        log["blockHash"] = uncle_hash.clone();
+        log
+    };
+    let mut tx_logs: Vec<Value> = Vec::new();
+    for (_, log) in &tx_live {
+        if !tx_logs.contains(log) {
+            tx_logs.push(log.clone());
+        }
+    }
     let (_, mut uncle_header) = replay
         .live_heads()
         .into_iter()
         .find(|(_, head)| head["number"] == fill["blockNumber"])
         .unwrap();
-    uncle_header["hash"] = uncle_hash;
-    replay.edit_chain(|edit| edit.headers.push(uncle_header));
-    let mut removed = uncle.clone();
-    removed["removed"] = json!(true);
-    replay.schedule_log(at, uncle);
-    replay.schedule_log(at + Duration::from_secs(2), removed);
-    replay.schedule_log(at + Duration::from_millis(2_500), fill);
+    uncle_header["hash"] = uncle_hash.clone();
+    let receipt = |hash: &Value, logs: Vec<Value>| {
+        json!({
+            "transactionHash": REORG_TX,
+            "blockNumber": fill["blockNumber"],
+            "blockHash": hash,
+            "status": "0x1",
+            "logs": logs,
+        })
+    };
+    let orphan_receipt = receipt(&uncle_hash, tx_logs.iter().map(orphaned).collect());
+    let canonical_receipt = receipt(&fill["blockHash"], tx_logs.clone());
+    replay.edit_chain(|edit| {
+        edit.headers.push(uncle_header.clone());
+        edit.canonical.push(uncle_header);
+        for log in &tx_logs {
+            let key = (
+                REORG_TX.to_owned(),
+                log["logIndex"].as_str().unwrap().to_owned(),
+            );
+            edit.replace.insert(key, vec![orphaned(log)]);
+        }
+        edit.receipts.insert(REORG_TX.to_owned(), orphan_receipt);
+    });
+    for (when, log) in &tx_live {
+        replay.skip_live_log(REORG_TX, log["logIndex"].as_str().unwrap());
+        replay.schedule_log(*when, orphaned(log));
+    }
+    for log in &tx_logs {
+        let mut removed = orphaned(log);
+        removed["removed"] = json!(true);
+        replay.schedule_log(at + Duration::from_secs(2), removed);
+        replay.schedule_log(at + Duration::from_millis(2_500), log.clone());
+    }
+    replay
+        .play_until(at + Duration::from_millis(1_999))
+        .await
+        .unwrap();
+    // The reorg: the chain is back on the canonical block, where the fill is again.
+    replay.edit_chain(|edit| {
+        edit.canonical.clear();
+        edit.replace.clear();
+        edit.receipts.insert(REORG_TX.to_owned(), canonical_receipt);
+    });
     replay
         .play_until(at + Duration::from_secs(60))
         .await
@@ -340,6 +391,25 @@ async fn a_reorged_fill_included_again_ends_confirmed() {
     assert!(outcome.unrouted.is_empty(), "{:#?}", outcome.unrouted);
     let trades = of_rule(&outcome, "Recorded trades");
     let alert = the_alert(&trades, REORG_TX);
+    // It fired from the orphaned block, was retracted with it, and came back with the canonical
+    // one.
+    assert_eq!(
+        alert.transitions.first().map(String::as_str),
+        Some("alert.fired"),
+        "{alert:#?}"
+    );
+    let retracted = alert
+        .transitions
+        .iter()
+        .position(|kind| kind == "alert.retracted");
+    assert!(retracted.is_some(), "never retracted: {alert:#?}");
+    let retracted = retracted.unwrap();
+    assert!(
+        alert.transitions[retracted..]
+            .iter()
+            .any(|kind| kind == "alert.fired" || kind == "alert.updated"),
+        "{alert:#?}"
+    );
     assert_ne!(
         alert.transitions.last().map(String::as_str),
         Some("alert.retracted"),
