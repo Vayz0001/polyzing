@@ -22,7 +22,9 @@
 //! the interest it registers what is new first, then unregisters the versions that went, the order
 //! `Registry::register` asks for, so an edit that keeps its keys keeps their observations and
 //! its socket. The market state unregisters a version whole, so a version that only lost tokens
-//! is unregistered and its other tokens registered again. A registration is checked against its
+//! is unregistered and its other tokens registered again. A key refused for a limit is tried again
+//! once the versions that went have let theirs go, so an edit that swaps one key for another at
+//! the limit fits. A registration is checked against its
 //! tenant's limits ([`Controller::with_entitlements`]); a refused one is logged, counted
 //! (`clob_book_registrations_refused_total`) and tried again at the next change of the interest,
 //! and the controller goes on. Registrations name no market, so tokens share sockets in the order
@@ -52,12 +54,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, UtcMillis};
-use polyzing_core::detect::registry::Registration;
+use polyzing_core::detect::registry::{RegisterError, Registration};
 use polyzing_core::entitlements::{Entitlements, Limits};
 use polyzing_core::ids::{RuleId, RuleVersion, TokenId};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart as Need};
 use polyzing_core::seams::{SourcePart, StopSignal, StopTrigger, stop_signal};
-use polyzing_sources::clob::market_state::MarketState;
+use polyzing_sources::clob::market_state::{MarketState, WatchError};
 use polyzing_sources::clob::shards::ShardStats;
 use polyzing_sources::data_api::resolutions::Polls;
 use polyzing_sources::gamma::catalogue::{Catalogue, Rounds};
@@ -568,10 +570,18 @@ impl Controller {
             .map(|(rule, version, _)| (*rule, *version))
             .collect();
         // New versions first, so one that keeps an old version's keys takes their observations
-        // over before the old version lets them go.
+        // over before the old version lets them go. A key refused for a limit is decided once
+        // the versions that went have let theirs go: an edit that swaps one key for another at
+        // the limit fits then.
+        let mut over_limit = Vec::new();
         for (key, registration) in &wanted {
             if !self.books.held.contains(key) && !gone.contains(&(key.0, key.1)) {
-                self.register(*registration).await;
+                match self.try_register(*registration).await {
+                    Err(WatchError::Register(RegisterError::Limit(_))) if !gone.is_empty() => {
+                        over_limit.push(*registration);
+                    }
+                    outcome => self.settle(registration, outcome),
+                }
             }
         }
         for (rule, version) in gone {
@@ -584,29 +594,37 @@ impl Controller {
                 (registration.rule_id, registration.rule_version) == (rule, version)
             });
             for registration in kept {
-                self.register(*registration).await;
+                let outcome = self.try_register(*registration).await;
+                self.settle(registration, outcome);
             }
+        }
+        for registration in &over_limit {
+            let outcome = self.try_register(*registration).await;
+            self.settle(registration, outcome);
         }
         self.books.unheld = wanted.len().saturating_sub(self.books.held.len());
     }
 
-    /// Registers `registration` under its tenant's limits. A refusal is logged and counted, and
-    /// leaves it unheld until the interest changes.
-    async fn register(&mut self, registration: Registration) {
+    /// Registers `registration` under its tenant's limits.
+    async fn try_register(&mut self, registration: Registration) -> Result<(), WatchError> {
         let limits = self
             .entitlements
             .as_ref()
             .map_or_else(Limits::default, |entitlements| {
                 entitlements.0.limits(registration.tenant)
             });
-        match self
-            .deps
+        self.deps
             .market_state
             .register(registration, &limits, None)
             .await
-        {
+    }
+
+    /// Records how registering `registration` ended: held, or refused, which is logged and
+    /// counted and leaves it unheld until the interest changes.
+    fn settle(&mut self, registration: &Registration, outcome: Result<(), WatchError>) {
+        match outcome {
             Ok(()) => {
-                self.books.held.insert(book_key(&registration));
+                self.books.held.insert(book_key(registration));
             }
             Err(error) => {
                 self.books.refused = self.books.refused.saturating_add(1);
@@ -1885,6 +1903,27 @@ mod tests {
             rig.sync(&detectors(&[edited, other]), true).await;
             assert_eq!(rig.held(), keys(&[edited, other]));
             assert_eq!(rig.controller.books.unheld, 0);
+            assert_eq!(rig.shards(), 1);
+            rig.stop().await;
+        }
+
+        #[tokio::test]
+        async fn an_edit_that_changes_its_key_at_the_limit_takes_the_old_versions_place() {
+            let mut rig = Rig::start(Limits {
+                detectors_per_token: Cap::AtMost(1),
+                ..Limits::default()
+            })
+            .await;
+            let v1 = falls(1, 1, "1001", DetectorWindow::OneMinute);
+            rig.sync(&detectors(&[v1]), true).await;
+            assert_eq!(rig.held(), keys(&[v1]));
+            // Version 2 watches another window: one key in place of one, which fits once version
+            // 1 has let its key go, with no further change of the interest.
+            let v2 = falls(1, 2, "1001", DetectorWindow::FiveMinutes);
+            rig.sync(&detectors(&[v2]), true).await;
+            assert_eq!(rig.held(), keys(&[v2]));
+            assert_eq!(rig.controller.books.unheld, 0);
+            assert_eq!(rig.controller.books.refused, 0);
             assert_eq!(rig.shards(), 1);
             rig.stop().await;
         }
