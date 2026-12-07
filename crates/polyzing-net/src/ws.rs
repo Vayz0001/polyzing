@@ -470,6 +470,7 @@ where
     S: Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
 {
     let mut unreported: u64 = 0;
+    let socket = crate::tap::next_socket();
     let end = loop {
         tokio::select! {
             biased;
@@ -486,6 +487,7 @@ where
                     Some(Ok(message)) => {
                         buffer.counters.received.fetch_add(1, Ordering::Relaxed);
                         let frame = Frame { received_at, message };
+                        crate::tap::report_frame(&clock, socket, &frame);
                         if buffer.offer(&mut unreported, frame).is_err() {
                             return;
                         }

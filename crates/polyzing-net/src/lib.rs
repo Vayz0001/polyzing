@@ -8,5 +8,6 @@ pub mod backoff;
 pub mod budget;
 pub mod egress;
 pub mod http;
+pub mod tap;
 pub mod tls;
 pub mod ws;

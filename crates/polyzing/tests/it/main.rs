@@ -14,3 +14,4 @@ mod u26_m1;
 mod u38_m2;
 mod u39_bench_latency;
 mod u45_m2;
+mod u45g_record;
