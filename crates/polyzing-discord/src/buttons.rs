@@ -101,7 +101,17 @@ impl Interaction {
         if interaction.kind != InteractionType::MessageComponent {
             return None;
         }
-        let user = interaction.author_id();
+        // In a guild only the member's own user counts: Discord's top-level `user` belongs to
+        // direct messages, and a guild press without its member's user has no principal.
+        let user = if interaction.guild_id.is_some() {
+            interaction
+                .member
+                .as_ref()
+                .and_then(|member| member.user.as_ref())
+                .map(|user| user.id)
+        } else {
+            interaction.user.as_ref().map(|user| user.id)
+        };
         let channel = interaction.channel.as_ref().map(|channel| channel.id);
         let (permissions, roles) = interaction.member.map_or((None, Vec::new()), |member| {
             (member.permissions, member.roles)
@@ -153,7 +163,7 @@ impl Interaction {
         self.channel
     }
 
-    /// The member who pressed.
+    /// The member who pressed: in a guild, the user Discord sent with the member, else none.
     #[must_use]
     pub const fn user(&self) -> Option<Id<UserMarker>> {
         self.user

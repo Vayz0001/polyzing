@@ -13,6 +13,8 @@
 //! listings answer `/conflict` saying so, and the status says `not_configured`; a failed Discord
 //! or store call answers `/unavailable`, its cause logged by the setup helpers, never sent.
 
+use std::num::NonZeroU64;
+
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
@@ -152,7 +154,7 @@ async fn allowlist<S: WebStore>(
     Path(guild): Path<String>,
 ) -> Reply {
     owner_only(&principal)?;
-    let guild: DiscordGuildId = parse_id(&guild)?;
+    let guild = allowlist_guild(&guild)?;
     let list = ctx
         .discord_setup
         .button_allowlist(principal.tenant(), guild)
@@ -171,7 +173,7 @@ async fn add_allowed<S: WebStore>(
 ) -> Reply {
     owner_only(&principal)?;
     let tenant = principal.tenant();
-    let guild: DiscordGuildId = parse_id(&guild)?;
+    let guild = allowlist_guild(&guild)?;
     let input: AllowIn = parse_body(&read_json(body)?)?;
     let allow = allowed_entry(input.kind, &input.id, guild).ok_or_else(|| {
         invalid(
@@ -199,7 +201,7 @@ async fn remove_allowed<S: WebStore>(
     Path((guild, kind, id)): Path<(String, String, String)>,
 ) -> Reply {
     owner_only(&principal)?;
-    let guild: DiscordGuildId = parse_id(&guild)?;
+    let guild = allowlist_guild(&guild)?;
     let kind = match kind.as_str() {
         "role" => AllowKind::Role,
         "user" => AllowKind::User,
@@ -218,17 +220,31 @@ async fn remove_allowed<S: WebStore>(
     }
 }
 
-/// The allowlist entry `kind` and `id` name in `guild`, or `None`. The id must fit the 63 bits
-/// the store keeps a snowflake in. A role with the guild's own id is @everyone, which Discord never
-/// lists among a member's roles, so it would allow nobody.
-fn allowed_entry(kind: AllowKind, id: &str, guild: DiscordGuildId) -> Option<ButtonAllow> {
+/// A Discord id as the allowlist routes and the bot page take it, checked as sent: decimal digits
+/// without a sign or a leading zero, from 1 to 2^63 - 1, the range the store keeps a snowflake in.
+/// Any other spelling names nothing, so an id reaches the store one way only.
+pub(crate) fn snowflake(text: &str) -> Option<NonZeroU64> {
     let canonical =
-        !id.starts_with('0') && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-    let id = u64::try_from(id.parse::<i64>().ok().filter(|_| canonical)?).ok()?;
+        !text.starts_with('0') && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let id = text.parse::<i64>().ok().filter(|_| canonical)?;
+    NonZeroU64::new(u64::try_from(id).ok()?)
+}
+
+/// The guild of an allowlist path segment; anything but a [`snowflake`] is 404.
+fn allowlist_guild(text: &str) -> Result<DiscordGuildId, ApiError> {
+    snowflake(text)
+        .map(DiscordGuildId::from)
+        .ok_or_else(not_found)
+}
+
+/// The allowlist entry `kind` and `id` name in `guild`, or `None`. A role with the guild's own
+/// id is @everyone, which Discord never lists among a member's roles, so it would allow nobody.
+fn allowed_entry(kind: AllowKind, id: &str, guild: DiscordGuildId) -> Option<ButtonAllow> {
+    let id = snowflake(id)?;
     match kind {
-        AllowKind::Role if id == guild.get() => None,
-        AllowKind::Role => DiscordRoleId::new_checked(id).map(ButtonAllow::Role),
-        AllowKind::User => DiscordUserId::new_checked(id).map(ButtonAllow::User),
+        AllowKind::Role if id.get() == guild.get() => None,
+        AllowKind::Role => Some(ButtonAllow::Role(DiscordRoleId::from(id))),
+        AllowKind::User => Some(ButtonAllow::User(DiscordUserId::from(id))),
     }
 }
 
