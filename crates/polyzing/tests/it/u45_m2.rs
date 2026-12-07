@@ -1,40 +1,50 @@
-//! U45a: the sources component in the normal wiring, every Polymarket URL pointed at fakes.
+//! U45a and U45b: the sources component in the normal wiring, every Polymarket URL and the RPC
+//! pointed at fakes.
 //!
-//! With zero rules nothing connects; adding, pausing, shadowing and deleting a rule starts and
-//! stops the parts it needs; a shutdown with parts running ends cleanly, closes them and keeps
-//! what they put on the facts lane; and the RPC
-//! section refuses plain schemes off loopback and gives dRPC's keyless endpoint its CU plan.
-//!
-//! Left for U45b, with the chain source: the followed wallet's open alert through the public API
-//! to the fake Discord, positions, the reconciler and failover. Book shards wait for the engine
-//! to share per-rule-version detector registrations.
+//! With zero rules nothing connects, however long the app runs; adding, pausing, shadowing and
+//! deleting a rule starts and stops the parts it needs, the chain task, the reconciler and the
+//! failover included; a shutdown with parts running ends cleanly, closes them and keeps what they
+//! put on the facts lane; a wallet followed through the API has its open alert delivered to the
+//! fake Discord, from a chain modelled on the fake RPC, and audited an hour after its seeding;
+//! health and `/readyz` follow the chain, and read off the parts a switched-off wallet stream
+//! leaves with nothing to serve; the failover poller counts the chain quiet from the first
+//! demand; and the RPC section refuses plain schemes off loopback and gives dRPC's keyless
+//! endpoint its CU plan. Book shards wait for the engine to share per-rule-version detector registrations.
 
 #![cfg(test)]
 
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use polyzing_app::config::core::{BIND, DATA_DIR, DATABASE_FILE};
+use polyzing_app::config::discord::PROXY as DISCORD_PROXY;
 use polyzing_app::config::sources::{
-    CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS, SOURCES,
-    SourcesConfig,
+    CLOB_URL, CLOB_WS_URL, CONTRACTS_FILE, DATA_API_URL, GAMMA_URL, RPC_HOT, RPC_HTTPS, RPC_WSS,
+    SOURCES, SourcesConfig,
 };
-use polyzing_app::config::{ConfigError, Env};
+use polyzing_app::config::{Config, ConfigError, Env};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
-use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor};
-use polyzing_e2e::app::{Auth, Client, InProcess, Method, Session};
-use polyzing_e2e::scenario::wait_for;
+use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor, SourcePart};
+use polyzing_e2e::app::{Auth, Client, HarnessError, InProcess, Method, Session};
+use polyzing_e2e::scenario::{discord_url, wait_for};
+use polyzing_store::chain::ChainStore as _;
 use polyzing_store::markets::SourceCursors as _;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
 use polyzing_testkit::fake_data_api::{FakeDataApi, Reply, Request};
+use polyzing_testkit::fake_discord::FakeDiscord;
 use polyzing_testkit::fake_gamma::FakeGamma;
-use polyzing_testkit::fake_rpc::FakeRpc;
+use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 use crate::u25a_skeleton::PASSWORD;
 
@@ -86,6 +96,57 @@ struct Fakes {
     gamma: FakeGamma,
     clob: FakeClob,
     rpc: FakeRpc,
+    /// The RPC's socket endpoint, relayed so each socket the app opens counts, calls or not.
+    rpc_sockets: Relay,
+}
+
+/// A loopback relay to a socket endpoint that counts the connections it accepts.
+struct Relay {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl Relay {
+    /// Relays to `target`, a `ws://` URL on loopback.
+    async fn spawn(target: &str) -> Self {
+        let target = target.trim_start_matches("ws://").to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let target = target.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(&target).await {
+                        // Either side closing ends the relay; how it ended says nothing here.
+                        let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            accepted,
+            task,
+        }
+    }
+
+    fn ws_url(&self) -> String {
+        format!("ws://{}", self.addr)
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl Fakes {
@@ -93,11 +154,15 @@ impl Fakes {
         let gamma = FakeGamma::spawn().await.unwrap();
         // Every connection the app opens must show up as a request.
         gamma.set_resets(false);
+        let clob = FakeClob::spawn(Arc::clone(&clock)).await.unwrap();
+        let rpc = FakeRpc::spawn(clock).await.unwrap();
+        let rpc_sockets = Relay::spawn(&rpc.ws_url()).await;
         Self {
             data: FakeDataApi::spawn().await.unwrap(),
             gamma,
-            clob: FakeClob::spawn(Arc::clone(&clock)).await.unwrap(),
-            rpc: FakeRpc::spawn(clock).await.unwrap(),
+            clob,
+            rpc,
+            rpc_sockets,
         }
     }
 
@@ -109,7 +174,7 @@ impl Fakes {
             (GAMMA_URL, self.gamma.origin()),
             (CLOB_URL, self.clob.rest_origin()),
             (CLOB_WS_URL, self.clob.ws_url()),
-            (RPC_WSS, self.rpc.ws_url()),
+            (RPC_WSS, self.rpc_sockets.ws_url()),
             (RPC_HTTPS, self.rpc.http_url()),
         ]
     }
@@ -138,6 +203,7 @@ impl Fakes {
             ("clob messages", self.clob.messages().len()),
             ("clob sockets", open),
             ("rpc calls", self.rpc.calls().len()),
+            ("rpc sockets", self.rpc_sockets.accepted()),
         ];
         let reached: Vec<String> = seen
             .iter()
@@ -225,8 +291,27 @@ impl App {
         self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
     }
 
-    /// Creates a rule on a followed wallet's new positions, which needs only the chain parts.
-    async fn wallet_rule(&self) {
+    /// Creates a rule on a token's best bid, which needs book shards.
+    async fn book_rule(&self) {
+        let body = json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Bid falling",
+            "trigger": {
+                "kind": "book.price_move",
+                "tokens": {"ids": ["12345"]},
+                "price": "best_bid",
+                "direction": "down",
+                "delta": "0.05",
+                "window": "1m",
+            },
+            "routes": [],
+        });
+        self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+    }
+
+    /// Creates a rule on a followed wallet's new positions, which needs only the chain parts;
+    /// returns its id.
+    async fn wallet_rule(&self) -> String {
         let body = json!({
             "schema": "polyzing.rule/v1",
             "name": "Whale opens",
@@ -237,7 +322,8 @@ impl App {
             },
             "routes": [],
         });
-        self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+        let rule = self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+        rule["id"].as_str().unwrap().to_owned()
     }
 
     /// `/readyz`'s status.
@@ -697,8 +783,8 @@ async fn a_rule_needing_unwired_parts_fails_readiness_without_blaming_the_config
     let fakes = Fakes::spawn(Arc::clone(&clock)).await;
     let app = start(&fakes, &dir.path().join("data"), clock).await;
     app.ready_is(200).await;
-    // A followed wallet needs the chain, which this build does not run.
-    app.wallet_rule().await;
+    // A token's book needs book shards, which this build does not run.
+    app.book_rule().await;
     app.ready_is(503).await;
     let page = app.health_page().await;
     assert!(!page.contains("off (POLYZING_SOURCES)"), "{page}");
@@ -1214,4 +1300,1019 @@ fn keyless_endpoints_that_bill_compute_units_get_their_plan() {
         let error = sources(&[(RPC_HOT, hot)]).unwrap_err();
         assert!(error.to_string().starts_with(RPC_HOT), "{hot}: {error}");
     }
+}
+
+// U45b: the chain source, positions, the reconciler and failover, wired.
+
+/// The wallet [`App::wallet_rule`] follows.
+const FOLLOWED: &str = "0x1111111111111111111111111111111111111111";
+
+/// The wallet it buys from.
+const SELLER: &str = "0x9999999999999999999999999999999999999999";
+
+/// The CTF Exchange, which emits `OrderFilled` and operates the transfers (A §3.3).
+const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
+
+/// The Conditional Tokens contract, which emits `TransferSingle`.
+const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
+
+/// `balanceOfBatch(address[],uint256[])`'s selector.
+const BALANCE_OF_BATCH: &str = "0x4e1273f4";
+
+/// `OrderFilled`'s topic0.
+const ORDER_FILLED: &str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee";
+
+/// ERC-1155 `TransferSingle`'s topic0.
+const TRANSFER_SINGLE: &str = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
+
+/// The modelled chain's first block.
+const FIRST_BLOCK: u64 = 70_000_000;
+
+/// Blocks `finalized` stays behind the head.
+const DEPTH: u64 = 3;
+
+/// The outcome token the followed wallet buys.
+const TOKEN: u64 = 7;
+
+/// The micro-shares it buys.
+const BOUGHT: u64 = 2_000_000;
+
+/// The Discord webhook the wallet rule routes to.
+const DISCORD_WEBHOOK: u64 = 1_200_000_000_000_000_145;
+const DISCORD_TOKEN: &str = "u45b-open-token_0123456789";
+
+/// How long a chain scenario may take, in real time: blocks come one virtual second apart.
+const CHAIN_PATIENCE: Duration = Duration::from_secs(180);
+
+/// `value` as a 32-byte word, hex without `0x`.
+fn word(value: u64) -> String {
+    format!("{value:064x}")
+}
+
+/// `address` (`0x` and 40 hex digits) as a 32-byte word, hex without `0x`.
+fn address_word(address: &str) -> String {
+    format!("{:0>64}", address.trim_start_matches("0x"))
+}
+
+/// The number in the hex quantity `value`.
+fn quantity(value: &Value) -> Option<u64> {
+    u64::from_str_radix(value.as_str()?.trim_start_matches("0x"), 16).ok()
+}
+
+/// The hash of block `n`.
+fn block_hash(n: u64) -> String {
+    format!("0x{:016x}{n:048x}", 0xb10c_u64)
+}
+
+/// One log of the modelled chain.
+#[derive(Clone, Debug)]
+struct Log {
+    address: &'static str,
+    topics: Vec<String>,
+    data: String,
+    tx: u64,
+}
+
+impl Log {
+    /// The followed wallet's `TransferSingle` in: `BOUGHT` of `TOKEN` from [`SELLER`].
+    fn bought(tx: u64) -> Self {
+        Self {
+            address: CONDITIONAL_TOKENS,
+            topics: vec![
+                TRANSFER_SINGLE.to_owned(),
+                format!("0x{}", address_word(CTF_EXCHANGE)),
+                format!("0x{}", address_word(SELLER)),
+                format!("0x{}", address_word(FOLLOWED)),
+            ],
+            data: format!("0x{}{}", word(TOKEN), word(BOUGHT)),
+            tx,
+        }
+    }
+
+    /// The followed wallet's own fill of that buy: its order buys `BOUGHT` at 0.5, the
+    /// exchange taking the other side.
+    fn filled(tx: u64) -> Self {
+        let data: String = [0, TOKEN, BOUGHT / 2, BOUGHT, 0, 0, 0]
+            .into_iter()
+            .map(word)
+            .collect();
+        Self {
+            address: CTF_EXCHANGE,
+            topics: vec![
+                ORDER_FILLED.to_owned(),
+                format!("0x{}", word(tx)),
+                format!("0x{}", address_word(FOLLOWED)),
+                format!("0x{}", address_word(CTF_EXCHANGE)),
+            ],
+            data: format!("0x{data}"),
+            tx,
+        }
+    }
+
+    /// Whether the `eth_getLogs` or `eth_subscribe` filter object `filter` takes it.
+    fn matches(&self, filter: &Value) -> bool {
+        let same = |text: &Value, ours: &str| {
+            text.as_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case(ours))
+        };
+        let addressed = match &filter["address"] {
+            Value::Array(addresses) => addresses.iter().any(|one| same(one, self.address)),
+            one @ Value::String(_) => same(one, self.address),
+            _ => true,
+        };
+        let topics = filter["topics"].as_array().cloned().unwrap_or_default();
+        addressed
+            && topics.iter().enumerate().all(|(index, wanted)| {
+                let Some(topic) = self.topics.get(index) else {
+                    return wanted.is_null();
+                };
+                match wanted {
+                    Value::Null => true,
+                    Value::Array(words) => words.iter().any(|word| same(word, topic)),
+                    one @ Value::String(_) => same(one, topic),
+                    _ => false,
+                }
+            })
+    }
+
+    fn json(&self, n: u64, index: usize) -> Value {
+        json!({
+            "address": self.address,
+            "topics": self.topics,
+            "data": self.data,
+            "blockNumber": format!("{n:#x}"),
+            "blockHash": block_hash(n),
+            "transactionHash": format!("0x{:064x}", self.tx),
+            "transactionIndex": "0x0",
+            "logIndex": format!("{index:#x}"),
+            "removed": false,
+        })
+    }
+}
+
+/// The modelled chain the fake RPC serves: each block's time and logs, and the followed
+/// wallet's balance of `TOKEN` from the block that set it on.
+#[derive(Debug, Default)]
+struct Ledger {
+    head: u64,
+    blocks: BTreeMap<u64, (u64, Vec<Log>)>,
+    balances: BTreeMap<u64, u64>,
+}
+
+impl Ledger {
+    const fn finalized(&self) -> u64 {
+        self.head.saturating_sub(DEPTH)
+    }
+
+    fn header(&self, n: u64) -> Value {
+        self.blocks.get(&n).map_or(Value::Null, |(time, _)| {
+            json!({
+                "number": format!("{n:#x}"),
+                "hash": block_hash(n),
+                "parentHash": block_hash(n.saturating_sub(1)),
+                "timestamp": format!("{time:#x}"),
+            })
+        })
+    }
+
+    /// The block a call's tag, number or EIP-1898 hash names.
+    fn block_of(&self, at: &Value) -> Option<u64> {
+        if let Some(hash) = at.get("blockHash").and_then(Value::as_str) {
+            return self.blocks.keys().copied().find(|n| block_hash(*n) == hash);
+        }
+        match at.as_str() {
+            Some("latest" | "pending") => Some(self.head),
+            Some("finalized" | "safe") => Some(self.finalized()),
+            _ => quantity(at),
+        }
+    }
+
+    fn logs(&self, filter: &Value) -> Value {
+        let blocks: Vec<u64> = match filter.get("blockHash").and_then(Value::as_str) {
+            Some(hash) => self
+                .blocks
+                .keys()
+                .copied()
+                .filter(|n| block_hash(*n) == hash)
+                .collect(),
+            None => {
+                let from = quantity(&filter["fromBlock"]).unwrap_or(self.head);
+                let to = quantity(&filter["toBlock"]).unwrap_or(self.head);
+                (from..=to.min(self.head)).collect()
+            }
+        };
+        let found: Vec<Value> = blocks
+            .into_iter()
+            .filter_map(|n| self.blocks.get(&n).map(|(_, logs)| (n, logs)))
+            .flat_map(|(n, logs)| {
+                logs.iter()
+                    .enumerate()
+                    .filter(|(_, log)| log.matches(filter))
+                    .map(move |(index, log)| log.json(n, index))
+            })
+            .collect();
+        Value::Array(found)
+    }
+
+    /// `balanceOfBatch`'s answer to the call `data` at `block`: the followed wallet's
+    /// balance of `TOKEN`, nothing of anything else.
+    fn balances(&self, data: &str, block: u64) -> Option<String> {
+        let args = data.trim_start_matches("0x").get(8..)?;
+        let number = |byte: usize| -> Option<usize> {
+            usize::from_str_radix(args.get(byte * 2 + 48..byte * 2 + 64)?, 16).ok()
+        };
+        let word_at = |byte: usize| args.get(byte * 2..byte * 2 + 64);
+        let (accounts, ids) = (number(0)?, number(32)?);
+        let count = number(accounts)?;
+        let held = self
+            .balances
+            .range(..=block)
+            .next_back()
+            .map_or(0, |(_, balance)| *balance);
+        let mut out = format!("{}{}", word(32), word(u64::try_from(count).ok()?));
+        for index in 0..count {
+            let account = word_at(accounts + 32 * (index + 1))?;
+            let id = word_at(ids + 32 * (index + 1))?;
+            let ours = account.eq_ignore_ascii_case(&address_word(FOLLOWED)) && id == word(TOKEN);
+            out.push_str(&word(if ours { held } else { 0 }));
+        }
+        Some(format!("0x{out}"))
+    }
+}
+
+/// A Polygon chain modelled on the fake RPC, a block per virtual second as a test steps it.
+#[derive(Clone)]
+struct Chain {
+    ledger: Arc<Mutex<Ledger>>,
+    manual: ManualClock,
+}
+
+impl Chain {
+    /// Ten blocks up to now, served by `rpc`.
+    fn serve(rpc: &FakeRpc, manual: &ManualClock) -> Self {
+        let chain = Self {
+            ledger: Arc::new(Mutex::new(Ledger {
+                head: FIRST_BLOCK - 1,
+                ..Ledger::default()
+            })),
+            manual: manual.clone(),
+        };
+        for _ in 0..10 {
+            chain.mine(Vec::new());
+        }
+        let ledger = Arc::clone(&chain.ledger);
+        rpc.on("eth_getBlockByNumber", move |params| {
+            let ledger = ledger.lock().unwrap();
+            let header = ledger
+                .block_of(&params[0])
+                .map_or(Value::Null, |n| ledger.header(n));
+            RpcReply::Result(header)
+        });
+        let ledger = Arc::clone(&chain.ledger);
+        rpc.on("eth_getBlockByHash", move |params| {
+            let ledger = ledger.lock().unwrap();
+            let n = ledger.block_of(&json!({"blockHash": params[0]}));
+            RpcReply::Result(n.map_or(Value::Null, |n| ledger.header(n)))
+        });
+        let ledger = Arc::clone(&chain.ledger);
+        rpc.on("eth_getLogs", move |params| {
+            RpcReply::Result(ledger.lock().unwrap().logs(&params[0]))
+        });
+        let ledger = Arc::clone(&chain.ledger);
+        rpc.on("eth_call", move |params| {
+            let ledger = ledger.lock().unwrap();
+            let to = params[0]["to"].as_str().unwrap_or_default();
+            let data = params[0]["data"].as_str().unwrap_or_default();
+            if !to.eq_ignore_ascii_case(CONDITIONAL_TOKENS) || !data.starts_with(BALANCE_OF_BATCH) {
+                return RpcReply::Error {
+                    code: -32_000,
+                    message: "only the Conditional Tokens' balanceOfBatch is modelled".to_owned(),
+                };
+            }
+            let answer = ledger
+                .block_of(&params[1])
+                .and_then(|block| ledger.balances(data, block));
+            answer.map_or_else(
+                || RpcReply::Error {
+                    code: -32_000,
+                    message: "execution reverted".to_owned(),
+                },
+                |answer| RpcReply::Result(Value::String(answer)),
+            )
+        });
+        rpc.on("eth_getTransactionReceipt", |_| {
+            RpcReply::Result(Value::Null)
+        });
+        chain
+    }
+
+    /// Mines the next block with `logs` at the clock's time; returns its number.
+    fn mine(&self, logs: Vec<Log>) -> u64 {
+        let now = u64::try_from(self.manual.now().as_millis() / 1_000).unwrap();
+        let mut ledger = self.ledger.lock().unwrap();
+        let time = ledger
+            .blocks
+            .last_key_value()
+            .map_or(now, |(_, (last, _))| now.max(last + 1));
+        ledger.head += 1;
+        let head = ledger.head;
+        ledger.blocks.insert(head, (time, logs));
+        head
+    }
+
+    /// Mines a block with `logs`, sends its head and logs to the subscriptions that carry
+    /// them, and moves the clock on a second.
+    async fn step(&self, rpc: &FakeRpc, logs: Vec<Log>) -> u64 {
+        let n = self.mine(logs.clone());
+        let header = self.ledger.lock().unwrap().header(n);
+        rpc.notify(|params| params[0] == "newHeads", header);
+        for (index, log) in logs.iter().enumerate() {
+            rpc.notify(
+                |params| params[0] == "logs" && log.matches(&params[1]),
+                log.json(n, index),
+            );
+        }
+        self.manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(100)).await;
+        n
+    }
+
+    /// The followed wallet buys `BOUGHT` of `TOKEN`, with its fill, in the next block.
+    async fn buy(&self, rpc: &FakeRpc, tx: u64) -> u64 {
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            let next = ledger.head + 1;
+            ledger.balances.insert(next, BOUGHT);
+        }
+        self.step(rpc, vec![Log::bought(tx), Log::filled(tx)]).await
+    }
+
+    /// Steps the chain until `done` holds, within [`CHAIN_PATIENCE`].
+    async fn until(&self, rpc: &FakeRpc, what: &str, mut done: impl AsyncFnMut() -> bool) {
+        wait_for(CHAIN_PATIENCE, what, async || {
+            self.step(rpc, Vec::new()).await;
+            Ok(if done().await {
+                Ok(())
+            } else {
+                Err("not yet".to_owned())
+            })
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// The U2F fixture page `name` with no row and no next page: what an empty feed answers.
+fn empty_page(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../polyzing-testkit/fixtures/data_api/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut page: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    page["data"] = json!([]);
+    page["pagination"]["has_more"] = json!(false);
+    page["pagination"]["next_cursor"] = Value::Null;
+    serde_json::to_vec(&page).unwrap()
+}
+
+/// The fakes answering what a wallet rule needs: the chain on the RPC, empty `/v2/positions`
+/// and `/v2/trades` pages, resolutions, and a Gamma catalogue page.
+fn serve_wallet_parts(fakes: &Fakes, manual: &ManualClock) -> Chain {
+    let positions = empty_page("v2_positions_open_p1.json");
+    fakes
+        .data
+        .on("/v2/positions", move |_| answer(200, positions.clone()));
+    let trades = empty_page("v2_trades_full_p1.json");
+    fakes
+        .data
+        .on("/v2/trades", move |_| answer(200, trades.clone()));
+    fakes.data.on("/v2/resolutions", |_| {
+        answer(200, br#"{"data":[]}"#.to_vec())
+    });
+    let page = keyset_page();
+    fakes
+        .gamma
+        .on("/markets/keyset", move |_| answer(200, page.clone()));
+    Chain::serve(&fakes.rpc, manual)
+}
+
+/// The live log subscriptions that follow [`FOLLOWED`].
+fn wallet_subscriptions(fakes: &Fakes) -> usize {
+    let followed = address_word(FOLLOWED);
+    fakes
+        .rpc
+        .subscriptions()
+        .iter()
+        .filter(|params| params[0] == "logs" && params[1].to_string().contains(&followed))
+        .count()
+}
+
+/// The RPC calls so far.
+fn rpc_calls(fakes: &Fakes) -> usize {
+    fakes.rpc.calls().len()
+}
+
+impl App {
+    /// Follows [`FOLLOWED`] on a wallet list, which its wallet page needs; returns the list's id.
+    async fn followed_list(&self) -> String {
+        let body = json!({"name": "Whales", "kind": "wallets"});
+        let list = self.call(Method::POST, "/v1/lists", Some(&body), 201).await;
+        let id = list["id"].as_str().unwrap().to_owned();
+        let members = json!({"members": [{"item": {"wallet": FOLLOWED}}]});
+        let path = format!("/v1/lists/{id}/members");
+        self.call(Method::POST, &path, Some(&members), 200).await;
+        id
+    }
+
+    /// Creates a rule on the new positions of `list`'s wallets, routed to `destinations`;
+    /// returns its id.
+    async fn list_rule(&self, list: &str, destinations: &[&str]) -> String {
+        let routes: Vec<Value> = destinations
+            .iter()
+            .map(|destination| json!({"destination": destination}))
+            .collect();
+        let body = json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Whale opens",
+            "trigger": {
+                "kind": "position.changed",
+                "wallets": {"list": list},
+                "actions": ["open"],
+            },
+            "routes": routes,
+        });
+        let rule = self.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+        rule["id"].as_str().unwrap().to_owned()
+    }
+
+    /// [`FOLLOWED`]'s wallet page.
+    async fn wallet_page(&self) -> String {
+        let path = format!("/wallets/{FOLLOWED}");
+        let reply = self
+            .client
+            .send(Method::GET, &path, Auth::Session(&self.session), None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.text()
+    }
+
+    /// Steps `chain` until [`FOLLOWED`]'s wallet page says it is seeded, its OPEN positions
+    /// read and its pairs baselined.
+    async fn until_seeded(&self, chain: &Chain, rpc: &FakeRpc) {
+        chain
+            .until(rpc, "the wallet seeded", async || {
+                self.wallet_page().await.contains("seeded at block")
+            })
+            .await;
+    }
+
+    /// Creates the Discord webhook destination; returns its id.
+    async fn discord_destination(&self) -> String {
+        let body = json!({
+            "kind": "discord_webhook",
+            "name": "Chat",
+            "config": {"url": discord_url(DISCORD_WEBHOOK, DISCORD_TOKEN)},
+        });
+        let made = self
+            .call(Method::POST, "/v1/destinations", Some(&body), 201)
+            .await;
+        made["id"].as_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_wallets_open_reaches_the_fake_discord() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let discord = FakeDiscord::spawn().await.unwrap();
+    discord.add_webhook(DISCORD_WEBHOOK, DISCORD_TOKEN);
+    let proxy = discord.origin();
+    let app = start_with(&fakes, &data, clock, &[(DISCORD_PROXY, &proxy)]).await;
+    let chat = app.discord_destination().await;
+    let list = app.followed_list().await;
+    app.list_rule(&list, &[&chat]).await;
+
+    chain
+        .until(&fakes.rpc, "the wallet's subscriptions", async || {
+            wallet_subscriptions(&fakes) == 3
+        })
+        .await;
+    // Seeded, the buy is a live change of a known position.
+    app.until_seeded(&chain, &fakes.rpc).await;
+    chain.buy(&fakes.rpc, 0xb0b).await;
+    chain
+        .until(&fakes.rpc, "the open alert on Discord", async || {
+            !discord.received().is_empty()
+        })
+        .await;
+    let sent = discord.received();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let message = sent[0].json().to_string().to_lowercase();
+    assert!(message.contains("open: 0 to 2 shares"), "{message}");
+    assert!(message.contains(FOLLOWED), "{message}");
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_rule_is_ready_once_the_chain_serves_it_and_not_once_its_provider_dies() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    app.ready_as_time_passes(&manual, 200).await;
+    app.wallet_rule().await;
+    // No head is sent yet: the chain parts are starting, not missing from the build.
+    app.page_shows_as_time_passes(&manual, "no head yet").await;
+    let page = app.health_page().await;
+    assert!(!page.contains("not available in this build"), "{page}");
+    assert_eq!(app.readiness().await, 503);
+
+    chain
+        .until(&fakes.rpc, "readiness with the chain serving", async || {
+            app.readiness().await == 200
+        })
+        .await;
+
+    // The provider dies: it answers nothing and sends no head.
+    fakes.rpc.freeze();
+    wait_for(CHAIN_PATIENCE, "a stale chain", async || {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(100)).await;
+        let page = app.health_page().await;
+        let dead = page.contains("no new head for")
+            || page.contains("every chain provider is failing to connect");
+        Ok(if dead && app.readiness().await == 503 {
+            Ok(())
+        } else {
+            Err("not yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_zero_rules_no_part_reads_as_time_passes() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    // Past the failover's 10 s of staleness, several 15 s reconciler and 3 s failover turns,
+    // and a 30 s resolutions poll.
+    for _ in 0..90 {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(20)).await;
+    }
+    real_pause(QUIET).await;
+    assert_eq!(fakes.reached(), None);
+    app.stop().await;
+    assert_eq!(fakes.reached(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_and_deleting_a_wallet_rule_starts_and_stops_the_chain() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let rule = app.wallet_rule().await;
+    chain
+        .until(&fakes.rpc, "the wallet's subscriptions", async || {
+            wallet_subscriptions(&fakes) == 3
+        })
+        .await;
+    // The reconciler reads the trade feeds for the followed wallet once a cursor is final.
+    chain
+        .until(&fakes.rpc, "a reconciler read", async || {
+            fakes
+                .data
+                .requests()
+                .iter()
+                .any(|request| request.path == "/v2/trades")
+        })
+        .await;
+
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    chain
+        .until(&fakes.rpc, "no subscription left", async || {
+            fakes.rpc.subscriptions().is_empty()
+        })
+        .await;
+    // Nothing reads any more, as minutes pass: no RPC call, no Data API request.
+    real_pause(QUIET).await;
+    let (calls, requests) = (rpc_calls(&fakes), fakes.data.requests().len());
+    for _ in 0..60 {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(20)).await;
+    }
+    real_pause(QUIET).await;
+    assert_eq!(rpc_calls(&fakes), calls);
+    assert_eq!(fakes.data.requests().len(), requests);
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_with_the_chain_running_stops_it_cleanly_and_keeps_its_finality() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &data, Arc::clone(&clock)).await;
+    let list = app.followed_list().await;
+    app.list_rule(&list, &[]).await;
+    app.until_seeded(&chain, &fakes.rpc).await;
+    // The reconciler reads the trade feeds only once a chain cursor is committed, and failover
+    // reads none while heads come.
+    chain
+        .until(&fakes.rpc, "a committed chain cursor", async || {
+            trade_reads(&fakes) > 0
+        })
+        .await;
+    // No sources task ends before its turn, so the stop is clean.
+    app.stop().await;
+    wait_for(PATIENCE, "every chain subscription closed", async || {
+        let open = fakes.rpc.subscriptions().len();
+        Ok(if open == 0 {
+            Ok(())
+        } else {
+            Err(format!("{open} subscriptions"))
+        })
+    })
+    .await
+    .unwrap();
+    let calls = rpc_calls(&fakes);
+    manual.advance(Duration::from_secs(60));
+    real_pause(QUIET).await;
+    assert_eq!(
+        rpc_calls(&fakes),
+        calls,
+        "the chain task stopped with the app"
+    );
+
+    // What the chain task put on the facts lane is committed: its cursor.
+    let store = SqliteStore::open(&data.join(DATABASE_FILE), clock)
+        .await
+        .unwrap();
+    let cursor = store.chain_cursor().await.unwrap().unwrap();
+    store.close().await.unwrap();
+    // A finalized block of this chain.
+    let ledger = chain.ledger.lock().unwrap();
+    let number = cursor.number.get();
+    assert!(number <= ledger.finalized(), "{cursor:?}");
+    assert_eq!(cursor.hash.to_string(), block_hash(number), "{cursor:?}");
+}
+
+/// The state the health page shows for `part`, if it has a row.
+fn state_of(page: &str, part: SourcePart) -> Option<String> {
+    let row = format!("<code>{part}</code>");
+    page.split_once(&row)
+        .and_then(|(_, rest)| rest.split_once("<td>"))
+        .and_then(|(_, rest)| rest.split_once("</td>"))
+        .map(|(state, _)| state.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_stream_switched_off_reads_off_on_every_part_that_only_followed_wallets() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let allowed: Vec<&str> = SourcePart::ALL
+        .into_iter()
+        .filter(|part| *part != SourcePart::ChainWalletFills)
+        .map(SourcePart::as_str)
+        .collect();
+    let allowed = allowed.join(",");
+    let app = start_with(
+        &fakes,
+        &dir.path().join("data"),
+        clock,
+        &[(SOURCES, &allowed)],
+    )
+    .await;
+    app.wallet_rule().await;
+    // The rule's resolutions still run on S4, so heads come; S2 and S3 follow no wallet.
+    chain
+        .until(
+            &fakes.rpc,
+            "the heads serving the rule's resolutions",
+            async || {
+                state_of(&app.health_page().await, SourcePart::ChainHeads).as_deref()
+                    == Some("healthy")
+            },
+        )
+        .await;
+    let page = app.health_page().await;
+    for part in [
+        SourcePart::ChainWalletFills,
+        SourcePart::ChainWalletTransfers,
+        SourcePart::Positions,
+    ] {
+        assert_eq!(
+            state_of(&page, part).as_deref(),
+            Some("off (POLYZING_SOURCES)"),
+            "{part}"
+        );
+    }
+    // Nothing else serves the wallet: the reconciler and failover have nothing to do.
+    for part in [SourcePart::Reconciler, SourcePart::Failover] {
+        assert_eq!(
+            state_of(&page, part).as_deref(),
+            Some("idle: no rule needs it"),
+            "{part}"
+        );
+    }
+    assert_eq!(
+        state_of(&page, SourcePart::ChainResolutions).as_deref(),
+        Some("healthy")
+    );
+    assert_eq!(wallet_subscriptions(&fakes), 0);
+    app.stop().await;
+}
+
+/// The `/v2/trades` reads so far.
+fn trade_reads(fakes: &Fakes) -> usize {
+    fakes
+        .data
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v2/trades")
+        .count()
+}
+
+/// Moves `manual` on `seconds`, a second at a time, letting the app run between.
+async fn pass(manual: &ManualClock, seconds: u32) {
+    for _ in 0..seconds {
+        manual.advance(Duration::from_secs(1));
+        real_pause(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_failover_counts_the_chain_quiet_from_the_first_demand_and_stops_with_it() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    // The chain answers calls but sends no head.
+    serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    // Idle far past the failover's 10 s of quiet.
+    pass(&manual, 30).await;
+    let rule = app.wallet_rule().await;
+    wait_for(PATIENCE, "the wallet's subscriptions", async || {
+        let open = wallet_subscriptions(&fakes);
+        Ok(if open == 3 {
+            Ok(())
+        } else {
+            Err(format!("{open}"))
+        })
+    })
+    .await
+    .unwrap();
+    pass(&manual, 5).await;
+    real_pause(QUIET).await;
+    assert_eq!(trade_reads(&fakes), 0, "the chain was quiet for 5 s only");
+    // Quiet for 10 s since the demand: the failover reads the trade feeds.
+    wait_for(CHAIN_PATIENCE, "a failover read", async || {
+        pass(&manual, 1).await;
+        Ok(if trade_reads(&fakes) > 0 {
+            Ok(())
+        } else {
+            Err("none yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    wait_for(PATIENCE, "no subscription left", async || {
+        pass(&manual, 1).await;
+        let open = fakes.rpc.subscriptions().len();
+        Ok(if open == 0 {
+            Ok(())
+        } else {
+            Err(format!("{open} subscriptions"))
+        })
+    })
+    .await
+    .unwrap();
+    real_pause(QUIET).await;
+    let requests = fakes.data.requests().len();
+    pass(&manual, 60).await;
+    real_pause(QUIET).await;
+    assert_eq!(
+        fakes.data.requests().len(),
+        requests,
+        "a read after the last rule went"
+    );
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeded_wallet_is_audited_an_hour_later() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let list = app.followed_list().await;
+    app.list_rule(&list, &[]).await;
+    app.until_seeded(&chain, &fakes.rpc).await;
+    let page = app.wallet_page().await;
+    assert!(page.contains("none yet"), "{page}");
+    let reads = |fakes: &Fakes| {
+        fakes
+            .data
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v2/positions")
+            .count()
+    };
+    let seeded = reads(&fakes);
+    // An hour on, with heads still coming, the hourly audit reads the OPEN positions again.
+    manual.advance(Duration::from_secs(3_600));
+    chain
+        .until(&fakes.rpc, "the first audit", async || {
+            app.wallet_page()
+                .await
+                .contains("complete, every OPEN page read and parsed")
+        })
+        .await;
+    assert!(reads(&fakes) > seeded);
+    app.stop().await;
+}
+
+/// Waits, in real time, until `count` live subscriptions follow [`FOLLOWED`].
+async fn wallet_subscribed(fakes: &Fakes, count: usize) {
+    wait_for(PATIENCE, "the wallet's subscriptions", async || {
+        let open = wallet_subscriptions(fakes);
+        Ok(if open == count {
+            Ok(())
+        } else {
+            Err(format!("{open}"))
+        })
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewed_demand_counts_the_chain_quiet_from_the_new_demand() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let rule = app.wallet_rule().await;
+    wallet_subscribed(&fakes, 3).await;
+    // One head, then the rule goes and the chain idles for 30 s.
+    chain.step(&fakes.rpc, Vec::new()).await;
+    real_pause(QUIET).await;
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    wait_for(PATIENCE, "no subscription left", async || {
+        pass(&manual, 1).await;
+        let open = fakes.rpc.subscriptions().len();
+        Ok(if open == 0 {
+            Ok(())
+        } else {
+            Err(format!("{open} subscriptions"))
+        })
+    })
+    .await
+    .unwrap();
+    pass(&manual, 30).await;
+    real_pause(QUIET).await;
+    let before = trade_reads(&fakes);
+
+    // Demand again, with no head yet: the old head says nothing about this run.
+    app.wallet_rule().await;
+    wallet_subscribed(&fakes, 3).await;
+    pass(&manual, 5).await;
+    real_pause(QUIET).await;
+    assert_eq!(trade_reads(&fakes), before, "read within 5 s of the demand");
+    let page = app.health_page().await;
+    assert_eq!(
+        state_of(&page, SourcePart::ChainHeads).as_deref(),
+        Some("starting"),
+        "{page}"
+    );
+    // Quiet for 10 s since the demand: the failover reads the trade feeds.
+    wait_for(CHAIN_PATIENCE, "a failover read", async || {
+        pass(&manual, 1).await;
+        Ok(if trade_reads(&fakes) > before {
+            Ok(())
+        } else {
+            Err("none yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_on_an_empty_wallet_list_needs_no_chain_until_the_list_has_a_wallet() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let list = app
+        .call(
+            Method::POST,
+            "/v1/lists",
+            Some(&json!({"name": "Whales", "kind": "wallets"})),
+            201,
+        )
+        .await;
+    let list = list["id"].as_str().unwrap().to_owned();
+    let body = json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Whale trades",
+        "trigger": {"kind": "trade", "wallets": {"list": list}},
+        "routes": [],
+    });
+    app.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+    // No wallet to follow: the chain starts nothing, and health needs nothing of it, only the
+    // catalogue the rule reads.
+    app.ready_as_time_passes(&manual, 200).await;
+    let page = app.health_page().await;
+    assert_eq!(
+        state_of(&page, SourcePart::ChainHeads).as_deref(),
+        Some("idle: no rule needs it"),
+        "{page}"
+    );
+    assert_eq!(
+        state_of(&page, SourcePart::GammaCatalogue).as_deref(),
+        Some("healthy"),
+        "{page}"
+    );
+    assert_eq!((rpc_calls(&fakes), fakes.rpc_sockets.accepted()), (0, 0));
+
+    // A wallet on the list: the chain is needed again, and ready once it serves.
+    let members = json!({"members": [{"item": {"wallet": FOLLOWED}}]});
+    let path = format!("/v1/lists/{list}/members");
+    app.call(Method::POST, &path, Some(&members), 200).await;
+    app.page_shows_as_time_passes(&manual, "no head yet").await;
+    assert_eq!(app.readiness().await, 503);
+    chain
+        .until(&fakes.rpc, "readiness with the chain serving", async || {
+            app.readiness().await == 200
+        })
+        .await;
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_check_and_serve_agree_on_a_contracts_file_even_with_every_part_off() {
+    let dir = TempDir::new().unwrap();
+    let (_manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let contracts = dir.path().join("contracts.json");
+    let contracts_text = contracts.to_str().unwrap().to_owned();
+    let mut env = fakes.env(&dir.path().join("data"));
+    env.extend([
+        (CONTRACTS_FILE, contracts_text),
+        (SOURCES, "none".to_owned()),
+    ]);
+    let ctf = r#"{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}"#;
+    let v3 = r#"{"name": "ExchangeV3", "address": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "role": "exchange", "protocol": "pm_v2"}"#;
+
+    // No pm_v2 exchange: `config check`, which loads what serve loads, and serve both refuse it,
+    // naming the variable.
+    std::fs::write(&contracts, format!(r#"{{"contracts": [{ctf}]}}"#)).unwrap();
+    let checked = Config::from_env(&Env::from_pairs(env.clone())).unwrap_err();
+    assert!(
+        matches!(&checked, ConfigError::Invalid { variable, .. } if *variable == CONTRACTS_FILE),
+        "{checked}"
+    );
+    let served = InProcess::start(env.clone(), Arc::clone(&clock))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &served,
+            HarnessError::Config(ConfigError::Invalid { variable, .. }) if *variable == CONTRACTS_FILE
+        ),
+        "{served}"
+    );
+
+    // An exchange of each protocol: both accept it, and serve runs.
+    std::fs::write(&contracts, format!(r#"{{"contracts": [{ctf}, {v3}]}}"#)).unwrap();
+    Config::from_env(&Env::from_pairs(env.clone())).unwrap();
+    let app = InProcess::start(env, clock).await.unwrap();
+    app.stop().await.unwrap().unwrap();
 }

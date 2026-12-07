@@ -6,7 +6,10 @@
 //! - `POLYZING_SOURCES`: `auto` (or blank) lets every part run when a rule needs it, `none`
 //!   lets none run, and a comma-separated list of part names (`gamma_catalogue`,
 //!   `clob_lifecycle`, ...; `SourcePart::as_str`) lets only those run. Demand still decides
-//!   whether a part runs, so the variable only ever switches parts off.
+//!   whether a part runs, so the variable only ever switches parts off. A chain part switched
+//!   off takes from the chain task every need it serves: `chain_heads` all of them, and either
+//!   of `chain_wallet_fills` and `chain_wallet_transfers` the followed wallets, S2 and S3
+//!   together (`crate::interest::served`).
 //! - `POLYZING_RPC_WSS` and `POLYZING_RPC_HTTPS`: comma-separated endpoints, one of each per
 //!   provider, paired by position; publicnode then dRPC's keyless endpoint by default. An
 //!   endpoint is `wss` and `https`; `ws` and `http` are refused unless the host is a
@@ -20,13 +23,13 @@
 //!   watches, and its 100-block log range.
 //! - `POLYZING_RPC_HOT`: how many providers, from the first, run hot (default 1).
 //! - `POLYZING_CONTRACTS_FILE`: a JSON registry replacing the built-in one
-//!   (`ContractRegistry::from_json`); read once at startup.
+//!   (`ContractRegistry::from_json`); read once at startup. It must list an exchange of each
+//!   protocol, since Data API legs name one, so `config check` refuses what serve would.
 //! - The four Polymarket URLs: the Data API, Gamma and CLOB REST origins, and the CLOB market
 //!   socket. Each is `https` or `wss` off loopback, with no user info or query; a REST URL is
 //!   an origin.
 //! - No URL has a fragment.
 //!
-//! The RPC section is parsed and validated now; the chain source that uses it is wired by U45b.
 //! `Debug` and `polyzing config check` show an RPC endpoint only as its provider's label
 //! (`publicnode`, `drpc`, `rpc-<position>`) and its scheme, never its host, path or query,
 //! since some providers put the key in the host name. No error echoes a URL. `ProviderConfig`'s
@@ -40,9 +43,10 @@ use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use polyzing_core::ids::ProtocolVersion;
 use polyzing_core::seams::SourcePart;
 use polyzing_sources::chain::ProviderName;
-use polyzing_sources::chain::contracts::ContractRegistry;
+use polyzing_sources::chain::contracts::{ContractRegistry, ContractRole};
 use polyzing_sources::chain::governor::DRPC_FREE;
 use polyzing_sources::chain::provider::{
     Access, DRPC_FREE_LOG_RANGE, ProviderConfig, ProviderRole,
@@ -351,6 +355,19 @@ fn parse_providers(env: &Env) -> Result<(Vec<ProviderConfig>, [String; 2]), Conf
                 )
             })?,
     };
+    // The chain feed fails over to one standby; a second would stop it on its first demand.
+    let standbys = sockets.len().saturating_sub(hot.get());
+    if standbys > 1 {
+        return Err(invalid(
+            RPC_HOT,
+            format!(
+                "leaves {standbys} of the {} providers in {RPC_WSS} and {RPC_HTTPS} standing by; \
+                 at most one may, so make it at least {}",
+                sockets.len(),
+                sockets.len().saturating_sub(1)
+            ),
+        ));
+    }
     let mut providers: Vec<ProviderConfig> = Vec::with_capacity(sockets.len());
     let mut shown: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     for (index, (socket, http)) in sockets.iter().zip(&https).enumerate() {
@@ -495,7 +512,33 @@ fn read_contracts(path: &Path) -> Result<ContractRegistry, ConfigError> {
             format!("the file is longer than {MAX_CONTRACTS_FILE_BYTES} bytes"),
         ));
     }
-    ContractRegistry::from_json(&text).map_err(|error| invalid(CONTRACTS_FILE, error.to_string()))
+    let registry = ContractRegistry::from_json(&text)
+        .map_err(|error| invalid(CONTRACTS_FILE, error.to_string()))?;
+    // The Data API failover and reconciler stand an exchange of each protocol in for a row's
+    // leg, so serve refuses a registry without one, even with every part switched off.
+    for protocol in [ProtocolVersion::CtfV1, ProtocolVersion::PmV2] {
+        let role = ContractRole::Exchange(protocol);
+        if !registry
+            .contracts()
+            .iter()
+            .any(|contract| contract.role == role)
+        {
+            let name = protocol_name(protocol);
+            return Err(invalid(
+                CONTRACTS_FILE,
+                format!("no exchange with protocol {name}; list one of each, ctf_v1 and pm_v2"),
+            ));
+        }
+    }
+    Ok(registry)
+}
+
+/// `protocol` as the contracts file writes it.
+const fn protocol_name(protocol: ProtocolVersion) -> &'static str {
+    match protocol {
+        ProtocolVersion::CtfV1 => "ctf_v1",
+        ProtocolVersion::PmV2 => "pm_v2",
+    }
 }
 
 #[cfg(test)]
@@ -614,6 +657,26 @@ mod tests {
     }
 
     #[test]
+    fn at_most_one_provider_stands_by() {
+        let three_wss = "wss://a.example.com,wss://b.example.com,wss://c.example.com";
+        let three_https = "https://a.example.com,https://b.example.com,https://c.example.com";
+        let three = [(RPC_WSS, three_wss), (RPC_HTTPS, three_https)];
+        let text = refused(&three);
+        assert!(text.starts_with(RPC_HOT), "{text}");
+        assert!(text.contains(RPC_WSS) && text.contains(RPC_HTTPS), "{text}");
+        assert!(!text.contains("example.com"), "{text}");
+        for (hot, standbys) in [("2", 1), ("3", 0)] {
+            let config = parse(&[three[0], three[1], (RPC_HOT, hot)]).unwrap();
+            let standing_by = config
+                .providers
+                .iter()
+                .filter(|provider| provider.role() == ProviderRole::Standby)
+                .count();
+            assert_eq!(standing_by, standbys, "{hot}");
+        }
+    }
+
+    #[test]
     fn polymarket_urls_are_secure_origins_off_loopback() {
         let fakes = parse(&[
             (DATA_API_URL, "http://127.0.0.1:18001"),
@@ -642,14 +705,38 @@ mod tests {
     }
 
     #[test]
+    fn a_contracts_file_needs_an_exchange_of_each_protocol() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("contracts.json");
+        let path_text = path.to_str().unwrap();
+        let ctf = r#"{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}"#;
+        let v3 = r#"{"name": "ExchangeV3", "address": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "role": "exchange", "protocol": "pm_v2"}"#;
+        // A ledger of the protocol is no exchange of it.
+        let ledger = r#"{"name": "PositionManager", "address": "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF", "role": "ledger", "protocol": "pm_v2"}"#;
+        for (missing, entries) in [
+            ("pm_v2", vec![ctf]),
+            ("pm_v2", vec![ctf, ledger]),
+            ("ctf_v1", vec![v3]),
+        ] {
+            let file = format!(r#"{{"contracts": [{}]}}"#, entries.join(","));
+            std::fs::write(&path, &file).unwrap();
+            let text = refused(&[(CONTRACTS_FILE, path_text)]);
+            assert!(text.starts_with(CONTRACTS_FILE), "{file}: {text}");
+            assert!(text.contains(missing), "{file}: {text}");
+        }
+        std::fs::write(&path, format!(r#"{{"contracts": [{v3}, {ctf}]}}"#)).unwrap();
+        assert!(parse(&[(CONTRACTS_FILE, path_text)]).is_ok());
+    }
+
+    #[test]
     fn a_contracts_file_replaces_the_registry_or_is_refused() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("contracts.json");
-        let text = r#"{"contracts": [{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}]}"#;
+        let text = r#"{"contracts": [{"name": "CTF Exchange", "address": "0xE111180000d2663C0091e4f400237545B87B996B", "role": "exchange", "protocol": "ctf_v1"}, {"name": "ExchangeV3", "address": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "role": "exchange", "protocol": "pm_v2"}]}"#;
         std::fs::write(&path, text).unwrap();
         let path_text = path.to_str().unwrap();
         let config = parse(&[(CONTRACTS_FILE, path_text)]).unwrap();
-        assert_eq!(config.contracts.contracts().len(), 1);
+        assert_eq!(config.contracts.contracts().len(), 2);
         assert_eq!(shown(&config, CONTRACTS_FILE), path_text);
         std::fs::write(&path, r#"{"contracts": []}"#).unwrap();
         assert!(refused(&[(CONTRACTS_FILE, path_text)]).starts_with(CONTRACTS_FILE));

@@ -1408,6 +1408,10 @@ where
         self.unread.clear();
         self.feed = None;
         self.status = None;
+        // The sockets' last head says nothing about a later run: kept, it would show renewed
+        // demand as stale from the start, and start a failover episode before any socket could
+        // bring a head.
+        self.socket_head = None;
         self.jobs = JoinSet::new();
         self.sweep_job = None;
         self.probe_job = None;
