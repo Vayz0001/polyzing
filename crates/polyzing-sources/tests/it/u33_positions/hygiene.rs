@@ -1280,6 +1280,33 @@ async fn a_lower_lapse_coming_after_a_higher_one_lowers_the_hold_of_its_tokens_r
     );
 }
 
+#[tokio::test]
+async fn a_higher_lapse_coming_after_a_lower_one_keeps_the_hold_of_its_tokens_reads() {
+    let (mut harness, followed) = resumed().await;
+    harness.answering = false;
+    harness.apply_released(&[lapse(followed, 2, SEED + 10)]);
+    harness.apply_released(&[lapse(followed, 2, SEED + 11)]);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 10))
+    );
+    // Other lapses past the cap give SEED + 10 up: SEED + 11 holds now, below every other read.
+    let others: Vec<Release> = (1..PENDING_CAP_BLOCKS)
+        .map(|n| lapse(followed, 3, SEED + 11 + n))
+        .collect();
+    harness.apply_released(&others);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 11))
+    );
+    // A higher lapse, at a block already held, gives nothing else up and keeps the hold.
+    harness.apply_released(&[lapse(followed, 2, SEED + 300)]);
+    assert_eq!(
+        harness.tracker.held_from(),
+        Some(BlockNumber::new(SEED + 11))
+    );
+}
+
 /// Lets the wallets' audits come due, and polls.
 fn audit(harness: &mut Harness) {
     harness.now = harness
@@ -1327,8 +1354,10 @@ enum Covered {
 
 /// A token never seen that `followed` gets 3 of at `SEED + 20`, in a log that lapses, while
 /// every read is at `SEED + 15`: its ledger reads run out and the lapse is given up. A buy of 1
-/// at `SEED + 30` is released, and its point read at `SEED + 29` covers the lapse. The audit's
-/// reads of the token's ledgers fail.
+/// at `SEED + 30` is released, and its point read at `SEED + 29` covers the lapse. The next
+/// audit reads the token's ledgers again; `covered` says when the covering read comes, and from
+/// then on every read fails until the step through `SEED + 30`: the audit's ledger reads too,
+/// except in [`Covered::BeforeItsAnswer`], where they succeed first.
 async fn covered_after_reads_ran_out(covered: Covered) {
     let (mut harness, followed) = resumed().await;
     harness
