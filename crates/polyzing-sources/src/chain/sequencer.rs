@@ -599,12 +599,26 @@ impl Sequencer {
         self.release_ready();
     }
 
-    /// Holds the later logs of `log`'s wallets and tokens back behind it, as behind a lapsed
-    /// log, until [`Sequencer::settle_lapsed`] settles it or finality passes its block: the chain
-    /// task withheld it, come late, behind an earlier lapsed log of one of its pairs.
-    pub fn hold_back(&mut self, log: &DecodedLog) {
-        let pairs = self.pairs(&log.event);
-        self.lapsed_pairs.insert(log.key, (log.block, pairs));
+    /// The keys of the lapsed logs not settled yet that come before `log`, by block and log
+    /// index, and move one of its (wallet, token) pairs whose wallet `counts`: handed on now,
+    /// `log` passes each of them in that pair's order.
+    pub fn lapses_before(&self, log: &DecodedLog, counts: impl Fn(Wallet) -> bool) -> Vec<LogKey> {
+        let pairs: Vec<(Wallet, TokenId)> = self
+            .pairs(&log.event)
+            .into_iter()
+            .filter(|(wallet, _)| counts(*wallet))
+            .collect();
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let at = (log.block, log.key.log_index);
+        self.lapsed_pairs
+            .iter()
+            .filter(|(key, (block, lapsed))| {
+                (*block, key.log_index) < at && lapsed.iter().any(|pair| pairs.contains(pair))
+            })
+            .map(|(key, _)| *key)
+            .collect()
     }
 
     /// The lapsed log `key` came late, or is owed no more: the later logs of its wallets and
@@ -1172,8 +1186,7 @@ impl Sequencer {
 
     /// The (wallet, token) pairs a log moves, which S2/S3 release keeps in block order; the
     /// shared addresses are left out.
-    #[must_use]
-    pub fn pairs(&self, event: &ChainEvent) -> Vec<(Wallet, TokenId)> {
+    fn pairs(&self, event: &ChainEvent) -> Vec<(Wallet, TokenId)> {
         let own = |(wallet, _): &(Wallet, TokenId)| !self.shared.contains(wallet);
         match event {
             ChainEvent::Fill(fill) => [(fill.maker, fill.token)].into_iter().filter(own).collect(),

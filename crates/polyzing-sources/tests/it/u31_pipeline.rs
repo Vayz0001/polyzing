@@ -301,6 +301,9 @@ pub(crate) struct Model {
     /// Logs, by block and index in it, the hot provider returns marked removed from every
     /// `eth_getLogs` by block hash whose filter matches them.
     pub(crate) hot_hash_removed: HashSet<(u64, usize)>,
+    /// Logs, by block and index in it, the hot provider returns from every `eth_getLogs` by
+    /// block hash whose filter matches them with their data cut in half: valid hex, no event.
+    pub(crate) hot_hash_malformed: HashSet<(u64, usize)>,
     /// `eth_getLogs` fails for a range ending at or below `finalized` while set: a sweep, not a
     /// backfill.
     pub(crate) fail_sweeps: bool,
@@ -604,7 +607,14 @@ impl Model {
                 let removed = hot
                     && filter.get("blockHash").is_some()
                     && self.hot_hash_removed.contains(&(n, index));
-                found.push(self.log_json(n, index, spec, removed, &hash));
+                let mut log = self.log_json(n, index, spec, removed, &hash);
+                if hot
+                    && filter.get("blockHash").is_some()
+                    && self.hot_hash_malformed.contains(&(n, index))
+                {
+                    log["data"] = Value::from(hex(&spec.data[..spec.data.len() / 2]));
+                }
+                found.push(log);
             }
         }
         for once in omitted_once {

@@ -940,7 +940,8 @@ struct Chain<S> {
     providers: Vec<Arc<Provider>>,
     registry: ContractRegistry,
     filters: Filters,
-    decoder: Decoder,
+    /// Shared with the checks' jobs, which decode what they ask for by hash.
+    decoder: Arc<Decoder>,
     resolver: Arc<dyn MarketResolver>,
     facts: Arc<dyn FactSink>,
     store: Arc<S>,
@@ -1103,7 +1104,7 @@ where
         Self {
             sequencer: Sequencer::new(Arc::clone(&deps.clock), &deps.registry),
             filters: Filters::new(&deps.registry),
-            decoder: Decoder::new(deps.registry.clone()),
+            decoder: Arc::new(Decoder::new(deps.registry.clone())),
             registry: deps.registry,
             clock: deps.clock,
             providers: deps.providers,
@@ -3031,8 +3032,9 @@ where
         }
         let providers = self.sweep_providers();
         let swept_by = round.provider.clone();
+        let decoder = Arc::clone(&self.decoder);
         let handle = self.jobs.spawn(async move {
-            Done::Checked(finality::check(&providers, &swept_by, &checks).await)
+            Done::Checked(finality::check(&providers, &swept_by, &checks, &decoder).await)
         });
         self.sweep_job = Some(handle.id());
         self.sweep = SweepPhase::Checking(Box::new(round));
@@ -3106,46 +3108,40 @@ where
     /// transfers to the ledger, in block and log index order. `times` holds the headers the
     /// sweep read for their blocks. A fill confirming a leg S1's cap passed (`Chain::confirming`)
     /// goes again: the cap may have kept its earlier hand-off from being sent. No wallet filter
-    /// covers it, so it never reaches the ledger.
+    /// covers it, so it never reaches the ledger. A lapsed log still owed that one of them passes
+    /// in a followed (wallet, token) pair's order is given up and its wallets stalled first
+    /// ([`Chain::give_up_passed`]): nothing waits for it, and nothing passes it unflagged.
     async fn apply_late(
         &mut self,
         mut late: Vec<DecodedLog>,
         provider: &ProviderName,
         times: BTreeMap<(BlockNumber, BlockHash), UtcMillis>,
     ) -> Result<(), ChainError> {
-        late.retain(|log| !log.removed);
-        late.sort_by_key(|log| (log.block, log.key.log_index));
-        late.dedup_by_key(|log| log.key);
-        let confirms =
-            |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
-        let going: Vec<&DecodedLog> = late
-            .iter()
-            .filter(|log| !self.late_handed.contains_key(&log.key) || confirms(log))
-            .collect();
-        let withheld = self.behind_lapses(&going, confirms);
-        let settled: Vec<(BlockNumber, LogKey)> = late
-            .iter()
-            .filter(|log| !withheld.contains(&log.key))
-            .map(|log| (log.block, log.key))
-            .collect();
-        let owed: Vec<DecodedLog> = late
-            .iter()
-            .filter(|log| withheld.contains(&log.key))
-            .cloned()
-            .collect();
-        for (block, key) in &settled {
-            self.settle_lapsed(*block, key);
+        for log in late.iter().filter(|log| !log.removed) {
+            self.settle_lapsed(log.block, &log.key);
         }
-        self.owe_withheld(provider, owed);
         let confirms =
             |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
         late.retain(|log| {
-            !withheld.contains(&log.key)
-                && (!self.late_handed.contains_key(&log.key) || confirms(log))
+            !log.removed && (!self.late_handed.contains_key(&log.key) || confirms(log))
         });
+        late.sort_by_key(|log| (log.block, log.key.log_index));
+        late.dedup_by_key(|log| log.key);
         if late.is_empty() {
             return Ok(());
         }
+        let passed: BTreeSet<LogKey> = late
+            .iter()
+            .filter(|log| !confirms(log))
+            .flat_map(|log| {
+                self.sequencer.lapses_before(log, |wallet| {
+                    self.coverage.get(ChainFilter::Wallet(wallet)).is_some()
+                })
+            })
+            .collect();
+        self.give_up_passed(&passed);
+        let confirms =
+            |log: &DecodedLog| leg_key(log).is_some_and(|key| self.confirming.contains(&key));
         for log in &late {
             self.late_handed.insert(log.key, log.block);
         }
@@ -3180,71 +3176,30 @@ where
             .await
     }
 
-    /// The keys of the late logs in `going`, in block and log index order, that must wait behind
-    /// an earlier lapsed log of one of their (wallet, token) pairs still owed, or behind one
-    /// withheld before them: handed on now, they would reach the ledger first. A leg `confirms`
-    /// picks never reaches the ledger here, so it waits for nothing; an owed log no running
-    /// filter covers holds nothing back, as the ledger never gets it.
-    fn behind_lapses(
-        &self,
-        going: &[&DecodedLog],
-        confirms: impl Fn(&DecodedLog) -> bool,
-    ) -> HashSet<LogKey> {
-        let coming: HashSet<LogKey> = going.iter().map(|log| log.key).collect();
-        let owed: Vec<_> = self
+    /// Gives up each lapsed log still owed in `passed`, whose followed (wallet, token) pair a
+    /// later late log is about to reach the ledger in: it can no longer come in that pair's
+    /// order, so its wallets covered at its block are stalled, as when it is missing, rather
+    /// than the later log waiting for it.
+    fn give_up_passed(&mut self, passed: &BTreeSet<LogKey>) {
+        if passed.is_empty() {
+            return;
+        }
+        let given_up: Vec<SequencedLog> = self
             .pending
             .lapsed()
-            .filter(|owed| !coming.contains(&owed.log.key) && self.coverage.covers(&owed.log))
-            .map(|owed| {
-                (
-                    (owed.log.block, owed.log.key.log_index),
-                    self.sequencer.pairs(&owed.log.event),
-                )
-            })
+            .filter(|owed| passed.contains(&owed.log.key) && self.coverage.covers(&owed.log))
+            .cloned()
             .collect();
-        let mut blocked: HashSet<(Wallet, TokenId)> = HashSet::new();
-        let mut withheld = HashSet::new();
-        for log in going.iter().filter(|log| !confirms(log)) {
-            let at = (log.block, log.key.log_index);
-            let pairs = self.sequencer.pairs(&log.event);
-            let behind = pairs.iter().any(|pair| blocked.contains(pair))
-                || owed.iter().any(|(owed_at, owed_pairs)| {
-                    *owed_at < at && owed_pairs.iter().any(|pair| pairs.contains(pair))
-                });
-            if behind {
-                blocked.extend(pairs);
-                withheld.insert(log.key);
-            }
+        if !given_up.is_empty() {
+            warn!(
+                given_up = given_up.len(),
+                "later logs reach the ledger before lapsed held logs of their pairs; their wallets are stalled"
+            );
         }
-        withheld
-    }
-
-    /// Owes the ledger each late log `behind_lapses` withheld that is not owed yet, so a later
-    /// sweep or ask by hash brings it again, and holds the later logs of its pairs back behind
-    /// it in the sequencer.
-    fn owe_withheld(&mut self, provider: &ProviderName, withheld: Vec<DecodedLog>) {
-        let owed: HashSet<LogKey> = self.pending.lapsed().map(|owed| owed.log.key).collect();
-        let fresh: Vec<SequencedLog> = withheld
-            .into_iter()
-            .filter(|log| !owed.contains(&log.key))
-            .map(|log| {
-                self.sequencer.hold_back(&log);
-                let stream = match log.event {
-                    ChainEvent::Fill(_) => Stream::WalletFills,
-                    ChainEvent::Transfer(_)
-                    | ChainEvent::Resolution(_)
-                    | ChainEvent::Settlement(_) => Stream::WalletTransfers,
-                };
-                SequencedLog {
-                    provider: provider.clone(),
-                    subscription: fetch_subscription(stream),
-                    log,
-                    delayed: true,
-                    observed: 0,
-                }
-            })
-            .collect();
-        self.pending.owe(fresh);
+        for owed in given_up {
+            self.settle_lapsed(owed.log.block, &owed.log.key);
+            self.stall_covered_at(&owed.log);
+        }
     }
 
     /// What the swept range `from..=to` lacks: released logs still pending, lapsed held logs
@@ -3462,7 +3417,7 @@ where
     /// Settles a checked round: retracts what a reorg took, counts what a provider left out,
     /// hands the ledger the position changes the engine recorded, confirms the range's pending
     /// legs and position changes, sends its resolutions and then its finality step.
-    async fn finish(&mut self, mut round: Round, checked: Checked) -> Result<(), ChainError> {
+    async fn finish(&mut self, mut round: Round, mut checked: Checked) -> Result<(), ChainError> {
         let now = self.clock.now();
         for header in checked.headers.values() {
             self.times.record(*header);
@@ -3474,19 +3429,10 @@ where
             .collect();
         let mut canonical = round.evidence.canonical.clone();
         canonical.extend(headers.iter().map(|(number, hash)| (*number, *hash)));
-        let refetched: Vec<(ProviderName, Subscription, DecodedLog)> = checked
-            .refetched
-            .iter()
-            .filter_map(|(provider, subscription, raw)| {
-                Some((
-                    provider.clone(),
-                    *subscription,
-                    self.decoder.decode(raw).ok()?,
-                ))
-            })
-            .collect();
+        let refetched = std::mem::take(&mut checked.refetched);
         let found = Evidence::of(refetched.iter().map(|(_, _, log)| log));
-        // Only a live copy recovers a lapsed log: one marked removed is never handed on.
+        // Only a live copy recovers a lapsed log: one marked removed is never handed on, and one
+        // that does not decode never came this far.
         let recovered: HashSet<LogKey> = refetched
             .iter()
             .filter(|(_, _, log)| !log.removed)

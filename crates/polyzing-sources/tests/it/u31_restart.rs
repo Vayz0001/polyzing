@@ -9,10 +9,11 @@
 use std::collections::BTreeMap;
 
 use polyzing_core::clock::Clock as _;
-use polyzing_core::ids::{BlockNumber, TokenId, Wallet};
+use polyzing_core::ids::{BlockHash, BlockNumber, TokenId, Wallet};
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{ChainFilter, PositionState, UnknownReason};
 use polyzing_sources::chain::finality::PENDING_CAP_BLOCKS;
+use polyzing_sources::chain::sequencer::LogKey;
 use polyzing_store::chain::{Fill, FillState, GapReason};
 use polyzing_testkit::fake_rpc::FakeRpc;
 
@@ -3181,26 +3182,30 @@ async fn a_lapsed_log_one_by_hash_answer_marks_removed_is_asked_of_the_next_prov
     both_once_in_order(&rig, followed, m, n);
 }
 
-/// Two transfers of one pair lapse at `n` and `n + 1`. The range returns the later and leaves
-/// the earlier out; while the earlier's block is asked for by hash, a removal names that hash, so
-/// the round takes the earlier from no one, and steps below it. `then_missing` leaves the earlier
-/// out of every answer after. Returns `(m, n)` once finality passed both.
-async fn a_removal_defers_the_earlier_of_two_lapsed(
+/// `followed`'s held logs `held` at `n` lapse, the first a transfer the range leaves out, and
+/// so do `next` at `n + 1`, sent live unless `next_live` is false: then the sweep finds them
+/// below the late floor. While block `n` is asked for by hash, a removal names its hash for every
+/// log of it, so the round takes them from no one. `then_missing` leaves the first out of every
+/// answer after. Returns `(m, n)` once that round is done.
+async fn a_removal_defers_a_lapsed_transfer(
     rig: &mut Rig,
     followed: Wallet,
+    held: Vec<Spec>,
+    next: Vec<Spec>,
+    next_live: bool,
     then_missing: bool,
 ) -> (u64, u64) {
-    let first = Spec::transfer(970, wallet(87), followed, 18, 400_000);
-    let second = Spec::transfer(971, followed, wallet(87), 18, 100_000);
-    let (m, n) = held_after_a_restart(rig, followed, vec![first.clone()]).await;
-    let later = rig.block(vec![second]).await;
+    let (m, n) = held_after_a_restart(rig, followed, held.clone()).await;
+    let later = rig.block_with(next, next_live).await;
     assert_eq!(later, n + 1);
-    while rig.model().head < later + 400 {
+    // Past the late floor: what the sweep finds at `n + 1` is late.
+    while rig.model().head <= later + 400 {
         rig.block(Vec::new()).await;
     }
-    rig.until("both held transfers lapse", 30, |rig| {
+    rig.until("the held logs lapse", 30, |rig| {
         let book = rig.book();
-        book.lapsed.contains(&(n, followed)) && book.lapsed.contains(&(later, followed))
+        book.lapsed.contains(&(n, followed))
+            && (!next_live || book.lapsed.contains(&(later, followed)))
     })
     .await;
     assert!(
@@ -3226,7 +3231,8 @@ async fn a_removal_defers_the_earlier_of_two_lapsed(
     }
     assert!(asked(rig), "precondition: the check of block {n} is out");
     let hash = rig.model().hash_of(n);
-    rig.removed_quietly(n, &hash, &[(0, first)]).await;
+    let removed: Vec<(usize, Spec)> = held.into_iter().enumerate().collect();
+    rig.removed_quietly(n, &hash, &removed).await;
     // Released before the hung read times out, the other provider answers the check.
     rig.model().hang_headers.clear();
     for _ in 0..120 {
@@ -3235,37 +3241,63 @@ async fn a_removal_defers_the_earlier_of_two_lapsed(
         }
         rig.tick_alive().await;
     }
-    assert!(
-        rig.cursor() < n,
-        "precondition: the round the removal came in stepped below the earlier transfer"
-    );
+    assert_eq!(rig.stats().jobs, 0, "precondition: the round is done");
     if then_missing {
         rig.model().omit_logs.insert((n, 0));
     }
+    (m, n)
+}
+
+/// As [`a_removal_defers_a_lapsed_transfer`] with transfers of one pair of `followed`'s, one at
+/// `n` and one held at `n + 1`; returns `(m, n)` once finality passed both.
+async fn a_removal_defers_the_earlier_of_two_lapsed(
+    rig: &mut Rig,
+    followed: Wallet,
+    then_missing: bool,
+) -> (u64, u64) {
+    let first = Spec::transfer(970, wallet(87), followed, 18, 400_000);
+    let second = Spec::transfer(971, followed, wallet(87), 18, 100_000);
+    let (m, n) = a_removal_defers_a_lapsed_transfer(
+        rig,
+        followed,
+        vec![first],
+        vec![second],
+        true,
+        then_missing,
+    )
+    .await;
     rig.until("finality passes both transfers", 120, |rig| {
-        rig.cursor() >= later
+        rig.cursor() > n
     })
     .await;
     (m, n)
 }
 
-/// The later of two lapsed transfers of one pair waits behind the earlier a removal deferred to
-/// the next round: both reach the ledger in order there.
+/// The ledger keys of the logs of block `n` it took, in order.
+fn taken_at(rig: &Rig, n: u64) -> Vec<LogKey> {
+    let hash: BlockHash = rig.model().hash_of(n).parse().unwrap();
+    rig.book()
+        .ledger_trace
+        .iter()
+        .filter(|key| key.block_hash == hash)
+        .copied()
+        .collect()
+}
+
+/// The later of two lapsed transfers of one pair comes late while a removal defers the earlier:
+/// the later reaches the ledger at once, and the earlier, which can no longer come in order, is
+/// given up with the wallet stalled. The ledger never takes the earlier after the later, nothing
+/// waits for it and finality passes both.
 #[tokio::test]
-async fn a_lapsed_transfer_a_removal_defers_holds_back_the_later_one_of_its_pair() {
+async fn a_lapsed_transfer_a_later_one_of_its_pair_passes_is_given_up_with_its_wallet_stalled() {
     let followed = wallet(89);
     let mut rig = Rig::new(following(&[followed])).await;
-    let (m, n) = a_removal_defers_the_earlier_of_two_lapsed(&mut rig, followed, false).await;
+    let (_, n) = a_removal_defers_the_earlier_of_two_lapsed(&mut rig, followed, false).await;
+    assert_eq!(rig.stats().lapsed_owed, 0);
+    assert!(taken_at(&rig, n).is_empty(), "{:?}", taken_at(&rig, n));
+    assert_eq!(taken_at(&rig, n + 1).len(), 1);
     let book = rig.book();
-    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
-    assert_eq!(
-        book.pair_trace.get(&(followed, token(18))),
-        Some(&vec![
-            (m, 0, 1_000_000),
-            (n, 0, 1_400_000),
-            (n + 1, 0, 1_300_000)
-        ])
-    );
+    assert!(book.stalled.contains(&followed), "{:?}", book.stalled);
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
     assert!(book.after_final.is_empty(), "{:?}", book.after_final);
 }
@@ -3290,6 +3322,118 @@ async fn a_deferred_lapsed_transfer_found_missing_lets_the_later_one_of_its_pair
         book.pair_trace
     );
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
+
+/// The later transfer of a pair goes to the ledger past an earlier lapsed one, given up, while
+/// another lapsed log of the deferred block keeps finality below both; then a removal names the
+/// later one's block, at a head that stays where it is. The next sweep finds it canonical again:
+/// the ledger took it once, and finality passes it.
+#[tokio::test]
+async fn a_later_transfer_a_removal_names_after_it_passed_a_given_up_lapse_is_taken_once() {
+    let followed = wallet(84);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let first = Spec::transfer(970, wallet(87), followed, 18, 400_000);
+    let beside = Spec::transfer(972, followed, wallet(87), 19, 50_000);
+    let second = Spec::transfer(971, followed, wallet(87), 18, 100_000);
+    let (_, n) = a_removal_defers_a_lapsed_transfer(
+        &mut rig,
+        followed,
+        vec![first, beside],
+        vec![second.clone()],
+        true,
+        false,
+    )
+    .await;
+    let later = n + 1;
+    assert!(
+        rig.cursor() < n,
+        "precondition: the deferred transfer beside keeps finality below block {n}"
+    );
+    assert!(
+        rig.book().stalled.contains(&followed),
+        "precondition: the earlier transfer was given up"
+    );
+    assert_eq!(
+        taken_at(&rig, later).len(),
+        1,
+        "precondition: the later one was taken"
+    );
+    let head = rig.model().head;
+    let hash = rig.model().hash_of(later);
+    rig.removed_quietly(later, &hash, &[(0, second)]).await;
+    for _ in 0..120 {
+        if rig.cursor() > later && rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert_eq!(rig.model().head, head, "the head stayed where it was");
+    assert!(
+        rig.cursor() > later,
+        "finality passed the later transfer: {}",
+        rig.cursor()
+    );
+    assert_eq!(taken_at(&rig, later).len(), 1);
+    assert_eq!(rig.stats().lapsed_owed, 0);
+    let book = rig.book();
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}
+
+/// One trade leg's two fills with a transfer between them, all of one transaction, were missed
+/// live and come late below the floor while an earlier lapsed transfer of the transferring
+/// wallet's is deferred: that transfer is given up and its wallet stalled, and the leg goes out
+/// once, whole.
+#[tokio::test]
+async fn a_late_leg_split_by_a_transfer_that_passes_a_lapse_goes_out_whole() {
+    let sender = wallet(83);
+    let maker = wallet(82);
+    let mut rig = Rig::new(following(&[sender, maker])).await;
+    let first = Spec::transfer(970, wallet(87), sender, 7, 400_000);
+    let fills = (
+        Spec::fill(975, maker, Some(wallet(62)), 7, 1_000_000),
+        Spec::fill(975, maker, Some(wallet(63)), 7, 3_000_000),
+    );
+    let next = vec![
+        fills.0.clone(),
+        Spec::transfer(975, sender, maker, 7, 100_000),
+        fills.1,
+    ];
+    let (_, n) =
+        a_removal_defers_a_lapsed_transfer(&mut rig, sender, vec![first], next, false, false).await;
+    rig.until("finality passes the leg", 120, |rig| rig.cursor() > n + 1)
+        .await;
+    let book = rig.book();
+    assert_eq!(
+        book.leg_fills.get(&fills.0.leg()).cloned(),
+        Some(vec![2]),
+        "the leg goes out once, with both fills"
+    );
+    assert!(book.stalled.contains(&sender), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
+
+/// One provider answers a lapsed log's block by hash with a live copy of it that does not decode:
+/// no recovery, so the next provider is asked, and the log reaches the ledger once, in order.
+#[tokio::test]
+async fn a_lapsed_log_one_by_hash_answer_cannot_decode_is_asked_of_the_next_provider() {
+    let followed = wallet(85);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let held = vec![
+        Spec::transfer(992, followed, wallet(87), 18, 400_000),
+        Spec::transfer(993, followed, wallet(87), 18, 100_000),
+    ];
+    let (m, n) = a_held_log_lapses(&mut rig, followed, held, |rig, n| {
+        let mut model = rig.model();
+        model.range_omit_logs.insert((n, 0));
+        model.hot_hash_malformed.insert((n, 0));
+    })
+    .await;
+    rig.until("finality passes the held transfers", 120, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    both_once_in_order(&rig, followed, m, n);
 }
 
 /// A lapsed transfer to a wallet first followed after its block is missing everywhere: only the

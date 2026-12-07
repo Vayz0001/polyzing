@@ -31,7 +31,7 @@ use tracing::warn;
 
 use crate::chain::backfill::{FetchError, on_first};
 use crate::chain::coverage::capped_start;
-use crate::chain::decode::{ChainEvent, DecodedLog};
+use crate::chain::decode::{ChainEvent, DecodedLog, Decoder};
 use crate::chain::legs::LegId;
 use crate::chain::provider::Provider;
 use crate::chain::rpc::{BlockTag, LogFilter};
@@ -795,9 +795,9 @@ pub struct Checks {
 pub struct Checked {
     /// The canonical headers read.
     pub headers: BTreeMap<BlockNumber, ChainBlock>,
-    /// What the other providers returned for the retried blocks: by whom, and the subscription
-    /// it goes in under.
-    pub refetched: Vec<(ProviderName, Subscription, RawLog)>,
+    /// What the other providers returned for the retried blocks that decodes: by whom, and the
+    /// subscription it goes in under.
+    pub refetched: Vec<(ProviderName, Subscription, DecodedLog)>,
 }
 
 /// The second phase: canonical headers from the first provider that is final through every one
@@ -807,9 +807,10 @@ pub struct Checked {
 /// retry that fails counts its logs as missing, which only a counter shows, so it never holds
 /// finality back, except for a leg S1's cap passed that is owed a confirmation (the chain task's
 /// `Round::unconfirmed`). A lapsed held log it still lacks stalls its wallets instead, so an
-/// answer that brings other logs of the block, or a lapsed key only marked removed, but not a
-/// live copy of every lapsed key asked for is no proof: the next provider is asked too, until
-/// every one came or none is left.
+/// answer that brings other logs of the block, or a lapsed key only marked removed or in a copy
+/// `decoder` cannot decode, but not a usable copy of every lapsed key asked for is no proof: the
+/// next provider is asked too, until every one came or none is left. A log that does not decode
+/// is counted by `decoder` and left out.
 ///
 /// # Errors
 ///
@@ -819,6 +820,7 @@ pub async fn check(
     providers: &[Arc<Provider>],
     swept_by: &ProviderName,
     checks: &Checks,
+    decoder: &Decoder,
 ) -> Result<Checked, FetchError> {
     let last = checks.headers.last().copied();
     let (_, headers) = on_first(providers, |provider| async move {
@@ -868,17 +870,22 @@ pub async fn check(
                 // too: no evidence either way, so the next provider is asked.
                 Ok(logs) if logs.is_empty() => {}
                 Ok(logs) => {
-                    // A log marked removed under a canonical hash recovers nothing: only a live
-                    // copy of the block asked for may be handed on.
-                    for raw in logs
+                    let decoded: Vec<DecodedLog> = logs
                         .iter()
-                        .filter(|raw| !raw.removed && raw.block_hash == *hash)
+                        .filter_map(|raw| decoder.decode(raw).ok())
+                        .collect();
+                    // A log marked removed under a canonical hash, or one that does not decode,
+                    // recovers nothing: only a live copy of the block asked for is handed on.
+                    for log in decoded
+                        .iter()
+                        .filter(|log| !log.removed && log.key.block_hash == *hash)
                     {
-                        outstanding.remove(&LogKey::of(raw));
+                        outstanding.remove(&log.key);
                     }
                     refetched.extend(
-                        logs.into_iter()
-                            .map(|raw| (name.clone(), *subscription, raw)),
+                        decoded
+                            .into_iter()
+                            .map(|log| (name.clone(), *subscription, log)),
                     );
                     if outstanding.is_empty() {
                         break;
