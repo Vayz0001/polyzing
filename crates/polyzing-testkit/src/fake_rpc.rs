@@ -84,6 +84,10 @@ pub struct RpcCall {
 /// What the fake answers a method with, given its params.
 type Handler = Arc<dyn Fn(&Value) -> RpcReply + Send + Sync>;
 
+/// Answers an HTTP call of any method without a handler, given its id, method and params: the
+/// reply, and when it is due.
+type Fallback = Arc<dyn Fn(&Value, &str, &Value) -> (RpcReply, Option<UtcMillis>) + Send + Sync>;
+
 /// A fake provider.
 pub struct FakeRpc {
     http: LoopbackServer,
@@ -112,6 +116,7 @@ struct Shared {
 #[derive(Default)]
 struct Inner {
     handlers: HashMap<String, Handler>,
+    http_fallback: Option<Fallback>,
     calls: Vec<RpcCall>,
     sockets: BTreeMap<u64, Socket>,
     next_socket: u64,
@@ -168,6 +173,17 @@ impl FakeRpc {
             .lock()
             .handlers
             .insert(method.to_owned(), Arc::new(reply));
+    }
+
+    /// Answers every later HTTP call of a method without a handler of its own ([`FakeRpc::on`])
+    /// with what `reply` returns for its JSON-RPC id, method and params: the reply, and when it
+    /// is due on the fake's clock (`None` for at once), so a replay can answer each call when the
+    /// recording's answer arrived. Socket calls are not affected.
+    pub fn on_other_http_calls(
+        &self,
+        reply: impl Fn(&Value, &str, &Value) -> (RpcReply, Option<UtcMillis>) + Send + Sync + 'static,
+    ) {
+        self.shared.lock().http_fallback = Some(Arc::new(reply));
     }
 
     /// Sends `result` as an `eth_subscription` notification to every live subscription whose
@@ -360,8 +376,18 @@ async fn http_call(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     };
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let handler = shared.record(Transport::Http, method, &params);
+    let fallback = shared.lock().http_fallback.clone();
     shared.until_answering().await;
-    let reply = handler.map_or_else(|| unknown_method(method), |handler| handler(&params));
+    let (reply, due) = match (handler, fallback) {
+        (Some(handler), _) => (handler(&params), None),
+        (None, Some(fallback)) => fallback(&id, method, &params),
+        (None, None) => (unknown_method(method), None),
+    };
+    if let Some(due) = due
+        && due > shared.clock.now()
+    {
+        shared.clock.sleep_until(due).await;
+    }
     let answer = match reply {
         RpcReply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         RpcReply::Error { code, message } => error_answer(&id, code, &message),
