@@ -3,7 +3,7 @@
 //!
 //! A dry run compiles the posted rule against the tenant's config as the engine compiles it,
 //! auto-routed destinations included, reads the window's stored rows in the order the engine
-//! committed them, and decides them with `polyzing_core::rules::trace::dry_run`, which is the
+//! decided them for the tenant, and decides them with `polyzing_core::rules::trace::dry_run`, which is the
 //! engine's own evaluator: trigger, `where`, gate and route policy, with frequency limits
 //! simulated over the window. Connector and system rules read the tenant's own events. Every
 //! other kind reads public rows only through [`PublicReplay`], which returns only the rows the
@@ -336,8 +336,9 @@ async fn rows<S: WebStore>(
             .public_between(tenant, from, to, SCAN_LIMIT)
             .await
         {
-            // In the replay's order, the order the engine committed them: never re-sorted by a
-            // source's timestamp, which a later-observed event can carry while arriving first.
+            // In the replay's order, the order the engine decided them for the tenant: never
+            // re-sorted by a source's timestamp, which a later-observed event can carry while
+            // arriving first.
             Ok(page) => Ok(Rows {
                 coverage: coverage(kind, Some(&page.coverage)),
                 events: page.events,

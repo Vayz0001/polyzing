@@ -1086,10 +1086,11 @@ pub trait WalletStatusView: Send + Sync {
 }
 
 /// One page of stored public rows that the tenant's own alerts recorded, in the order the engine
-/// committed them, with the coverage that tells "no stored data" from "no match" (A §6.8).
+/// decided them for the tenant, with the coverage that tells "no stored data" from "no match" (A §6.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicReplayPage {
-    /// The rows as the envelopes the engine evaluated, in the order it committed them.
+    /// The rows as the envelopes the engine evaluated, in the order it decided them for the
+    /// tenant: by the first of the tenant's transitions that names each row.
     pub events: Vec<Envelope>,
     /// Whether rows of the window were left out because the page reached its limit.
     pub truncated: bool,
@@ -1169,14 +1170,15 @@ pub enum PublicReplayError {
     Unavailable,
 }
 
-/// Stored public rows for dry runs (`POST /v1/rules/dry-run`), explain and the shadow panel
-/// (U48). A tenant reads only the rows its own alerts recorded: one of its alert transitions
+/// Stored public rows for dry runs (`POST /v1/rules/dry-run`) and explain (U48); the shadow
+/// panel never reads them, since a shadow match names only its fact. A tenant reads only the rows its own alerts recorded: one of its alert transitions
 /// names that exact row. Current list membership cannot prove the tenant was interested when a
 /// row was stored, so a tenant never sees rows stored only because another tenant follows them
 /// (A §6.8).
 pub trait PublicReplay: Send + Sync {
     /// The public rows that occurred in `[from, to)` and that the tenant's alerts recorded, in the
-    /// order the engine committed them, at most `limit`.
+    /// order the engine decided them for the tenant (by the first of its transitions that names
+    /// each row, never when another tenant's alert first stored it), at most `limit`.
     fn public_between(
         &self,
         tenant: TenantId,

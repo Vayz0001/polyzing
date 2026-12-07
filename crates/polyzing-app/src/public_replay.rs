@@ -23,7 +23,7 @@ use polyzing_store::events::StoredPublicEvent;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_web::api::rules_dry_run::public_envelope;
 
-/// Public rows for dry runs, explain and the shadow panel, from the store.
+/// Public rows for dry runs and explain, from the store.
 #[derive(Clone, Debug)]
 pub struct StoredPublicReplay {
     store: SqliteStore,
@@ -601,6 +601,40 @@ mod tests {
             ids(&page.events),
             vec![observed_later.id, observed_earlier.id]
         );
+    }
+
+    #[tokio::test]
+    async fn a_row_another_tenant_stored_first_comes_when_this_tenant_recorded_it() {
+        let w = world().await;
+        let x = leg(1, 900, minutes_ago(30));
+        let y = leg(2, 900, minutes_ago(20));
+        // B alone records X, then A records Y, then A records X: the engine names X's stored row
+        // again, whose rowid still dates from B's alert.
+        commit(&w.store, vec![row(&x), alert(w.b, &x)]).await;
+        commit(&w.store, vec![row(&y), alert(w.a, &y)]).await;
+        commit(&w.store, vec![row(&x), alert(w.a, &x)]).await;
+        let from = NOW.saturating_sub(DAY);
+
+        let page = w
+            .replay
+            .public_between(w.a, from, NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page.events), vec![y.id, x.id]);
+        // The limit applies in that order too.
+        let page = w
+            .replay
+            .public_between(w.a, from, NOW, NonZeroU32::MIN)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page.events), vec![y.id]);
+        assert!(page.truncated);
+        let page = w
+            .replay
+            .public_between(w.b, from, NOW, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page.events), vec![x.id]);
     }
 
     #[tokio::test]

@@ -4,10 +4,12 @@
 //! trigger index ([`CompiledSet::matches`]), `where` ([`eval`]), the gate
 //! ([`FiringState::gate`]) on an overlay that carries the frequency state and flood guards of the
 //! run's earlier fires, severity, and route policy ([`route_decision`] and [`notify`]). It
-//! stores nothing. Events are decided in the order the engine committed them, each alone at its
-//! own `observed_at`, the time the engine took it, so cooldowns and `expires_at` read as they did
-//! then. A chain fact's `max_age` is measured against the newest block time so far and the daily
-//! delivery count starts again each UTC day of that time. The engine decides a batch at once: it
+//! stores nothing. Events are decided in the order the engine decided them, each alone at its
+//! recorded observation time (`observed_at`, a source's timestamp, not the time the engine took
+//! it), so cooldowns and `expires_at` read as at that time. A chain fact's `max_age` is measured
+//! against the newest block time so far, and deliveries are counted per UTC day of that time
+//! for the whole run: that order can go back to a day it already left, which keeps what it
+//! spent. The engine decides a batch at once: it
 //! measures `max_age` against the newest block of the whole batch and counts the day on the
 //! batch's clock (A §3.9). Stored rows do not keep their batches, so there a dry run can differ,
 //! and its answer says so. What the engine reads from storage is left out: a dry run starts with
@@ -17,6 +19,7 @@
 //! [`coverage`] tells "no stored data" from "no match" per trigger kind, so a detector rule
 //! reports `none` and suggests a shadow rule instead of 0 matches.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::clock::UtcMillis;
@@ -116,7 +119,7 @@ const DAY_MILLIS: i64 = 86_400_000;
 
 /// Every rule of `set` on every event of `events`, in event order and then rule order, as
 /// the engine would decide them one after another under `limits` (see the module docs).
-/// `events` are in the order the engine committed them. `seen_horizon` is how long the engine
+/// `events` are in the order the engine decided them. `seen_horizon` is how long the engine
 /// remembers a chain fact (`polyzing_store::seen::SEEN_HORIZON`): it ages an older chain fact
 /// against the event's own time instead of the newest block time.
 #[must_use]
@@ -134,8 +137,7 @@ pub fn dry_run(
         overlay: Overlay::new(),
         seen_horizon,
         newest_block: None,
-        day: None,
-        delivered: 0,
+        delivered: BTreeMap::new(),
     };
     let mut traces = Vec::with_capacity(events.len().saturating_mul(set.rules().len()));
     for (index, event) in events.iter().enumerate() {
@@ -156,8 +158,9 @@ struct Run<'a> {
     overlay: Overlay,
     seen_horizon: Duration,
     newest_block: Option<UtcMillis>,
-    day: Option<i64>,
-    delivered: u32,
+    /// Deliveries counted per UTC day, by day number since the epoch: one entry per day the run's
+    /// events were observed on.
+    delivered: BTreeMap<i64, u32>,
 }
 
 impl Run<'_> {
@@ -230,10 +233,6 @@ impl Run<'_> {
     fn routes(&mut self, rule: &SetRule, event: &Envelope, level: Severity) -> Vec<RouteTrace> {
         let now = event.observed_at;
         let day = now.as_millis().div_euclid(DAY_MILLIS);
-        if self.day != Some(day) {
-            self.day = Some(day);
-            self.delivered = 0;
-        }
         let policy = self.set.policy();
         let subjects = AlertSubjects::of(rule.id, &rule.rule.labels, event);
         let mut routes = Vec::new();
@@ -255,7 +254,7 @@ impl Run<'_> {
                 mutes: policy.mutes(),
                 quiet,
                 limits: self.limits,
-                delivered_today: self.delivered,
+                delivered_today: self.delivered.get(&day).copied().unwrap_or(0),
                 flood_guarded: self
                     .state
                     .flood_guarded(&self.overlay, target.destination, now),
@@ -281,7 +280,8 @@ impl Run<'_> {
                 outcome,
                 RouteOutcome::Pending(_) | RouteOutcome::Digested { .. }
             ) {
-                self.delivered = self.delivered.saturating_add(1);
+                let delivered = self.delivered.entry(day).or_insert(0);
+                *delivered = delivered.saturating_add(1);
             }
             routes.push(RouteTrace {
                 destination: target.destination,

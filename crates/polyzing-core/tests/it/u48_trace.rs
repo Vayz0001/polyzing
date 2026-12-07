@@ -727,3 +727,38 @@ fn the_daily_delivery_cap_counts_each_utc_day_from_zero() {
         ]
     );
 }
+
+#[test]
+fn the_daily_delivery_cap_keeps_each_days_count_when_days_come_out_of_order() {
+    let limits = Limits {
+        deliveries_per_day: Cap::AtMost(1),
+        ..Limits::default()
+    };
+    let rule = connector_rule(json!({"routes": [{"destination": HOOK}]}));
+    let set = CompiledSet::build(
+        ConfigRevision::new(1),
+        vec![set_rule(1, RuleMode::Active, rule)],
+        Vec::new(),
+        destinations(),
+    )
+    .unwrap();
+    // In commit order, observed days can go back: a minute past midnight (day D), noon the day
+    // before (D - 1), then two minutes past midnight (D again), whose delivery D already spent.
+    let events: Vec<Envelope> = [12 * 3_600 + 60, 0, 12 * 3_600 + 120]
+        .into_iter()
+        .map(|seconds| connector_event(json!({"kind": "app.deploy", "title": "t"}), at(seconds)))
+        .collect();
+    let outcomes: Vec<RouteOutcome> = dry_run(&set, &events, &limits, SEEN)
+        .iter()
+        .filter_map(|trace| fired_routes(&trace.decision))
+        .map(|routes| routes[0].outcome)
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            RouteOutcome::Pending(Notify::Push),
+            RouteOutcome::Pending(Notify::Push),
+            RouteOutcome::Held(LimitKind::DeliveriesPerDay),
+        ]
+    );
+}

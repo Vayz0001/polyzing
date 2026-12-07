@@ -1,5 +1,5 @@
-//! Stored public rows a tenant may read (A §6.8, U48): dry runs, explain and the shadow panel,
-//! read on the web's read connections under their 2 s time limit.
+//! Stored public rows a tenant may read (A §6.8, U48): dry runs and explain, read on the web's
+//! read connections under their 2 s time limit.
 //!
 //! `public_events` is global: a row is stored because some tenant follows a wallet in it, or
 //! because some alert references it. Current list membership cannot prove that a tenant was
@@ -16,14 +16,15 @@
 //! on fields that read as unknown. A recorded decision needs no replay, so
 //! [`SqliteStore::public_record`] answers for any fact type.
 //!
-//! Rows come in the order the engine committed them: by rowid, which the single writer assigns
-//! in commit order. The engine writes a row in the batch that first raised an alert on its
-//! content, as it decides that batch's items in order, so rowid order is the engine's decision
-//! order. Never `observed_at`, a source's timestamp that a later-observed event can carry while
-//! reaching the engine first, nor the event id, which is random within a millisecond. A row the
-//! pruner removed and a later batch wrote again takes a new rowid, the time it was decided
-//! again. Window reads start from the tenant's own transitions, so other tenants' rows never
-//! cost them time.
+//! A window's rows come in the order the engine decided them for the tenant: by the `seq` of
+//! the tenant's first transition naming each row. The writer assigns `seq` in commit order and
+//! the engine decides a batch's items in order, so that is the order the tenant's rules met the
+//! rows. Never the row's own rowid: a row is stored once for every tenant, so an alert of another
+//! tenant can have stored it long before this tenant's rules met it (a fact retracted and seen
+//! again with the same content names its first row). Never `observed_at` either, a source's
+//! timestamp that a later-observed event can carry while reaching the engine first, nor the
+//! event id, which is random within a millisecond. Window reads start from the tenant's own
+//! transitions, so other tenants' rows never cost them time.
 
 use std::num::NonZeroU32;
 
@@ -55,13 +56,20 @@ const NAMED: &str = "p.id IN (SELECT t.event_id FROM alert_transitions t \
 const RECORDED: &str = "EXISTS (SELECT 1 FROM alert_transitions t \
                                 WHERE t.event_id = p.id AND t.tenant_id = ?1)";
 
-/// The order the engine committed rows in.
-const COMMIT_ORDER: &str = "p.rowid";
+/// Each row the tenant (`?1`) recorded, as `first(event_id, seq)`: the `seq` of the tenant's
+/// first transition naming it.
+const FIRST_NAMED: &str = "(SELECT t.event_id, MIN(t.seq) AS seq FROM alert_transitions t \
+                            WHERE t.tenant_id = ?1 AND t.event_id IS NOT NULL \
+                            GROUP BY t.event_id) first";
+
+/// The order the engine decided the tenant's rows in; `seq` is unique, the rowid only makes the
+/// order total on its face.
+const DECISION_ORDER: &str = "first.seq, p.rowid";
 
 /// A window's public rows as one tenant may read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicReplayRows {
-    /// The rows, in the order the engine committed them.
+    /// The rows, in the order the engine decided them for the tenant (see the module docs).
     pub rows: Vec<StoredPublicEvent>,
     /// More rows of the window were left out at the limit.
     pub truncated: bool,
@@ -93,10 +101,10 @@ impl SqliteStore {
                 ];
                 let mut rows = tx
                     .prepare_cached(&format!(
-                        "SELECT {COLUMNS} FROM public_events p
-                         WHERE {NAMED} AND {REPLAYABLE}
-                           AND p.occurred_at >= ?2 AND p.occurred_at < ?3
-                         ORDER BY {COMMIT_ORDER} LIMIT ?4"
+                        "SELECT {COLUMNS} FROM {FIRST_NAMED}
+                         JOIN public_events p ON p.id = first.event_id
+                         WHERE {REPLAYABLE} AND p.occurred_at >= ?2 AND p.occurred_at < ?3
+                         ORDER BY {DECISION_ORDER} LIMIT ?4"
                     ))?
                     .query_map(window, stored)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;

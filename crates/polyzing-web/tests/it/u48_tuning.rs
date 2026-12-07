@@ -22,7 +22,7 @@ use polyzing_core::event::connector::DedupKey;
 use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
 use polyzing_core::event::fact::{ChainId, ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
-use polyzing_core::event::kinds::{EventKind, MarketLink, Role, TradeLeg};
+use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role, TradeLeg};
 use polyzing_core::ids::{
     BlockNumber, DestinationId, EventId, ProtocolVersion, RuleId, RuleVersion, SourceId, TenantId,
     TokenId, TxHash, Wallet,
@@ -31,8 +31,8 @@ use polyzing_core::money::{Price, Shares, Side, Usdc};
 use polyzing_core::rules::ast::RuleStatus;
 use polyzing_core::rules::firing::Suppression;
 use polyzing_core::seams::{
-    Coverage, FactSink, FactsItem, PublicRecord, PublicReplay, PublicReplayError, PublicReplayPage,
-    ReplayCoverage, StopTrigger, stop_signal,
+    Coverage, EngineControl, FactSink, FactsItem, PublicRecord, PublicReplay, PublicReplayError,
+    PublicReplayPage, ReplayCoverage, StopTrigger, stop_signal,
 };
 use polyzing_core::severity::{Scope, Severity};
 use polyzing_core::time::format_rfc3339;
@@ -147,7 +147,7 @@ impl PublicReplay for FakeReplay {
             .unwrap_or_else(PoisonError::into_inner)
             .push(tenant);
         let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        // In the order they were added: the order the engine committed them, which the web keeps.
+        // In the order they were added: the order the engine decided them, which the web keeps.
         let mut events: Vec<Envelope> = rows
             .iter()
             .filter(|(owner, event)| {
@@ -225,7 +225,8 @@ impl PublicReplay for FakeReplay {
 }
 
 /// The public rows the engine committed, read from the store as the app's store-backed replay
-/// reads them: those the tenant's alerts recorded, in the order the engine committed them.
+/// reads them: those the tenant's alerts recorded, in the order the engine decided them for the
+/// tenant.
 struct StoredRows(SqliteStore);
 
 impl PublicReplay for StoredRows {
@@ -2469,10 +2470,15 @@ async fn explain_returns_the_decision_recorded_on_a_public_row_that_does_not_rep
 impl Harness {
     /// Waits until `rule` has an alert on `event`'s fact: the engine committed the batch.
     async fn alerted(&self, rule: RuleId, event: &Envelope) -> TestResult {
+        self.alerted_in(self.tenant, rule, event).await
+    }
+
+    /// [`Self::alerted`] for a rule of `tenant`.
+    async fn alerted_in(&self, tenant: TenantId, rule: RuleId, event: &Envelope) -> TestResult {
         let deadline = SystemClock.now().saturating_add(Duration::from_secs(30));
         while self
             .store
-            .alert_for_fact(self.tenant, rule, &event.fact_key)
+            .alert_for_fact(tenant, rule, &event.fact_key)
             .await?
             .is_none()
         {
@@ -2770,5 +2776,142 @@ async fn save_as_shadow_shows_a_closed_writer_as_a_notice_and_keeps_the_draft() 
         assert!(refused.text.contains(draft), "{at}: the draft is kept");
     }
     assert_eq!(h.store.rule(h.tenant, rule).await?, Some(before));
+    Ok(())
+}
+
+// --- Fix round 5: reused rows, observed days out of order, a rule deleted under the editor ------
+
+/// A reorg's retraction of the public fact `of`.
+fn retraction(of: &FactKey) -> TestResult<Envelope> {
+    let mut retraction = trade(0xee, 1, Duration::ZERO)?;
+    retraction.kind = EventKind::Retraction {
+        of: of.clone(),
+        reason: RetractReason::Reorg,
+    };
+    Ok(retraction)
+}
+
+#[tokio::test]
+async fn a_dry_run_gives_a_once_fire_to_the_leg_this_tenant_took_first_when_another_stored_its_row_first()
+-> TestResult {
+    let h = harness_over(Replay::Stored, Limits::default()).await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let every = h.rule(&owner, &trade_rule()).await?;
+    let once = h.rule(&owner, &once_trade_rule()).await?;
+    let now = SystemClock.now();
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other")?, now)
+        .await?;
+    let theirs = h
+        .store
+        .create_rule(
+            other,
+            &serde_json::from_value(trade_rule())?,
+            RuleStatus::Active,
+            &Limits::default(),
+            now,
+        )
+        .await?;
+    h.facts.activate(other, theirs.revision).await?;
+    // Chain facts older than a rule's first activation are recorded, not alerted: every leg
+    // comes after it.
+    SystemClock
+        .sleep_until(
+            SystemClock
+                .now()
+                .saturating_add(Duration::from_millis(1_500)),
+        )
+        .await;
+    for rule in [every, once] {
+        h.set_status(&owner, rule, "paused").await?.ok()?;
+    }
+
+    // Only the other tenant records X: its row is stored now, before Y's.
+    let x = trade(1, 900, Duration::ZERO)?;
+    h.facts.send(FactsItem::Fact(Box::new(x.clone()))).await?;
+    h.alerted_in(other, theirs.rule, &x).await?;
+    for rule in [every, once] {
+        h.set_status(&owner, rule, "active").await?.ok()?;
+    }
+    // This tenant records Y, and its once rule fires on it.
+    let y = trade(2, 900, Duration::ZERO)?;
+    h.facts.send(FactsItem::Fact(Box::new(y.clone()))).await?;
+    h.alerted(every, &y).await?;
+    // X is retracted and seen again with the same content: this tenant records it now, on the
+    // row the other tenant's alert stored first, under X's first id.
+    let mut again = x.clone();
+    again.id = EventId::new(SystemClock.now());
+    for fact in [retraction(&x.fact_key)?, again] {
+        h.facts.send(FactsItem::Fact(Box::new(fact))).await?;
+    }
+    h.alerted(every, &x).await?;
+    let engine_fired = |leg: &Envelope| {
+        let fact = leg.fact_key.clone();
+        let store = h.store.clone();
+        let tenant = h.tenant;
+        async move { store.alert_for_fact(tenant, once, &fact).await }
+    };
+    assert!(engine_fired(&y).await?.is_some());
+    assert!(engine_fired(&x).await?.is_none());
+
+    let answer = h
+        .dry_run(&owner, &json!({"rule": once_trade_rule()}))
+        .await?
+        .ok()?;
+    let decision =
+        |event: &Envelope| predicted(&answer.json, event.id).map(|trace| trace["decision"].clone());
+    assert_eq!(decision(&y), Some(json!("fires")), "{}", answer.json);
+    assert_eq!(decision(&x), Some(json!("suppressed")), "{}", answer.json);
+    Ok(())
+}
+
+/// How "Save as shadow" answers for a rule deleted since its page was read.
+const DELETED: &str = "Nothing was saved: this rule was deleted since the page was read";
+
+#[tokio::test]
+async fn save_as_shadow_on_a_rule_deleted_since_the_page_was_read_keeps_the_draft() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let (source, _) = h.writer("app").await?;
+    let mut body = connector_rule(
+        source,
+        &json!({"where": {"field": "event.kind", "op": "starts_with", "value": "app."}}),
+    );
+    body["enabled"] = json!(false);
+    let rule = h.rule(&owner, &body).await?;
+    h.set_status(&owner, rule, "shadow").await?.ok()?;
+    let path = format!("/rules/{rule}/edit");
+    let mut form = form_of(&h.page(Method::GET, &path, None).await?.ok()?.text)?;
+    form.set("name", "Edited after it was deleted");
+    h.call(
+        Some(&owner),
+        Method::DELETE,
+        &format!("/v1/rules/{rule}"),
+        None,
+    )
+    .await?
+    .ok()?;
+
+    let refused = h.press(&path, &form, "save_shadow").await?.ok()?;
+    assert!(refused.text.contains(DELETED), "{}", refused.text);
+    assert!(
+        refused.text.contains("Edited after it was deleted"),
+        "the draft is kept"
+    );
+    assert!(
+        !refused.text.contains("<section id=\"shadow\""),
+        "no shadow panel for a deleted rule"
+    );
+    assert_eq!(h.store.rule(h.tenant, rule).await?, None);
+    // Reading the page, and every other button, still answer 404.
+    let read = h.page(Method::GET, &path, None).await?;
+    assert_eq!(read.status, StatusCode::NOT_FOUND);
+    let checked = h.press(&path, &form, "validate").await?;
+    assert_eq!(checked.status, StatusCode::NOT_FOUND);
     Ok(())
 }

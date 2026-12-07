@@ -1629,13 +1629,16 @@ enum Target {
     New,
     /// The rule and its status, which saving keeps.
     Existing(RuleId, RuleStatus),
+    /// A rule deleted since its page was read: "Save as shadow" answers with a notice and keeps
+    /// the draft; every other button is 404, as reading the page is.
+    Deleted(RuleId),
 }
 
 impl Target {
     fn page(self) -> String {
         match self {
             Self::New => "/rules/new".to_owned(),
-            Self::Existing(id, _) => format!("/rules/{id}/edit"),
+            Self::Existing(id, _) | Self::Deleted(id) => format!("/rules/{id}/edit"),
         }
     }
 }
@@ -1660,10 +1663,10 @@ async fn render<S: WebStore>(
         csrf,
         heading: match target {
             Target::New => "New rule",
-            Target::Existing(..) => "Edit rule",
+            Target::Existing(..) | Target::Deleted(_) => "Edit rule",
         },
         status: match target {
-            Target::New => None,
+            Target::New | Target::Deleted(_) => None,
             Target::Existing(_, status) => Some(status.as_str()),
         },
         post_to: target.page(),
@@ -1800,8 +1803,16 @@ async fn post_edit<S: WebStore>(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> PageReply {
-    let rule = stored_rule(&ctx, principal.tenant(), rule_id(&id)?).await?;
-    let target = Target::Existing(rule.id, rule.status);
+    let id = rule_id(&id)?;
+    let target = match ctx
+        .store
+        .rule(principal.tenant(), id)
+        .await
+        .map_err(store_failure)?
+    {
+        Some(rule) => Target::Existing(rule.id, rule.status),
+        None => Target::Deleted(id),
+    };
     submit(&ctx, &principal, &headers, target, body).await
 }
 
@@ -1810,7 +1821,7 @@ async fn submit<S: WebStore>(
     ctx: &AppCtx<S>,
     principal: &Principal,
     headers: &HeaderMap,
-    target: Target,
+    mut target: Target,
     body: Result<Bytes, BytesRejection>,
 ) -> PageReply {
     let csrf = page_csrf(principal)?;
@@ -1821,6 +1832,9 @@ async fn submit<S: WebStore>(
         action,
         new_destination_url,
     } = Posted::read(&body)?;
+    if matches!(target, Target::Deleted(_)) && !matches!(action, Action::SaveShadow) {
+        return Err(not_found());
+    }
     let mut view = View::of(draft);
     match action {
         Action::Refresh => {}
@@ -1832,16 +1846,19 @@ async fn submit<S: WebStore>(
         }
         Action::DryRun => dry_run(ctx, principal, &mut view).await?,
         Action::SaveShadow => {
-            if let Some((id, applied)) =
-                save_shadow(ctx, principal, headers, target, &mut view).await?
-            {
-                return show_rule(ctx, tenant, csrf, id, |rule| {
-                    applied.notice(format!(
-                        "Saved {} as a shadow rule: it records its matches and never alerts.",
-                        rule.current.body.name
-                    ))
-                })
-                .await;
+            match save_shadow(ctx, principal, headers, target, &mut view).await? {
+                Shadowed::Saved(id, applied) => {
+                    return show_rule(ctx, tenant, csrf, id, |rule| {
+                        applied.notice(format!(
+                            "Saved {} as a shadow rule: it records its matches and never alerts.",
+                            rule.current.body.name
+                        ))
+                    })
+                    .await;
+                }
+                Shadowed::NotSaved => {}
+                // Shown without the rule: there is no shadow panel left to read.
+                Shadowed::Deleted(id) => target = Target::Deleted(id),
             }
         }
         Action::Promote => {
@@ -1916,7 +1933,7 @@ async fn save<S: WebStore>(
     };
     let (method, uri) = match target {
         Target::New => (Method::POST, "/v1/rules".to_owned()),
-        Target::Existing(id, _) => (Method::PUT, format!("/v1/rules/{id}")),
+        Target::Existing(id, _) | Target::Deleted(id) => (Method::PUT, format!("/v1/rules/{id}")),
     };
     let answer = call_api(ctx, headers, method, &uri, Some(&rule)).await?;
     if !answer.status.is_success() {
@@ -2028,16 +2045,16 @@ async fn in_process(result: Result<Value, ApiError>) -> Result<ApiAnswer, Stop> 
 /// alerts on the way. A new rule is created in shadow. An existing rule's next version and its
 /// shadow status are saved together, and only while the rule is still at the version and status
 /// the page was read at ([`Draft::based_on`]): a save or Promote made since then is a conflict
-/// the page shows, and nothing is saved. The API's check runs first, so its problems show in
-/// their sections. The saved rule and its activation, or `None` when nothing was saved, which
-/// `view` then shows.
+/// the page shows, and nothing is saved. A rule deleted since then, found before the write or
+/// by it, is a notice too, and the draft stays on the page. The API's check runs first, so its
+/// problems show in their sections; whatever was not saved, `view` shows why.
 async fn save_shadow<S: WebStore>(
     ctx: &AppCtx<S>,
     principal: &Principal,
     headers: &HeaderMap,
     target: Target,
     view: &mut View,
-) -> Result<Option<(RuleId, Applied)>, Stop> {
+) -> Result<Shadowed, Stop> {
     // An existing rule's form must say what it was read at, whatever the rule it holds.
     let existing = match target {
         Target::New => {
@@ -2045,10 +2062,11 @@ async fn save_shadow<S: WebStore>(
             None
         }
         Target::Existing(id, _) => Some((id, view.draft.based_on.ok_or_else(unreadable_form)?.0)),
+        Target::Deleted(id) => return Ok(deleted(view, id)),
     };
     validate(ctx, headers, view).await?;
     if view.valid.is_none() {
-        return Ok(None);
+        return Ok(Shadowed::NotSaved);
     }
     view.valid = None;
     principal
@@ -2058,7 +2076,7 @@ async fn save_shadow<S: WebStore>(
         Ok(rule) => serde_json::from_value(rule).map_err(|error| failed(&error))?,
         Err(errors) => {
             view.problems(errors);
-            return Ok(None);
+            return Ok(Shadowed::NotSaved);
         }
     };
     let tenant = principal.tenant();
@@ -2071,10 +2089,12 @@ async fn save_shadow<S: WebStore>(
                 .await
         }
         Some((id, expected)) => {
-            let current = stored_rule(ctx, tenant, id).await?;
+            let Some(current) = ctx.store.rule(tenant, id).await.map_err(store_failure)? else {
+                return Ok(deleted(view, id));
+            };
             if let Some(refused) = unshadowable(&current) {
                 view.notice = Some(Notice::error(refused));
-                return Ok(None);
+                return Ok(Shadowed::NotSaved);
             }
             let shadow = GuardedStatus {
                 expected,
@@ -2089,23 +2109,48 @@ async fn save_shadow<S: WebStore>(
         }
     };
     match saved {
-        Ok(saved) => Ok(Some((saved.rule, apply(ctx, tenant, saved.revision).await))),
+        Ok(saved) => Ok(Shadowed::Saved(
+            saved.rule,
+            apply(ctx, tenant, saved.revision).await,
+        )),
         Err(StoreError::Conflict) => {
-            view.notice = Some(Notice::error(match target {
-                Target::New => NO_LONGER_COMPILES,
-                Target::Existing(..) => CHANGED_SINCE_READ,
+            view.notice = Some(Notice::error(match existing {
+                None => NO_LONGER_COMPILES,
+                Some(_) => CHANGED_SINCE_READ,
             }));
-            Ok(None)
+            Ok(Shadowed::NotSaved)
         }
+        // Deleted between the read above and the write.
+        Err(StoreError::NotFound) if let Some((id, _)) = existing => Ok(deleted(view, id)),
         Err(error) => match refusal_text(&error) {
             Some(refused) => {
                 view.notice = Some(Notice::error(format!("The rule was not saved: {refused}")));
-                Ok(None)
+                Ok(Shadowed::NotSaved)
             }
             None => Err(store_failure(error)),
         },
     }
 }
+
+/// What "Save as shadow" did.
+enum Shadowed {
+    /// The rule was saved in shadow: its id and activation.
+    Saved(RuleId, Applied),
+    /// Nothing was saved; the view says why.
+    NotSaved,
+    /// Nothing was saved: the rule was deleted since the page was read, as the view says.
+    Deleted(RuleId),
+}
+
+/// Tells `view` that the rule `id` was deleted since its page was read.
+fn deleted(view: &mut View, id: RuleId) -> Shadowed {
+    view.notice = Some(Notice::error(DELETED_SINCE_READ));
+    Shadowed::Deleted(id)
+}
+
+/// What "Save as shadow" answers for a rule deleted since the page was read.
+const DELETED_SINCE_READ: &str = "Nothing was saved: this rule was deleted since the page was \
+    read. Copy what you need from the form; saving it again needs a new rule.";
 
 /// What "Save as shadow" answers when the rule changed since the page was read, or the config it
 /// compiles against changed under the save.
