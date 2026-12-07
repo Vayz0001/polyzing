@@ -25,7 +25,7 @@ use polyzing_app::config::sources::{
 };
 use polyzing_app::config::{ConfigError, Env};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
-use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor};
+use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor, SourcePart};
 use polyzing_e2e::app::{Auth, Client, InProcess, Method, Session};
 use polyzing_e2e::scenario::{discord_url, wait_for};
 use polyzing_store::chain::ChainStore as _;
@@ -1868,4 +1868,72 @@ async fn shutdown_with_the_chain_running_stops_it_cleanly_and_keeps_its_finality
     let cursor = store.chain_cursor().await.unwrap();
     store.close().await.unwrap();
     assert!(cursor.is_some());
+}
+
+/// The state the health page shows for `part`, if it has a row.
+fn state_of(page: &str, part: SourcePart) -> Option<String> {
+    let row = format!("<code>{part}</code>");
+    page.split_once(&row)
+        .and_then(|(_, rest)| rest.split_once("<td>"))
+        .and_then(|(_, rest)| rest.split_once("</td>"))
+        .map(|(state, _)| state.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_stream_switched_off_reads_off_on_every_part_that_only_followed_wallets() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let allowed: Vec<&str> = SourcePart::ALL
+        .into_iter()
+        .filter(|part| *part != SourcePart::ChainWalletFills)
+        .map(SourcePart::as_str)
+        .collect();
+    let allowed = allowed.join(",");
+    let app = start_with(
+        &fakes,
+        &dir.path().join("data"),
+        clock,
+        &[(SOURCES, &allowed)],
+    )
+    .await;
+    app.wallet_rule().await;
+    // The rule's resolutions still run on S4, so heads come; S2 and S3 follow no wallet.
+    chain
+        .until(
+            &fakes.rpc,
+            "the heads serving the rule's resolutions",
+            async || {
+                state_of(&app.health_page().await, SourcePart::ChainHeads).as_deref()
+                    == Some("healthy")
+            },
+        )
+        .await;
+    let page = app.health_page().await;
+    for part in [
+        SourcePart::ChainWalletFills,
+        SourcePart::ChainWalletTransfers,
+        SourcePart::Positions,
+    ] {
+        assert_eq!(
+            state_of(&page, part).as_deref(),
+            Some("off (POLYZING_SOURCES)"),
+            "{part}"
+        );
+    }
+    // Nothing else serves the wallet: the reconciler and failover have nothing to do.
+    for part in [SourcePart::Reconciler, SourcePart::Failover] {
+        assert_eq!(
+            state_of(&page, part).as_deref(),
+            Some("idle: no rule needs it"),
+            "{part}"
+        );
+    }
+    assert_eq!(
+        state_of(&page, SourcePart::ChainResolutions).as_deref(),
+        Some("healthy")
+    );
+    assert_eq!(wallet_subscriptions(&fakes), 0);
+    app.stop().await;
 }

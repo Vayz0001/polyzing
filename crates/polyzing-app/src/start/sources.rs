@@ -72,7 +72,10 @@ use tokio::task::JoinHandle;
 
 use super::{Component, ComponentName, StartCtx, StartError, Task, TaskError, WebParts};
 use crate::config::sources::SourcesConfig;
-use crate::interest::{CHAIN_TASK, Controller, ControllerDeps, Served, served};
+use crate::interest::{
+    CHAIN_TASK, Controller, ControllerDeps, FAILOVER, RECONCILER, Served, served, still_served,
+    switched_off,
+};
 
 /// Whether this component is built: `run_with` starts it only while true.
 pub const BUILT: bool = true;
@@ -86,30 +89,6 @@ const RESOLUTIONS: usize = 1_024;
 /// The heads and logs the chain feed holds for the chain task: minutes of S1 at about 11 logs a
 /// second, so a slow engine marks a gap only after a long stall (A §3.9).
 const FEED_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
-
-/// The parts the reconciler serves: its own, and the chain task's, whose receipts and cursor it
-/// reads.
-const RECONCILER: [SourcePart; 7] = [
-    SourcePart::ChainTrades,
-    SourcePart::ChainWalletFills,
-    SourcePart::ChainWalletTransfers,
-    SourcePart::ChainResolutions,
-    SourcePart::ChainHeads,
-    SourcePart::Positions,
-    SourcePart::Reconciler,
-];
-
-/// The parts the failover poller serves: its own, and the chain task's, whose health it
-/// watches.
-const FAILOVER: [SourcePart; 7] = [
-    SourcePart::ChainTrades,
-    SourcePart::ChainWalletFills,
-    SourcePart::ChainWalletTransfers,
-    SourcePart::ChainResolutions,
-    SourcePart::ChainHeads,
-    SourcePart::Positions,
-    SourcePart::Failover,
-];
 
 /// What the sources component shares with the lifecycle component (U36): the token resolver, the
 /// market catalogue, the CLOB lifecycle socket's hints and the chain's finalized resolutions, so
@@ -393,7 +372,7 @@ pub async fn start(
         &initial,
         &stop,
     )?;
-    let (effective, wanted) = watch::channel(initial);
+    let (effective, wanted) = watch::channel(still_served(&initial, &cfg.off));
     let (reports, readings) = watch::channel(BTreeMap::new());
     let monitor = health::spawn(
         HealthDeps {
@@ -401,7 +380,7 @@ pub async fn start(
             store: Arc::clone(&store),
             facts,
             interest: wanted,
-            off: cfg.off.clone(),
+            off: switched_off(&cfg.off),
             chain: Some(chain.watches),
             reconciler: Some(chain.reconciler),
             reports: readings,

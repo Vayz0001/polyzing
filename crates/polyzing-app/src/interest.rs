@@ -19,8 +19,10 @@
 //! [`NOT_WIRED`] parts do not run in this build: book shards need per-rule-version detector
 //! registrations, which the engine does not share yet.
 //!
-//! **Health.** The controller publishes the interest health reads, the engine's plus the
-//! catalogue while a picker searched, so health needs what runs. Each turn it hands the monitor
+//! **Health.** The controller publishes the interest health reads, the engine's less the needs
+//! no source serves ([`still_served`]) plus the catalogue while a picker searched, so health
+//! needs what runs. Health reads off what `POLYZING_SOURCES` switched off and each part that
+//! serves only needs it took from its source ([`switched_off`]). Each turn it hands the monitor
 //! a reading, from evidence, for every demanded part not switched off: a [`NOT_WIRED`] part is
 //! down, "not available in this build", so a rule it cannot serve fails `/readyz` and is never
 //! put on `POLYZING_SOURCES`; the chain parts, positions, the reconciler and failover have none
@@ -84,6 +86,85 @@ pub const CHAIN_TASK: [SourcePart; 6] = [
     SourcePart::Positions,
 ];
 
+/// The parts the reconciler serves: its own, and the chain task's, whose receipts and cursor it
+/// reads.
+pub const RECONCILER: [SourcePart; 7] = [
+    SourcePart::ChainTrades,
+    SourcePart::ChainWalletFills,
+    SourcePart::ChainWalletTransfers,
+    SourcePart::ChainResolutions,
+    SourcePart::ChainHeads,
+    SourcePart::Positions,
+    SourcePart::Reconciler,
+];
+
+/// The parts the failover poller serves: its own, and the chain task's, whose health it
+/// watches.
+pub const FAILOVER: [SourcePart; 7] = [
+    SourcePart::ChainTrades,
+    SourcePart::ChainWalletFills,
+    SourcePart::ChainWalletTransfers,
+    SourcePart::ChainResolutions,
+    SourcePart::ChainHeads,
+    SourcePart::Positions,
+    SourcePart::Failover,
+];
+
+/// The sources that follow the interest by themselves: the parts health reads of each, and the
+/// parts it serves (see [`served`]).
+const FOLLOWERS: [(&[SourcePart], &[SourcePart]); 3] = [
+    (&CHAIN_TASK, &CHAIN_TASK),
+    (&[SourcePart::Reconciler], &RECONCILER),
+    (&[SourcePart::Failover], &FAILOVER),
+];
+
+/// Every need.
+const NEEDS: [Need; 6] = [
+    Need::TakerTrades,
+    Need::WalletActivity,
+    Need::Resolutions,
+    Need::BookShards,
+    Need::Lifecycle,
+    Need::Catalogue,
+];
+
+/// `need`'s place in [`NEEDS`]. The match names every need, so a new one does not compile until
+/// it is listed there too.
+const fn need_index(need: Need) -> usize {
+    match need {
+        Need::TakerTrades => 0,
+        Need::WalletActivity => 1,
+        Need::Resolutions => 2,
+        Need::BookShards => 3,
+        Need::Lifecycle => 4,
+        Need::Catalogue => 5,
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < NEEDS.len() {
+        assert!(need_index(NEEDS[index]) == index);
+        index += 1;
+    }
+};
+
+/// The parts `need` alone needs.
+fn parts_of(need: Need) -> BTreeSet<SourcePart> {
+    needed(&SourceInterest {
+        parts: BTreeSet::from([need]),
+        ..SourceInterest::default()
+    })
+}
+
+/// Whether `off` takes `need` from a source serving `parts`: one of them that `need` needs is
+/// off.
+fn takes(need: Need, parts: &[SourcePart], off: &BTreeSet<SourcePart>) -> bool {
+    parts_of(need)
+        .iter()
+        .any(|part| parts.contains(part) && off.contains(part))
+}
+
 /// `interest` less every need that a part of `parts` serves while it is switched `off`: what
 /// a source that follows the interest by itself is handed, so `POLYZING_SOURCES` stops it as it
 /// stops the controller's own parts. A need goes whole: the chain task follows a wallet on S2
@@ -94,21 +175,55 @@ pub fn served(
     parts: &[SourcePart],
     off: &BTreeSet<SourcePart>,
 ) -> Arc<SourceInterest> {
-    let switched_off = |need: &Need| {
-        let alone = SourceInterest {
-            parts: BTreeSet::from([*need]),
-            ..SourceInterest::default()
-        };
-        needed(&alone)
-            .iter()
-            .any(|part| parts.contains(part) && off.contains(part))
-    };
-    if !interest.parts.iter().any(switched_off) {
+    without(interest, |need| takes(need, parts, off))
+}
+
+/// `interest` less the needs `dropped` holds for.
+fn without(interest: &Arc<SourceInterest>, dropped: impl Fn(Need) -> bool) -> Arc<SourceInterest> {
+    if !interest.parts.iter().any(|need| dropped(*need)) {
         return Arc::clone(interest);
     }
     let mut kept = SourceInterest::clone(interest);
-    kept.parts.retain(|need| !switched_off(need));
+    kept.parts.retain(|need| !dropped(*need));
     Arc::new(kept)
+}
+
+/// The parts health reads as off: those `off` names, and each part of a source that follows the
+/// interest whose every need `off` takes from that source (see [`served`]). Switching S2 off stops
+/// S3 and positions as well, since they serve only the followed wallets.
+#[must_use]
+pub fn switched_off(off: &BTreeSet<SourcePart>) -> BTreeSet<SourcePart> {
+    let mut all = off.clone();
+    for (reads, serves) in FOLLOWERS {
+        for part in reads {
+            let mut needs = NEEDS
+                .into_iter()
+                .filter(|need| parts_of(*need).contains(part))
+                .peekable();
+            if needs.peek().is_some() && needs.all(|need| takes(need, serves, off)) {
+                all.insert(*part);
+            }
+        }
+    }
+    all
+}
+
+/// `interest` less each need no source serves: the chain task does not, so neither do the
+/// reconciler and failover, and no part outside them that is on does. Health reads it, so the
+/// parts such a need shares with others, heads, the reconciler and failover, read idle rather
+/// than from sources that do not serve it.
+#[must_use]
+pub fn still_served(
+    interest: &Arc<SourceInterest>,
+    off: &BTreeSet<SourcePart>,
+) -> Arc<SourceInterest> {
+    let followed = |part: &SourcePart| FOLLOWERS.iter().any(|(_, serves)| serves.contains(part));
+    without(interest, |need| {
+        takes(need, &CHAIN_TASK, off)
+            && parts_of(need)
+                .iter()
+                .all(|part| followed(part) || off.contains(part))
+    })
 }
 
 /// A source that follows the interest by itself, such as the chain task: the parts it serves,
@@ -265,7 +380,10 @@ impl Controller {
                 .filter(|until| *until > now);
             let engine = Arc::clone(&interest.borrow_and_update());
             self.serve(&engine);
-            let wanted = effective(&engine, picker_until.is_some());
+            let wanted = effective(
+                &still_served(&engine, &self.deps.off),
+                picker_until.is_some(),
+            );
             let demanded = needed(&wanted);
             self.publish(wanted);
             let running = running(&demanded, &self.deps.off);
@@ -614,6 +732,68 @@ mod tests {
                 SourcePart::Failover,
             ])
         );
+    }
+
+    #[test]
+    fn a_part_reads_off_once_every_need_it_serves_is_taken_from_its_source() {
+        use SourcePart::*;
+        assert!(switched_off(&BTreeSet::new()).is_empty());
+        // S3 and positions serve only the followed wallets, which S2 off takes.
+        assert_eq!(
+            switched_off(&set(&[ChainWalletFills])),
+            set(&[ChainWalletFills, ChainWalletTransfers, Positions])
+        );
+        assert_eq!(
+            switched_off(&set(&[Positions])),
+            set(&[ChainWalletFills, ChainWalletTransfers, Positions])
+        );
+        // Heads serve every chain need, so the reconciler and failover have nothing left.
+        let mut everything = set(&CHAIN_TASK);
+        everything.extend([Reconciler, Failover]);
+        assert_eq!(switched_off(&set(&[ChainHeads])), everything);
+        // The reconciler and failover still serve the wallets without S1; heads still serve
+        // S1 to S3 without S4.
+        for alone in [ChainTrades, ChainResolutions, Reconciler, Failover] {
+            assert_eq!(switched_off(&set(&[alone])), set(&[alone]), "{alone}");
+        }
+        // Parts outside the chain sources take nothing from them.
+        let outside = set(&[Resolutions, GammaCatalogue, ClobBooks, ClobLifecycle]);
+        assert_eq!(switched_off(&outside), outside);
+    }
+
+    #[test]
+    fn health_reads_only_the_needs_some_source_serves() {
+        use SourcePart::*;
+        let wallet_rule = interest(&[Need::WalletActivity, Need::Resolutions, Need::Catalogue]);
+        assert!(Arc::ptr_eq(
+            &still_served(&wallet_rule, &BTreeSet::new()),
+            &wallet_rule
+        ));
+        // Without S2 nothing follows the wallet; S4 still serves the resolutions.
+        assert_eq!(
+            still_served(&wallet_rule, &set(&[ChainWalletFills])).parts,
+            [Need::Resolutions, Need::Catalogue].into_iter().collect()
+        );
+        // Without S4 the poller serves resolutions, until it is off as well.
+        assert_eq!(
+            still_served(&wallet_rule, &set(&[ChainResolutions])).parts,
+            wallet_rule.parts
+        );
+        assert_eq!(
+            still_served(&wallet_rule, &set(&[ChainResolutions, Resolutions])).parts,
+            [Need::WalletActivity, Need::Catalogue]
+                .into_iter()
+                .collect()
+        );
+        // The reconciler or failover off leaves the chain task serving every need.
+        for off in [Reconciler, Failover] {
+            assert!(Arc::ptr_eq(
+                &still_served(&wallet_rule, &set(&[off])),
+                &wallet_rule
+            ));
+        }
+        let trades = interest(&[Need::TakerTrades]);
+        assert!(still_served(&trades, &set(&[ChainTrades])).parts.is_empty());
     }
 
     #[test]
