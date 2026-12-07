@@ -192,6 +192,36 @@ impl MarketState {
         }
     }
 
+    /// Removes one token from a rule version that keeps its other tokens, so their books and open
+    /// incidents go on; the token is unsubscribed if no rule version holds it any more, and its
+    /// shard closes if that was its last token.
+    pub fn unregister_token(
+        &mut self,
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: &TokenId,
+    ) {
+        let holder = (rule_id, rule_version);
+        self.forget(holder, token);
+        let shard = match self.subscriptions.release(token, &holder) {
+            Released::Kept(shard) | Released::Unsubscribed { shard, .. } => shard,
+            Released::NotHeld => return,
+        };
+        if self.subscriptions.tokens_of(shard).is_empty() {
+            // Dropping the handle stops the shard and closes its socket.
+            self.shards.remove(&shard);
+        } else if let Some(handle) = self.shards.get(&shard) {
+            let command = Command::UnregisterToken {
+                rule_id,
+                rule_version,
+                token: *token,
+            };
+            if handle.send(command).is_err() {
+                tracing::warn!("a stopped market-state shard missed an unregistration");
+            }
+        }
+    }
+
     /// Drops `token` from what `holder` holds.
     fn forget(&mut self, holder: Holder, token: &TokenId) {
         if let Some(tokens) = self.held.get_mut(&holder) {

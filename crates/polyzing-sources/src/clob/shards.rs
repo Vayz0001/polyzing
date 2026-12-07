@@ -291,6 +291,13 @@ pub(crate) enum Command {
         rule_id: RuleId,
         rule_version: RuleVersion,
     },
+    /// Remove one token from a rule version that keeps its others; the token is unsubscribed if
+    /// no detector watches it any more.
+    UnregisterToken {
+        rule_id: RuleId,
+        rule_version: RuleVersion,
+        token: TokenId,
+    },
 }
 
 /// The shard's task has ended.
@@ -910,6 +917,20 @@ impl Shard {
                     .copied()
                     .collect();
                 for token in gone {
+                    self.tokens.remove(&token);
+                    self.queue.remove(&token);
+                    self.to_subscribe.retain(|other| *other != token);
+                    self.to_unsubscribe.push(token);
+                }
+            }
+            Command::UnregisterToken {
+                rule_id,
+                rule_version,
+                token,
+            } => {
+                self.registry
+                    .unregister_token(rule_id, rule_version, &token);
+                if self.tokens.contains_key(&token) && !self.registry.watches(&token) {
                     self.tokens.remove(&token);
                     self.queue.remove(&token);
                     self.to_subscribe.retain(|other| *other != token);
