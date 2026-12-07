@@ -357,6 +357,8 @@ pub struct Reader {
     events: mpsc::Receiver<ReaderEvent>,
     counters: Arc<Counters>,
     task: JoinHandle<()>,
+    /// The reader's clock, for the recording tap's hook.
+    clock: Arc<dyn Clock>,
 }
 
 impl Reader {
@@ -374,11 +376,12 @@ impl Reader {
             counters: Arc::clone(&counters),
             byte_limit: limits.bytes,
         };
-        let task = tokio::spawn(read(stream, buffer, clock));
+        let task = tokio::spawn(read(stream, buffer, Arc::clone(&clock)));
         Self {
             events,
             counters,
             task,
+            clock,
         }
     }
 
@@ -389,6 +392,7 @@ impl Reader {
             self.counters
                 .buffered
                 .fetch_sub(frame.message.as_payload().len(), Ordering::Relaxed);
+            crate::tap::report_taken(&self.clock);
         }
         event
     }

@@ -18,12 +18,21 @@
 //! A reported URL can carry a provider's key, in its host, path or query. A tap writes none of
 //! it for RPC, and only the path and query of Polymarket URLs, never a host.
 //!
+//! [`frame_progress`] counts the frames the tapped app's readers received and those their
+//! consumers took (or the readers dropped), so a test or a replay can tell when the app has taken
+//! every frame it was sent. A consumer applies a frame it took before it waits on anything again,
+//! its clock included.
+//!
 //! The format: a recording is a directory of [`HTTP_FILE`] and [`WS_FILE`] (one JSON entry a line, in
 //! arrival order), [`ALERTS_FILE`] (the alerts of the recording's rules, sorted) and
 //! [`MANIFEST_FILE`], written last through a rename, so a directory without one is an incomplete
 //! recording. Every entry carries `t`, the milliseconds since the manifest's `started_at` on the
 //! recording's clock, so a replay starts a `ManualClock` at `started_at` and moves it to each entry's
-//! time. Frames a reader's buffer dropped are still in [`WS_FILE`], since the tap sees a frame before
+//! time. The app's own timers run on that clock too (the CLOB shard observes quiet books again
+//! every second, and an observation is never older than the one before it), so a replay is
+//! faithful only when they fire between the same frames as when recorded: the replay waits, by
+//! [`frame_progress`], until the app has taken every frame it pushed before it moves the clock,
+//! and moves it at most 1 s at a time. Frames a reader's buffer dropped are still in [`WS_FILE`], since the tap sees a frame before
 //! the buffer does: [`Drops::reader`] counts them and the recording is then truncated, as it is
 //! when the tap's own buffer drops a report, when the size limit leaves entries out, or when a
 //! body that could not be redacted is left out ([`HttpEntry::body_omitted`]). [`load`] reads a
@@ -247,6 +256,8 @@ pub fn install(tap: Arc<dyn Tap>) -> Result<TapGuard, AlreadyInstalled> {
     if slot.is_some() {
         return Err(AlreadyInstalled);
     }
+    RECEIVED.store(0, Ordering::Release);
+    SETTLED.store(0, Ordering::Release);
     *slot = Some(tap);
     INSTALLED.store(true, Ordering::Release);
     Ok(TapGuard(()))
@@ -339,6 +350,7 @@ pub(crate) fn report_frame(clock: &Arc<dyn Clock>, socket: u64, frame: &Frame) {
     let Some(tap) = tap_for(clock) else {
         return;
     };
+    RECEIVED.fetch_add(1, Ordering::AcqRel);
     let payload = if let Some(text) = frame.message.as_text() {
         TappedPayload::Text(text)
     } else if frame.message.is_close() {
@@ -360,7 +372,50 @@ pub(crate) fn report_reader_drops(clock: &Arc<dyn Clock>, dropped: u64) {
         return;
     }
     if let Some(tap) = tap_for(clock) {
+        SETTLED.fetch_add(dropped, Ordering::AcqRel);
         tap.reader_dropped(dropped);
+    }
+}
+
+/// The hook in [`crate::ws::Reader::recv`]: counts a frame its consumer took, if the tap of
+/// `clock` is installed.
+pub(crate) fn report_taken(clock: &Arc<dyn Clock>) {
+    if tap_for(clock).is_some() {
+        SETTLED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Frames the tapped app's readers received since the tap was installed.
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// Of those, the frames their consumers took or their buffers dropped.
+static SETTLED: AtomicU64 = AtomicU64::new(0);
+
+/// How far the tapped app's socket consumers are behind its readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameProgress {
+    /// Frames the readers received since the tap was installed, pings and pongs included.
+    pub received: u64,
+    /// Of those, the frames the consumers took or the readers' buffers dropped.
+    pub settled: u64,
+}
+
+impl FrameProgress {
+    /// Whether every frame received so far was taken or dropped.
+    #[must_use]
+    pub const fn caught_up(&self) -> bool {
+        self.settled >= self.received
+    }
+}
+
+/// The frames the installed tap's app received and settled so far; zeros before any tap.
+#[must_use]
+pub fn frame_progress() -> FrameProgress {
+    // Settled first: a frame counted received after this read cannot look settled.
+    let settled = SETTLED.load(Ordering::Acquire);
+    FrameProgress {
+        received: RECEIVED.load(Ordering::Acquire),
+        settled,
     }
 }
 
@@ -1092,6 +1147,92 @@ mod tests {
             "the tap sees a frame before the buffer"
         );
         drop(reader);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn frame_progress_counts_the_tapped_apps_frames_until_its_consumer_takes_them() {
+        let _turn = INSTALLING.lock().await;
+        let clock = clock();
+        let guard = install(Collect::new(&clock) as Arc<dyn Tap>).unwrap();
+        assert_eq!(
+            frame_progress(),
+            FrameProgress {
+                received: 0,
+                settled: 0
+            },
+            "installing starts the count"
+        );
+        let frames = stream::iter(vec![
+            Ok(Message::text("one")),
+            Ok(Message::ping("x")),
+            Ok(Message::text("two")),
+        ]);
+        let limits = ReaderLimits::new(std::num::NonZeroUsize::MIN.saturating_add(7));
+        let mut reader = Reader::spawn(frames, Arc::clone(&clock), limits);
+        // Another app's reader counts nothing.
+        let mut elsewhere = Reader::spawn(
+            stream::iter(vec![Ok(Message::text("other"))]),
+            self::clock(),
+            limits,
+        );
+        for _ in 0..10_000 {
+            if frame_progress().received == 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let received = frame_progress();
+        assert_eq!(
+            received,
+            FrameProgress {
+                received: 3,
+                settled: 0
+            }
+        );
+        assert!(!received.caught_up());
+        assert!(matches!(
+            elsewhere.recv().await,
+            Some(ReaderEvent::Frame(_))
+        ));
+        for taken in 1..=3 {
+            assert!(matches!(reader.recv().await, Some(ReaderEvent::Frame(_))));
+            assert_eq!(frame_progress().settled, taken, "the ping counts too");
+        }
+        assert!(frame_progress().caught_up());
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn frames_a_buffer_dropped_count_as_settled() {
+        let _turn = INSTALLING.lock().await;
+        let clock = clock();
+        let guard = install(Collect::new(&clock) as Arc<dyn Tap>).unwrap();
+        let frames = stream::iter(vec![
+            Ok(Message::text("one")),
+            Ok(Message::text("two")),
+            Ok(Message::text("three")),
+        ]);
+        let mut reader = Reader::spawn(
+            frames,
+            Arc::clone(&clock),
+            ReaderLimits::new(std::num::NonZeroUsize::MIN),
+        );
+        for _ in 0..10_000 {
+            if frame_progress().settled == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            frame_progress(),
+            FrameProgress {
+                received: 3,
+                settled: 2
+            }
+        );
+        assert!(matches!(reader.recv().await, Some(ReaderEvent::Frame(_))));
+        assert!(frame_progress().caught_up());
         drop(guard);
     }
 

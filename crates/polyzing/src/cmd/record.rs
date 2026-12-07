@@ -256,12 +256,23 @@ pub async fn record_or_abort(
 ) -> Result<Manifest, RecordError> {
     let scratch = args.out.join(SCRATCH);
     let publication = Arc::new(Publication::new());
-    let aborting = Arc::clone(&publication);
+    let recording = record_published(env, args, deps, Arc::clone(&publication));
+    unless_aborted(recording, publication, scratch, abort).await
+}
+
+/// `recording`, publishing through `publication`, until `abort` completes first: then the run
+/// is aborted through `publication`, deleting `scratch` when it created it.
+async fn unless_aborted(
+    recording: impl Future<Output = Result<Manifest, RecordError>>,
+    publication: Arc<Publication>,
+    scratch: PathBuf,
+    abort: impl Future<Output = ()>,
+) -> Result<Manifest, RecordError> {
     tokio::select! {
-        recorded = record_published(env, args, deps, publication) => recorded,
+        recorded = recording => recorded,
         () = abort => {
             let published = blocking("deleting the scratch directory", move || {
-                aborting.abort(&scratch)
+                publication.abort(&scratch)
             })
             .await?;
             // An abort that came once the manifest was in place finds the recording complete.
@@ -1134,6 +1145,30 @@ mod tests {
         let fresh = dir.path().join("fresh");
         assert!(starting.create(&fresh, &fresh.join(SCRATCH)).is_err());
         assert!(!fresh.exists());
+    }
+
+    #[tokio::test]
+    async fn an_abort_once_the_manifest_is_in_place_returns_it() {
+        let dir = TempDir::new().unwrap();
+        let (publication, out, scratch) = created(&dir);
+        complete(&out, "", &manifest(), &publication, &|| {}).unwrap();
+        // A recording that published and has not returned yet when the abort comes.
+        let recording = std::future::pending::<Result<Manifest, RecordError>>();
+        let ended = unless_aborted(recording, Arc::new(publication), scratch, async {}).await;
+        assert_eq!(ended.unwrap(), manifest());
+        assert!(out.join(MANIFEST_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn an_abort_before_the_manifest_is_in_place_aborts() {
+        let dir = TempDir::new().unwrap();
+        let (publication, out, scratch) = created(&dir);
+        let recording = std::future::pending::<Result<Manifest, RecordError>>();
+        let ended =
+            unless_aborted(recording, Arc::new(publication), scratch.clone(), async {}).await;
+        assert!(matches!(ended, Err(RecordError::Aborted)), "{ended:?}");
+        assert!(!scratch.exists());
+        assert!(!out.join(MANIFEST_FILE).exists());
     }
 
     fn counted(lost: u64, reader_drops: u64, breached: bool) -> Counted {

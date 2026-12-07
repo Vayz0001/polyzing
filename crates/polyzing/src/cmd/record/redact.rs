@@ -36,8 +36,9 @@ pub(super) struct Uncleared;
 /// the redacted body must be well-formed JSON in which every profile field is empty, redacted or
 /// not a string.
 pub(super) fn clear(body: &str) -> Result<Cow<'_, str>, Uncleared> {
-    // The body as received first: a substitution could replace a malformed value and hide it.
-    serde_json::from_str::<serde::de::IgnoredAny>(body).map_err(|_| Uncleared)?;
+    // The body as received first, every string decoded as the app's decoder does: a
+    // substitution could replace a malformed value, or a lone surrogate, and hide it.
+    serde_json::from_str::<Value>(body).map_err(|_| Uncleared)?;
     let redacted = redact(body);
     let value: Value = serde_json::from_str(&redacted).map_err(|_| Uncleared)?;
     if leaks(&value) {
@@ -207,6 +208,8 @@ mod tests {
             r#"[{"name":"Alice",}]"#,
             r#"{"name":"A\q"}"#,
             r#"{"bio":"x\u12"}"#,
+            r#"{"name":"A\ud800"}"#,
+            r#"{"pseudonym":"\udc00x"}"#,
         ] {
             assert_eq!(clear(refused), Err(Uncleared), "{refused}");
         }

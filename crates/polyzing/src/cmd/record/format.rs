@@ -663,12 +663,16 @@ impl State {
         }
     }
 
-    /// An RPC body or frame as it may be written: well-formed JSON whose every error has its
-    /// message and data omitted, as a provider's error can echo the request's URL and its key,
-    /// spelled any way JSON allows; then scrubbed of the RPC URLs' parts as a second layer.
-    /// `None` for text that is not JSON, which cannot be vouched for.
+    /// An RPC body or frame as it may be written: a JSON-RPC response or notification, or a batch
+    /// of them ([`rpc_shaped`]), whose every error keeps only its code, as a provider's error can
+    /// echo the request's URL and its key, spelled any way JSON allows; then scrubbed of the RPC
+    /// URLs' parts as a second layer. `None` for anything else, such as a gateway's own JSON
+    /// error or text that is not JSON, which cannot be vouched for.
     fn cleared_rpc(&self, text: String) -> Option<String> {
         let mut value: Value = serde_json::from_str(&text).ok()?;
+        if !rpc_shaped(&value) {
+            return None;
+        }
         let text = if omit_errors(&mut value) {
             serde_json::to_string(&value).ok()?
         } else {
@@ -770,8 +774,36 @@ enum Body {
     Omitted,
 }
 
-/// Replaces the message and data of every JSON-RPC error in `value`, one response or a batch,
-/// with [`OMITTED`], and an error that is not an object whole; its code stays. Whether it changed
+/// The members a JSON-RPC response may have.
+const RESPONSE_MEMBERS: [&str; 4] = ["jsonrpc", "id", "result", "error"];
+
+/// The members a JSON-RPC notification, such as a subscription's, may have.
+const NOTIFICATION_MEMBERS: [&str; 3] = ["jsonrpc", "method", "params"];
+
+/// Whether `value` is a JSON-RPC 2.0 response (an id and a result or an error) or notification (a
+/// method and params), or a batch of them, with no member besides those: any other shape, such
+/// as a gateway's `{"message": ...}`, could carry a key where nothing omits it.
+fn rpc_shaped(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(rpc_message),
+        message => rpc_message(message),
+    }
+}
+
+/// Whether `value` is one JSON-RPC 2.0 response or notification, as [`rpc_shaped`] says.
+fn rpc_message(value: &Value) -> bool {
+    let Value::Object(members) = value else {
+        return false;
+    };
+    let has = |name: &str| members.contains_key(name);
+    let only = |allowed: &[&str]| members.keys().all(|name| allowed.contains(&name.as_str()));
+    let response = has("id") && (has("result") || has("error")) && only(&RESPONSE_MEMBERS);
+    let notification = has("method") && has("params") && only(&NOTIFICATION_MEMBERS);
+    members.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && (response || notification)
+}
+
+/// Replaces every member of every JSON-RPC error in `value`, one response or a batch, but a
+/// numeric code with [`OMITTED`], and an error that is not an object whole. Whether it changed
 /// anything.
 fn omit_errors(value: &mut Value) -> bool {
     match value {
@@ -785,9 +817,9 @@ fn omit_errors(value: &mut Value) -> bool {
         Value::Object(fields) => match fields.get_mut("error") {
             Some(Value::Object(error)) => {
                 let mut changed = false;
-                for key in ["message", "data"] {
-                    if let Some(field) = error.get_mut(key) {
-                        *field = Value::String(OMITTED.to_owned());
+                for (name, member) in error.iter_mut() {
+                    if !(name == "code" && member.is_number()) {
+                        *member = Value::String(OMITTED.to_owned());
                         changed = true;
                     }
                 }
@@ -1203,6 +1235,122 @@ mod tests {
             run.written.unclassified, 1,
             "a frame that is no JSON says no source"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_json_of_any_other_shape_is_left_out_and_counted() {
+        let notification = r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x9","result":"0x1"}}"#;
+        let told = vec![
+            Told::Http(short_key_call(r#"{"message":"invalid key abc123"}"#)),
+            Told::Http(short_key_call(r#""invalid key abc123""#)),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":1,"result":"0x1","message":"abc123"}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"message":"abc123"}]"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"1.0","id":3,"result":"abc123"}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":4,"error":{"code":"abc123","stack":"abc123"}}"#,
+            )),
+            Told::Http(short_key_call(notification)),
+            frame(6, r#"{"message":"invalid key abc123"}"#),
+            frame(6, r#""abc123""#),
+            frame(6, r#"{"jsonrpc":"2.0","message":"abc123"}"#),
+            frame(6, notification),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        let everything = format!("{}{}", run.http, run.ws);
+        assert!(!everything.contains("bc123"), "{everything}");
+        let http: Vec<HttpEntry> = entries(&run.http);
+        let omitted: Vec<bool> = http.iter().map(|entry| entry.body_omitted).collect();
+        assert_eq!(omitted, [true, true, true, true, true, false, false]);
+        let error: Value = serde_json::from_str(http[5].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            error,
+            serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"code": "omitted", "stack": "omitted"}})
+        );
+        let kept: Value = serde_json::from_str(http[6].body.as_deref().unwrap()).unwrap();
+        assert_eq!(kept["params"]["result"], "0x1");
+        let ws: Vec<WsEntry> = entries(&run.ws);
+        assert_eq!(ws.len(), 1, "only the notification frame");
+        assert_eq!(
+            run.written.unclassified, 2,
+            "frames whose content says no source"
+        );
+        assert_eq!(
+            run.written.uncleared, 6,
+            "five bodies and the RPC frame of no shape"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_profile_value_with_a_lone_surrogate_is_left_out_and_counted() {
+        let told = vec![Told::Http(get(
+            "http://127.0.0.1:18001/v2/trades",
+            T0,
+            r#"[{"name":"A\ud800","size":1}]"#,
+        ))];
+        let run = write_all(u64::MAX, told).await;
+        let http: Vec<HttpEntry> = entries(&run.http);
+        assert_eq!(http.len(), 1);
+        assert!(http[0].body_omitted);
+        assert_eq!(http[0].body, None);
+        assert_eq!(run.written.uncleared, 1);
+    }
+
+    /// A clock that notes, each time it is read, whether the recorder's budget lock was held.
+    struct LockProbe {
+        inner: ManualClock,
+        recorder: std::sync::OnceLock<std::sync::Weak<Recorder>>,
+        held: Mutex<Vec<bool>>,
+    }
+
+    impl std::fmt::Debug for LockProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("LockProbe").finish_non_exhaustive()
+        }
+    }
+
+    impl Clock for LockProbe {
+        fn now(&self) -> UtcMillis {
+            if let Some(recorder) = self.recorder.get().and_then(std::sync::Weak::upgrade) {
+                let held = recorder.budget.try_lock().is_err();
+                self.held.lock().unwrap().push(held);
+            }
+            self.inner.now()
+        }
+
+        fn sleep_until(&self, deadline: UtcMillis) -> polyzing_core::clock::Sleep {
+            self.inner.sleep_until(deadline)
+        }
+
+        fn interval(&self, period: Duration) -> polyzing_core::clock::Interval {
+            self.inner.interval(period)
+        }
+    }
+
+    #[test]
+    fn a_request_reads_the_clock_while_it_holds_the_budget_lock() {
+        let probe = Arc::new(LockProbe {
+            inner: ManualClock::new(T0),
+            recorder: std::sync::OnceLock::new(),
+            held: Mutex::new(Vec::new()),
+        });
+        let (stalled, _held) = stalled(4, u64::MAX);
+        let recorder = Arc::new(Recorder {
+            clock: Arc::clone(&probe) as Arc<dyn Clock>,
+            ..stalled
+        });
+        probe.recorder.set(Arc::downgrade(&recorder)).unwrap();
+        let url = Url::parse("http://127.0.0.1:18001/v2/trades").unwrap();
+        recorder.request(&TappedRequest {
+            rpc: false,
+            url: &url,
+        });
+        assert_eq!(*probe.held.lock().unwrap(), [true]);
     }
 
     #[tokio::test]

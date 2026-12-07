@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ use polyzing_e2e::scenario::wait_for;
 use polyzing_net::http::{ClientKind, HttpClient, Request};
 use polyzing_net::tap::{
     ALERTS_FILE, HTTP_FILE, HttpSource, MANIFEST_FILE, Manifest, Recording, StopReason, WS_FILE,
-    WsKind, WsSource, load,
+    WsKind, WsSource, frame_progress, load,
 };
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
@@ -116,6 +116,8 @@ struct Fakes {
     gamma: FakeGamma,
     clob: FakeClob,
     rpc: FakeRpc,
+    /// Frames sent to the CLOB sockets so far.
+    pushed: AtomicU64,
 }
 
 impl Fakes {
@@ -130,6 +132,7 @@ impl Fakes {
             gamma,
             clob: FakeClob::spawn(Arc::clone(clock)).await.unwrap(),
             rpc,
+            pushed: AtomicU64::new(0),
         }
     }
 
@@ -151,8 +154,12 @@ impl Fakes {
     /// The CLOB sockets open now that watch `token`. A `PONG` is the frame every socket takes
     /// without effect.
     fn book_sockets(&self, token: &str) -> usize {
-        self.clob
-            .send(|messages| subscribes(messages, token), "PONG")
+        let sent = self
+            .clob
+            .send(|messages| subscribes(messages, token), "PONG");
+        self.pushed
+            .fetch_add(u64::try_from(sent).unwrap(), Ordering::AcqRel);
+        sent
     }
 
     /// Sends `frame` to the socket watching [`BOOK_TOKEN`].
@@ -161,6 +168,26 @@ impl Fakes {
             .clob
             .send(|messages| subscribes(messages, BOOK_TOKEN), frame);
         assert_eq!(sent, 1, "one socket watches the token");
+        self.pushed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Waits until the recording's app has taken every frame pushed so far: a frame taken is
+    /// applied before the app waits on its clock again, so a timer the clock moves next fires
+    /// after it, as the recording format's replay rule needs. The count includes `PONG`s
+    /// answering the app's `PING`s, which come only every 10 s of the clock; frames are pushed
+    /// well before the first.
+    async fn applied(&self) {
+        let pushed = self.pushed.load(Ordering::Acquire);
+        wait_for(PATIENCE, "the app to take every pushed frame", async || {
+            let progress = frame_progress();
+            Ok(if progress.received >= pushed && progress.caught_up() {
+                Ok(())
+            } else {
+                Err(format!("{progress:?}, {pushed} pushed"))
+            })
+        })
+        .await
+        .unwrap();
     }
 
     /// Waits until [`BOOK_TOKEN`] is watched; fails with the recording's outcome when it ends
@@ -284,12 +311,28 @@ fn book_args(out: &Path) -> RecordArgs {
     .unwrap()
 }
 
-/// Moves `manual` on a second at a time, with a real pause each, so batches commit.
+/// Moves `manual` on a second at a time, with a real pause each, so batches commit; each step
+/// waits first until the app took every frame it received.
 async fn pass(manual: &ManualClock, seconds: u32) {
     for _ in 0..seconds {
+        caught_up().await;
         manual.advance(Duration::from_secs(1));
         real_pause(Duration::from_millis(100)).await;
     }
+}
+
+/// Waits until the recording's app took every frame its readers received.
+async fn caught_up() {
+    wait_for(PATIENCE, "the app to take every frame", async || {
+        let progress = frame_progress();
+        Ok(if progress.caught_up() {
+            Ok(())
+        } else {
+            Err(format!("{progress:?}"))
+        })
+    })
+    .await
+    .unwrap();
 }
 
 /// Every file of the recording in `dir` but its scratch directory, which must be gone.
@@ -572,7 +615,8 @@ async fn replay_fakes(recording: &Recording, clock: &Arc<dyn Clock>) -> Fakes {
 }
 
 /// Replays `recording` through `record_with` into `out`: the CLOB frames at their times once
-/// the token is watched again. Returns the replay's own recording.
+/// the token is watched again, by the recording format's rule: each frame taken before the clock
+/// moves, and the clock moved at most a second at a time. Returns the replay's own recording.
 async fn replay(recording: &Recording, out: &Path) -> Recording {
     let manual = ManualClock::new(UtcMillis::from_millis(recording.manifest.started_at));
     let clock: Arc<dyn Clock> = Arc::new(manual.clone());
@@ -591,20 +635,22 @@ async fn replay(recording: &Recording, out: &Path) -> Recording {
             continue;
         }
         let due = started.saturating_add(i64::try_from(entry.t).unwrap());
-        let now = manual.now().as_millis();
-        if due > now {
-            manual.advance(Duration::from_millis(u64::try_from(due - now).unwrap()));
+        while manual.now().as_millis() < due {
+            fakes.applied().await;
+            let behind = u64::try_from(due - manual.now().as_millis()).unwrap();
+            manual.advance(Duration::from_millis(behind.min(1_000)));
         }
         fakes.push(data);
     }
+    fakes.applied().await;
     pass(&manual, 20).await;
     running.stopped().await;
     load(out).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_recording_replays_into_fresh_fakes_with_the_same_alerts_twice() {
-    let _turn = TAP.lock().await;
+/// Records a fall of [`BOOK_TOKEN`]'s best bid, its two frames pushed `gap` apart in real time
+/// while the clock stands still, and replays it twice into fresh fakes.
+async fn a_fall_replays_alike(gap: Duration) {
     let dir = TempDir::new().unwrap();
     let (manual, clock) = manual();
     let fakes = Fakes::spawn(&clock).await;
@@ -613,7 +659,9 @@ async fn a_recording_replays_into_fresh_fakes_with_the_same_alerts_twice() {
     let mut running = Running::start(env, book_args(&out), Arc::clone(&clock));
     fakes.until_watched(&mut running).await;
     fakes.push(&opening_book(manual.now()));
+    real_pause(gap).await;
     fakes.push(&best_bid_gone(manual.now()));
+    fakes.applied().await;
     pass(&manual, 20).await;
     let manifest = running.stopped().await;
     assert_eq!(manifest.stop, StopReason::Signal);
@@ -631,6 +679,11 @@ async fn a_recording_replays_into_fresh_fakes_with_the_same_alerts_twice() {
         ("Recorded book", "book.price_move", "alert.fired")
     );
     assert!(!alert.fact.contains("rul_"), "no rule id: {}", alert.fact);
+    assert_eq!(
+        alert.fact,
+        format!("sig:{BOOK_TOKEN}:{}", T0.as_millis()),
+        "both frames applied before the clock moved"
+    );
     assert_eq!(alert.token.as_deref(), Some(BOOK_TOKEN));
     let book_frames = recorded
         .ws
@@ -644,6 +697,52 @@ async fn a_recording_replays_into_fresh_fakes_with_the_same_alerts_twice() {
         .count();
     assert_eq!(book_frames, 2);
 
+    for round in ["first", "second"] {
+        let replayed = replay(&recorded, &dir.path().join(round)).await;
+        assert_eq!(replayed.alerts, recorded.alerts, "{round} replay");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_replays_into_fresh_fakes_with_the_same_alerts_twice() {
+    let _turn = TAP.lock().await;
+    a_fall_replays_alike(Duration::ZERO).await;
+}
+
+/// The frames a real moment apart, as a slow host delivers them: the second still waits to be
+/// taken when the test would move the clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_a_real_moment_apart_are_taken_before_the_clock_moves() {
+    let _turn = TAP.lock().await;
+    a_fall_replays_alike(Duration::from_millis(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_between_two_frames_is_recorded_and_replayed_alike() {
+    let _turn = TAP.lock().await;
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(&clock).await;
+    let env = fakes.env(&dir.path().join("data"), &[]);
+    let out = dir.path().join("recorded");
+    let mut running = Running::start(env, book_args(&out), Arc::clone(&clock));
+    fakes.until_watched(&mut running).await;
+    // A second between the frames: the shard observes the quiet book again at T0 + 1 s, so the
+    // fall, stamped T0 by the server, counts from then.
+    fakes.push(&opening_book(T0));
+    fakes.applied().await;
+    pass(&manual, 1).await;
+    fakes.push(&best_bid_gone(T0));
+    fakes.applied().await;
+    pass(&manual, 20).await;
+    running.stopped().await;
+    let recorded = load(&out).unwrap();
+    assert_eq!(recorded.alerts.len(), 1, "{:?}", recorded.alerts);
+    let after_the_sweep = T0.saturating_add(Duration::from_secs(1)).as_millis();
+    assert_eq!(
+        recorded.alerts[0].fact,
+        format!("sig:{BOOK_TOKEN}:{after_the_sweep}")
+    );
     for round in ["first", "second"] {
         let replayed = replay(&recorded, &dir.path().join(round)).await;
         assert_eq!(replayed.alerts, recorded.alerts, "{round} replay");
