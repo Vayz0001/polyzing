@@ -712,6 +712,8 @@ pub(crate) struct Book {
     pub(crate) late_arrivals: Vec<(u64, u64)>,
     /// Every log the ledger took, released or late, in the order it took them.
     pub(crate) ledger_trace: Vec<LogKey>,
+    /// Every log the ledger took and every removal it was told of, in order.
+    pub(crate) ledger_moves: Vec<Moved>,
     /// The fill counts of the trade legs the engine recorded as new or revised, in order.
     pub(crate) leg_fills: BTreeMap<FactKey, Vec<u16>>,
     /// Per followed wallet and token, the transfers the ledger took, released or late, in the
@@ -725,6 +727,15 @@ pub(crate) struct Book {
 
 /// A transfer the ledger took: its block, its log index and the balance after it, from 0.
 pub(crate) type Took = (u64, u64, i64);
+
+/// What the ledger was handed of one log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// The log, released or late.
+    Took(LogKey),
+    /// Its removal by a reorg.
+    Removed(LogKey),
+}
 
 /// A fact sink that commits like the engine: seen facts and finality steps to SQLite.
 pub(crate) struct Engine {
@@ -922,6 +933,7 @@ impl Positions {
 
     fn add(&mut self, log: &DecodedLog) {
         lock(&self.book).ledger_trace.push(log.key);
+        lock(&self.book).ledger_moves.push(Moved::Took(log.key));
         if let Some(leg) = leg_key(log) {
             lock(&self.book).ledger_legs.insert(leg);
         }
@@ -976,6 +988,9 @@ impl WalletLedger for Positions {
             match release {
                 Release::Log(log) => self.add(&log.log),
                 Release::Removed(log) => {
+                    lock(&self.book)
+                        .ledger_moves
+                        .push(Moved::Removed(log.log.key));
                     if let Some(deltas) = self.pending.get_mut(&log.log.block) {
                         deltas.retain(|(key, ..)| *key != log.log.key);
                     }

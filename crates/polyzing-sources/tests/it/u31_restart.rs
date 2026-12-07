@@ -18,8 +18,8 @@ use polyzing_store::chain::{Fill, FillState, GapReason};
 use polyzing_testkit::fake_rpc::FakeRpc;
 
 use crate::u31_pipeline::{
-    DEPTH, Down, PATIENCE, Rig, Spec, asked_header, eventually, following, interest, is_heads,
-    is_logs, matches, ranges_of, trades, wallet,
+    DEPTH, Down, Moved, PATIENCE, Rig, Spec, asked_header, eventually, following, interest,
+    is_heads, is_logs, matches, ranges_of, trades, wallet,
 };
 
 fn token(n: u64) -> TokenId {
@@ -3466,6 +3466,265 @@ async fn a_given_up_lapse_a_later_sweep_returns_after_the_later_transfer_leaves_
     );
     assert_eq!(rig.stats().lapsed_owed, 0);
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+}
+
+/// Block `n` holds `received`, sent live, and `sent`, missed live, both followed transfers; the
+/// block's refetch fails on both providers and is given up, so the sweep hands `sent` to the
+/// ledger late while block `n` is still retained. A fill of the followed `holder`'s in the
+/// block before, whose row the store refuses, keeps finality below `n` until the test lets the
+/// store work. Returns `n` and the key of `sent`.
+async fn handed_late_inside_retention(
+    rig: &mut Rig,
+    holder: Wallet,
+    received: &Spec,
+    sent: &Spec,
+) -> (u64, LogKey) {
+    rig.start_live().await;
+    rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
+        .await;
+    rig.faults().record_fills = true;
+    let fill = Spec::fill(received.tx + 100, holder, Some(wallet(13)), 12, 1_000_000);
+    rig.block(vec![fill]).await;
+    {
+        let mut model = rig.model();
+        model.hot_fails_logs_at = true;
+        model.standby_fails_logs_at = true;
+    }
+    let n = rig
+        .block_picked(vec![received.clone(), sent.clone()], |spec| {
+            spec.tx == received.tx
+        })
+        .await;
+    // No next head comes: the fallback timer closes the block's group, and its refetch fails.
+    for _ in 0..10 {
+        if !taken_at(rig, n).is_empty() {
+            break;
+        }
+        rig.second().await;
+    }
+    assert_eq!(
+        taken_at(rig, n).len(),
+        1,
+        "precondition: the received transfer went out once its block's refetch was given up"
+    );
+    {
+        let mut model = rig.model();
+        model.hot_fails_logs_at = false;
+        model.standby_fails_logs_at = false;
+    }
+    rig.until(
+        "a sweep hands the transfer missed live on late",
+        30,
+        |rig| taken_at(rig, n).len() == 2,
+    )
+    .await;
+    assert!(
+        rig.cursor() < n,
+        "precondition: the refused fill row keeps finality below block {n}"
+    );
+    let late = taken_at(rig, n)
+        .into_iter()
+        .find(|key| key.log_index == 1)
+        .expect("precondition: the transfer missed live was taken");
+    assert_eq!(
+        rig.book().late_arrivals,
+        Vec::new(),
+        "precondition: no copy of it came live"
+    );
+    (n, late)
+}
+
+/// How many copies of the transaction of `key` the ledger held after each log of it it took
+/// and each removal of one it was told of, in order.
+fn copies_held(rig: &Rig, key: LogKey) -> Vec<i32> {
+    let mut held = 0;
+    rig.book()
+        .ledger_moves
+        .iter()
+        .filter_map(|moved| match moved {
+            Moved::Took(took) if took.tx == key.tx => {
+                held += 1;
+                Some(held)
+            }
+            Moved::Removed(removed) if removed.tx == key.tx => {
+                held -= 1;
+                Some(held)
+            }
+            Moved::Took(_) | Moved::Removed(_) => None,
+        })
+        .collect()
+}
+
+/// A transfer handed to the ledger late inside the retention window, because its block's
+/// refetch was given up before it was seen, is removed at a head that stays where it is, and
+/// the next sweep finds it canonical again: the ledger is told of the removal before it takes
+/// the transfer again, so it never holds two copies, the position counts it once, and finality
+/// passes it.
+#[tokio::test]
+async fn a_late_transfer_removed_and_included_again_inside_retention_is_held_once() {
+    let followed = wallet(76);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let received = Spec::transfer(960, wallet(87), followed, 18, 1_000_000);
+    let sent = Spec::transfer(961, followed, wallet(87), 18, 400_000);
+    let (n, late) = handed_late_inside_retention(&mut rig, followed, &received, &sent).await;
+    let head = rig.model().head;
+    let hash = rig.model().hash_of(n);
+    rig.removed_quietly(n, &hash, &[(1, sent)]).await;
+    rig.faults().record_fills = false;
+    for _ in 0..120 {
+        if rig.cursor() > n && rig.stats().jobs == 0 {
+            break;
+        }
+        rig.tick_alive().await;
+    }
+    assert_eq!(rig.model().head, head, "the head stayed where it was");
+    assert!(
+        rig.cursor() > n,
+        "finality passed the transfer: {}",
+        rig.cursor()
+    );
+    assert_eq!(
+        copies_held(&rig, late),
+        vec![1, 0, 1],
+        "{:?}",
+        rig.book().ledger_moves
+    );
+    assert_eq!(size(&rig, followed, 18), 600_000);
+    let book = rig.book();
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    assert!(book.after_final.is_empty(), "{:?}", book.after_final);
+}
+
+/// A transfer handed to the ledger late inside the retention window is moved by a reorg to a
+/// later block: the ledger is told of its removal before it takes it at its new block, never
+/// holds two copies, and the position counts it once.
+#[tokio::test]
+async fn a_late_transfer_a_reorg_moves_to_another_block_is_removed_before_it_is_taken_again() {
+    let followed = wallet(77);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let received = Spec::transfer(962, wallet(87), followed, 18, 1_000_000);
+    let sent = Spec::transfer(963, followed, wallet(87), 18, 400_000);
+    let (n, late) = handed_late_inside_retention(&mut rig, followed, &received, &sent).await;
+    let old = rig.model().hash_of(n);
+    rig.model().reorg(n, &[sent.tx]);
+    rig.removed_quietly(n, &old, &[(0, received.clone()), (1, sent.clone())])
+        .await;
+    let moved = rig.block(vec![sent]).await;
+    rig.faults().record_fills = false;
+    rig.until("finality passes the moved transfer", 60, |rig| {
+        rig.cursor() >= moved
+    })
+    .await;
+    assert_eq!(
+        copies_held(&rig, late),
+        vec![1, 0, 1],
+        "{:?}",
+        rig.book().ledger_moves
+    );
+    let book = rig.book();
+    let removed = book
+        .ledger_moves
+        .iter()
+        .position(|moved| *moved == Moved::Removed(late));
+    let again = book.ledger_moves.iter().position(
+        |moved| matches!(moved, Moved::Took(took) if took.tx == late.tx && *took != late),
+    );
+    assert!(
+        removed.is_some() && removed < again,
+        "the removal before the new inclusion: {:?}",
+        book.ledger_moves
+    );
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    assert!(book.unordered.is_empty(), "{:?}", book.unordered);
+    drop(book);
+    assert_eq!(size(&rig, followed, 18), 600_000);
+}
+
+/// A transfer handed to the ledger late inside the retention window is moved to a new hash of
+/// its block by a reorg no provider sends a removal for: the sweep that finds the block's new
+/// hash takes it from the ledger at its old one, and the position counts it once.
+#[tokio::test]
+async fn a_late_transfer_a_silent_reorg_moves_is_removed_at_its_old_hash() {
+    let followed = wallet(78);
+    let mut rig = Rig::new(following(&[followed])).await;
+    let received = Spec::transfer(964, wallet(87), followed, 18, 1_000_000);
+    let sent = Spec::transfer(965, followed, wallet(87), 18, 400_000);
+    let (n, late) = handed_late_inside_retention(&mut rig, followed, &received, &sent).await;
+    rig.model().reorg(n, &[]);
+    rig.faults().record_fills = false;
+    rig.until("finality passes the reorged block", 60, |rig| {
+        rig.cursor() >= n
+    })
+    .await;
+    assert_eq!(
+        copies_held(&rig, late).last(),
+        Some(&1),
+        "{:?}",
+        rig.book().ledger_moves
+    );
+    let book = rig.book();
+    assert!(
+        book.ledger_moves.contains(&Moved::Removed(late)),
+        "{:?}",
+        book.ledger_moves
+    );
+    assert!(book.stalled.is_empty(), "{:?}", book.stalled);
+    drop(book);
+    assert_eq!(size(&rig, followed, 18), 600_000);
+}
+
+/// A transfer handed to the ledger late inside the retention window is removed; before any sweep
+/// includes it again, the late floor passes its block, so the sequencer forgets its key, and the
+/// next sweep returns it canonical under its own hash, late. The ledger, told of the removal,
+/// takes it again: the position counts it once and finality passes it. An unrelated wallet's
+/// refused fill row holds finality meanwhile, so the pending cap stalls only that wallet.
+#[tokio::test]
+async fn a_late_transfer_removed_then_passed_by_the_floor_comes_late_again_and_is_held_once() {
+    let followed = wallet(73);
+    let holder = wallet(74);
+    let mut rig = Rig::new(following(&[followed, holder])).await;
+    let received = Spec::transfer(966, wallet(87), holder, 19, 1_000_000);
+    let sent = Spec::transfer(967, wallet(87), followed, 19, 400_000);
+    let (n, late) = handed_late_inside_retention(&mut rig, holder, &received, &sent).await;
+    let hash = rig.model().hash_of(n);
+    rig.model().range_omit_logs.insert((n, 1));
+    rig.removed_quietly(n, &hash, &[(1, sent)]).await;
+    for _ in 0..402 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.model().head > n + 400,
+        "precondition: the late floor passed block {n}"
+    );
+    assert!(
+        rig.cursor() < n,
+        "precondition: the refused fill row kept finality below block {n}"
+    );
+    assert_eq!(
+        copies_held(&rig, late),
+        vec![1, 0],
+        "precondition: no sweep included it again"
+    );
+    rig.model().range_omit_logs.clear();
+    rig.faults().record_fills = false;
+    rig.until("finality passes the transfer", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        copies_held(&rig, late),
+        vec![1, 0, 1],
+        "{:?}",
+        rig.book().ledger_moves
+    );
+    assert_eq!(size(&rig, followed, 19), 400_000);
+    let book = rig.book();
+    assert!(!book.stalled.contains(&followed), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(19)))
+            .map(|position| &position.state),
+        Some(&PositionState::Known)
+    );
 }
 
 /// One trade leg's two fills with a transfer between them, all of one transaction, were missed
