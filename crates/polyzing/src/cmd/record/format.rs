@@ -922,24 +922,34 @@ fn rpc_calls(body: Option<&[u8]>) -> Vec<RpcCall> {
         .collect()
 }
 
-/// The source a text frame's content shows: a JSON-RPC message is RPC, a CLOB event (alone or
-/// first of an array) or `PONG` is CLOB.
+/// The source a text frame's content shows: a JSON-RPC message, alone or anywhere in an array, is
+/// RPC, so it is cleared as RPC and never written raw; otherwise a CLOB event (alone or first of an
+/// array) or `PONG` is CLOB.
 fn content_source(text: &str) -> Option<WsSource> {
     if text == "PONG" {
         return Some(WsSource::Clob);
     }
     let value: Value = serde_json::from_str(text).ok()?;
-    let first = match &value {
-        Value::Array(items) => items.first()?,
-        other => other,
+    let items = match &value {
+        Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
     };
-    if first.get("jsonrpc").is_some() {
+    if items.iter().any(rpc_marked) {
         Some(WsSource::Rpc)
-    } else if first.get("event_type").is_some() {
+    } else if items.first()?.get("event_type").is_some() {
         Some(WsSource::Clob)
     } else {
         None
     }
+}
+
+/// Whether `item` carries a mark of a JSON-RPC message: `jsonrpc`, an `id` with a `result` or
+/// an `error`, or a `method` with `params`.
+fn rpc_marked(item: &Value) -> bool {
+    let has = |name: &str| item.get(name).is_some();
+    has("jsonrpc")
+        || (has("id") && (has("result") || has("error")))
+        || (has("method") && has("params"))
 }
 
 #[cfg(test)]
@@ -1552,6 +1562,37 @@ mod tests {
                 (WsSource::Clob, WsKind::Close)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn an_array_with_an_rpc_message_anywhere_is_cleared_as_rpc() {
+        let told = vec![
+            frame(
+                8,
+                r#"[{"event_type":"book"},{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"abc123"},"error":{"code":-2}}]"#,
+            ),
+            frame(
+                8,
+                r#"[{"jsonrpc":"2.0","id":2,"result":"abc123"},{"event_type":"book"}]"#,
+            ),
+            frame(8, r#"[{"event_type":"book"},{"id":3,"result":"abc123"}]"#),
+            frame(
+                8,
+                r#"[{"event_type":"book"},{"method":"x","params":["abc123"]}]"#,
+            ),
+            frame(
+                8,
+                r#"[{"event_type":"book","market":"m"},{"event_type":"price_change","market":"m"}]"#,
+            ),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        assert!(!run.ws.contains("bc123"), "{}", run.ws);
+        let ws: Vec<WsEntry> = entries(&run.ws);
+        assert_eq!(ws.len(), 1, "{}", run.ws);
+        assert_eq!(ws[0].source, WsSource::Clob);
+        assert!(ws[0].data.as_deref().unwrap().contains("price_change"));
+        assert_eq!(run.written.uncleared, 4, "each mixed frame once");
+        assert_eq!(run.written.unclassified, 0);
     }
 
     #[test]
