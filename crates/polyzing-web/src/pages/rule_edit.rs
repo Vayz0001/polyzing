@@ -12,8 +12,10 @@
 //! destinations, or else the only Human destination.
 //!
 //! "Test against last 24 h" runs the API's dry run on the draft and shows its matches, rendered.
-//! "Save as shadow" saves the rule with status `shadow`: it is evaluated live and records its
-//! matches as shadow suppressions, never alerts. A shadow rule's editor shows its matches of the
+//! "Save as shadow" saves the rule with status `shadow` in one store write: it is evaluated live
+//! and records its matches as shadow suppressions, never alerts. It checks the rule with the API
+//! and then saves through the store's `create_rule` or `save_rule_as`, because the API's own
+//! saves keep or set the status in a separate step. A shadow rule's editor shows its matches of the
 //! last hour, and "Promote" activates the saved version as it is, keeping its version id
 //! (A §6.8).
 //!
@@ -37,19 +39,23 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use polyzing_core::destination::DestinationClass;
-use polyzing_core::ids::{RuleId, SourceId, TenantId};
-use polyzing_core::rules::ast::RuleStatus;
+use polyzing_core::ids::{RuleId, RuleVersion, SourceId, TenantId};
+use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::catalog::TriggerKind;
 use polyzing_core::rules::compile::{MAX_LEAVES, MAX_ROUTES, MAX_TIERS};
 use polyzing_core::severity::Severity;
-use polyzing_store::rules::StoredRule;
+use polyzing_store::auth::ApiScope;
+use polyzing_store::error::StoreError;
+use polyzing_store::rules::{ExpectedRule, GuardedStatus, RuleStatusChange, StoredRule};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api, failed};
 use super::login::page;
 use super::presets::{Preset, PresetError, SourceChoice};
-use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
+use super::rules::{
+    Applied, Notice, PageReply, Stop, apply, limit_text, page_csrf, store_failure, unreadable_form,
+};
 use crate::api::rules::ApiError;
 use crate::api::rules_dry_run::{ShadowMatches, dry_run_answer, shadow_matches};
 use crate::ctx::{AppCtx, WebStore};
@@ -98,6 +104,9 @@ struct Draft {
     extra: String,
     /// The name of a Discord webhook "+ new" adds.
     new_destination: String,
+    /// The version and status of the stored rule the page was read at, as `<version>/<status>`;
+    /// empty for a new rule. "Save as shadow" saves only while the rule is still so.
+    based_on: String,
 }
 
 /// The trigger and where section.
@@ -357,7 +366,18 @@ impl Draft {
                 Value::Object(extra).to_string()
             },
             new_destination: String::new(),
+            based_on: String::new(),
         }
+    }
+
+    /// The rule as the page read it, from [`based_on`](Self::based_on); `None` when it does not
+    /// read.
+    fn expected(&self) -> Option<ExpectedRule> {
+        let (version, status) = self.based_on.split_once('/')?;
+        Some(ExpectedRule {
+            version: RuleVersion::new(version.parse().ok()?)?,
+            status: serde_json::from_value(Value::from(status)).ok()?,
+        })
     }
 }
 
@@ -1002,6 +1022,7 @@ impl Posted {
             routes: fields.rows("route", MAX_ROUTES, RouteRow::read)?,
             extra: fields.one("extra")?,
             new_destination: fields.one("new_dest_name")?,
+            based_on: fields.one("based_on")?,
         };
         let new_destination_url = fields.one("new_dest_url")?;
         fields.finish()?;
@@ -1667,9 +1688,11 @@ async fn stored_rule<S: WebStore>(
 
 /// The draft of a stored rule's current version.
 fn draft_of(rule: &StoredRule) -> Result<Draft, Stop> {
-    serde_json::to_value(&rule.current.body)
-        .map(|body| Draft::of(&body))
-        .map_err(|error| failed(&error))
+    let body = serde_json::to_value(&rule.current.body).map_err(|error| failed(&error))?;
+    Ok(Draft {
+        based_on: format!("{}/{}", rule.current.version.get(), rule.status.as_str()),
+        ..Draft::of(&body)
+    })
 }
 
 /// The query of `GET /rules/new`: a preset, and the connector source it watches.
@@ -1789,16 +1812,14 @@ async fn submit<S: WebStore>(
         }
         Action::DryRun => dry_run(ctx, principal, &mut view).await?,
         Action::SaveShadow => {
-            if let Some(saved) = save_shadow(ctx, headers, target, &mut view).await? {
-                return show_rule(ctx, tenant, csrf, saved.0, |rule| match saved.1 {
-                    Ok(applied) => applied.notice(format!(
+            if let Some((id, applied)) =
+                save_shadow(ctx, principal, headers, target, &mut view).await?
+            {
+                return show_rule(ctx, tenant, csrf, id, |rule| {
+                    applied.notice(format!(
                         "Saved {} as a shadow rule: it records its matches and never alerts.",
                         rule.current.body.name
-                    )),
-                    Err(refused) => Notice::error(format!(
-                        "Saved {}, paused: it was not put in shadow: {refused}",
-                        rule.current.body.name
-                    )),
+                    ))
                 })
                 .await;
             }
@@ -1983,48 +2004,104 @@ async fn in_process(result: Result<Value, ApiError>) -> Result<ApiAnswer, Stop> 
     Ok(ApiAnswer { status, body })
 }
 
-/// "Save as shadow": the rule saved with status `shadow`, and whether it got that status. A new
-/// rule is saved paused and then put in shadow, so it never alerts; when the second step is
-/// refused the rule stays paused and the refusal is returned. An existing rule is checked, put
-/// in shadow and then saved, so its new version never alerts either. `None` when nothing was
-/// saved, which `view` then shows.
+/// "Save as shadow": the rule saved with status `shadow` in one store write, so no version of it
+/// alerts on the way. A new rule is created in shadow. An existing rule's next version and its
+/// shadow status are saved together, and only while the rule is still at the version and status
+/// the page was read at ([`Draft::based_on`]): a save or Promote made since then is a conflict
+/// the page shows, and nothing is saved. The API's check runs first, so its problems show in
+/// their sections. The saved rule and its activation, or `None` when nothing was saved, which
+/// `view` then shows.
 async fn save_shadow<S: WebStore>(
     ctx: &AppCtx<S>,
+    principal: &Principal,
     headers: &HeaderMap,
     target: Target,
     view: &mut View,
-) -> Result<Option<(RuleId, Result<Applied, String>)>, Stop> {
-    match target {
+) -> Result<Option<(RuleId, Applied)>, Stop> {
+    if matches!(target, Target::New) {
+        view.draft.enabled = false;
+    }
+    validate(ctx, headers, view).await?;
+    if view.valid.is_none() {
+        return Ok(None);
+    }
+    view.valid = None;
+    principal
+        .require(ApiScope::RulesWrite)
+        .map_err(|problem| Stop::from(problem.into_response()))?;
+    let body: RuleBody = match view.draft.rule() {
+        Ok(rule) => serde_json::from_value(rule).map_err(|error| failed(&error))?,
+        Err(errors) => {
+            view.problems(errors);
+            return Ok(None);
+        }
+    };
+    let tenant = principal.tenant();
+    let limits = ctx.entitlements.limits(tenant);
+    let now = ctx.clock.now();
+    let saved = match target {
         Target::New => {
-            view.draft.enabled = false;
-            let Some((id, _)) = save(ctx, headers, target, view).await? else {
-                return Ok(None);
-            };
-            let answer = set_status(ctx, headers, id, RuleStatus::Shadow).await?;
-            answer.internal()?;
-            let shadow = if answer.is_success() {
-                Ok(answer.applied())
-            } else {
-                Err(answer.detail())
-            };
-            Ok(Some((id, shadow)))
+            ctx.store
+                .create_rule(tenant, &body, RuleStatus::Shadow, &limits, now)
+                .await
         }
-        Target::Existing(id, status) => {
-            validate(ctx, headers, view).await?;
-            if view.valid.is_none() {
+        Target::Existing(id, _) => {
+            let expected = view.draft.expected().ok_or_else(unreadable_form)?;
+            let current = stored_rule(ctx, tenant, id).await?;
+            if let Some(refused) = unshadowable(&current) {
+                view.notice = Some(Notice::error(refused));
                 return Ok(None);
             }
-            view.valid = None;
-            if status != RuleStatus::Shadow {
-                let answer = set_status(ctx, headers, id, RuleStatus::Shadow).await?;
-                if !answer.is_success() {
-                    show_refusal(&answer, view, "The rule was not put in shadow")?;
-                    return Ok(None);
-                }
-            }
-            let saved = save(ctx, headers, target, view).await?;
-            Ok(saved.map(|(id, applied)| (id, Ok(applied))))
+            let shadow = GuardedStatus {
+                expected,
+                change: RuleStatusChange {
+                    status: RuleStatus::Shadow,
+                    reason: None,
+                },
+            };
+            ctx.store
+                .save_rule_as(tenant, id, &body, &shadow, &limits, now)
+                .await
         }
+    };
+    match saved {
+        Ok(saved) => Ok(Some((saved.rule, apply(ctx, tenant, saved.revision).await))),
+        Err(StoreError::Conflict) => {
+            view.notice = Some(Notice::error(match target {
+                Target::New => NO_LONGER_COMPILES,
+                Target::Existing(..) => CHANGED_SINCE_READ,
+            }));
+            Ok(None)
+        }
+        Err(StoreError::Limit(exceeded)) => {
+            view.notice = Some(Notice::error(format!(
+                "The rule was not saved: {}",
+                limit_text(exceeded)
+            )));
+            Ok(None)
+        }
+        Err(error) => Err(store_failure(error)),
+    }
+}
+
+/// What "Save as shadow" answers when the rule changed since the page was read, or the config it
+/// compiles against changed under the save.
+const CHANGED_SINCE_READ: &str = "Nothing was saved: this rule changed since the page was read \
+    (it was saved, promoted or paused elsewhere), or a destination or list it uses changed. \
+    Open the rule again to see it as it is now.";
+
+/// What "Save as shadow" answers when a new rule no longer compiles in the save.
+const NO_LONGER_COMPILES: &str = "Nothing was saved: a destination or list the rule uses \
+    changed while it was being saved. Check it again.";
+
+/// Why `rule` cannot be put in shadow, if it cannot.
+const fn unshadowable(rule: &StoredRule) -> Option<&'static str> {
+    if rule.built_in {
+        Some("The built-in system rule cannot be edited.")
+    } else if matches!(rule.status, RuleStatus::Suspended) {
+        Some("The rule is suspended by the plan; its status cannot change.")
+    } else {
+        None
     }
 }
 

@@ -41,6 +41,8 @@
     {%- if let Some(status) = status %}
     {#- A save keeps an existing rule's status, so the rule's own enabled member is only carried. #}
     <input type="hidden" name="enabled" value="{% if draft.enabled %}true{% endif %}">
+    {#- The version and status the page was read at: "Save as shadow" saves only while the rule is still so. #}
+    <input type="hidden" name="based_on" value="{{ draft.based_on }}">
     <p>Status: {{ status }}. Saving keeps it.</p>
     {%- else %}
     <label><input type="checkbox" name="enabled" value="true"{% if draft.enabled %} checked{% endif %}> Active when saved</label>

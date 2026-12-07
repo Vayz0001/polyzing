@@ -30,7 +30,7 @@ use polyzing_core::schedule::QuietSchedule;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::AuditActor;
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 
 /// Why a rule or destination has its status, such as a plan downgrade: 1 to 200 characters.
 pub type StatusReason = BoundedText<200>;
@@ -97,6 +97,25 @@ pub struct RuleStatusChange {
     pub status: RuleStatus,
     /// Why, such as a plan downgrade suspending the rule.
     pub reason: Option<StatusReason>,
+}
+
+/// What a save expects a rule to be when it runs: the version and status the caller read. A
+/// Promote keeps the version and changes only the status, so both are compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedRule {
+    /// The rule's current version.
+    pub version: RuleVersion,
+    /// The rule's status.
+    pub status: RuleStatus,
+}
+
+/// A status change made only while the rule is still as the caller read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardedStatus {
+    /// The rule as the caller read it.
+    pub expected: ExpectedRule,
+    /// The status to set.
+    pub change: RuleStatusChange,
 }
 
 /// Everything a tenant's rule set compiles from, read in one transaction at one config
@@ -521,6 +540,28 @@ pub trait RuleStore: Send + Sync {
         change: &RuleStatusChange,
         now: UtcMillis,
     ) -> impl Future<Output = StoreResult<ConfigRevision>> + Send;
+
+    /// Saves `body` as the rule's next version and sets its status to `status.change` in one
+    /// transaction, only while the rule is still at `status.expected`: `StoreError::Conflict`
+    /// when its version or status changed since the caller read it, or for the built-in system
+    /// rule, and nothing is applied then. Routes, limits and the other errors as for
+    /// [`save_rule`](Self::save_rule). The editor's "Save as shadow" saves through this, so a
+    /// concurrent Promote cannot land between the body and the status (A §6.8).
+    ///
+    /// A backend without it answers `StoreError::Backend` and changes nothing.
+    fn save_rule_as(
+        &self,
+        _tenant: TenantId,
+        _rule: RuleId,
+        _body: &RuleBody,
+        _status: &GuardedStatus,
+        _limits: &Limits,
+        _now: UtcMillis,
+    ) -> impl Future<Output = StoreResult<SavedRule>> + Send {
+        std::future::ready(Err(StoreError::Backend(
+            "this store cannot save a rule and its status together".into(),
+        )))
+    }
 
     /// Deletes a rule; `StoreError::Conflict` for the built-in system rule.
     fn delete_rule(

@@ -26,9 +26,10 @@ use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::rules::firing::{GroupState, StateKey, Suppression};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::rules::{
-    ConfigSnapshot, NewSuppression, RuleCounters, RuleCountersIncrement, RuleStateRow,
-    RuleStateStore, RuleStateWrite, RuleStatusChange, RuleStore, SUPPRESSIONS_PER_RULE, SavedRule,
-    StateChange, StateEntry, StoredRule, StoredRuleVersion, SuppressionRow,
+    ConfigSnapshot, GuardedStatus, NewSuppression, RuleCounters, RuleCountersIncrement,
+    RuleStateRow, RuleStateStore, RuleStateWrite, RuleStatusChange, RuleStore,
+    SUPPRESSIONS_PER_RULE, SavedRule, StateChange, StateEntry, StoredRule, StoredRuleVersion,
+    SuppressionRow,
 };
 use rusqlite::types::Type;
 use rusqlite::{OptionalExtension, Row, Transaction, ffi, params};
@@ -518,6 +519,47 @@ impl RuleStore for SqliteStore {
         .await
     }
 
+    async fn save_rule_as(
+        &self,
+        tenant: TenantId,
+        rule: RuleId,
+        body: &RuleBody,
+        status: &GuardedStatus,
+        limits: &Limits,
+        now: UtcMillis,
+    ) -> StoreResult<SavedRule> {
+        let body = body.clone();
+        let GuardedStatus { expected, change } = status.clone();
+        let limits = limits.clone();
+        control(self, move |tx| {
+            let (version, status, built_in): (u32, String, bool) = tx
+                .query_row(
+                    "SELECT current_version, status, built_in FROM rules
+                     WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
+                    (tenant_key(tenant), uuid_key(rule.as_uuid())),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(Fail::Store(StoreError::NotFound))?;
+            if built_in || version != expected.version.get() || status != expected.status.as_str() {
+                return Err(Fail::Store(StoreError::Conflict));
+            }
+            tx.execute(
+                "UPDATE rules SET status = ?3, status_reason = ?4, updated_at = ?5
+                 WHERE tenant_id = ?1 AND id = ?2",
+                (
+                    tenant_key(tenant),
+                    uuid_key(rule.as_uuid()),
+                    change.status.as_str(),
+                    change.reason.as_ref().map(|reason| reason.as_str()),
+                    now.as_millis(),
+                ),
+            )?;
+            save::save(tx, tenant, rule, &body, &limits, now)
+        })
+        .await
+    }
+
     async fn delete_rule(
         &self,
         tenant: TenantId,
@@ -843,5 +885,61 @@ impl RuleStateStore for SqliteStore {
                 .collect()
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use polyzing_store::contract::{self, Backend, SuiteReport};
+    use polyzing_testkit::clock::ManualClock;
+    use polyzing_testkit::tempdir::TempDir;
+
+    use super::*;
+
+    const NOW: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
+
+    /// Fresh stores, each in its own directory kept until the backend is dropped.
+    #[derive(Default)]
+    struct Stores {
+        dirs: Mutex<Vec<TempDir>>,
+    }
+
+    impl Stores {
+        async fn open_at(path: PathBuf) -> StoreResult<SqliteStore> {
+            SqliteStore::open(&path, Arc::new(ManualClock::new(NOW))).await
+        }
+    }
+
+    impl Backend for Stores {
+        type Store = SqliteStore;
+
+        async fn open(&self) -> StoreResult<SqliteStore> {
+            let dir = TempDir::new().map_err(|error| StoreError::Backend(error.into()))?;
+            let path = dir.path().join("polyzing.db");
+            self.dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(dir);
+            Self::open_at(path).await
+        }
+
+        async fn reopen(&self, store: SqliteStore) -> StoreResult<SqliteStore> {
+            let path = store.path().to_owned();
+            store.close().await?;
+            Self::open_at(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rule_save_as_suite_passes() {
+        let report = contract::run_rule_save_as(&Stores::default()).await;
+        let expected = SuiteReport {
+            suite: "rule_save_as",
+            cases: 4,
+        };
+        assert_eq!(report.map_err(|failure| failure.to_string()), Ok(expected));
     }
 }

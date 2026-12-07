@@ -46,8 +46,8 @@ use polyzing_store::batch::{Batch, BatchCommitter, BatchItem, BatchLane};
 use polyzing_store::events::{EventOrigin, EventStore, NewEvent};
 use polyzing_store::outbox::DeliveryStatus;
 use polyzing_store::rules::{
-    AllowedMentions, DestinationStore, NewDestination, NewSuppression, RuleStateStore, RuleStore,
-    SealedConfig,
+    AllowedMentions, DestinationStore, NewDestination, NewSuppression, RuleStateStore,
+    RuleStatusChange, RuleStore, SealedConfig,
 };
 use polyzing_store::tenancy::{TenantSlug, TenantStore};
 use polyzing_store_sqlite::store::SqliteStore;
@@ -71,6 +71,9 @@ const ROLE: &str = "123456789012345678";
 /// How the shadow panel counts public matches it cannot show.
 const UNSHOWN_PUBLIC: &str =
     "of the first matches are public events that are counted but cannot be shown";
+
+/// How "Save as shadow" refuses a rule that changed since its page was read.
+const CHANGED: &str = "Nothing was saved: this rule changed since the page was read";
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -1376,7 +1379,7 @@ async fn the_editor_tests_a_draft_against_the_last_24_hours_and_saves_it_as_shad
         .find(|rule| rule.current.body.name.as_str() == "Deploys")
         .ok_or("not saved")?;
     assert_eq!(rule.status, RuleStatus::Shadow);
-    // Saved paused first, then put in shadow: the new rule never had an active version.
+    // Created in shadow, never as an active version.
     assert!(!rule.current.body.enabled, "{:?}", rule.current.body);
 
     // A live match is counted in the panel and never alerts.
@@ -1412,6 +1415,169 @@ async fn the_editor_tests_a_draft_against_the_last_24_hours_and_saves_it_as_shad
     let stored = h.store.rule(h.tenant, rule.id).await?.ok_or("gone")?;
     assert_eq!(stored.status, RuleStatus::Shadow);
     assert_eq!(stored.current.version.get(), rule.current.version.get() + 1);
+    Ok(())
+}
+
+/// "Save as shadow" pressed on an editor read before the rule changed elsewhere.
+#[tokio::test]
+async fn save_as_shadow_refuses_a_rule_promoted_or_saved_since_the_page_was_read() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let (source, writer) = h.writer("app").await?;
+    let mut body = connector_rule(
+        source,
+        &json!({"where": {"field": "event.kind", "op": "starts_with", "value": "app."}}),
+    );
+    body["enabled"] = json!(false);
+    let rule = h.rule(&owner, &body).await?;
+    h.set_status(&owner, rule, "shadow").await?.ok()?;
+    let path = format!("/rules/{rule}/edit");
+    let stale = |page: &Answer| -> TestResult<Form> {
+        let mut form = form_of(&page.text)?;
+        form.set("name", "Edited on a stale page");
+        Ok(form)
+    };
+    let read = h.page(Method::GET, &path, None).await?.ok()?;
+    let form = stale(&read)?;
+
+    // Promoted between the read and the save: the Promote stands and nothing is saved.
+    h.set_status(&owner, rule, "active").await?.ok()?;
+    let promoted = h.store.rule(h.tenant, rule).await?.ok_or("gone")?;
+    let revision = h.store.config_revision(h.tenant).await?;
+    let versions = h.store.rule_versions(h.tenant, rule).await?.len();
+    let refused = h.press(&path, &form, "save_shadow").await?.ok()?;
+    assert!(refused.text.contains(CHANGED), "{}", refused.text);
+    assert!(
+        refused.text.contains("Edited on a stale page"),
+        "the draft is kept"
+    );
+    assert_eq!(h.store.rule(h.tenant, rule).await?, Some(promoted.clone()));
+    assert_eq!(h.store.rule_versions(h.tenant, rule).await?.len(), versions);
+    assert_eq!(h.store.config_revision(h.tenant).await?, revision);
+    h.ingest(
+        &writer,
+        &json!({"kind": "app.deploy", "title": "After the Promote"}),
+    )
+    .await?;
+    let alerts = h
+        .store
+        .recent_alerts(h.tenant, None, &AlertFilter::default(), 10.try_into()?)
+        .await?;
+    assert_eq!(alerts.len(), 1, "the promoted version is the one running");
+
+    // Saved through the API between the read and the save, its status kept: refused too.
+    let read = h.page(Method::GET, &path, None).await?.ok()?;
+    let form = stale(&read)?;
+    let mut renamed = body.clone();
+    renamed["name"] = json!("Renamed elsewhere");
+    h.call(
+        Some(&owner),
+        Method::PUT,
+        &format!("/v1/rules/{rule}"),
+        Some(&renamed),
+    )
+    .await?
+    .ok()?;
+    let saved = h.store.rule(h.tenant, rule).await?.ok_or("gone")?;
+    let revision = h.store.config_revision(h.tenant).await?;
+    let refused = h.press(&path, &form, "save_shadow").await?.ok()?;
+    assert!(refused.text.contains(CHANGED), "{}", refused.text);
+    assert_eq!(h.store.rule(h.tenant, rule).await?, Some(saved.clone()));
+    assert_eq!(h.store.config_revision(h.tenant).await?, revision);
+
+    // A form without the version and status it was read at does not read.
+    let mut bare = form_of(&h.page(Method::GET, &path, None).await?.ok()?.text)?;
+    bare.0.retain(|(name, _)| name != "based_on");
+    let answer = h.press(&path, &bare, "save_shadow").await?;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(h.store.rule(h.tenant, rule).await?, Some(saved));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_rule_saved_as_shadow_is_stored_in_shadow_in_one_write_and_never_alerts() -> TestResult
+{
+    let h = harness().await?;
+    let (source, writer) = h.writer("app").await?;
+    let page = h.page(Method::GET, "/rules/new", None).await?.ok()?;
+    let mut form = form_of(&page.text)?;
+    form.set("name", "Deploys");
+    form.set("source", &source.to_string());
+    form.set("event_kinds", "app.*");
+    form.set("enabled", "true");
+    let before = h.store.config_revision(h.tenant).await?;
+    let saved = h.press("/rules/new", &form, "save_shadow").await?.ok()?;
+    assert!(
+        saved.text.contains("Saved Deploys as a shadow rule"),
+        "{}",
+        saved.text
+    );
+    let rules = h.store.rules(h.tenant).await?;
+    let rule = rules
+        .iter()
+        .find(|rule| rule.current.body.name.as_str() == "Deploys")
+        .ok_or("not saved")?;
+    // One write: a rule saved active or paused first and then put in shadow takes two
+    // revisions, and an active version in between could alert.
+    assert_eq!(rule.status, RuleStatus::Shadow);
+    assert_eq!(
+        h.store.config_revision(h.tenant).await?.get(),
+        before.get() + 1
+    );
+    assert_eq!(h.store.rule_versions(h.tenant, rule.id).await?.len(), 1);
+    assert!(!rule.current.body.enabled, "{:?}", rule.current.body);
+
+    h.ingest(
+        &writer,
+        &json!({"kind": "app.deploy", "title": "Deployed worker"}),
+    )
+    .await?;
+    let rows = h
+        .store
+        .suppressions(h.tenant, rule.id, 10.try_into()?)
+        .await?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows.iter().all(|row| row.reason == Suppression::Shadow));
+    let alerts = h
+        .store
+        .recent_alerts(h.tenant, None, &AlertFilter::default(), 10.try_into()?)
+        .await?;
+    assert!(alerts.is_empty(), "a shadow rule raised {alerts:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn save_as_shadow_leaves_a_suspended_rule_as_the_plan_set_it() -> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(h.tenant, &[ApiScope::RulesRead, ApiScope::RulesWrite], None)
+        .await?;
+    let (source, _) = h.writer("app").await?;
+    let rule = h.rule(&owner, &connector_rule(source, &json!({}))).await?;
+    let suspend = RuleStatusChange {
+        status: RuleStatus::Suspended,
+        reason: Some("Over the plan's rules".parse()?),
+    };
+    h.store
+        .set_rule_status(h.tenant, rule, &suspend, SystemClock.now())
+        .await?;
+    let suspended = h.store.rule(h.tenant, rule).await?.ok_or("gone")?;
+    let path = format!("/rules/{rule}/edit");
+    let page = h.page(Method::GET, &path, None).await?.ok()?;
+    let answer = h
+        .press(&path, &form_of(&page.text)?, "save_shadow")
+        .await?
+        .ok()?;
+    assert!(
+        answer
+            .text
+            .contains("The rule is suspended by the plan; its status cannot change."),
+        "{}",
+        answer.text
+    );
+    assert_eq!(h.store.rule(h.tenant, rule).await?, Some(suspended));
     Ok(())
 }
 
