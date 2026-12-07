@@ -3468,14 +3468,14 @@ async fn a_given_up_lapse_a_later_sweep_returns_after_the_later_transfer_leaves_
     assert!(book.unordered.is_empty(), "{:?}", book.unordered);
 }
 
-/// `followed` receives `received`, sent live, in block `n`, beside its `sent`, missed live; the
+/// Block `n` holds `received`, sent live, and `sent`, missed live, both followed transfers; the
 /// block's refetch fails on both providers and is given up, so the sweep hands `sent` to the
-/// ledger late while block `n` is still retained. A fill of `followed`'s in the block before,
-/// whose row the store refuses, keeps finality below `n` until the test lets the store work.
-/// Returns `n` and the key of `sent`.
+/// ledger late while block `n` is still retained. A fill of the followed `holder`'s in the
+/// block before, whose row the store refuses, keeps finality below `n` until the test lets the
+/// store work. Returns `n` and the key of `sent`.
 async fn handed_late_inside_retention(
     rig: &mut Rig,
-    followed: Wallet,
+    holder: Wallet,
     received: &Spec,
     sent: &Spec,
 ) -> (u64, LogKey) {
@@ -3483,7 +3483,7 @@ async fn handed_late_inside_retention(
     rig.until("a first finality step", 20, |rig| rig.cursor() > 0)
         .await;
     rig.faults().record_fills = true;
-    let fill = Spec::fill(received.tx + 100, followed, Some(wallet(13)), 12, 1_000_000);
+    let fill = Spec::fill(received.tx + 100, holder, Some(wallet(13)), 12, 1_000_000);
     rig.block(vec![fill]).await;
     {
         let mut model = rig.model();
@@ -3672,6 +3672,59 @@ async fn a_late_transfer_a_silent_reorg_moves_is_removed_at_its_old_hash() {
     assert!(book.stalled.is_empty(), "{:?}", book.stalled);
     drop(book);
     assert_eq!(size(&rig, followed, 18), 600_000);
+}
+
+/// A transfer handed to the ledger late inside the retention window is removed; before any sweep
+/// includes it again, the late floor passes its block, so the sequencer forgets its key, and the
+/// next sweep returns it canonical under its own hash, late. The ledger, told of the removal,
+/// takes it again: the position counts it once and finality passes it. An unrelated wallet's
+/// refused fill row holds finality meanwhile, so the pending cap stalls only that wallet.
+#[tokio::test]
+async fn a_late_transfer_removed_then_passed_by_the_floor_comes_late_again_and_is_held_once() {
+    let followed = wallet(73);
+    let holder = wallet(74);
+    let mut rig = Rig::new(following(&[followed, holder])).await;
+    let received = Spec::transfer(966, wallet(87), holder, 19, 1_000_000);
+    let sent = Spec::transfer(967, wallet(87), followed, 19, 400_000);
+    let (n, late) = handed_late_inside_retention(&mut rig, holder, &received, &sent).await;
+    let hash = rig.model().hash_of(n);
+    rig.model().range_omit_logs.insert((n, 1));
+    rig.removed_quietly(n, &hash, &[(1, sent)]).await;
+    for _ in 0..402 {
+        rig.block(Vec::new()).await;
+    }
+    assert!(
+        rig.model().head > n + 400,
+        "precondition: the late floor passed block {n}"
+    );
+    assert!(
+        rig.cursor() < n,
+        "precondition: the refused fill row kept finality below block {n}"
+    );
+    assert_eq!(
+        copies_held(&rig, late),
+        vec![1, 0],
+        "precondition: no sweep included it again"
+    );
+    rig.model().range_omit_logs.clear();
+    rig.faults().record_fills = false;
+    rig.until("finality passes the transfer", 60, |rig| rig.cursor() >= n)
+        .await;
+    assert_eq!(
+        copies_held(&rig, late),
+        vec![1, 0, 1],
+        "{:?}",
+        rig.book().ledger_moves
+    );
+    assert_eq!(size(&rig, followed, 19), 400_000);
+    let book = rig.book();
+    assert!(!book.stalled.contains(&followed), "{:?}", book.stalled);
+    assert_eq!(
+        book.positions
+            .get(&(followed, token(19)))
+            .map(|position| &position.state),
+        Some(&PositionState::Known)
+    );
 }
 
 /// One trade leg's two fills with a transfer between them, all of one transaction, were missed

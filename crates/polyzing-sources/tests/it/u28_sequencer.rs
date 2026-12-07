@@ -1103,6 +1103,26 @@ fn a_late_log_below_the_floor_or_a_removal_is_not_taken_as_released() {
     assert!(sequencer.drain().is_empty());
 }
 
+/// A late log taken as released is forgotten with the released keys, once finality prunes its
+/// block or the late floor passes it: a copy of it there is late again.
+#[test]
+fn a_late_log_taken_as_released_is_forgotten_with_the_released_keys() {
+    let (_clock, mut sequencer) = sequencer();
+    let pruned = transfer(at(N, 2, 5), wallet(1), wallet(9), token(1));
+    assert!(sequencer.released_late(&pruned));
+    assert_eq!(sequencer.retained_keys(), 1);
+    sequencer.prune_through(BlockNumber::new(N));
+    assert_eq!(sequencer.retained_keys(), 0);
+    assert_eq!(sequencer.on_log(&alpha(), S3, pruned), Arrival::Late);
+
+    let passed = transfer(at(N + 10, 3, 1), wallet(1), wallet(9), token(1));
+    assert!(sequencer.released_late(&passed));
+    assert_eq!(sequencer.retained_keys(), 1);
+    sequencer.raise_floor(BlockNumber::new(N + 11 + RETAINED_BLOCKS));
+    assert_eq!(sequencer.retained_keys(), 0);
+    assert_eq!(sequencer.on_log(&alpha(), S3, passed), Arrival::Late);
+}
+
 /// With three forks of a leg seen, removing the newest hands the leg to the one seen before it.
 #[test]
 fn a_leg_falls_back_to_the_fork_seen_most_recently() {

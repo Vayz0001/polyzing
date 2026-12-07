@@ -3181,10 +3181,12 @@ where
 
     /// Takes the late transfers of `late` whose block is still above the late floor (their block's
     /// S3 refetch was given up before they were seen) as released, in the sequencer and among the
-    /// pending logs, before they reach the ledger. A removal of one is then retracted from the
-    /// ledger before any copy that includes it again, under its own hash or another, is handed
-    /// on, and a sweep whose checked header shows another hash removes it as it does a released
-    /// log: the ledger never holds it twice. A fill is never late above the floor.
+    /// pending logs, before they reach the ledger. A removal notified for one is then retracted
+    /// from the ledger before any copy that includes it again, under its own hash or another, is
+    /// handed on. A reorg no removal is notified for is found by a sweep whose checked header shows
+    /// another hash, which removes it as it does a released log; until then the ledger may hold it
+    /// beside the copy that replaces it, which the sweep can hand on first. A fill is never late
+    /// above the floor.
     fn track_retained_late(&mut self, late: &[DecodedLog], provider: &ProviderName) {
         let retained: Vec<Release> = late
             .iter()
@@ -3970,6 +3972,14 @@ where
                 {
                     log.delayed = true;
                 }
+            }
+        }
+        for release in &released {
+            // The ledger undoes a removed log, so a late copy of it is new to it again: once the
+            // late floor passes its block, a sweep finds it canonical as a late log, not through
+            // the sequencer.
+            if let Release::Removed(log) = release {
+                self.late_handed.remove(&log.log.key);
             }
         }
         self.pending.track(&released);
