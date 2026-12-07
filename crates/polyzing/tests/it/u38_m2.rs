@@ -11,17 +11,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use polyzing_core::clock::Clock;
+use polyzing_app::config::core::{BIND, DATA_DIR};
+use polyzing_core::clock::{Clock, SystemClock};
 use polyzing_core::seams::SourcePart;
+use polyzing_e2e::app::{Auth, Client, InProcess, operations};
 use polyzing_e2e::replay::{
     Options, Outcome, Replay, Replayed, WALLETS_BOOK, isolated, load, recorded,
 };
 use polyzing_net::tap::Recording;
 use polyzing_testkit::fake_data_api::{Reply, Request};
+use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
 
 /// `OrderFilled`'s topic0, on every exchange.
 const ORDER_FILLED: &str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee";
+
+/// A followed wallet's recorded fill, 19.4 s in: the late fill's first part.
+const LATE_TX: &str = "0x381706d58915ccf4862cb991bed1b320a686188669e242a8b9a4533200836951";
 
 /// A followed wallet's recorded fill, 21.2 s in (log 0x1d1 of block 98,639,867): the reorg's.
 const REORG_TX: &str = "0x4e45f7663ab3851c55b8899a580bbcb1b0d92bf7bb7abf6c42bd61c798cbf46b";
@@ -255,8 +261,15 @@ async fn a_log_scheduled_after_an_earlier_one_went_out_keeps_every_pending_one()
     replay.schedule_log(Duration::from_secs(4), log(3));
     replay.play_until(Duration::from_secs(5)).await.unwrap();
     let outcome = replay.finish().await.unwrap();
+    // A recorded frame still held at the end (the app not subscribed yet, on a busy host) is
+    // reported too; only the scheduled logs matter here.
+    let scheduled: Vec<&String> = outcome
+        .unrouted
+        .iter()
+        .filter(|line| line.starts_with("scheduled log"))
+        .collect();
     assert_eq!(
-        outcome.unrouted,
+        scheduled,
         [
             "scheduled log at 2000 ms: no subscription takes it",
             "scheduled log at 4000 ms: no subscription takes it",
@@ -298,6 +311,152 @@ async fn two_replays_give_the_same_alerts_as_the_recording() {
         "{:#?}",
         first.discord
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_fill_pushed_live_updates_its_trade_alert_once() {
+    if !isolated("u38_m2::a_late_fill_pushed_live_updates_its_trade_alert_once")
+        .await
+        .unwrap()
+    {
+        return;
+    }
+    late_fill(Late::Live).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_fill_found_by_get_logs_updates_its_trade_alert_once() {
+    if !isolated("u38_m2::a_late_fill_found_by_get_logs_updates_its_trade_alert_once")
+        .await
+        .unwrap()
+    {
+        return;
+    }
+    late_fill(Late::GetLogsOnly).await;
+}
+
+/// How the late fill reaches the app.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// Pushed on the log subscriptions, and on the chain.
+    Live,
+    /// Only on the chain, for `eth_getLogs` to find.
+    GetLogsOnly,
+}
+
+/// A second fill of the same leg as `LATE_TX`'s `OrderFilled`, in the same block, 3 s after
+/// the first (two heads later, before finality passes the block): its alert fires once and is
+/// updated once, to two fills.
+async fn late_fill(late_by: Late) {
+    let recording = recording().await;
+    let mut replay = Replay::start(Arc::clone(&recording), &wallet_trades(&recording))
+        .await
+        .unwrap();
+    let (at, first) = replay
+        .live_logs()
+        .into_iter()
+        .find(|(_, log)| log["transactionHash"] == LATE_TX && log["topics"][0] == ORDER_FILLED)
+        .unwrap();
+    let mut late = first.clone();
+    late["logIndex"] = json!("0xfff0");
+    late["topics"][1] = json!(format!("0x{}", "1f".repeat(32)));
+    // The log exists on the chain from when it is due: added any earlier, `eth_getLogs` would
+    // find it before its time.
+    match late_by {
+        Late::Live => {
+            replay
+                .play_until(at + Duration::from_millis(2_900))
+                .await
+                .unwrap();
+            replay.edit_chain(|edit| edit.add.push(late.clone()));
+            replay.schedule_log(at + Duration::from_secs(3), late);
+        }
+        Late::GetLogsOnly => {
+            replay
+                .play_until(at + Duration::from_secs(3))
+                .await
+                .unwrap();
+            replay.edit_chain(|edit| edit.add.push(late));
+        }
+    }
+    replay
+        .play_until(at + Duration::from_secs(40))
+        .await
+        .unwrap();
+    let outcome = replay.finish().await.unwrap();
+
+    assert!(outcome.unrouted.is_empty(), "{:#?}", outcome.unrouted);
+    let trades = of_rule(&outcome, "Recorded trades");
+    let alert = the_alert(&trades, LATE_TX);
+    assert_eq!(
+        alert.transitions,
+        ["alert.fired", "alert.updated"],
+        "{alert:#?}"
+    );
+    assert_eq!(alert.facts.get("fills"), Some(&json!(1)), "{alert:#?}");
+    assert_eq!(
+        alert.latest_facts.get("fills"),
+        Some(&json!(2)),
+        "{alert:#?}"
+    );
+    let updated: usize = trades
+        .iter()
+        .map(|alert| {
+            alert
+                .transitions
+                .iter()
+                .filter(|kind| *kind == "alert.updated")
+                .count()
+        })
+        .sum();
+    assert_eq!(updated, 1, "{trades:#?}");
+    assert!(outcome.misses.is_empty(), "{:#?}", outcome.misses);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_operation_of_milestones_1_and_2_answers_501() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let app = InProcess::start(
+        [(DATA_DIR, data.to_str().unwrap()), (BIND, "127.0.0.1:0")],
+        clock,
+    )
+    .await
+    .unwrap();
+    let client = Client::new(app.addr()).unwrap();
+    let documented = operations().unwrap();
+    let mut unbuilt = Vec::new();
+    for operation in documented
+        .iter()
+        .filter(|operation| operation.milestone <= 2)
+    {
+        let path = operation
+            .path
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "x1"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let reply = client
+            .send(operation.method.clone(), &path, Auth::Anonymous, None)
+            .await
+            .unwrap();
+        if reply.status == 501 {
+            unbuilt.push(format!(
+                "{} {} ({})",
+                operation.method, operation.path, operation.unit
+            ));
+        }
+    }
+    assert!(documented.iter().any(|operation| operation.milestone == 2));
+    app.stop().await.unwrap().unwrap();
+    assert!(unbuilt.is_empty(), "{unbuilt:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1200,6 +1200,8 @@ pub struct Replayed {
     pub finality: String,
     /// The firing transition's facts.
     pub facts: Map<String, Value>,
+    /// The latest transition's facts, such as an update's.
+    pub latest_facts: Map<String, Value>,
 }
 
 /// What a replay produced.
@@ -2218,6 +2220,10 @@ async fn read_alerts(store: &SqliteStore, tenant: TenantId) -> Result<Vec<Replay
             finality,
             facts: rows
                 .first()
+                .map(|row| row.transition.facts.clone())
+                .unwrap_or_default(),
+            latest_facts: rows
+                .last()
                 .map(|row| row.transition.facts.clone())
                 .unwrap_or_default(),
         });
