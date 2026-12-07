@@ -204,13 +204,15 @@ impl MarketState {
         let holder = (rule_id, rule_version);
         self.forget(holder, token);
         let shard = match self.subscriptions.release(token, &holder) {
+            Released::Unsubscribed { shard, empty: true } => {
+                // Dropping the handle stops the shard and closes its socket.
+                self.shards.remove(&shard);
+                return;
+            }
             Released::Kept(shard) | Released::Unsubscribed { shard, .. } => shard,
             Released::NotHeld => return,
         };
-        if self.subscriptions.tokens_of(shard).is_empty() {
-            // Dropping the handle stops the shard and closes its socket.
-            self.shards.remove(&shard);
-        } else if let Some(handle) = self.shards.get(&shard) {
+        if let Some(handle) = self.shards.get(&shard) {
             let command = Command::UnregisterToken {
                 rule_id,
                 rule_version,
