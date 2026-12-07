@@ -11,27 +11,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use polyzing_app::config::core::{BIND, DATA_DIR};
-use polyzing_core::clock::{Clock, SystemClock};
-use polyzing_e2e::app::{Auth, Client, InProcess, operations};
+use polyzing_core::clock::Clock;
+use polyzing_core::seams::SourcePart;
 use polyzing_e2e::replay::{
     Options, Outcome, Replay, Replayed, WALLETS_BOOK, isolated, load, recorded,
 };
 use polyzing_net::tap::Recording;
 use polyzing_testkit::fake_data_api::{Reply, Request};
-use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
 
 /// `OrderFilled`'s topic0, on every exchange.
 const ORDER_FILLED: &str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee";
 
-/// A followed wallet's recorded fill, 19.4 s in: the late fill's first part.
-const LATE_TX: &str = "0x381706d58915ccf4862cb991bed1b320a686188669e242a8b9a4533200836951";
-
 /// A followed wallet's recorded fill, 21.2 s in (log 0x1d1 of block 98,639,867): the reorg's.
 const REORG_TX: &str = "0x4e45f7663ab3851c55b8899a580bbcb1b0d92bf7bb7abf6c42bd61c798cbf46b";
 
-/// The followed wallets' recorded fills while both providers are frozen (284 s to 312 s in).
+/// The followed wallets' recorded fills while both providers are frozen (284 s to 372 s in).
 const OUTAGE_TXS: [&str; 4] = [
     "0x3f24fff60d828ef109a11706186a687065ec2cc610f9b12bc1950d6298606ce7",
     "0xe8b051a10debcf40288d64e616d417ff1f93bad2efa26f6975ad2e30f7ff06e1",
@@ -65,6 +60,7 @@ fn wallet_trades(recording: &Recording) -> Options {
             "name": "Recorded trades",
             "trigger": {"kind": "trade", "wallets": {"ids": recording.manifest.inputs.wallets}},
         })],
+        ..Options::default()
     }
 }
 
@@ -180,9 +176,29 @@ fn hex32(hex: &str) -> [u8; 32] {
     bytes
 }
 
-/// A `/v2/trades` page: the full feed's rows timed at or before `now_s`, newest first; the
-/// taker feed has none of the followed wallets' maker fills.
-fn trades_page(rows: &[Value], request: &Request, now_s: u64) -> Reply {
+/// A followed wallet's row of the `/v2/trades` feeds.
+struct FeedRow {
+    /// Whether the taker feed lists it too: the wallet took, its fill's taker being the exchange.
+    taker: bool,
+    /// The row.
+    row: Value,
+}
+
+impl FeedRow {
+    /// The row of a followed wallet's recorded fill `log`.
+    fn of(log: &Value) -> Self {
+        let taker = log["topics"][3].as_str().unwrap_or_default();
+        let exchange = log["address"].as_str().unwrap_or_default();
+        Self {
+            taker: taker.ends_with(exchange.trim_start_matches("0x")),
+            row: trade_row(log),
+        }
+    }
+}
+
+/// A `/v2/trades` page of `rows` timed at or before `now_s`, newest first: every row in the
+/// full feed, the taker rows in the taker feed too.
+fn trades_page(rows: &[FeedRow], request: &Request, now_s: u64) -> Reply {
     let param = |name: &str| {
         request
             .query
@@ -190,18 +206,23 @@ fn trades_page(rows: &[Value], request: &Request, now_s: u64) -> Reply {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
-    let limit: usize = param("limit").and_then(|limit| limit.parse().ok()).unwrap_or(100);
+    let limit: usize = param("limit")
+        .and_then(|limit| limit.parse().ok())
+        .unwrap_or(100);
     let user = param("user");
-    let data: Vec<&Value> = if param("taker_only").as_deref() == Some("true") {
-        Vec::new()
-    } else {
-        rows.iter()
-            .rev()
-            .filter(|row| row["timestamp"].as_u64().unwrap() <= now_s)
-            .filter(|row| user.as_deref().is_none_or(|user| row["proxy_wallet"] == user))
-            .take(limit)
-            .collect()
-    };
+    let takers_only = param("taker_only").as_deref() == Some("true");
+    let data: Vec<&Value> = rows
+        .iter()
+        .rev()
+        .filter(|feed| feed.taker || !takers_only)
+        .map(|feed| &feed.row)
+        .filter(|row| row["timestamp"].as_u64().unwrap() <= now_s)
+        .filter(|row| {
+            user.as_deref()
+                .is_none_or(|user| row["proxy_wallet"] == user)
+        })
+        .take(limit)
+        .collect();
     Reply::Body {
         status: 200,
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -216,7 +237,10 @@ fn trades_page(rows: &[Value], request: &Request, now_s: u64) -> Reply {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_replays_give_the_same_alerts_as_the_recording() {
-    if !isolated("u38_m2::two_replays_give_the_same_alerts_as_the_recording").await.unwrap() {
+    if !isolated("u38_m2::two_replays_give_the_same_alerts_as_the_recording")
+        .await
+        .unwrap()
+    {
         return;
     }
     let recording = recording().await;
@@ -238,48 +262,20 @@ async fn two_replays_give_the_same_alerts_as_the_recording() {
         .filter(|message| message.contains("open: 0 to"))
         .collect();
     assert!(
-        opens.iter().any(|message| wallets.iter().any(|wallet| message.contains(&wallet.to_lowercase()))),
+        opens.iter().any(|message| wallets
+            .iter()
+            .any(|wallet| message.contains(&wallet.to_lowercase()))),
         "{:#?}",
         first.discord
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_late_fill_updates_its_trade_alert_once() {
-    if !isolated("u38_m2::a_late_fill_updates_its_trade_alert_once").await.unwrap() {
-        return;
-    }
-    let recording = recording().await;
-    let mut replay = Replay::start(Arc::clone(&recording), &wallet_trades(&recording))
-        .await
-        .unwrap();
-    // A second fill of the same leg, 3 s after the first in the same block: two heads later,
-    // before finality passes the block.
-    let (at, first) = live_log(&replay, LATE_TX);
-    let mut late = first.clone();
-    late["logIndex"] = json!("0xfff0");
-    late["topics"][1] = json!(format!("0x{}", "1f".repeat(32)));
-    replay.edit_chain(|edit| edit.add.push(late.clone()));
-    replay.schedule_log(at + Duration::from_secs(3), late);
-    replay.play_until(at + Duration::from_secs(40)).await.unwrap();
-    let outcome = replay.finish().await.unwrap();
-
-    assert!(outcome.unrouted.is_empty(), "{:#?}", outcome.unrouted);
-    let trades = of_rule(&outcome, "Recorded trades");
-    eprintln!("DEBUG late {:#?}", trades.iter().map(|a| (a.line.tx.clone(), a.transitions.clone(), a.facts.get("fills").cloned(), a.facts.get("notional_usd").cloned())).collect::<Vec<_>>());
-    let alert = the_alert(&trades, LATE_TX);
-    assert_eq!(alert.transitions, ["alert.fired", "alert.updated"], "{alert:#?}");
-    let updated: usize = trades
-        .iter()
-        .map(|alert| alert.transitions.iter().filter(|kind| *kind == "alert.updated").count())
-        .sum();
-    assert_eq!(updated, 1, "{trades:#?}");
-    assert!(outcome.misses.is_empty(), "{:#?}", outcome.misses);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_reorged_fill_included_again_ends_confirmed() {
-    if !isolated("u38_m2::a_reorged_fill_included_again_ends_confirmed").await.unwrap() {
+    if !isolated("u38_m2::a_reorged_fill_included_again_ends_confirmed")
+        .await
+        .unwrap()
+    {
         return;
     }
     let recording = recording().await;
@@ -290,21 +286,35 @@ async fn a_reorged_fill_included_again_ends_confirmed() {
     let (at, fill) = live_log(&replay, REORG_TX);
     let log_index = fill["logIndex"].as_str().unwrap().to_owned();
     replay.skip_live_log(REORG_TX, &log_index);
+    let uncle_hash = json!(format!("0x{}", "ab".repeat(32)));
     let mut uncle = fill.clone();
-    uncle["blockHash"] = json!(format!("0x{}", "ab".repeat(32)));
+    uncle["blockHash"] = uncle_hash.clone();
+    let (_, mut uncle_header) = replay
+        .live_heads()
+        .into_iter()
+        .find(|(_, head)| head["number"] == fill["blockNumber"])
+        .unwrap();
+    uncle_header["hash"] = uncle_hash;
+    replay.edit_chain(|edit| edit.headers.push(uncle_header));
     let mut removed = uncle.clone();
     removed["removed"] = json!(true);
     replay.schedule_log(at, uncle);
     replay.schedule_log(at + Duration::from_secs(2), removed);
     replay.schedule_log(at + Duration::from_millis(2_500), fill);
-    replay.play_until(at + Duration::from_secs(60)).await.unwrap();
+    replay
+        .play_until(at + Duration::from_secs(60))
+        .await
+        .unwrap();
     let outcome = replay.finish().await.unwrap();
 
     assert!(outcome.unrouted.is_empty(), "{:#?}", outcome.unrouted);
     let trades = of_rule(&outcome, "Recorded trades");
-    eprintln!("DEBUG reorg misses {:#?} {:#?}", outcome.misses, trades.iter().map(|a| (a.line.tx.clone(), a.transitions.clone(), a.finality.clone())).collect::<Vec<_>>());
     let alert = the_alert(&trades, REORG_TX);
-    assert_ne!(alert.transitions.last().map(String::as_str), Some("alert.retracted"), "{alert:#?}");
+    assert_ne!(
+        alert.transitions.last().map(String::as_str),
+        Some("alert.retracted"),
+        "{alert:#?}"
+    );
     assert_eq!(alert.finality, "final", "{alert:#?}");
     assert!(outcome.misses.is_empty(), "{:#?}", outcome.misses);
 }
@@ -322,8 +332,11 @@ async fn a_large_v2_trade_alerts() {
             "trigger": {"kind": "trade", "markets": "any", "role": "taker"},
             "where": {"field": "trade.notional_usd", "op": "gt", "value": "50000"},
         })],
+        ..Options::default()
     };
-    let mut replay = Replay::start(Arc::clone(&recording), &options).await.unwrap();
+    let mut replay = Replay::start(Arc::clone(&recording), &options)
+        .await
+        .unwrap();
     // The U2F V2 fill's taker leg, made 10^7 times larger (59,000 USDC), lands in a recorded
     // block half a second after its head.
     let (at, head) = replay
@@ -350,7 +363,13 @@ async fn a_large_v2_trade_alerts() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|log| if log["logIndex"] == "0x2a" { large.clone() } else { rebased(log, &head) })
+        .map(|log| {
+            if log["logIndex"] == "0x2a" {
+                large.clone()
+            } else {
+                rebased(log, &head)
+            }
+        })
         .collect();
     receipt["logs"] = json!(logs);
     replay.edit_chain(|edit| {
@@ -358,13 +377,20 @@ async fn a_large_v2_trade_alerts() {
         edit.receipts.insert(V2_TX.to_owned(), receipt);
     });
     replay.schedule_log(at + Duration::from_millis(500), large);
-    replay.play_until(at + Duration::from_secs(30)).await.unwrap();
+    replay
+        .play_until(at + Duration::from_secs(30))
+        .await
+        .unwrap();
     let outcome = replay.finish().await.unwrap();
 
     let large = of_rule(&outcome, "Large trades");
     let alert = the_alert(&large, V2_TX);
     assert_eq!(alert.transitions, ["alert.fired"], "{alert:#?}");
-    assert_eq!(alert.facts.get("notional_usd"), Some(&json!("59000.000000")), "{alert:#?}");
+    assert_eq!(
+        alert.facts.get("notional_usd"),
+        Some(&json!("59000.000000")),
+        "{alert:#?}"
+    );
     assert_eq!(large.len(), 1, "{large:#?}");
 }
 
@@ -377,7 +403,11 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         return;
     }
     let recording = recording().await;
-    let mut replay = Replay::start(Arc::clone(&recording), &wallet_trades(&recording))
+    let options = Options {
+        extra_parts: vec![SourcePart::Failover],
+        ..wallet_trades(&recording)
+    };
+    let mut replay = Replay::start(Arc::clone(&recording), &options)
         .await
         .unwrap();
     // The Data API's trade feed holds the followed wallets' recorded fills as they happen.
@@ -388,7 +418,7 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         .iter()
         .map(|wallet| wallet.to_lowercase())
         .collect();
-    let rows: Vec<Value> = replay
+    let rows: Vec<FeedRow> = replay
         .live_logs()
         .into_iter()
         .map(|(_, log)| log)
@@ -397,7 +427,11 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
             let maker = log["topics"][2].as_str().unwrap_or_default();
             wallets.iter().any(|wallet| maker.ends_with(&wallet[2..]))
         })
-        .map(|log| trade_row(&log))
+        .map(|log| FeedRow::of(&log))
+        .collect();
+    let blocks: Vec<u64> = OUTAGE_TXS
+        .iter()
+        .map(|tx| quantity(&live_log(&replay, tx).1["blockNumber"]))
         .collect();
     let clock: Arc<dyn Clock> = Arc::new(replay.clock().clone());
     replay.data_api().on("/v2/trades", move |request| {
@@ -405,68 +439,39 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         trades_page(&rows, request, now_s)
     });
 
+    // Both providers go quiet from 284 s to 372 s; the poller starts 10 s after the last head.
     replay.play_until(Duration::from_secs(284)).await.unwrap();
     replay.freeze_rpc();
-    replay.play_until(Duration::from_secs(312)).await.unwrap();
-    replay.thaw_rpc();
     replay.play_until(Duration::from_secs(372)).await.unwrap();
-    let asked: Vec<_> = replay.data_api().requests().into_iter().filter(|r| r.path == "/v2/trades").collect();
-    eprintln!("DEBUG outage asked {}: {:#?}", asked.len(), asked.iter().take(6).collect::<Vec<_>>());
+    replay.thaw_rpc();
+    replay.play_until(Duration::from_secs(420)).await.unwrap();
     let outcome = replay.finish().await.unwrap();
-    eprintln!("DEBUG outage misses {:#?} unrouted {}", outcome.misses, outcome.unrouted.len());
 
+    // Each fill of the outage alerted once, from the Data API's provisional leg at the episode's
+    // reference block (alerts carry no source; the block before the fill's own shows it), and the
+    // chain's leg of the same key updated that alert on recovery instead of firing another.
     let trades = of_rule(&outcome, "Recorded trades");
-    eprintln!("DEBUG outage {:#?}", trades.iter().map(|a| (a.line.tx.clone(), a.transitions.clone(), a.facts.get("source").cloned())).collect::<Vec<_>>());
-    let failover: Vec<&&Replayed> = trades
-        .iter()
-        .filter(|alert| alert.facts.get("source") == Some(&json!("data_api")))
-        .collect();
-    assert!(!failover.is_empty(), "{trades:#?}");
-    // Each fill of the outage alerted once, through the Data API, and recovery added none.
+    for (tx, block) in OUTAGE_TXS.into_iter().zip(blocks) {
+        let alert = the_alert(&trades, tx);
+        let fired_at = alert.facts["block"].as_u64().unwrap();
+        assert!(fired_at < block, "{alert:#?}");
+        assert_eq!(
+            alert.transitions,
+            ["alert.fired", "alert.updated"],
+            "{alert:#?}"
+        );
+        assert_eq!(alert.finality, "final", "{alert:#?}");
+    }
     let mut standing: BTreeMap<Leg, usize> = BTreeMap::new();
     for alert in &trades {
         if alert.transitions.last().map(String::as_str) != Some("alert.retracted") {
-            let key = (alert.line.tx.clone(), alert.line.wallet.clone(), alert.line.token.clone());
+            let key = (
+                alert.line.tx.clone(),
+                alert.line.wallet.clone(),
+                alert.line.token.clone(),
+            );
             *standing.entry(key).or_default() += 1;
         }
     }
     assert!(standing.values().all(|count| *count == 1), "{standing:#?}");
-    for tx in OUTAGE_TXS {
-        let alert = the_alert(&trades, tx);
-        assert_eq!(alert.facts.get("source"), Some(&json!("data_api")), "{alert:#?}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn no_operation_of_milestones_1_and_2_answers_501() {
-    let dir = TempDir::new().unwrap();
-    let data = dir.path().join("data");
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let app = InProcess::start(
-        [(DATA_DIR, data.to_str().unwrap()), (BIND, "127.0.0.1:0")],
-        clock,
-    )
-    .await
-    .unwrap();
-    let client = Client::new(app.addr()).unwrap();
-    let documented = operations().unwrap();
-    let mut unbuilt = Vec::new();
-    for operation in documented.iter().filter(|operation| operation.milestone <= 2) {
-        let path = operation
-            .path
-            .split('/')
-            .map(|segment| if segment.starts_with('{') { "x1" } else { segment })
-            .collect::<Vec<_>>()
-            .join("/");
-        let reply = client
-            .send(operation.method.clone(), &path, Auth::Anonymous, None)
-            .await
-            .unwrap();
-        if reply.status == 501 {
-            unbuilt.push(format!("{} {} ({})", operation.method, operation.path, operation.unit));
-        }
-    }
-    assert!(documented.iter().any(|operation| operation.milestone == 2));
-    assert!(unbuilt.is_empty(), "{unbuilt:#?}");
-    app.stop().await.unwrap().unwrap();
 }

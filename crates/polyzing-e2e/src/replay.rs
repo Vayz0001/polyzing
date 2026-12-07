@@ -54,6 +54,7 @@ use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{AlertId, Seq, TenantId};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
+use polyzing_core::seams::SourcePart;
 use polyzing_net::tap::{
     self, AlertLine, HttpEntry, HttpOutcome, HttpSource, Recording, Tap, TapGuard, TappedFrame,
     TappedHttp, TappedPayload, TappedRequest, WsKind, WsSource,
@@ -242,7 +243,9 @@ pub fn filter_takes(filter: &Value, log: &Value) -> bool {
             };
             match wanted {
                 Value::Null => true,
-                Value::Array(words) => words.is_empty() || words.iter().any(|word| same(word, topic)),
+                Value::Array(words) => {
+                    words.is_empty() || words.iter().any(|word| same(word, topic))
+                }
                 one @ Value::String(_) => same(one, topic),
                 _ => false,
             }
@@ -274,6 +277,8 @@ pub struct ChainEdit {
     pub add: Vec<Value>,
     /// Receipts answered for transactions the recording has none of, by lowercase hash.
     pub receipts: BTreeMap<String, Value>,
+    /// Block headers answered by hash besides the recorded ones, such as a reorged-out block's.
+    pub headers: Vec<Value>,
 }
 
 /// An ERC-1155 balance's holder and id: the account's 40 hex digits and the id's 64, lowercase.
@@ -327,19 +332,29 @@ impl Chain {
             let (Some(call), Some(result)) = (entry.rpc.first(), rpc_result(entry)) else {
                 continue;
             };
-            let (Some(data), Some(answer)) = (call.params[0]["data"].as_str(), result.as_str()) else {
+            let (Some(data), Some(answer)) = (call.params[0]["data"].as_str(), result.as_str())
+            else {
                 continue;
             };
-            let (Some(pairs), Some(block)) = (batch_pairs(data), chain.block_of(&call.params[1])) else {
+            let (Some(pairs), Some(block)) = (batch_pairs(data), chain.block_of(&call.params[1]))
+            else {
                 continue;
             };
             for (pair, balance) in pairs.into_iter().zip(answer_words(answer)) {
-                chain.anchors.entry(pair).or_default().push((block, balance));
+                chain
+                    .anchors
+                    .entry(pair)
+                    .or_default()
+                    .push((block, balance));
             }
         }
         for log in chain.logs.values() {
             for (holding, block, delta) in transfers_of(log) {
-                chain.transfers.entry(holding).or_default().push((block, delta));
+                chain
+                    .transfers
+                    .entry(holding)
+                    .or_default()
+                    .push((block, delta));
             }
         }
         chain
@@ -348,7 +363,9 @@ impl Chain {
     /// Takes a log or a header into the chain.
     fn learn(&mut self, value: &Value) {
         if value.get("topics").is_some() {
-            self.logs.entry(log_key(value)).or_insert_with(|| value.clone());
+            self.logs
+                .entry(log_key(value))
+                .or_insert_with(|| value.clone());
         } else if let Some(number) = quantity(&value["number"]) {
             self.headers.entry(number).or_insert_with(|| value.clone());
         }
@@ -357,7 +374,10 @@ impl Chain {
     /// `log` as the scenario has it: itself, its replacements, or nothing.
     fn edited(&self, log: &Value) -> Vec<Value> {
         let key = (
-            log["transactionHash"].as_str().unwrap_or_default().to_lowercase(),
+            log["transactionHash"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase(),
             log["logIndex"].as_str().unwrap_or_default().to_lowercase(),
         );
         self.edit
@@ -387,12 +407,7 @@ impl Chain {
                 .filter(|log| in_range(filter, log) && filter_takes(filter, log))
                 .cloned(),
         );
-        found.sort_by_key(|log| {
-            (
-                quantity(&log["blockNumber"]),
-                quantity(&log["logIndex"]),
-            )
-        });
+        found.sort_by_key(|log| (quantity(&log["blockNumber"]), quantity(&log["logIndex"])));
         Value::Array(found)
     }
 
@@ -402,12 +417,17 @@ impl Chain {
             Some(receipt) if !receipt.is_null() => {
                 let mut receipt = receipt.clone();
                 if let Some(logs) = receipt["logs"].as_array() {
-                    let mut edited: Vec<Value> = logs.iter().flat_map(|log| self.edited(log)).collect();
+                    let mut edited: Vec<Value> =
+                        logs.iter().flat_map(|log| self.edited(log)).collect();
                     edited.extend(
                         self.edit
                             .add
                             .iter()
-                            .filter(|log| log["transactionHash"].as_str().is_some_and(|ours| ours.eq_ignore_ascii_case(tx)))
+                            .filter(|log| {
+                                log["transactionHash"]
+                                    .as_str()
+                                    .is_some_and(|ours| ours.eq_ignore_ascii_case(tx))
+                            })
                             .cloned(),
                     );
                     receipt["logs"] = Value::Array(edited);
@@ -422,7 +442,11 @@ impl Chain {
     /// the logs the chain holds.
     fn block_of(&self, at: &Value) -> Option<u64> {
         if let Some(hash) = at.get("blockHash").and_then(Value::as_str) {
-            let same = |value: &Value| value.as_str().is_some_and(|ours| ours.eq_ignore_ascii_case(hash));
+            let same = |value: &Value| {
+                value
+                    .as_str()
+                    .is_some_and(|ours| ours.eq_ignore_ascii_case(hash))
+            };
             return self
                 .headers
                 .values()
@@ -449,7 +473,11 @@ impl Chain {
                 .copied()
                 .unwrap_or((0, 0));
             let mut balance = i128::try_from(base).ok()?;
-            for (at, delta) in self.transfers.get(&(account, id)).map_or(&[][..], Vec::as_slice) {
+            for (at, delta) in self
+                .transfers
+                .get(&(account, id))
+                .map_or(&[][..], Vec::as_slice)
+            {
                 if from < *at && *at <= block {
                     balance = balance.checked_add(*delta)?;
                 } else if block < *at && *at <= from {
@@ -468,7 +496,12 @@ impl Chain {
             return self
                 .headers
                 .values()
-                .find(|header| header["hash"].as_str().is_some_and(|ours| ours.eq_ignore_ascii_case(hash)))
+                .chain(&self.edit.headers)
+                .find(|header| {
+                    header["hash"]
+                        .as_str()
+                        .is_some_and(|ours| ours.eq_ignore_ascii_case(hash))
+                })
                 .cloned();
         }
         self.headers.get(&quantity(at)?).cloned()
@@ -537,7 +570,12 @@ fn batch_pairs(data: &str) -> Option<Vec<Holding>> {
 fn answer_words(answer: &str) -> Vec<u128> {
     let args = words(answer.trim_start_matches("0x"));
     array(&args, 0)
-        .map(|values| values.iter().map(|word| amount(word).unwrap_or(0)).collect())
+        .map(|values| {
+            values
+                .iter()
+                .map(|word| amount(word).unwrap_or(0))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -547,10 +585,16 @@ fn transfers_of(log: &Value) -> Vec<(Holding, u64, i128)> {
         .as_array()
         .map(|topics| topics.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let (Some(block), [topic0, _, from, to]) = (quantity(&log["blockNumber"]), topics.as_slice()) else {
+    let (Some(block), [topic0, _, from, to]) = (quantity(&log["blockNumber"]), topics.as_slice())
+    else {
         return Vec::new();
     };
-    let data = words(log["data"].as_str().unwrap_or_default().trim_start_matches("0x"));
+    let data = words(
+        log["data"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_start_matches("0x"),
+    );
     let moved: Vec<(String, u128)> = if topic0.eq_ignore_ascii_case(TRANSFER_SINGLE) {
         match (data.first(), data.get(1).and_then(|word| amount(word))) {
             (Some(id), Some(value)) => vec![(id.clone(), value)],
@@ -568,7 +612,13 @@ fn transfers_of(log: &Value) -> Vec<(Holding, u64, i128)> {
     } else {
         Vec::new()
     };
-    let holder = |topic: &str| topic.trim_start_matches("0x").get(24..).unwrap_or_default().to_lowercase();
+    let holder = |topic: &str| {
+        topic
+            .trim_start_matches("0x")
+            .get(24..)
+            .unwrap_or_default()
+            .to_lowercase()
+    };
     let mut changes = Vec::new();
     for (id, value) in moved {
         let Ok(value) = i128::try_from(value) else {
@@ -596,14 +646,22 @@ fn rpc_reply(entry: &HttpEntry) -> RpcReply {
                 .flatten()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
             match body {
-                Some(body) if body.get("result").is_some() => RpcReply::Result(body["result"].clone()),
+                Some(body) if body.get("result").is_some() => {
+                    RpcReply::Result(body["result"].clone())
+                }
                 Some(body) if body.get("error").is_some() => RpcReply::Error {
                     code: body["error"]["code"].as_i64().unwrap_or(NOT_RECORDED),
-                    message: body["error"]["message"].as_str().unwrap_or("recorded error").to_owned(),
+                    message: body["error"]["message"]
+                        .as_str()
+                        .unwrap_or("recorded error")
+                        .to_owned(),
                 },
                 _ => RpcReply::Status {
                     status: entry.status.unwrap_or(502),
-                    retry_after: entry.retry_after.as_deref().and_then(|text| text.parse().ok()),
+                    retry_after: entry
+                        .retry_after
+                        .as_deref()
+                        .and_then(|text| text.parse().ok()),
                 },
             }
         }
@@ -618,10 +676,15 @@ fn rpc_reply(entry: &HttpEntry) -> RpcReply {
 fn http_reply(entry: &HttpEntry) -> Reply {
     match entry.outcome {
         HttpOutcome::Response => {
-            let headers = [("retry-after", &entry.retry_after), ("content-type", &entry.content_type)]
-                .into_iter()
-                .filter_map(|(name, value)| value.as_ref().map(|value| (name.to_owned(), value.clone())))
-                .collect();
+            let headers = [
+                ("retry-after", &entry.retry_after),
+                ("content-type", &entry.content_type),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| {
+                value.as_ref().map(|value| (name.to_owned(), value.clone()))
+            })
+            .collect();
             Reply::Body {
                 status: entry.status.unwrap_or(200),
                 headers,
@@ -718,7 +781,10 @@ struct RpcAnswers {
 }
 
 /// Every recorded RPC answer of the providers `take` accepts, by method and params.
-fn recorded_calls(recording: &Recording, take: impl Fn(&str) -> bool) -> BTreeMap<String, RecordedCalls> {
+fn recorded_calls(
+    recording: &Recording,
+    take: impl Fn(&str) -> bool,
+) -> BTreeMap<String, RecordedCalls> {
     let mut calls: BTreeMap<String, RecordedCalls> = BTreeMap::new();
     for entry in &recording.http {
         let HttpSource::Rpc(label) = &entry.source else {
@@ -757,12 +823,7 @@ impl RpcAnswers {
         let at = shared.offset();
         let recorded = [&self.calls, &self.others]
             .into_iter()
-            .find_map(|calls| {
-                calls
-                    .get(method)?
-                    .iter()
-                    .find(|(asked, _)| asked == params)
-            })
+            .find_map(|calls| calls.get(method)?.iter().find(|(asked, _)| asked == params))
             .and_then(|(_, answers)| answer_at(answers, at))
             .map(|(t, reply)| (t, reply.clone()));
         let arrived = recorded.as_ref().map(|(t, _)| *t);
@@ -958,7 +1019,8 @@ async fn serve_connection(stream: TcpStream, answers: &RpcAnswers) -> std::io::R
         let mut body = vec![0; length];
         reader.read_exact(&mut body).await?;
         let (status, retry_after, text) = answers.answer(&body).await;
-        let retry = retry_after.map_or_else(String::new, |seconds| format!("retry-after: {seconds}\r\n"));
+        let retry =
+            retry_after.map_or_else(String::new, |seconds| format!("retry-after: {seconds}\r\n"));
         let head = format!(
             "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n{retry}content-length: {}\r\n\r\n",
             if status == 200 { "OK" } else { "Error" },
@@ -981,7 +1043,11 @@ fn serve_http(
     on: &dyn Fn(&str, PathHandler),
 ) {
     let mut by_path: BTreeMap<String, BTreeMap<String, Vec<(u64, Reply)>>> = BTreeMap::new();
-    for entry in recording.http.iter().filter(|entry| entry.source == *source) {
+    for entry in recording
+        .http
+        .iter()
+        .filter(|entry| entry.source == *source)
+    {
         let Some(path) = &entry.path else {
             continue;
         };
@@ -1003,7 +1069,10 @@ fn serve_http(
                 if let Some(added) = lock(&shared.added).get(&key) {
                     return added.clone();
                 }
-                match requests.get(&key).and_then(|answers| answer_at(answers, shared.offset())) {
+                match requests
+                    .get(&key)
+                    .and_then(|answers| answer_at(answers, shared.offset()))
+                {
                     Some((_, reply)) => reply.clone(),
                     None if !rows.is_empty() && request.path == "/v2/tokens" => {
                         shared.modelled(format!("{source} {key}"));
@@ -1105,12 +1174,15 @@ impl Tap for Pushed {
 
 // ---- the replay ----
 
-/// What a replay adds to the recording's rules: more rules, saved the same way and routed to the
-/// fake Discord too.
+/// What a replay adds to the recording's setup: more rules, saved the same way and routed to the
+/// fake Discord too, and more source parts.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Rule bodies (`polyzing.rule/v1`) besides the recording's; their `routes` are replaced.
     pub extra_rules: Vec<Value>,
+    /// Source parts besides [`RECORDED_PARTS`], such as the failover poller, which the recording
+    /// ran without.
+    pub extra_parts: Vec<SourcePart>,
 }
 
 /// One alert of the replay's rules, read back after it ran.
@@ -1145,7 +1217,8 @@ impl Outcome {
     /// The alert lines, sorted, as `alerts.jsonl` holds them.
     #[must_use]
     pub fn lines(&self) -> Vec<AlertLine> {
-        let mut lines: Vec<AlertLine> = self.alerts.iter().map(|alert| alert.line.clone()).collect();
+        let mut lines: Vec<AlertLine> =
+            self.alerts.iter().map(|alert| alert.line.clone()).collect();
         lines.sort();
         lines
     }
@@ -1235,7 +1308,7 @@ impl Replay {
         });
         let fakes = spawn_fakes(&recording, &clock, &shared).await?;
         let dir = TempDir::new()?;
-        let pairs = env_pairs(&fakes, &dir.path().join("data"));
+        let pairs = env_pairs(&fakes, &dir.path().join("data"), &options.extra_parts);
         let chat = owner_setup(&pairs, &clock).await?;
         let tenant = save_rules(&recording, &pairs, &clock, &chat, options).await?;
         let tap = Arc::new(Pushed {
@@ -1420,15 +1493,18 @@ impl Replay {
     pub async fn finish(mut self) -> Result<Outcome, ReplayError> {
         self.settle().await?;
         let held = std::mem::take(&mut self.held);
-        self.unrouted
-            .extend(held.iter().map(|held| format!("ws {}: no subscription took it", held.seq)));
+        self.unrouted.extend(
+            held.iter()
+                .map(|held| format!("ws {}: no subscription took it", held.seq)),
+        );
         if let Some(app) = self.app.take() {
             app.stop()
                 .await?
                 .map_err(|error| ReplayError::App(error.to_string()))?;
         }
         drop(self.guard.take());
-        let cfg = Config::from_env(&Env::from_pairs(self.pairs.clone())).map_err(HarnessError::from)?;
+        let cfg =
+            Config::from_env(&Env::from_pairs(self.pairs.clone())).map_err(HarnessError::from)?;
         let store = SqliteStore::open(&cfg.core.database_path(), Arc::clone(&self.clock)).await?;
         let read = read_alerts(&store, self.tenant).await;
         let closed = store.close().await;
@@ -1488,19 +1564,29 @@ impl Replay {
     /// flight. A request whose future the app dropped never ends: past the limit it is written off.
     async fn answered(&mut self) -> bool {
         let asked = self.tap.asked.load(Ordering::Acquire);
-        let answered = self.tap.answered.load(Ordering::Acquire).saturating_add(self.written_off);
+        let answered = self
+            .tap
+            .answered
+            .load(Ordering::Acquire)
+            .saturating_add(self.written_off);
         if answered >= asked {
             return false;
         }
         let limit = SystemClock.now().saturating_add(ANSWER_LIMIT);
         loop {
             SystemClock.sleep(SETTLE_SAMPLE).await;
-            let answered = self.tap.answered.load(Ordering::Acquire).saturating_add(self.written_off);
+            let answered = self
+                .tap
+                .answered
+                .load(Ordering::Acquire)
+                .saturating_add(self.written_off);
             if answered >= asked {
                 return true;
             }
             if SystemClock.now() >= limit {
-                self.written_off = self.written_off.saturating_add(asked.saturating_sub(answered));
+                self.written_off = self
+                    .written_off
+                    .saturating_add(asked.saturating_sub(answered));
                 return true;
             }
         }
@@ -1578,8 +1664,14 @@ impl Replay {
                     return Ok(());
                 };
                 let key = (
-                    result["transactionHash"].as_str().unwrap_or_default().to_lowercase(),
-                    result["logIndex"].as_str().unwrap_or_default().to_lowercase(),
+                    result["transactionHash"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase(),
+                    result["logIndex"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase(),
                 );
                 if result.get("topics").is_some() && self.skipped.contains(&key) {
                     return Ok(());
@@ -1599,9 +1691,14 @@ impl Replay {
             .unwrap_or_default();
         let deadline = SystemClock.now().saturating_add(PATIENCE);
         loop {
-            let sent = self.fakes.clob.send(|messages| subscribes(messages, &token), data);
+            let sent = self
+                .fakes
+                .clob
+                .send(|messages| subscribes(messages, &token), data);
             if sent > 0 {
-                self.pushed = self.pushed.saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
+                self.pushed = self
+                    .pushed
+                    .saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
                 return Ok(());
             }
             if SystemClock.now() >= deadline {
@@ -1617,13 +1714,23 @@ impl Replay {
     /// Pushes a recorded notification of `subscription` to the fake subscription standing for it,
     /// or holds it back until one stands for it: the app may subscribe later on the replay's
     /// clock than it did live, since answers come at their recorded times.
-    async fn push_rpc(&mut self, subscription: &str, result: Value, seq: u64) -> Result<(), ReplayError> {
+    async fn push_rpc(
+        &mut self,
+        subscription: &str,
+        result: Value,
+        seq: u64,
+    ) -> Result<(), ReplayError> {
         if self.frozen() {
-            self.unrouted.push(format!("ws {seq}: every provider frozen"));
+            self.unrouted
+                .push(format!("ws {seq}: every provider frozen"));
             return Ok(());
         }
         self.before_chain_frame().await?;
-        if !self.held.iter().any(|held| held.subscription == subscription) {
+        if !self
+            .held
+            .iter()
+            .any(|held| held.subscription == subscription)
+        {
             if let Some(params) = self.stand_in(subscription, &result) {
                 self.notify(&params, result, seq);
                 return Ok(());
@@ -1668,9 +1775,12 @@ impl Replay {
             .map(|rpc| rpc.notify(|live| live == params, result.clone()))
             .sum();
         if sent == 0 {
-            self.unrouted.push(format!("ws {seq}: its subscription is gone"));
+            self.unrouted
+                .push(format!("ws {seq}: its subscription is gone"));
         }
-        self.pushed = self.pushed.saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
+        self.pushed = self
+            .pushed
+            .saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
         self.chain_pushed = true;
     }
 
@@ -1680,7 +1790,8 @@ impl Replay {
             return Ok(());
         };
         if self.frozen() {
-            self.unrouted.push(format!("scheduled log at {at} ms: every provider frozen"));
+            self.unrouted
+                .push(format!("scheduled log at {at} ms: every provider frozen"));
             return Ok(());
         }
         self.before_chain_frame().await?;
@@ -1688,12 +1799,21 @@ impl Replay {
             .fakes
             .rpc
             .iter()
-            .map(|rpc| rpc.notify(|live| live[0] == "logs" && filter_takes(&live[1], &log), log.clone()))
+            .map(|rpc| {
+                rpc.notify(
+                    |live| live[0] == "logs" && filter_takes(&live[1], &log),
+                    log.clone(),
+                )
+            })
             .sum();
         if sent == 0 {
-            self.unrouted.push(format!("scheduled log at {at} ms: no subscription takes it"));
+            self.unrouted.push(format!(
+                "scheduled log at {at} ms: no subscription takes it"
+            ));
         }
-        self.pushed = self.pushed.saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
+        self.pushed = self
+            .pushed
+            .saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
         self.chain_pushed = true;
         Ok(())
     }
@@ -1720,18 +1840,24 @@ impl Replay {
             .filter_map(|text| serde_json::from_str(text).ok())
             .collect();
         let candidates: Vec<&Value> = if result.get("topics").is_some() {
-            let brought = self.brought.get(subscription).map_or(&[][..], Vec::as_slice);
+            let brought = self
+                .brought
+                .get(subscription)
+                .map_or(&[][..], Vec::as_slice);
             live.iter()
                 .filter(|params| {
                     params[0] == "logs" && brought.iter().all(|log| filter_takes(&params[1], log))
                 })
                 .collect()
         } else {
-            live.iter().filter(|params| params[0] == "newHeads").collect()
+            live.iter()
+                .filter(|params| params[0] == "newHeads")
+                .collect()
         };
         match candidates.as_slice() {
             [one] => {
-                self.standing.insert(subscription.to_owned(), (*one).clone());
+                self.standing
+                    .insert(subscription.to_owned(), (*one).clone());
                 Some((*one).clone())
             }
             _ => None,
@@ -1789,24 +1915,32 @@ async fn spawn_fakes(
         rpc.push(FakeRpc::spawn(Arc::clone(clock)).await?);
         https.push(RpcServer::spawn(RpcAnswers::of(recording, &provider.label, shared)).await?);
     }
-    serve_http(recording, &HttpSource::DataApi, shared, &|path, reply| data.on(path, reply));
-    serve_http(recording, &HttpSource::Gamma, shared, &|path, reply| gamma.on(path, reply));
+    serve_http(recording, &HttpSource::DataApi, shared, &|path, reply| {
+        data.on(path, reply)
+    });
+    serve_http(recording, &HttpSource::Gamma, shared, &|path, reply| {
+        gamma.on(path, reply)
+    });
     let books: Vec<(u64, Reply)> = recording
         .http
         .iter()
-        .filter(|entry| entry.source == HttpSource::ClobRest && entry.path.as_deref() == Some("/books"))
+        .filter(|entry| {
+            entry.source == HttpSource::ClobRest && entry.path.as_deref() == Some("/books")
+        })
         .map(|entry| (entry.t, http_reply(entry)))
         .collect();
     let for_books = Arc::clone(shared);
     clob.on_books(move |_| {
-        answer_at(&books, for_books.offset()).map(|(_, reply)| reply.clone()).unwrap_or_else(|| {
-            for_books.missed("clob_rest /books".to_owned());
-            Reply::Body {
-                status: 404,
-                headers: Vec::new(),
-                body: Vec::new(),
-            }
-        })
+        answer_at(&books, for_books.offset())
+            .map(|(_, reply)| reply.clone())
+            .unwrap_or_else(|| {
+                for_books.missed("clob_rest /books".to_owned());
+                Reply::Body {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            })
     });
     let discord = FakeDiscord::spawn().await?;
     discord.add_webhook(DISCORD_WEBHOOK, DISCORD_TOKEN);
@@ -1821,9 +1955,13 @@ async fn spawn_fakes(
 }
 
 /// The app's environment: `data` as its data directory, every Polymarket URL and the RPC
-/// providers at the fakes, the recorded parts, and Discord at its fake.
-fn env_pairs(fakes: &Fakes, data: &Path) -> Vec<(String, String)> {
+/// providers at the fakes, the recorded parts and `extra`, and Discord at its fake.
+fn env_pairs(fakes: &Fakes, data: &Path, extra: &[SourcePart]) -> Vec<(String, String)> {
     let join = |urls: Vec<String>| urls.join(",");
+    let parts = std::iter::once(RECORDED_PARTS)
+        .chain(extra.iter().map(|part| part.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
     vec![
         (DATA_DIR.to_owned(), data.to_string_lossy().into_owned()),
         (BIND.to_owned(), "127.0.0.1:0".to_owned()),
@@ -1831,16 +1969,25 @@ fn env_pairs(fakes: &Fakes, data: &Path) -> Vec<(String, String)> {
         (GAMMA_URL.to_owned(), fakes.gamma.origin()),
         (CLOB_URL.to_owned(), fakes.clob.rest_origin()),
         (CLOB_WS_URL.to_owned(), fakes.clob.ws_url()),
-        (RPC_WSS.to_owned(), join(fakes.rpc.iter().map(FakeRpc::ws_url).collect())),
-        (RPC_HTTPS.to_owned(), join(fakes.https.iter().map(RpcServer::url).collect())),
-        (SOURCES.to_owned(), RECORDED_PARTS.to_owned()),
+        (
+            RPC_WSS.to_owned(),
+            join(fakes.rpc.iter().map(FakeRpc::ws_url).collect()),
+        ),
+        (
+            RPC_HTTPS.to_owned(),
+            join(fakes.https.iter().map(RpcServer::url).collect()),
+        ),
+        (SOURCES.to_owned(), parts),
         (DISCORD_PROXY.to_owned(), fakes.discord.origin()),
     ]
 }
 
 /// Starts the app once to make its tenant and the Owner, creates the Discord destination, and
 /// stops it. Returns the destination's id.
-async fn owner_setup(pairs: &[(String, String)], clock: &Arc<dyn Clock>) -> Result<String, ReplayError> {
+async fn owner_setup(
+    pairs: &[(String, String)],
+    clock: &Arc<dyn Clock>,
+) -> Result<String, ReplayError> {
     let app = InProcess::start(pairs.to_vec(), Arc::clone(clock)).await?;
     let made = async {
         let client = Client::new(app.addr())?;
@@ -1860,7 +2007,14 @@ async fn owner_setup(pairs: &[(String, String)], clock: &Arc<dyn Clock>) -> Resu
             "name": "Replay chat",
             "config": {"url": discord_url(DISCORD_WEBHOOK, DISCORD_TOKEN)},
         });
-        let made = expect(&client, &session, (Method::POST, "/v1/destinations"), &body, 201).await?;
+        let made = expect(
+            &client,
+            &session,
+            (Method::POST, "/v1/destinations"),
+            &body,
+            201,
+        )
+        .await?;
         made["id"]
             .as_str()
             .map(ToOwned::to_owned)
