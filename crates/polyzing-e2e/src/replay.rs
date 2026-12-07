@@ -103,10 +103,10 @@ const STEP: Duration = Duration::from_secs(1);
 
 /// How long, in real time, the clock's sleepers must stay unchanged for the app to count as
 /// settled, sampled this often.
-const SETTLE_SAMPLE: Duration = Duration::from_millis(1);
+const SETTLE_SAMPLE: Duration = Duration::from_millis(2);
 
 /// Samples in a row without a change that count as settled.
-const SETTLE_SAMPLES: u32 = 2;
+const SETTLE_SAMPLES: u32 = 3;
 
 /// The longest a settle waits for the sleepers to stop changing, in real time: a task that keeps
 /// re-arming a timer never stops changing them.
