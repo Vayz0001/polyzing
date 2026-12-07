@@ -13,6 +13,7 @@ mod chain_down;
 mod durable;
 mod facts;
 mod harness;
+mod hygiene;
 mod ledger;
 mod rig;
 

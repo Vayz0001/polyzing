@@ -41,9 +41,13 @@
 //! its bounded tries are spent.
 //!
 //! **Lapsed logs.** A held log the sequencer discarded unreleased (`Release::Lapsed`) is
-//! recorded by wallet, token and block; a sweep handing that pair's log at that block through
-//! [`LedgerLogs::Late`] clears it, and a finality step at or past the block that finds it still
-//! there makes the position `Unknown(finality_stalled)` and re-baselines it. A held fill's pair is
+//! recorded by wallet, token and block, for a wallet whose coverage holds the block (one followed
+//! later was seeded past it, as the pipeline rules when it stalls wallets); a sweep handing that
+//! pair's log at that block through [`LedgerLogs::Late`] clears it, and a finality step at or
+//! past the block that finds it still there makes the position `Unknown(finality_stalled)` and
+//! re-baselines it. While more than [`PENDING_CAP_BLOCKS`] blocks hold such pairs, those of the
+//! lowest are given up the same way at once, so a cursor that stays put keeps no more. A lapse the
+//! pipeline proved reorged away is not told apart: it goes `Unknown` too, on the safe side. A held fill's pair is
 //! cleared by its fill once the transfer at that block is known. A token the tracker has not seen
 //! has its balance read on both ledgers at the head first, holding finality at the block, to learn
 //! which ledger to re-baseline on; when neither holds any, there is nothing to track until it
@@ -63,8 +67,9 @@
 //! would record a state that had already ended and cost a `balanceOfBatch` re-baseline of every
 //! followed position after each outage.
 //!
-//! **Pruning.** A dropped wallet's state leaves memory at once; its stored rows are global and go
-//! by the pruner's last-reference rule through `PositionStore::forget_wallets` (A §10.4).
+//! **Pruning.** A dropped wallet's state leaves memory at once and its OPEN walk or audit in
+//! flight is stopped; its stored rows are global and go by the pruner's last-reference rule
+//! through `PositionStore::forget_wallets` (A §10.4).
 //!
 //! **The wallet board.** Each [`WalletLedger::poll`] ends by publishing every followed wallet as
 //! the wallet page shows it ([`WalletBoard`]): its seeding stage, coverage, when and how its last
@@ -93,7 +98,7 @@ use polyzing_core::seams::{
 use polyzing_store::error::StoreResult;
 use polyzing_store::positions::PositionStore;
 use tokio::sync::watch;
-use tokio::task::{Id, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinSet};
 use tracing::warn;
 
 use crate::chain::backfill::FetchError;
@@ -103,6 +108,7 @@ use crate::chain::decode::{
     ChainEvent, DecodedLog, Fill, SettlementKind, Transfer, market_link_without_lookup,
     v2_condition,
 };
+use crate::chain::finality::PENDING_CAP_BLOCKS;
 use crate::chain::pipeline::{
     DecodedReceipt, LedgerAnswer, LedgerFailure, LedgerLogs, LedgerOutput, LedgerRequest,
     LedgerRequestId, PositionDraft, PositionFact, RecordedPosition, WalletLedger,
@@ -195,7 +201,7 @@ pub struct PositionTracker<S> {
     health: HealthLink,
     /// Its own reads (stored rows, OPEN positions, audits), taken in [`WalletLedger::poll`].
     reads: JoinSet<Read>,
-    reading: HashMap<Id, Reading>,
+    reading: HashMap<Id, ReadOut>,
     wallets: BTreeMap<Wallet, Book>,
     /// Covered wallets whose rows are read together at the next tick from `load_at` on.
     to_load: Vec<Wallet>,
@@ -316,6 +322,9 @@ struct Probe {
     holds: Option<ProtocolVersion>,
     failed: bool,
     tries: u8,
+    /// The block of a lapse given up while its reads were out: once they settle, the position
+    /// goes `Unknown` on the ledger found, as a finality step past that block would make it.
+    given_up: Option<BlockNumber>,
 }
 
 /// One wallet's position in one token.
@@ -432,6 +441,23 @@ enum Reading {
     Rows(Vec<(Wallet, u64)>),
     Open(Wallet, u64),
     Audit(Wallet, u64),
+}
+
+impl Reading {
+    /// The one wallet it reads for; a read of rows serves several, each checked by generation.
+    const fn wallet(&self) -> Option<Wallet> {
+        match self {
+            Self::Rows(_) => None,
+            Self::Open(wallet, _) | Self::Audit(wallet, _) => Some(*wallet),
+        }
+    }
+}
+
+/// A read out, with the handle that stops its task.
+#[derive(Debug)]
+struct ReadOut {
+    reading: Reading,
+    abort: AbortHandle,
 }
 
 enum Read {
@@ -1078,6 +1104,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                 holds: None,
                 failed: false,
                 tries: 0,
+                given_up: None,
             },
         );
         self.ask_probe(pair.wallet, pair.token);
@@ -1130,15 +1157,80 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             Some(_) => {}
             None => probe.failed = true,
         }
-        if probe.out > 0 || !probe.failed || probe.holds.is_some() {
+        if probe.out > 0 {
             return;
         }
-        probe.tries = probe.tries.saturating_add(1);
-        if probe.tries < MAX_TRIES {
-            self.ask_probe(wallet, token);
-        } else {
+        if probe.failed && probe.holds.is_none() {
+            probe.tries = probe.tries.saturating_add(1);
+            if probe.tries < MAX_TRIES {
+                self.ask_probe(wallet, token);
+                return;
+            }
             warn!(%wallet, %token, "a lapsed token's ledger is not known; it is not tracked");
         }
+        if let Some(block) = probe.given_up {
+            let holds = probe.holds;
+            self.probes.remove(&(wallet, token));
+            if let Some(protocol) = holds {
+                let new = Some((protocol, before(block)));
+                self.unknown(wallet, token, UnknownReason::FinalityStalled, new);
+            }
+        }
+    }
+
+    /// The lapsed `pair` is given up: its position is `Unknown(finality_stalled)`, a token the
+    /// tracker has not seen on the ledger its probe found, once the probe's reads settle.
+    fn lapse_unknown(&mut self, pair: HeldPair) {
+        let key = (pair.wallet, pair.token);
+        if let Some(probe) = self.probes.get_mut(&key)
+            && probe.out > 0
+        {
+            probe.given_up.get_or_insert(pair.block);
+            return;
+        }
+        let new = self
+            .probes
+            .remove(&key)
+            .and_then(|probe| probe.holds)
+            .map(|protocol| (protocol, before(pair.block)));
+        self.unknown(pair.wallet, pair.token, UnknownReason::FinalityStalled, new);
+    }
+
+    /// Gives up the lapsed pairs of the lowest blocks while more than [`PENDING_CAP_BLOCKS`]
+    /// blocks hold some, as the pipeline gives up the lapsed logs it owes past that many: a
+    /// cursor that stays put keeps no more, and each one given up goes `Unknown` as a finality
+    /// step past its block would make it, never dropped silently.
+    fn give_up_lapsed(&mut self) {
+        let mut blocks = self.lapsed_blocks();
+        while blocks > PENDING_CAP_BLOCKS {
+            let Some(lowest) = self.lapsed.first().map(|pair| pair.block) else {
+                return;
+            };
+            let given_up: Vec<HeldPair> = self
+                .lapsed
+                .iter()
+                .take_while(|pair| pair.block == lowest)
+                .copied()
+                .collect();
+            for pair in given_up {
+                self.lapsed.remove(&pair);
+                self.lapse_unknown(pair);
+            }
+            blocks = blocks.saturating_sub(1);
+        }
+    }
+
+    /// The blocks the lapsed pairs are at, each counted once: the set is ordered by block first.
+    fn lapsed_blocks(&self) -> u64 {
+        let mut blocks = 0_u64;
+        let mut last = None;
+        for pair in &self.lapsed {
+            if last != Some(pair.block) {
+                blocks = blocks.saturating_add(1);
+                last = Some(pair.block);
+            }
+        }
+        blocks
     }
 
     // --- logs ---
@@ -1842,7 +1934,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     (error.id(), None)
                 }
             };
-            let Some(reading) = self.reading.remove(&id) else {
+            let Some(ReadOut { reading, .. }) = self.reading.remove(&id) else {
                 continue;
             };
             match (reading, read) {
@@ -1887,6 +1979,16 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         }
     }
 
+    fn track_read(&mut self, handle: AbortHandle, reading: Reading) {
+        self.reading.insert(
+            handle.id(),
+            ReadOut {
+                reading,
+                abort: handle,
+            },
+        );
+    }
+
     fn spawn_loads(&mut self) {
         if self.to_load.is_empty() || self.now < self.load_at {
             return;
@@ -1906,7 +2008,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         let handle = self
             .reads
             .spawn(async move { Read::Rows(store.finalized_positions(&list).await) });
-        self.reading.insert(handle.id(), Reading::Rows(wallets));
+        self.track_read(handle, Reading::Rows(wallets));
     }
 
     /// The stored rows of `wallets`: a wallet with one at or after `from - 1` resumes, reading
@@ -2066,8 +2168,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
                     seed::read_open(&api, wallet, NonZeroU32::MAX).await,
                 ))
             });
-            self.reading
-                .insert(handle.id(), Reading::Open(wallet, generation));
+            self.track_read(handle, Reading::Open(wallet, generation));
         }
     }
 
@@ -2175,8 +2276,7 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             let handle = self.reads.spawn(async move {
                 Read::Audit(Box::new(audit::read(&api, wallet, &nonzero).await))
             });
-            self.reading
-                .insert(handle.id(), Reading::Audit(wallet, generation));
+            self.track_read(handle, Reading::Audit(wallet, generation));
         }
     }
 
@@ -2391,6 +2491,15 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
 
     fn dropped(&mut self, wallet: Wallet) {
         self.wallets.remove(&wallet);
+        // Its audit or OPEN walk stops: one left running would go on asking the Data API for a
+        // wallet no rule follows.
+        self.reading.retain(|_, out| {
+            let mine = out.reading.wallet() == Some(wallet);
+            if mine {
+                out.abort.abort();
+            }
+            !mine
+        });
         self.to_load.retain(|loading| *loading != wallet);
         self.unasked.retain(|(held, _)| *held != wallet);
         self.active.retain(|(held, _)| *held != wallet);
@@ -2461,12 +2570,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
             .collect();
         for pair in lapsed {
             self.lapsed.remove(&pair);
-            let new = self
-                .probes
-                .remove(&(pair.wallet, pair.token))
-                .and_then(|probe| probe.holds)
-                .map(|protocol| (protocol, before(pair.block)));
-            self.unknown(pair.wallet, pair.token, UnknownReason::FinalityStalled, new);
+            self.lapse_unknown(pair);
         }
         self.resolve_complete();
         let rows = self.fold(through);
@@ -2485,8 +2589,14 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
                             self.take_log(&log.log, &log.provider, log.delayed, &mut redraft);
                         }
                         Release::Removed(log) => self.remove_log(&log.log, &mut redraft),
+                        // Only a wallet whose coverage held the block, as the pipeline stalls
+                        // only those: one followed after it was seeded past the block.
                         Release::Lapsed(pair) => {
-                            if self.wallets.contains_key(&pair.wallet) {
+                            if self
+                                .wallets
+                                .get(&pair.wallet)
+                                .is_some_and(|book| book.from <= pair.block)
+                            {
                                 self.lapsed.insert(*pair);
                                 self.probe(*pair);
                             }
@@ -2494,6 +2604,7 @@ impl<S: PositionStore + 'static> WalletLedger for PositionTracker<S> {
                         Release::GaveUp(_) => {}
                     }
                 }
+                self.give_up_lapsed();
             }
             LedgerLogs::Late { provider, logs } => {
                 let mut fills = Vec::new();

@@ -200,7 +200,7 @@ pub(crate) fn serve_open(api: &FakeDataApi, open: &Arc<Mutex<Vec<OpenRow>>>) {
 }
 
 /// `rows` as `/v2/positions` pages of 1,000.
-fn pages(rows: &[OpenRow], request: &Request) -> Reply {
+pub(crate) fn pages(rows: &[OpenRow], request: &Request) -> Reply {
     let (row, pagination) = template();
     let page: usize = request
         .query
