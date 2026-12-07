@@ -1,7 +1,7 @@
-//! The sources component: the token resolver, the Gamma catalogue, the CLOB lifecycle socket and
-//! the health monitor under the demand-driven controller (`crate::interest`); provides the
-//! `health`, `market_search` and `enrich` web parts and the [`SourceLinks`] lifecycle (U36)
-//! reads (A §3, milestone 2).
+//! The sources component: the token resolver, the Gamma catalogue, the CLOB book shards and
+//! lifecycle socket and the health monitor under the demand-driven controller
+//! (`crate::interest`); provides the `health`, `market_search` and `enrich` web parts and the
+//! [`SourceLinks`] lifecycle (U36) reads (A §3, milestone 2).
 //!
 //! One HTTP client, one budget and one socket connector serve every part, so the 25% budgets
 //! hold per process (A §3.10). The token resolver is the ingest [`EnrichHook`] and lifecycle's
@@ -18,8 +18,9 @@
 //! its interest holds S1 or a followed wallet: it counts the chain as quiet from its start, so it
 //! starts with the demand rather than with the app. The health monitor reads the chain
 //! task's and the reconciler's watches, and the `wallet_status` web part the tracker's wallet
-//! board. Book shards wait for the engine to share per-rule-version detector registrations; the
-//! market-state task runs only its lifecycle socket meanwhile.
+//! board. The market-state task's book shards follow the detector registrations the engine
+//! shares in its interest, each checked against its tenant's limits from `StartCtx::entitlements`;
+//! with no detector rule no shard opens.
 //!
 //! Tasks: `controller` starts and stops the parts on demand, and on stop halts the catalogue and
 //! closes every socket before it ends; `health` is the monitor; `chain`, `reconciler` and
@@ -474,7 +475,8 @@ pub async fn start(
         reports,
     })
     .with_resolutions(polls)
-    .with_served(chain.served);
+    .with_served(chain.served)
+    .with_entitlements(Arc::clone(&ctx.entitlements));
     let controlling = stop.clone();
     component.tasks.push(Task {
         name: "controller",
