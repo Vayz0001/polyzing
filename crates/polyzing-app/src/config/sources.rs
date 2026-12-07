@@ -354,6 +354,19 @@ fn parse_providers(env: &Env) -> Result<(Vec<ProviderConfig>, [String; 2]), Conf
                 )
             })?,
     };
+    // The chain feed fails over to one standby; a second would stop it on its first demand.
+    let standbys = sockets.len().saturating_sub(hot.get());
+    if standbys > 1 {
+        return Err(invalid(
+            RPC_HOT,
+            format!(
+                "leaves {standbys} of the {} providers in {RPC_WSS} and {RPC_HTTPS} standing by; \
+                 at most one may, so make it at least {}",
+                sockets.len(),
+                sockets.len().saturating_sub(1)
+            ),
+        ));
+    }
     let mut providers: Vec<ProviderConfig> = Vec::with_capacity(sockets.len());
     let mut shown: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     for (index, (socket, http)) in sockets.iter().zip(&https).enumerate() {
@@ -613,6 +626,26 @@ mod tests {
         for bad in ["not a url", "ftp://a.example.com", "wss://"] {
             let text = refused(&[(RPC_WSS, bad), (RPC_HTTPS, "https://a.example.com")]);
             assert!(text.starts_with(RPC_WSS), "{bad}: {text}");
+        }
+    }
+
+    #[test]
+    fn at_most_one_provider_stands_by() {
+        let three_wss = "wss://a.example.com,wss://b.example.com,wss://c.example.com";
+        let three_https = "https://a.example.com,https://b.example.com,https://c.example.com";
+        let three = [(RPC_WSS, three_wss), (RPC_HTTPS, three_https)];
+        let text = refused(&three);
+        assert!(text.starts_with(RPC_HOT), "{text}");
+        assert!(text.contains(RPC_WSS) && text.contains(RPC_HTTPS), "{text}");
+        assert!(!text.contains("example.com"), "{text}");
+        for (hot, standbys) in [("2", 1), ("3", 0)] {
+            let config = parse(&[three[0], three[1], (RPC_HOT, hot)]).unwrap();
+            let standing_by = config
+                .providers
+                .iter()
+                .filter(|provider| provider.role() == ProviderRole::Standby)
+                .count();
+            assert_eq!(standing_by, standbys, "{hot}");
         }
     }
 
