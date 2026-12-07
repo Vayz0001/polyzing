@@ -1722,6 +1722,7 @@ mod tests {
 
     /// A controller over a fake CLOB that drives its book shards directly.
     mod books {
+        use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
         use polyzing_core::detect::price_move::PriceMove;
         use polyzing_core::detect::registry::{Detector, DetectorSpec};
         use polyzing_core::detect::window::DetectorWindow;
@@ -1867,10 +1868,9 @@ mod tests {
             })
         }
 
-        /// `clob_book_registrations_refused_total` as the process's recorder exports it. Only the
-        /// refusal test refuses, so its counts are its own.
-        fn refused_metric() -> u64 {
-            crate::telemetry::metrics()
+        /// `clob_book_registrations_refused_total` as `exported` renders it.
+        fn refused_metric(exported: &PrometheusHandle) -> u64 {
+            exported
                 .render()
                 .lines()
                 .find_map(|line| {
@@ -1885,8 +1885,22 @@ mod tests {
             registrations.iter().map(book_key).collect()
         }
 
-        #[tokio::test]
-        async fn a_refused_registration_is_counted_and_the_controller_goes_on() {
+        /// The controller's metrics go to a recorder of this test's own, on this thread, so
+        /// the process's recorder and its tests see none of them.
+        #[test]
+        fn a_refused_registration_is_counted_and_the_controller_goes_on() {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let exported = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(refusals_are_counted(&exported));
+            });
+        }
+
+        async fn refusals_are_counted(exported: &PrometheusHandle) {
             let mut rig = Rig::start(Limits {
                 detectors_per_token: Cap::AtMost(1),
                 ..Limits::default()
@@ -1895,11 +1909,10 @@ mod tests {
             let minute = falls(1, 1, "1001", DetectorWindow::OneMinute);
             // A second key on the same token, past the tenant's one.
             let five = falls(2, 1, "1001", DetectorWindow::FiveMinutes);
-            let exported = refused_metric();
             let first = detectors(&[minute, five]);
             rig.sync(&first, true).await;
             assert_eq!(rig.controller.books.refused, 1);
-            assert_eq!(refused_metric(), exported + 1);
+            assert_eq!(refused_metric(exported), 1);
             assert_eq!(rig.held(), keys(&[minute]));
             assert_eq!(rig.controller.books.unheld, 1);
             assert_eq!(rig.shards(), 1);
@@ -1911,7 +1924,7 @@ mod tests {
             let other = falls(3, 1, "1002", DetectorWindow::OneMinute);
             rig.sync(&detectors(&[minute, five, other]), true).await;
             assert_eq!(rig.controller.books.refused, 2);
-            assert_eq!(refused_metric(), exported + 2);
+            assert_eq!(refused_metric(exported), 2);
             assert_eq!(rig.held(), keys(&[minute, other]));
             assert_eq!(rig.shards(), 1);
 
