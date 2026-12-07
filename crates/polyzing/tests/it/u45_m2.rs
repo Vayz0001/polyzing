@@ -2914,7 +2914,12 @@ async fn a_list_that_loses_a_token_with_an_open_incident_retires_it_and_keeps_th
 const OTHER_TAKER: &str = "0x8888888888888888888888888888888888888888";
 
 impl Chain {
-    /// Adds `log` to block `n` at its next log index, as a log the providers left out so far;
+    /// The log index the next log added to block `n` takes.
+    fn next_index(&self, n: u64) -> usize {
+        self.ledger.lock().unwrap().blocks[&n].1.len()
+    }
+
+    /// Adds `log` to block `n` at its next log index, from when on `eth_getLogs` returns it;
     /// returns its index.
     fn add_late(&self, n: u64, log: Log) -> usize {
         let mut ledger = self.ledger.lock().unwrap();
@@ -2923,9 +2928,9 @@ impl Chain {
         logs.len() - 1
     }
 
-    /// Sends log `index` of block `n` to the subscriptions that carry it; says how many did.
-    fn notify_log(&self, rpc: &FakeRpc, n: u64, index: usize) -> usize {
-        let log = self.ledger.lock().unwrap().blocks[&n].1[index].clone();
+    /// Sends `log`, at `index` of block `n`, to the subscriptions that carry it, without adding
+    /// it to the chain `eth_getLogs` reads; says how many did.
+    fn notify_only(rpc: &FakeRpc, n: u64, index: usize, log: &Log) -> usize {
         rpc.notify(
             |params| params[0] == "logs" && log.matches(&params[1]),
             log.json(n, index),
@@ -2956,7 +2961,9 @@ enum LateFill {
 }
 
 /// The followed wallet's maker fill fires the trade rule's alert; a second fill of the same leg
-/// then comes as `late` says, and updates that alert once, with both fills.
+/// then comes as `late` says, and updates that alert once, with both fills. A live one stays out
+/// of every `eth_getLogs` answer until its update is committed, so only the live frame can make
+/// it; the sweeps that then find it add no transition.
 async fn a_late_fill_updates_its_alert_once(late: LateFill) {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
@@ -2979,20 +2986,29 @@ async fn a_late_fill_updates_its_alert_once(late: LateFill) {
             !app.rule_alerts(&rule).await.is_empty()
         })
         .await;
-    let index = chain.add_late(n, Log::made(tx, OTHER_TAKER, 3_000_000));
-    if matches!(late, LateFill::Live) {
-        assert_eq!(
-            chain.notify_log(&fakes.rpc, n, index),
+    let fired = app.rule_alerts(&rule).await;
+    assert_eq!(fired.len(), 1, "{fired:#?}");
+    assert_eq!(fired[0]["type"], "alert.fired", "{fired:#?}");
+    let alert_id = fired[0]["alert_id"].clone();
+    let second = Log::made(tx, OTHER_TAKER, 3_000_000);
+    let index = chain.next_index(n);
+    match late {
+        LateFill::Live => assert_eq!(
+            Chain::notify_only(&fakes.rpc, n, index, &second),
             1,
             "one subscription carries it"
-        );
+        ),
+        LateFill::Swept => assert_eq!(chain.add_late(n, second.clone()), index),
     }
     chain
         .until(&fakes.rpc, "the alert updated", async || {
             app.rule_alerts(&rule).await.len() > 1
         })
         .await;
-    // Past the next sweeps, which see both fills already sent.
+    if matches!(late, LateFill::Live) {
+        assert_eq!(chain.add_late(n, second), index);
+    }
+    // Past the next sweeps, which find both fills.
     for _ in 0..15 {
         chain.step(&fakes.rpc, Vec::new()).await;
     }
@@ -3015,10 +3031,7 @@ async fn a_late_fill_updates_its_alert_once(late: LateFill) {
         .iter()
         .find(|transition| transition["type"] == "alert.updated")
         .unwrap();
-    assert_eq!(
-        updated["alert_id"], transitions[0]["alert_id"],
-        "{transitions:#?}"
-    );
+    assert_eq!(updated["alert_id"], alert_id, "{transitions:#?}");
     assert_eq!(updated["facts"]["fills"], json!(2), "{updated:#}");
     assert_eq!(updated["facts"]["size"], json!("4.000000"), "{updated:#}");
     app.stop().await;
