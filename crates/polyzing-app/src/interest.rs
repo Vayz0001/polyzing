@@ -208,8 +208,9 @@ pub fn switched_off(off: &BTreeSet<SourcePart>) -> BTreeSet<SourcePart> {
     all
 }
 
-/// `interest` less each need no source serves: the chain task does not, so neither do the
-/// reconciler and failover, and no part outside them that is on does. Health reads it, so the
+/// `interest` less each need no source serves or acts on: wallet activity with no wallet to
+/// follow, which starts nothing; and a need the chain task does not serve, so neither do the
+/// reconciler and failover, that no part outside them that is on serves. Health reads it, so the
 /// parts such a need shares with others, heads, the reconciler and failover, read idle rather
 /// than from sources that do not serve it.
 #[must_use]
@@ -219,10 +220,12 @@ pub fn still_served(
 ) -> Arc<SourceInterest> {
     let followed = |part: &SourcePart| FOLLOWERS.iter().any(|(_, serves)| serves.contains(part));
     without(interest, |need| {
-        takes(need, &CHAIN_TASK, off)
+        let nothing_to_do = need == Need::WalletActivity && interest.wallets.is_empty();
+        let unserved = takes(need, &CHAIN_TASK, off)
             && parts_of(need)
                 .iter()
-                .all(|part| followed(part) || off.contains(part))
+                .all(|part| followed(part) || off.contains(part));
+        nothing_to_do || unserved
     })
 }
 
@@ -657,6 +660,8 @@ fn noted(condition: Condition, note: &str) -> Reading {
 
 #[cfg(test)]
 mod tests {
+    use polyzing_core::ids::Wallet;
+
     use super::*;
 
     fn interest(parts: &[Need]) -> Arc<SourceInterest> {
@@ -764,7 +769,13 @@ mod tests {
     #[test]
     fn health_reads_only_the_needs_some_source_serves() {
         use SourcePart::*;
-        let wallet_rule = interest(&[Need::WalletActivity, Need::Resolutions, Need::Catalogue]);
+        let mut following = SourceInterest::clone(&interest(&[
+            Need::WalletActivity,
+            Need::Resolutions,
+            Need::Catalogue,
+        ]));
+        following.wallets.insert(Wallet::from_bytes([0x11; 20]), 1);
+        let wallet_rule = Arc::new(following);
         assert!(Arc::ptr_eq(
             &still_served(&wallet_rule, &BTreeSet::new()),
             &wallet_rule
@@ -794,6 +805,21 @@ mod tests {
         }
         let trades = interest(&[Need::TakerTrades]);
         assert!(still_served(&trades, &set(&[ChainTrades])).parts.is_empty());
+    }
+
+    #[test]
+    fn wallet_activity_with_no_wallet_needs_nothing_of_health() {
+        let none = BTreeSet::new();
+        let empty_list = interest(&[Need::WalletActivity, Need::Catalogue]);
+        assert_eq!(
+            still_served(&empty_list, &none).parts,
+            [Need::Catalogue].into_iter().collect()
+        );
+        // A wallet on the list makes it wallet activity again.
+        let mut one = SourceInterest::clone(&empty_list);
+        one.wallets.insert(Wallet::from_bytes([0x11; 20]), 1);
+        let one = Arc::new(one);
+        assert!(Arc::ptr_eq(&still_served(&one, &none), &one));
     }
 
     #[test]

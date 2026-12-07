@@ -2221,3 +2221,56 @@ async fn renewed_demand_counts_the_chain_quiet_from_the_new_demand() {
     .unwrap();
     app.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_on_an_empty_wallet_list_needs_no_chain_until_the_list_has_a_wallet() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let list = app
+        .call(
+            Method::POST,
+            "/v1/lists",
+            Some(&json!({"name": "Whales", "kind": "wallets"})),
+            201,
+        )
+        .await;
+    let list = list["id"].as_str().unwrap().to_owned();
+    let body = json!({
+        "schema": "polyzing.rule/v1",
+        "name": "Whale trades",
+        "trigger": {"kind": "trade", "wallets": {"list": list}},
+        "routes": [],
+    });
+    app.call(Method::POST, "/v1/rules", Some(&body), 201).await;
+    // No wallet to follow: the chain starts nothing, and health needs nothing of it, only the
+    // catalogue the rule reads.
+    app.ready_as_time_passes(&manual, 200).await;
+    let page = app.health_page().await;
+    assert_eq!(
+        state_of(&page, SourcePart::ChainHeads).as_deref(),
+        Some("idle: no rule needs it"),
+        "{page}"
+    );
+    assert_eq!(
+        state_of(&page, SourcePart::GammaCatalogue).as_deref(),
+        Some("healthy"),
+        "{page}"
+    );
+    assert_eq!((rpc_calls(&fakes), fakes.rpc_sockets.accepted()), (0, 0));
+
+    // A wallet on the list: the chain is needed again, and ready once it serves.
+    let members = json!({"members": [{"item": {"wallet": FOLLOWED}}]});
+    let path = format!("/v1/lists/{list}/members");
+    app.call(Method::POST, &path, Some(&members), 200).await;
+    app.page_shows_as_time_passes(&manual, "no head yet").await;
+    assert_eq!(app.readiness().await, 503);
+    chain
+        .until(&fakes.rpc, "readiness with the chain serving", async || {
+            app.readiness().await == 200
+        })
+        .await;
+    app.stop().await;
+}
