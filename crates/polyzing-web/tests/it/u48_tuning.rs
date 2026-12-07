@@ -2217,28 +2217,35 @@ async fn public_rows_are_decided_in_the_replays_commit_order_not_by_observation_
     let reader = h.key(h.tenant, &[ApiScope::RulesRead], None).await?;
     let now = SystemClock.now();
     let ago = |minutes: u64| now.saturating_sub(Duration::from_secs(minutes * 60));
-    // The engine committed the older block first though it was observed later, as a source can
-    // stamp an event and hand it over after one it observed later.
-    let older_block = seen(trade(1, 900, Duration::ZERO)?, ago(20), ago(5));
-    let newer_block = seen(trade(2, 900, Duration::ZERO)?, ago(10), ago(15));
-    h.replay.add(h.tenant, older_block.clone());
+    // The engine committed the newer block first though it was observed later, as a source can
+    // stamp an event and hand it over after one it observed later, from an older block.
+    let newer_block = seen(trade(1, 900, Duration::ZERO)?, ago(10), ago(5));
+    let older_block = seen(trade(2, 900, Duration::ZERO)?, ago(12), ago(15));
     h.replay.add(h.tenant, newer_block.clone());
+    h.replay.add(h.tenant, older_block.clone());
     let answer = h
         .dry_run(&reader, &json!({"rule": once_trade_rule()}))
         .await?
         .ok()?;
     let decision =
         |event: &Envelope| predicted(&answer.json, event.id).map(|trace| trace["decision"].clone());
-    // The engine took the leg it committed first, so its once fire went there.
+    // The engine took the leg it committed first, so its once fire went there: neither the
+    // earlier observation nor the older block takes it.
     assert_eq!(
-        decision(&older_block),
+        decision(&newer_block),
         Some(json!("fires")),
         "{}",
         answer.json
     );
     assert_eq!(
-        decision(&newer_block),
+        decision(&older_block),
         Some(json!("suppressed")),
+        "{}",
+        answer.json
+    );
+    assert_eq!(
+        predicted(&answer.json, older_block.id).map(|trace| trace["reason"].clone()),
+        Some(json!("once")),
         "{}",
         answer.json
     );
@@ -2913,5 +2920,88 @@ async fn save_as_shadow_on_a_rule_deleted_since_the_page_was_read_keeps_the_draf
     assert_eq!(read.status, StatusCode::NOT_FOUND);
     let checked = h.press(&path, &form, "validate").await?;
     assert_eq!(checked.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_reports_the_last_transition_naming_a_content_seen_again_after_a_retraction()
+-> TestResult {
+    let h = harness().await?;
+    let owner = h
+        .key(
+            h.tenant,
+            &[
+                ApiScope::RulesRead,
+                ApiScope::RulesWrite,
+                ApiScope::AlertsRead,
+            ],
+            None,
+        )
+        .await?;
+    let rule = h.rule(&owner, &trade_rule()).await?;
+    // Fired on X under version 1, retracted, then reinstated on the same content, X's row,
+    // under version 2.
+    let x = trade(1, 900, Duration::from_secs(600))?;
+    let alert = alert_id(h.tenant, rule, &x.fact_key);
+    let transition =
+        |n: u32, kind: TransitionKind, event: Option<EventId>| -> TestResult<BatchItem> {
+            let n = NonZeroU32::new(n).ok_or("n")?;
+            Ok(BatchItem::Transition(NewTransition {
+                tenant: h.tenant,
+                fact_revision: 0,
+                content_hash: ContentHash::of_json(&event_v1(&x)?["payload"]),
+                finality: x.finality,
+                transition: AlertTransition {
+                    alert_id: alert,
+                    id: transition_id(alert, n),
+                    n,
+                    kind,
+                    at: x.observed_at,
+                    rule_id: rule,
+                    rule_version: RuleVersion::new(2).ok_or("version")?,
+                    severity: Severity::Warn,
+                    facts: Map::new(),
+                    corrects: None,
+                },
+                event,
+                deliveries: Vec::new(),
+            }))
+        };
+    h.commit(vec![public_row(&x)?, public_alert(h.tenant, rule, &x)?])
+        .await?;
+    h.commit(vec![transition(2, TransitionKind::Retracted, None)?])
+        .await?;
+    h.commit(vec![transition(3, TransitionKind::Updated, Some(x.id))?])
+        .await?;
+    h.replay.add(h.tenant, x.clone());
+    h.replay.name(h.tenant, rule, x.id, x.fact_key.clone());
+    h.replay.name_nth(
+        h.tenant,
+        rule,
+        x.id,
+        x.fact_key.clone(),
+        NonZeroU32::new(3).ok_or("n")?,
+    );
+
+    let answer = h
+        .call(
+            Some(&owner),
+            Method::GET,
+            &format!("/v1/events/{}/explain?rule={rule}", x.id),
+            None,
+        )
+        .await?
+        .ok()?;
+    let on_x = &answer.json["recorded"]["alert"];
+    assert_eq!(on_x["rule_version"], 2, "{on_x}");
+    assert_eq!(on_x["severity"], "warn", "{on_x}");
+    assert_eq!(on_x["state"], "open", "{on_x}");
+    let named: Vec<&Value> = on_x["transitions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|transition| &transition["n"])
+        .collect();
+    assert_eq!(named, [&json!(1), &json!(3)], "{on_x}");
     Ok(())
 }
