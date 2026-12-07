@@ -200,6 +200,16 @@ impl<S: DiscordInstallationStore + Send + Sync> Installations<S> {
         self.store.installed_guilds(tenant).await
     }
 
+    /// The store, for the guilds' button allowlists.
+    pub(crate) const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The time now, on the installations' clock.
+    pub(crate) fn now(&self) -> polyzing_core::clock::UtcMillis {
+        self.clock.now()
+    }
+
     /// Whether `tenant` owns `guild`.
     pub(crate) async fn admits(
         &self,

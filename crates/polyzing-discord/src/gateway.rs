@@ -11,7 +11,8 @@
 //! Each interaction is handled apart from the shard, at most [`MAX_PRESSES_IN_FLIGHT`] at once, so
 //! heartbeats never wait on the store or on an answer ([`Gateway::handle`]). A button press is
 //! checked for duplicates and replays (made over [`SEEN_FOR`] ago), and its principal found
-//! ([`crate::authz`]). A refusal is the first answer itself; one Discord does not take is not
+//! ([`crate::authz`]) within [`AUTHORIZE_WAIT`]; a lookup that fails or takes longer is refused as
+//! unavailable. A refusal is the first answer itself; one Discord does not take is not
 //! counted as answered.
 //! A button that may run is first deferred with an ephemeral "thinking" answer, and runs
 //! ([`crate::buttons`]) only once Discord took it: a press Discord says is too late or already
@@ -68,6 +69,12 @@ pub const SEEN_FOR: Duration = Duration::from_secs(60);
 /// The most interaction ids remembered at once; past it new presses are dropped rather than a
 /// fresh id forgotten.
 pub const SEEN_MAX: usize = 4_096;
+
+/// How long finding a press's principal may take in all: the guild's ownership and, for a member
+/// without Manage Guild, its button allowlist. Discord takes a first answer for 3 s from the
+/// press, so 2 s leaves time for the refusal to reach it; past it the press is refused as
+/// unavailable, never deferred.
+pub const AUTHORIZE_WAIT: Duration = Duration::from_secs(2);
 
 /// The most presses handled at once; past it a press is dropped, unanswered.
 pub const MAX_PRESSES_IN_FLIGHT: usize = 32;
@@ -132,7 +139,7 @@ pub enum Ignored {
     Duplicate,
     /// [`SEEN_MAX`] presses within [`SEEN_FOR`]: dropped rather than risk acting twice.
     Busy,
-    /// Outside a guild, or in a guild the tenant does not own.
+    /// Outside a guild, in a guild the tenant does not own, or from no member Discord named.
     NotOwned,
 }
 
@@ -304,11 +311,22 @@ impl<S: ButtonStore + Clone + 'static> Gateway<S> {
                 return Handled::Ignored(Ignored::Busy);
             }
         }
-        let response = match self.authorizer.principal(&press).await {
-            Ok(None) => return Handled::Ignored(Ignored::NotOwned),
-            Ok(Some(principal)) => (buttons::handle(&principal, &press), Some(principal)),
-            Err(error) => {
-                tracing::warn!(%error, "gateway: the guild's owner cannot be read now");
+        let found = tokio::select! {
+            found = self.authorizer.principal(&press) => Some(found),
+            () = self.clock.sleep(AUTHORIZE_WAIT) => None,
+        };
+        let response = match found {
+            Some(Ok(None)) => return Handled::Ignored(Ignored::NotOwned),
+            Some(Ok(Some(principal))) => (buttons::handle(&principal, &press), Some(principal)),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "gateway: the guild's owner or button allowlist cannot be read now");
+                (Response::Refuse(Refusal::Unavailable), None)
+            }
+            None => {
+                tracing::warn!(
+                    interaction = %press.id(),
+                    "gateway: the guild's owner or button allowlist took too long to read; the press is refused"
+                );
                 (Response::Refuse(Refusal::Unavailable), None)
             }
         };

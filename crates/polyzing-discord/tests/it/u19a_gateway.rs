@@ -31,27 +31,37 @@ use polyzing_core::rules::ast::{MuteSubject, MuteTarget, RuleBody, RuleStatus};
 use polyzing_core::rules::mute::{AlertSubjects, MuteSet};
 use polyzing_core::rules::policy::Notify;
 use polyzing_core::seams::{Activation, EngineControl, EngineUnavailable, RuleTest, stop_signal};
+use polyzing_core::seams::{
+    ButtonAllow, DiscordGuildId, DiscordRoleId, DiscordSetup as _, DiscordSetupError,
+    DiscordUserId, MAX_BUTTON_ALLOWS,
+};
 use polyzing_core::severity::Severity;
 use polyzing_delivery::kinds::DestinationKindOps as _;
 use polyzing_delivery::registry::{SendOutcome, SendRequest, Sender as _};
-use polyzing_discord::authz::{Authority, Authorizer, Grant, authority};
+use polyzing_discord::authz::{Authority, Authorizer, Grant, Principal, allowed, authority};
 use polyzing_discord::buttons::{Applied, Buttons, Done, Interaction, Refusal};
 use polyzing_discord::gateway::{
-    DRAIN_WAIT, Gateway, Handled, Ignored, MAX_PRESSES_IN_FLIGHT, SEEN_FOR,
+    AUTHORIZE_WAIT, DRAIN_WAIT, Gateway, Handled, Ignored, MAX_PRESSES_IN_FLIGHT, SEEN_FOR,
 };
 use polyzing_discord::installations::{DiscordBotChannelKind, Installations};
 use polyzing_discord::sender::{BotToken, DiscordBot, DiscordSender, RuleVersions};
+use polyzing_discord::setup::BotSetup;
 use polyzing_net::http::DiscordOrigin;
 use polyzing_store::alerts::{AlertOrigin, AlertStore as _, NewAlert};
 use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter as _, BatchItem, BatchLane};
+use polyzing_store::discord::{AllowOutcome, DiscordInstallationStore as _};
+use polyzing_store::error::StoreError;
 use polyzing_store::outbox::{ClaimedDelivery, DeliveryContent};
 use polyzing_store::rules::{
     AllowedMentions, DestinationStatusChange, DestinationStore as _, MuteStore as _,
     NewDestination, RuleStore as _, ScheduleStore as _, SealedConfig, TenantSettingsStore as _,
 };
+use polyzing_store::tenancy::TenantSlug;
 use polyzing_store::tenancy::TenantStore as _;
+use polyzing_store_sqlite::read_pool::READ_CONNECTIONS;
 use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriteLane;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_discord::{FakeDiscord, Received, Reply};
 use polyzing_testkit::fake_gateway::{FakeGateway, SESSION_ID, Seen};
@@ -464,6 +474,15 @@ impl Harness {
             .into_iter()
             .filter(|request| request.path.starts_with("/api/v10/interactions/"))
             .collect()
+    }
+
+    /// The principal the gateway's authorizer finds for `press`.
+    async fn gateway_principal(&self, press: &TwilightInteraction) -> Option<Principal> {
+        let press = Interaction::button(press.clone()).unwrap();
+        Authorizer::new(self.store.clone(), self.tenant)
+            .principal(&press)
+            .await
+            .unwrap()
     }
 
     async fn mutes(&self) -> Vec<polyzing_store::rules::StoredMute> {
@@ -1547,4 +1566,466 @@ async fn a_stop_abandons_a_press_still_in_hand_after_the_drain_wait() {
         "nothing done without the deferral"
     );
     h.fake.release();
+}
+
+// --- U19b: the per-guild button allowlist -------------------------------------------------------
+
+/// Roles of `GUILD`, never real ones.
+const ALLOWED_ROLE: u64 = 1_200_000_000_000_000_011;
+const OTHER_ROLE: u64 = 1_200_000_000_000_000_012;
+/// A guild of another tenant.
+const THEIR_GUILD: u64 = 1_100_000_000_000_000_003;
+
+fn allowed_role(id: u64) -> ButtonAllow {
+    ButtonAllow::Role(DiscordRoleId::new(id))
+}
+
+fn allowed_user(id: u64) -> ButtonAllow {
+    ButtonAllow::User(DiscordUserId::new(id))
+}
+
+#[cfg(test)]
+impl Harness {
+    /// The `n`th press, now, in `GUILD` and `CHANNEL`, by a member with `permissions`
+    /// holding `roles`.
+    fn press_with_roles(
+        &self,
+        n: u64,
+        permissions: &str,
+        roles: &[u64],
+        custom_id: &str,
+    ) -> TwilightInteraction {
+        let id = snowflake(self.clock.now(), n);
+        let mut press = press_json(id, Some(GUILD), CHANNEL, permissions, custom_id);
+        press["member"]["roles"] = roles.iter().map(ToString::to_string).collect();
+        interaction(press)
+    }
+
+    async fn allow(&self, guild: u64, allow: ButtonAllow) {
+        let added = self
+            .store
+            .allow_button(self.tenant, DiscordGuildId::new(guild), allow, T0)
+            .await
+            .unwrap();
+        assert_eq!(added, AllowOutcome::Added);
+    }
+
+    /// The bot's setup helpers over this harness's store.
+    fn setup(&self) -> BotSetup<SqliteStore> {
+        let installs = Installations::new(
+            self.store.clone(),
+            Arc::clone(&self.bot),
+            Arc::new(self.clock.clone()),
+            self.tenant,
+        );
+        BotSetup::new(Arc::new(installs)).unwrap()
+    }
+}
+
+#[test]
+fn the_allowlist_grants_its_user_or_a_role_the_member_holds_and_nothing_else() {
+    let user = DiscordUserId::new(MEMBER);
+    let role = DiscordRoleId::new(ALLOWED_ROLE);
+    let other = DiscordRoleId::new(OTHER_ROLE);
+    let list = [allowed_role(ALLOWED_ROLE), allowed_user(MEMBER)];
+    assert_eq!(
+        allowed(&list, user, &[]),
+        Authority::Granted(Grant::AllowedUser)
+    );
+    let someone = DiscordUserId::new(MEMBER + 1);
+    assert_eq!(
+        allowed(&list, someone, &[other, role]),
+        Authority::Granted(Grant::AllowedRole(role))
+    );
+    assert_eq!(allowed(&list, someone, &[other]), Authority::Refused);
+    assert_eq!(allowed(&[], user, &[role]), Authority::Refused);
+    // A user id that happens to equal a role id is not that role, nor the reverse.
+    let as_role = [allowed_role(MEMBER)];
+    assert_eq!(allowed(&as_role, user, &[]), Authority::Refused);
+    let as_user = [allowed_user(ALLOWED_ROLE)];
+    assert_eq!(allowed(&as_user, someone, &[role]), Authority::Refused);
+}
+
+#[tokio::test]
+async fn a_member_holding_an_allowed_role_presses_without_manage_server() {
+    let h = harness().await;
+    h.allow(GUILD, allowed_role(ALLOWED_ROLE)).await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+
+    let press = h.press_with_roles(1, SEND_MESSAGES, &[OTHER_ROLE, ALLOWED_ROLE], &custom_id);
+    let principal = h
+        .gateway_principal(&press)
+        .await
+        .expect("a member of the tenant's guild");
+    assert_eq!(
+        principal.authority,
+        Authority::Granted(Grant::AllowedRole(DiscordRoleId::new(ALLOWED_ROLE)))
+    );
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
+    );
+    assert_eq!(h.mutes().await.len(), 1);
+    // The refusal of a member without the role stays ephemeral and changes nothing.
+    let press = h.press_with_roles(2, SEND_MESSAGES, &[OTHER_ROLE], &custom_id);
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Err(Refusal::NotAllowed))
+    );
+    assert_eq!(h.mutes().await.len(), 1);
+    let refusal = h.answers().pop().unwrap().json();
+    assert_eq!(refusal["data"]["flags"], 64, "{refusal}");
+}
+
+#[tokio::test]
+async fn an_allowed_user_presses_without_manage_server_or_a_role() {
+    let h = harness().await;
+    h.allow(GUILD, allowed_user(MEMBER)).await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let press = h.press_with_roles(
+        1,
+        SEND_MESSAGES,
+        &[],
+        &h.custom_id(ButtonAction::SnoozeRule, alert),
+    );
+    let principal = h.gateway_principal(&press).await.unwrap();
+    assert_eq!(principal.authority, Authority::Granted(Grant::AllowedUser));
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::Snoozed(Applied::Active)))
+    );
+}
+
+#[tokio::test]
+async fn an_allowlist_counts_only_in_its_own_guild_and_tenant() {
+    let h = harness().await;
+    // The same tenant's other guild allows the role and the user; another tenant's guild too.
+    h.store
+        .claim_guilds(h.tenant, &[DiscordGuildId::new(OTHER_GUILD)], T0)
+        .await
+        .unwrap();
+    h.allow(OTHER_GUILD, allowed_role(ALLOWED_ROLE)).await;
+    h.allow(OTHER_GUILD, allowed_user(MEMBER)).await;
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other").unwrap(), T0)
+        .await
+        .unwrap();
+    let theirs = DiscordGuildId::new(THEIR_GUILD);
+    h.store.claim_guilds(other, &[theirs], T0).await.unwrap();
+    for allow in [allowed_role(ALLOWED_ROLE), allowed_user(MEMBER)] {
+        let added = h
+            .store
+            .allow_button(other, theirs, allow, T0)
+            .await
+            .unwrap();
+        assert_eq!(added, AllowOutcome::Added);
+    }
+
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    let press = h.press_with_roles(1, SEND_MESSAGES, &[ALLOWED_ROLE], &custom_id);
+    assert_eq!(
+        h.gateway_principal(&press).await.unwrap().authority,
+        Authority::Refused
+    );
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Err(Refusal::NotAllowed))
+    );
+    assert!(h.mutes().await.is_empty());
+}
+
+#[tokio::test]
+async fn manage_server_still_grants_with_an_empty_allowlist() {
+    let h = harness().await;
+    let guild = DiscordGuildId::new(GUILD);
+    assert!(
+        h.store
+            .button_allowlist(h.tenant, guild)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    for (n, permissions) in [(1, MANAGE_GUILD), (2, ADMINISTRATOR)] {
+        let press = h.press_with_roles(n, permissions, &[], &custom_id);
+        assert_eq!(
+            h.gateway_principal(&press).await.unwrap().authority,
+            Authority::Granted(Grant::ManageGuild),
+            "{permissions}"
+        );
+    }
+    let press = h.press_with_roles(3, MANAGE_GUILD, &[], &custom_id);
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
+    );
+}
+
+#[test]
+fn the_refusal_names_every_way_to_be_allowed() {
+    let text = Refusal::NotAllowed.message();
+    assert!(text.contains("Manage Server"), "{text}");
+    assert!(text.contains("allowed"), "{text}");
+}
+
+#[tokio::test]
+async fn the_setup_helpers_edit_only_the_tenants_own_guilds_allowlists() {
+    let h = harness().await;
+    let setup = h.setup();
+    let guild = DiscordGuildId::new(GUILD);
+    let role = allowed_role(ALLOWED_ROLE);
+    let user = allowed_user(MEMBER);
+    assert_eq!(
+        setup.button_allowlist(h.tenant, guild).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(setup.allow_buttons(h.tenant, guild, user).await, Ok(()));
+    assert_eq!(setup.allow_buttons(h.tenant, guild, role).await, Ok(()));
+    assert_eq!(
+        setup.allow_buttons(h.tenant, guild, role).await,
+        Ok(()),
+        "adding again changes nothing"
+    );
+    assert_eq!(
+        setup.button_allowlist(h.tenant, guild).await,
+        Ok(vec![role, user])
+    );
+    assert_eq!(
+        setup.disallow_buttons(h.tenant, guild, role).await,
+        Ok(true)
+    );
+    assert_eq!(
+        setup.disallow_buttons(h.tenant, guild, role).await,
+        Ok(false)
+    );
+    assert_eq!(
+        setup.button_allowlist(h.tenant, guild).await,
+        Ok(vec![user])
+    );
+
+    // A guild the tenant does not own answers alike whoever owns it, and nothing is written.
+    let other = h
+        .store
+        .create_tenant(&TenantSlug::new("other").unwrap(), T0)
+        .await
+        .unwrap();
+    let theirs = DiscordGuildId::new(THEIR_GUILD);
+    h.store.claim_guilds(other, &[theirs], T0).await.unwrap();
+    for foreign in [theirs, DiscordGuildId::new(OTHER_GUILD)] {
+        assert_eq!(
+            setup.button_allowlist(h.tenant, foreign).await,
+            Err(DiscordSetupError::NotInstalled)
+        );
+        assert_eq!(
+            setup.allow_buttons(h.tenant, foreign, role).await,
+            Err(DiscordSetupError::NotInstalled)
+        );
+        assert_eq!(
+            setup.disallow_buttons(h.tenant, foreign, role).await,
+            Err(DiscordSetupError::NotInstalled)
+        );
+    }
+    assert!(
+        h.store
+            .button_allowlist(other, theirs)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_full_allowlist_is_refused_through_the_setup_helpers() {
+    let h = harness().await;
+    let setup = h.setup();
+    let guild = DiscordGuildId::new(GUILD);
+    let cap = u64::try_from(MAX_BUTTON_ALLOWS).unwrap();
+    for id in 1..=cap {
+        assert_eq!(
+            setup.allow_buttons(h.tenant, guild, allowed_user(id)).await,
+            Ok(())
+        );
+    }
+    assert_eq!(
+        setup
+            .allow_buttons(h.tenant, guild, allowed_role(ALLOWED_ROLE))
+            .await,
+        Err(DiscordSetupError::AllowlistFull)
+    );
+    assert_eq!(
+        setup.allow_buttons(h.tenant, guild, allowed_user(1)).await,
+        Ok(()),
+        "one on the list already is no addition"
+    );
+    assert_eq!(
+        setup
+            .button_allowlist(h.tenant, guild)
+            .await
+            .map(|list| list.len()),
+        Ok(MAX_BUTTON_ALLOWS)
+    );
+}
+
+/// Holds every read connection of `store` until the returned sender is dropped, so a read waits.
+async fn hold_reads(
+    store: &SqliteStore,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let (started, mut holding) = tokio::sync::mpsc::unbounded_channel();
+    let mut holds = Vec::new();
+    for _ in 0..READ_CONNECTIONS {
+        let store = store.clone();
+        let released = Arc::clone(&released);
+        let started = started.clone();
+        holds.push(tokio::spawn(async move {
+            let held = store
+                .reads()
+                .with(move |_tx| {
+                    let _ = started.send(());
+                    let _ = released
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    Ok(())
+                })
+                .await;
+            // The pool's own read deadline may end a hold first, on the advanced clock.
+            assert!(
+                matches!(held, Ok(()) | Err(StoreError::TimedOut)),
+                "{held:?}"
+            );
+        }));
+    }
+    for _ in 0..READ_CONNECTIONS {
+        assert_eq!(
+            within(holding.recv()).await,
+            Some(()),
+            "a hold never started"
+        );
+    }
+    (release, holds)
+}
+
+#[tokio::test]
+async fn an_authorization_lookup_past_its_deadline_is_refused_as_unavailable_without_a_defer() {
+    let h = harness().await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let press = h.press_with_roles(
+        1,
+        SEND_MESSAGES,
+        &[ALLOWED_ROLE],
+        &h.custom_id(ButtonAction::MuteHere, alert),
+    );
+    let (release, holds) = hold_reads(&h.store).await;
+    h.fake.reply([Reply::status(204)]);
+    let gateway = Arc::clone(&h.gateway);
+    let mut handled = tokio::spawn(async move { gateway.handle(press).await });
+    let step = Duration::from_millis(250);
+    let mut waited = Duration::ZERO;
+    let outcome = loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(50), &mut handled).await {
+            break done.unwrap();
+        }
+        assert!(
+            waited <= AUTHORIZE_WAIT + step * 4,
+            "the lookup was still waiting after {waited:?}"
+        );
+        h.clock.advance(step);
+        waited += step;
+    };
+    assert_eq!(outcome, Handled::Answered(Err(Refusal::Unavailable)));
+    assert!(waited >= AUTHORIZE_WAIT, "refused after {waited:?}");
+    drop(release);
+    for hold in holds {
+        within(hold).await.unwrap();
+    }
+    let answers = h.answers();
+    assert_eq!(answers.len(), 1, "one answer, and no deferral");
+    let body = answers[0].json();
+    assert_eq!(body["type"], 4, "a message, not a deferral: {body}");
+    assert_eq!(body["data"]["flags"], 64, "{body}");
+    assert_eq!(body["data"]["content"], Refusal::Unavailable.message());
+    assert!(h.followups().is_empty());
+    assert!(h.mutes().await.is_empty());
+    assert_eq!(h.engine.activated(), 0);
+}
+
+#[tokio::test]
+async fn an_allowlist_that_cannot_be_read_refuses_as_unavailable_and_never_opens() {
+    let h = harness().await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    h.allow(GUILD, allowed_role(ALLOWED_ROLE)).await;
+    // Ownership still reads; the allowlist no longer does.
+    h.store
+        .writer()
+        .run(WriteLane::Control, |tx, _| {
+            tx.execute_batch("DROP TABLE discord_button_allows")
+                .map_err(|error| StoreError::Backend(error.into()))
+        })
+        .await
+        .unwrap();
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    for (n, roles) in [(1, vec![ALLOWED_ROLE]), (2, Vec::new())] {
+        let press = h.press_with_roles(n, SEND_MESSAGES, &roles, &custom_id);
+        assert_eq!(
+            h.handle(press).await,
+            Handled::Answered(Err(Refusal::Unavailable)),
+            "{roles:?}"
+        );
+    }
+    let answers = h.answers();
+    assert_eq!(answers.len(), 2);
+    for answer in answers {
+        let body = answer.json();
+        assert_eq!(body["type"], 4, "a message, not a deferral: {body}");
+        assert_eq!(body["data"]["flags"], 64, "{body}");
+        assert_eq!(body["data"]["content"], Refusal::Unavailable.message());
+    }
+    assert!(h.mutes().await.is_empty());
+    assert_eq!(h.engine.activated(), 0);
+    // Manage Server needs no allowlist read.
+    let press = h.press_with_roles(3, MANAGE_GUILD, &[], &custom_id);
+    assert_eq!(
+        h.handle(press).await,
+        Handled::Answered(Ok(Done::MutedWallet(Applied::Active)))
+    );
+}
+
+#[tokio::test]
+async fn a_guild_press_without_the_members_own_user_has_no_principal() {
+    let h = harness().await;
+    h.allow(GUILD, allowed_user(MEMBER)).await;
+    let alert = h.alert(json!({"wallet": WALLET}), AlertOrigin::Rule).await;
+    let custom_id = h.custom_id(ButtonAction::MuteHere, alert);
+    let before = h.fake.received().len();
+    for (n, permissions) in [(1, SEND_MESSAGES), (2, MANAGE_GUILD)] {
+        let mut press = press_json(
+            snowflake(h.clock.now(), n),
+            Some(GUILD),
+            CHANNEL,
+            permissions,
+            &custom_id,
+        );
+        // The member's user is missing; a top-level user is no stand-in inside a guild.
+        let user = press["member"]["user"].take();
+        press["member"].as_object_mut().unwrap().remove("user");
+        press["user"] = user;
+        let press = interaction(press);
+        assert_eq!(h.gateway_principal(&press).await, None);
+        assert_eq!(
+            within(h.gateway.handle(press)).await,
+            Handled::Ignored(Ignored::NotOwned),
+            "{permissions}"
+        );
+    }
+    assert_eq!(h.fake.received().len(), before, "nothing answered");
+    assert!(h.mutes().await.is_empty());
 }

@@ -1,8 +1,8 @@
 //! The pages' in-process calls to the API (A §9): a page's write is the API's own handler, called
 //! with the page request's session cookie, CSRF token and origin headers, so the API's
 //! authentication, checks, locks, audit, activation and refusals apply unchanged, and its answer
-//! is read back as JSON for the page to show. Shared by the rule editor and the destination, mutes
-//! and connector pages.
+//! is read back as JSON for the page to show. Shared by the rule editor and the destination, mutes,
+//! connector and Discord bot pages.
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN};
@@ -121,7 +121,7 @@ pub(super) fn failed(error: &dyn std::fmt::Display) -> Stop {
 
 /// Calls the API in process as the page request's own principal: its session cookie, CSRF
 /// token and origin headers go along, so the API checks them as its own. Covers the rules,
-/// destinations, tenant, mutes, schedules, sources and keys endpoints.
+/// destinations, tenant, mutes, schedules, sources, keys and Discord endpoints.
 pub(super) async fn call_api<S: WebStore>(
     ctx: &AppCtx<S>,
     headers: &HeaderMap,
@@ -154,6 +154,7 @@ pub(super) async fn call_api<S: WebStore>(
         .merge(crate::api::schedules::routes())
         .merge(crate::api::sources::routes())
         .merge(crate::api::keys::routes())
+        .merge(crate::api::discord_setup::routes())
         .with_state(ctx.clone());
     let response = match api.oneshot(request).await {
         Ok(response) => response,

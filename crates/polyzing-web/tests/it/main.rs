@@ -15,6 +15,7 @@ mod u16_rotate;
 mod u17b_discord_setup;
 mod u18_pull;
 mod u18_stream;
+mod u19b_button_allowlist;
 mod u20_inbox;
 mod u21a_rules_api;
 mod u21b_rules;
