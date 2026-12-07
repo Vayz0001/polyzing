@@ -11,6 +11,12 @@
 //! JSON, which round-trips exactly. A new rule pre-fills its routes with the `auto_route`
 //! destinations, or else the only Human destination.
 //!
+//! "Test against last 24 h" runs the API's dry run on the draft and shows its matches, rendered.
+//! "Save as shadow" saves the rule with status `shadow`: it is evaluated live and records its
+//! matches as shadow suppressions, never alerts. A shadow rule's editor shows its matches of the
+//! last hour, and "Promote" activates the saved version as it is, keeping its version id
+//! (A §6.8).
+//!
 //! Save, the live check and "+ new" are the API's own handlers (`POST /v1/rules`,
 //! `PUT /v1/rules/{id}`, `POST /v1/rules/validate`, `POST /v1/destinations`), called in process
 //! with the page request's own session cookie, CSRF token and origin headers. So the API's
@@ -24,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use askama::Template;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Bytes, to_bytes};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -44,6 +50,8 @@ use super::api_call::{ApiAnswer, HX_PUSH_URL, call_api, failed};
 use super::login::page;
 use super::presets::{Preset, PresetError, SourceChoice};
 use super::rules::{Applied, Notice, PageReply, Stop, page_csrf, store_failure, unreadable_form};
+use crate::api::rules::ApiError;
+use crate::api::rules_dry_run::{ShadowMatches, dry_run_answer, shadow_matches};
 use crate::ctx::{AppCtx, WebStore};
 use crate::principal::Principal;
 use crate::problem::{FieldError, about_blank};
@@ -205,6 +213,12 @@ enum Action {
     Refresh,
     Validate,
     Save,
+    /// "Test against last 24 h": a dry run of the draft.
+    DryRun,
+    /// "Save as shadow": save, with status `shadow`.
+    SaveShadow,
+    /// Activate a shadow rule's saved version.
+    Promote,
     AddCondition,
     RemoveCondition(usize),
     AddTier,
@@ -222,6 +236,9 @@ impl Action {
             "" | "refresh" => Self::Refresh,
             "validate" => Self::Validate,
             "save" => Self::Save,
+            "dry_run" => Self::DryRun,
+            "save_shadow" => Self::SaveShadow,
+            "promote" => Self::Promote,
             "add_condition" => Self::AddCondition,
             "add_tier" => Self::AddTier,
             "add_route" => Self::AddRoute,
@@ -1005,6 +1022,8 @@ struct View {
     errors: Vec<FieldError>,
     /// The rule's summary when the API's check passed.
     valid: Option<String>,
+    /// The draft's dry run, when one was asked for and ran.
+    dry_run: Option<DryRunView>,
 }
 
 impl View {
@@ -1014,6 +1033,7 @@ impl View {
             notice: None,
             errors: Vec::new(),
             valid: None,
+            dry_run: None,
         }
     }
 
@@ -1218,6 +1238,9 @@ struct EditorPage {
     errors: Vec<FieldError>,
     valid: Option<String>,
     trigger_kind: Option<TriggerKind>,
+    dry_run: Option<DryRunView>,
+    /// A shadow rule's matches; `None` for a rule that is not in shadow.
+    shadow: Option<ShadowPanel>,
 }
 
 impl EditorPage {
@@ -1441,6 +1464,120 @@ fn trigger_kind(watch: &Watch) -> Option<TriggerKind> {
     }
 }
 
+/// A dry run's answer as the editor shows it.
+struct DryRunView {
+    coverage: String,
+    scanned: u64,
+    truncated: bool,
+    unreadable: u64,
+    matches: u64,
+    fires: u64,
+    suppressed: u64,
+    per_day: u64,
+    /// Why 0 matches says nothing, when no stored data covers the trigger kind.
+    hint: Option<String>,
+    results: Vec<DryRunRow>,
+}
+
+/// One matched event of a dry run.
+struct DryRunRow {
+    occurred_at: String,
+    /// What the rule would do: fire, or be stopped by a frequency limit.
+    decision: String,
+    reason: Option<String>,
+    /// The alert as it would read; `None` when it could not be rendered.
+    rendered: Option<String>,
+}
+
+impl DryRunView {
+    /// The view of a dry run's answer. The answer is this process's own, so a member that is
+    /// missing is a bug, answered 500.
+    fn of(answer: &Value) -> Result<Self, Stop> {
+        let count = |name: &str| {
+            answer
+                .get(name)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| failed(&format!("a dry run's answer has no {name}")))
+        };
+        let flag = |name: &str| {
+            answer
+                .get(name)
+                .and_then(Value::as_bool)
+                .ok_or_else(|| failed(&format!("a dry run's answer has no {name}")))
+        };
+        let results = answer
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| failed(&"a dry run's answer has no results"))?
+            .iter()
+            .map(DryRunRow::of)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            coverage: text(answer.get("coverage")),
+            scanned: count("scanned")?,
+            truncated: flag("truncated")?,
+            unreadable: count("unreadable")?,
+            matches: count("matches")?,
+            fires: count("fires")?,
+            suppressed: count("suppressed")?,
+            per_day: count("estimated_fires_per_day")?,
+            hint: answer
+                .get("hint")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            results,
+        })
+    }
+}
+
+impl DryRunRow {
+    fn of(result: &Value) -> Result<Self, Stop> {
+        let trace = result
+            .get("trace")
+            .ok_or_else(|| failed(&"a dry run's match has no trace"))?;
+        let decision = match trace.get("decision").and_then(Value::as_str) {
+            Some("fires") => "Would fire",
+            Some("suppressed") => "Matched, stopped by the rule's frequency limits",
+            _ => return Err(failed(&"a dry run's match neither fires nor is suppressed")),
+        };
+        Ok(Self {
+            occurred_at: text(result.get("occurred_at")),
+            decision: decision.to_owned(),
+            reason: trace
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            rendered: result
+                .get("rendered")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+}
+
+/// A shadow rule's panel: its matches of the last hour, or why they cannot be shown.
+enum ShadowPanel {
+    Counted(ShadowMatches),
+    /// The read failed or timed out; logged, and the page still shows.
+    Unreadable,
+}
+
+/// The shadow panel of the tenant's rule `id`.
+async fn shadow_panel<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    id: RuleId,
+) -> Result<ShadowPanel, Stop> {
+    let rule = stored_rule(ctx, tenant, id).await?;
+    Ok(match shadow_matches(ctx, tenant, &rule).await {
+        Ok(counted) => ShadowPanel::Counted(counted),
+        Err(error) => {
+            tracing::warn!(%error, rule = %id, "a shadow rule's matches could not be read");
+            ShadowPanel::Unreadable
+        }
+    })
+}
+
 /// Which rule the editor saves.
 #[derive(Clone, Copy)]
 enum Target {
@@ -1465,7 +1602,15 @@ async fn render<S: WebStore>(
     target: Target,
     view: View,
 ) -> PageReply {
-    let refs = Refs::load(ctx, tenant).await?;
+    let shadow = async {
+        match target {
+            Target::Existing(id, RuleStatus::Shadow) => {
+                shadow_panel(ctx, tenant, id).await.map(Some)
+            }
+            _ => Ok(None),
+        }
+    };
+    let (refs, shadow) = tokio::try_join!(Refs::load(ctx, tenant), shadow)?;
     let template = EditorPage {
         csrf,
         heading: match target {
@@ -1483,6 +1628,8 @@ async fn render<S: WebStore>(
         notice: view.notice,
         errors: view.errors,
         valid: view.valid,
+        dry_run: view.dry_run,
+        shadow,
     };
     Ok(page(StatusCode::OK, &template))
 }
@@ -1633,6 +1780,40 @@ async fn submit<S: WebStore>(
                 return show_saved(ctx, tenant, csrf, saved).await;
             }
         }
+        Action::DryRun => dry_run(ctx, principal, &mut view).await?,
+        Action::SaveShadow => {
+            if let Some(saved) = save_shadow(ctx, headers, target, &mut view).await? {
+                return show_rule(ctx, tenant, csrf, saved.0, |rule| match saved.1 {
+                    Ok(applied) => applied.notice(format!(
+                        "Saved {} as a shadow rule: it records its matches and never alerts.",
+                        rule.current.body.name
+                    )),
+                    Err(refused) => Notice::error(format!(
+                        "Saved {}, paused: it was not put in shadow: {refused}",
+                        rule.current.body.name
+                    )),
+                })
+                .await;
+            }
+        }
+        Action::Promote => {
+            let Target::Existing(id, _) = target else {
+                return Err(unreadable_form());
+            };
+            let answer = set_status(ctx, headers, id, RuleStatus::Active).await?;
+            if answer.is_success() {
+                let applied = answer.applied();
+                return show_rule(ctx, tenant, csrf, id, |rule| {
+                    applied.notice(format!(
+                        "Promoted {}: version {} is active.",
+                        rule.current.body.name,
+                        rule.current.version.get()
+                    ))
+                })
+                .await;
+            }
+            show_refusal(&answer, &mut view, "The rule was not promoted")?;
+        }
         Action::NewDestination => {
             add_destination(ctx, headers, &mut view, &new_destination_url).await?;
         }
@@ -1710,15 +1891,152 @@ async fn show_saved<S: WebStore>(
     csrf: String,
     (id, applied): (RuleId, Applied),
 ) -> PageReply {
+    show_rule(ctx, tenant, csrf, id, |rule| {
+        applied.notice(format!("Saved {}.", rule.current.body.name))
+    })
+    .await
+}
+
+/// The editor of the rule `id` read back from the store, at its own address, with the notice
+/// `notice` makes of it.
+async fn show_rule<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    csrf: String,
+    id: RuleId,
+    notice: impl FnOnce(&StoredRule) -> Notice,
+) -> PageReply {
     let rule = stored_rule(ctx, tenant, id).await?;
     let mut view = View::of(draft_of(&rule)?);
-    view.notice = Some(applied.notice(format!("Saved {}.", rule.current.body.name)));
+    view.notice = Some(notice(&rule));
     let target = Target::Existing(id, rule.status);
     let mut response = render(ctx, tenant, csrf, target, view).await?;
     if let Ok(address) = HeaderValue::from_str(&target.page()) {
         response.headers_mut().insert(HX_PUSH_URL, address);
     }
     Ok(response)
+}
+
+/// "Test against last 24 h": the API's dry run of the rule the form describes, shown with its
+/// matches. It reads only, so it is called as the page's principal without the CSRF check.
+async fn dry_run<S: WebStore>(
+    ctx: &AppCtx<S>,
+    principal: &Principal,
+    view: &mut View,
+) -> Result<(), Stop> {
+    let rule = match view.draft.rule() {
+        Ok(rule) => rule,
+        Err(errors) => {
+            view.problems(errors);
+            return Ok(());
+        }
+    };
+    let answer = in_process(dry_run_answer(ctx, principal, &json!({"rule": rule})).await).await?;
+    if answer.is_success() {
+        view.dry_run = Some(DryRunView::of(&answer.body)?);
+        return Ok(());
+    }
+    // The request carries the rule at /rule; the sections show pointers into the rule.
+    let mut answer = answer;
+    let errors = answer.body.get_mut("errors").and_then(Value::as_array_mut);
+    for pointer in errors
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error.get_mut("pointer"))
+    {
+        if let Some(inner) = pointer.as_str().and_then(|text| text.strip_prefix("/rule")) {
+            *pointer = Value::from(inner);
+        }
+    }
+    show_refusal(&answer, view, "The rule was not tested")
+}
+
+/// An API answer made in process, read back as the page reads `call_api`'s.
+async fn in_process(result: Result<Value, ApiError>) -> Result<ApiAnswer, Stop> {
+    /// A problem document is a few KiB at most.
+    const PROBLEM_LIMIT: usize = 64 * 1024;
+    let response = match result {
+        Ok(body) => {
+            return Ok(ApiAnswer {
+                status: StatusCode::OK,
+                body,
+            });
+        }
+        Err(error) => error.into_response(),
+    };
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), PROBLEM_LIMIT)
+        .await
+        .map_err(|error| failed(&error))?;
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(|error| failed(&error))?
+    };
+    Ok(ApiAnswer { status, body })
+}
+
+/// "Save as shadow": the rule saved with status `shadow`, and whether it got that status. A new
+/// rule is saved paused and then put in shadow, so it never alerts; when the second step is
+/// refused the rule stays paused and the refusal is returned. An existing rule is checked, put
+/// in shadow and then saved, so its new version never alerts either. `None` when nothing was
+/// saved, which `view` then shows.
+async fn save_shadow<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    target: Target,
+    view: &mut View,
+) -> Result<Option<(RuleId, Result<Applied, String>)>, Stop> {
+    match target {
+        Target::New => {
+            view.draft.enabled = false;
+            let Some((id, _)) = save(ctx, headers, target, view).await? else {
+                return Ok(None);
+            };
+            let answer = set_status(ctx, headers, id, RuleStatus::Shadow).await?;
+            answer.internal()?;
+            let shadow = if answer.is_success() {
+                Ok(answer.applied())
+            } else {
+                Err(answer.detail())
+            };
+            Ok(Some((id, shadow)))
+        }
+        Target::Existing(id, status) => {
+            validate(ctx, headers, view).await?;
+            if view.valid.is_none() {
+                return Ok(None);
+            }
+            view.valid = None;
+            if status != RuleStatus::Shadow {
+                let answer = set_status(ctx, headers, id, RuleStatus::Shadow).await?;
+                if !answer.is_success() {
+                    show_refusal(&answer, view, "The rule was not put in shadow")?;
+                    return Ok(None);
+                }
+            }
+            let saved = save(ctx, headers, target, view).await?;
+            Ok(saved.map(|(id, applied)| (id, Ok(applied))))
+        }
+    }
+}
+
+/// Sets the rule's status through the API: `POST /v1/rules/{id}/status`.
+async fn set_status<S: WebStore>(
+    ctx: &AppCtx<S>,
+    headers: &HeaderMap,
+    id: RuleId,
+    status: RuleStatus,
+) -> Result<ApiAnswer, Stop> {
+    let body = json!({"status": status.as_str()});
+    call_api(
+        ctx,
+        headers,
+        Method::POST,
+        &format!("/v1/rules/{id}/status"),
+        Some(&body),
+    )
+    .await
 }
 
 /// "+ new": a Discord webhook made through the destinations API, and a route to it.

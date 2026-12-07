@@ -1,0 +1,26 @@
+{#- A shadow rule's panel (U48): its matches of the last hour from its shadow suppressions, before
+    frequency limits, the first 20 rendered in its route's format, and Promote, which activates
+    the saved version as it is. Every value is escaped; rendered alerts are text in <pre>. -#}
+{%- if let Some(panel) = shadow %}
+<section id="shadow" class="shadow" aria-labelledby="shadow-heading">
+  <h2 id="shadow-heading">Shadow</h2>
+  <p>This rule runs in shadow: it is evaluated on live events and records its matches, but never alerts or delivers.</p>
+  {%- match panel %}
+  {%- when ShadowPanel::Counted with (counted) %}
+  <p role="status">It matched {% if counted.at_least %}at least {% endif %}{{ counted.count }} times in the last hour, before frequency limits.</p>
+  {%- if !counted.rendered.is_empty() %}
+  <ol class="shadow-matches">
+    {%- for text in counted.rendered %}
+    <li><pre>{{ text }}</pre></li>
+    {%- endfor %}
+  </ol>
+  {%- endif %}
+  {%- if counted.unshown > 0 %}
+  <p>{{ counted.unshown }} of the first matches cannot be shown: their events are no longer stored, or not readable here.</p>
+  {%- endif %}
+  {%- when ShadowPanel::Unreadable %}
+  <p role="alert">Its matches could not be read just now. Reload the page to try again.</p>
+  {%- endmatch %}
+  <p><button type="submit" name="action" value="promote">Promote</button> makes the saved version active as it is; unsaved changes in this form are not kept.</p>
+</section>
+{%- endif %}

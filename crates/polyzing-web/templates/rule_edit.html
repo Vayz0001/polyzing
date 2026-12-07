@@ -1,4 +1,4 @@
-{#- The rule editor (U21d): one form in sections. Every button posts the whole form with htmx and
+{#- The rule editor (U21d, with U48's dry run, shadow panel and Promote): one form in sections. Every button posts the whole form with htmx and
     the session's CSRF token in X-CSRF-Token; the answer is this page again, of which #main is
     swapped in, and nothing is saved until Save. The JSON textareas check the rule as they change
     and swap only #rule-check. Text the owner typed is escaped by default; no filter turns that
@@ -49,6 +49,7 @@
     <p role="alert"><code>{{ error.pointer }}</code> {{ error.detail }}</p>
     {%- endfor %}
   </fieldset>
+  {%- include "_shadow.html" %}
   <fieldset>
     <legend>Trigger and condition</legend>
     {%- match draft.watch %}
@@ -133,8 +134,11 @@
   </details>
   <p>
     <button type="submit" name="action" value="validate">Check</button>
+    <button type="submit" name="action" value="dry_run">Test against last 24 h</button>
     <button type="submit" name="action" value="save">Save</button>
+    <button type="submit" name="action" value="save_shadow">Save as shadow</button>
   </p>
+  {%- include "_dry_run.html" %}
 </form>
 </div>
 {%- endblock %}

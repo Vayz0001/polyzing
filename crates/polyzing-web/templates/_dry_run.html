@@ -1,0 +1,31 @@
+{#- The rule editor's dry run (U48): the draft decided over the last 24 h of stored rows by the
+    engine's own evaluator, frequency limits included, with the first matches rendered as their
+    alerts would read. Every value is escaped; rendered alerts are shown as text in <pre>. -#}
+{%- if let Some(run) = dry_run %}
+<section id="dry-run" class="dry-run" aria-labelledby="dry-run-heading">
+  <h2 id="dry-run-heading">Tested against the last 24 h</h2>
+  <p>Coverage: <strong>{{ run.coverage }}</strong>. Read {{ run.scanned }} stored events{% if run.truncated %}, the first of more: the counts are a lower bound{% endif %}.</p>
+  {%- if let Some(hint) = run.hint %}
+  <p role="status">{{ hint }}</p>
+  <p><button type="submit" name="action" value="save_shadow">Save as shadow</button></p>
+  {%- endif %}
+  {%- if run.unreadable > 0 %}
+  <p role="alert">{{ run.unreadable }} stored events could not be read back and were left out.</p>
+  {%- endif %}
+  <p>{{ run.matches }} matches: {{ run.fires }} would fire and {{ run.suppressed }} would be stopped by the rule's frequency limits. About {{ run.per_day }} fires a day.</p>
+  {%- if !run.results.is_empty() %}
+  <ol class="dry-run-results">
+    {%- for row in run.results %}
+    <li>
+      <p><time datetime="{{ row.occurred_at }}">{{ row.occurred_at }}</time>: {{ row.decision }}{% if let Some(reason) = row.reason %} ({{ reason }}){% endif %}</p>
+      {%- if let Some(text) = row.rendered %}
+      <pre>{{ text }}</pre>
+      {%- else %}
+      <p>This alert could not be rendered.</p>
+      {%- endif %}
+    </li>
+    {%- endfor %}
+  </ol>
+  {%- endif %}
+</section>
+{%- endif %}

@@ -2326,13 +2326,285 @@ components:
                 format: date-time
     Explanation:
       type: object
-      description: Defined by U48 when it builds the endpoint.
+      description: |-
+        One rule's decision on one stored event (A §6.8; U48): the alert or suppressions the
+        engine recorded, else a simulation with the rule version active when the event was
+        committed and the tenant's current lists and mutes, labelled as one. Delivery rows and
+        predicted route outcomes need alerts:read as well; `deliveries_shown` says whether they
+        were included.
+      required: [event_id, fact_key, rule_id, decision, label, deliveries_shown, recorded, simulation]
+      additionalProperties: false
+      properties:
+        event_id:
+          type: string
+        fact_key:
+          type: string
+        rule_id:
+          type: string
+        decision:
+          type: string
+          enum: [recorded, simulated]
+        label:
+          type: string
+          description: What the decision is and what a simulation used
+        deliveries_shown:
+          type: boolean
+        recorded:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [alert, deliveries, suppressions]
+              additionalProperties: false
+              properties:
+                alert:
+                  oneOf:
+                    - type: 'null'
+                    - type: object
+                      required: [id, rule_version, severity, state, created_at, transitions]
+                      additionalProperties: false
+                      properties:
+                        id:
+                          type: string
+                        rule_version:
+                          type: integer
+                          minimum: 1
+                        severity:
+                          $ref: '#/components/schemas/Severity'
+                        state:
+                          type: string
+                          enum: [open, cleared, retracted]
+                        created_at:
+                          type: string
+                          format: date-time
+                        transitions:
+                          type: array
+                          items:
+                            type: object
+                            required: [n, type, at, rule_version, severity]
+                            additionalProperties: false
+                            properties:
+                              n:
+                                type: integer
+                                minimum: 1
+                              type:
+                                type: string
+                              at:
+                                type: string
+                                format: date-time
+                              rule_version:
+                                type: integer
+                                minimum: 1
+                              severity:
+                                $ref: '#/components/schemas/Severity'
+                deliveries:
+                  description: Null without alerts:read, or when no alert was recorded
+                  oneOf:
+                    - type: 'null'
+                    - type: array
+                      items:
+                        type: object
+                        required: [destination_id, status, reason, attempts, created_at]
+                        additionalProperties: false
+                        properties:
+                          destination_id:
+                            type: string
+                          status:
+                            type: string
+                            enum: [filtered, skipped, held, muted, quiet_skipped, digested, pending, leased, retrying, sent, failed, expired]
+                          reason:
+                            type: [string, 'null']
+                          attempts:
+                            type: integer
+                            minimum: 0
+                          created_at:
+                            type: string
+                            format: date-time
+                suppressions:
+                  type: array
+                  items:
+                    type: object
+                    required: [version, reason, at]
+                    additionalProperties: false
+                    properties:
+                      version:
+                        type: integer
+                        minimum: 1
+                      reason:
+                        type: string
+                      at:
+                        type: string
+                        format: date-time
+        simulation:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [version, trace]
+              additionalProperties: false
+              properties:
+                version:
+                  type: integer
+                  minimum: 1
+                trace:
+                  $ref: '#/components/schemas/DryRunTrace'
     DryRunRequest:
       type: object
-      description: Defined by U48 when it builds the endpoint.
+      description: |-
+        A rule to decide over the window's stored rows without saving it (A §6.8; U48). Unknown
+        members are refused, here and in `rule`, whose problems point under `/rule`.
+      required: [rule]
+      additionalProperties: false
+      properties:
+        rule:
+          type: object
+          description: A rule document, as `POST /v1/rules` takes it
+        window:
+          type: string
+          enum: [24h, 7d]
+          default: 24h
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 20
+          default: 20
+          description: How many matches are returned rendered; the counts cover every match
     DryRunResult:
       type: object
-      description: Defined by U48 when it builds the endpoint.
+      description: |-
+        The rule decided by the engine's own evaluator over the window's stored rows, frequency
+        limits simulated from an empty state (A §6.8; U48). Connector and system rules read the
+        tenant's own events; other kinds read public rows only through the tenant's own lists.
+        `coverage: none` means no stored data covers the window, so 0 matches says nothing:
+        `suggest_shadow` is true and `shadow` names the status change that makes a shadow rule.
+      required: [trigger, window, from, to, coverage, scanned, truncated, unreadable, matches, fires, suppressed, estimated_fires_per_day, suggest_shadow, hint, shadow, results]
+      additionalProperties: false
+      properties:
+        trigger:
+          type: string
+        window:
+          type: string
+          enum: [24h, 7d]
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        coverage:
+          type: string
+          enum: [none, partial, full]
+        scanned:
+          type: integer
+          minimum: 0
+          description: Stored rows read; at most 10,000
+        truncated:
+          type: boolean
+          description: More rows were stored than were read, so the counts are a lower bound
+        unreadable:
+          type: integer
+          minimum: 0
+          description: Stored rows that could not be read back as events and were left out
+        matches:
+          type: integer
+          minimum: 0
+        fires:
+          type: integer
+          minimum: 0
+        suppressed:
+          type: integer
+          minimum: 0
+          description: Matches the rule's frequency limits would stop
+        estimated_fires_per_day:
+          type: integer
+          minimum: 0
+        suggest_shadow:
+          type: boolean
+        hint:
+          type: [string, 'null']
+        shadow:
+          description: How to make the rule a shadow rule once saved; null unless suggested
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [href, method, body]
+              additionalProperties: false
+              properties:
+                href:
+                  type: string
+                method:
+                  type: string
+                body:
+                  type: object
+        results:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required: [event_id, fact_key, occurred_at, trace, rendered]
+            additionalProperties: false
+            properties:
+              event_id:
+                type: string
+              fact_key:
+                type: string
+              occurred_at:
+                type: string
+                format: date-time
+              trace:
+                $ref: '#/components/schemas/DryRunTrace'
+              rendered:
+                type: [string, 'null']
+                description: The alert as its first route would show it; null when it cannot be rendered
+    DryRunTrace:
+      type: object
+      description: |-
+        One rule on one event (U48): each `where` leaf's own result with its pointer, what the
+        rule did, and each route's predicted outcome (null in explain without alerts:read).
+      required: [decision, matched, reason, severity, leaves, routes]
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum: [not_triggered, not_matched, suppressed, fires]
+        matched:
+          type: [string, 'null']
+          enum: ['true', unknown, null]
+        reason:
+          type: [string, 'null']
+          description: Why a suppressed match was stopped
+        severity:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/Severity'
+        leaves:
+          type: array
+          items:
+            type: object
+            required: [pointer, field, result]
+            additionalProperties: false
+            properties:
+              pointer:
+                type: string
+              field:
+                type: string
+              result:
+                type: string
+                enum: ['true', unknown, 'false']
+        routes:
+          oneOf:
+            - type: 'null'
+            - type: array
+              items:
+                type: object
+                required: [destination_id, outcome, reason]
+                additionalProperties: false
+                properties:
+                  destination_id:
+                    type: string
+                  outcome:
+                    type: string
+                    enum: [filtered, skipped, held, muted, quiet_skipped, digested, pending]
+                  reason:
+                    type: [string, 'null']
     SaveActivation:
       type: object
       description: |-

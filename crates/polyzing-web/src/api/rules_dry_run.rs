@@ -1,22 +1,1176 @@
 //! `POST /v1/rules/dry-run` over stored events with its coverage, and `GET /v1/events/{id}/explain`
 //! (A §6.8, milestone 2).
 //!
-//! Stub: U48. Frozen by U00b3: the signature of `routes` and the paths it registers.
+//! A dry run compiles the posted rule against the tenant's config, reads the window's stored rows
+//! and decides them with `polyzing_core::rules::trace::dry_run`, which is the engine's own
+//! evaluator: trigger, `where`, gate and route policy, with frequency limits simulated over the
+//! window. Connector and system rules read the tenant's own events. Every other kind reads public
+//! rows only through [`PublicReplay`], which selects them through the tenant's own lists and
+//! follows, so a dry run never shows rows stored only because another tenant follows them; without
+//! one the coverage is `none` and the answer suggests a shadow rule instead of reporting 0
+//! matches. Reads run on the web's read connections, which stop a read after 2 s
+//! (`StoreError::TimedOut`, answered 503).
+//!
+//! Explain answers the recorded decision of one rule on one stored event, the alert or
+//! suppressions the engine committed, or else a simulation labelled as one, with the rule version
+//! active when the event was committed and the tenant's current lists and mutes. Both need
+//! `rules:read`; delivery rows and predicted route outcomes also need `alerts:read`. The tenant comes
+//! from the credentials only.
+//!
+//! [`shadow_matches`] is the rule editor's shadow panel: a shadow rule's matches in the last hour,
+//! before frequency limits, with the first 20 rendered in the rule's first route's format.
+//!
+//! Frozen by U00b3: the signature of `routes` and the paths it registers.
 
-use axum::Router;
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::future::try_join_all;
+use polyzing_core::clock::UtcMillis;
+use polyzing_core::destination::DestinationClass;
+use polyzing_core::entitlements::{Cap, Limits};
+use polyzing_core::event::alert::{AlertTransition, TransitionKind, alert_id, transition_id};
+use polyzing_core::event::connector::ConnectorEventIn;
+use polyzing_core::event::envelope::{Envelope, Finality, SchemaVersion, SourceRef};
+use polyzing_core::event::json::alert_v1;
+use polyzing_core::event::kinds::{EventKind, MarketLink, MarketRef, SystemEvent};
+use polyzing_core::ids::{
+    ConfigRevision, DestinationId, EventId, ListId, ProtocolVersion, RuleId, RuleVersion, SourceId,
+    StateGeneration, TenantId,
+};
+use polyzing_core::render::format::{HumanAlert, RenderSpec};
+use polyzing_core::render::text;
+use polyzing_core::rules::ast::{ListKind, RuleBody, RuleStatus};
+use polyzing_core::rules::catalog::{SYSTEM_KINDS, TriggerKind, facts};
+use polyzing_core::rules::compile::{
+    AnyRules, CompiledRule, DestinationRef, RefResolver, compile, parse_json,
+};
+use polyzing_core::rules::eval::Tri;
+use polyzing_core::rules::firing::{Matched, Suppression};
+use polyzing_core::rules::index::{CompiledSet, ListMembers, RuleMode, SetRule};
+use polyzing_core::rules::mute::MuteSet;
+use polyzing_core::rules::policy::{
+    DestinationPolicy, DigestCause, Notify, PolicySnapshot, RouteOutcome,
+};
+use polyzing_core::rules::trace::{Decision, Trace, coverage, dry_run, fires_per_day};
+use polyzing_core::seams::{Coverage, PublicReplayError};
+use polyzing_core::severity::{Scope, Severity};
+use polyzing_core::time::parse_rfc3339;
+use polyzing_store::alerts::{AlertDetail, AlertState};
+use polyzing_store::auth::ApiScope;
+use polyzing_store::error::StoreError;
+use polyzing_store::events::StoredEvent;
+use polyzing_store::outbox::{DeliveryRecord, DeliveryStatus};
+use polyzing_store::rules::{ConfigSnapshot, StoredRule, StoredRuleVersion, SuppressionRow};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 
+use super::rules::{
+    ApiError, Reply, allow, internal, invalid, not_found, parse_body, parse_id, read_json,
+    store_error, time,
+};
 use crate::ctx::{AppCtx, WebStore};
-use crate::not_implemented::not_implemented;
+use crate::principal::Principal;
+use crate::problem::{FieldError, Problem, limit_kind_name};
 
-/// The unit that builds this module's endpoints.
-const UNIT: &str = "U48";
+/// The most matches a dry run returns rendered, and the most a shadow panel renders.
+pub(crate) const RENDERED_MAX: u32 = 20;
+
+/// The most stored rows one dry run reads of each kind; past it the answer says `truncated`.
+const SCAN_LIMIT: NonZeroU32 = NonZeroU32::MIN.saturating_add(9_999);
+
+/// The window a shadow panel counts over.
+const SHADOW_WINDOW: Duration = Duration::from_secs(3_600);
+
+/// How many suppressions are kept per rule (A §7.8): a shadow count that reads them all is a
+/// lower bound.
+const SUPPRESSIONS_KEPT: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
+
+/// How much earlier than a shadow match a public row may have occurred: chain facts reach the
+/// engine after their block time.
+const PUBLIC_LAG: Duration = Duration::from_secs(3_600);
+
+/// The id a dry-run rule takes: it is not stored, so it has none of its own.
+const DRY_RUN_RULE: RuleId = RuleId::from_uuid(uuid::Uuid::nil());
 
 /// This module's routes:
 /// - `POST /v1/rules/dry-run`
 /// - `GET /v1/events/{id}/explain`
 pub fn routes<S: WebStore>() -> Router<AppCtx<S>> {
     Router::new()
-        .route("/v1/rules/dry-run", post(not_implemented(UNIT)))
-        .route("/v1/events/{id}/explain", get(not_implemented(UNIT)))
+        .route("/v1/rules/dry-run", post(dry_run_rule::<S>))
+        .route("/v1/events/{id}/explain", get(explain::<S>))
+}
+
+// --- Dry run -----------------------------------------------------------------------------------
+
+/// The body of `POST /v1/rules/dry-run`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DryRunIn {
+    rule: Value,
+    #[serde(default)]
+    window: DryRunWindow,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// How far back a dry run reads.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+enum DryRunWindow {
+    /// The last 24 hours.
+    #[default]
+    #[serde(rename = "24h")]
+    Day,
+    /// The last 7 days.
+    #[serde(rename = "7d")]
+    Week,
+}
+
+impl DryRunWindow {
+    const fn duration(self) -> Duration {
+        match self {
+            Self::Day => Duration::from_secs(86_400),
+            Self::Week => Duration::from_secs(7 * 86_400),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "24h",
+            Self::Week => "7d",
+        }
+    }
+}
+
+/// The rows a dry run decides, and how completely they cover the window.
+struct Rows {
+    events: Vec<Envelope>,
+    coverage: Coverage,
+    truncated: bool,
+    /// Stored rows that could not be read back as events: a storage bug, counted, not hidden.
+    unreadable: usize,
+}
+
+async fn dry_run_rule<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply {
+    let answer = dry_run_answer(&ctx, &principal, &read_json(body)?).await?;
+    Ok(Json(answer).into_response())
+}
+
+/// The answer of `POST /v1/rules/dry-run` to `principal` for the request body `body`; the rule
+/// editor's "Test against last 24 h" calls it in process.
+pub(crate) async fn dry_run_answer<S: WebStore>(
+    ctx: &AppCtx<S>,
+    principal: &Principal,
+    body: &Value,
+) -> Result<Value, ApiError> {
+    allow(principal, ApiScope::RulesRead)?;
+    let tenant = principal.tenant();
+    let input: DryRunIn = parse_body(body)?;
+    let limit = match input.limit {
+        None => RENDERED_MAX,
+        Some(limit @ 1..=RENDERED_MAX) => limit,
+        Some(_) => {
+            return Err(invalid("/limit", &format!("must be 1 to {RENDERED_MAX}")));
+        }
+    };
+    let body: RuleBody = parse_json(&input.rule).map_err(|error| {
+        Problem::Validation(vec![FieldError {
+            pointer: format!("/rule{}", error.pointer),
+            detail: error.problem.to_string(),
+        }])
+    })?;
+    let config = TenantConfig::load(ctx, tenant).await?;
+    let limits = ctx.entitlements.limits(tenant);
+    let rule = config.compile(&body, &limits).map_err(|errors| {
+        Problem::Validation(
+            errors
+                .into_iter()
+                .map(|error| FieldError {
+                    pointer: format!("/rule{}", error.pointer),
+                    detail: error.problem.to_string(),
+                })
+                .collect(),
+        )
+    })?;
+    let kind = body.trigger.kind;
+    let to = ctx.clock.now();
+    let window = input.window.duration();
+    let from = to.saturating_sub(window);
+    let rows = rows(ctx, tenant, kind, from, to).await?;
+    let set_rule = SetRule {
+        id: DRY_RUN_RULE,
+        version: RuleVersion::FIRST,
+        generation: StateGeneration::FIRST,
+        mode: RuleMode::Active,
+        rule,
+    };
+    let set = config.set(set_rule)?;
+    let traces = dry_run(&set, &rows.events, &limits);
+    let mut matches = 0_u64;
+    let mut fires = 0_u64;
+    let mut results = Vec::new();
+    let named = Named {
+        tenant,
+        rule: DRY_RUN_RULE,
+        version: RuleVersion::FIRST,
+        name: body.name.as_str(),
+        kind,
+    };
+    for trace in &traces {
+        if trace.decision.matched().is_none() {
+            continue;
+        }
+        matches += 1;
+        if matches!(trace.decision, Decision::Fires { .. }) {
+            fires += 1;
+        }
+        if results.len() < usize::try_from(limit).unwrap_or(usize::MAX) {
+            let Some(event) = rows.events.get(trace.event) else {
+                continue;
+            };
+            let rendered = rendered(&named, &set, &config, event, &trace.decision, to);
+            results.push(match_json(event, trace, rendered.as_deref(), true)?);
+        }
+    }
+    let suggest_shadow = rows.coverage == Coverage::None;
+    let hint = suggest_shadow.then(|| {
+        format!(
+            "No stored {} data covers this window: no stored data, try shadow. A shadow rule \
+             counts its live matches without alerts; save the rule, then set its status to \
+             shadow (the shadow link), or use \"Save as shadow\" in the editor.",
+            kind.as_str()
+        )
+    });
+    Ok(json!({
+        "trigger": kind.as_str(),
+        "window": input.window.as_str(),
+        "from": time(from)?,
+        "to": time(to)?,
+        "coverage": rows.coverage.as_str(),
+        "scanned": rows.events.len(),
+        "truncated": rows.truncated,
+        "unreadable": rows.unreadable,
+        "matches": matches,
+        "fires": fires,
+        "suppressed": matches - fires,
+        "estimated_fires_per_day": fires_per_day(fires, window),
+        "suggest_shadow": suggest_shadow,
+        "hint": hint,
+        "shadow": suggest_shadow.then(|| json!({
+            "href": "/v1/rules/{id}/status",
+            "method": "POST",
+            "body": {"status": "shadow"},
+        })),
+        "results": results,
+    }))
+}
+
+/// The window's stored rows a `kind` rule can match: the tenant's own events for connector and
+/// system rules, else public rows through the tenant's own lists.
+async fn rows<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    kind: TriggerKind,
+    from: UtcMillis,
+    to: UtcMillis,
+) -> Result<Rows, ApiError> {
+    match kind {
+        TriggerKind::Connector | TriggerKind::System => {
+            let stored = ctx
+                .store
+                .events_between(tenant, from, to, SCAN_LIMIT)
+                .await
+                .map_err(store_error)?;
+            let truncated = stored.len() >= usize::try_from(SCAN_LIMIT.get()).unwrap_or(0);
+            let (events, unreadable) = envelopes(&stored);
+            Ok(Rows {
+                events,
+                coverage: coverage(kind, None),
+                truncated,
+                unreadable,
+            })
+        }
+        _ => match ctx
+            .public_replay
+            .public_between(tenant, from, to, SCAN_LIMIT)
+            .await
+        {
+            Ok(page) => Ok(Rows {
+                coverage: coverage(kind, Some(&page.coverage)),
+                events: page.events,
+                truncated: page.truncated,
+                unreadable: 0,
+            }),
+            Err(PublicReplayError::NotConfigured) => Ok(Rows {
+                events: Vec::new(),
+                coverage: coverage(kind, None),
+                truncated: false,
+                unreadable: 0,
+            }),
+            Err(PublicReplayError::Unavailable) => {
+                Err(Problem::Unavailable { retry_after: None }.into())
+            }
+        },
+    }
+}
+
+/// The events of `stored` in order, and how many could not be read back.
+fn envelopes(stored: &[StoredEvent]) -> (Vec<Envelope>, usize) {
+    let mut events = Vec::with_capacity(stored.len());
+    let mut unreadable = 0;
+    for row in stored {
+        match envelope_of(row) {
+            Ok(event) => events.push(event),
+            Err(Unreadable(why)) => {
+                tracing::warn!(event = %row.id, why, "dry run: a stored event could not be read back");
+                unreadable += 1;
+            }
+        }
+    }
+    (events, unreadable)
+}
+
+// --- Explain -----------------------------------------------------------------------------------
+
+/// The query of `GET /v1/events/{id}/explain`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExplainQuery {
+    rule: String,
+}
+
+async fn explain<S: WebStore>(
+    State(ctx): State<AppCtx<S>>,
+    principal: Principal,
+    Path(id): Path<String>,
+    query: Result<Query<ExplainQuery>, QueryRejection>,
+) -> Reply {
+    allow(&principal, ApiScope::RulesRead)?;
+    let detail = principal.require(ApiScope::AlertsRead).is_ok();
+    let tenant = principal.tenant();
+    let Query(query) = query.map_err(|_| invalid("/rule", "give the rule to explain as ?rule="))?;
+    let id: EventId = parse_id(&id)?;
+    let rule_id: RuleId = parse_id(&query.rule)?;
+    let (event, rule) =
+        tokio::try_join!(ctx.store.event(tenant, id), ctx.store.rule(tenant, rule_id))
+            .map_err(store_error)?;
+    let (Some(stored), Some(rule)) = (event, rule) else {
+        return Err(not_found());
+    };
+    let (alert, suppressions) = tokio::try_join!(
+        ctx.store.alert_for_fact(tenant, rule.id, &stored.fact_key),
+        ctx.store
+            .suppressions_for_fact(tenant, rule.id, &stored.fact_key)
+    )
+    .map_err(store_error)?;
+    let mut body = json!({
+        "event_id": stored.id.to_string(),
+        "fact_key": stored.fact_key.as_str(),
+        "rule_id": rule.id.to_string(),
+        "deliveries_shown": detail,
+    });
+    if alert.is_some() || !suppressions.is_empty() {
+        body["decision"] = "recorded".into();
+        body["label"] = "The decision the engine recorded when it took the event.".into();
+        body["recorded"] = recorded_json(alert.as_ref(), &suppressions, detail)?;
+        body["simulation"] = Value::Null;
+        return Ok(Json(body).into_response());
+    }
+    let versions = ctx
+        .store
+        .rule_versions(tenant, rule.id)
+        .await
+        .map_err(store_error)?;
+    let (version, existed) = version_at(&versions, stored.observed_at).ok_or_else(not_found)?;
+    let event = envelope_of(&stored).map_err(|Unreadable(why)| internal(why))?;
+    let config = TenantConfig::load(&ctx, tenant).await?;
+    let limits = ctx.entitlements.limits(tenant);
+    let compiled = config.compile(&version.body, &limits).map_err(|errors| {
+        internal(format!(
+            "a stored rule version no longer compiles: {} problems",
+            errors.len()
+        ))
+    })?;
+    let mode = if rule.status == RuleStatus::Shadow {
+        RuleMode::Shadow
+    } else {
+        RuleMode::Active
+    };
+    let set = config.set(SetRule {
+        id: rule.id,
+        version: version.version,
+        generation: version.generation,
+        mode,
+        rule: compiled,
+    })?;
+    let traces = dry_run(&set, std::slice::from_ref(&event), &limits);
+    let trace = traces
+        .first()
+        .ok_or_else(|| internal("a dry run of one rule on one event gave no trace"))?;
+    let label = if existed {
+        format!(
+            "Not recorded: no alert or suppression of this rule on this event is stored. Simulated \
+             with version {}, the version active when the event was committed, and the current \
+             lists and mutes.",
+            version.version.get()
+        )
+    } else {
+        format!(
+            "Not recorded: the rule did not exist when the event was committed. Simulated with \
+             its first version, {}, and the current lists and mutes.",
+            version.version.get()
+        )
+    };
+    body["decision"] = "simulated".into();
+    body["label"] = label.into();
+    body["recorded"] = Value::Null;
+    body["simulation"] = json!({
+        "version": version.version.get(),
+        "trace": trace_json(trace, detail),
+    });
+    Ok(Json(body).into_response())
+}
+
+/// The version of `versions` (oldest first) in effect at `at`: the newest one active, or saved when
+/// never activated, by then, and whether one was; else the first version.
+fn version_at(versions: &[StoredRuleVersion], at: UtcMillis) -> Option<(&StoredRuleVersion, bool)> {
+    versions
+        .iter()
+        .rev()
+        .find(|version| version.activated_at.unwrap_or(version.saved_at) <= at)
+        .map(|version| (version, true))
+        .or_else(|| versions.first().map(|version| (version, false)))
+}
+
+/// The recorded alert, its delivery rows when `detail` allows, and the suppressions.
+fn recorded_json(
+    alert: Option<&AlertDetail>,
+    suppressions: &[SuppressionRow],
+    detail: bool,
+) -> Result<Value, ApiError> {
+    let alert_json = match alert {
+        None => Value::Null,
+        Some(alert) => {
+            let summary = &alert.summary;
+            let transitions = alert
+                .transitions
+                .iter()
+                .map(|row| {
+                    let transition = &row.transition;
+                    Ok(json!({
+                        "n": transition.n.get(),
+                        "type": transition.kind.type_name(),
+                        "at": time(transition.at)?,
+                        "rule_version": transition.rule_version.get(),
+                        "severity": transition.severity.as_str(),
+                    }))
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
+            let state = match summary.state {
+                AlertState::Open => "open",
+                AlertState::Cleared => "cleared",
+                AlertState::Retracted => "retracted",
+            };
+            json!({
+                "id": summary.id.to_string(),
+                "rule_version": summary.rule_version.get(),
+                "severity": summary.severity.as_str(),
+                "state": state,
+                "created_at": time(summary.created_at)?,
+                "transitions": transitions,
+            })
+        }
+    };
+    let deliveries = match alert {
+        Some(alert) if detail => Value::Array(
+            alert
+                .deliveries
+                .iter()
+                .map(delivery_json)
+                .collect::<Result<_, _>>()?,
+        ),
+        _ => Value::Null,
+    };
+    let suppressions = suppressions
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "version": row.version.get(),
+                "reason": row.reason.as_str(),
+                "at": time(row.at)?,
+            }))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(json!({
+        "alert": alert_json,
+        "deliveries": deliveries,
+        "suppressions": suppressions,
+    }))
+}
+
+/// One recorded delivery row: destination, status and its reason, attempts.
+fn delivery_json(row: &DeliveryRecord) -> Result<Value, ApiError> {
+    let (status, reason) = match row.status {
+        DeliveryStatus::Filtered => ("filtered", None),
+        DeliveryStatus::Skipped(reason) => ("skipped", Some(reason.as_str().to_owned())),
+        DeliveryStatus::Held(limit) => ("held", Some(limit_kind_name(limit).to_owned())),
+        DeliveryStatus::Muted(mute) => ("muted", Some(mute.to_string())),
+        DeliveryStatus::QuietSkipped => ("quiet_skipped", None),
+        DeliveryStatus::Digested { cause, .. } => ("digested", Some(cause_name(cause).to_owned())),
+        DeliveryStatus::Pending => ("pending", None),
+        DeliveryStatus::Leased => ("leased", None),
+        DeliveryStatus::Retrying(error) => ("retrying", error.map(|error| error.to_string())),
+        DeliveryStatus::Sent => ("sent", None),
+        DeliveryStatus::Failed(error) => ("failed", Some(error.to_string())),
+        DeliveryStatus::Expired => ("expired", None),
+    };
+    Ok(json!({
+        "destination_id": row.destination.to_string(),
+        "status": status,
+        "reason": reason,
+        "attempts": row.attempts,
+        "created_at": time(row.created_at)?,
+    }))
+}
+
+// --- Traces as JSON ----------------------------------------------------------------------------
+
+/// A matched event of a dry run: the event, its trace and how it would read.
+fn match_json(
+    event: &Envelope,
+    trace: &Trace,
+    rendered: Option<&str>,
+    routes: bool,
+) -> Result<Value, ApiError> {
+    Ok(json!({
+        "event_id": event.id.to_string(),
+        "fact_key": event.fact_key.as_str(),
+        "occurred_at": time(event.occurred_at)?,
+        "trace": trace_json(trace, routes),
+        "rendered": rendered,
+    }))
+}
+
+/// A trace: what the rule did, each leaf's result and, when `routes` allows, each route's
+/// predicted outcome.
+fn trace_json(trace: &Trace, routes: bool) -> Value {
+    let leaves: Vec<Value> = trace
+        .leaves
+        .iter()
+        .map(|leaf| {
+            json!({
+                "pointer": leaf.pointer,
+                "field": leaf.field.to_string(),
+                "result": tri_name(leaf.result),
+            })
+        })
+        .collect();
+    let matched = trace.decision.matched().map(|matched| match matched {
+        Matched::True => "true",
+        Matched::Unknown => "unknown",
+    });
+    let (decision, reason, severity, outcomes) = match &trace.decision {
+        Decision::NotTriggered => ("not_triggered", None, None, Vec::new()),
+        Decision::NotMatched => ("not_matched", None, None, Vec::new()),
+        Decision::Suppressed { reason, .. } => {
+            ("suppressed", Some(reason.as_str()), None, Vec::new())
+        }
+        Decision::Fires {
+            severity, routes, ..
+        } => ("fires", None, Some(severity.as_str()), routes.clone()),
+    };
+    let routes = routes.then(|| {
+        outcomes
+            .iter()
+            .map(|route| {
+                let (outcome, why) = outcome_name(&route.outcome);
+                json!({
+                    "destination_id": route.destination.to_string(),
+                    "outcome": outcome,
+                    "reason": why,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "decision": decision,
+        "matched": matched,
+        "reason": reason,
+        "severity": severity,
+        "leaves": leaves,
+        "routes": routes,
+    })
+}
+
+const fn tri_name(tri: Tri) -> &'static str {
+    match tri {
+        Tri::True => "true",
+        Tri::Unknown => "unknown",
+        Tri::False => "false",
+    }
+}
+
+/// A route outcome's name and its reason, as delivery rows name them.
+fn outcome_name(outcome: &RouteOutcome) -> (&'static str, Option<String>) {
+    match outcome {
+        RouteOutcome::Filtered => ("filtered", None),
+        RouteOutcome::Skipped => ("skipped", None),
+        RouteOutcome::Held(limit) => ("held", Some(limit_kind_name(*limit).to_owned())),
+        RouteOutcome::Muted(mute) => ("muted", Some(mute.to_string())),
+        RouteOutcome::QuietSkipped => ("quiet_skipped", None),
+        RouteOutcome::Digested { cause, .. } => ("digested", Some(cause_name(*cause).to_owned())),
+        RouteOutcome::Pending(Notify::Push) => ("pending", None),
+        RouteOutcome::Pending(Notify::Silent) => ("pending", Some("silent".to_owned())),
+    }
+}
+
+const fn cause_name(cause: DigestCause) -> &'static str {
+    match cause {
+        DigestCause::Route => "route",
+        DigestCause::Quiet => "quiet",
+        DigestCause::Flood => "flood",
+        DigestCause::Correction => "correction",
+    }
+}
+
+// --- Rendering ---------------------------------------------------------------------------------
+
+/// The rule a match is rendered for.
+struct Named<'a> {
+    tenant: TenantId,
+    rule: RuleId,
+    version: RuleVersion,
+    name: &'a str,
+    kind: TriggerKind,
+}
+
+/// A matched event as its alert would read, in the format of the rule's first route (the inbox's
+/// compact text without routes), or `None` when it cannot be rendered, which is logged.
+fn rendered(
+    named: &Named<'_>,
+    set: &CompiledSet,
+    config: &TenantConfig,
+    event: &Envelope,
+    decision: &Decision,
+    at: UtcMillis,
+) -> Option<String> {
+    let rule = set.rules().first()?;
+    let level = match decision {
+        Decision::Fires { severity, .. } => *severity,
+        _ => polyzing_core::rules::eval::severity(&rule.rule.severity, event),
+    };
+    match render(named, &rule.rule, config, event, level, at) {
+        Ok(text) => Some(text),
+        Err(why) => {
+            tracing::warn!(event = %event.id, why, "dry run: a match could not be rendered");
+            None
+        }
+    }
+}
+
+fn render(
+    named: &Named<'_>,
+    rule: &CompiledRule,
+    config: &TenantConfig,
+    event: &Envelope,
+    level: Severity,
+    at: UtcMillis,
+) -> Result<String, String> {
+    let facts = facts(event).map_err(|error| error.to_string())?;
+    let alert = alert_id(named.tenant, named.rule, &event.fact_key);
+    let transition = AlertTransition {
+        alert_id: alert,
+        id: transition_id(alert, NonZeroU32::MIN),
+        n: NonZeroU32::MIN,
+        kind: TransitionKind::Fired,
+        at,
+        rule_id: named.rule,
+        rule_version: named.version,
+        severity: level,
+        facts,
+        corrects: None,
+    };
+    let spec = match rule.routes.first() {
+        Some(route) => RenderSpec::resolve(
+            named.kind,
+            route.class,
+            route.format.as_ref(),
+            config.default_format(route.destination),
+        ),
+        None => RenderSpec::resolve(named.kind, DestinationClass::Human, None, None),
+    };
+    match spec {
+        RenderSpec::Human(format) => {
+            let alert = HumanAlert {
+                transition: &transition,
+                trigger: named.kind,
+                rule_name: named.name,
+            };
+            text::alert(&alert, &format, None).map_err(|error| error.to_string())
+        }
+        RenderSpec::Machine(format) => {
+            let event = format.include_event.then_some(event);
+            alert_v1(&transition, event)
+                .map(|payload| payload.to_string())
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+// --- Shadow rules ------------------------------------------------------------------------------
+
+/// A shadow rule's matches in the last hour, before frequency limits (A §6.8).
+pub(crate) struct ShadowMatches {
+    /// Shadow suppressions in the last hour.
+    pub(crate) count: usize,
+    /// Every kept suppression is a shadow match of the hour, so there may be more.
+    pub(crate) at_least: bool,
+    /// The first of them, oldest first, as their alerts would read; at most [`RENDERED_MAX`].
+    pub(crate) rendered: Vec<String>,
+    /// How many of the first ones could not be shown: their event is gone, or public rows are
+    /// not replayable in this process.
+    pub(crate) unshown: usize,
+}
+
+/// The shadow panel of `rule` at `now`: its recorded shadow suppressions of the last hour, the
+/// first [`RENDERED_MAX`] rendered with the rule's current version.
+pub(crate) async fn shadow_matches<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    rule: &StoredRule,
+) -> Result<ShadowMatches, StoreError> {
+    let now = ctx.clock.now();
+    let from = now.saturating_sub(SHADOW_WINDOW);
+    let kept = ctx
+        .store
+        .suppressions(tenant, rule.id, SUPPRESSIONS_KEPT)
+        .await?;
+    let at_least = kept.len() >= usize::try_from(SUPPRESSIONS_KEPT.get()).unwrap_or(usize::MAX)
+        && kept.last().is_some_and(|oldest| oldest.at >= from);
+    // Newest first, as stored; the panel shows the first ones of the hour.
+    let mut hour: Vec<&SuppressionRow> = kept
+        .iter()
+        .filter(|row| row.reason == Suppression::Shadow && row.at >= from)
+        .collect();
+    let count = hour.len();
+    hour.reverse();
+    hour.truncate(usize::try_from(RENDERED_MAX).unwrap_or(usize::MAX));
+    let events = shadow_events(ctx, tenant, &hour, from, now).await?;
+    let mut rendered = Vec::new();
+    let mut unshown = hour.len() - events.len();
+    if !events.is_empty() {
+        let config = TenantConfig::load_store(ctx, tenant).await?;
+        let limits = Limits {
+            any_rules: Cap::Unlimited,
+            ..ctx.entitlements.limits(tenant)
+        };
+        let body = &rule.current.body;
+        let named = Named {
+            tenant,
+            rule: rule.id,
+            version: rule.current.version,
+            name: body.name.as_str(),
+            kind: body.trigger.kind,
+        };
+        match config.compile(body, &limits) {
+            Ok(compiled) => {
+                for event in &events {
+                    let level = polyzing_core::rules::eval::severity(&compiled.severity, event);
+                    match render(&named, &compiled, &config, event, level, event.observed_at) {
+                        Ok(text) => rendered.push(text),
+                        Err(why) => {
+                            tracing::warn!(event = %event.id, why, "shadow: a match could not be rendered");
+                            unshown += 1;
+                        }
+                    }
+                }
+            }
+            Err(errors) => {
+                tracing::warn!(rule = %rule.id, problems = errors.len(), "shadow: the rule no longer compiles");
+                unshown = hour.len();
+            }
+        }
+    }
+    Ok(ShadowMatches {
+        count,
+        at_least,
+        rendered,
+        unshown,
+    })
+}
+
+/// The events of `rows` that can still be read, in their order: the tenant's own events by id,
+/// at most [`RENDERED_MAX`] point reads run together, and public rows through the tenant's own
+/// lists in one replay read.
+async fn shadow_events<S: WebStore>(
+    ctx: &AppCtx<S>,
+    tenant: TenantId,
+    rows: &[&SuppressionRow],
+    from: UtcMillis,
+    to: UtcMillis,
+) -> Result<Vec<Envelope>, StoreError> {
+    let own: Vec<EventId> = rows
+        .iter()
+        .filter_map(|row| row.fact.as_str().strip_prefix("evt:")?.parse().ok())
+        .collect();
+    let stored = try_join_all(own.iter().map(|id| ctx.store.event(tenant, *id))).await?;
+    let mut found: Vec<Envelope> = stored
+        .iter()
+        .flatten()
+        .filter_map(|row| envelope_of(row).ok())
+        .collect();
+    let public = rows
+        .iter()
+        .any(|row| !row.fact.as_str().starts_with("evt:"));
+    if public {
+        let limit = NonZeroU32::new(SCAN_LIMIT.get()).unwrap_or(NonZeroU32::MIN);
+        if let Ok(page) = ctx
+            .public_replay
+            .public_between(tenant, from.saturating_sub(PUBLIC_LAG), to, limit)
+            .await
+        {
+            found.extend(page.events);
+        }
+    }
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            found
+                .iter()
+                .find(|event| event.fact_key == row.fact)
+                .cloned()
+        })
+        .collect())
+}
+
+// --- The tenant's config -----------------------------------------------------------------------
+
+/// The tenant's config a dry run compiles against and decides with, read in one snapshot: lists,
+/// destinations with their quiet schedules, mutes, and the connector sources the API checks.
+struct TenantConfig {
+    snapshot: ConfigSnapshot,
+    sources: Vec<SourceId>,
+}
+
+impl TenantConfig {
+    async fn load<S: WebStore>(ctx: &AppCtx<S>, tenant: TenantId) -> Result<Self, ApiError> {
+        Self::load_store(ctx, tenant).await.map_err(store_error)
+    }
+
+    async fn load_store<S: WebStore>(
+        ctx: &AppCtx<S>,
+        tenant: TenantId,
+    ) -> Result<Self, StoreError> {
+        let (snapshot, sources) =
+            tokio::try_join!(ctx.store.snapshot(tenant), ctx.store.sources(tenant))?;
+        Ok(Self {
+            snapshot,
+            sources: sources.into_iter().map(|source| source.id).collect(),
+        })
+    }
+
+    /// `body` compiled against this config under `limits`, without counting `any` rules: a dry run
+    /// stores nothing.
+    fn compile(
+        &self,
+        body: &RuleBody,
+        limits: &Limits,
+    ) -> Result<CompiledRule, Vec<polyzing_core::rules::compile::RuleError>> {
+        compile(body, self, limits)
+    }
+
+    /// A set of `rule` alone with the tenant's lists and route policy.
+    fn set(&self, rule: SetRule) -> Result<CompiledSet, ApiError> {
+        let lists = self
+            .snapshot
+            .lists
+            .iter()
+            .map(|list| ListMembers {
+                id: list.id,
+                items: list
+                    .members
+                    .iter()
+                    .map(|member| member.item.clone())
+                    .collect(),
+            })
+            .collect();
+        CompiledSet::build(ConfigRevision::new(0), vec![rule], lists, self.policy())
+            .map_err(internal)
+    }
+
+    /// The route-policy snapshot as the engine builds it: every destination with the quiet
+    /// schedule its `inherit` routes follow, and every mute.
+    fn policy(&self) -> PolicySnapshot {
+        let snapshot = &self.snapshot;
+        let schedule = |id| {
+            snapshot
+                .schedules
+                .iter()
+                .find(|stored| Some(stored.id) == id)
+                .map(|stored| stored.schedule.clone())
+        };
+        let destinations = snapshot
+            .destinations
+            .iter()
+            .map(|destination| {
+                let policy = DestinationPolicy {
+                    class: destination.class,
+                    status: destination.status,
+                    digest_every: destination.digest_every,
+                    quiet: schedule(
+                        destination
+                            .quiet_schedule
+                            .or(snapshot.settings.default_quiet_schedule),
+                    ),
+                };
+                (destination.id, policy)
+            })
+            .collect();
+        let mutes = snapshot
+            .mutes
+            .iter()
+            .map(|mute| (mute.id, mute.body.clone()))
+            .collect();
+        PolicySnapshot::new(destinations, MuteSet::new(mutes))
+    }
+
+    fn default_format(&self, id: DestinationId) -> Option<&polyzing_core::rules::ast::RouteFormat> {
+        self.snapshot
+            .destinations
+            .iter()
+            .find(|destination| destination.id == id)
+            .and_then(|destination| destination.default_format.as_ref())
+    }
+}
+
+impl RefResolver for TenantConfig {
+    fn destination(&self, id: DestinationId) -> Option<DestinationRef<'_>> {
+        self.snapshot
+            .destinations
+            .iter()
+            .find(|destination| destination.id == id)
+            .map(|destination| DestinationRef {
+                class: destination.class,
+                mention_roles: destination.mentions.roles(),
+                mention_users: destination.mentions.users(),
+                // Route policy sends a Machine delivery that inherits a digest schedule now;
+                // the save refuses such a route, which a dry run need not.
+                inherited_quiet: None,
+            })
+    }
+
+    fn list(&self, id: ListId) -> Option<ListKind> {
+        self.snapshot
+            .lists
+            .iter()
+            .find(|list| list.id == id)
+            .map(|list| list.body.kind)
+    }
+
+    fn has_source(&self, id: SourceId) -> bool {
+        self.sources.contains(&id)
+    }
+
+    fn auto_route(&self) -> &[DestinationId] {
+        &[]
+    }
+
+    fn any_rules(&self) -> AnyRules {
+        AnyRules {
+            tenant: 0,
+            instance: 0,
+            instance_cap: Cap::Unlimited,
+        }
+    }
+}
+
+// --- Stored events back to envelopes -----------------------------------------------------------
+
+/// Why a stored event could not be read back: its payload does not have the shape
+/// `event_v1` writes.
+struct Unreadable(&'static str);
+
+/// The envelope the engine evaluated for a stored connector or system event, read back from its
+/// `polyzing.event/v1` payload with its market enrichment.
+fn envelope_of(stored: &StoredEvent) -> Result<Envelope, Unreadable> {
+    let payload = stored
+        .payload
+        .get("payload")
+        .and_then(Value::as_object)
+        .ok_or(Unreadable("no payload object"))?;
+    match stored.source {
+        Some(source) => connector_envelope(stored, source, payload),
+        None => system_envelope(stored, payload),
+    }
+}
+
+fn connector_envelope(
+    stored: &StoredEvent,
+    source: SourceId,
+    payload: &Map<String, Value>,
+) -> Result<Envelope, Unreadable> {
+    let present = |object: &Map<String, Value>, keys: &[&str]| -> Map<String, Value> {
+        keys.iter()
+            .filter_map(|key| {
+                object
+                    .get(*key)
+                    .filter(|value| !value.is_null())
+                    .map(|value| ((*key).to_owned(), value.clone()))
+            })
+            .collect()
+    };
+    let mut body = present(
+        payload,
+        &[
+            "kind",
+            "title",
+            "dedup_key",
+            "severity",
+            "occurred_at",
+            "body",
+            "tags",
+            "amounts",
+            "data",
+        ],
+    );
+    if let Some(subject) = payload.get("subject").and_then(Value::as_object) {
+        let mut fields = present(subject, &["wallet", "url"]);
+        if let Some(market) = subject.get("market").and_then(Value::as_object) {
+            fields.insert(
+                "market".to_owned(),
+                Value::Object(present(market, &["condition_id", "token_id"])),
+            );
+        }
+        if !fields.is_empty() {
+            body.insert("subject".to_owned(), Value::Object(fields));
+        }
+    }
+    let event: ConnectorEventIn =
+        serde_json::from_value(Value::Object(body)).map_err(|_| Unreadable("not an event body"))?;
+    let mut event = event
+        .parse(stored.id, stored.observed_at)
+        .map_err(|_| Unreadable("the event body does not parse"))?;
+    event.set_market(market_link(payload.get("market"))?);
+    let mut envelope =
+        Envelope::connector(stored.id, stored.tenant, source, stored.observed_at, event);
+    envelope.fact_key = stored.fact_key.clone();
+    Ok(envelope)
+}
+
+fn system_envelope(
+    stored: &StoredEvent,
+    payload: &Map<String, Value>,
+) -> Result<Envelope, Unreadable> {
+    let text = |key| payload.get(key).and_then(Value::as_str);
+    let kind = SYSTEM_KINDS
+        .iter()
+        .copied()
+        .find(|kind| Some(kind.as_str()) == text("kind"))
+        .ok_or(Unreadable("not a system kind"))?;
+    let severity = text("severity")
+        .and_then(|level| level.parse::<Severity>().ok())
+        .ok_or(Unreadable("no severity"))?;
+    let title = text("title").ok_or(Unreadable("no title"))?.to_owned();
+    let details = payload
+        .get("details")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Ok(Envelope {
+        schema: SchemaVersion::V1,
+        id: stored.id,
+        fact_key: stored.fact_key.clone(),
+        revision: 0,
+        scope: Scope::Tenant(stored.tenant),
+        source: SourceRef::System,
+        occurred_at: stored.occurred_at,
+        observed_at: stored.observed_at,
+        finality: Finality::NotApplicable,
+        delayed: false,
+        kind: EventKind::System(SystemEvent {
+            kind,
+            severity,
+            title,
+            details,
+        }),
+    })
+}
+
+/// A payload's market link: `null` is unknown, else a `known` market or a `combo` condition.
+fn market_link(link: Option<&Value>) -> Result<MarketLink, Unreadable> {
+    let Some(link) = link.and_then(Value::as_object) else {
+        return Ok(MarketLink::Unknown);
+    };
+    let text = |key| link.get(key).and_then(Value::as_str);
+    let condition_id = text("condition_id")
+        .and_then(|id| id.parse().ok())
+        .ok_or(Unreadable("a market link without a condition"))?;
+    match text("link") {
+        Some("combo") => Ok(MarketLink::Combo { condition_id }),
+        Some("known") => {
+            let tags = link
+                .get("tags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|tag| tag.as_str().and_then(|tag| tag.parse().ok()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Unreadable("a market tag does not parse"))?;
+            let end_date = match text("end_date") {
+                None => None,
+                Some(at) => Some(parse_rfc3339(at).map_err(|_| Unreadable("a bad end date"))?),
+            };
+            let protocol = match text("protocol") {
+                Some("ctf_v1") => ProtocolVersion::CtfV1,
+                Some("pm_v2") => ProtocolVersion::PmV2,
+                _ => return Err(Unreadable("an unknown protocol")),
+            };
+            Ok(MarketLink::Known(MarketRef {
+                condition_id,
+                question: text("question").unwrap_or_default().to_owned(),
+                outcome: text("outcome").map(str::to_owned),
+                tags,
+                end_date,
+                protocol,
+            }))
+        }
+        _ => Err(Unreadable("an unknown market link")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_is_24_hours_or_7_days() {
+        assert_eq!(DryRunWindow::default(), DryRunWindow::Day);
+        assert_eq!(DryRunWindow::Day.duration(), Duration::from_secs(86_400));
+        assert_eq!(DryRunWindow::Week.duration(), Duration::from_secs(604_800));
+        let parsed: DryRunWindow = serde_json::from_value(json!("7d")).unwrap();
+        assert_eq!(parsed, DryRunWindow::Week);
+        assert!(serde_json::from_value::<DryRunWindow>(json!("30d")).is_err());
+    }
+
+    #[test]
+    fn unknown_or_partial_market_links_do_not_read() {
+        assert!(matches!(market_link(None), Ok(MarketLink::Unknown)));
+        assert!(matches!(
+            market_link(Some(&Value::Null)),
+            Ok(MarketLink::Unknown)
+        ));
+        assert!(market_link(Some(&json!({"link": "known"}))).is_err());
+        assert!(market_link(Some(&json!({"link": "other", "condition_id": "x"}))).is_err());
+    }
 }
