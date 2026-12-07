@@ -10,9 +10,13 @@
 //!
 //! - **HTTP** is answered from the recording by request: a Polymarket request by its path and
 //!   query (the cache buster aside), an RPC call by its provider, method and params. Of several
-//!   recorded answers to one request (`latest`, `finalized`), the first that arrived at or after the
-//!   replay's time is given, else the last, so a timer that drifts a little still reads the chain
-//!   as it was then. A call the recording never saw is answered from the chain the recording shows
+//!   recorded answers to one request (`latest`, `finalized`), the one that arrived nearest the
+//!   replay's time is given: a replayed poll drifts a little either way from its live time, and
+//!   taking the first answer at or after it would read the next poll's answer whenever the replay
+//!   asks just after the live answer arrived. An RPC answer goes out when it arrived in the
+//!   recording ([`MAX_LATENCY`] after the call at most, at once when that is past), through the
+//!   fake RPC's timed answers, so a sweep takes as long in virtual time as it did live. A call the
+//!   recording never saw is answered from the chain the recording shows
 //!   (every log and header it holds, edited and extended as a scenario says, see below) and counted
 //!   in [`Outcome::misses`]; a Polymarket request it never saw gets 404 and is counted too.
 //! - **Frames** go out at their times: CLOB frames to the socket that watches the book token (the
@@ -21,13 +25,16 @@
 //!   and for logs the one log filter that takes every log the recorded subscription brought.
 //!   Subscribe answers are the fake's own.
 //! - **Sync** follows the recording format's rule and U45g's review: the clock moves at most 1 s
-//!   at a time, and before it moves the replay waits until the app has received every frame it was
-//!   pushed (counted per frame by the replay's own tap, so `PONG`s and RPC answers, which inflate
-//!   the tap's `received`, never stand in for one) and has taken every frame it received
-//!   ([`polyzing_net::tap::frame_progress`]). A chain frame taken is not yet applied, and a timer
-//!   that fired is not yet handled, and the app shows neither, so after RPC frames and after a move
-//!   that woke a timer the replay also waits until the clock's sleepers stop changing: every task
-//!   is back at a wait. That is a heuristic, not a proof (see the crate's handoff notes).
+//!   at a time, and before it moves, and before a chain frame goes out, the replay waits until
+//!   the app's readers received every frame it pushed (followed per frame by content, each copy
+//!   per socket it reached: an RPC notification by its result, a CLOB frame by its text; a frame
+//!   a reader drops fails the replay), the app took every frame received
+//!   ([`polyzing_net::tap::frame_progress`], read after), every Polymarket request ended (by URL)
+//!   and every RPC answer already due reached the app (by method and params). A chain frame taken
+//!   is not yet applied and a timer that fired is not yet handled, and the app acknowledges
+//!   neither yet: after those the replay also waits in one place (`Replay::acknowledged`), where
+//!   that acknowledgement plugs in once the requested seam lands. Until then it is a heuristic:
+//!   the clock's sleepers stop changing.
 //! - **Scenarios** build on the recording: [`Replay::schedule_log`] pushes a log at a time to every
 //!   log subscription whose filter takes it, [`Replay::skip_live_log`] keeps a recorded log from its
 //!   live delivery, [`Replay::edit_chain`] replaces or adds logs and receipts in every answer, and
@@ -38,9 +45,8 @@
 //! process: [`isolated`] runs a test again in a child process of its test binary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -71,9 +77,6 @@ use polyzing_testkit::fake_gamma::FakeGamma;
 use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
 
 use crate::app::{Client, HarnessError, InProcess, Method, Session};
 use crate::quiet::expect;
@@ -112,9 +115,6 @@ const SETTLE_SAMPLES: u32 = 3;
 /// re-arming a timer never stops changing them.
 const SETTLE_LIMIT: Duration = Duration::from_millis(250);
 
-/// How long a settle waits for the app's Polymarket requests to end.
-const ANSWER_LIMIT: Duration = Duration::from_secs(2);
-
 /// The JSON-RPC error a call the recording cannot answer gets.
 const NOT_RECORDED: i64 = -32_000;
 
@@ -139,6 +139,9 @@ pub enum ReplayError {
     /// The replay could not go on: what it waited for, and what it saw.
     #[error("replay stuck: {0}")]
     Stuck(String),
+    /// The app lost frames the replay pushed.
+    #[error("frames lost: {0}")]
+    Lost(String),
     /// The app ended with an error.
     #[error("the app failed: {0}")]
     App(String),
@@ -731,8 +734,9 @@ struct Shared {
     modelled: Mutex<Vec<String>>,
     /// Polymarket answers a scenario added, by request key, ahead of the recording's.
     added: Mutex<BTreeMap<String, Reply>>,
-    /// Whether every provider is frozen: their HTTPS endpoints answer 503.
-    frozen: AtomicBool,
+    /// RPC calls answered and not yet received by the app, by [`call_key`]: when each answer
+    /// is due, and the call's method and params.
+    calls: Mutex<HashMap<String, (UtcMillis, String)>>,
 }
 
 impl Shared {
@@ -745,6 +749,21 @@ impl Shared {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX)
+    }
+
+    /// The app received the answer to the call `key`.
+    fn answered(&self, key: &str) {
+        lock(&self.calls).remove(key);
+    }
+
+    /// The calls whose answers are due by now and not yet received.
+    fn due_calls(&self) -> Vec<String> {
+        let now = self.clock.now();
+        lock(&self.calls)
+            .values()
+            .filter(|(due, _)| *due <= now)
+            .map(|(_, call)| call.clone())
+            .collect()
     }
 
     fn missed(&self, what: String) {
@@ -767,9 +786,6 @@ type PathHandler = Box<dyn Fn(&Request) -> Reply + Send + Sync>;
 /// The most a recorded RPC answer is held back to arrive when it did, in virtual time: a call
 /// made earlier than recorded by more than a recorded answer's latency is not kept waiting for it.
 const MAX_LATENCY: Duration = Duration::from_secs(1);
-
-/// The largest request a replayed provider reads.
-const MAX_REQUEST_BYTES: usize = 1 << 20;
 
 /// One recorded provider's HTTP answers: its own, then the other providers' (chain data is the
 /// same whichever provider a call goes to, and the app may pick another one than live).
@@ -886,47 +902,24 @@ impl RpcAnswers {
         (reply, arrived)
     }
 
-    /// Answers one JSON-RPC request body: the HTTP status, its `Retry-After`, and the body.
-    async fn answer(&self, body: &[u8]) -> (u16, Option<u64>, String) {
-        if self.shared.frozen.load(Ordering::Acquire) {
-            return (503, None, String::new());
-        }
-        let Ok(request) = serde_json::from_slice::<Value>(body) else {
-            return (400, None, String::new());
-        };
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request["method"].as_str().unwrap_or_default();
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
-        let (reply, arrived) = self.reply(method, &params);
-        if let Some(arrived) = arrived {
-            let shared = &self.shared;
-            let now = shared.clock.now();
-            let due = shared
+    /// The answer to the call `key` of `method` with `params` and when it is due: when it
+    /// arrived in the recording, [`MAX_LATENCY`] after now at most, so a sweep takes as long in
+    /// virtual time as it did live.
+    fn timed(&self, key: String, method: &str, params: &Value) -> (RpcReply, Option<UtcMillis>) {
+        let (reply, arrived) = self.reply(method, params);
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let due = arrived.map(|arrived| {
+            shared
                 .started
                 .saturating_add(Duration::from_millis(arrived))
-                .min(now.saturating_add(MAX_LATENCY));
-            if due > now {
-                shared.clock.sleep_until(due).await;
-            }
-        }
-        match reply {
-            RpcReply::Result(result) => (
-                200,
-                None,
-                json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
-            ),
-            RpcReply::Error { code, message } => (
-                200,
-                None,
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-                    .to_string(),
-            ),
-            RpcReply::Status {
-                status,
-                retry_after,
-            } => (status, retry_after, String::new()),
-            RpcReply::Hang => (503, None, String::new()),
-        }
+                .min(now.saturating_add(MAX_LATENCY))
+        });
+        lock(&shared.calls).insert(
+            key,
+            (due.unwrap_or(now).max(now), format!("{method} {params}")),
+        );
+        (reply, due)
     }
 }
 
@@ -934,104 +927,6 @@ fn not_recorded() -> RpcReply {
     RpcReply::Error {
         code: NOT_RECORDED,
         message: "not in the recording".to_owned(),
-    }
-}
-
-/// A replayed provider's HTTPS endpoint on loopback over plain http: each call is answered as
-/// recorded, when its answer arrived in the recording ([`MAX_LATENCY`] at most), so a sweep
-/// takes as long in virtual time as it did live. The fake RPC answers calls at once, so it serves
-/// only the provider's socket.
-struct RpcServer {
-    addr: SocketAddr,
-    task: JoinHandle<()>,
-}
-
-impl RpcServer {
-    async fn spawn(answers: RpcAnswers) -> Result<Self, ReplayError> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let answers = Arc::new(answers);
-        let task = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => match accepted {
-                        Ok((stream, _)) => {
-                            let answers = Arc::clone(&answers);
-                            connections.spawn(async move {
-                                // A connection the app drops mid-request ends here: nothing to report.
-                                let _ = serve_connection(stream, &answers).await;
-                            });
-                        }
-                        Err(_) => return,
-                    },
-                    Some(_) = connections.join_next() => {}
-                }
-            }
-        });
-        Ok(Self { addr, task })
-    }
-
-    fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-}
-
-impl Drop for RpcServer {
-    fn drop(&mut self) {
-        // Aborting the accept task drops its connections' JoinSet, which aborts them too.
-        self.task.abort();
-    }
-}
-
-/// Serves HTTP/1.1 requests on one connection until the client closes it.
-async fn serve_connection(stream: TcpStream, answers: &RpcAnswers) -> std::io::Result<()> {
-    let (read, mut write) = stream.into_split();
-    let mut reader = BufReader::new(read);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            return Ok(());
-        }
-        let (mut length, mut close) = (0_usize, false);
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).await? == 0 {
-                return Ok(());
-            }
-            let header = line.trim_end();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':') {
-                let value = value.trim();
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = value.parse().unwrap_or(0);
-                } else if name.eq_ignore_ascii_case("connection") {
-                    close = value.eq_ignore_ascii_case("close");
-                }
-            }
-        }
-        if length > MAX_REQUEST_BYTES {
-            return Ok(());
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).await?;
-        let (status, retry_after, text) = answers.answer(&body).await;
-        let retry =
-            retry_after.map_or_else(String::new, |seconds| format!("retry-after: {seconds}\r\n"));
-        let head = format!(
-            "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n{retry}content-length: {}\r\n\r\n",
-            if status == 200 { "OK" } else { "Error" },
-            text.len()
-        );
-        write.write_all(head.as_bytes()).await?;
-        write.write_all(text.as_bytes()).await?;
-        write.flush().await?;
-        if close {
-            return Ok(());
-        }
     }
 }
 
@@ -1131,16 +1026,73 @@ fn tokens_answer(rows: &BTreeMap<String, Value>, request: &Request) -> Reply {
 
 // ---- the replay's tap ----
 
-/// Counts the frames the app's readers received that a replay pushes (every text frame but a
-/// `PONG` and a JSON-RPC answer, which the fakes send by themselves) and the app's Polymarket
-/// requests in flight.
+/// What the replay's tap follows: the frames it pushed until the app's readers receive them, and
+/// the app's requests until they end.
 struct Pushed {
     clock: Arc<dyn Clock>,
-    received: AtomicU64,
-    /// Polymarket requests the app started.
-    asked: AtomicU64,
-    /// Polymarket requests that ended, answered or failed.
-    answered: AtomicU64,
+    shared: Arc<Shared>,
+    /// Pushed frames not yet received, by [`frame_key`].
+    frames: Mutex<HashMap<String, Expected>>,
+    /// Frames a reader dropped for want of room: lost, so the replay fails.
+    lost: AtomicU64,
+    /// The app's Polymarket requests in flight, by URL: its cache buster makes each unique.
+    requests: Mutex<HashMap<String, u64>>,
+}
+
+/// How many copies of one pushed frame are still to arrive.
+#[derive(Debug, Default)]
+struct Expected {
+    /// Copies sent less copies received; below zero while a push is still counting its sockets.
+    copies: i64,
+    /// A push of it is under way: copies may arrive before it knows how many it sent.
+    open: bool,
+}
+
+/// The key a pushed frame is followed by: an `eth_subscription` notification's result, which the
+/// fake RPC wraps with its own subscription id, else the text as sent.
+fn frame_key(text: &str) -> String {
+    if text.contains("\"eth_subscription\"")
+        && let Ok(notification) = serde_json::from_str::<Value>(text)
+        && notification["method"] == "eth_subscription"
+    {
+        return notification["params"]["result"].to_string();
+    }
+    text.to_owned()
+}
+
+/// An RPC call's key: the provider's URL and the call's JSON-RPC id, which the app numbers
+/// apart for every call to a provider. Two calls of one method and params can be in flight at
+/// once, each due at another time, so the method and params are no key.
+fn call_key(url: &str, id: &Value) -> String {
+    format!("{} {id}", url.trim_end_matches('/'))
+}
+
+impl Pushed {
+    /// A push of the frame `key` starts: copies that arrive now count.
+    fn open(&self, key: &str) {
+        lock(&self.frames).entry(key.to_owned()).or_default().open = true;
+    }
+
+    /// The push of `key` ended, having sent `copies`.
+    fn sent(&self, key: &str, copies: usize) {
+        let mut frames = lock(&self.frames);
+        let expected = frames.entry(key.to_owned()).or_default();
+        expected.copies = expected
+            .copies
+            .saturating_add(i64::try_from(copies).unwrap_or(i64::MAX));
+        expected.open = false;
+        if expected.copies == 0 {
+            frames.remove(key);
+        }
+    }
+
+    /// Pushed copies not received yet.
+    fn unreceived(&self) -> i64 {
+        lock(&self.frames)
+            .values()
+            .map(|expected| expected.copies.max(0))
+            .sum()
+    }
 }
 
 impl Tap for Pushed {
@@ -1150,26 +1102,54 @@ impl Tap for Pushed {
 
     fn request(&self, request: &TappedRequest<'_>) {
         if !request.rpc {
-            self.asked.fetch_add(1, Ordering::AcqRel);
+            *lock(&self.requests)
+                .entry(request.url.to_string())
+                .or_default() += 1;
         }
     }
 
     fn http(&self, exchange: &TappedHttp<'_>) {
-        if !exchange.rpc {
-            self.answered.fetch_add(1, Ordering::AcqRel);
+        if exchange.rpc {
+            let call = exchange
+                .request_body
+                .and_then(|body| serde_json::from_slice::<Value>(body).ok());
+            if let Some(call) = call {
+                self.shared
+                    .answered(&call_key(exchange.url.as_str(), &call["id"]));
+            }
+            return;
         }
-    }
-
-    fn frame(&self, frame: &TappedFrame<'_>) {
-        if let TappedPayload::Text(text) = frame.payload {
-            let answer = text.contains("\"jsonrpc\"") && !text.contains("\"eth_subscription\"");
-            if text != "PONG" && !answer {
-                self.received.fetch_add(1, Ordering::AcqRel);
+        let mut requests = lock(&self.requests);
+        let url = exchange.url.to_string();
+        if let Some(count) = requests.get_mut(&url) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                requests.remove(&url);
             }
         }
     }
 
-    fn reader_dropped(&self, _dropped: u64) {}
+    fn frame(&self, frame: &TappedFrame<'_>) {
+        let TappedPayload::Text(text) = frame.payload else {
+            return;
+        };
+        let key = frame_key(text);
+        let mut frames = lock(&self.frames);
+        // A frame no push is waiting for is one the fakes sent by themselves (a `PONG`, an RPC
+        // answer), or a copy of a pushed frame the app took already: not counted.
+        if let Some(expected) = frames.get_mut(&key)
+            && (expected.open || expected.copies > 0)
+        {
+            expected.copies -= 1;
+            if expected.copies == 0 && !expected.open {
+                frames.remove(&key);
+            }
+        }
+    }
+
+    fn reader_dropped(&self, dropped: u64) {
+        self.lost.fetch_add(dropped, Ordering::AcqRel);
+    }
 }
 
 // ---- the replay ----
@@ -1235,10 +1215,8 @@ struct Fakes {
     data: FakeDataApi,
     gamma: FakeGamma,
     clob: FakeClob,
-    /// One per recorded provider, in the recording's order: their sockets.
+    /// One per recorded provider, in the recording's order.
     rpc: Vec<FakeRpc>,
-    /// Their HTTPS endpoints.
-    https: Vec<RpcServer>,
     discord: FakeDiscord,
 }
 
@@ -1255,12 +1233,12 @@ pub struct Replay {
     tenant: TenantId,
     tap: Arc<Pushed>,
     guard: Option<TapGuard>,
-    /// Frames pushed so far, each once per socket it went to.
-    pushed: u64,
     /// The next recorded frame.
     next: usize,
     /// Pushes a scenario scheduled, by time since the start and order.
     scheduled: BTreeMap<(u64, u64), Scheduled>,
+    /// Pushes scheduled so far: the next one's order, unique even after earlier ones went out.
+    scheduled_count: u64,
     /// Recorded live logs a scenario keeps back, by transaction and log index.
     skipped: BTreeSet<(String, String)>,
     /// The fake subscription's params each recorded subscription stands for.
@@ -1275,8 +1253,8 @@ pub struct Replay {
     timers_fired: bool,
     /// Recorded notifications whose subscription has no stand-in yet, in order.
     held: VecDeque<Held>,
-    /// Polymarket requests that never ended within [`ANSWER_LIMIT`].
-    written_off: u64,
+    /// Whether every provider is frozen.
+    frozen: bool,
 }
 
 /// A recorded notification held back until the app subscribes.
@@ -1304,7 +1282,7 @@ impl Replay {
             misses: Mutex::new(Vec::new()),
             modelled: Mutex::new(Vec::new()),
             added: Mutex::new(BTreeMap::new()),
-            frozen: AtomicBool::new(false),
+            calls: Mutex::new(HashMap::new()),
         });
         let fakes = spawn_fakes(&recording, &clock, &shared).await?;
         let dir = TempDir::new()?;
@@ -1313,9 +1291,10 @@ impl Replay {
         let tenant = save_rules(&recording, &pairs, &clock, &chat, options).await?;
         let tap = Arc::new(Pushed {
             clock: Arc::clone(&clock),
-            received: AtomicU64::new(0),
-            asked: AtomicU64::new(0),
-            answered: AtomicU64::new(0),
+            shared: Arc::clone(&shared),
+            frames: Mutex::new(HashMap::new()),
+            lost: AtomicU64::new(0),
+            requests: Mutex::new(HashMap::new()),
         });
         let guard = tap::install(Arc::clone(&tap) as Arc<dyn Tap>)?;
         let app = InProcess::start(pairs.clone(), Arc::clone(&clock)).await?;
@@ -1332,9 +1311,9 @@ impl Replay {
             tenant,
             tap,
             guard: Some(guard),
-            pushed: 0,
             next: 0,
             scheduled: BTreeMap::new(),
+            scheduled_count: 0,
             skipped: BTreeSet::new(),
             standing: HashMap::new(),
             brought,
@@ -1342,7 +1321,7 @@ impl Replay {
             chain_pushed: true,
             timers_fired: true,
             held: VecDeque::new(),
-            written_off: 0,
+            frozen: false,
         })
     }
 
@@ -1392,17 +1371,18 @@ impl Replay {
     /// takes it, after the recorded frames of that moment.
     pub fn schedule_log(&mut self, at: Duration, log: Value) {
         let at = u64::try_from(at.as_millis()).unwrap_or(u64::MAX);
-        let order = u64::try_from(self.scheduled.len()).unwrap_or(u64::MAX);
+        let order = self.scheduled_count;
+        self.scheduled_count = self.scheduled_count.saturating_add(1);
         self.scheduled.insert((at, order), Scheduled { log });
     }
 
-    /// Freezes every RPC provider: sockets stay open, nothing is answered or notified, their
-    /// HTTPS endpoints answer 503, and the recorded frames due meanwhile reach no socket.
+    /// Freezes every RPC provider: sockets stay open, nothing is answered or notified (HTTP calls
+    /// wait until thawed), and the recorded frames due meanwhile reach no socket.
     pub fn freeze_rpc(&mut self) {
         for rpc in &self.fakes.rpc {
             rpc.freeze();
         }
-        self.shared.frozen.store(true, Ordering::Release);
+        self.frozen = true;
     }
 
     /// Ends [`Replay::freeze_rpc`].
@@ -1410,7 +1390,7 @@ impl Replay {
         for rpc in &self.fakes.rpc {
             rpc.thaw();
         }
-        self.shared.frozen.store(false, Ordering::Release);
+        self.frozen = false;
     }
 
     /// Every recorded live log (`eth_subscription` result with topics), with its time since the
@@ -1545,79 +1525,47 @@ impl Replay {
         }
     }
 
-    /// Waits until the app received and took every frame pushed so far and, after chain frames,
-    /// until it is back at its waits ([`Replay::quiesce`]): before the clock moves.
+    /// Waits until the app received and took every frame pushed so far, got every answer due,
+    /// and, after chain frames or timers, applied and handled them ([`Replay::acknowledged`]):
+    /// before the clock moves and before a chain frame goes out, since the chain task does not
+    /// prefer its timers to its feed as the CLOB shard does.
     async fn settle(&mut self) -> Result<(), ReplayError> {
-        self.taken().await?;
-        let chain = std::mem::take(&mut self.chain_pushed);
-        if std::mem::take(&mut self.timers_fired) || chain {
-            self.quiesce().await;
-        }
-        if self.answered().await {
-            self.quiesce().await;
-        }
-        Ok(())
-    }
-
-    /// Waits until every Polymarket request the app started has ended, [`ANSWER_LIMIT`] at most:
-    /// the fakes answer at once, and the app's lookups wait on the clock. Whether any was in
-    /// flight. A request whose future the app dropped never ends: past the limit it is written off.
-    async fn answered(&mut self) -> bool {
-        let asked = self.tap.asked.load(Ordering::Acquire);
-        let answered = self
-            .tap
-            .answered
-            .load(Ordering::Acquire)
-            .saturating_add(self.written_off);
-        if answered >= asked {
-            return false;
-        }
-        let limit = SystemClock.now().saturating_add(ANSWER_LIMIT);
+        let mut busy =
+            std::mem::take(&mut self.chain_pushed) | std::mem::take(&mut self.timers_fired);
         loop {
-            SystemClock.sleep(SETTLE_SAMPLE).await;
-            let answered = self
-                .tap
-                .answered
-                .load(Ordering::Acquire)
-                .saturating_add(self.written_off);
-            if answered >= asked {
-                return true;
+            self.taken().await?;
+            let answered = self.answered().await?;
+            if !busy && !answered {
+                return Ok(());
             }
-            if SystemClock.now() >= limit {
-                self.written_off = self
-                    .written_off
-                    .saturating_add(asked.saturating_sub(answered));
-                return true;
-            }
+            // What the app took or got may start more: look again once it is handled.
+            self.acknowledged().await;
+            busy = false;
         }
-    }
-
-    /// Waits until the app took every frame and, after a timer fired, until it is back at its
-    /// waits: before a chain frame goes out, since the chain task does not prefer its timers to
-    /// its feed as the CLOB shard does.
-    async fn before_chain_frame(&mut self) -> Result<(), ReplayError> {
-        self.taken().await?;
-        if std::mem::take(&mut self.timers_fired) {
-            self.quiesce().await;
-        }
-        Ok(())
     }
 
     /// Waits until the app's readers received every frame pushed so far and its consumers took
-    /// every frame received.
+    /// every frame received. A frame a reader dropped fails the replay.
     async fn taken(&self) -> Result<(), ReplayError> {
         let deadline = SystemClock.now().saturating_add(PATIENCE);
         let mut looks: u32 = 0;
         loop {
-            let progress = tap::frame_progress();
-            let received = self.tap.received.load(Ordering::Acquire);
-            if received >= self.pushed && progress.caught_up() {
+            let lost = self.tap.lost.load(Ordering::Acquire);
+            if lost > 0 {
+                return Err(ReplayError::Lost(format!(
+                    "{lost} frames a reader had no room for"
+                )));
+            }
+            // Received first: a reader counts a frame in the tap's progress before it reports it,
+            // so once every pushed frame is reported, the progress read after covers them all.
+            let unreceived = self.tap.unreceived();
+            if unreceived == 0 && tap::frame_progress().caught_up() {
                 return Ok(());
             }
             if SystemClock.now() >= deadline {
                 return Err(ReplayError::Stuck(format!(
-                    "the app to take every frame: {received} of {} received, {progress:?}",
-                    self.pushed
+                    "the app to take every frame: {unreceived} pushed not received, {:?}",
+                    tap::frame_progress()
                 )));
             }
             looks = looks.saturating_add(1);
@@ -1629,10 +1577,34 @@ impl Replay {
         }
     }
 
-    /// Waits until the clock's sleepers stop changing for [`SETTLE_SAMPLES`] samples in a row,
-    /// [`SETTLE_LIMIT`] at most: every task that was busy is back at a wait. A heuristic: the app
-    /// shows nothing more exact.
-    async fn quiesce(&self) {
+    /// Waits until every Polymarket request the app started has ended and the app got every RPC
+    /// answer already due: the fakes answer the former at once, and the app's lookups wait on
+    /// the clock. Whether any was outstanding. One still outstanding after [`PATIENCE`] fails
+    /// the replay.
+    async fn answered(&self) -> Result<bool, ReplayError> {
+        let deadline = SystemClock.now().saturating_add(PATIENCE);
+        let mut waited = false;
+        loop {
+            let requests: Vec<String> = lock(&self.tap.requests).keys().cloned().collect();
+            let calls = self.shared.due_calls();
+            if requests.is_empty() && calls.is_empty() {
+                return Ok(waited);
+            }
+            if SystemClock.now() >= deadline {
+                return Err(ReplayError::Stuck(format!(
+                    "the app's requests to end: {requests:?}, calls {calls:?}"
+                )));
+            }
+            waited = true;
+            SystemClock.sleep(SETTLE_SAMPLE).await;
+        }
+    }
+
+    /// Waits until the app has applied the chain frames it took and handled the timers that
+    /// fired. The app's acknowledgement of both plugs in here (the seam amendment U38 requested);
+    /// until it lands, a heuristic: the clock's sleepers stop changing for [`SETTLE_SAMPLES`]
+    /// samples in a row, [`SETTLE_LIMIT`] at most, as every task that was busy is back at a wait.
+    async fn acknowledged(&self) {
         let limit = SystemClock.now().saturating_add(SETTLE_LIMIT);
         let mut seen = self.manual.pending_sleepers();
         let mut still = 0;
@@ -1691,14 +1663,13 @@ impl Replay {
             .unwrap_or_default();
         let deadline = SystemClock.now().saturating_add(PATIENCE);
         loop {
+            self.tap.open(data);
             let sent = self
                 .fakes
                 .clob
                 .send(|messages| subscribes(messages, &token), data);
+            self.tap.sent(data, sent);
             if sent > 0 {
-                self.pushed = self
-                    .pushed
-                    .saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
                 return Ok(());
             }
             if SystemClock.now() >= deadline {
@@ -1725,7 +1696,7 @@ impl Replay {
                 .push(format!("ws {seq}: every provider frozen"));
             return Ok(());
         }
-        self.before_chain_frame().await?;
+        self.settle().await?;
         if !self
             .held
             .iter()
@@ -1735,7 +1706,7 @@ impl Replay {
                 self.notify(&params, result, seq);
                 return Ok(());
             }
-            self.quiesce().await;
+            self.acknowledged().await;
         }
         self.held.push_back(Held {
             subscription: subscription.to_owned(),
@@ -1768,6 +1739,8 @@ impl Replay {
 
     /// Sends `result` to every fake subscription with `params`.
     fn notify(&mut self, params: &Value, result: Value, seq: u64) {
+        let key = result.to_string();
+        self.tap.open(&key);
         let sent: usize = self
             .fakes
             .rpc
@@ -1778,9 +1751,7 @@ impl Replay {
             self.unrouted
                 .push(format!("ws {seq}: its subscription is gone"));
         }
-        self.pushed = self
-            .pushed
-            .saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
+        self.tap.sent(&key, sent);
         self.chain_pushed = true;
     }
 
@@ -1794,7 +1765,9 @@ impl Replay {
                 .push(format!("scheduled log at {at} ms: every provider frozen"));
             return Ok(());
         }
-        self.before_chain_frame().await?;
+        self.settle().await?;
+        let key = log.to_string();
+        self.tap.open(&key);
         let sent: usize = self
             .fakes
             .rpc
@@ -1811,15 +1784,13 @@ impl Replay {
                 "scheduled log at {at} ms: no subscription takes it"
             ));
         }
-        self.pushed = self
-            .pushed
-            .saturating_add(u64::try_from(sent).unwrap_or(u64::MAX));
+        self.tap.sent(&key, sent);
         self.chain_pushed = true;
         Ok(())
     }
 
-    fn frozen(&self) -> bool {
-        self.shared.frozen.load(Ordering::Acquire)
+    const fn frozen(&self) -> bool {
+        self.frozen
     }
 
     /// The live fake subscription's params standing for the recorded `subscription`, which
@@ -1910,10 +1881,14 @@ async fn spawn_fakes(
     gamma.set_resets(false);
     let clob = FakeClob::spawn(Arc::clone(clock)).await?;
     let mut rpc = Vec::new();
-    let mut https = Vec::new();
     for provider in &recording.manifest.providers {
-        rpc.push(FakeRpc::spawn(Arc::clone(clock)).await?);
-        https.push(RpcServer::spawn(RpcAnswers::of(recording, &provider.label, shared)).await?);
+        let fake = FakeRpc::spawn(Arc::clone(clock)).await?;
+        let answers = RpcAnswers::of(recording, &provider.label, shared);
+        let url = fake.http_url();
+        fake.on_other_http_calls(move |id, method, params| {
+            answers.timed(call_key(&url, id), method, params)
+        });
+        rpc.push(fake);
     }
     serve_http(recording, &HttpSource::DataApi, shared, &|path, reply| {
         data.on(path, reply)
@@ -1949,7 +1924,6 @@ async fn spawn_fakes(
         gamma,
         clob,
         rpc,
-        https,
         discord,
     })
 }
@@ -1975,7 +1949,7 @@ fn env_pairs(fakes: &Fakes, data: &Path, extra: &[SourcePart]) -> Vec<(String, S
         ),
         (
             RPC_HTTPS.to_owned(),
-            join(fakes.https.iter().map(RpcServer::url).collect()),
+            join(fakes.rpc.iter().map(FakeRpc::http_url).collect()),
         ),
         (SOURCES.to_owned(), parts),
         (DISCORD_PROXY.to_owned(), fakes.discord.origin()),

@@ -236,6 +236,36 @@ fn trades_page(rows: &[FeedRow], request: &Request, now_s: u64) -> Reply {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_log_scheduled_after_an_earlier_one_went_out_keeps_every_pending_one() {
+    if !isolated("u38_m2::a_log_scheduled_after_an_earlier_one_went_out_keeps_every_pending_one")
+        .await
+        .unwrap()
+    {
+        return;
+    }
+    let recording = recording().await;
+    let mut replay = Replay::start(Arc::clone(&recording), &Options::default())
+        .await
+        .unwrap();
+    // Logs no subscription takes, so each one that goes out is reported unrouted at its time.
+    let log = |n: u8| json!({"address": format!("0x{}", "0d".repeat(20)), "topics": [format!("0x{n:064x}")]});
+    replay.schedule_log(Duration::from_secs(2), log(1));
+    replay.schedule_log(Duration::from_secs(4), log(2));
+    replay.play_until(Duration::from_secs(3)).await.unwrap();
+    replay.schedule_log(Duration::from_secs(4), log(3));
+    replay.play_until(Duration::from_secs(5)).await.unwrap();
+    let outcome = replay.finish().await.unwrap();
+    assert_eq!(
+        outcome.unrouted,
+        [
+            "scheduled log at 2000 ms: no subscription takes it",
+            "scheduled log at 4000 ms: no subscription takes it",
+            "scheduled log at 4000 ms: no subscription takes it",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_replays_give_the_same_alerts_as_the_recording() {
     if !isolated("u38_m2::two_replays_give_the_same_alerts_as_the_recording")
         .await
