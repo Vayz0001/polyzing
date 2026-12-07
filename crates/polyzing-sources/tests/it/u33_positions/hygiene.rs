@@ -1321,6 +1321,8 @@ enum Covered {
     BeforeTheAudit,
     /// While the audit's reads are out.
     WhileReadsAreOut,
+    /// After the audit's reads, which find the token's ledger, while the covering read is out.
+    BeforeItsAnswer,
 }
 
 /// A token never seen that `followed` gets 3 of at `SEED + 20`, in a log that lapses, while
@@ -1377,13 +1379,39 @@ async fn covered_after_reads_ran_out(covered: Covered) {
             harness.answering = true;
             harness.answer();
         }
+        Covered::BeforeItsAnswer => {
+            harness.answering = false;
+            audit(&mut harness);
+            assert_eq!(
+                probed_tokens(&harness, followed),
+                [12, 12],
+                "the audit reads"
+            );
+            let reads = hold_requests(&mut harness);
+            harness.release(&bought);
+            let point = hold_requests(&mut harness);
+            harness.requests = reads;
+            answer_at(&mut harness, |_| SEED + 30);
+            // Then the covering answer; every read after it fails.
+            let answers: Vec<_> = point
+                .iter()
+                .map(|(id, request)| (*id, harness.read(request)))
+                .collect();
+            harness.chain.failing = true;
+            for (id, answer) in answers {
+                let out = harness.tracker.answered(id, answer);
+                harness.take(out);
+            }
+            harness.answering = true;
+            harness.answer();
+        }
     }
-    harness.chain.failing = false;
     harness.finalize(SEED + 30);
     assert_eq!(
         harness.stored(followed, token(12)),
         Some((shares(4), KNOWN))
     );
+    harness.chain.failing = false;
     harness.finalize(SEED + 31);
     assert_eq!(
         harness.stored(followed, token(12)),
@@ -1399,6 +1427,11 @@ async fn a_covering_read_before_the_audit_retires_a_tokens_ran_out_ledger_reads(
 #[tokio::test]
 async fn a_covering_read_while_the_audits_ledger_reads_are_out_retires_them() {
     covered_after_reads_ran_out(Covered::WhileReadsAreOut).await;
+}
+
+#[tokio::test]
+async fn a_covering_read_answered_after_the_audits_ledger_reads_still_settles_its_position() {
+    covered_after_reads_ran_out(Covered::BeforeItsAnswer).await;
 }
 
 #[tokio::test]

@@ -1247,9 +1247,10 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         if probe.out > 0 {
             return;
         }
-        // A read at or past every given-up lapse paid what was owed meanwhile: nothing is left
-        // for these reads to find.
-        if probe.given_up.is_some() && owed.is_none() {
+        // A read at or past every given-up lapse paid what was owed meanwhile, or the wallet has
+        // a position of the token since, whose own reads honour what is owed (a read already out
+        // for it included): nothing is left for these reads to find.
+        if probe.given_up.is_some() && (owed.is_none() || !unseen) {
             self.probes.remove(&(wallet, token));
             return;
         }
@@ -1269,12 +1270,11 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
             warn!(%wallet, %token, "a lapsed token's ledger is not known; it is read again later");
         }
         if let Some(block) = probe.given_up {
-            if ran_out && unseen {
+            if ran_out {
                 return;
             }
             let holds = probe.holds;
             self.probes.remove(&(wallet, token));
-            // A late log may have brought the token meanwhile: it is `Unknown` whatever was found.
             let new = holds.map(|protocol| (protocol, before(block)));
             self.stall_lapse(wallet, token, block, new);
         }
@@ -2408,8 +2408,14 @@ impl<S: PositionStore + 'static> PositionTracker<S> {
         };
         let mut ran_out: Vec<(u64, TokenId)> = Vec::new();
         let mut seen = Vec::new();
-        for ((held, token), probe) in &self.probes {
-            if *held != wallet || probe.out > 0 || probe.given_up.is_none() {
+        // The map is ordered by wallet first: only this wallet's probes are visited.
+        let first = (wallet, TokenId::from_be_bytes([0; 32]));
+        let mine = self
+            .probes
+            .range(first..)
+            .take_while(|((held, _), _)| *held == wallet);
+        for ((_, token), probe) in mine {
+            if probe.out > 0 || probe.given_up.is_none() {
                 continue;
             }
             if book.pairs.contains_key(token) {
