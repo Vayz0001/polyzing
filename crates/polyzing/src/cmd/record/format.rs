@@ -26,7 +26,8 @@
 //! [`Writer`]'s halt channel.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
@@ -39,6 +40,7 @@ use polyzing_net::tap::{
     TappedFrame, TappedHttp, TappedOutcome, TappedPayload, TappedRequest, WS_FILE, WsEntry, WsKind,
     WsSource, base64_encode,
 };
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -664,11 +666,15 @@ impl State {
     }
 
     /// An RPC body or frame as it may be written: a JSON-RPC response or notification, or a batch
-    /// of them ([`rpc_shaped`]), whose every error keeps only its code, as a provider's error can
+    /// of them ([`rpc_shaped`]), with no object repeating a member name at any depth, whose every
+    /// error keeps only its numeric code, as a provider's error can
     /// echo the request's URL and its key, spelled any way JSON allows; then scrubbed of the RPC
     /// URLs' parts as a second layer. `None` for anything else, such as a gateway's own JSON
     /// error or text that is not JSON, which cannot be vouched for.
     fn cleared_rpc(&self, text: String) -> Option<String> {
+        // A repeated member is refused first: the value keeps only the last, and the text, written
+        // as it is when nothing in the value changes, would carry the earlier ones.
+        serde_json::from_str::<Unique>(&text).ok()?;
         let mut value: Value = serde_json::from_str(&text).ok()?;
         if !rpc_shaped(&value) {
             return None;
@@ -780,12 +786,13 @@ const RESPONSE_MEMBERS: [&str; 4] = ["jsonrpc", "id", "result", "error"];
 /// The members a JSON-RPC notification, such as a subscription's, may have.
 const NOTIFICATION_MEMBERS: [&str; 3] = ["jsonrpc", "method", "params"];
 
-/// Whether `value` is a JSON-RPC 2.0 response (an id and a result or an error) or notification (a
-/// method and params), or a batch of them, with no member besides those: any other shape, such
-/// as a gateway's `{"message": ...}`, could carry a key where nothing omits it.
+/// Whether `value` is a JSON-RPC 2.0 response (an id and either a result or an error) or
+/// notification (a method name and params), or a batch of one or more of them, with no member
+/// besides those: any other shape, such as a gateway's `{"message": ...}`, could carry a key
+/// where nothing omits it.
 fn rpc_shaped(value: &Value) -> bool {
     match value {
-        Value::Array(items) => items.iter().all(rpc_message),
+        Value::Array(items) => !items.is_empty() && items.iter().all(rpc_message),
         message => rpc_message(message),
     }
 }
@@ -797,14 +804,16 @@ fn rpc_message(value: &Value) -> bool {
     };
     let has = |name: &str| members.contains_key(name);
     let only = |allowed: &[&str]| members.keys().all(|name| allowed.contains(&name.as_str()));
-    let response = has("id") && (has("result") || has("error")) && only(&RESPONSE_MEMBERS);
-    let notification = has("method") && has("params") && only(&NOTIFICATION_MEMBERS);
+    let response = has("id") && (has("result") != has("error")) && only(&RESPONSE_MEMBERS);
+    let notification = members.get("method").is_some_and(Value::is_string)
+        && has("params")
+        && only(&NOTIFICATION_MEMBERS);
     members.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && (response || notification)
 }
 
-/// Replaces every member of every JSON-RPC error in `value`, one response or a batch, but a
-/// numeric code with [`OMITTED`], and an error that is not an object whole. Whether it changed
-/// anything.
+/// Rewrites every JSON-RPC error in `value`, one response or a batch, as its numeric code, if it
+/// has one, and a `message` of [`OMITTED`], so no other member name survives; an error that is
+/// not an object becomes [`OMITTED`] whole. Whether it changed anything.
 fn omit_errors(value: &mut Value) -> bool {
     match value {
         Value::Array(items) => {
@@ -816,14 +825,13 @@ fn omit_errors(value: &mut Value) -> bool {
         }
         Value::Object(fields) => match fields.get_mut("error") {
             Some(Value::Object(error)) => {
-                let mut changed = false;
-                for (name, member) in error.iter_mut() {
-                    if !(name == "code" && member.is_number()) {
-                        *member = Value::String(OMITTED.to_owned());
-                        changed = true;
-                    }
+                let code = error.get("code").filter(|code| code.is_number()).cloned();
+                error.clear();
+                if let Some(code) = code {
+                    error.insert("code".to_owned(), code);
                 }
-                changed
+                error.insert("message".to_owned(), Value::String(OMITTED.to_owned()));
+                true
             }
             Some(Value::Null) | None => false,
             Some(other) => {
@@ -832,6 +840,65 @@ fn omit_errors(value: &mut Value) -> bool {
             }
         },
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+/// Any JSON, refused when an object at any depth names a member twice, its escapes decoded.
+struct Unique;
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+struct UniqueVisitor;
+
+impl<'de> Visitor<'de> for UniqueVisitor {
+    type Value = Unique;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON with no member named twice in one object")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Unique, A::Error> {
+        while items.next_element::<Unique>()?.is_some() {}
+        Ok(Unique)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Unique, A::Error> {
+        let mut names = HashSet::new();
+        while let Some(name) = members.next_key::<String>()? {
+            if !names.insert(name) {
+                return Err(de::Error::custom("a member named twice"));
+            }
+            members.next_value::<Unique>()?;
+        }
+        Ok(Unique)
     }
 }
 
@@ -1213,7 +1280,7 @@ mod tests {
             bodies,
             vec![
                 Some(
-                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "omitted", "data": "omitted"}})
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "omitted"}})
                 ),
                 Some(
                     serde_json::json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32001, "message": "omitted"}})
@@ -1270,7 +1337,7 @@ mod tests {
         let error: Value = serde_json::from_str(http[5].body.as_deref().unwrap()).unwrap();
         assert_eq!(
             error,
-            serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"code": "omitted", "stack": "omitted"}})
+            serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"message": "omitted"}})
         );
         let kept: Value = serde_json::from_str(http[6].body.as_deref().unwrap()).unwrap();
         assert_eq!(kept["params"]["result"], "0x1");
@@ -1284,6 +1351,57 @@ mod tests {
             run.written.uncleared, 6,
             "five bodies and the RPC frame of no shape"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_messages_with_repeated_members_or_mixed_envelopes_are_left_out() {
+        let told = vec![
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"abc123"},"error":{"code":-32000}}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":2,"result":{"a":"abc123","a":"0x1"}}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":3,"res\u0075lt":"abc123","result":"0x1"}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":4,"result":"abc123","error":{"code":-1}}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","method":7,"params":["abc123"]}"#,
+            )),
+            Told::Http(short_key_call("[]")),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32000,"message":"x","data":"y","stack":"z"}}"#,
+            )),
+            Told::Http(short_key_call(
+                r#"{"jsonrpc":"2.0","id":6,"error":{"code":"abc123"}}"#,
+            )),
+            frame(
+                7,
+                r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"result":"abc123","result":"0x1"}}"#,
+            ),
+        ];
+        let run = write_all(u64::MAX, told).await;
+        let everything = format!("{}{}", run.http, run.ws);
+        assert!(!everything.contains("bc123"), "{everything}");
+        let http: Vec<HttpEntry> = entries(&run.http);
+        let omitted: Vec<bool> = http.iter().map(|entry| entry.body_omitted).collect();
+        assert_eq!(omitted, [true, true, true, true, true, true, false, false]);
+        let bodies: Vec<Value> = http[6..]
+            .iter()
+            .map(|entry| serde_json::from_str(entry.body.as_deref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                serde_json::json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32000, "message": "omitted"}}),
+                serde_json::json!({"jsonrpc": "2.0", "id": 6, "error": {"message": "omitted"}}),
+            ]
+        );
+        assert!(run.ws.is_empty(), "{}", run.ws);
+        assert_eq!(run.written.uncleared, 7, "six bodies and the frame");
     }
 
     #[tokio::test]
