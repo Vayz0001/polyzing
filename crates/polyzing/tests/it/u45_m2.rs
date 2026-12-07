@@ -2152,3 +2152,72 @@ async fn a_seeded_wallet_is_audited_an_hour_later() {
     assert!(reads(&fakes) > seeded);
     app.stop().await;
 }
+
+/// Waits, in real time, until `count` live subscriptions follow [`FOLLOWED`].
+async fn wallet_subscribed(fakes: &Fakes, count: usize) {
+    wait_for(PATIENCE, "the wallet's subscriptions", async || {
+        let open = wallet_subscriptions(fakes);
+        Ok(if open == count {
+            Ok(())
+        } else {
+            Err(format!("{open}"))
+        })
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewed_demand_counts_the_chain_quiet_from_the_new_demand() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let chain = serve_wallet_parts(&fakes, &manual);
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    let rule = app.wallet_rule().await;
+    wallet_subscribed(&fakes, 3).await;
+    // One head, then the rule goes and the chain idles for 30 s.
+    chain.step(&fakes.rpc, Vec::new()).await;
+    real_pause(QUIET).await;
+    app.call(Method::DELETE, &format!("/v1/rules/{rule}"), None, 204)
+        .await;
+    wait_for(PATIENCE, "no subscription left", async || {
+        pass(&manual, 1).await;
+        let open = fakes.rpc.subscriptions().len();
+        Ok(if open == 0 {
+            Ok(())
+        } else {
+            Err(format!("{open} subscriptions"))
+        })
+    })
+    .await
+    .unwrap();
+    pass(&manual, 30).await;
+    real_pause(QUIET).await;
+    let before = trade_reads(&fakes);
+
+    // Demand again, with no head yet: the old head says nothing about this run.
+    app.wallet_rule().await;
+    wallet_subscribed(&fakes, 3).await;
+    pass(&manual, 5).await;
+    real_pause(QUIET).await;
+    assert_eq!(trade_reads(&fakes), before, "read within 5 s of the demand");
+    let page = app.health_page().await;
+    assert_eq!(
+        state_of(&page, SourcePart::ChainHeads).as_deref(),
+        Some("starting"),
+        "{page}"
+    );
+    // Quiet for 10 s since the demand: the failover reads the trade feeds.
+    wait_for(CHAIN_PATIENCE, "a failover read", async || {
+        pass(&manual, 1).await;
+        Ok(if trade_reads(&fakes) > before {
+            Ok(())
+        } else {
+            Err("none yet".to_owned())
+        })
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}

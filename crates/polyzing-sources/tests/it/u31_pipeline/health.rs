@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use polyzing_core::clock::Clock;
 use polyzing_core::ids::BlockNumber;
-use polyzing_core::rules::interest::SourcePart;
+use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::SourcePart as HealthPart;
 use polyzing_sources::health::{ChainWatch, Condition, HEADS_STALE_AFTER};
 
@@ -389,4 +389,31 @@ async fn a_socket_head_below_a_taken_https_head_still_reaches_the_health() {
 
     rig.hold_facts(false);
     rig.settle().await;
+}
+
+/// A chain gone idle forgets its sockets' last head: on renewed demand health shows only a head
+/// a socket of the new run brought, so health and the failover poller count the quiet from the
+/// demand, not from the head before the chain idled.
+#[tokio::test]
+async fn renewed_demand_reads_no_head_until_a_socket_brings_one() {
+    let mut rig = Rig::new(trades()).await;
+    rig.start_live().await;
+    assert!(rig.health().head_received_at.is_some(), "precondition");
+    rig.set_interest(SourceInterest::default());
+    rig.until_quiet("the chain goes idle", 10, |rig| !rig.stats().connected)
+        .await;
+    assert_eq!(rig.health().head, None, "{:?}", rig.health());
+    assert_eq!(rig.health().head_received_at, None, "{:?}", rig.health());
+    let renewed_at = rig.clock.now();
+    rig.set_interest(trades());
+    rig.until_quiet("the chain connects again", 10, |rig| rig.stats().connected)
+        .await;
+    // Any head shown now came on a socket of the new run.
+    assert!(
+        rig.health()
+            .head_received_at
+            .is_none_or(|at| at >= renewed_at),
+        "{:?}",
+        rig.health()
+    );
 }
