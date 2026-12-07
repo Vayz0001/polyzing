@@ -962,13 +962,20 @@ impl<S: EngineStore> Core<S> {
     /// Publishes the union of every installed set's source interest (A §3.12).
     fn publish_interest(&self) {
         let mut total = SourceInterest::default();
-        for installed in self.tenants.values() {
+        for (tenant, installed) in &self.tenants {
             let interest = installed.set.interest();
             total.parts.extend(interest.parts);
             add_counts(&mut total.wallets, interest.wallets);
             add_counts(&mut total.tokens, interest.tokens);
             add_counts(&mut total.markets, interest.markets);
+            total
+                .detectors
+                .extend(installed.set.detector_registrations(*tenant));
         }
+        // Each set's registrations are sorted; the tenants come in no order.
+        total
+            .detectors
+            .sort_unstable_by_key(|one| (one.tenant, one.rule_id, one.rule_version, one.token));
         self.interest.send_replace(Arc::new(total));
     }
 }
