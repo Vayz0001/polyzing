@@ -992,10 +992,7 @@ impl RpcAnswers {
     fn reply(&self, method: &str, params: &Value) -> (RpcReply, Option<u64>) {
         let shared = &self.shared;
         let at = shared.offset();
-        let recorded = [&self.calls, &self.others]
-            .into_iter()
-            .find_map(|calls| calls.get(method)?.iter().find(|(asked, _)| asked == params))
-            .and_then(|(_, answers)| answer_at(answers, at))
+        let recorded = recorded_answer(&self.calls, &self.others, method, params, at)
             .map(|(t, reply)| (t, reply.clone()));
         let arrived = recorded.as_ref().map(|(t, _)| *t);
         let chain = lock(&shared.chain);
@@ -1073,6 +1070,21 @@ impl RpcAnswers {
         shared.timed(key, due.unwrap_or(now).max(now));
         (reply, due)
     }
+}
+
+/// The recorded answer to `method` with `params` nearest `at`, and when it arrived: from the
+/// provider's own answers `own` if it has any, else from the other providers' `others`.
+fn recorded_answer<'a>(
+    own: &'a BTreeMap<String, RecordedCalls>,
+    others: &'a BTreeMap<String, RecordedCalls>,
+    method: &str,
+    params: &Value,
+    at: u64,
+) -> Option<(u64, &'a RpcReply)> {
+    [own, others]
+        .into_iter()
+        .find_map(|calls| calls.get(method)?.iter().find(|(asked, _)| asked == params))
+        .and_then(|(_, answers)| answer_at(answers, at))
 }
 
 fn not_recorded() -> RpcReply {
@@ -2232,18 +2244,7 @@ impl Replay {
             // samples them.
             return;
         }
-        let limit = SystemClock.now().saturating_add(SETTLE_LIMIT);
-        let mut sleepers = self.manual.pending_sleepers();
-        let mut still = 0;
-        while still < SETTLE_SAMPLES && SystemClock.now() < limit {
-            SystemClock.sleep(SETTLE_SAMPLE).await;
-            let now = self.manual.pending_sleepers();
-            if now == sleepers {
-                still += 1;
-            } else {
-                (sleepers, still) = (now, 0);
-            }
-        }
+        quiesce(&self.watched).await;
         self.acknowledged_at.store(seen, Ordering::Release);
         self.acknowledged_books.store(books, Ordering::Release);
     }
@@ -2471,6 +2472,23 @@ impl Replay {
                 Some((*one).clone())
             }
             _ => None,
+        }
+    }
+}
+
+/// Waits until every task the app had busy is back at a wait: the clock's sleepers stop changing
+/// for [`SETTLE_SAMPLES`] samples in a row, [`SETTLE_LIMIT`] at most.
+async fn quiesce(watched: &Watched) {
+    let limit = SystemClock.now().saturating_add(SETTLE_LIMIT);
+    let mut sleepers = watched.manual.pending_sleepers();
+    let mut still = 0;
+    while still < SETTLE_SAMPLES && SystemClock.now() < limit {
+        SystemClock.sleep(SETTLE_SAMPLE).await;
+        let now = watched.manual.pending_sleepers();
+        if now == sleepers {
+            still += 1;
+        } else {
+            (sleepers, still) = (now, 0);
         }
     }
 }
