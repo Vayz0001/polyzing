@@ -50,9 +50,9 @@
 //!   and every notification after it with it, so none overtakes another. While one is held the
 //!   clock moves only toward the next RPC answer due, since the app may subscribe only once one
 //!   arrives (in the recording, its log subscriptions wait for the finalized block's answer, due
-//!   after the first log), so timers due on the way still fire; with no answer due it stands
-//!   still until the app subscribes, failing the replay after [`PATIENCE`] or once it moved
-//!   [`HELD_LIMIT`] that way. A freeze waits for the app to settle first.
+//!   after the first log), so timers due on the way still fire, and only toward one due within
+//!   [`HELD_LIMIT`] of the first hold; otherwise it stands still until the app subscribes or
+//!   such an answer is due, failing the replay after [`PATIENCE`]. A freeze waits for the app to settle first.
 //! - **Scenarios** build on the recording: [`Replay::schedule_log`] pushes a log at a time to every
 //!   log subscription whose filter takes it, [`Replay::skip_live_log`] keeps a recorded log from its
 //!   live delivery, [`Replay::edit_chain`] replaces or adds logs and receipts in every answer, and
@@ -2026,9 +2026,9 @@ impl Replay {
 
     /// Moves the clock to `t` since the start, a step at a time, each once the app has settled.
     /// While a recorded notification is held for want of its subscription, a step goes no
-    /// further than the next RPC answer due, and with none due the clock stands still until the
-    /// app subscribes ([`Replay::await_stand_ins`]); more than [`HELD_LIMIT`] of such steps
-    /// fails the replay.
+    /// further than the next RPC answer due, and only to one due within [`HELD_LIMIT`] of the
+    /// first hold ([`held_answer`]); with none the clock stands still until the app subscribes
+    /// or such an answer is due ([`Replay::await_stand_ins`]).
     async fn advance_to(&mut self, t: u64) -> Result<(), ReplayError> {
         let due = self.shared.started.saturating_add(Duration::from_millis(t));
         loop {
@@ -2046,19 +2046,13 @@ impl Replay {
             if !self.held.is_empty() {
                 // The app may subscribe only once an answer it waits for arrives (in the
                 // recording, the finalized block's, before its log subscriptions): the clock moves
-                // toward the next answer due, timers on the way included, and with none due it
-                // stands still until the app subscribes.
+                // toward the next answer due by the hold's limit, timers on the way included, and
+                // otherwise stands still until the app subscribes or such an answer is due.
                 let since = *self.held_since.get_or_insert(now);
-                if now >= since.saturating_add(HELD_LIMIT) {
-                    return Err(self.held_stuck(&format!(
-                        "{} s virtual after the first was held",
-                        HELD_LIMIT.as_secs()
-                    )));
-                }
-                match self.shared.next_due_after(now) {
+                match held_answer(now, since, self.shared.next_due_after(now)) {
                     Some(next) => step = step.min(next.saturating_duration_since(now)),
                     None => {
-                        self.await_stand_ins().await?;
+                        self.await_stand_ins(now, since).await?;
                         self.settle().await?;
                         continue;
                     }
@@ -2069,21 +2063,31 @@ impl Replay {
         }
     }
 
-    /// Waits, in real time and the clock standing still, until the app makes the subscriptions
-    /// the held notifications stand for and they go out.
+    /// Waits, in real time and the clock standing still at `now`, until the app makes the
+    /// subscriptions the held notifications stand for and they go out, or an RPC answer the clock
+    /// may move toward ([`held_answer`], held since `since`) is due.
     ///
     /// # Errors
     ///
-    /// [`ReplayError::Stuck`] when one is still held after [`PATIENCE`].
-    async fn await_stand_ins(&mut self) -> Result<(), ReplayError> {
+    /// [`ReplayError::Stuck`] when neither happens within [`PATIENCE`].
+    async fn await_stand_ins(
+        &mut self,
+        now: UtcMillis,
+        since: UtcMillis,
+    ) -> Result<(), ReplayError> {
         let deadline = SystemClock.now().saturating_add(PATIENCE);
         loop {
             self.release_held();
-            if self.held.is_empty() {
+            if self.held.is_empty()
+                || held_answer(now, since, self.shared.next_due_after(now)).is_some()
+            {
                 return Ok(());
             }
             if SystemClock.now() >= deadline {
-                return Err(self.held_stuck("with no RPC answer due"));
+                return Err(self.held_stuck(&format!(
+                    "with no RPC answer due within {} ms of the first hold",
+                    HELD_LIMIT.as_millis()
+                )));
             }
             SystemClock.sleep(SETTLE_SAMPLE).await;
         }
@@ -2469,6 +2473,13 @@ impl Replay {
             _ => None,
         }
     }
+}
+
+/// While a recorded notification has been held since `since`, the RPC answer the clock may move
+/// toward from `now`: `next_due`, the next one due, if it is due by `since` plus
+/// [`HELD_LIMIT`], so no timer past that limit fires while a notification is held.
+fn held_answer(now: UtcMillis, since: UtcMillis, next_due: Option<UtcMillis>) -> Option<UtcMillis> {
+    next_due.filter(|due| *due > now && *due <= since.saturating_add(HELD_LIMIT))
 }
 
 /// The subscription and result of a JSON-RPC `eth_subscription` frame.
@@ -2988,6 +2999,24 @@ mod tests {
         frames.received("PONG", 1);
         assert_eq!(frames.unreceived(), 0);
         assert!(frames.surplus.is_empty());
+    }
+
+    #[test]
+    fn while_held_the_clock_moves_only_toward_an_answer_due_within_the_limit() {
+        let at = UtcMillis::from_millis;
+        let limit = i64::try_from(HELD_LIMIT.as_millis()).unwrap();
+        // Held at 0, now at 900: an answer due just past the limit is no move, even though the
+        // limit itself is not reached yet.
+        assert_eq!(held_answer(at(900), at(0), Some(at(limit + 1))), None);
+        assert_eq!(held_answer(at(900), at(0), Some(at(limit + 500))), None);
+        assert_eq!(
+            held_answer(at(900), at(0), Some(at(limit))),
+            Some(at(limit))
+        );
+        assert_eq!(held_answer(at(900), at(0), Some(at(950))), Some(at(950)));
+        assert_eq!(held_answer(at(900), at(0), None), None);
+        // At the limit, nothing more is due within it.
+        assert_eq!(held_answer(at(limit), at(0), Some(at(limit + 1))), None);
     }
 
     #[test]
