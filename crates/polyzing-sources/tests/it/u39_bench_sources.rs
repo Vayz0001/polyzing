@@ -5,12 +5,17 @@
 //! that commits each fact's `seen_facts` row to SQLite, under a `ManualClock`. A block's logs go
 //! out as live notifications and the rig waits two virtual seconds for the task to settle, so the
 //! logs per second of real time are a lower bound on the chain task's: they include the fakes,
-//! the rig's waits and one SQLite commit per fact.
+//! the rig's waits and one SQLite commit per fact. On disk that per-fact fsync decides the number,
+//! so it is a diagnostic of the rig; on tmpfs it measures the S1 source path into a fake engine.
+//! The real path, the chain task with the real engine and its batched durable commits, is not
+//! measured here.
 //!
-//! The RPC volume is an estimate: the calls the chain task makes per mined block with S1 on are
-//! counted on the fakes, and priced at the sizes of the recorded `eth_getLogs` answer
-//! (`chain/logs_v2_block_taker_legs.json`, 26 S1 logs of one block). No recorded `newHeads`
-//! notification exists, so a head is priced at [`HEAD_BYTES`], an assumption.
+//! The RPC volume is an estimate of modelled JSON traffic, not measured wire bytes: the calls the
+//! chain task makes per mined block with S1 on are counted on the fakes, each provider from its
+//! own history after the start, and priced at the JSON sizes of the recorded `eth_getLogs` answer
+//! (`chain/logs_v2_block_taker_legs.json`, 26 S1 logs of one block). Framing, TLS and compression
+//! are not counted. No recorded `newHeads` notification exists, so a head is priced at
+//! [`HEAD_BYTES`], an assumption.
 //!
 //! Times come from `SystemClock`, in whole milliseconds. Run with `cargo test --release -p
 //! polyzing-sources --test it u39_bench -- --ignored --nocapture`.
@@ -136,7 +141,7 @@ async fn rpc_volume_with_s1_on() {
 
     let mut rig = Rig::new(trades()).await;
     rig.start_live().await;
-    let before = rig.hot.calls().len() + rig.standby.calls().len();
+    let (hot_before, standby_before) = (rig.hot.calls().len(), rig.standby.calls().len());
     let mut next_tx = 1_000;
     for _ in 0..ESTIMATE_BLOCKS {
         rig.block(fills(&mut next_tx, S1_LOGS_PER_BLOCK)).await;
@@ -145,8 +150,8 @@ async fn rpc_volume_with_s1_on() {
         .hot
         .calls()
         .into_iter()
-        .chain(rig.standby.calls())
-        .skip(before)
+        .skip(hot_before)
+        .chain(rig.standby.calls().into_iter().skip(standby_before))
         .collect();
     let mut by_method = BTreeMap::<String, u64>::new();
     let mut logs_blocks = 0;
@@ -170,7 +175,7 @@ async fn rpc_volume_with_s1_on() {
         "rpc_volume: over {ESTIMATE_BLOCKS} blocks of {S1_LOGS_PER_BLOCK} S1 logs: calls {by_method:?}, eth_getLogs covered {logs_blocks} blocks; a log is {log_bytes} bytes in eth_getLogs, {note_bytes} as a notification"
     );
     println!(
-        "rpc_volume: estimate per day with S1 on: {} MB = live logs {} MB + logs fetched again by sweeps and backfills {} MB + heads {} MB (assumed {HEAD_BYTES} B each) + other calls {} MB (assumed {SMALL_CALL_BYTES} B each); budget about 1,000 MB",
+        "rpc_volume: modelled JSON traffic per day with S1 on: {} MB = live logs {} MB + logs fetched again by sweeps and backfills {} MB + heads {} MB (assumed {HEAD_BYTES} B each) + other calls {} MB (assumed {SMALL_CALL_BYTES} B each); budget about 1,000 MB",
         mb(total),
         mb(live),
         mb(refetched),
