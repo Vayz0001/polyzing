@@ -480,6 +480,15 @@ pub struct ChainDeps<S> {
 }
 
 /// Counters and sizes of the chain task, for the health page and tests.
+///
+/// A harness that sent the task `n` frames can take it as quiet once a snapshot published after
+/// its last clock step (`checked_at` at or past it) shows `frames_read == n`, `jobs == 0` and
+/// `unsent_facts == 0`. Facts held in open groups go out only when the clock reaches
+/// `fallback_due`: while it is set, step the clock to it and wait again. Only a quiet task makes
+/// the engine's `facts_done >= facts_submitted` mean that the facts those frames made are
+/// committed. `frames_read` alone is not enough: a log read before its block's header is known
+/// leaves its leg in `unsent_facts`, the header read in `jobs`, and after a failed read, the
+/// leg waits for the next check with no job running.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChainStats {
     /// Blocks between the head and the chain cursor (or the earliest coverage before one).
@@ -537,8 +546,8 @@ pub struct ChainStats {
     /// until finality passes those legs (see `Unsent::wallet_covered`).
     pub covered_dropped: usize,
     /// Heads and logs read from the feed (removals included), each counted once the task has
-    /// handled it whole, the facts it released sent: a harness that sent this many frames can
-    /// read the task as done with them. Never counted earlier, so it trails `logs_read`.
+    /// handled it whole: what it released is queued, and sent if it could go, or else waits in
+    /// `unsent_facts`. See the type's docs for when the task is quiet.
     pub frames_read: u64,
     /// When the task next closes the groups the sequencer's fallback expired: [`REFETCH_GRACE`]
     /// past the sequencer's next fallback, `None` while no group is open. A harness on a

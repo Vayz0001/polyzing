@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::{Fault, PATIENCE, World, every_time, whale_rule};
+use super::{Fault, PATIENCE, World, cursor_advances, every_time, whale_rule};
 
 /// Waits until `stats` count `done` items done, and returns them.
 async fn until_done(stats: &mut watch::Receiver<EngineStats>, done: u64) -> EngineStats {
@@ -87,16 +87,18 @@ async fn facts_whose_batch_commits_nothing_are_done_too() {
             world.retraction(&world.leg(4, 60_000, 0).fact_key),
         )),
         FactsItem::Finality(step),
+        // A cursor advance alone.
+        FactsItem::Cursor(cursor_advances(1)[0]),
     ];
     for item in nothing {
         running.handle.send(item).await.unwrap();
     }
-    let done = until_done(&mut stats, 6).await;
+    let done = until_done(&mut stats, 7).await;
     assert_eq!(
         done,
         EngineStats {
-            facts_submitted: 6,
-            facts_done: 6,
+            facts_submitted: 7,
+            facts_done: 7,
         }
     );
     assert_eq!(world.alert_count().await, 1, "nothing else fired");
@@ -153,5 +155,93 @@ async fn a_mixed_batch_that_failed_twice_is_done_once_when_it_commits() {
         "the conflicting fact left out is done with its batch, and nothing twice"
     );
     assert_eq!(world.alert_count().await, 1, "only the unrelated leg fired");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn an_item_on_the_lane_is_counted_submitted_before_the_engine_takes_it() {
+    let world = World::new().await;
+    world.rule(whale_rule(every_time())).await;
+    // The engine does not run yet: what is sent waits on the lane.
+    let (engine, handle) = Engine::new();
+    let mut stats = handle.stats();
+    handle
+        .send(FactsItem::Fact(Box::new(world.leg(1, 60_000, 0))))
+        .await
+        .unwrap();
+    assert_eq!(
+        *stats.borrow_and_update(),
+        EngineStats {
+            facts_submitted: 1,
+            facts_done: 0,
+        },
+        "a queued item shows as submitted and not done"
+    );
+
+    let running = world.run(engine, handle.clone(), world.faulty());
+    let done = until_done(&mut stats, 1).await;
+    assert_eq!(
+        done,
+        EngineStats {
+            facts_submitted: 1,
+            facts_done: 1,
+        }
+    );
+    assert_eq!(world.alert_count().await, 1);
+    running.stop().await;
+}
+
+/// Producers on other threads race the engine: no snapshot may show an item done before it
+/// shows it submitted, or a harness could read the two equal while an item is on the lane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_snapshot_shows_more_done_than_submitted() {
+    const PRODUCERS: i64 = 4;
+    const EACH: i64 = 50;
+    const ALL: u64 = 200;
+    let world = World::new().await;
+    let running = world.start_on(world.faulty());
+    let mut watcher = running.handle.stats();
+    let watching = tokio::spawn(async move {
+        while watcher.changed().await.is_ok() {
+            let seen = *watcher.borrow_and_update();
+            if seen.facts_done > seen.facts_submitted {
+                return Some(seen);
+            }
+            if seen.facts_done >= ALL {
+                break;
+            }
+        }
+        None
+    });
+    let producers: Vec<_> = (0..PRODUCERS)
+        .map(|producer| {
+            let handle = running.handle.clone();
+            tokio::spawn(async move {
+                for cursor in cursor_advances(EACH * (producer + 1))
+                    .into_iter()
+                    .skip(usize::try_from(EACH * producer).unwrap())
+                {
+                    handle.send(FactsItem::Cursor(cursor)).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for producer in producers {
+        producer.await.unwrap();
+    }
+    let mut stats = running.handle.stats();
+    let done = until_done(&mut stats, ALL).await;
+    assert_eq!(
+        done,
+        EngineStats {
+            facts_submitted: ALL,
+            facts_done: ALL,
+        }
+    );
+    let broken = timeout(PATIENCE, watching).await.unwrap().unwrap();
+    assert_eq!(
+        broken, None,
+        "a snapshot counted an item done before submitted"
+    );
     running.stop().await;
 }

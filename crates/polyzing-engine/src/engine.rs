@@ -113,12 +113,13 @@ pub(crate) enum Request {
 
 /// The engine's progress on the facts lane, for test harnesses and operators
 /// ([`EngineHandle::stats`]). Both count facts-lane items: facts, finality steps and cursor
-/// advances. Once every producer's send has returned, `facts_done >= facts_submitted` means the
-/// engine has committed everything put on the lane; `facts_done` may pass `facts_submitted` for
-/// a moment, as an item can commit before its sender counts it.
+/// advances. An item is counted submitted before it goes on the lane, so `facts_done` never
+/// passes `facts_submitted`, and a snapshot showing the two equal has no item queued or in a
+/// batch. That holds only at that moment: a producer can send more after it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EngineStats {
-    /// Items the lane took from every handle, counted as each send returns.
+    /// Items put on the lane from every handle, each counted once the lane has room for it and
+    /// before it goes on.
     pub facts_submitted: u64,
     /// Items the engine took, each counted once the batch that took it committed, whatever the
     /// batch made of it: alerts, or nothing, as for a duplicate, a stale revision, a suppressed
@@ -419,10 +420,14 @@ impl EngineControl for EngineHandle {
 impl FactSink for EngineHandle {
     fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
         Box::pin(async move {
-            self.facts.send(item).await.map_err(|_| EngineStopped)?;
+            // Counted after the lane has room, so a send cancelled or refused while it waits is
+            // never counted, and before the item goes on, with no await between, so no snapshot
+            // shows an item queued or done that is not counted submitted.
+            let permit = self.facts.reserve().await.map_err(|_| EngineStopped)?;
             self.stats.send_modify(|stats| {
                 stats.facts_submitted = stats.facts_submitted.saturating_add(1);
             });
+            permit.send(item);
             Ok(())
         })
     }

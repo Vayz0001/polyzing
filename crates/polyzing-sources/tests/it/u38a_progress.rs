@@ -208,14 +208,18 @@ impl Chain {
         self.stats()
     }
 
-    /// Moves the clock a second on and waits until the chain task has read every frame sent,
-    /// and checked at the new time with no job running.
+    /// Moves the clock a second on and waits until the chain task is quiet, as `ChainStats`
+    /// defines it: checked at the new time, every frame sent read, no job running and no fact
+    /// waiting to be sent.
     async fn settle(&self) {
         self.rig.clock.advance(SECOND);
         let now = self.rig.clock.now();
         let sent = self.sent();
         self.until("a settled check", |stats| {
-            stats.checked_at >= Some(now) && stats.jobs == 0 && stats.frames_read >= sent
+            stats.checked_at >= Some(now)
+                && stats.jobs == 0
+                && stats.unsent_facts == 0
+                && stats.frames_read >= sent
         })
         .await;
     }
@@ -430,5 +434,48 @@ async fn fallback_due_is_when_a_held_group_closes_without_its_head() {
         .await;
     chain.settle().await;
     assert_eq!(chain.stats().facts_sent, chain.lane.taken());
+    chain.stop().await;
+}
+
+#[tokio::test]
+async fn a_log_read_before_its_header_is_known_leaves_the_task_unquiet_until_its_facts_go() {
+    let chain = Chain::start().await;
+    let before = chain.stats();
+    assert_eq!(before.facts_sent, chain.lane.taken(), "settled: {before:?}");
+
+    // An S1 fill before its block's head, while neither provider serves the block's header: the
+    // log is handled whole, its leg released, and the leg waits for the header.
+    let n = chain.rig.model().mine(vec![fill(1)]);
+    chain.rig.model().hide_headers.insert(n);
+    let logs = chain.send_logs(n, &[fill(1)], false);
+    assert!(logs > 0, "a fake carries S1");
+    chain.rig.clock.advance(SECOND);
+    let now = chain.rig.clock.now();
+    let waiting = chain
+        .until("the log read and its header read failed", |stats| {
+            stats.checked_at >= Some(now)
+                && stats.jobs == 0
+                && stats.frames_read >= before.frames_read + logs
+        })
+        .await;
+    assert_eq!(waiting.frames_read, before.frames_read + logs);
+    assert!(
+        waiting.unsent_facts > 0,
+        "every frame is read and no job runs, yet the leg waits: {waiting:?}"
+    );
+    assert_eq!(waiting.facts_sent, before.facts_sent, "{waiting:?}");
+    assert_eq!(chain.lane.taken(), before.facts_sent);
+
+    // Served again, the header is read at the next check and the leg goes out.
+    chain.rig.model().hide_headers.remove(&n);
+    chain.settle().await;
+    let sent = chain.stats();
+    assert!(
+        sent.facts_sent > before.facts_sent,
+        "the leg went out: {sent:?}"
+    );
+    assert_eq!(sent.unsent_facts, 0);
+    assert_eq!(sent.frames_read, before.frames_read + logs, "no frame came");
+    assert_eq!(sent.facts_sent, chain.lane.taken());
     chain.stop().await;
 }
