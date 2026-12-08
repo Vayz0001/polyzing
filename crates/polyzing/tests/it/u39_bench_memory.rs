@@ -25,7 +25,9 @@
 //! best bid from the depth it holds. Only a book holding the recorded depth falls from that bid
 //! to the next one: the rule must fire with exactly those two prices. A book left as the live
 //! check left it (one bid at 0.50) or an empty one would not fire, since the probed tokens' top
-//! recorded bid is neither 0.50 nor 0.60. The health page's `clob_books` row is read right
+//! recorded bid is neither 0.50 nor 0.60. This checks the top two bid levels of the sampled
+//! tokens, not every level of every book, and the probes before the read leave each of their
+//! books one bid short when RSS is read. The health page's `clob_books` row is read right
 //! before and right after the RSS read too, and only logged.
 //!
 //! The child's `VmRSS` (`/proc/<pid>/status`) is read once it started empty, once the rules and
@@ -586,9 +588,11 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
     let peak_kb = status_kb(pid, "VmHWM:");
     let health_after = books_health(&client, &session).await;
     let probed_after = probe_depth(&fakes, &client, &reader, after, rules_after).await;
-    // No socket came or went from the live check to the RSS read, so every book shown live was
-    // still held, with its recorded depth, when RSS was read. A frame that only restores the
-    // first book again counts the sockets still open.
+    // No socket came or went from the live check to the RSS read, so no book was started over
+    // by a reconnect. The probes show the recorded depth held only on the sampled tokens, and
+    // only their top two bid levels, not every level of all 600 books; the probes before the read
+    // removed one bid from each of their books. A frame that only restores the first book again
+    // counts the sockets still open.
     let restored_first = {
         let mut restored = books[0].clone();
         restored["event_type"] = json!("book");
