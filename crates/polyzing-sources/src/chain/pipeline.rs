@@ -486,18 +486,22 @@ pub struct ChainDeps<S> {
 ///   the next check; after a shorter step `checked_at` stays behind it however long the harness
 ///   waits.
 /// - A snapshot whose `checked_at` is at or past the last step shows `frames_read == n`,
-///   `jobs == 0`, `unsent_facts == 0` and `held_logs == 0`, with `fallback_due` and
-///   `backfill_due` both `None`. While either is set, the work it times is still to come: step
-///   the clock to it and wait again. Held logs with neither set wait for later frames, as logs
-///   behind a lapsed one wait for finality.
+///   `jobs == 0`, `unsent_facts == 0`, `held_logs == 0` and `doubtful_legs == 0`, with
+///   `fallback_due` and `backfill_due` both `None`. While either is set, the work it times is
+///   still to come: step the clock to it and wait again. Unsent facts and legs in doubt are
+///   tried again at each check: step to the next one. Held logs with no due time set wait for
+///   later heads, a sweep or a live mark: logs behind a lapsed one wait for finality, a wallet
+///   recovering from a gap for the sweep that delivers its blocks, and a wallet whose
+///   subscription has a gap for its live mark.
 /// - Only then does the engine's `facts_done >= facts_submitted` mean that the facts those
 ///   frames made are committed.
 ///
 /// `frames_read` alone is not enough: a log read before its block's header is known leaves its
 /// leg in `unsent_facts`, the header read in `jobs`, and after a failed read, the leg waits for
 /// the next check with no job running; a log of a wallet whose backfill failed is held in
-/// `held_logs` until the retry at `backfill_due` completes it. Sweeps, finality steps and the
-/// ledger's answers run on their own schedule and are not covered.
+/// `held_logs` until the retry at `backfill_due` completes it; a replayed leg in doubt whose
+/// check too few providers answered waits in `doubtful_legs` for the next check. Sweeps,
+/// finality steps and the ledger's answers run on their own schedule and are not covered.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChainStats {
     /// Blocks between the head and the chain cursor (or the earliest coverage before one).
@@ -573,6 +577,9 @@ pub struct ChainStats {
     /// filter's once its subscription has waited [`LIVE_WAIT`] for its live mark. `None` while
     /// none waits. It starts at the first check at or past this time.
     pub backfill_due: Option<UtcMillis>,
+    /// Replayed legs in doubt, held until the providers are asked for their block's logs: a
+    /// check too few providers answered is asked again at the next check.
+    pub doubtful_legs: usize,
 }
 
 /// One follow of a wallet: a new one each time its filter starts covering it again, so two
@@ -1277,6 +1284,9 @@ where
                     self.checked_at = Some(now);
                 }
             }
+            // A wallet resumed with nothing to fetch, or a filter stopped, lets the sequencer
+            // release held logs outside any frame: they go out now, not with the next frame.
+            self.release().await?;
             self.publish();
         }
     }
@@ -5154,6 +5164,7 @@ where
             facts_sent: self.facts_sent,
             held_logs: self.sequencer.held_logs(),
             backfill_due: self.backfill_due(),
+            doubtful_legs: self.doubtful.len(),
         };
         self.stats.send_if_modified(|current| {
             let changed = *current != stats;

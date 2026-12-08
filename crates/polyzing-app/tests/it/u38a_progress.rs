@@ -38,6 +38,12 @@ const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
 const SECOND: Duration = Duration::from_secs(1);
 /// How long a tick waits in real time for the chain task's check before it moves on.
 const CHECK: Duration = Duration::from_secs(2);
+/// How long, in real time, the test waits for what it watches before it fails: the engine's
+/// commits run on real threads, however fast the clock is moved.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// The virtual time each shutdown step moves on, and the real time it gives the app to end.
+const STOP_STEP: Duration = Duration::from_millis(100);
+const STOP_TURN: Duration = Duration::from_millis(20);
 /// The modelled chain's first block.
 const FIRST_BLOCK: u64 = 70_000_000;
 /// Blocks `finalized` stays behind the head.
@@ -287,8 +293,8 @@ async fn tick(fakes: &Fakes, chain: &mut watch::Receiver<ChainStats>) {
     assert!(!matches!(checked, Ok(Err(_))), "the chain task ended");
 }
 
-/// Ticks until `done` holds of what `watch` shows, for at most a minute of virtual time; returns
-/// what it shows then.
+/// Ticks until `done` holds of what `watch` shows, waiting after each tick for `watch` to change
+/// (up to [`CHECK`]), for at most [`PATIENCE`] of real time; returns what it shows then.
 async fn ticking<T: Clone + std::fmt::Debug>(
     fakes: &Fakes,
     chain: &mut watch::Receiver<ChainStats>,
@@ -296,15 +302,22 @@ async fn ticking<T: Clone + std::fmt::Debug>(
     what: &str,
     done: impl Fn(&T) -> bool,
 ) -> T {
-    for _ in 0..60 {
-        let seen = watch.borrow().clone();
-        if done(&seen) {
-            return seen;
+    let mut watch = watch.clone();
+    let reached = timeout(PATIENCE, async {
+        loop {
+            // A clone, not the watch's read guard, which would block its next publish.
+            let seen = watch.borrow_and_update().clone();
+            if done(&seen) {
+                return;
+            }
+            tick(fakes, chain).await;
+            // Real work, as the engine's commit, moves no matter the clock: give it the time.
+            let _changed = timeout(CHECK, watch.changed()).await;
         }
-        tick(fakes, chain).await;
-    }
+    })
+    .await;
     let seen = watch.borrow().clone();
-    assert!(done(&seen), "never: {what}; {seen:?}");
+    assert!(reached.is_ok() && done(&seen), "never: {what}; {seen:?}");
     seen
 }
 
@@ -331,13 +344,14 @@ async fn the_running_app_hands_out_live_chain_and_engine_progress() {
         .expect("the sources component runs the chain task");
     let engine = app.engine_stats();
 
-    for _ in 0..60 {
-        if fakes.s1_subscribed() {
-            break;
+    // Subscribing takes real socket work: bounded by real time, not by a count of steps.
+    let subscribed = timeout(PATIENCE, async {
+        while !fakes.s1_subscribed() {
+            step(&fakes, &mut chain).await;
         }
-        step(&fakes, &mut chain).await;
-    }
-    assert!(fakes.s1_subscribed(), "the taker rule never subscribed S1");
+    })
+    .await;
+    assert!(subscribed.is_ok(), "the taker rule never subscribed S1");
     let chain_before = chain.borrow().clone();
     let engine_before = *engine.borrow();
 
@@ -393,6 +407,19 @@ async fn the_running_app_hands_out_live_chain_and_engine_progress() {
         "{done:?}"
     );
 
+    // The supervisor's stop limit, and any wait a component's stop makes, run on the clock:
+    // it moves on while the app stops.
     stop.stop();
-    app.wait().await.unwrap();
+    let mut stopping = tokio::spawn(app.wait());
+    let stopped = timeout(PATIENCE, async {
+        loop {
+            if let Ok(stopped) = timeout(STOP_TURN, &mut stopping).await {
+                return stopped;
+            }
+            fakes.manual.advance(STOP_STEP);
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the app never stopped");
+    stopped.unwrap().unwrap().unwrap();
 }
