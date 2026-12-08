@@ -697,6 +697,13 @@ impl Sequencer {
             .map(|opened| now.saturating_duration_since(opened))
     }
 
+    /// The number of closed logs not released yet: behind an open group or a refetch of an
+    /// earlier block, or held back for a paused wallet or behind a lapsed log.
+    #[must_use]
+    pub fn held_logs(&self) -> usize {
+        self.ready.len()
+    }
+
     /// The number of logs whose key is retained, held or released.
     #[must_use]
     pub fn retained_keys(&self) -> usize {

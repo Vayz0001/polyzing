@@ -34,7 +34,8 @@ use polyzing_core::ids::TenantId;
 use polyzing_core::seams::{StopSignal, stop_signal};
 use polyzing_delivery::kinds::{DestinationKindOps, KindOpsRegistry};
 use polyzing_delivery::registry::{Sender, SenderRegistry};
-use polyzing_engine::engine::Engine;
+use polyzing_engine::engine::{Engine, EngineStats};
+use polyzing_sources::chain::pipeline::ChainStats;
 use polyzing_store::auth::{AuditActor, UserStore as _};
 use polyzing_store::error::{BackendError, StoreError};
 use polyzing_store::outbox::DeliveryQueue as _;
@@ -45,6 +46,7 @@ use polyzing_store_sqlite::store::SqliteStore;
 /// file and `polyzing admin set-password` hold to it too.
 pub use polyzing_web::setup::MIN_PASSWORD_CHARS;
 use secrecy::SecretString;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::config::core::{ADMIN_PASSWORD_FILE, CoreConfig};
@@ -115,6 +117,8 @@ async fn termination() {
 #[derive(Debug)]
 pub struct RunningApp {
     local_addr: SocketAddr,
+    chain_stats: Option<watch::Receiver<ChainStats>>,
+    engine_stats: watch::Receiver<EngineStats>,
     supervisor: Supervisor,
     store: SqliteStore,
     clock: Arc<dyn Clock>,
@@ -128,6 +132,19 @@ impl RunningApp {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The chain task's counters, for test harnesses and operators: `None` when the sources
+    /// component, which runs the chain task, is not built.
+    #[must_use]
+    pub fn chain_stats(&self) -> Option<watch::Receiver<ChainStats>> {
+        self.chain_stats.clone()
+    }
+
+    /// The engine's progress on the facts lane, for test harnesses and operators.
+    #[must_use]
+    pub fn engine_stats(&self) -> watch::Receiver<EngineStats> {
+        self.engine_stats.clone()
     }
 
     /// Runs until `Deps::shutdown` fires or a component fails, then shuts down in order: stop
@@ -169,8 +186,14 @@ pub async fn run_with(cfg: Config, deps: Deps) -> Result<RunningApp, StartError>
     let store = SqliteStore::open(&cfg.core.database_path(), Arc::clone(&clock)).await?;
     let mut supervisor = Supervisor::new();
     match start_all(&cfg, &store, &clock, keys, metrics, &mut supervisor).await {
-        Ok(local_addr) => Ok(RunningApp {
+        Ok(Started {
             local_addr,
+            chain_stats,
+            engine_stats,
+        }) => Ok(RunningApp {
+            local_addr,
+            chain_stats,
+            engine_stats,
             supervisor,
             store,
             clock,
@@ -297,7 +320,15 @@ fn section<T>(name: ComponentName, section: Option<&T>) -> Result<&T, StartError
     })
 }
 
-/// First boot, lease release and the three start phases; returns the web's address.
+/// What `start_all` hands to the `RunningApp`.
+struct Started {
+    local_addr: SocketAddr,
+    chain_stats: Option<watch::Receiver<ChainStats>>,
+    engine_stats: watch::Receiver<EngineStats>,
+}
+
+/// First boot, lease release and the three start phases; returns the web's address and the
+/// progress watches.
 async fn start_all(
     cfg: &Config,
     store: &SqliteStore,
@@ -305,7 +336,7 @@ async fn start_all(
     keys: SubKeys,
     metrics: PrometheusHandle,
     supervisor: &mut Supervisor,
-) -> Result<SocketAddr, StartError> {
+) -> Result<Started, StartError> {
     let now = clock.now();
     let tenant = store.ensure_default_tenant(now).await?;
     store.ensure_system_rule(tenant, now).await?;
@@ -319,6 +350,7 @@ async fn start_all(
         );
     }
     let (engine, handle) = Engine::new();
+    let engine_stats = handle.stats();
     let ctx = StartCtx {
         store: store.clone(),
         clock: Arc::clone(clock),
@@ -353,13 +385,13 @@ async fn start_all(
         let section = section(ComponentName::Backups, cfg.backup.as_ref())?;
         gathered.add(supervisor.watch(backups::start(&ctx, section).await?))?;
     }
-    let links = if sources::BUILT {
+    let (links, chain_stats) = if sources::BUILT {
         let section = section(ComponentName::Sources, cfg.sources.as_ref())?;
-        let (component, links) = sources::start(&ctx, section).await?;
+        let (component, links, chain_stats) = sources::start_observed(&ctx, section).await?;
         gathered.add(supervisor.watch(component))?;
-        Some(links)
+        (Some(links), Some(chain_stats))
     } else {
-        None
+        (None, None)
     };
     if lifecycle::BUILT {
         let section = section(ComponentName::Lifecycle, cfg.sources.as_ref())?;
@@ -381,7 +413,11 @@ async fn start_all(
     supervisor.watch(delivery::start(&ctx, senders).await?);
     let started = web::start(&ctx, &cfg.core, parts.complete(), kinds, metrics).await?;
     supervisor.watch(started.component);
-    Ok(started.local_addr)
+    Ok(Started {
+        local_addr: started.local_addr,
+        chain_stats,
+        engine_stats,
+    })
 }
 
 /// The limits every tenant gets: `POLYZING_LIMIT_*`, or the defaults while that section is not

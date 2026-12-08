@@ -81,6 +81,8 @@ mod u13g_confirm;
 mod u13h_replacement;
 #[cfg(test)]
 mod u13i_public_events;
+#[cfg(test)]
+mod u38a_progress;
 
 /// 2025-11-30T12:00:00Z, the time of the catalog's example events.
 const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);

@@ -480,6 +480,28 @@ pub struct ChainDeps<S> {
 }
 
 /// Counters and sizes of the chain task, for the health page and tests.
+///
+/// When a harness on a `ManualClock` that sent the task `n` frames can take it as quiet:
+/// - `checked_at` moves only at the task's once-a-[`TICK`] check, so each clock step must reach
+///   the next check; after a shorter step `checked_at` stays behind it however long the harness
+///   waits.
+/// - A snapshot whose `checked_at` is at or past the last step shows `frames_read == n`,
+///   `jobs == 0`, `unsent_facts == 0`, `held_logs == 0` and `doubtful_legs == 0`, with
+///   `fallback_due` and `backfill_due` both `None`. While either is set, the work it times is
+///   still to come: step the clock to it and wait again. Unsent facts and legs in doubt are
+///   tried again at each check: step to the next one. Held logs with no due time set wait for
+///   later heads, a sweep or a live mark: logs behind a lapsed one wait for finality, a wallet
+///   recovering from a gap for the sweep that delivers its blocks, and a wallet whose
+///   subscription has a gap for its live mark.
+/// - Only then does the engine's `facts_done >= facts_submitted` mean that the facts those
+///   frames made are committed.
+///
+/// `frames_read` alone is not enough: a log read before its block's header is known leaves its
+/// leg in `unsent_facts`, the header read in `jobs`, and after a failed read, the leg waits for
+/// the next check with no job running; a log of a wallet whose backfill failed is held in
+/// `held_logs` until the retry at `backfill_due` completes it; a replayed leg in doubt whose
+/// check too few providers answered waits in `doubtful_legs` for the next check. Sweeps,
+/// finality steps and the ledger's answers run on their own schedule and are not covered.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChainStats {
     /// Blocks between the head and the chain cursor (or the earliest coverage before one).
@@ -536,6 +558,28 @@ pub struct ChainStats {
     /// Wallets whose released legs the pending cap dropped while their filter covered them, kept
     /// until finality passes those legs (see `Unsent::wallet_covered`).
     pub covered_dropped: usize,
+    /// Heads and logs read from the feed (removals included), each counted once the task has
+    /// handled it whole: what it released is queued, and sent if it could go, or else waits in
+    /// `unsent_facts`. See the type's docs for when the task is quiet.
+    pub frames_read: u64,
+    /// When the task next closes the groups the sequencer's fallback expired: [`REFETCH_GRACE`]
+    /// past the sequencer's next fallback, `None` while no group is open. A harness on a
+    /// `ManualClock` advances to it to fire the fallback.
+    pub fallback_due: Option<UtcMillis>,
+    /// Items the task handed to the facts lane: facts, finality steps and cursor advances,
+    /// each counted once the lane took it.
+    pub facts_sent: u64,
+    /// Logs the sequencer closed and has not released: behind an open group or a refetch of an
+    /// earlier block, held back for a wallet paused while its backfill waits or runs, or behind a
+    /// lapsed log until it settles or finality passes it.
+    pub held_logs: usize,
+    /// When the task next starts a backfill it holds back: a failed backfill's retry, or a new
+    /// filter's once its subscription has waited [`LIVE_WAIT`] for its live mark. `None` while
+    /// none waits. It starts at the first check at or past this time.
+    pub backfill_due: Option<UtcMillis>,
+    /// Replayed legs in doubt, held until the providers are asked for their block's logs: a
+    /// check too few providers answered is asked again at the next check.
+    pub doubtful_legs: usize,
 }
 
 /// One follow of a wallet: a new one each time its filter starts covering it again, so two
@@ -1087,6 +1131,10 @@ struct Chain<S> {
     next_follow: Follow,
     counters: Counters,
     logs_read: u64,
+    /// See [`ChainStats::frames_read`].
+    frames_read: u64,
+    /// See [`ChainStats::facts_sent`].
+    facts_sent: u64,
     checked_at: Option<UtcMillis>,
 }
 
@@ -1176,6 +1224,8 @@ where
             trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
+            frames_read: 0,
+            facts_sent: 0,
             checked_at: None,
         }
     }
@@ -1186,8 +1236,8 @@ where
         self.apply_interest().await?;
         let mut tick_at = self.clock.now();
         loop {
-            let fallback: Sleep = match self.sequencer.next_fallback() {
-                Some(at) => self.clock.sleep_until(at.saturating_add(REFETCH_GRACE)),
+            let fallback: Sleep = match self.fallback_due() {
+                Some(at) => self.clock.sleep_until(at),
                 None => Box::pin(std::future::pending()),
             };
             let tick = self.clock.sleep_until(tick_at);
@@ -1234,6 +1284,9 @@ where
                     self.checked_at = Some(now);
                 }
             }
+            // A wallet resumed with nothing to fetch, or a filter stopped, lets the sequencer
+            // release held logs outside any frame: they go out now, not with the next frame.
+            self.release().await?;
             self.publish();
         }
     }
@@ -1707,7 +1760,10 @@ where
                 provider,
                 head,
                 received_at,
-            } => self.on_head(&provider, head, received_at).await?,
+            } => {
+                self.on_head(&provider, head, received_at).await?;
+                self.frames_read = self.frames_read.saturating_add(1);
+            }
             FeedEvent::Log {
                 provider,
                 subscription,
@@ -1717,11 +1773,31 @@ where
                 self.logs_read = self.logs_read.saturating_add(1);
                 self.on_log(&provider, subscription, &log, received_at)
                     .await?;
+                self.frames_read = self.frames_read.saturating_add(1);
             }
             FeedEvent::Live { subscription, .. } => self.on_live(Carried::of(subscription)),
             FeedEvent::Gap { subscription, from } => self.on_gap(Carried::of(subscription), from),
         }
         Ok(())
+    }
+
+    /// When the task next closes expired groups: [`REFETCH_GRACE`] past the sequencer's next
+    /// fallback.
+    fn fallback_due(&self) -> Option<UtcMillis> {
+        self.sequencer
+            .next_fallback()
+            .map(|at| at.saturating_add(REFETCH_GRACE))
+    }
+
+    /// When the check next starts a backfill held back: a retry, or a filter whose subscription
+    /// has not shown live within [`LIVE_WAIT`].
+    fn backfill_due(&self) -> Option<UtcMillis> {
+        let retries = self.retries.iter().map(|(at, _)| *at);
+        let unlive = self
+            .awaiting
+            .iter()
+            .map(|waiting| waiting.since.saturating_add(LIVE_WAIT));
+        retries.chain(unlive).min()
     }
 
     /// A head `provider`'s socket brought, received at `received_at`: it closes that provider's
@@ -4845,7 +4921,9 @@ where
                 sent
             }
         };
-        sent.map_err(|_| ChainError::EngineStopped)
+        sent.map_err(|_| ChainError::EngineStopped)?;
+        self.facts_sent = self.facts_sent.saturating_add(1);
+        Ok(())
     }
 
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
@@ -5081,6 +5159,12 @@ where
             stalled_wallets: self.stalled.len(),
             orphaned_drafts: self.counters.orphaned_drafts,
             covered_dropped: self.covered_dropped.len(),
+            frames_read: self.frames_read,
+            fallback_due: self.fallback_due(),
+            facts_sent: self.facts_sent,
+            held_logs: self.sequencer.held_logs(),
+            backfill_due: self.backfill_due(),
+            doubtful_legs: self.doubtful.len(),
         };
         self.stats.send_if_modified(|current| {
             let changed = *current != stats;
