@@ -10,6 +10,7 @@ number pass.
 Run one benchmark at a time, in release, on a quiet machine:
 
 ```sh
+cargo test --release -p polyzing-delivery --test it u39_bench -- --ignored --nocapture --test-threads=1
 cargo test --release -p polyzing-store-sqlite --test it u39_bench_commit -- --ignored --nocapture --test-threads=1
 cargo test --release -p polyzing-store-sqlite --test it u39_bench_backup -- --ignored --nocapture --test-threads=1
 cargo test --release -p polyzing-core --test it u39_bench -- --ignored --nocapture --test-threads=1
@@ -18,23 +19,28 @@ cargo test --release -p polyzing-e2e --test it u39_bench_ingest -- --ignored --n
 cargo test --release -p polyzing-e2e --test it u39_bench_delivery -- --ignored --nocapture --test-threads=1
 cargo test --release -p polyzing --test it u39_bench_latency -- --ignored --nocapture --test-threads=1
 cargo test --release -p polyzing --test it u39_bench_memory -- --ignored --nocapture --test-threads=1
+MALLOC_ARENA_MAX=2 cargo test --release -p polyzing --test it u39_bench_memory -- --ignored --nocapture --test-threads=1
 ```
 
-Each test prints its numbers on lines starting with its name (`commit_256`, `backup_1gb`,
-`book_frames`, `eval`, `chain_logs`, `clob_parse`, `rpc_volume`, `ingest`, `db_growth`,
-`commit_to_send`, `block_to_commit`, `rss`). Temporary databases go to `TMPDIR`; set
-`TMPDIR=/dev/shm` to take the disk out of a number. The backup test needs about 3 GB free there.
+Each test prints its numbers on lines starting with its name (`commit_engine`, `commit_256`,
+`backup_1gb`, `book_frames`, `eval`, `chain_logs`, `clob_parse`, `rpc_volume`, `ingest`,
+`db_growth`, `commit_to_send`, `block_to_commit`, `rss`). Temporary databases go to `TMPDIR`;
+set `TMPDIR=/dev/shm` to take the disk out of a number. The backup test needs about 3 GB free
+there.
 
-Everything runs in-process against loopback fakes. No benchmark touches a live network.
+Everything runs against loopback fakes. No benchmark touches a live network.
 
 ## Method
 
 - Times come from `SystemClock` in whole milliseconds, since clippy bans `Instant::now` outside
   `clock.rs`. Sub-millisecond work is timed over many iterations.
-- Percentiles are nearest-rank over every sample.
+- A percentile is the sample at index `p × (n − 1)` rounded to the nearest index, not the
+  nearest-rank definition.
+- Where a quantity cannot be observed from outside the app (COMMIT, the start of a send), the
+  bench gives a bracket from times it can take, and the verdict uses the bound that can fail.
 - The 1-minute load average is recorded before and after each run. The host is shared with
   other builds, so a run whose load was over 2 at either point is marked **noisy**. The misses
-  below repeated across three passes at loads from 1 to 27, so noise does not explain them.
+  below repeated across passes at loads from 1 to 27.
 
 ## Machine
 
@@ -53,83 +59,131 @@ Everything runs in-process against loopback fakes. No benchmark touches a live n
 
 | Budget (A §19) | Measured | Verdict | Load before / after | Benchmark |
 |---|---|---|---|---|
-| Chain logs 500/s | Chain task on tmpfs: median 2,312 logs/s (blocks of 400 S1 logs). On disk: median 279/s | PASS (see note 1) | 1.84 / 1.84 (tmpfs); 1.89 / 1.84 (disk) | `u39_bench_sources::s1_logs_per_second_through_the_chain_task` |
-| Ingest 500 events/s | 789 events/s sustained (10,000 single-event posts, 32 clients); 1,956 events/s in batches of 100 | PASS, noisy | 2.46 / 3.53 | `u39_bench_ingest` |
-| Bursts of 2,000 | 2,000 posts at once: all 201, answered in 1.04 s | PASS, noisy | 2.46 / 3.53 | `u39_bench_ingest` |
-| Book frames 3,000/s on under 1 core | Apply: 3.37 M frames/s (297 ns each, 600 books of 20 levels a side). Parse: 72,897 recorded frames/s (13.7 µs each). Parse and apply together: about 71,000 frames/s on one core | PASS | 1.84 / 1.77 (apply); 1.89 / 1.84 (parse) | `u39_bench_book`, `u39_bench_sources::clob_frames_parsed_per_second_on_one_core` |
-| 256-item commit p99 under 10 ms (`synchronous=FULL`, the two queries of 6.7, deliveries running) | Mostly-seen batch (248 facts, 8 alerts): p50 11, p95 14, **p99 17** ms. Alert-heavy batch (128 facts, 128 alerts, 256 delivery rows): p50 56, p95 64, **p99 182** ms. The two queries: p50 1, p99 3-4 ms. Group commit: 1.50-1.51 writer jobs per COMMIT | **MISS**, noisy (see note 2) | 1.50 / 2.67 | `u39_bench_commit` |
-| Block time to COMMIT p50 1.2 s, p95 2.0 s | In-process part, log sent to the alert's transition time: p50 1, p95 1, max 3 ms. Upper bound, log sent to the alert seen by a poll: p50 16, p95 49, max 146 ms. With the network part added (log arrival p50 0.83 s, p95 1.28 s, not measured here): about 0.85 s p50 and 1.33 s p95 | PASS (network part excluded, see note 3) | 0.88 / 1.89 | `u39_bench_latency` |
-| COMMIT to send start: Discord p95 250 ms | 200 rows over 4 Discord webhooks: p50 16, p95 20, p99 22 ms | PASS, noisy | 3.53 / 0.67 | `u39_bench_delivery` |
-| COMMIT to send start: webhook p95 300 ms | 50 rows: p50 16, p95 19, p99 21 ms | PASS, noisy | 3.53 / 0.67 | `u39_bench_delivery` |
-| 300 MB RSS at 600 book tokens, 10k rules, 1,000 wallets | Default glibc malloc: the app's share 556 MB (peak 608 MB for the whole process). With `MALLOC_ARENA_MAX=2`: 203 MB (peak 255 MB), noisy | **MISS** with the default allocator (see note 4) | 1.29 / 1.08 (default); 1.08 / 2.60 (`MALLOC_ARENA_MAX=2`) | `u39_bench_memory` |
-| DB growth under 50 MB/day at 10k alerts/day | 30 MB per 10,000 alerts with 2 delivery rows each, measured after a checkpoint. Retention is not counted | PASS, noisy | 2.46 / 3.53 | `u39_bench_ingest` |
-| About 1 GB/day RPC with S1 on | Estimate 2,129 MB/day: live logs 1,144 + logs fetched again by sweeps and backfills 860 + heads 69 + other calls 54 | **MISS** (see note 5) | 1.89 / 1.84 | `u39_bench_sources::rpc_volume_with_s1_on` |
-| 1 GB backup with a bounded commit gap (U06b at full size) | 1.107 GB copied with `VACUUM INTO` in 5.8 s; 1,021 writer commits meanwhile; longest gap between commits 545 ms (bound 2 s); `integrity_check` ok | PASS (the 2 s bound is U39's own) | 0.67 / 1.29 | `u39_bench_backup` |
+| Chain logs 500/s | U31 rig, S1 source path into a fake engine: median 2,515 logs/s on tmpfs, 189/s on disk (blocks of 400 S1 logs) | Source path PASS in the rig; the real path is not measured (note 1) | 7.36 / 7.36 (tmpfs); 7.54 / 7.36 (disk), noisy | `u39_bench_sources::s1_logs_per_second_through_the_chain_task` |
+| Ingest 500 events/s | 513 created events/s sustained (10,000 single-event posts, 32 clients, all 201); 1,714 created events/s in batches of 100 | PASS, noisy | 1.67 / 9.42 | `u39_bench_ingest` |
+| Bursts of 2,000 | 2,000 posts at once: all 2,000 created, answered in 1.92 s. In a run at load 7-8, 1,326 were created and 674 answered 503 with `Retry-After` | PASS, noisy (see note 2) | 1.67 / 9.42 (7.36 / 8.46 for the 503 run) | `u39_bench_ingest` |
+| Book frames 3,000/s on under 1 core | Component-cost estimate, not a measured shard: parsing a recorded frame takes 14.5 µs (69,050 frames/s) and applying a price change 302 ns (3.31 M/s), so about 68,000 frames/s on one core | PASS as an estimate | 7.54 / 7.36 (parse, noisy); 2.28 / 2.28 (apply, noisy) | `u39_bench_book`, `u39_bench_sources::clob_frames_parsed_per_second_on_one_core` |
+| 256-item commit p99 under 10 ms (`synchronous=FULL`, the two queries of 6.7, deliveries running) | One engine batch of 256 trade legs with the production delivery actors running. Market flow (8 legs fire): **p99 30 ms** (alone 13 ms). Half the legs fire (128 alerts, 256 rows): **p99 634 ms** (alone 107 ms). The two queries: p99 2-6 ms. Details below | **MISS** (see note 3) | 1.30 / 2.39, noisy | `polyzing-delivery` `u39_bench_commit_actors` |
+| Block time to COMMIT p50 1.2 s, p95 2.0 s | In-process part only, per trade from the log sent: COMMIT lies between the transition time (p50 1, p95 2, max 4 ms) and the first poll that saw the alert (p50 20, p95 30, max 35 ms). The network part is not measured | In-process part well inside the budget; no end-to-end number (see note 4) | 4.93 / 7.22, noisy | `u39_bench_latency` |
+| COMMIT to send start: Discord p95 250 ms | Upper bound (post sent to request received) p50 25, **p95 34**, p99 759 ms; lower bound on COMMIT to arrival (201 to request received) p50 18, p95 25 ms. 200 requests | PASS on the upper bound, noisy (see note 5) | 2.39 / 1.67 | `u39_bench_delivery` |
+| COMMIT to send start: webhook p95 300 ms | Upper bound p50 24, **p95 34**, p99 887 ms; lower bound p50 17, p95 25 ms. 50 requests | PASS on the upper bound, noisy | 2.39 / 1.67 | `u39_bench_delivery` |
+| 300 MB RSS at 600 book tokens, 10k rules, 1,000 wallets | The `polyzing serve` child alone, 600 books shown live: **629 MB** with glibc's default arenas; **132 MB** with `MALLOC_ARENA_MAX=2`. Started empty: 41-42 MB | **MISS** with the default allocator (see note 6) | 7.22 / 2.48 (default); 2.48 / 1.57 (arenas 2), noisy | `u39_bench_memory` |
+| DB growth under 50 MB/day at 10k alerts/day | 30 MB per 10,000 alerts: 68.4 MB after 22,001 alerts and 44,000 delivery rows, counted through the API, measured after a checkpoint. Retention is not counted | PASS, noisy | 1.67 / 9.42 | `u39_bench_ingest` |
+| About 1 GB/day RPC with S1 on | Modelled JSON traffic, not wire bytes: 2,195 MB/day = live logs 1,144 + logs fetched again by sweeps and backfills 929 + heads 69 + other calls 51 | **MISS** (see note 7) | 7.54 / 7.36, noisy | `u39_bench_sources::rpc_volume_with_s1_on` |
+| 1 GB backup with a bounded commit gap (U06b at full size) | 1.107 GB copied with `VACUUM INTO` in 7.5 s; 678 writer commits meanwhile; longest time without a commit 326 ms, the end of the backup included (bound 2 s); `integrity_check` ok | PASS (the 2 s bound is U39's own), noisy | 9.39 / 7.54 | `u39_bench_backup` |
 
 Not a budget, but measured alongside: 10,000 rules (1,000 wallet trade rules, 8,600 market rules
 with a notional `where`, 400 connector rules) build their index in 5 ms, and candidates plus
-`where` plus severity run at 5.0 M trade legs/s on one core (load 1.84 / 1.77).
+`where` plus severity run at 5.6 M trade legs/s on one core (load 2.28 / 2.28).
 
-### Commit latency on tmpfs
+### Commit latency in detail
 
-The same commit benchmark with `TMPDIR=/dev/shm` (no fsync cost), load 2.67 / 2.46, noisy:
+`u39_bench_commit_actors` (in `polyzing-delivery`, since only that crate can run the actors) reads
+"a 256-item commit" as one engine batch: up to 256 lane items, flushed at 256 (A §6.7). Each
+round is 256 public trade legs: the seen-facts and alert queries for their keys, then
+`commit_batch` with a `seen_facts` row per leg and, for each leg that fires, its public event row
+and an alert with a delivery row to each of two webhook destinations. Rule counters and usage are
+left out. `run_actors` runs as in the app, with a sender that accepts at once. Batches run back to
+back, 400 timed after 20 warm-up. Load 1.30 / 2.39 on disk; 8.13 / 12.45 on tmpfs:
 
-| Batch | Alone p50 / p99 | With deliveries p50 / p95 / p99 | Jobs per COMMIT |
-|---|---|---|---|
-| Mostly seen | 4 / 5 ms | 4 / 8 / 9 ms | 1.33 |
-| Alert heavy | 29 / 33 ms | 25 / 182 / 232 ms | 1.26 |
+| Batch | Disk alone p50 / p99 | Disk with actors p50 / p95 / p99 / max | tmpfs alone p99 | tmpfs with actors p99 | COMMITs for 400 batches | Rows committed / sent |
+|---|---|---|---|---|---|---|
+| Market flow, 8 of 256 fire | 10 / 13 ms | 20 / 28 / 30 / 32 ms | 12 ms | 24 ms | 814 | 6,400 / 799 |
+| Half fire, 128 of 256 | 63 / 107 ms | 252 / 578 / 634 / 641 ms | 74 ms | 2.33 s | 802 | 102,400 / 748 |
+
+The writer jobs per COMMIT were at least 2.36-2.45 (a batch, plus `mark_sent` and the outcome per
+sent row; claims are not counted). The slowest batch per 50 grew with the backlog of rows not yet
+sent, in the half-fire run from 99 ms at 17,776 rows to 641 ms at 106,727 rows, and in the market
+flow run from 18 ms at 970 rows to 32 ms at 5,879 rows.
+
+The earlier store bench (`polyzing-store-sqlite` `u39_bench_commit`) stays as a store stress case:
+256 store items, not engine inputs, and stand-in delivery loops that claim 32 rows and mark and
+complete them one by one, without the actors' due times, in-flight limits or concurrent sends.
+In this round (load 12-13, very noisy) its alert-heavy case reached p99 781 ms with deliveries,
+and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms to 721 ms with
+2,531 of 102,400 rows done in their run). Its tail depends on the run length and the backlog.
 
 ## Notes
 
 1. **Chain logs.** The benchmark runs on U31's rig: fake providers on loopback and a fake
-   engine that commits one `seen_facts` row per fact. On disk each of those commits is an
-   fsync, which caps the rig near 280 logs/s. The production engine commits a block's facts as
-   one batch, so the tmpfs number (2,312/s) is the closer measure of the chain task itself. Both
-   include the rig's waits, so they are lower bounds.
-2. **256-item commit.** A batch of facts that are mostly already seen is close to the budget
-   (on disk p99 10-13 ms alone and 16-18 ms with deliveries; on tmpfs 5-8 ms alone and 9-16 ms
-   with deliveries). A batch where every fact
-   fires an alert with two delivery rows costs about 50 ms on disk and 29 ms on tmpfs with nothing
-   else running, so it is CPU-bound in SQLite (128 alert rows, 256 delivery rows and their
-   indexes), not only fsync-bound. With delivery actors running, their claim, mark-sent and
-   complete jobs queue on the same writer, and the p99 rises to 180-250 ms on both disk and
-   tmpfs. Three passes agree.
-3. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
-   block time, is not measured. The architecture's figures for it (p50 0.83 s, p95 1.28 s) are
-   added to the in-process numbers; adding two p95 values overstates the combined p95. S1 legs
-   never wait for a block close. A followed wallet's S2/S3 group closes on the next head, which
-   adds one block time by design and is not measured.
-4. **RSS.** The in-process number includes the test harness and the fakes, which run in the same
-   process, so the "app's share" is RSS after the load minus RSS before the app started. With
-   glibc's default arenas the share ranged from 556 to 911 MB across three passes. With
-   `MALLOC_ARENA_MAX=2` it was 202-203 MB in two passes, so most of the excess is freed memory that glibc keeps in
-   per-thread arenas rather than live data. Making the rules and wallets through the API took
-   209-320 s.
-5. **RPC volume.** The calls are counted on the fakes over 30 blocks of 22 S1 logs (about 11
-   logs/s with 2 s blocks), and priced at the sizes of the recorded `eth_getLogs` answer: 1,087
-   bytes a log in `eth_getLogs`, 1,204 as a live notification. No recorded `newHeads` exists, so
-   a head is assumed to be 1,600 bytes and every other call 2,000 bytes. The live logs alone come
-   to 1,144 MB a day. The sweeps fetched logs for 25 of the 30 blocks again, which adds 860 MB.
-6. **WAL after a clean stop.** After the ingest benchmark the app stopped and left a WAL of about
-   640 MB beside a 68 MB database (the store runs with `wal_autocheckpoint=0`). This is not a
+   engine that commits one `seen_facts` row per fact. On disk each of those commits is an fsync,
+   which caps the rig near 200-300 logs/s; that is a diagnostic of the rig. The tmpfs number
+   measures the S1 source path into the fake engine. The real path, the chain task with the real
+   engine and its batched durable commits, is not measured.
+2. **Bursts.** At load 1.7 every post of a 2,000 burst was created. At load 7-8, a third were
+   answered 503 with `Retry-After`, the designed answer of a full lane; the client is expected to
+   retry. The budget does not say whether a burst may be spread by 503s.
+3. **256-item commit.** A batch where few legs fire is at 13 ms p99 alone on disk and 12 ms on
+   tmpfs, so close to the budget but over it. With the actors running, their jobs queue on the
+   same writer and the p99 is 30 ms. A batch where half the legs fire costs about 63 ms alone on
+   disk and 42 ms on tmpfs, so it is CPU-bound in SQLite (128 alert, 128 event and 256 delivery
+   rows with their indexes), not only fsync-bound. With the actors the tail grows with the
+   backlog: the actors' claim query reads `deliveries` through the `(tenant_id,
+   destination_id)` claim index and sorts the candidates in a temporary B-tree for its
+   `ORDER BY priority, seq, id` (the reviewers' `EXPLAIN QUERY PLAN` reading of `CLAIMABLE` in
+   `outbox.rs`), so a claim costs more as a destination's queued rows grow. With batches back to
+   back, the actors sent about one row per destination per batch (799 of 6,400 and 748 of
+   102,400 rows), so the backlog only grew. The numbers depend on the run length and on that
+   backlog.
+4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
+   block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
+   no end-to-end percentile is given: percentiles measured separately do not add up to a
+   percentile of the sum. Each bracket is matched to its trade by the `tx` in the alert's facts.
+   The first 10 blocks are left out: the feed starts stale, with the Data API failover carrying
+   trades, until heads come. In each of three runs the very first trade, sent while the feed was
+   stale, never alerted, not even by the end of the run, 50 blocks later. This was not investigated: it may be
+   the fake chain's answers or a real gap (see the HANDOFF). S1 legs never wait for a block close;
+   a followed wallet's S2/S3 group closes on the next head, which adds one block time by design
+   and is not measured.
+5. **COMMIT to send start.** The fakes record no arrival times, so the test stamps each arrival
+   as it waits for the fake's request count. The ingest post is sent before COMMIT and its 201
+   comes after it, and a request arrives after its send started, so "post sent to request
+   received" bounds COMMIT to send start from above. Its p99 (759-887 ms) comes from a few slow
+   events; the upper bound includes the wait for the alert's own COMMIT, so it can overstate. In a run at load
+   6 the upper bound's p95 was 522 ms for both kinds, over the Discord budget; in runs at load
+   2-8 it was 34-54 ms. A quiet pass should confirm it.
+6. **RSS.** The app runs as a child process, so the RSS is its own: the fakes, the harness and
+   their request histories are in the test's process. Before RSS is read, each of the 600 book
+   rules must fire for its own token, which shows 600 live books; then each book gets its recorded
+   depth back. Most of the default allocator's 629 MB is freed memory glibc keeps in per-thread
+   arenas: with `MALLOC_ARENA_MAX=2` the same load takes 132 MB. Making the rules and wallets
+   through the API took 265-275 s.
+7. **RPC volume.** The calls are counted on the fakes over 30 blocks of 22 S1 logs (about 11
+   logs/s with 2 s blocks), each provider's history counted from its own start, and priced at
+   the JSON sizes of the recorded `eth_getLogs` answer: 1,087 bytes a log in `eth_getLogs`, 1,204
+   as a live notification. Framing, TLS and compression are not counted. No recorded `newHeads`
+   exists, so a head is assumed to be 1,600 bytes and every other call 2,000 bytes. The live logs
+   alone come to 1,144 MB a day. The sweeps fetched logs for 27 of the 30 blocks again, which adds
+   929 MB.
+8. **WAL after a clean stop.** After the ingest benchmark the app stopped and left a WAL of about
+   650 MB beside a 68 MB database (the store runs with `wal_autocheckpoint=0`). This is not a
    budget.
+9. **Helper copies.** The percentile helper is repeated in four bench files and U06b's
+   `create_log`/`fill` in `u39_bench_backup`, because U39 owns only its own files. A shared
+   testkit helper would need the owner's approval.
 
 ## Owner questions
 
-1. **256-item commit p99.** On this host an alert-heavy batch misses 10 ms even alone (p99 about
-   65 ms on disk, 33 ms on tmpfs), and with deliveries running the p99 is 180-250 ms. A mostly
-   seen batch is at 16-18 ms on disk with deliveries and 9-16 ms on tmpfs. Options: (a) keep the budget for
-   mostly-seen batches and set a separate one for alert-heavy batches, (b) treat this host's
-   network-attached disk as out of profile and measure on local NVMe, (c) open a unit to reduce
-   writer work per alert or to give batches priority over delivery jobs.
-2. **RSS.** The default allocator gives 556-911 MB against 300 MB; `MALLOC_ARENA_MAX=2` gives
-   about 200 MB. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`, the Dockerfile
-   and the self-hosting guide, (b) switch the allocator (a new dependency), (c) raise the budget.
-3. **RPC volume.** The estimate is 2,129 MB/day against about 1 GB; the live S1 logs alone are
-   about 1.1 GB at 11 logs/s. Options: (a) raise the budget to about 2.2 GB/day, (b) open a unit
-   so sweeps skip blocks whose logs arrived live, which saves about 860 MB, (c) record a real
-   `newHeads` notification to replace the head-size assumption.
+1. **256-item commit p99.** On this host one engine batch of 256 legs misses 10 ms even alone
+   (13 ms when 8 fire, 107 ms when 128 fire), and with the actors running the p99 is 30 ms and
+   634 ms, growing with the delivery backlog. Options: (a) keep the budget for batches where few
+   legs fire and set a separate one for alert-heavy batches, (b) treat this host's
+   network-attached disk as out of profile and measure on local NVMe, (c) open a unit to make the
+   claim cost independent of a destination's row count, (d) open a unit to give batches priority
+   over delivery jobs, or to batch the actors' writes, since with back-to-back batches the actors
+   sent about one row per destination per batch.
+2. **RSS.** The app alone takes 629 MB with glibc's default arenas against 300 MB, and 132 MB
+   with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
+   the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
+   (c) raise the budget.
+3. **RPC volume.** The modelled JSON traffic is 2,195 MB/day against about 1 GB; the live S1 logs
+   alone are about 1.1 GB at 11 logs/s. Options: (a) raise the budget to about 2.2 GB/day,
+   (b) open a unit so sweeps skip blocks whose logs arrived live, which saves about 930 MB,
+   (c) record a real `newHeads` notification to replace the head-size assumption.
 4. **Backup commit gap.** The 2 s bound in `u39_bench_backup` is U39's own, since none is
-   written down. Measured gaps were 424-1,047 ms. Confirm the bound or give one.
-5. **WAL size after a clean stop.** Should a clean stop run a checkpoint? About 640 MB of WAL was
+   written down. Measured gaps were 326-485 ms with the end of the backup counted
+   (424-1,047 ms in earlier runs that did not count it). Confirm the bound or give one.
+5. **WAL size after a clean stop.** Should a clean stop run a checkpoint? About 650 MB of WAL was
    left after 22,000 alerts.
+6. **Bursts under load.** At load 7-8 a third of a 2,000 burst was answered 503. Is a burst
+   that the app spreads with 503 and `Retry-After` within the budget?
