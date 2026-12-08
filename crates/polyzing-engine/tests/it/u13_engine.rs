@@ -4299,3 +4299,63 @@ async fn a_shadow_version_that_loses_a_route_raises_one_warning() {
     );
     running.stop().await;
 }
+
+/// A chain fact's `occurred_at` is its block's time, in whole seconds on Polygon, while a rule
+/// version's first activation is in milliseconds: a block stamped in the second the rule was
+/// activated, before the activation's millisecond, is recorded and never delivered, also when a
+/// sweep hands it again (A §3.3, §6.3). A block at or after the activation delivers.
+#[tokio::test]
+async fn a_leg_whose_block_time_is_before_the_activation_in_the_same_second_is_only_recorded() {
+    let world = World::new().await;
+    let running = world.start();
+    world.clock.advance(Duration::from_millis(913));
+    let activated = world.now();
+    let (rule, revision) = world.rule(whale_rule(every_time())).await;
+    running.activate(world.tenant, revision).await;
+    let stored = world.store.rule(world.tenant, rule).await.unwrap().unwrap();
+    assert_eq!(stored.current.activated_at, Some(activated));
+
+    let at = |tx: u8, occurred_at: UtcMillis| {
+        let mut leg = world.leg(tx, 60_000, 0);
+        leg.occurred_at = occurred_at;
+        leg
+    };
+    let whole_second = UtcMillis::from_millis(activated.as_millis() / 1_000 * 1_000);
+    let before = at(1, whole_second);
+    let exactly = at(2, activated);
+    let next_second = at(3, whole_second.saturating_add(Duration::from_secs(1)));
+    for leg in [&before, &exactly, &next_second] {
+        running
+            .handle
+            .send(FactsItem::Fact(Box::new(leg.clone())))
+            .await
+            .unwrap();
+    }
+    world.flush(&running.handle).await;
+    // A sweep finds the earlier block's log again, late.
+    world.clock.advance(Duration::from_secs(10));
+    let mut swept = before.clone();
+    swept.id = EventId::new(world.now());
+    swept.observed_at = world.now();
+    swept.delayed = true;
+    running
+        .handle
+        .send(FactsItem::Fact(Box::new(swept)))
+        .await
+        .unwrap();
+    world.flush(&running.handle).await;
+
+    let fired = |leg: &Envelope| world.detail(alert_id(world.tenant, rule, &leg.fact_key));
+    assert!(fired(&before).await.is_none());
+    for leg in [&exactly, &next_second] {
+        let alert = fired(leg).await.unwrap();
+        assert_eq!(transitions(&alert), vec![TransitionKind::Fired]);
+    }
+    let seen = world
+        .store
+        .lookup(std::slice::from_ref(&before.fact_key), world.now())
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 1, "the earlier leg is recorded: {seen:?}");
+    running.stop().await;
+}
