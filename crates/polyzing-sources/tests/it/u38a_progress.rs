@@ -21,6 +21,7 @@ use polyzing_core::ids::TokenId;
 use polyzing_core::rules::interest::{SourceInterest, SourcePart};
 use polyzing_core::seams::{EngineStopped, FactSink, FactsItem, StopTrigger, stop_signal};
 use polyzing_net::ws::WsConnector;
+use polyzing_sources::chain::backfill::BACKFILL_RETRY;
 use polyzing_sources::chain::contracts::ContractRegistry;
 use polyzing_sources::chain::pipeline::{
     self, ChainDeps, ChainStats, ChainTask, NoLedger, REFETCH_GRACE,
@@ -101,7 +102,7 @@ struct Chain {
     sent: AtomicU64,
     open: watch::Sender<bool>,
     stop: StopTrigger,
-    _interest: watch::Sender<Arc<SourceInterest>>,
+    interest: watch::Sender<Arc<SourceInterest>>,
 }
 
 impl Chain {
@@ -156,7 +157,7 @@ impl Chain {
             sent: AtomicU64::new(0),
             open,
             stop,
-            _interest: interest,
+            interest,
         };
         chain
             .until("the first check", |stats| stats.checked_at.is_some())
@@ -208,9 +209,9 @@ impl Chain {
         self.stats()
     }
 
-    /// Moves the clock a second on and waits until the chain task is quiet, as `ChainStats`
-    /// defines it: checked at the new time, every frame sent read, no job running and no fact
-    /// waiting to be sent.
+    /// Moves the clock a second on, to the next check, and waits until the chain task has
+    /// checked at the new time with every frame sent read, no job running and no fact waiting to
+    /// be sent. Held logs and the work `fallback_due` and `backfill_due` time may remain.
     async fn settle(&self) {
         self.rig.clock.advance(SECOND);
         let now = self.rig.clock.now();
@@ -280,6 +281,10 @@ impl Chain {
     fn send_logs_first(&self, logs: &[Spec]) -> (u64, u64) {
         let n = self.rig.model().mine(logs.to_vec());
         (n, self.send_logs(n, logs, false))
+    }
+
+    fn set_interest(&self, wanted: SourceInterest) {
+        self.interest.send_replace(Arc::new(wanted));
     }
 
     fn hold_facts(&self, held: bool) {
@@ -477,5 +482,79 @@ async fn a_log_read_before_its_header_is_known_leaves_the_task_unquiet_until_its
     assert_eq!(sent.unsent_facts, 0);
     assert_eq!(sent.frames_read, before.frames_read + logs, "no frame came");
     assert_eq!(sent.facts_sent, chain.lane.taken());
+    chain.stop().await;
+}
+
+#[tokio::test]
+async fn a_wallet_log_held_for_a_failed_backfill_leaves_the_task_unquiet_until_the_retry() {
+    let kept = wallet(70);
+    let added = wallet(71);
+    let chain = Chain::start_on(following(&[kept])).await;
+    let before = chain.stats();
+    assert_eq!(
+        (before.held_logs, before.backfill_due),
+        (0, None),
+        "{before:?}"
+    );
+
+    // A newly followed wallet is paused until its backfill completes, and the backfill fails:
+    // its retry is parked, first due a `BACKFILL_RETRY` on, not `LIVE_WAIT`.
+    chain.rig.model().fail_backfill_of = Some(added);
+    chain.set_interest(following(&[kept, added]));
+    let mut retrying = false;
+    for _ in 0..40 {
+        chain.settle().await;
+        let now = chain.rig.clock.now();
+        retrying = chain
+            .stats()
+            .backfill_due
+            .is_some_and(|due| due <= now.saturating_add(BACKFILL_RETRY));
+        if retrying {
+            break;
+        }
+    }
+    assert!(retrying, "the backfill never failed: {:?}", chain.stats());
+
+    // A fill of the paused wallet, its group closed by the next head: the log is held.
+    let parked = chain.stats();
+    let fill = Spec::fill(80, added, Some(wallet(72)), 7, 2_000_000);
+    let (_, mut frames) = chain.send_block(&[fill]);
+    frames += chain.send_head();
+    let held = chain
+        .until("both blocks read and the group closed", |stats| {
+            stats.frames_read >= parked.frames_read + frames
+                && stats.jobs == 0
+                && stats.fallback_due.is_none()
+        })
+        .await;
+    assert_eq!(held.frames_read, parked.frames_read + frames);
+    assert_eq!(
+        (held.unsent_facts, held.facts_sent),
+        (0, parked.facts_sent),
+        "every frame read, no job and nothing unsent, yet the fill is still to come: {held:?}"
+    );
+    assert!(held.held_logs > 0, "{held:?}");
+    assert!(held.backfill_due.is_some(), "the retry is parked: {held:?}");
+    let due = held.backfill_due.unwrap();
+    assert!(due > chain.rig.clock.now(), "{held:?}");
+
+    // At `backfill_due` the retry runs, completes the backfill, and the held log goes out.
+    chain.rig.model().fail_backfill_of = None;
+    chain
+        .rig
+        .clock
+        .advance(due.saturating_duration_since(chain.rig.clock.now()));
+    let quiet = chain
+        .until("the retry completed and the log released", |stats| {
+            stats.checked_at >= Some(due)
+                && stats.jobs == 0
+                && stats.held_logs == 0
+                && stats.backfill_due.is_none()
+                && stats.facts_sent > held.facts_sent
+        })
+        .await;
+    assert_eq!(quiet.unsent_facts, 0, "{quiet:?}");
+    assert_eq!(quiet.frames_read, held.frames_read, "no frame came");
+    assert_eq!(quiet.facts_sent, chain.lane.taken());
     chain.stop().await;
 }

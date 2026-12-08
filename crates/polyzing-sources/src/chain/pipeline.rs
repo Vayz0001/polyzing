@@ -481,14 +481,23 @@ pub struct ChainDeps<S> {
 
 /// Counters and sizes of the chain task, for the health page and tests.
 ///
-/// A harness that sent the task `n` frames can take it as quiet once a snapshot published after
-/// its last clock step (`checked_at` at or past it) shows `frames_read == n`, `jobs == 0` and
-/// `unsent_facts == 0`. Facts held in open groups go out only when the clock reaches
-/// `fallback_due`: while it is set, step the clock to it and wait again. Only a quiet task makes
-/// the engine's `facts_done >= facts_submitted` mean that the facts those frames made are
-/// committed. `frames_read` alone is not enough: a log read before its block's header is known
-/// leaves its leg in `unsent_facts`, the header read in `jobs`, and after a failed read, the
-/// leg waits for the next check with no job running.
+/// When a harness on a `ManualClock` that sent the task `n` frames can take it as quiet:
+/// - `checked_at` moves only at the task's once-a-[`TICK`] check, so each clock step must reach
+///   the next check; after a shorter step `checked_at` stays behind it however long the harness
+///   waits.
+/// - A snapshot whose `checked_at` is at or past the last step shows `frames_read == n`,
+///   `jobs == 0`, `unsent_facts == 0` and `held_logs == 0`, with `fallback_due` and
+///   `backfill_due` both `None`. While either is set, the work it times is still to come: step
+///   the clock to it and wait again. Held logs with neither set wait for later frames, as logs
+///   behind a lapsed one wait for finality.
+/// - Only then does the engine's `facts_done >= facts_submitted` mean that the facts those
+///   frames made are committed.
+///
+/// `frames_read` alone is not enough: a log read before its block's header is known leaves its
+/// leg in `unsent_facts`, the header read in `jobs`, and after a failed read, the leg waits for
+/// the next check with no job running; a log of a wallet whose backfill failed is held in
+/// `held_logs` until the retry at `backfill_due` completes it. Sweeps, finality steps and the
+/// ledger's answers run on their own schedule and are not covered.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChainStats {
     /// Blocks between the head and the chain cursor (or the earliest coverage before one).
@@ -556,6 +565,14 @@ pub struct ChainStats {
     /// Items the task handed to the facts lane: facts, finality steps and cursor advances,
     /// each counted once the lane took it.
     pub facts_sent: u64,
+    /// Logs the sequencer closed and has not released: behind an open group or a refetch of an
+    /// earlier block, held back for a wallet paused while its backfill waits or runs, or behind a
+    /// lapsed log until it settles or finality passes it.
+    pub held_logs: usize,
+    /// When the task next starts a backfill it holds back: a failed backfill's retry, or a new
+    /// filter's once its subscription has waited [`LIVE_WAIT`] for its live mark. `None` while
+    /// none waits. It starts at the first check at or past this time.
+    pub backfill_due: Option<UtcMillis>,
 }
 
 /// One follow of a wallet: a new one each time its filter starts covering it again, so two
@@ -1760,6 +1777,17 @@ where
         self.sequencer
             .next_fallback()
             .map(|at| at.saturating_add(REFETCH_GRACE))
+    }
+
+    /// When the check next starts a backfill held back: a retry, or a filter whose subscription
+    /// has not shown live within [`LIVE_WAIT`].
+    fn backfill_due(&self) -> Option<UtcMillis> {
+        let retries = self.retries.iter().map(|(at, _)| *at);
+        let unlive = self
+            .awaiting
+            .iter()
+            .map(|waiting| waiting.since.saturating_add(LIVE_WAIT));
+        retries.chain(unlive).min()
     }
 
     /// A head `provider`'s socket brought, received at `received_at`: it closes that provider's
@@ -5124,6 +5152,8 @@ where
             frames_read: self.frames_read,
             fallback_due: self.fallback_due(),
             facts_sent: self.facts_sent,
+            held_logs: self.sequencer.held_logs(),
+            backfill_due: self.backfill_due(),
         };
         self.stats.send_if_modified(|current| {
             let changed = *current != stats;

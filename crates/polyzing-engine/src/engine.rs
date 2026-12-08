@@ -266,7 +266,10 @@ impl Engine {
             // A cursor or finality step taken alone still commits, so a graceful stop keeps
             // the last progress a source reported.
             if items.is_empty() && core.lane_writes() == 0 {
-                break;
+                let Some(last) = last_sent(&mut control, &mut edges, &mut facts).await else {
+                    break;
+                };
+                core.take(last, &mut items).await;
             }
             core.run_batch(items).await?;
             publish_done(&stats, &core);
@@ -289,6 +292,24 @@ pub(crate) enum Taken {
     Request(Request),
     Edge(SignalEdge),
     Fact(Box<FactsItem>),
+}
+
+/// The next item of the closed lanes, once none is queued; `None` once none can come. A lane
+/// found empty has not ended: a send that got room before the close can still put its item on,
+/// and its sender is told it went, so `recv` waits for it, and ends only when no send holds
+/// room.
+async fn last_sent(
+    control: &mut mpsc::Receiver<Request>,
+    edges: &mut mpsc::Receiver<SignalEdge>,
+    facts: &mut mpsc::Receiver<FactsItem>,
+) -> Option<Taken> {
+    if let Some(request) = control.recv().await {
+        return Some(Taken::Request(request));
+    }
+    if let Some(edge) = edges.recv().await {
+        return Some(Taken::Edge(edge));
+    }
+    facts.recv().await.map(|item| Taken::Fact(Box::new(item)))
 }
 
 /// Publishes the facts-lane items `core` has committed.
@@ -450,5 +471,95 @@ impl EdgeSink for EngineHandle {
                 .map(drop)
                 .map_err(|_| EngineStopped)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::task::{Context, Wake, Waker};
+
+    use polyzing_core::clock::UtcMillis;
+    use polyzing_core::entitlements::ConfigEntitlements;
+    use polyzing_core::seams::{CursorKey, SourceCursor, TradeFeed, stop_signal};
+    use polyzing_store::markets::SourceCursors;
+    use polyzing_store_sqlite::store::SqliteStore;
+    use polyzing_testkit::clock::ManualClock;
+    use polyzing_testkit::tempdir::TempDir;
+
+    use super::*;
+
+    fn cursor() -> SourceCursor {
+        SourceCursor::ReconciledThrough {
+            feed: TradeFeed::Taker,
+            through: UtcMillis::from_millis(1_764_503_000_000),
+        }
+    }
+
+    /// Records `facts_submitted` as it stands when the facts lane wakes its receiver.
+    struct AtWake {
+        stats: watch::Receiver<EngineStats>,
+        submitted: Mutex<Option<u64>>,
+    }
+
+    impl Wake for AtWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let submitted = self.stats.borrow().facts_submitted;
+            *self.submitted.lock().unwrap() = Some(submitted);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_is_counted_submitted_by_the_time_it_wakes_the_engine() {
+        let (mut engine, handle) = Engine::new();
+        let at_wake = Arc::new(AtWake {
+            stats: handle.stats(),
+            submitted: Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&at_wake));
+        let mut cx = Context::from_waker(&waker);
+        assert!(engine.facts.poll_recv(&mut cx).is_pending());
+
+        handle.send(FactsItem::Cursor(cursor())).await.unwrap();
+        assert_eq!(
+            *at_wake.submitted.lock().unwrap(),
+            Some(1),
+            "the engine can take the item as soon as it is woken"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_that_got_room_before_the_stop_commits_its_item() {
+        let dir = TempDir::new().unwrap();
+        let clock = ManualClock::new(UtcMillis::from_millis(1_764_504_000_000));
+        let store = SqliteStore::open(&dir.path().join("polyzing.db"), Arc::new(clock.clone()))
+            .await
+            .unwrap();
+        let (engine, handle) = Engine::new();
+        let mut stats = handle.stats();
+        let permit = handle.facts.reserve().await.unwrap();
+        let (stop, signal) = stop_signal();
+        stop.stop();
+        let run = tokio::spawn(engine.run(EngineDeps {
+            store: store.clone(),
+            clock: Arc::new(clock),
+            entitlements: Arc::new(ConfigEntitlements::default()),
+            stop: signal,
+        }));
+
+        // The engine has stopped taking items and closed its lanes; the send goes on after.
+        handle.facts.closed().await;
+        permit.send(FactsItem::Cursor(cursor()));
+        run.await.unwrap().unwrap();
+        assert_eq!(stats.borrow_and_update().facts_done, 1);
+        let committed = store
+            .source_cursors(&[CursorKey::ReconciledThrough(TradeFeed::Taker)])
+            .await
+            .unwrap();
+        assert_eq!(committed, [cursor()], "the item was committed, not lost");
     }
 }
