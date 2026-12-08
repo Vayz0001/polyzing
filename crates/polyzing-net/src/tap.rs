@@ -1232,9 +1232,16 @@ mod tests {
         let seen = tap.seen();
         let sockets = tap.frame_sockets.lock().unwrap().clone();
         assert_eq!(sockets.len(), 2);
-        assert_eq!(seen.len(), 3, "only the reader told its address reports one: {seen:?}");
+        assert_eq!(
+            seen.len(),
+            3,
+            "only the reader told its address reports one: {seen:?}"
+        );
         assert_eq!(seen[0], format!("socket {} 127.0.0.1:18123", sockets[0]));
-        assert!(seen[1].starts_with("frame "), "before its first frame: {seen:?}");
+        assert!(
+            seen[1].starts_with("frame "),
+            "before its first frame: {seen:?}"
+        );
         assert_ne!(sockets[1], sockets[0]);
         drop(guard);
     }

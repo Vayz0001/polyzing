@@ -317,10 +317,7 @@ async fn a_recorded_notification_no_subscription_takes_holds_the_clock_back_and_
         .await
         .unwrap();
     let started = replay.clock().now();
-    let error = replay
-        .play_until(Duration::from_secs(5))
-        .await
-        .unwrap_err();
+    let error = replay.play_until(Duration::from_secs(5)).await.unwrap_err();
     assert!(
         matches!(&error, ReplayError::Stuck(why) if why.contains("held recorded notifications [999999]")),
         "{error}"
