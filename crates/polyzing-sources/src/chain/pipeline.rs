@@ -536,6 +536,17 @@ pub struct ChainStats {
     /// Wallets whose released legs the pending cap dropped while their filter covered them, kept
     /// until finality passes those legs (see `Unsent::wallet_covered`).
     pub covered_dropped: usize,
+    /// Heads and logs read from the feed (removals included), each counted once the task has
+    /// handled it whole, the facts it released sent: a harness that sent this many frames can
+    /// read the task as done with them. Never counted earlier, so it trails `logs_read`.
+    pub frames_read: u64,
+    /// When the task next closes the groups the sequencer's fallback expired: [`REFETCH_GRACE`]
+    /// past the sequencer's next fallback, `None` while no group is open. A harness on a
+    /// `ManualClock` advances to it to fire the fallback.
+    pub fallback_due: Option<UtcMillis>,
+    /// Items the task handed to the facts lane: facts, finality steps and cursor advances,
+    /// each counted once the lane took it.
+    pub facts_sent: u64,
 }
 
 /// One follow of a wallet: a new one each time its filter starts covering it again, so two
@@ -1087,6 +1098,10 @@ struct Chain<S> {
     next_follow: Follow,
     counters: Counters,
     logs_read: u64,
+    /// See [`ChainStats::frames_read`].
+    frames_read: u64,
+    /// See [`ChainStats::facts_sent`].
+    facts_sent: u64,
     checked_at: Option<UtcMillis>,
 }
 
@@ -1176,6 +1191,8 @@ where
             trades_judged: None,
             counters: Counters::default(),
             logs_read: 0,
+            frames_read: 0,
+            facts_sent: 0,
             checked_at: None,
         }
     }
@@ -1186,8 +1203,8 @@ where
         self.apply_interest().await?;
         let mut tick_at = self.clock.now();
         loop {
-            let fallback: Sleep = match self.sequencer.next_fallback() {
-                Some(at) => self.clock.sleep_until(at.saturating_add(REFETCH_GRACE)),
+            let fallback: Sleep = match self.fallback_due() {
+                Some(at) => self.clock.sleep_until(at),
                 None => Box::pin(std::future::pending()),
             };
             let tick = self.clock.sleep_until(tick_at);
@@ -1707,7 +1724,10 @@ where
                 provider,
                 head,
                 received_at,
-            } => self.on_head(&provider, head, received_at).await?,
+            } => {
+                self.on_head(&provider, head, received_at).await?;
+                self.frames_read = self.frames_read.saturating_add(1);
+            }
             FeedEvent::Log {
                 provider,
                 subscription,
@@ -1717,11 +1737,20 @@ where
                 self.logs_read = self.logs_read.saturating_add(1);
                 self.on_log(&provider, subscription, &log, received_at)
                     .await?;
+                self.frames_read = self.frames_read.saturating_add(1);
             }
             FeedEvent::Live { subscription, .. } => self.on_live(Carried::of(subscription)),
             FeedEvent::Gap { subscription, from } => self.on_gap(Carried::of(subscription), from),
         }
         Ok(())
+    }
+
+    /// When the task next closes expired groups: [`REFETCH_GRACE`] past the sequencer's next
+    /// fallback.
+    fn fallback_due(&self) -> Option<UtcMillis> {
+        self.sequencer
+            .next_fallback()
+            .map(|at| at.saturating_add(REFETCH_GRACE))
     }
 
     /// A head `provider`'s socket brought, received at `received_at`: it closes that provider's
@@ -4845,7 +4874,9 @@ where
                 sent
             }
         };
-        sent.map_err(|_| ChainError::EngineStopped)
+        sent.map_err(|_| ChainError::EngineStopped)?;
+        self.facts_sent = self.facts_sent.saturating_add(1);
+        Ok(())
     }
 
     /// Drops pending state below the head's 400-block cap; its wallets' positions become
@@ -5081,6 +5112,9 @@ where
             stalled_wallets: self.stalled.len(),
             orphaned_drafts: self.counters.orphaned_drafts,
             covered_dropped: self.covered_dropped.len(),
+            frames_read: self.frames_read,
+            fallback_due: self.fallback_due(),
+            facts_sent: self.facts_sent,
         };
         self.stats.send_if_modified(|current| {
             let changed = *current != stats;

@@ -173,6 +173,10 @@ pub(crate) struct Core<S> {
     /// source cursor advances. They commit at its end, after every fact sent before them, which
     /// the batch or an earlier one holds (A §6.7).
     lane_writes: Vec<BatchItem>,
+    /// Facts-lane items taken since the last batch committed.
+    facts_taken: u64,
+    /// Facts-lane items taken whose batch committed (`EngineStats::facts_done`).
+    facts_done: u64,
 }
 
 impl<S: EngineStore> Core<S> {
@@ -203,6 +207,8 @@ impl<S: EngineStore> Core<S> {
             versions: VersionCache::default(),
             scratch: Scratch::new(),
             lane_writes: Vec::new(),
+            facts_taken: 0,
+            facts_done: 0,
         };
         let tenants = core.store.tenants().await.map_err(EngineError::Failed)?;
         let mut dropped = Vec::new();
@@ -329,20 +335,34 @@ impl<S: EngineStore> Core<S> {
             Taken::Edge(edge) => {
                 items.push(Item::Fact(Box::new(edge_envelope(edge, self.clock.now()))))
             }
-            Taken::Fact(item) => match *item {
-                FactsItem::Fact(envelope) => items.push(Item::Fact(envelope)),
-                FactsItem::Finality(commit) => self.lane_writes.push(BatchItem::FinalityCommit {
-                    through_block: commit.through_block,
-                    positions: commit.positions.into(),
-                }),
-                FactsItem::Cursor(cursor) => self.lane_writes.push(BatchItem::SourceCursor(cursor)),
-            },
+            Taken::Fact(item) => {
+                self.facts_taken = self.facts_taken.saturating_add(1);
+                match *item {
+                    FactsItem::Fact(envelope) => items.push(Item::Fact(envelope)),
+                    FactsItem::Finality(commit) => {
+                        self.lane_writes.push(BatchItem::FinalityCommit {
+                            through_block: commit.through_block,
+                            positions: commit.positions.into(),
+                        });
+                    }
+                    FactsItem::Cursor(cursor) => {
+                        self.lane_writes.push(BatchItem::SourceCursor(cursor));
+                    }
+                }
+            }
         }
     }
 
     /// The finality steps and cursor advances held for the next batch.
     pub(crate) fn lane_writes(&self) -> usize {
         self.lane_writes.len()
+    }
+
+    /// Facts-lane items whose batch committed, each counted once: every item a batch took is in
+    /// its commit, as a fact, a finality step or a cursor advance, even one the batch planned
+    /// to nothing or left out after a conflict.
+    pub(crate) const fn facts_done(&self) -> u64 {
+        self.facts_done
     }
 
     /// Plans and commits `items` as one batch, with the lane writes taken since the last one at
@@ -380,6 +400,11 @@ impl<S: EngineStore> Core<S> {
             };
             match self.store.commit_batch(batch).await {
                 Ok(_) => {
+                    // Every facts-lane item taken since the last commit is in this batch: `take`
+                    // and `run_batch` alternate, and a failed attempt keeps the facts to retry.
+                    self.facts_done = self
+                        .facts_done
+                        .saturating_add(std::mem::take(&mut self.facts_taken));
                     self.apply(plan.effects);
                     answer(items, plan.outcomes);
                     return Ok(());

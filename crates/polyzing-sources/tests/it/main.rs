@@ -17,4 +17,5 @@ mod u34_reconcile;
 mod u35_market_state;
 mod u36_lifecycle;
 mod u37_health;
+mod u38a_progress;
 mod u39_bench_sources;

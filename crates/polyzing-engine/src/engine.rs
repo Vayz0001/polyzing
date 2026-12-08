@@ -111,6 +111,22 @@ pub(crate) enum Request {
     },
 }
 
+/// The engine's progress on the facts lane, for test harnesses and operators
+/// ([`EngineHandle::stats`]). Both count facts-lane items: facts, finality steps and cursor
+/// advances. Once every producer's send has returned, `facts_done >= facts_submitted` means the
+/// engine has committed everything put on the lane; `facts_done` may pass `facts_submitted` for
+/// a moment, as an item can commit before its sender counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Items the lane took from every handle, counted as each send returns.
+    pub facts_submitted: u64,
+    /// Items the engine took, each counted once the batch that took it committed, whatever the
+    /// batch made of it: alerts, or nothing, as for a duplicate, a stale revision, a suppressed
+    /// fact or one left out after a conflict. A batch whose commit failed counts its items once
+    /// a retry commits them.
+    pub facts_done: u64,
+}
+
 /// The engine before it runs: the receiving ends of its lanes. Made together with its
 /// [`EngineHandle`], so every component can hold a handle before the engine task starts; items
 /// sent meanwhile wait in the lanes.
@@ -120,6 +136,7 @@ pub struct Engine {
     edges: mpsc::Receiver<SignalEdge>,
     facts: mpsc::Receiver<FactsItem>,
     interest: watch::Sender<Arc<SourceInterest>>,
+    stats: Arc<watch::Sender<EngineStats>>,
 }
 
 /// What the engine runs with.
@@ -160,6 +177,8 @@ pub struct EngineHandle {
     edges: mpsc::Sender<SignalEdge>,
     facts: mpsc::Sender<FactsItem>,
     interest: watch::Receiver<Arc<SourceInterest>>,
+    /// Shared with the engine and every clone: each handle counts what it submits.
+    stats: Arc<watch::Sender<EngineStats>>,
 }
 
 impl Engine {
@@ -171,17 +190,20 @@ impl Engine {
         let (edges_tx, edges) = mpsc::channel(EDGES_CAPACITY);
         let (facts_tx, facts) = mpsc::channel(FACTS_CAPACITY);
         let (interest, interest_rx) = watch::channel(Arc::new(SourceInterest::default()));
+        let stats = Arc::new(watch::Sender::new(EngineStats::default()));
         let engine = Self {
             control,
             edges,
             facts,
             interest,
+            stats: Arc::clone(&stats),
         };
         let handle = EngineHandle {
             control: control_tx,
             edges: edges_tx,
             facts: facts_tx,
             interest: interest_rx,
+            stats,
         };
         (engine, handle)
     }
@@ -203,6 +225,7 @@ impl Engine {
             mut edges,
             mut facts,
             interest,
+            stats,
         } = self;
         let mut core = Core::start(deps.store, deps.clock, deps.entitlements, interest).await?;
         let stopped = deps.stop.stopped();
@@ -229,6 +252,7 @@ impl Engine {
                     core.take(first, &mut items).await;
                     drain(&mut core, &mut control, &mut edges, &mut facts, &mut items).await;
                     core.run_batch(items).await?;
+                    publish_done(&stats, &core);
                 }
             }
         }
@@ -244,6 +268,7 @@ impl Engine {
                 break;
             }
             core.run_batch(items).await?;
+            publish_done(&stats, &core);
         }
         core.stop_activations();
         Ok(())
@@ -263,6 +288,16 @@ pub(crate) enum Taken {
     Request(Request),
     Edge(SignalEdge),
     Fact(Box<FactsItem>),
+}
+
+/// Publishes the facts-lane items `core` has committed.
+fn publish_done<S: EngineStore>(stats: &watch::Sender<EngineStats>, core: &Core<S>) {
+    let done = core.facts_done();
+    stats.send_if_modified(|stats| {
+        let changed = stats.facts_done != done;
+        stats.facts_done = done;
+        changed
+    });
 }
 
 /// Completes when `wake` does, or never without one.
@@ -309,6 +344,13 @@ impl EngineHandle {
     #[must_use]
     pub fn source_interest(&self) -> watch::Receiver<Arc<SourceInterest>> {
         self.interest.clone()
+    }
+
+    /// The engine's progress on the facts lane, for test harnesses and operators: see
+    /// [`EngineStats`].
+    #[must_use]
+    pub fn stats(&self) -> watch::Receiver<EngineStats> {
+        self.stats.subscribe()
     }
 
     /// Puts a request on the control lane without waiting and awaits its answer.
@@ -376,7 +418,13 @@ impl EngineControl for EngineHandle {
 
 impl FactSink for EngineHandle {
     fn send(&self, item: FactsItem) -> BoxFuture<'_, Result<(), EngineStopped>> {
-        Box::pin(async move { self.facts.send(item).await.map_err(|_| EngineStopped) })
+        Box::pin(async move {
+            self.facts.send(item).await.map_err(|_| EngineStopped)?;
+            self.stats.send_modify(|stats| {
+                stats.facts_submitted = stats.facts_submitted.saturating_add(1);
+            });
+            Ok(())
+        })
     }
 }
 
