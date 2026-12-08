@@ -42,6 +42,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -74,6 +75,11 @@ pub trait Tap: Send + Sync {
 
     /// One text or close frame a socket reader received.
     fn frame(&self, frame: &TappedFrame<'_>);
+
+    /// A socket reader that was told its connection's local address `local` starts: its frames
+    /// come as [`TappedFrame::socket`] `socket`, and before this call none do. A test's server
+    /// sees `local` as its peer's address, so it can tell which of its sockets the reader reads.
+    fn socket(&self, _socket: u64, _local: SocketAddr) {}
 
     /// A socket reader's buffer had no room for `dropped` frames it had received.
     fn reader_dropped(&self, dropped: u64);
@@ -365,6 +371,14 @@ pub(crate) fn report_frame(clock: &Arc<dyn Clock>, socket: u64, frame: &Frame) {
         socket,
         payload,
     });
+}
+
+/// The hook as a [`crate::ws::Reader`] task told its connection's local address starts: reports
+/// the address to the tap of `clock`, if one is installed.
+pub(crate) fn report_socket(clock: &Arc<dyn Clock>, socket: u64, local: SocketAddr) {
+    if let Some(tap) = tap_for(clock) {
+        tap.socket(socket, local);
+    }
 }
 
 /// The hook after the [`crate::ws::Reader`] task offers a frame to its buffer: reports the frames
@@ -1027,6 +1041,8 @@ mod tests {
         seen: Mutex<Vec<String>>,
         requests: Mutex<Vec<String>>,
         dropped: AtomicU64,
+        /// The socket number of each frame, in order.
+        frame_sockets: Mutex<Vec<u64>>,
     }
 
     impl Collect {
@@ -1036,6 +1052,7 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 dropped: AtomicU64::new(0),
+                frame_sockets: Mutex::new(Vec::new()),
             })
         }
 
@@ -1075,6 +1092,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("frame {:?}", frame.payload));
+            self.frame_sockets.lock().unwrap().push(frame.socket);
+        }
+
+        fn socket(&self, socket: u64, local: SocketAddr) {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("socket {socket} {local}"));
         }
 
         fn reader_dropped(&self, dropped: u64) {
@@ -1187,6 +1212,30 @@ mod tests {
             "the tap sees a frame before the buffer"
         );
         drop(reader);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn a_reader_told_its_local_address_reports_it_before_its_frames() {
+        let _turn = INSTALLING.lock().await;
+        let clock = clock();
+        let tap = Collect::new(&clock);
+        let guard = install(Arc::clone(&tap) as Arc<dyn Tap>).unwrap();
+        let local = SocketAddr::from(([127, 0, 0, 1], 18_123));
+        let limits = ReaderLimits::new(std::num::NonZeroUsize::MIN.saturating_add(1));
+        let frames = stream::iter(vec![Ok(Message::text("one"))]);
+        let mut told = Reader::spawn_with_local(frames, Some(local), Arc::clone(&clock), limits);
+        assert!(matches!(told.recv().await, Some(ReaderEvent::Frame(_))));
+        let untold = stream::iter(vec![Ok(Message::text("two"))]);
+        let mut untold = Reader::spawn(untold, Arc::clone(&clock), limits);
+        assert!(matches!(untold.recv().await, Some(ReaderEvent::Frame(_))));
+        let seen = tap.seen();
+        let sockets = tap.frame_sockets.lock().unwrap().clone();
+        assert_eq!(sockets.len(), 2);
+        assert_eq!(seen.len(), 3, "only the reader told its address reports one: {seen:?}");
+        assert_eq!(seen[0], format!("socket {} 127.0.0.1:18123", sockets[0]));
+        assert!(seen[1].starts_with("frame "), "before its first frame: {seen:?}");
+        assert_ne!(sockets[1], sockets[0]);
         drop(guard);
     }
 

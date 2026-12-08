@@ -32,8 +32,8 @@
 //!   sockets it went to, and each copy must arrive on the app socket bound to one of them: a
 //!   notification (keyed by its subscription, which the fakes number apart, and its result) on
 //!   the app socket that read that subscription's subscribe answer, a CLOB frame on the app
-//!   socket its fake socket's first copy reached, each fake socket bound to one app socket and
-//!   the other way round. A copy on any other socket, a second copy on one, a frame a reader
+//!   socket whose reader told the tap the local address the fake CLOB sees as that socket's
+//!   client, each fake socket bound to one app socket and the other way round. A copy on any other socket, a second copy on one, a frame a reader
 //!   drops, fails the replay. An RPC call is followed by provider and
 //!   JSON-RPC id from when its fake admits it, ahead of any freeze, until the client ends it, and
 //!   the client's sends are counted by provider, so a call still on its way counts too; a frozen
@@ -59,6 +59,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1202,8 +1203,9 @@ struct Pushed {
 ///
 /// A recipient is a fake's socket. The app's sockets are the tap's numbers, so each fake socket
 /// is bound to one app socket and each app socket to one fake socket: an RPC subscription's by
-/// the app socket that read its subscribe answer, a CLOB socket's by the first copy pushed to it.
-/// A copy on any other socket, a second copy on one, or a copy once all were received, fails the
+/// the app socket that read its subscribe answer, a CLOB socket's by the app socket whose reader
+/// told the tap the connection's local address, which the fake CLOB sees as its client's. A copy
+/// on any other socket, a second copy on one, or a copy once all were received, fails the
 /// replay.
 #[derive(Debug, Default)]
 struct Frames {
@@ -1218,6 +1220,8 @@ struct Frames {
     fake_socket: HashMap<u64, Peer>,
     /// The app socket that read each subscription id's subscribe answer.
     subscribed: HashMap<String, u64>,
+    /// The local address of each app socket whose reader told it: the CLOB's.
+    locals: HashMap<u64, SocketAddr>,
     /// Copies on a socket no push was waiting for them on.
     surplus: Vec<String>,
 }
@@ -1225,8 +1229,8 @@ struct Frames {
 /// A fake's socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Peer {
-    /// The fake CLOB's socket by its number.
-    Clob(usize),
+    /// The fake CLOB's socket by its number, and the address of the app's end of it.
+    Clob(usize, SocketAddr),
     /// A fake RPC's socket: the fake's place in the recording's providers, and its number there.
     Rpc(usize, u64),
 }
@@ -1252,6 +1256,11 @@ impl Frames {
             .push(recipients);
     }
 
+    /// The app socket `socket`'s reader starts, telling the local address of its connection.
+    fn connected(&mut self, socket: u64, local: SocketAddr) {
+        self.locals.insert(socket, local);
+    }
+
     /// The app socket `socket` read the answer `result` to a socket call: a subscription id,
     /// when it answers `eth_subscribe`.
     fn answered(&mut self, result: &str, socket: u64) {
@@ -1268,6 +1277,7 @@ impl Frames {
             app_socket,
             fake_socket,
             subscribed,
+            locals,
             surplus,
         } = self;
         // A frame no push sent is one the fakes sent by themselves: a `PONG`, an RPC answer.
@@ -1282,11 +1292,15 @@ impl Frames {
                 .subscription
                 .as_ref()
                 .is_none_or(|id| subscribed.get(id) == Some(&socket));
+            let connected = match recipient.peer {
+                Peer::Clob(_, client) => locals.get(&socket) == Some(&client),
+                Peer::Rpc(..) => true,
+            };
             let bound_here = match app_socket.get(&recipient.peer) {
                 Some(app) => *app == socket,
                 None => !bound && !fake_socket.contains_key(&socket),
             };
-            subscribed && bound_here
+            subscribed && connected && bound_here
         };
         let found = [true, false].into_iter().find_map(|bound| {
             pushes.iter().enumerate().find_map(|(push, recipients)| {
@@ -1439,6 +1453,10 @@ impl Tap for Pushed {
 
     fn reader_dropped(&self, dropped: u64) {
         self.lost.fetch_add(dropped, Ordering::AcqRel);
+    }
+
+    fn socket(&self, socket: u64, local: SocketAddr) {
+        lock(&self.frames).connected(socket, local);
     }
 }
 
@@ -2303,8 +2321,8 @@ impl Replay {
                     data,
                     sockets
                         .into_iter()
-                        .map(|socket| Recipient {
-                            peer: Peer::Clob(socket),
+                        .map(|(socket, client)| Recipient {
+                            peer: Peer::Clob(socket, client),
                             subscription: None,
                         })
                         .collect(),
@@ -2862,9 +2880,14 @@ fn alert_line(rules: &[StoredRule], rows: &[TransitionRow]) -> Option<AlertLine>
 mod tests {
     use super::*;
 
+    /// The address of the app's end of the fake CLOB's socket `socket`.
+    fn client(socket: usize) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 40_000 + u16::try_from(socket).unwrap()))
+    }
+
     fn clob(socket: usize) -> Recipient {
         Recipient {
-            peer: Peer::Clob(socket),
+            peer: Peer::Clob(socket, client(socket)),
             subscription: None,
         }
     }
@@ -2879,6 +2902,8 @@ mod tests {
     #[test]
     fn two_copies_on_one_socket_are_not_two_sockets_copies() {
         let mut frames = Frames::default();
+        frames.connected(7, client(0));
+        frames.connected(8, client(1));
         frames.pushed("book", vec![clob(0), clob(1)]);
         frames.received("book", 7);
         frames.received("book", 7);
@@ -2906,6 +2931,7 @@ mod tests {
     #[test]
     fn a_copy_once_every_push_arrived_is_surplus() {
         let mut frames = Frames::default();
+        frames.connected(7, client(0));
         frames.pushed("book", vec![clob(0)]);
         frames.received("book", 7);
         frames.received("book", 7);
@@ -2916,6 +2942,9 @@ mod tests {
     fn a_book_on_a_socket_it_was_not_pushed_to_fails_though_the_count_matches() {
         let mut frames = Frames::default();
         // The fake's sockets 0 and 1 are the app's sockets 10 and 11.
+        frames.connected(10, client(0));
+        frames.connected(11, client(1));
+        frames.connected(12, client(2));
         frames.pushed("first", vec![clob(0), clob(1)]);
         frames.received("first", 10);
         frames.received("first", 11);
@@ -2925,6 +2954,47 @@ mod tests {
         frames.received("second", 10);
         frames.received("second", 12);
         assert_eq!(frames.surplus, ["socket 12: second"]);
+        assert_eq!(frames.unreceived(), 1);
+    }
+
+    #[test]
+    fn a_first_book_on_a_socket_it_was_not_pushed_to_fails_though_the_count_matches() {
+        let mut frames = Frames::default();
+        // The fake's sockets 0, 1 and 2 are the app's sockets 10, 11 and 12; nothing was read yet.
+        frames.connected(10, client(0));
+        frames.connected(11, client(1));
+        frames.connected(12, client(2));
+        frames.pushed("first", vec![clob(0), clob(1)]);
+        frames.received("first", 10);
+        frames.received("first", 12);
+        assert_eq!(frames.surplus, ["socket 12: first"]);
+        assert_eq!(frames.unreceived(), 1);
+    }
+
+    #[test]
+    fn first_books_read_in_the_other_order_bind_each_socket_to_its_own() {
+        let mut frames = Frames::default();
+        frames.connected(10, client(0));
+        frames.connected(11, client(1));
+        frames.pushed("first", vec![clob(0), clob(1)]);
+        frames.received("first", 11);
+        frames.received("first", 10);
+        assert!(frames.surplus.is_empty());
+        assert_eq!(frames.unreceived(), 0);
+        // Each pair stays bound: the fake's socket 1 to the app's 11.
+        frames.pushed("second", vec![clob(1)]);
+        frames.received("second", 10);
+        assert_eq!(frames.surplus, ["socket 10: second"]);
+        frames.received("second", 11);
+        assert_eq!(frames.unreceived(), 0);
+    }
+
+    #[test]
+    fn a_book_on_a_socket_whose_reader_told_no_address_fails() {
+        let mut frames = Frames::default();
+        frames.pushed("first", vec![clob(0)]);
+        frames.received("first", 10);
+        assert_eq!(frames.surplus, ["socket 10: first"]);
         assert_eq!(frames.unreceived(), 1);
     }
 

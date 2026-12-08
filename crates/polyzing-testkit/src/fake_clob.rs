@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -86,6 +87,8 @@ struct Inner {
 /// One open socket: where its outgoing frames go and what it has sent.
 struct Socket {
     outgoing: mpsc::UnboundedSender<Outgoing>,
+    /// The address of the client's end.
+    client: SocketAddr,
     messages: Vec<Value>,
 }
 
@@ -136,9 +139,14 @@ impl FakeClob {
         self.send_to(matches, frame).len()
     }
 
-    /// As [`FakeClob::send`], returning the fake's number of every socket that got it, in the
-    /// order sockets connected.
-    pub fn send_to(&self, matches: impl Fn(&[Value]) -> bool, frame: &str) -> Vec<usize> {
+    /// As [`FakeClob::send`], returning every socket that got it, in the order sockets connected:
+    /// the fake's number for it and the address of the client's end, which the client sees as
+    /// its local address.
+    pub fn send_to(
+        &self,
+        matches: impl Fn(&[Value]) -> bool,
+        frame: &str,
+    ) -> Vec<(usize, SocketAddr)> {
         let state = self.shared.lock();
         state
             .sockets
@@ -150,7 +158,7 @@ impl FakeClob {
                     .send(Outgoing::Text(frame.to_owned()))
                     .is_ok()
             })
-            .map(|(number, _)| *number)
+            .map(|(number, socket)| (*number, socket.client))
             .collect()
     }
 
@@ -271,6 +279,10 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocketStream<TcpStream>) {
     if socket.get_ref().set_nodelay(true).is_err() {
         return;
     }
+    // A socket whose peer is gone already cannot be sent to anyway.
+    let Ok(client) = socket.get_ref().peer_addr() else {
+        return;
+    };
     let (outgoing_tx, mut outgoing) = mpsc::unbounded_channel();
     let id = {
         let mut state = shared.lock();
@@ -280,6 +292,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocketStream<TcpStream>) {
             id,
             Socket {
                 outgoing: outgoing_tx,
+                client,
                 messages: Vec::new(),
             },
         );
