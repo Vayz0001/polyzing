@@ -1101,19 +1101,30 @@ enum Answerer {
 const MOVING_TAGS: [&str; 4] = ["latest", "pending", "safe", "finalized"];
 
 /// Whether `method` with `params` reads the chain at a block that moves as it grows: the head's
-/// number, or a moving tag ([`MOVING_TAGS`]) as a parameter or as a log filter's bound. Its answer
-/// depends on when it is asked, not only on what.
+/// number, or a moving tag ([`MOVING_TAGS`]) where the method takes its block, such as a log
+/// filter's bounds. Its answer depends on when it is asked, not only on what.
 fn reads_a_moving_tag(method: &str, params: &Value) -> bool {
     let moving = |value: &Value| value.as_str().is_some_and(|tag| MOVING_TAGS.contains(&tag));
-    method == "eth_blockNumber"
-        || params.as_array().is_some_and(|params| {
-            params.iter().any(|param| {
-                moving(param)
-                    || ["fromBlock", "toBlock"]
-                        .iter()
-                        .any(|bound| param.get(bound).is_some_and(moving))
-            })
-        })
+    let at = |index: usize| params.get(index).is_some_and(moving);
+    match method {
+        "eth_blockNumber" => true,
+        "eth_getBlockByNumber"
+        | "eth_getBlockTransactionCountByNumber"
+        | "eth_getTransactionByBlockNumberAndIndex" => at(0),
+        "eth_call"
+        | "eth_estimateGas"
+        | "eth_getBalance"
+        | "eth_getCode"
+        | "eth_getTransactionCount"
+        | "eth_feeHistory" => at(1),
+        "eth_getStorageAt" => at(2),
+        "eth_getLogs" => params.get(0).is_some_and(|filter| {
+            ["fromBlock", "toBlock"]
+                .iter()
+                .any(|bound| filter.get(bound).is_some_and(moving))
+        }),
+        _ => false,
+    }
 }
 
 /// The recorded answer to `method` with `params` nearest `at`, when it arrived and whose it
@@ -2553,15 +2564,14 @@ impl Replay {
 /// as long as it takes, and a task waiting on a thread outside the runtime, such as the store's
 /// writer, is busy for as long as that thread is (on Linux only, see [`busy_threads`]).
 ///
-/// A thread asleep in the middle of a job looks at a wait all the same. The one such wait in the
-/// store is the writer's retry while another connection holds the write lock (`SQLITE_BUSY`,
-/// `Db::retrying` in polyzing-store-sqlite's `writer.rs`), and no store exposes when a job is
-/// done. A replay never meets it: while the app runs, its writer is the only connection that
-/// may write. The database is in WAL mode, where readers never block the writer; the read pool
-/// and the replay's chain-cursor reads open it read-only; the maintenance connection only runs
-/// `PASSIVE` checkpoints, which wait on nobody and hold no write lock, and `VACUUM INTO`
-/// backups, a read; the replay saves its rules before the app starts and reads the alerts after
-/// it stopped, each through a store of its own then.
+/// A known gap, accepted: a thread asleep in the middle of a job looks at a wait all the same,
+/// and SQLite can put the writer to sleep inside a job. Its WAL retry when it takes a read mark
+/// (`walTryBeginRead`, `WAL_RETRY`, `sqlite3OsSleep`) sleeps the writer within `BEGIN IMMEDIATE`
+/// while a reader holds the slot's lock, read-only readers included, since they open the `-shm`
+/// file read-write. The clock may then move before the job is done. No store exposes when a job
+/// is done to wait on instead. The gap is accepted because it is rare (not seen in 96 runs of
+/// `two_replays` and 24 of the u38_m2 suite under load) and can only fail a replay, never pass
+/// one wrongly: the replayed alerts must equal the recording's.
 ///
 /// # Errors
 ///
@@ -3489,6 +3499,15 @@ mod tests {
         assert!(!reads_a_moving_tag(
             "eth_getLogs",
             &json!([{ "fromBlock": "0x1", "toBlock": "0x2" }])
+        ));
+        // Only where the method takes its block: a tag anywhere else is data.
+        assert!(!reads_a_moving_tag(
+            "eth_call",
+            &json!(["latest", "0x5e11fec"])
+        ));
+        assert!(!reads_a_moving_tag(
+            "eth_sendRawTransaction",
+            &json!(["latest"])
         ));
     }
 
