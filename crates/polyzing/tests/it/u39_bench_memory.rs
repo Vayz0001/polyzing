@@ -7,7 +7,7 @@
 //! the fake CLOB then sends, so 600 books are built; a wallet list of 1,000 wallets with one
 //! `position.changed` rule on it, so S2 and S3 subscribe them and seeding starts (at the Data API
 //! budget's pace, so not every wallet is seeded when measured); and 9,399 connector rules: 10,000
-//! rules in all.
+//! rules in all, counting the [`PROBES`] probe rules below.
 //!
 //! Before RSS is read, every book is shown to be live: each token gets a book with its best bid
 //! at 0.60 and then a price change that takes it to 0.50, and each of the 600 rules must fire for
@@ -15,9 +15,18 @@
 //! [`SETTLE`] with that load. Alerts outlive a reconnect but books do not: a new socket starts
 //! its tokens' books over, empty until the fake sends them again, which this test never does. So
 //! the sockets that subscribed are read from the fake right before the live check and again right
-//! after the RSS read, and must be the same, each still open: the books shown live are the ones
-//! held when RSS is read. The health page's `clob_books` row is read right before and right
-//! after the RSS read too, for the record.
+//! after the RSS read, and must be the same, each still open.
+//!
+//! The fake only queues frames for its sockets, so the restored depth is checked in the child
+//! itself, on [`PROBES`] tokens right before the RSS read and [`PROBES`] others right after it.
+//! Each probed token gets a fresh `book.price_move` rule on a window no other rule uses, then a
+//! `price_change` that rewrites its lowest recorded bid as it is, which arms the rule, and one
+//! that removes its highest recorded bid. Neither reports best levels, so the child computes the
+//! best bid from the depth it holds. Only a book holding the recorded depth falls from that bid
+//! to the next one: the rule must fire with exactly those two prices. A book left as the live
+//! check left it (one bid at 0.50) or an empty one would not fire, since the probed tokens' top
+//! recorded bid is neither 0.50 nor 0.60. The health page's `clob_books` row is read right
+//! before and right after the RSS read too, and only logged.
 //!
 //! The child's `VmRSS` (`/proc/<pid>/status`) is read once it started empty, once the rules and
 //! wallets are made, and at the end; `VmHWM` is its peak. The allocator's arenas count too: run
@@ -60,6 +69,11 @@ const BUDGET_MB: u64 = 300;
 const MEMBERS_PER_REQUEST: usize = 500;
 /// The longest the app may take to start, subscribe its tokens or fire every book rule.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// Tokens probed for their recorded depth right before the RSS read, and as many others right
+/// after it.
+const PROBES: usize = 12;
+/// The window of the probe rules, which no other rule uses, so their series start fresh.
+const PROBE_WINDOW: &str = "5m";
 /// The glibc setting passed on to the child when the test has it.
 const ARENAS: &str = "MALLOC_ARENA_MAX";
 
@@ -199,6 +213,144 @@ async fn books_health(client: &Client, session: &Session) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A price such as `"0.52"` in millionths.
+fn micros(price: &str) -> u64 {
+    let (whole, fraction) = price.split_once('.').unwrap_or((price, ""));
+    assert!(fraction.len() <= 6, "price {price}");
+    let fraction = format!("{fraction:0<6}");
+    whole.parse::<u64>().unwrap() * 1_000_000 + fraction.parse::<u64>().unwrap()
+}
+
+/// A recorded book probed for its depth: its token, highest bid and next bid, and the frames
+/// that touch its lowest bid and remove its highest.
+struct Probe {
+    token: String,
+    high: u64,
+    next: u64,
+    touch: Value,
+    fall: Value,
+}
+
+impl Probe {
+    /// The probe of `book`, when its recorded bids allow one: at least two, the highest at least
+    /// a cent above the next, and neither 0.50 nor 0.60, the bids the live check left.
+    fn of(book: &Value) -> Option<Self> {
+        let mut bids: Vec<(u64, &str, &str)> = book["bids"]
+            .as_array()?
+            .iter()
+            .map(|level| {
+                let price = level["price"].as_str().unwrap();
+                (micros(price), price, level["size"].as_str().unwrap())
+            })
+            .collect();
+        bids.sort_unstable_by_key(|(micros, _, _)| *micros);
+        let [(_, low, low_size), .., (next, _, _), (high, high_price, _)] = bids[..] else {
+            return None;
+        };
+        if high < next + 10_000 || high == 500_000 || high == 600_000 {
+            return None;
+        }
+        let change = |price: &str, size: &str| {
+            json!({
+                "event_type": "price_change",
+                "market": book["market"],
+                "price_changes": [{
+                    "asset_id": book["asset_id"], "price": price, "size": size, "side": "BUY",
+                    "hash": "0",
+                }],
+            })
+        };
+        Some(Self {
+            token: book["asset_id"].as_str()?.to_owned(),
+            high,
+            next,
+            touch: change(low, low_size),
+            fall: change(high_price, "0"),
+        })
+    }
+
+    fn rule(&self) -> Value {
+        json!({
+            "schema": "polyzing.rule/v1",
+            "name": "Depth probe",
+            "trigger": {
+                "kind": "book.price_move",
+                "tokens": {"ids": [self.token]},
+                "price": "best_bid",
+                "direction": "down",
+                "delta": "0.01",
+                "window": PROBE_WINDOW,
+            },
+            "routes": [],
+        })
+    }
+}
+
+/// `frame` stamped now, to every socket.
+fn send_now(fakes: &Fakes, frame: &Value) {
+    let mut frame = frame.clone();
+    frame["timestamp"] = json!(SystemClock.now().as_millis().to_string());
+    fakes
+        .clob
+        .send(|messages| !messages.is_empty(), &frame.to_string());
+}
+
+/// Probes `probes`, whose rules are `rules`: touches each lowest bid a few times so that every
+/// rule is registered and armed, removes each highest bid, and waits until each rule fired from
+/// that bid to the next. Returns how long that took.
+async fn probe_depth(
+    fakes: &Fakes,
+    client: &Client,
+    reader: &str,
+    probes: &[Probe],
+    rules: &[String],
+) -> Duration {
+    let begun = SystemClock.now();
+    for _ in 0..3 {
+        for probe in probes {
+            send_now(fakes, &probe.touch);
+        }
+        SystemClock.sleep(Duration::from_secs(1)).await;
+    }
+    for probe in probes {
+        send_now(fakes, &probe.fall);
+    }
+    let deadline = SystemClock.now().saturating_add(PATIENCE);
+    loop {
+        let all = transitions(client, Auth::Key(reader)).await.unwrap();
+        let fired: Vec<&Value> = all
+            .iter()
+            .filter(|transition| {
+                rules
+                    .iter()
+                    .any(|rule| transition["rule"]["id"].as_str() == Some(rule.as_str()))
+            })
+            .collect();
+        let shown = probes
+            .iter()
+            .zip(rules)
+            .filter(|(probe, rule)| {
+                fired.iter().any(|transition| {
+                    let facts = &transition["facts"];
+                    transition["rule"]["id"].as_str() == Some(rule.as_str())
+                        && facts["token"].as_str() == Some(probe.token.as_str())
+                        && facts["reference_price"].as_str().map(micros) == Some(probe.high)
+                        && facts["price"].as_str().map(micros) == Some(probe.next)
+                })
+            })
+            .count();
+        if shown == probes.len() {
+            return SystemClock.now().saturating_duration_since(begun);
+        }
+        assert!(
+            SystemClock.now() < deadline,
+            "{shown} of {} probed books fell from their recorded best bid to the next; probe alerts: {fired:?}",
+            probes.len()
+        );
+        SystemClock.sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// The distinct tokens the alerts so far fired for, read with `reader`.
 async fn fired_tokens(client: &Client, reader: &str) -> BTreeSet<String> {
     transitions(client, Auth::Key(reader))
@@ -303,7 +455,7 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         "trigger": {"kind": "position.changed", "wallets": {"list": list}, "actions": ["open"]},
         "routes": [],
     }));
-    while bodies.len() < RULES {
+    while bodies.len() < RULES - 2 * PROBES {
         bodies.push(tiered_rule(
             &format!("Connector {}", bodies.len()),
             &source,
@@ -410,10 +562,30 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
     }
     SystemClock.sleep(SETTLE).await;
 
+    // Books 0 is restored again after the RSS read, so it is not probed.
+    let probes: Vec<Probe> = books[1..]
+        .iter()
+        .filter_map(Probe::of)
+        .take(2 * PROBES)
+        .collect();
+    assert_eq!(
+        probes.len(),
+        2 * PROBES,
+        "recorded books that can be probed"
+    );
+    let mut probe_rules = Vec::with_capacity(probes.len());
+    for probe in &probes {
+        let rule = post(&client, &session, "/v1/rules", &probe.rule()).await;
+        probe_rules.push(rule["id"].as_str().unwrap().to_owned());
+    }
+    let (before, after) = probes.split_at(PROBES);
+    let (rules_before, rules_after) = probe_rules.split_at(PROBES);
+    let probed_before = probe_depth(&fakes, &client, &reader, before, rules_before).await;
     let health_before = books_health(&client, &session).await;
     let after_kb = status_kb(pid, "VmRSS:");
     let peak_kb = status_kb(pid, "VmHWM:");
     let health_after = books_health(&client, &session).await;
+    let probed_after = probe_depth(&fakes, &client, &reader, after, rules_after).await;
     // No socket came or went from the live check to the RSS read, so every book shown live was
     // still held, with its recorded depth, when RSS was read. A frame that only restores the
     // first book again counts the sockets still open.
@@ -440,6 +612,9 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         .iter()
         .filter(|request| request.path.starts_with("/v2/positions"))
         .count();
+    println!(
+        "rss: recorded depth held in the child: {PROBES} probed books fell from their recorded best bid to the next right before the RSS read (in {probed_before:?}) and {PROBES} others right after it (in {probed_after:?})"
+    );
     println!(
         "rss: the same {} sockets from the live check to after the RSS read; the health page's clob_books row before it: {health_before}; after it: {health_after}",
         epoch.len()
