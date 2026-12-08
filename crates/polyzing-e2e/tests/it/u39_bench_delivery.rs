@@ -10,9 +10,11 @@
 //! given a bracket from times the test takes on the host clock, in whole milliseconds. The fakes
 //! record no arrival times, so the test waits on each one's request count and stamps each
 //! arrival as it resolves. The ingest post is sent before the alert's COMMIT and its 201 comes
-//! after it (A §8.4), and a request arrives after its send started, so the post sent to the
-//! request received bounds COMMIT to send start from above; the 201 to the request received
-//! bounds COMMIT to arrival from below. The budget is judged on the upper bound. A request belongs
+//! after it (A §8.4), and a request is seen after its send started, so the post sent to the
+//! request seen bounds COMMIT to send start from above. The 201 to the request seen is also
+//! reported, as the time from COMMIT to the test seeing the request bounded from below; it is no
+//! bound on COMMIT to send start or to the fake's receipt, since the test sees a request some time
+//! after the fake got it. The budget is judged on the upper bound. A request belongs
 //! to the last event posted before it, which holds while each comes within [`PACE`]; the test
 //! checks each event got exactly its requests and no row was sent twice.
 //!
@@ -172,10 +174,10 @@ where
     times
 }
 
-/// Each arrival's bracket around COMMIT to send start, from the posts `(sent, answered)` of the
-/// events in order: the upper end is from the post sent (before COMMIT) to the arrival (after the
-/// send started); the lower end, from the 201 (after COMMIT) to the arrival, bounds COMMIT to
-/// arrival from below. An arrival belongs to the last event posted before it, which holds while
+/// Two spans for each arrival the test saw, from the posts `(sent, answered)` of the events in
+/// order: from the post sent (before COMMIT) to the sighting (after the send started), an upper
+/// bound on COMMIT to send start; and from the 201 (after COMMIT) to the sighting, a lower bound
+/// on COMMIT to the sighting only. An arrival belongs to the last event posted before it, which holds while
 /// every request comes within [`PACE`]. Also counts the arrivals per event.
 fn brackets(
     posts: &[(UtcMillis, UtcMillis)],
@@ -199,7 +201,7 @@ fn report(name: &str, lower: &mut [Duration], upper: &mut [Duration], budget: Du
     lower.sort_unstable();
     upper.sort_unstable();
     println!(
-        "commit_to_send {name}: {} requests; upper bound (post sent to request received) p50 {:?}, p95 {:?}, p99 {:?}, max {:?} (budget p95 {budget:?}); lower bound on COMMIT to received (201 to request received) p50 {:?}, p95 {:?}",
+        "commit_to_send {name}: {} requests; upper bound on COMMIT to send start (post sent to request seen) p50 {:?}, p95 {:?}, p99 {:?}, max {:?} (budget p95 {budget:?}); 201 to request seen (a lower bound on COMMIT to the test seeing it, not to send start or receipt) p50 {:?}, p95 {:?}",
         upper.len(),
         percentile(upper, 500),
         percentile(upper, 950),

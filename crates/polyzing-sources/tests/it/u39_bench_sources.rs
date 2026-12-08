@@ -172,7 +172,7 @@ async fn rpc_volume_with_s1_on() {
     let total = live + refetched + heads + small;
     let mb = |bytes: u64| bytes / 1_000_000;
     println!(
-        "rpc_volume: over {ESTIMATE_BLOCKS} blocks of {S1_LOGS_PER_BLOCK} S1 logs: calls {by_method:?}, eth_getLogs covered {logs_blocks} blocks; a log is {log_bytes} bytes in eth_getLogs, {note_bytes} as a notification"
+        "rpc_volume: over {ESTIMATE_BLOCKS} blocks of {S1_LOGS_PER_BLOCK} S1 logs: calls {by_method:?}; the eth_getLogs ranges summed to {logs_blocks} block coverages, each priced at {S1_LOGS_PER_BLOCK} logs; a log is {log_bytes} bytes in eth_getLogs, {note_bytes} as a notification"
     );
     println!(
         "rpc_volume: modelled JSON traffic per day with S1 on: {} MB = live logs {} MB + logs fetched again by sweeps and backfills {} MB + heads {} MB (assumed {HEAD_BYTES} B each) + other calls {} MB (assumed {SMALL_CALL_BYTES} B each); budget about 1,000 MB",

@@ -15,8 +15,8 @@
 #![cfg(test)]
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, SystemClock};
@@ -76,6 +76,16 @@ fn rows_in(path: &Path) -> u64 {
     scalar(path, "SELECT count(*) FROM log")
 }
 
+/// The writer loop's commit times, in milliseconds since the test's origin: the last commit and
+/// the longest gap between two. One lock holds both, so the loop's update and the final reading
+/// each see them from the same moment: a stall that just ended is either still open at the
+/// reading or already in `longest`, never in neither.
+#[derive(Clone, Copy, Debug)]
+struct Gaps {
+    last: u64,
+    longest: u64,
+}
+
 fn integrity(path: &Path) -> String {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -115,23 +125,23 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
         .unwrap_or(u64::MAX)
     };
     let committed = Arc::new(AtomicU64::new(0));
-    let last_commit = Arc::new(AtomicU64::new(since_origin()));
-    let longest = Arc::new(AtomicU64::new(0));
+    let gaps = Arc::new(Mutex::new(Gaps {
+        last: since_origin(),
+        longest: 0,
+    }));
     let stop = Arc::new(AtomicBool::new(false));
     let writer = store.writer().clone();
     let looping = {
-        let (committed, last_commit, longest, stop) = (
-            Arc::clone(&committed),
-            Arc::clone(&last_commit),
-            Arc::clone(&longest),
-            Arc::clone(&stop),
-        );
+        let (committed, gaps, stop) = (Arc::clone(&committed), Arc::clone(&gaps), Arc::clone(&stop));
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 fill(&writer, 1, 100).await?;
-                let now = since_origin();
-                let previous = last_commit.swap(now, Ordering::Relaxed);
-                longest.fetch_max(now.saturating_sub(previous), Ordering::Relaxed);
+                {
+                    let mut gaps = gaps.lock().unwrap_or_else(PoisonError::into_inner);
+                    let now = since_origin();
+                    gaps.longest = gaps.longest.max(now.saturating_sub(gaps.last));
+                    gaps.last = now;
+                }
                 committed.fetch_add(1, Ordering::Relaxed);
             }
             Ok::<(), JobError>(())
@@ -142,7 +152,7 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
     }
     // Only the gaps while the backup runs count; the first is measured from the last commit
     // before it, so it may start a little early.
-    longest.store(0, Ordering::Relaxed);
+    gaps.lock().unwrap_or_else(PoisonError::into_inner).longest = 0;
 
     let target = dir.path().join("backup.db");
     let before = committed.load(Ordering::Relaxed);
@@ -151,8 +161,11 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
     let took = SystemClock.now().saturating_duration_since(begun);
     let during = committed.load(Ordering::Relaxed) - before;
     // A stall still open when the backup returns counts up to now.
-    let trailing = since_origin().saturating_sub(last_commit.load(Ordering::Relaxed));
-    let gap = Duration::from_millis(longest.load(Ordering::Relaxed).max(trailing));
+    let (longest, trailing) = {
+        let gaps = gaps.lock().unwrap_or_else(PoisonError::into_inner);
+        (gaps.longest, since_origin().saturating_sub(gaps.last))
+    };
+    let gap = Duration::from_millis(longest.max(trailing));
     stop.store(true, Ordering::Relaxed);
     looping.await.unwrap().unwrap();
 

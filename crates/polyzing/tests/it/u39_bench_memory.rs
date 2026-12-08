@@ -12,7 +12,11 @@
 //! Before RSS is read, every book is shown to be live: each token gets a book with its best bid
 //! at 0.60 and then a price change that takes it to 0.50, and each of the 600 rules must fire for
 //! its own token. Then each token gets its recorded book back, stamped now, and the app runs
-//! [`SETTLE`] with that load.
+//! [`SETTLE`] with that load. Alerts outlive a reconnect but books do not: a new socket starts
+//! its tokens' books over, empty until the fake sends them again, which this test never does. So
+//! the sockets that subscribed are read from the fake right before the live check and again right
+//! after the RSS read, and must be the same, each still open: the books shown live are the ones
+//! held when RSS is read. `/readyz` is read beside the RSS read too, for the record.
 //!
 //! The child's `VmRSS` (`/proc/<pid>/status`) is read once it started empty, once the rules and
 //! wallets are made, and at the end; `VmHWM` is its peak. The allocator's arenas count too: run
@@ -152,6 +156,26 @@ fn best_bid_gone(book: &Value, at: UtcMillis) -> String {
         }],
     })
     .to_string()
+}
+
+/// The sockets that have subscribed to the fake CLOB so far, by the fake's connect order. A
+/// reconnect shows as a socket not in an earlier reading.
+fn subscribed_sockets(fakes: &Fakes) -> BTreeSet<usize> {
+    fakes
+        .clob
+        .messages()
+        .iter()
+        .map(|message| message.socket)
+        .collect()
+}
+
+/// `/readyz`'s status and body.
+async fn readiness(client: &Client) -> String {
+    let reply = client
+        .send(Method::GET, "/readyz", Auth::Anonymous, None)
+        .await
+        .unwrap();
+    format!("{} {}", reply.status, reply.text().trim_end())
 }
 
 /// The distinct tokens the alerts so far fired for, read with `reader`.
@@ -311,6 +335,7 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         .send(|messages| !messages.is_empty(), FIRST_FRAME);
     // Every book is live once each token's rule fires on a fall its own book shows.
     SystemClock.sleep(Duration::from_secs(2)).await;
+    let epoch = subscribed_sockets(&fakes);
     let at = SystemClock.now();
     for book in books {
         for message in [opening_book(book, at), best_bid_gone(book, at)] {
@@ -354,20 +379,44 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         let mut restored = book.clone();
         restored["event_type"] = json!("book");
         restored["timestamp"] = json!(at.as_millis().to_string());
-        fakes
+        let reached = fakes
             .clob
             .send(|messages| !messages.is_empty(), &restored.to_string());
+        assert_eq!(reached, sockets, "sockets open when the books were restored");
     }
     SystemClock.sleep(SETTLE).await;
 
+    let ready_before = readiness(&client).await;
     let after_kb = status_kb(pid, "VmRSS:");
     let peak_kb = status_kb(pid, "VmHWM:");
+    let ready_after = readiness(&client).await;
+    // No socket came or went from the live check to the RSS read, so every book shown live was
+    // still held, with its recorded depth, when RSS was read. A frame that only restores the
+    // first book again counts the sockets still open.
+    let restored_first = {
+        let mut restored = books[0].clone();
+        restored["event_type"] = json!("book");
+        restored["timestamp"] = json!(SystemClock.now().as_millis().to_string());
+        fakes
+            .clob
+            .send(|messages| !messages.is_empty(), &restored.to_string())
+    };
+    assert_eq!(
+        subscribed_sockets(&fakes),
+        epoch,
+        "a socket subscribed between the live check and the RSS read: its books started over"
+    );
+    assert_eq!(restored_first, sockets, "sockets still open after the RSS read");
     let positions_asked = fakes
         .data
         .requests()
         .iter()
         .filter(|request| request.path.starts_with("/v2/positions"))
         .count();
+    println!(
+        "rss: the same {} sockets from the live check to after the RSS read; /readyz before it: {ready_before}; after it: {ready_after}",
+        epoch.len()
+    );
     println!(
         "rss: {RULES} rules, {BOOK_TOKENS} book tokens on {sockets} sockets ({live} books shown live), {WALLETS} wallets created in {loaded:?}; /v2/positions asked {positions_asked} times by the time RSS was read; {ARENAS}={}",
         std::env::var(ARENAS).unwrap_or_else(|_| "unset".to_owned())

@@ -14,8 +14,8 @@
 //! allow and no request leaves the process. The run without actors gives the batch alone.
 //!
 //! Reported: each round's latency, queries and commit together; the COMMITs, batches and rows
-//! sent; the writer jobs per COMMIT as a lower bound (a batch, plus `mark_sent` and the outcome
-//! per sent row; claims are not counted); and per [`WINDOW`] rounds the slowest round and the
+//! sent; an estimate of the writer jobs per COMMIT (a batch, plus two per sent row, taken to be
+//! `mark_sent` and the outcome, which this test does not count one by one; claims are not counted); and per [`WINDOW`] rounds the slowest round and the
 //! backlog of committed rows not yet sent, since the actors' claim query costs more as a
 //! destination's rows grow. Times come from `SystemClock` in whole milliseconds. Run with
 //! `cargo test --release -p polyzing-delivery --test it u39_bench -- --ignored --nocapture`.
@@ -394,7 +394,7 @@ fn report(name: &str, measured: &Measured) {
     );
     let jobs = u64::try_from(rounds.len()).unwrap() + 2 * sent;
     println!(
-        "commit_engine {name}: {commits} COMMITs for {ROUNDS} batches in {elapsed:?}; {rows} delivery rows committed, {sent} sent meanwhile; at least {:.2} writer jobs per COMMIT",
+        "commit_engine {name}: {commits} COMMITs for {ROUNDS} batches in {elapsed:?}; {rows} delivery rows committed, {sent} sent meanwhile; about {:.2} writer jobs per COMMIT (estimate: batches plus twice the rows sent, claims left out)",
         jobs as f64 / (*commits).max(1) as f64,
     );
     let lines: Vec<_> = windows
