@@ -4,17 +4,24 @@
 //! routed to a signed webhook and a Discord webhook, both fakes on loopback that answer at once.
 //! A second rule routes the same events to three more Discord webhooks. Events are posted one
 //! every [`PACE`], so no send waits on Discord's rate limit (the budget excludes those waits) and
-//! no Discord destination trips the flood guard. For each delivery row the
-//! latency is `last_attempt_at - created_at`: `created_at` is the batch time the engine stamps
-//! just before COMMIT, so the commit itself is counted, and `last_attempt_at` is written by
-//! `mark_sent` just before the request goes out. Both are read from the API, in whole
-//! milliseconds. A row sent more than once is left out and counted.
+//! no Discord destination trips the flood guard.
+//!
+//! COMMIT and the start of a send are not observable from outside the app, so each request is
+//! given a bracket from times the test takes on the host clock, in whole milliseconds. The fakes
+//! record no arrival times, so the test waits on each one's request count and stamps each
+//! arrival as it resolves. The ingest post is sent before the alert's COMMIT and its 201 comes
+//! after it (A §8.4), and a request arrives after its send started, so the post sent to the
+//! request received bounds COMMIT to send start from above; the 201 to the request received
+//! bounds COMMIT to arrival from below. The budget is judged on the upper bound. A request belongs
+//! to the last event posted before it, which holds while each comes within [`PACE`]; the test
+//! checks each event got exactly its requests and no row was sent twice.
 //!
 //! [`World`] and [`percentile`] are shared with `u39_bench_ingest`. Run with `cargo test
 //! --release -p polyzing-e2e --test it u39_bench -- --ignored --nocapture --test-threads=1`.
 
 #![cfg(test)]
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +29,7 @@ use std::time::Duration;
 use polyzing_app::config::core::{BIND, DATA_DIR, DATABASE_FILE};
 use polyzing_app::config::discord::PROXY as DISCORD_PROXY;
 use polyzing_app::config::webhooks::ALLOWED_CIDRS;
-use polyzing_core::clock::{Clock, SystemClock};
-use polyzing_core::time::parse_rfc3339;
+use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_e2e::app::{Client, InProcess, Method, Session};
 use polyzing_e2e::quiet::expect;
 use polyzing_e2e::scenario::{
@@ -147,21 +153,59 @@ impl World {
     }
 }
 
-/// The time from a delivery row's `created_at` to its `last_attempt_at`.
-fn latency(row: &Value) -> Duration {
-    let at = |field: &str| parse_rfc3339(row[field].as_str().unwrap()).unwrap();
-    at("last_attempt_at").saturating_duration_since(at("created_at"))
+/// When each of the first `count` requests a fake got arrived, by host clock: `wait_for(k)`
+/// resolves once `k` requests are in. Stops early when none comes for [`PATIENCE`].
+async fn arrivals<F, Fut, T>(count: usize, wait_for: F) -> Vec<UtcMillis>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Vec<T>>,
+{
+    let mut times = Vec::with_capacity(count);
+    while times.len() < count {
+        let Ok(got) = timeout(PATIENCE, wait_for(times.len() + 1)).await else {
+            break;
+        };
+        let now = SystemClock.now();
+        times.resize(got.len().min(count), now);
+    }
+    times
 }
 
-fn report(name: &str, times: &mut [Duration], budget: Duration) {
-    times.sort_unstable();
+/// Each arrival's bracket around COMMIT to send start, from the posts `(sent, answered)` of the
+/// events in order: the upper end is from the post sent (before COMMIT) to the arrival (after the
+/// send started); the lower end, from the 201 (after COMMIT) to the arrival, bounds COMMIT to
+/// arrival from below. An arrival belongs to the last event posted before it, which holds while
+/// every request comes within [`PACE`]. Also counts the arrivals per event.
+fn brackets(
+    posts: &[(UtcMillis, UtcMillis)],
+    arrived: &[UtcMillis],
+) -> (Vec<Duration>, Vec<Duration>, Vec<usize>) {
+    let (mut lower, mut upper) = (Vec::new(), Vec::new());
+    let mut per_event = vec![0; posts.len()];
+    for at in arrived {
+        let Some(n) = posts.iter().rposition(|(sent, _)| sent <= at) else {
+            continue;
+        };
+        let (sent, answered) = posts[n];
+        upper.push(at.saturating_duration_since(sent));
+        lower.push(at.saturating_duration_since(answered));
+        per_event[n] += 1;
+    }
+    (lower, upper, per_event)
+}
+
+fn report(name: &str, lower: &mut [Duration], upper: &mut [Duration], budget: Duration) {
+    lower.sort_unstable();
+    upper.sort_unstable();
     println!(
-        "commit_to_send {name}: {} rows, p50 {:?}, p95 {:?}, p99 {:?}, max {:?} (budget p95 {budget:?})",
-        times.len(),
-        percentile(times, 500),
-        percentile(times, 950),
-        percentile(times, 990),
-        times.last().copied().unwrap_or_default(),
+        "commit_to_send {name}: {} requests; upper bound (post sent to request received) p50 {:?}, p95 {:?}, p99 {:?}, max {:?} (budget p95 {budget:?}); lower bound on COMMIT to received (201 to request received) p50 {:?}, p95 {:?}",
+        upper.len(),
+        percentile(upper, 500),
+        percentile(upper, 950),
+        percentile(upper, 990),
+        upper.last().copied().unwrap_or_default(),
+        percentile(lower, 500),
+        percentile(lower, 950),
     );
 }
 
@@ -199,24 +243,29 @@ async fn commit_to_send_start_for_discord_and_webhooks() {
     let (client, session, setup) = world.set_up(&app).await;
     fan_out(&client, &session, &setup).await;
 
-    for n in 0..EVENTS {
-        ingested(
-            &client,
-            &setup.key,
-            &payment(&format!("lat-{n}"), "250"),
-            201,
-        )
-        .await
-        .unwrap();
-        SystemClock.sleep(PACE).await;
-    }
     let chats = EVENTS * (1 + MORE_DISCORD.len());
-    let hooked = timeout(PATIENCE, world.hook.wait_for(EVENTS))
-        .await
-        .unwrap_or_else(|_| world.hook.received());
-    let chatted = timeout(PATIENCE, world.discord.wait_for(chats))
-        .await
-        .unwrap_or_else(|_| world.discord.received());
+    let posting = async {
+        let mut posts = Vec::with_capacity(EVENTS);
+        for n in 0..EVENTS {
+            let sent = SystemClock.now();
+            ingested(
+                &client,
+                &setup.key,
+                &payment(&format!("lat-{n}"), "250"),
+                201,
+            )
+            .await
+            .unwrap();
+            posts.push((sent, SystemClock.now()));
+            SystemClock.sleep(PACE).await;
+        }
+        posts
+    };
+    let (posts, hooked, chatted) = tokio::join!(
+        posting,
+        arrivals(EVENTS, |count| world.hook.wait_for(count)),
+        arrivals(chats, |count| world.discord.wait_for(count)),
+    );
     assert_eq!(
         (hooked.len(), chatted.len()),
         (EVENTS, chats),
@@ -231,7 +280,7 @@ async fn commit_to_send_start_for_discord_and_webhooks() {
         .collect();
     alerts.sort_unstable();
     alerts.dedup();
-    let (mut discord, mut webhook, mut retried) = (Vec::new(), Vec::new(), 0);
+    let mut retried = 0;
     for alert in &alerts {
         let count = deliveries(&client, setup.reading(), alert)
             .await
@@ -244,16 +293,25 @@ async fn commit_to_send_start_for_discord_and_webhooks() {
             assert_eq!(row["status"], "sent", "{row}");
             if row["attempts"] != 1 {
                 retried += 1;
-            } else if row["destination_id"] == setup.hook.as_str() {
-                webhook.push(latency(row));
-            } else {
-                discord.push(latency(row));
             }
         }
     }
-    report("discord", &mut discord, DISCORD_P95);
-    report("webhook", &mut webhook, WEBHOOK_P95);
-    println!("commit_to_send: {retried} rows sent more than once, left out");
-    assert_eq!(discord.len() + webhook.len() + retried, EVENTS + chats);
+
+    let (mut hook_lower, mut hook_upper, hook_per_event) = brackets(&posts, &hooked);
+    let (mut chat_lower, mut chat_upper, chat_per_event) = brackets(&posts, &chatted);
+    report("discord", &mut chat_lower, &mut chat_upper, DISCORD_P95);
+    report("webhook", &mut hook_lower, &mut hook_upper, WEBHOOK_P95);
+    println!("commit_to_send: {retried} rows sent more than once");
+    assert_eq!(retried, 0, "a retry would add a request to an event's window");
+    assert!(
+        hook_per_event.iter().all(|count| *count == 1),
+        "webhook requests per event: {hook_per_event:?}"
+    );
+    assert!(
+        chat_per_event
+            .iter()
+            .all(|count| *count == 1 + MORE_DISCORD.len()),
+        "Discord requests per event: {chat_per_event:?}"
+    );
     app.stop().await.unwrap().unwrap();
 }
