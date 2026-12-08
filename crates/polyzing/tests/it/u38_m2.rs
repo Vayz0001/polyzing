@@ -738,7 +738,7 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
     assert_eq!(quiet.len(), 15, "{quiet:#?}");
 
     replay.play_until(freeze).await.unwrap();
-    replay.freeze_rpc();
+    replay.freeze_rpc().await.unwrap();
     replay.play_until(thaw).await.unwrap();
     // Still frozen: each of those fills fired from the Data API, provisional, at the episode's
     // reference block, before any of their own blocks.

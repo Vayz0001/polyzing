@@ -43,8 +43,11 @@
 //!   waits in one place (`Replay::acknowledged`), where that acknowledgement plugs in once the
 //!   requested seam lands, and ends only when all of the above holds after it. Until the seam
 //!   lands it is a heuristic: unless nothing reached the app and no timer fired since it last
-//!   held (the app's clock follows every pending sleep's deadline to count the timers a move
-//!   fires), the clock's sleepers stop changing.
+//!   held, or only CLOB frames did and the clock's next move wakes no sleep (the app's clock
+//!   follows every pending sleep's deadline to count the timers a move fires and see the next),
+//!   the clock's sleepers stop changing. The clock does not pass the recording's last subscribe
+//!   answer until the fakes hold as many subscriptions as the recording made, and a freeze
+//!   waits for the app to settle first.
 //! - **Scenarios** build on the recording: [`Replay::schedule_log`] pushes a log at a time to every
 //!   log subscription whose filter takes it, [`Replay::skip_live_log`] keeps a recorded log from its
 //!   live delivery, [`Replay::edit_chain`] replaces or adds logs and receipts in every answer, and
@@ -133,6 +136,14 @@ const SETTLE_SAMPLES: u32 = 3;
 /// The longest a settle waits for the sleepers to stop changing, in real time: a task that keeps
 /// re-arming a timer never stops changing them.
 const SETTLE_LIMIT: Duration = Duration::from_millis(250);
+
+/// How long, in real time, the replay waits for the app to make the recording's subscriptions
+/// before each move of the clock past the recording's last subscribe answer.
+const SUBSCRIBE_GRACE: Duration = Duration::from_millis(250);
+
+/// How far past the recording's last subscribe answer, in virtual time, the app may take to make
+/// the recording's subscriptions.
+const SUBSCRIBE_LIMIT: Duration = Duration::from_secs(30);
 
 /// The longest a read of the app's store may take, on the replay's clock (which stands still
 /// meanwhile).
@@ -883,6 +894,16 @@ impl Shared {
             .collect()
     }
 
+    /// The earliest due time after `now` of an admitted call's answer.
+    fn next_due_after(&self, now: UtcMillis) -> Option<UtcMillis> {
+        lock(&self.calls)
+            .admitted
+            .values()
+            .filter_map(|call| call.due)
+            .filter(|due| *due > now)
+            .min()
+    }
+
     /// How many admitted calls of each provider the client has not ended yet.
     fn admitted_by_url(&self) -> HashMap<String, u64> {
         let mut by_url: HashMap<String, u64> = HashMap::new();
@@ -1164,8 +1185,11 @@ struct Pushed {
     frames: Mutex<Frames>,
     /// Frames a reader dropped for want of room: lost, so the replay fails.
     lost: AtomicU64,
-    /// Moves with every frame a reader received and every HTTP exchange's start and end.
+    /// Moves with every frame but a CLOB one a reader received, and every HTTP exchange's start
+    /// and end.
     activity: AtomicU64,
+    /// Moves with every CLOB frame a reader received.
+    clob_frames: AtomicU64,
     /// The app's Polymarket requests in flight, by URL: its cache buster makes each unique.
     requests: Mutex<HashMap<String, u64>>,
     /// The app's RPC calls in flight, by [`provider_url`]: sent and not yet ended. More than the
@@ -1395,10 +1419,16 @@ impl Tap for Pushed {
     }
 
     fn frame(&self, frame: &TappedFrame<'_>) {
-        self.activity.fetch_add(1, Ordering::AcqRel);
         let TappedPayload::Text(text) = frame.payload else {
+            self.activity.fetch_add(1, Ordering::AcqRel);
             return;
         };
+        // Only RPC frames are JSON-RPC.
+        if text.contains("\"jsonrpc\"") {
+            self.activity.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.clob_frames.fetch_add(1, Ordering::AcqRel);
+        }
         let mut frames = lock(&self.frames);
         if let Some(result) = socket_answer(text) {
             frames.answered(&result, frame.socket);
@@ -1530,6 +1560,21 @@ impl Watched {
         drop(pending);
     }
 
+    /// The earliest deadline of a pending sleep after `now`.
+    fn next_after(&self, now: UtcMillis) -> Option<UtcMillis> {
+        lock(&self.sleeps.pending)
+            .iter()
+            .map(|(deadline, _)| *deadline)
+            .find(|deadline| *deadline > now)
+    }
+
+    /// Whether a pending sleep is due by `to`.
+    fn wakes_by(&self, to: UtcMillis) -> bool {
+        lock(&self.sleeps.pending)
+            .first()
+            .is_some_and(|(deadline, _)| *deadline <= to)
+    }
+
     /// The sleeps moves of the clock made due so far.
     fn fired(&self) -> u64 {
         self.sleeps.fired.load(Ordering::Acquire)
@@ -1598,6 +1643,13 @@ pub struct Replay {
     watched: Watched,
     /// [`Replay::activity`] when the app last held as settled.
     acknowledged_at: AtomicU64,
+    /// The CLOB frames received by then.
+    acknowledged_books: AtomicU64,
+    /// Where the clock moves once the app settles, while [`Replay::advance_to`] waits for it.
+    next_move: Option<UtcMillis>,
+    /// When the recording's last subscribe answer arrived, and how many subscriptions it made:
+    /// the clock does not pass it until the fakes hold as many.
+    subscribe_by: Option<(u64, usize)>,
     clock: Arc<dyn Clock>,
     shared: Arc<Shared>,
     fakes: Fakes,
@@ -1670,17 +1722,22 @@ impl Replay {
             frames: Mutex::new(Frames::default()),
             lost: AtomicU64::new(0),
             activity: AtomicU64::new(0),
+            clob_frames: AtomicU64::new(0),
             requests: Mutex::new(HashMap::new()),
             rpc_sent: Mutex::new(HashMap::new()),
         });
         let guard = tap::install(Arc::clone(&tap) as Arc<dyn Tap>)?;
         let app = InProcess::start(pairs.clone(), Arc::clone(&clock)).await?;
         let brought = brought(&recording);
+        let subscribe_by = subscribe_answers(&recording);
         Ok(Self {
             recording,
             manual,
             watched,
             acknowledged_at: AtomicU64::new(u64::MAX),
+            acknowledged_books: AtomicU64::new(0),
+            next_move: None,
+            subscribe_by,
             clock,
             shared,
             fakes,
@@ -1822,13 +1879,20 @@ impl Replay {
     /// Freezes every RPC provider: sockets stay open, nothing is answered or notified (HTTP calls
     /// wait until thawed, answers made before the freeze too), and the recorded frames due
     /// meanwhile reach no socket.
-    pub fn freeze_rpc(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// As [`Replay::play_until`]: the app settles first.
+    pub async fn freeze_rpc(&mut self) -> Result<(), ReplayError> {
+        // What the last move of the clock started is done before the providers stop.
+        self.settle().await?;
         // Held first, so every call the fakes admit from now on counts as held.
         self.shared.hold(true);
         for rpc in &self.fakes.rpc {
             rpc.freeze();
         }
         self.frozen = true;
+        Ok(())
     }
 
     /// Ends [`Replay::freeze_rpc`].
@@ -1958,14 +2022,75 @@ impl Replay {
             if now >= due {
                 return Ok(());
             }
+            let mut step = due.saturating_duration_since(now).min(STEP);
+            self.next_move = Some(now.saturating_add(step));
             self.settle().await?;
             if !self.held.is_empty() {
                 self.release_held();
                 self.settle().await?;
             }
-            let step = due.saturating_duration_since(now).min(STEP);
+            if let Some((answered, count)) = self.subscribe_by
+                && now.saturating_add(step)
+                    > self
+                        .shared
+                        .started
+                        .saturating_add(Duration::from_millis(answered))
+            {
+                if self.subscribed(count).await {
+                    self.subscribe_by = None;
+                    self.settle().await?;
+                    continue;
+                }
+                let limit = self
+                    .shared
+                    .started
+                    .saturating_add(Duration::from_millis(answered))
+                    .saturating_add(SUBSCRIBE_LIMIT);
+                if now >= limit {
+                    return Err(ReplayError::Stuck(format!(
+                        "the app's {count} recorded subscriptions, {} s virtual after the last \
+                         recorded subscribe answer",
+                        SUBSCRIBE_LIMIT.as_secs()
+                    )));
+                }
+                // The app may wait on the clock to subscribe, such as for an answer due: move
+                // only to the next thing it waits on, then look again.
+                if let Some(next) = self.next_event(now) {
+                    step = step.min(next.saturating_duration_since(now));
+                }
+            }
+            self.next_move = None;
             self.watched.advance(step);
         }
+    }
+
+    /// Whether the fakes hold `count` live subscriptions, the recording's, within
+    /// [`SUBSCRIBE_GRACE`] in real time; the clock does not move meanwhile.
+    async fn subscribed(&self, count: usize) -> bool {
+        let deadline = SystemClock.now().saturating_add(SUBSCRIBE_GRACE);
+        loop {
+            let live: usize = self
+                .fakes
+                .rpc
+                .iter()
+                .map(|rpc| rpc.subscriptions().len())
+                .sum();
+            if live >= count {
+                return true;
+            }
+            if SystemClock.now() >= deadline {
+                return false;
+            }
+            SystemClock.sleep(SETTLE_SAMPLE).await;
+        }
+    }
+
+    /// The next time after `now` the app waits for on the clock: a sleep's deadline or an RPC
+    /// answer's due time.
+    fn next_event(&self, now: UtcMillis) -> Option<UtcMillis> {
+        let sleep = self.watched.next_after(now);
+        let answer = self.shared.next_due_after(now);
+        sleep.into_iter().chain(answer).min()
     }
 
     /// Waits until the app received and took every frame pushed so far, got every answer due,
@@ -2083,13 +2208,19 @@ impl Replay {
     /// Waits until the app has applied the frames it took, used the answers it got and handled
     /// the timers that fired; every settle goes through here. The app's acknowledgement plugs in
     /// here (the seam amendment U38 requested); until it lands, a heuristic: unless nothing
-    /// reached the app and no timer fired since it last held ([`Replay::activity`]), the clock's
-    /// sleepers stop changing for [`SETTLE_SAMPLES`] samples in a row, [`SETTLE_LIMIT`] at most,
+    /// reached the app and no timer fired since it last held ([`Replay::activity`]), or only CLOB
+    /// frames did and the clock's next move wakes no sleep, the clock's sleepers stop changing for [`SETTLE_SAMPLES`] samples in a row, [`SETTLE_LIMIT`] at most,
     /// as every task that was busy is back at a wait.
     async fn acknowledged(&self) {
         let seen = self.activity();
-        if self.acknowledged_at.load(Ordering::Acquire) == seen {
-            // Nothing reached the app and no timer fired since it was last seen settled.
+        let books = self.tap.clob_frames.load(Ordering::Acquire);
+        let quiet = self.acknowledged_at.load(Ordering::Acquire) == seen;
+        // Nothing reached the app and no timer fired since it was last seen settled, or only
+        // CLOB frames did and the clock's next move wakes no sleep: the book shard prefers its
+        // timers to its feed, and no timer is due.
+        let books_only = self.next_move.is_some_and(|to| !self.watched.wakes_by(to));
+        if quiet && (self.acknowledged_books.load(Ordering::Acquire) == books || books_only) {
+            self.acknowledged_books.store(books, Ordering::Release);
             return;
         }
         let limit = SystemClock.now().saturating_add(SETTLE_LIMIT);
@@ -2105,10 +2236,11 @@ impl Replay {
             }
         }
         self.acknowledged_at.store(seen, Ordering::Release);
+        self.acknowledged_books.store(books, Ordering::Release);
     }
 
-    /// A count that moves whenever something reaches the app: a frame, an HTTP exchange's start
-    /// or end, a timer the clock fired.
+    /// A count that moves whenever something but a CLOB frame reaches the app: an RPC frame, an
+    /// HTTP exchange's start or end, a timer the clock fired.
     fn activity(&self) -> u64 {
         self.tap
             .activity
@@ -2353,6 +2485,19 @@ fn notification(data: &str) -> Option<(String, Value)> {
     let mut frame: Value = serde_json::from_str(data).ok()?;
     let subscription = frame["params"]["subscription"].as_str()?.to_owned();
     Some((subscription, frame["params"]["result"].take()))
+}
+
+/// When the recording's last subscribe answer arrived, and how many it holds: RPC socket answers
+/// whose result is a subscription id.
+fn subscribe_answers(recording: &Recording) -> Option<(u64, usize)> {
+    let answers: Vec<u64> = recording
+        .ws
+        .iter()
+        .filter(|entry| entry.source == WsSource::Rpc)
+        .filter(|entry| entry.data.as_deref().and_then(socket_answer).is_some())
+        .map(|entry| entry.t)
+        .collect();
+    Some((*answers.iter().max()?, answers.len()))
 }
 
 /// Every result each recorded subscription brought.
