@@ -7,6 +7,8 @@
 //! against exactly what was sent and taken. The clock is a `ManualClock`: nothing waits on real
 //! time but the patience of a failing test.
 
+#![cfg(test)]
+
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -3,6 +3,8 @@
 //! engine's `facts_done`, which a harness waits on instead of time. The clock is a
 //! `ManualClock`; every wait is on a watch, bounded by a real-time patience only to fail.
 
+#![cfg(test)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
