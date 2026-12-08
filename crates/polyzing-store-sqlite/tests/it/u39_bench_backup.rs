@@ -2,9 +2,11 @@
 //!
 //! U06b's `a_backup_of_a_large_database_runs_while_the_writer_keeps_committing` runs in ./check on
 //! 32-64 MB with no wall-clock bound; this is its 1 GB variant. A writer loop commits one small row
-//! per job throughout the backup, and the longest gap between two of its commits, on the host
+//! per job throughout the backup, and the writer's longest time without a commit, on the host
 //! clock, must stay under [`COMMIT_GAP`]: `VACUUM INTO` runs in a read transaction on the
-//! maintenance connection, so it never holds the writer up for long.
+//! maintenance connection, so it never holds the writer up for long. The bound covers the whole
+//! backup: the first gap is counted from the last commit before it started, and a stall still
+//! open when it returns counts up to that moment.
 //!
 //! The helpers that make and fill the `log` table repeat U06b's private ones, whose file this
 //! unit does not own. Run with `cargo test --release -p polyzing-store-sqlite --test it
@@ -101,24 +103,30 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
         SystemClock.now().saturating_duration_since(filling)
     );
 
+    // Commit times are milliseconds since `origin`.
+    let origin = SystemClock.now();
+    let since_origin = move || {
+        u64::try_from(SystemClock.now().saturating_duration_since(origin).as_millis())
+            .unwrap_or(u64::MAX)
+    };
     let committed = Arc::new(AtomicU64::new(0));
+    let last_commit = Arc::new(AtomicU64::new(since_origin()));
     let longest = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let writer = store.writer().clone();
     let looping = {
-        let (committed, longest, stop) = (
+        let (committed, last_commit, longest, stop) = (
             Arc::clone(&committed),
+            Arc::clone(&last_commit),
             Arc::clone(&longest),
             Arc::clone(&stop),
         );
         tokio::spawn(async move {
-            let mut last = SystemClock.now();
             while !stop.load(Ordering::Relaxed) {
                 fill(&writer, 1, 100).await?;
-                let now = SystemClock.now();
-                let gap = now.saturating_duration_since(last).as_millis();
-                longest.fetch_max(u64::try_from(gap).unwrap_or(u64::MAX), Ordering::Relaxed);
-                last = now;
+                let now = since_origin();
+                let previous = last_commit.swap(now, Ordering::Relaxed);
+                longest.fetch_max(now.saturating_sub(previous), Ordering::Relaxed);
                 committed.fetch_add(1, Ordering::Relaxed);
             }
             Ok::<(), JobError>(())
@@ -127,7 +135,8 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
     while committed.load(Ordering::Relaxed) < 5 {
         tokio::task::yield_now().await;
     }
-    // Only the gaps while the backup runs count.
+    // Only the gaps while the backup runs count; the first is measured from the last commit
+    // before it, so it may start a little early.
     longest.store(0, Ordering::Relaxed);
 
     let target = dir.path().join("backup.db");
@@ -136,12 +145,14 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
     let backup = store.maintenance().backup(&target).await.unwrap();
     let took = SystemClock.now().saturating_duration_since(begun);
     let during = committed.load(Ordering::Relaxed) - before;
-    let gap = Duration::from_millis(longest.load(Ordering::Relaxed));
+    // A stall still open when the backup returns counts up to now.
+    let trailing = since_origin().saturating_sub(last_commit.load(Ordering::Relaxed));
+    let gap = Duration::from_millis(longest.load(Ordering::Relaxed).max(trailing));
     stop.store(true, Ordering::Relaxed);
     looping.await.unwrap().unwrap();
 
     println!(
-        "backup_1gb: {} bytes copied in {took:?}; {during} commits meanwhile, longest gap {gap:?} (bound {COMMIT_GAP:?})",
+        "backup_1gb: {} bytes copied in {took:?}; {during} commits meanwhile, longest gap {gap:?} including {trailing} ms open at the end (bound {COMMIT_GAP:?})",
         backup.bytes
     );
     assert!(backup.bytes >= TARGET_BYTES, "{} bytes", backup.bytes);
