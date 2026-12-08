@@ -26,15 +26,23 @@
 //!   Subscribe answers are the fake's own.
 //! - **Sync** follows the recording format's rule and U45g's review: the clock moves at most 1 s
 //!   at a time, and before it moves, and before a chain frame goes out, the replay waits until
-//!   the app's readers received every frame it pushed (followed per frame by content, each copy
-//!   per socket it reached: an RPC notification by its result, a CLOB frame by its text; a frame
-//!   a reader drops fails the replay), the app took every frame received
+//!   the app's readers received every frame it pushed, the app took every frame received
 //!   ([`polyzing_net::tap::frame_progress`], read after), every Polymarket request ended (by URL)
-//!   and every RPC answer already due reached the app (by method and params). A chain frame taken
-//!   is not yet applied and a timer that fired is not yet handled, and the app acknowledges
-//!   neither yet: after those the replay also waits in one place (`Replay::acknowledged`), where
-//!   that acknowledgement plugs in once the requested seam lands. Until then it is a heuristic:
-//!   the clock's sleepers stop changing.
+//!   and every RPC call reached its fake and got its answer once due. Each copy of a pushed frame
+//!   is followed to its recipient: an RPC notification by its subscription (the fakes number
+//!   theirs apart, and each lives on one socket) and result, a CLOB frame by its text and the
+//!   socket that read it, so a second copy on one socket counts for nothing; a copy no push sent
+//!   there, or a frame a reader drops, fails the replay. An RPC call is followed by provider and
+//!   JSON-RPC id from when its fake admits it, ahead of any freeze, until the client ends it, and
+//!   the client's sends are counted by provider, so a call still on its way counts too; a frozen
+//!   provider holds every answer, and a call the client gives up on fails the replay unless a
+//!   freeze held it. A frame taken is not yet applied, an answer got not yet used and a timer that
+//!   fired not yet handled, and the app acknowledges none of them yet: every settle therefore also
+//!   waits in one place (`Replay::acknowledged`), where that acknowledgement plugs in once the
+//!   requested seam lands, and ends only when all of the above holds after it. Until the seam
+//!   lands it is a heuristic: unless nothing reached the app and no timer fired since it last
+//!   held (the app's clock follows every pending sleep's deadline to count the timers a move
+//!   fires), the clock's sleepers stop changing.
 //! - **Scenarios** build on the recording: [`Replay::schedule_log`] pushes a log at a time to every
 //!   log subscription whose filter takes it, [`Replay::skip_live_log`] keeps a recorded log from its
 //!   live delivery, [`Replay::edit_chain`] replaces or adds logs and receipts in every answer, and
@@ -45,9 +53,12 @@
 //! process: [`isolated`] runs a test again in a child process of its test binary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use polyzing_app::config::core::{BIND, DATA_DIR};
@@ -57,18 +68,19 @@ use polyzing_app::config::sources::{
 };
 use polyzing_app::config::webhooks::ALLOWED_CIDRS as WEBHOOK_CIDRS;
 use polyzing_app::config::{Config, Env};
-use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
+use polyzing_core::clock::{Clock, Interval, Sleep, SystemClock, UtcMillis};
 use polyzing_core::entitlements::Limits;
 use polyzing_core::ids::{AlertId, Seq, TenantId};
 use polyzing_core::rules::ast::{RuleBody, RuleStatus};
 use polyzing_core::seams::SourcePart;
 use polyzing_net::tap::{
     self, AlertLine, HttpEntry, HttpOutcome, HttpSource, Recording, Tap, TapGuard, TappedFrame,
-    TappedHttp, TappedPayload, TappedRequest, WsKind, WsSource,
+    TappedHttp, TappedOutcome, TappedPayload, TappedRequest, WsKind, WsSource,
 };
 use polyzing_store::alerts::{AlertFilter, AlertStore as _, TransitionRow};
 use polyzing_store::rules::{RuleStore as _, StoredRule};
 use polyzing_store::tenancy::TenantStore as _;
+use polyzing_store_sqlite::read_pool::ReadPool;
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
@@ -120,6 +132,10 @@ const SETTLE_SAMPLES: u32 = 3;
 /// re-arming a timer never stops changing them.
 const SETTLE_LIMIT: Duration = Duration::from_millis(250);
 
+/// The longest a read of the app's store may take, on the replay's clock (which stands still
+/// meanwhile).
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
 /// The JSON-RPC error a call the recording cannot answer gets.
 const NOT_RECORDED: i64 = -32_000;
 
@@ -144,9 +160,12 @@ pub enum ReplayError {
     /// The replay could not go on: what it waited for, and what it saw.
     #[error("replay stuck: {0}")]
     Stuck(String),
-    /// The app lost frames the replay pushed.
-    #[error("frames lost: {0}")]
+    /// The app lost frames the replay pushed, or gave up on an RPC call no freeze held.
+    #[error("frames or calls lost: {0}")]
     Lost(String),
+    /// A pushed frame reached a socket more often than pushed to it.
+    #[error("frames received more often than pushed: {0}")]
+    Surplus(String),
     /// The app ended with an error.
     #[error("the app failed: {0}")]
     App(String),
@@ -755,9 +774,32 @@ struct Shared {
     modelled: Mutex<Vec<String>>,
     /// Polymarket answers a scenario added, by request key, ahead of the recording's.
     added: Mutex<BTreeMap<String, Reply>>,
-    /// RPC calls answered and not yet received by the app, by [`call_key`]: when each answer
-    /// is due, and the call's method and params.
-    calls: Mutex<HashMap<String, (UtcMillis, String)>>,
+    /// The RPC calls the fakes admitted and the app's client has not ended yet.
+    calls: Mutex<Calls>,
+}
+
+/// The RPC calls between the app's client and the fakes.
+#[derive(Debug, Default)]
+struct Calls {
+    /// Calls a fake admitted and the client has not ended yet, by [`call_key`].
+    admitted: HashMap<String, Call>,
+    /// Whether every provider is frozen: an admitted call is held, not due.
+    frozen: bool,
+    /// Calls the client gave up on though no freeze held them: the replay fails.
+    lost: Vec<String>,
+}
+
+/// One admitted RPC call.
+#[derive(Debug)]
+struct Call {
+    /// Its provider's URL ([`provider_url`]).
+    url: String,
+    /// Its method and params.
+    what: String,
+    /// When its answer is due, once the fake made it.
+    due: Option<UtcMillis>,
+    /// Whether a freeze held it: the client may give up on it before the thaw.
+    held: bool,
 }
 
 impl Shared {
@@ -772,19 +814,85 @@ impl Shared {
         .unwrap_or(u64::MAX)
     }
 
-    /// The app received the answer to the call `key`.
-    fn answered(&self, key: &str) {
-        lock(&self.calls).remove(key);
+    /// The fake at `url` admitted the call `id` of `method` with `params`, frozen or not.
+    fn admitted(&self, url: &str, id: &Value, method: &str, params: &Value) {
+        let mut calls = lock(&self.calls);
+        let held = calls.frozen;
+        calls.admitted.insert(
+            call_key(url, id),
+            Call {
+                url: provider_url(url).to_owned(),
+                what: format!("{method} {params}"),
+                due: None,
+                held,
+            },
+        );
     }
 
-    /// The calls whose answers are due by now and not yet received.
+    /// The fake made the answer to the call `key`, due at `due`. A call the client ended
+    /// already, such as one it gave up on while frozen, stays ended.
+    fn timed(&self, key: &str, due: UtcMillis) {
+        if let Some(call) = lock(&self.calls).admitted.get_mut(key) {
+            call.due = Some(due);
+        }
+    }
+
+    /// The client ended the call `key`: with an answer, or `failed` as the tap saw it.
+    fn ended(&self, key: &str, failed: Option<&TappedOutcome<'_>>) {
+        let mut calls = lock(&self.calls);
+        let call = calls.admitted.remove(key);
+        let Some(failed) = failed else {
+            return;
+        };
+        match call {
+            Some(call) if call.held => {}
+            Some(call) => calls.lost.push(format!("{key} {}: {failed:?}", call.what)),
+            None => calls
+                .lost
+                .push(format!("{key}, never admitted: {failed:?}")),
+        }
+    }
+
+    /// Freezes or thaws every provider's calls: a call admitted while frozen, or before and
+    /// still open, is held.
+    fn hold(&self, frozen: bool) {
+        let mut calls = lock(&self.calls);
+        calls.frozen = frozen;
+        if frozen {
+            for call in calls.admitted.values_mut() {
+                call.held = true;
+            }
+        }
+    }
+
+    /// The calls whose answers are due by now, or about to be made, and not yet received; none
+    /// while frozen, when the fakes hold every answer back.
     fn due_calls(&self) -> Vec<String> {
         let now = self.clock.now();
-        lock(&self.calls)
+        let calls = lock(&self.calls);
+        if calls.frozen {
+            return Vec::new();
+        }
+        calls
+            .admitted
             .values()
-            .filter(|(due, _)| *due <= now)
-            .map(|(_, call)| call.clone())
+            .filter(|call| call.due.is_none_or(|due| due <= now))
+            .map(|call| call.what.clone())
             .collect()
+    }
+
+    /// How many admitted calls of each provider the client has not ended yet.
+    fn admitted_by_url(&self) -> HashMap<String, u64> {
+        let mut by_url: HashMap<String, u64> = HashMap::new();
+        for call in lock(&self.calls).admitted.values() {
+            *by_url.entry(call.url.clone()).or_default() += 1;
+        }
+        by_url
+    }
+
+    /// The calls the client gave up on though no freeze held them.
+    fn lost_calls(&self) -> Vec<String> {
+        lock(&self.calls).lost.clone()
     }
 
     fn missed(&self, what: String) {
@@ -926,7 +1034,7 @@ impl RpcAnswers {
     /// The answer to the call `key` of `method` with `params` and when it is due: when it
     /// arrived in the recording, [`MAX_LATENCY`] after now at most, so a sweep takes as long in
     /// virtual time as it did live.
-    fn timed(&self, key: String, method: &str, params: &Value) -> (RpcReply, Option<UtcMillis>) {
+    fn timed(&self, key: &str, method: &str, params: &Value) -> (RpcReply, Option<UtcMillis>) {
         let (reply, arrived) = self.reply(method, params);
         let shared = &self.shared;
         let now = shared.clock.now();
@@ -936,10 +1044,7 @@ impl RpcAnswers {
                 .saturating_add(Duration::from_millis(arrived))
                 .min(now.saturating_add(MAX_LATENCY))
         });
-        lock(&shared.calls).insert(
-            key,
-            (due.unwrap_or(now).max(now), format!("{method} {params}")),
-        );
+        shared.timed(key, due.unwrap_or(now).max(now));
         (reply, due)
     }
 }
@@ -1052,67 +1157,115 @@ fn tokens_answer(rows: &BTreeMap<String, Value>, request: &Request) -> Reply {
 struct Pushed {
     clock: Arc<dyn Clock>,
     shared: Arc<Shared>,
-    /// Pushed frames not yet received, by [`frame_key`].
-    frames: Mutex<HashMap<String, Expected>>,
+    /// The frames pushed, followed to the sockets they reach. A push holds it while it sends, so
+    /// a copy that arrives meanwhile waits for the push to count it.
+    frames: Mutex<Frames>,
     /// Frames a reader dropped for want of room: lost, so the replay fails.
     lost: AtomicU64,
+    /// Moves with every frame a reader received and every HTTP exchange's start and end.
+    activity: AtomicU64,
     /// The app's Polymarket requests in flight, by URL: its cache buster makes each unique.
     requests: Mutex<HashMap<String, u64>>,
+    /// The app's RPC calls in flight, by [`provider_url`]: sent and not yet ended. More than the
+    /// fake admitted means a call is still on its way.
+    rpc_sent: Mutex<HashMap<String, u64>>,
 }
 
-/// How many copies of one pushed frame are still to arrive.
+/// The frames the replay pushed, by [`frame_key`]: each push's copies, followed to the sockets
+/// they reach.
 #[derive(Debug, Default)]
-struct Expected {
-    /// Copies sent less copies received; below zero while a push is still counting its sockets.
-    copies: i64,
-    /// A push of it is under way: copies may arrive before it knows how many it sent.
-    open: bool,
+struct Frames {
+    pushes: HashMap<String, Vec<Delivery>>,
+    /// Copies no push was waiting for: a second copy of one push on one socket, or more copies
+    /// than a push sent.
+    surplus: Vec<String>,
 }
 
-/// The key a pushed frame is followed by: an `eth_subscription` notification's result, which the
-/// fake RPC wraps with its own subscription id, else the text as sent.
+/// One push of a frame: how many of its copies are still to arrive, and the sockets that got one.
+#[derive(Debug, Default)]
+struct Delivery {
+    missing: usize,
+    sockets: BTreeSet<u64>,
+}
+
+impl Frames {
+    /// A push of the frame `key` sent `copies`, each to another socket.
+    fn pushed(&mut self, key: &str, copies: usize) {
+        if copies > 0 {
+            self.pushes
+                .entry(key.to_owned())
+                .or_default()
+                .push(Delivery {
+                    missing: copies,
+                    sockets: BTreeSet::new(),
+                });
+        }
+    }
+
+    /// A reader of the client socket `socket` received the frame `key`: a copy of the first
+    /// push still waiting for one on that socket.
+    fn received(&mut self, key: &str, socket: u64) {
+        // A frame no push sent is one the fakes sent by themselves: a `PONG`, an RPC answer.
+        let Some(pushes) = self.pushes.get_mut(key) else {
+            return;
+        };
+        let waiting = pushes
+            .iter_mut()
+            .find(|push| push.missing > 0 && !push.sockets.contains(&socket));
+        match waiting {
+            Some(push) => {
+                push.missing -= 1;
+                push.sockets.insert(socket);
+            }
+            None => self.surplus.push(format!("socket {socket}: {key}")),
+        }
+    }
+
+    /// Pushed copies not received yet.
+    fn unreceived(&self) -> usize {
+        self.pushes
+            .values()
+            .flatten()
+            .map(|push| push.missing)
+            .sum()
+    }
+}
+
+/// The key a notification's copy is followed by: the subscription it went to, which lives on one
+/// socket (the fakes number theirs apart), and its result.
+fn delivery_key(subscription: &str, result: &Value) -> String {
+    format!("{subscription} {result}")
+}
+
+/// The key a pushed frame is followed by: an `eth_subscription` notification's
+/// [`delivery_key`], else the text as sent.
 fn frame_key(text: &str) -> String {
     if text.contains("\"eth_subscription\"")
         && let Ok(notification) = serde_json::from_str::<Value>(text)
         && notification["method"] == "eth_subscription"
+        && let Some(subscription) = notification["params"]["subscription"].as_str()
     {
-        return notification["params"]["result"].to_string();
+        return delivery_key(subscription, &notification["params"]["result"]);
     }
     text.to_owned()
+}
+
+/// A provider's URL as the replay keys it: without a trailing `/`.
+fn provider_url(url: &str) -> &str {
+    url.trim_end_matches('/')
 }
 
 /// An RPC call's key: the provider's URL and the call's JSON-RPC id, which the app numbers
 /// apart for every call to a provider. Two calls of one method and params can be in flight at
 /// once, each due at another time, so the method and params are no key.
 fn call_key(url: &str, id: &Value) -> String {
-    format!("{} {id}", url.trim_end_matches('/'))
+    format!("{} {id}", provider_url(url))
 }
 
 impl Pushed {
-    /// A push of the frame `key` starts: copies that arrive now count.
-    fn open(&self, key: &str) {
-        lock(&self.frames).entry(key.to_owned()).or_default().open = true;
-    }
-
-    /// The push of `key` ended, having sent `copies`.
-    fn sent(&self, key: &str, copies: usize) {
-        let mut frames = lock(&self.frames);
-        let expected = frames.entry(key.to_owned()).or_default();
-        expected.copies = expected
-            .copies
-            .saturating_add(i64::try_from(copies).unwrap_or(i64::MAX));
-        expected.open = false;
-        if expected.copies == 0 {
-            frames.remove(key);
-        }
-    }
-
-    /// Pushed copies not received yet.
-    fn unreceived(&self) -> i64 {
-        lock(&self.frames)
-            .values()
-            .map(|expected| expected.copies.max(0))
-            .sum()
+    /// The RPC calls of each provider the client sent and has not ended yet.
+    fn rpc_sent(&self) -> HashMap<String, u64> {
+        lock(&self.rpc_sent).clone()
     }
 }
 
@@ -1122,50 +1275,56 @@ impl Tap for Pushed {
     }
 
     fn request(&self, request: &TappedRequest<'_>) {
-        if !request.rpc {
-            *lock(&self.requests)
-                .entry(request.url.to_string())
-                .or_default() += 1;
-        }
+        self.activity.fetch_add(1, Ordering::AcqRel);
+        let (in_flight, url) = if request.rpc {
+            (
+                &self.rpc_sent,
+                provider_url(request.url.as_str()).to_owned(),
+            )
+        } else {
+            (&self.requests, request.url.to_string())
+        };
+        *lock(in_flight).entry(url).or_default() += 1;
     }
 
     fn http(&self, exchange: &TappedHttp<'_>) {
-        if exchange.rpc {
+        self.activity.fetch_add(1, Ordering::AcqRel);
+        let (in_flight, url) = if exchange.rpc {
+            let failed = match exchange.outcome {
+                TappedOutcome::Response { .. } => None,
+                ref failure => Some(failure),
+            };
             let call = exchange
                 .request_body
                 .and_then(|body| serde_json::from_slice::<Value>(body).ok());
-            if let Some(call) = call {
-                self.shared
-                    .answered(&call_key(exchange.url.as_str(), &call["id"]));
-            }
-            return;
-        }
-        let mut requests = lock(&self.requests);
-        let url = exchange.url.to_string();
-        if let Some(count) = requests.get_mut(&url) {
+            let key = call_key(
+                exchange.url.as_str(),
+                call.as_ref().map_or(&Value::Null, |call| &call["id"]),
+            );
+            // Ended before it counts as sent no more, so the call is never in neither.
+            self.shared.ended(&key, failed);
+            (
+                &self.rpc_sent,
+                provider_url(exchange.url.as_str()).to_owned(),
+            )
+        } else {
+            (&self.requests, exchange.url.to_string())
+        };
+        let mut in_flight = lock(in_flight);
+        if let Some(count) = in_flight.get_mut(&url) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                requests.remove(&url);
+                in_flight.remove(&url);
             }
         }
     }
 
     fn frame(&self, frame: &TappedFrame<'_>) {
+        self.activity.fetch_add(1, Ordering::AcqRel);
         let TappedPayload::Text(text) = frame.payload else {
             return;
         };
-        let key = frame_key(text);
-        let mut frames = lock(&self.frames);
-        // A frame no push is waiting for is one the fakes sent by themselves (a `PONG`, an RPC
-        // answer), or a copy of a pushed frame the app took already: not counted.
-        if let Some(expected) = frames.get_mut(&key)
-            && (expected.open || expected.copies > 0)
-        {
-            expected.copies -= 1;
-            if expected.copies == 0 && !expected.open {
-                frames.remove(&key);
-            }
-        }
+        lock(&self.frames).received(&frame_key(text), frame.socket);
     }
 
     fn reader_dropped(&self, dropped: u64) {
@@ -1247,10 +1406,115 @@ struct Fakes {
     webhook: FakeWebhook,
 }
 
+/// The replay's clock as the app and the fakes see it: its [`ManualClock`], following the deadline
+/// of every pending sleep, so moving it counts the timers it fires.
+#[derive(Clone, Debug)]
+struct Watched {
+    manual: ManualClock,
+    sleeps: Arc<Sleeps>,
+}
+
+/// The sleeps on a [`Watched`] clock.
+#[derive(Debug, Default)]
+struct Sleeps {
+    /// Pending sleeps by deadline and number, from their first poll until they end.
+    pending: Mutex<BTreeSet<(UtcMillis, u64)>>,
+    next: AtomicU64,
+    /// Sleeps a move of the clock made due.
+    fired: AtomicU64,
+}
+
+impl Watched {
+    fn new(manual: ManualClock) -> Self {
+        Self {
+            manual,
+            sleeps: Arc::new(Sleeps::default()),
+        }
+    }
+
+    /// Moves the clock on by `by`, counting the pending sleeps it makes due.
+    fn advance(&self, by: Duration) {
+        let to = self.manual.now().saturating_add(by);
+        let due = lock(&self.sleeps.pending)
+            .iter()
+            .take_while(|(deadline, _)| *deadline <= to)
+            .count();
+        self.sleeps
+            .fired
+            .fetch_add(u64::try_from(due).unwrap_or(u64::MAX), Ordering::AcqRel);
+        self.manual.advance(by);
+    }
+
+    /// The sleeps moves of the clock made due so far.
+    fn fired(&self) -> u64 {
+        self.sleeps.fired.load(Ordering::Acquire)
+    }
+}
+
+impl Clock for Watched {
+    fn now(&self) -> UtcMillis {
+        self.manual.now()
+    }
+
+    fn sleep_until(&self, deadline: UtcMillis) -> Sleep {
+        let key = (deadline, self.sleeps.next.fetch_add(1, Ordering::AcqRel));
+        Box::pin(WatchedSleep {
+            inner: self.manual.sleep_until(deadline),
+            key,
+            sleeps: Arc::clone(&self.sleeps),
+            pending: false,
+        })
+    }
+
+    fn interval(&self, period: Duration) -> Interval {
+        Interval::new(Arc::new(self.clone()), period)
+    }
+}
+
+/// A sleep on a [`Watched`] clock: pending from its first poll that does not end it.
+struct WatchedSleep {
+    inner: Sleep,
+    key: (UtcMillis, u64),
+    sleeps: Arc<Sleeps>,
+    pending: bool,
+}
+
+impl Future for WatchedSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let polled = self.inner.as_mut().poll(cx);
+        let pending = polled.is_pending();
+        if pending != self.pending {
+            let mut sleeps = lock(&self.sleeps.pending);
+            if pending {
+                sleeps.insert(self.key);
+            } else {
+                sleeps.remove(&self.key);
+            }
+            drop(sleeps);
+            self.pending = pending;
+        }
+        polled
+    }
+}
+
+impl Drop for WatchedSleep {
+    fn drop(&mut self) {
+        if self.pending {
+            lock(&self.sleeps.pending).remove(&self.key);
+        }
+    }
+}
+
 /// A recording replayed into fresh fakes through `run_with` (see the module docs).
 pub struct Replay {
     recording: Arc<Recording>,
     manual: ManualClock,
+    /// The clock as the app and the fakes see it; the replay moves it.
+    watched: Watched,
+    /// [`Replay::activity`] when the app last held as settled.
+    acknowledged_at: AtomicU64,
     clock: Arc<dyn Clock>,
     shared: Arc<Shared>,
     fakes: Fakes,
@@ -1274,10 +1538,6 @@ pub struct Replay {
     brought: HashMap<String, Vec<Value>>,
     /// Frames that reached no socket.
     unrouted: Vec<String>,
-    /// Whether chain frames went out since the app last settled: taken is not applied yet.
-    chain_pushed: bool,
-    /// Whether a timer fired since the app last settled: woken is not handled yet.
-    timers_fired: bool,
     /// Recorded notifications whose subscription has no stand-in yet, in order.
     held: VecDeque<Held>,
     /// Whether every provider is frozen.
@@ -1301,7 +1561,8 @@ impl Replay {
     pub async fn start(recording: Arc<Recording>, options: &Options) -> Result<Self, ReplayError> {
         let started = UtcMillis::from_millis(recording.manifest.started_at);
         let manual = ManualClock::new(started);
-        let clock: Arc<dyn Clock> = Arc::new(manual.clone());
+        let watched = Watched::new(manual.clone());
+        let clock: Arc<dyn Clock> = Arc::new(watched.clone());
         let shared = Arc::new(Shared {
             clock: Arc::clone(&clock),
             started,
@@ -1309,7 +1570,7 @@ impl Replay {
             misses: Mutex::new(Vec::new()),
             modelled: Mutex::new(Vec::new()),
             added: Mutex::new(BTreeMap::new()),
-            calls: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Calls::default()),
         });
         let fakes = spawn_fakes(&recording, &clock, &shared).await?;
         let dir = TempDir::new()?;
@@ -1323,9 +1584,11 @@ impl Replay {
         let tap = Arc::new(Pushed {
             clock: Arc::clone(&clock),
             shared: Arc::clone(&shared),
-            frames: Mutex::new(HashMap::new()),
+            frames: Mutex::new(Frames::default()),
             lost: AtomicU64::new(0),
+            activity: AtomicU64::new(0),
             requests: Mutex::new(HashMap::new()),
+            rpc_sent: Mutex::new(HashMap::new()),
         });
         let guard = tap::install(Arc::clone(&tap) as Arc<dyn Tap>)?;
         let app = InProcess::start(pairs.clone(), Arc::clone(&clock)).await?;
@@ -1333,6 +1596,8 @@ impl Replay {
         Ok(Self {
             recording,
             manual,
+            watched,
+            acknowledged_at: AtomicU64::new(u64::MAX),
             clock,
             shared,
             fakes,
@@ -1349,8 +1614,6 @@ impl Replay {
             standing: HashMap::new(),
             brought,
             unrouted: Vec::new(),
-            chain_pushed: true,
-            timers_fired: true,
             held: VecDeque::new(),
             frozen: false,
         })
@@ -1435,9 +1698,50 @@ impl Replay {
         }
     }
 
+    /// The `polyzing.alert/v1` payloads the webhook received so far ([`Options::webhook`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::App`] for a body that is not JSON.
+    pub fn webhook_payloads(&self) -> Result<Vec<Value>, ReplayError> {
+        payloads(&self.fakes.webhook.received())
+    }
+
+    /// The block of the chain cursor as the app last committed it, read from its store through
+    /// a read-only connection while it runs; `None` before the first.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError`] when the store cannot be read.
+    pub async fn chain_cursor(&self) -> Result<Option<u64>, ReplayError> {
+        let cfg =
+            Config::from_env(&Env::from_pairs(self.pairs.clone())).map_err(HarnessError::from)?;
+        let path = cfg.core.database_path();
+        let clock = Arc::clone(&self.clock);
+        let reads = tokio::task::spawn_blocking(move || ReadPool::open(&path, clock, READ_LIMIT))
+            .await
+            .map_err(|_| ReplayError::App("the store's reader panicked".to_owned()))??;
+        let block = reads
+            .with(|tx| {
+                let mut rows = tx.prepare("SELECT block FROM chain_cursor WHERE id = 1")?;
+                let mut found = rows.query_map([], |row| row.get::<_, i64>(0))?;
+                found.next().transpose()
+            })
+            .await?;
+        block
+            .map(|block| {
+                u64::try_from(block)
+                    .map_err(|_| ReplayError::App(format!("a negative chain cursor: {block}")))
+            })
+            .transpose()
+    }
+
     /// Freezes every RPC provider: sockets stay open, nothing is answered or notified (HTTP calls
-    /// wait until thawed), and the recorded frames due meanwhile reach no socket.
+    /// wait until thawed, answers made before the freeze too), and the recorded frames due
+    /// meanwhile reach no socket.
     pub fn freeze_rpc(&mut self) {
+        // Held first, so every call the fakes admit from now on counts as held.
+        self.shared.hold(true);
         for rpc in &self.fakes.rpc {
             rpc.freeze();
         }
@@ -1449,6 +1753,7 @@ impl Replay {
         for rpc in &self.fakes.rpc {
             rpc.thaw();
         }
+        self.shared.hold(false);
         self.frozen = false;
     }
 
@@ -1576,55 +1881,92 @@ impl Replay {
                 self.settle().await?;
             }
             let step = due.saturating_duration_since(now).min(STEP);
-            let sleeping = self.manual.pending_sleepers();
-            self.manual.advance(step);
-            if self.manual.pending_sleepers() < sleeping {
-                self.timers_fired = true;
-            }
+            self.watched.advance(step);
         }
     }
 
     /// Waits until the app received and took every frame pushed so far, got every answer due,
-    /// and, after chain frames or timers, applied and handled them ([`Replay::acknowledged`]):
-    /// before the clock moves and before a chain frame goes out, since the chain task does not
-    /// prefer its timers to its feed as the CLOB shard does.
-    async fn settle(&mut self) -> Result<(), ReplayError> {
-        let mut busy =
-            std::mem::take(&mut self.chain_pushed) | std::mem::take(&mut self.timers_fired);
+    /// and applied and handled what it took, got and woke for ([`Replay::acknowledged`],
+    /// always), until all of that holds at once: before the clock moves and before a chain frame
+    /// goes out, since the chain task does not prefer its timers to its feed as the CLOB shard
+    /// does.
+    async fn settle(&self) -> Result<(), ReplayError> {
         loop {
             self.taken().await?;
-            let answered = self.answered().await?;
-            if !busy && !answered {
-                return Ok(());
-            }
+            self.answered().await?;
             // What the app took or got may start more: look again once it is handled.
             self.acknowledged().await;
-            busy = false;
+            self.failed()?;
+            if self.untaken().is_none() && self.outstanding().is_none() {
+                return Ok(());
+            }
         }
     }
 
+    /// Fails the replay for a frame a reader dropped, a copy of a frame on a socket it was not
+    /// pushed to, or an RPC call the app gave up on that no freeze held.
+    fn failed(&self) -> Result<(), ReplayError> {
+        let lost = self.tap.lost.load(Ordering::Acquire);
+        if lost > 0 {
+            return Err(ReplayError::Lost(format!(
+                "{lost} frames a reader had no room for"
+            )));
+        }
+        let calls = self.shared.lost_calls();
+        if !calls.is_empty() {
+            return Err(ReplayError::Lost(format!("RPC calls: {calls:?}")));
+        }
+        let surplus = lock(&self.tap.frames).surplus.clone();
+        if !surplus.is_empty() {
+            return Err(ReplayError::Surplus(format!("{surplus:?}")));
+        }
+        Ok(())
+    }
+
+    /// What the app has yet to receive or take of the frames pushed so far, if anything.
+    fn untaken(&self) -> Option<String> {
+        // Received first: a reader counts a frame in the tap's progress before it reports it, so
+        // once every pushed frame is reported, the progress read after covers them all.
+        let unreceived = lock(&self.tap.frames).unreceived();
+        let progress = tap::frame_progress();
+        (unreceived > 0 || !progress.caught_up())
+            .then(|| format!("{unreceived} pushed not received, {progress:?}"))
+    }
+
+    /// What the app is still waiting for, if anything: a Polymarket request not ended, an RPC
+    /// call on its way to a fake, or an RPC answer already due.
+    fn outstanding(&self) -> Option<String> {
+        let requests: Vec<String> = lock(&self.tap.requests).keys().cloned().collect();
+        // Sent first: a call is admitted after it is sent, and ended at the fake's admission
+        // count before it counts as sent no more.
+        let sent = self.tap.rpc_sent();
+        let admitted = self.shared.admitted_by_url();
+        let on_the_way: Vec<&String> = sent
+            .iter()
+            .filter(|(url, sent)| **sent > admitted.get(*url).copied().unwrap_or(0))
+            .map(|(url, _)| url)
+            .collect();
+        let calls = self.shared.due_calls();
+        (!requests.is_empty() || !on_the_way.is_empty() || !calls.is_empty()).then(|| {
+            format!(
+                "requests {requests:?}, calls on their way to {on_the_way:?}, calls due {calls:?}"
+            )
+        })
+    }
+
     /// Waits until the app's readers received every frame pushed so far and its consumers took
-    /// every frame received. A frame a reader dropped fails the replay.
+    /// every frame received ([`Replay::untaken`]).
     async fn taken(&self) -> Result<(), ReplayError> {
         let deadline = SystemClock.now().saturating_add(PATIENCE);
         let mut looks: u32 = 0;
         loop {
-            let lost = self.tap.lost.load(Ordering::Acquire);
-            if lost > 0 {
-                return Err(ReplayError::Lost(format!(
-                    "{lost} frames a reader had no room for"
-                )));
-            }
-            // Received first: a reader counts a frame in the tap's progress before it reports it,
-            // so once every pushed frame is reported, the progress read after covers them all.
-            let unreceived = self.tap.unreceived();
-            if unreceived == 0 && tap::frame_progress().caught_up() {
+            self.failed()?;
+            let Some(untaken) = self.untaken() else {
                 return Ok(());
-            }
+            };
             if SystemClock.now() >= deadline {
                 return Err(ReplayError::Stuck(format!(
-                    "the app to take every frame: {unreceived} pushed not received, {:?}",
-                    tap::frame_progress()
+                    "the app to take every frame: {untaken}"
                 )));
             }
             looks = looks.saturating_add(1);
@@ -1636,46 +1978,59 @@ impl Replay {
         }
     }
 
-    /// Waits until every Polymarket request the app started has ended and the app got every RPC
-    /// answer already due: the fakes answer the former at once, and the app's lookups wait on
-    /// the clock. Whether any was outstanding. One still outstanding after [`PATIENCE`] fails
-    /// the replay.
-    async fn answered(&self) -> Result<bool, ReplayError> {
+    /// Waits until the app is waiting for nothing ([`Replay::outstanding`]): the fakes answer a
+    /// Polymarket request at once and an RPC call when due, and the app's lookups wait on the
+    /// clock. One still outstanding after [`PATIENCE`] fails the replay.
+    async fn answered(&self) -> Result<(), ReplayError> {
         let deadline = SystemClock.now().saturating_add(PATIENCE);
-        let mut waited = false;
         loop {
-            let requests: Vec<String> = lock(&self.tap.requests).keys().cloned().collect();
-            let calls = self.shared.due_calls();
-            if requests.is_empty() && calls.is_empty() {
-                return Ok(waited);
-            }
+            self.failed()?;
+            let Some(outstanding) = self.outstanding() else {
+                return Ok(());
+            };
             if SystemClock.now() >= deadline {
                 return Err(ReplayError::Stuck(format!(
-                    "the app's requests to end: {requests:?}, calls {calls:?}"
+                    "the app's requests to end: {outstanding}"
                 )));
             }
-            waited = true;
             SystemClock.sleep(SETTLE_SAMPLE).await;
         }
     }
 
-    /// Waits until the app has applied the chain frames it took and handled the timers that
-    /// fired. The app's acknowledgement of both plugs in here (the seam amendment U38 requested);
-    /// until it lands, a heuristic: the clock's sleepers stop changing for [`SETTLE_SAMPLES`]
-    /// samples in a row, [`SETTLE_LIMIT`] at most, as every task that was busy is back at a wait.
+    /// Waits until the app has applied the frames it took, used the answers it got and handled
+    /// the timers that fired; every settle goes through here. The app's acknowledgement plugs in
+    /// here (the seam amendment U38 requested); until it lands, a heuristic: unless nothing
+    /// reached the app and no timer fired since it last held ([`Replay::activity`]), the clock's
+    /// sleepers stop changing for [`SETTLE_SAMPLES`] samples in a row, [`SETTLE_LIMIT`] at most,
+    /// as every task that was busy is back at a wait.
     async fn acknowledged(&self) {
+        let seen = self.activity();
+        if self.acknowledged_at.load(Ordering::Acquire) == seen {
+            // Nothing reached the app and no timer fired since it was last seen settled.
+            return;
+        }
         let limit = SystemClock.now().saturating_add(SETTLE_LIMIT);
-        let mut seen = self.manual.pending_sleepers();
+        let mut sleepers = self.manual.pending_sleepers();
         let mut still = 0;
         while still < SETTLE_SAMPLES && SystemClock.now() < limit {
             SystemClock.sleep(SETTLE_SAMPLE).await;
             let now = self.manual.pending_sleepers();
-            if now == seen {
+            if now == sleepers {
                 still += 1;
             } else {
-                (seen, still) = (now, 0);
+                (sleepers, still) = (now, 0);
             }
         }
+        self.acknowledged_at.store(seen, Ordering::Release);
+    }
+
+    /// A count that moves whenever something reaches the app: a frame, an HTTP exchange's start
+    /// or end, a timer the clock fired.
+    fn activity(&self) -> u64 {
+        self.tap
+            .activity
+            .load(Ordering::Acquire)
+            .wrapping_add(self.watched.fired())
     }
 
     async fn push_recorded(&mut self) -> Result<(), ReplayError> {
@@ -1722,12 +2077,15 @@ impl Replay {
             .unwrap_or_default();
         let deadline = SystemClock.now().saturating_add(PATIENCE);
         loop {
-            self.tap.open(data);
-            let sent = self
-                .fakes
-                .clob
-                .send(|messages| subscribes(messages, &token), data);
-            self.tap.sent(data, sent);
+            let sent = {
+                let mut frames = lock(&self.tap.frames);
+                let sent = self
+                    .fakes
+                    .clob
+                    .send(|messages| subscribes(messages, &token), data);
+                frames.pushed(data, sent);
+                sent
+            };
             if sent > 0 {
                 return Ok(());
             }
@@ -1762,7 +2120,7 @@ impl Replay {
             .any(|held| held.subscription == subscription)
         {
             if let Some(params) = self.stand_in(subscription, &result) {
-                self.notify(&params, result, seq);
+                self.notify(&params, &result, seq);
                 return Ok(());
             }
             self.acknowledged().await;
@@ -1787,7 +2145,7 @@ impl Replay {
                 self.stand_in(&held.subscription, &held.result)
             };
             match params {
-                Some(params) => self.notify(&params, held.result, held.seq),
+                Some(params) => self.notify(&params, &held.result, held.seq),
                 None => {
                     waiting.insert(held.subscription.clone());
                     self.held.push_back(held);
@@ -1797,21 +2155,25 @@ impl Replay {
     }
 
     /// Sends `result` to every fake subscription with `params`.
-    fn notify(&mut self, params: &Value, result: Value, seq: u64) {
-        let key = result.to_string();
-        self.tap.open(&key);
-        let sent: usize = self
-            .fakes
-            .rpc
-            .iter()
-            .map(|rpc| rpc.notify(|live| live == params, result.clone()))
-            .sum();
-        if sent == 0 {
+    fn notify(&mut self, params: &Value, result: &Value, seq: u64) {
+        if self.notify_where(|live| live == params, result) == 0 {
             self.unrouted
                 .push(format!("ws {seq}: its subscription is gone"));
         }
-        self.tap.sent(&key, sent);
-        self.chain_pushed = true;
+    }
+
+    /// Sends `result` to every fake subscription whose params `matches` takes, each copy
+    /// followed to its subscription's socket; how many went.
+    fn notify_where(&self, matches: impl Fn(&Value) -> bool, result: &Value) -> usize {
+        let mut frames = lock(&self.tap.frames);
+        let mut sent = 0;
+        for rpc in &self.fakes.rpc {
+            for subscription in rpc.notify_to(&matches, result.clone()) {
+                frames.pushed(&delivery_key(&subscription, result), 1);
+                sent += 1;
+            }
+        }
+        sent
     }
 
     async fn push_scheduled(&mut self, at: u64) -> Result<(), ReplayError> {
@@ -1825,26 +2187,15 @@ impl Replay {
             return Ok(());
         }
         self.settle().await?;
-        let key = log.to_string();
-        self.tap.open(&key);
-        let sent: usize = self
-            .fakes
-            .rpc
-            .iter()
-            .map(|rpc| {
-                rpc.notify(
-                    |live| live[0] == "logs" && filter_takes(&live[1], &log),
-                    log.clone(),
-                )
-            })
-            .sum();
+        let sent = self.notify_where(
+            |live| live[0] == "logs" && filter_takes(&live[1], &log),
+            &log,
+        );
         if sent == 0 {
             self.unrouted.push(format!(
                 "scheduled log at {at} ms: no subscription takes it"
             ));
         }
-        self.tap.sent(&key, sent);
-        self.chain_pushed = true;
         Ok(())
     }
 
@@ -1940,12 +2291,23 @@ async fn spawn_fakes(
     gamma.set_resets(false);
     let clob = FakeClob::spawn(Arc::clone(clock)).await?;
     let mut rpc = Vec::new();
-    for provider in &recording.manifest.providers {
+    for (index, provider) in recording.manifest.providers.iter().enumerate() {
         let fake = FakeRpc::spawn(Arc::clone(clock)).await?;
+        // Subscription ids no other fake gives, so a notification's id names its one socket.
+        fake.number_subscriptions_after(
+            u64::try_from(index)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1 << 32),
+        );
         let answers = RpcAnswers::of(recording, &provider.label, shared);
         let url = fake.http_url();
+        let for_admission = Arc::clone(shared);
+        let admitted_at = url.clone();
+        fake.on_http_admission(move |id, method, params| {
+            for_admission.admitted(&admitted_at, id, method, params);
+        });
         fake.on_other_http_calls(move |id, method, params| {
-            answers.timed(call_key(&url, id), method, params)
+            answers.timed(&call_key(&url, id), method, params)
         });
         rpc.push(fake);
     }
@@ -2248,4 +2610,56 @@ fn alert_line(rules: &[StoredRule], rows: &[TransitionRow]) -> Option<AlertLine>
         &first.transition,
         &latest.transition,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_copies_on_one_socket_are_not_two_sockets_copies() {
+        let mut frames = Frames::default();
+        frames.pushed("book", 2);
+        frames.received("book", 7);
+        frames.received("book", 7);
+        assert_eq!(frames.unreceived(), 1);
+        assert_eq!(frames.surplus, ["socket 7: book"]);
+        frames.received("book", 8);
+        assert_eq!(frames.unreceived(), 0);
+    }
+
+    #[test]
+    fn a_copy_more_than_pushed_is_surplus_and_a_later_push_counts_anew() {
+        let mut frames = Frames::default();
+        frames.pushed("0x1 {}", 1);
+        frames.received("0x1 {}", 3);
+        assert!(frames.surplus.is_empty());
+        frames.received("0x1 {}", 4);
+        assert_eq!(frames.surplus, ["socket 4: 0x1 {}"]);
+        frames.pushed("0x1 {}", 1);
+        frames.received("0x1 {}", 3);
+        assert_eq!(frames.unreceived(), 0);
+        assert_eq!(frames.surplus.len(), 1);
+    }
+
+    #[test]
+    fn a_frame_no_push_sent_is_not_followed() {
+        let mut frames = Frames::default();
+        frames.received("PONG", 1);
+        assert_eq!(frames.unreceived(), 0);
+        assert!(frames.surplus.is_empty());
+    }
+
+    #[test]
+    fn a_notification_is_keyed_by_its_subscription_and_result() {
+        let text = r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x100000001","result":{"number":"0x1"}}}"#;
+        assert_eq!(
+            frame_key(text),
+            delivery_key("0x100000001", &json!({"number": "0x1"}))
+        );
+        assert_ne!(
+            frame_key(text),
+            delivery_key("0x1", &json!({"number": "0x1"}))
+        );
+    }
 }

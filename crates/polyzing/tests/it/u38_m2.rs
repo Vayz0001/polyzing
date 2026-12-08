@@ -349,7 +349,11 @@ enum Late {
 /// updated once, to two fills.
 async fn late_fill(late_by: Late) {
     let recording = recording().await;
-    let mut replay = Replay::start(Arc::clone(&recording), &wallet_trades(&recording))
+    let options = Options {
+        webhook: true,
+        ..wallet_trades(&recording)
+    };
+    let mut replay = Replay::start(Arc::clone(&recording), &options)
         .await
         .unwrap();
     let (at, first) = replay
@@ -368,8 +372,31 @@ async fn late_fill(late_by: Late) {
                 .play_until(at + Duration::from_millis(2_900))
                 .await
                 .unwrap();
-            replay.edit_chain(|edit| edit.add.push(late.clone()));
-            replay.schedule_log(at + Duration::from_secs(3), late);
+            replay
+                .webhook_until(|payloads| of_tx(payloads, LATE_TX, "alert.fired").is_some())
+                .await
+                .unwrap();
+            // Only the log subscriptions carry it until the update is committed, so the update
+            // comes from the push: `eth_getLogs` cannot find it yet.
+            replay.schedule_log(at + Duration::from_secs(3), late.clone());
+            let mut until = at + Duration::from_secs(3);
+            replay.play_until(until).await.unwrap();
+            while of_tx(
+                &replay.webhook_payloads().unwrap(),
+                LATE_TX,
+                "alert.updated",
+            )
+            .is_none()
+            {
+                assert!(
+                    until < at + Duration::from_secs(30),
+                    "no update from the pushed fill"
+                );
+                until += Duration::from_millis(500);
+                replay.play_until(until).await.unwrap();
+            }
+            // Then the chain holds it too, for `eth_getLogs` to find: no further transition.
+            replay.edit_chain(|edit| edit.add.push(late));
         }
         Late::GetLogsOnly => {
             replay
@@ -472,8 +499,10 @@ async fn a_reorged_fill_included_again_ends_confirmed() {
         .await
         .unwrap();
     // The fill's transaction comes first in a block that is reorged out, then again in the
-    // canonical one. Until the reorg, every answer shows the orphaned block: its header by
-    // number, the transaction's logs and its receipt.
+    // canonical one. Until the reorg, the transaction's logs (pushed live and in `eth_getLogs`
+    // answers) and its receipt show the orphaned block, and so does its header by number where
+    // the chain answers a call the recording never saw. Recorded header answers and the pushed
+    // heads stay the canonical ones.
     let tx_live: Vec<(Duration, Value)> = replay
         .live_logs()
         .into_iter()
@@ -721,6 +750,9 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         })
         .await
         .unwrap();
+    // The episode's reference block, read apart from the alerts: the chain cursor as the app
+    // last committed it, which no head moves while every provider is frozen.
+    let cursor = replay.chain_cursor().await.unwrap().unwrap();
     let mut episode_blocks = BTreeSet::new();
     for (leg, block) in &quiet {
         let firing = of_leg(&fired, leg, "alert.fired").unwrap();
@@ -728,6 +760,7 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
         assert_eq!(firing["event"]["finality"], "provisional", "{firing:#}");
         let fired_at = firing["facts"]["block"].as_u64().unwrap();
         assert!(fired_at < *block, "{firing:#}");
+        assert_eq!(fired_at, cursor, "{firing:#}");
         episode_blocks.insert(fired_at);
     }
     assert_eq!(episode_blocks.len(), 1, "{episode_blocks:?}");
@@ -803,6 +836,16 @@ async fn an_outage_of_both_providers_alerts_from_the_data_api_once() {
 fn maker(log: &Value) -> String {
     let topic = log["topics"][2].as_str().unwrap().to_lowercase();
     format!("0x{}", &topic[topic.len() - 40..])
+}
+
+/// The webhook payload of type `kind` for the transaction `tx`.
+fn of_tx<'a>(payloads: &'a [Value], tx: &str, kind: &str) -> Option<&'a Value> {
+    payloads.iter().find(|payload| {
+        payload["type"] == kind
+            && payload["facts"]["tx"]
+                .as_str()
+                .is_some_and(|ours| ours.eq_ignore_ascii_case(tx))
+    })
 }
 
 /// The webhook payload of type `kind` for the leg of transaction and wallet `leg`.

@@ -88,6 +88,9 @@ type Handler = Arc<dyn Fn(&Value) -> RpcReply + Send + Sync>;
 /// reply, and when it is due.
 type Fallback = Arc<dyn Fn(&Value, &str, &Value) -> (RpcReply, Option<UtcMillis>) + Send + Sync>;
 
+/// Told of every HTTP call as it arrives, frozen or not, given its id, method and params.
+type Admission = Arc<dyn Fn(&Value, &str, &Value) + Send + Sync>;
+
 /// A fake provider.
 pub struct FakeRpc {
     http: LoopbackServer,
@@ -117,6 +120,7 @@ struct Shared {
 struct Inner {
     handlers: HashMap<String, Handler>,
     http_fallback: Option<Fallback>,
+    http_admission: Option<Admission>,
     calls: Vec<RpcCall>,
     sockets: BTreeMap<u64, Socket>,
     next_socket: u64,
@@ -186,14 +190,36 @@ impl FakeRpc {
         self.shared.lock().http_fallback = Some(Arc::new(reply));
     }
 
+    /// Tells `admitted` of every later HTTP call as it arrives, given its JSON-RPC id, method and
+    /// params: before a freeze holds it and before its answer is made, so a replay can follow
+    /// every call the client sent from the moment the fake has it.
+    pub fn on_http_admission(
+        &self,
+        admitted: impl Fn(&Value, &str, &Value) + Send + Sync + 'static,
+    ) {
+        self.shared.lock().http_admission = Some(Arc::new(admitted));
+    }
+
+    /// Numbers the later subscriptions from `after` + 1 on, so several fakes can give ids no
+    /// other fake gives.
+    pub fn number_subscriptions_after(&self, after: u64) {
+        self.shared.lock().next_subscription = after;
+    }
+
     /// Sends `result` as an `eth_subscription` notification to every live subscription whose
     /// `eth_subscribe` params `matches` accepts, and returns how many got it.
     pub fn notify(&self, matches: impl Fn(&Value) -> bool, result: Value) -> usize {
+        self.notify_to(matches, result).len()
+    }
+
+    /// As [`FakeRpc::notify`], returning the id of every subscription that got it; each lives
+    /// on one socket.
+    pub fn notify_to(&self, matches: impl Fn(&Value) -> bool, result: Value) -> Vec<String> {
         if !*self.shared.answering.borrow() {
-            return 0;
+            return Vec::new();
         }
         let state = self.shared.lock();
-        let mut sent = 0;
+        let mut sent = Vec::new();
         for socket in state.sockets.values() {
             for (id, params) in &socket.subscriptions {
                 if !matches(params) {
@@ -205,7 +231,7 @@ impl FakeRpc {
                     "params": { "subscription": id, "result": result },
                 });
                 if socket.outgoing.send(notification.to_string()).is_ok() {
-                    sent += 1;
+                    sent.push(id.clone());
                 }
             }
         }
@@ -376,7 +402,13 @@ async fn http_call(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     };
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let handler = shared.record(Transport::Http, method, &params);
-    let fallback = shared.lock().http_fallback.clone();
+    let (fallback, admission) = {
+        let state = shared.lock();
+        (state.http_fallback.clone(), state.http_admission.clone())
+    };
+    if let Some(admission) = admission {
+        admission(&id, method, &params);
+    }
     shared.until_answering().await;
     let (reply, due) = match (handler, fallback) {
         (Some(handler), _) => (handler(&params), None),
@@ -387,6 +419,8 @@ async fn http_call(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         && due > shared.clock.now()
     {
         shared.clock.sleep_until(due).await;
+        // A freeze that began while the answer waited holds it too.
+        shared.until_answering().await;
     }
     let answer = match reply {
         RpcReply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -475,5 +509,67 @@ async fn send(
         biased;
         sent = sink.send(Message::text(text)) => sent.is_ok(),
         () = shared.clock.sleep(SEND_TIMEOUT) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::clock::SystemClock;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+    use crate::clock::ManualClock;
+
+    /// Posts `body` to the fake at `url` over plain HTTP/1.1; the whole response.
+    async fn post(url: &str, body: &str) -> String {
+        let addr = url.trim_start_matches("http://");
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn a_timed_call_admitted_before_a_freeze_is_answered_only_after_the_thaw() {
+        let start = UtcMillis::from_millis(1_700_000_000_000);
+        let manual = ManualClock::new(start);
+        let fake = FakeRpc::spawn(Arc::new(manual.clone())).await.unwrap();
+        let due = start.saturating_add(Duration::from_secs(1));
+        fake.on_other_http_calls(move |_, _, _| (RpcReply::Result(json!("0x1")), Some(due)));
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&admitted);
+        fake.on_http_admission(move |id, method, _| {
+            seen.lock().unwrap().push(format!("{id} {method}"));
+        });
+        let url = fake.http_url();
+        let call = tokio::spawn(async move {
+            post(
+                &url,
+                r#"{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}"#,
+            )
+            .await
+        });
+        // Admitted, answered and waiting for its due time before the freeze.
+        let deadline = SystemClock.now().saturating_add(Duration::from_secs(5));
+        while manual.pending_sleepers() == 0 && SystemClock.now() < deadline {
+            SystemClock.sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(manual.pending_sleepers(), 1);
+        assert_eq!(*admitted.lock().unwrap(), ["7 eth_blockNumber"]);
+        fake.freeze();
+        manual.advance(Duration::from_secs(2));
+        SystemClock.sleep(Duration::from_millis(200)).await;
+        assert!(!call.is_finished(), "answered while frozen");
+
+        fake.thaw();
+        let response = call.await.unwrap();
+        assert!(response.contains(r#""result":"0x1""#), "{response}");
+        assert!(response.contains(r#""id":7"#), "{response}");
     }
 }
