@@ -48,8 +48,11 @@ fn per_second(count: usize, took: Duration) -> u64 {
     u64::try_from(count).unwrap() * 1_000 / u64::try_from(took.as_millis().max(1)).unwrap()
 }
 
+/// The status [`post_all`] counts a request under when it got no HTTP answer at all.
+const NO_ANSWER: u16 = 0;
+
 /// Posts every body `bodies` yields from `clients` concurrent clients, and counts the answers
-/// by status.
+/// by status, requests the client gave up on under [`NO_ANSWER`].
 async fn post_all(
     client: &Client,
     key: &str,
@@ -72,8 +75,11 @@ async fn post_all(
                     let Some(body) = bodies.get(n) else {
                         return statuses;
                     };
-                    let reply = ingest(&client, &key, body).await.unwrap();
-                    *statuses.entry(reply.status).or_default() += 1;
+                    let status = match ingest(&client, &key, body).await {
+                        Ok(reply) => reply.status,
+                        Err(_) => NO_ANSWER,
+                    };
+                    *statuses.entry(status).or_default() += 1;
                 }
             })
         })
