@@ -16,9 +16,9 @@ use polyzing_core::clock::{Clock, SystemClock};
 use polyzing_core::seams::SourcePart;
 use polyzing_e2e::app::{Auth, Client, InProcess, operations};
 use polyzing_e2e::replay::{
-    Options, Outcome, Replay, Replayed, WALLETS_BOOK, isolated, load, recorded,
+    Options, Outcome, Replay, ReplayError, Replayed, WALLETS_BOOK, isolated, load, recorded,
 };
-use polyzing_net::tap::Recording;
+use polyzing_net::tap::{Recording, WsEntry, WsKind, WsSource};
 use polyzing_testkit::fake_data_api::{Reply, Request};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
@@ -275,6 +275,60 @@ async fn a_log_scheduled_after_an_earlier_one_went_out_keeps_every_pending_one()
             "scheduled log at 4000 ms: no subscription takes it",
             "scheduled log at 4000 ms: no subscription takes it",
         ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_notification_no_subscription_takes_holds_the_clock_back_and_fails() {
+    if !isolated(
+        "u38_m2::a_recorded_notification_no_subscription_takes_holds_the_clock_back_and_fails",
+    )
+    .await
+    .unwrap()
+    {
+        return;
+    }
+    let mut recording = (*recording().await).clone();
+    // A log of a subscription the app never makes, 2 s in.
+    let log = json!({
+        "address": format!("0x{}", "0d".repeat(20)),
+        "topics": [format!("0x{:064x}", 1)],
+        "transactionHash": format!("0x{}", "0e".repeat(32)),
+        "logIndex": "0x0",
+    });
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscription",
+        "params": {"subscription": "0xdead", "result": log},
+    });
+    let at = recording.ws.partition_point(|entry| entry.t < 2_000);
+    recording.ws.insert(
+        at,
+        WsEntry {
+            seq: 999_999,
+            t: 2_000,
+            source: WsSource::Rpc,
+            kind: WsKind::Text,
+            data: Some(frame.to_string()),
+            code: None,
+        },
+    );
+    let mut replay = Replay::start(Arc::new(recording), &Options::default())
+        .await
+        .unwrap();
+    let started = replay.clock().now();
+    let error = replay
+        .play_until(Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ReplayError::Stuck(why) if why.contains("held recorded notifications [999999]")),
+        "{error}"
+    );
+    let moved = replay.clock().now().saturating_duration_since(started);
+    assert!(
+        moved <= Duration::from_secs(3),
+        "the clock moved at most a second past the hold: {moved:?}"
     );
 }
 
