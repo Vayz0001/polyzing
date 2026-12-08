@@ -99,7 +99,8 @@ const HALF_FIRE: Mix = Mix {
     fire_every: 2,
 };
 
-/// The value at `per_mille` thousandths of `sorted` (rounded rank), or zero when it is empty.
+/// The value at `per_mille` thousandths of `sorted`, at the index `per_mille` × (len − 1) / 1000
+/// rounded to the nearest whole index (not nearest rank), or zero when it is empty.
 fn percentile(sorted: &[Duration], per_mille: usize) -> Duration {
     let Some(last) = sorted.len().checked_sub(1) else {
         return Duration::ZERO;

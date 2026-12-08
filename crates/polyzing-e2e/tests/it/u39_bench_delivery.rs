@@ -64,7 +64,8 @@ const WEBHOOK_P95: Duration = Duration::from_millis(300);
 const DISCORD_WEBHOOK: u64 = 1_200_000_000_000_000_039;
 const DISCORD_TOKEN: &str = "u39-token_0123456789";
 
-/// The value at `per_mille` thousandths of `sorted` (nearest rank), or zero when it is empty.
+/// The value at `per_mille` thousandths of `sorted`, at the index `per_mille` × (len − 1) / 1000
+/// rounded to the nearest whole index (not nearest rank), or zero when it is empty.
 pub(crate) fn percentile(sorted: &[Duration], per_mille: usize) -> Duration {
     let Some(last) = sorted.len().checked_sub(1) else {
         return Duration::ZERO;

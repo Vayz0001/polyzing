@@ -81,7 +81,8 @@ const TRADES_PAGE: &[u8] = include_bytes!(concat!(
     "/../polyzing-testkit/fixtures/data_api/v2_trades_taker_p1.json"
 ));
 
-/// The value at `per_mille` thousandths of `sorted` (nearest rank), or zero when it is empty.
+/// The value at `per_mille` thousandths of `sorted`, at the index `per_mille` × (len − 1) / 1000
+/// rounded to the nearest whole index (not nearest rank), or zero when it is empty.
 fn percentile(sorted: &[Duration], per_mille: usize) -> Duration {
     let Some(last) = sorted.len().checked_sub(1) else {
         return Duration::ZERO;

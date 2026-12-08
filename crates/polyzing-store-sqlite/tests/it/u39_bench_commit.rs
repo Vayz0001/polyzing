@@ -68,7 +68,8 @@ const IDLE: Duration = Duration::from_millis(20);
 /// The budget (A §19): a 256-item commit, with its two read queries, under 10 ms at p99.
 const BUDGET_P99: Duration = Duration::from_millis(10);
 
-/// The value at `per_mille` thousandths of `sorted` (nearest rank), or zero when it is empty.
+/// The value at `per_mille` thousandths of `sorted`, at the index `per_mille` × (len − 1) / 1000
+/// rounded to the nearest whole index (not nearest rank), or zero when it is empty.
 pub(crate) fn percentile(sorted: &[Duration], per_mille: usize) -> Duration {
     let Some(last) = sorted.len().checked_sub(1) else {
         return Duration::ZERO;
