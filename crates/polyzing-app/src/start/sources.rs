@@ -53,7 +53,7 @@ use polyzing_net::budget::{
 use polyzing_net::http::{ClientKind, HttpClient};
 use polyzing_net::ws::WsConnector;
 use polyzing_sources::chain::ChainResolution;
-use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainError};
+use polyzing_sources::chain::pipeline::{self, ChainDeps, ChainError, ChainStats};
 use polyzing_sources::chain::provider::Provider;
 use polyzing_sources::clob::MarketHint;
 use polyzing_sources::clob::market_state::{MarketState, MarketStateDeps};
@@ -378,6 +378,20 @@ pub async fn start(
     ctx: &StartCtx,
     cfg: &SourcesConfig,
 ) -> Result<(Component, SourceLinks), StartError> {
+    let (component, links, _) = start_observed(ctx, cfg).await?;
+    Ok((component, links))
+}
+
+/// As [`start`], also returning the chain task's stats watch, which `RunningApp::chain_stats`
+/// hands to test harnesses and operators.
+///
+/// # Errors
+///
+/// As [`start`].
+pub(crate) async fn start_observed(
+    ctx: &StartCtx,
+    cfg: &SourcesConfig,
+) -> Result<(Component, SourceLinks, watch::Receiver<ChainStats>), StartError> {
     let (mut component, stop) = Component::new(ComponentName::Sources);
     let clock = Arc::clone(&ctx.clock);
     let families = [
@@ -450,6 +464,7 @@ pub async fn start(
         &initial,
         &stop,
     )?;
+    let chain_stats = chain.watches.stats.clone();
     let (effective, wanted) = watch::channel(still_served(&initial, &cfg.off));
     let (reports, readings) = watch::channel(BTreeMap::new());
     let monitor = health::spawn(
@@ -504,7 +519,7 @@ pub async fn start(
         chain_resolutions,
         resolution_polls,
     };
-    Ok((component, links))
+    Ok((component, links, chain_stats))
 }
 
 #[cfg(test)]
