@@ -4,13 +4,19 @@
 //! RPC pointed at fakes on loopback, and one trade rule on a market of the recorded Gamma page, so
 //! S1 runs and the market is known from the catalogue (no `/v2/tokens` wait). A modelled chain
 //! mines a block every [`BLOCK_TIME`] carrying one S1 taker fill of that market's token, sends its
-//! head, then its log, as a provider's socket does, and waits for the alert.
+//! head, then its log, as a provider's socket does, without waiting for the alert; a poller
+//! records each trade's alert as it appears. The first [`WARMUP`] blocks are left out: until heads
+//! come, the chain feed is stale and the Data API failover carries trades, so the first trades
+//! wait for the chain to recover.
 //!
-//! What is measured is the part of "block time to COMMIT" this process controls: from the moment
-//! the fake sends the log to the alert's transition time (`transition.at`, the batch time the
-//! engine stamps before COMMIT), and, as an upper bound, to the moment a poll of `/v1/alerts`
-//! first sees it. The network part, log arrival after block time (p50 0.83 s, p95 1.28 s in the
-//! architecture's measurements), is not: the fakes are on loopback. S1 legs never wait for a block
+//! What is measured is the part of "block time to COMMIT" this process controls, as a bracket per
+//! injected trade, from the moment the fake sends its log: the lower end is the trade's alert's
+//! transition time (`transition.at`, the batch time the engine stamps before COMMIT, so COMMIT
+//! comes after it), the upper end the moment a poll of `/v1/alerts` first returns that alert
+//! (COMMIT came before it). Each poll is matched to its trade by the `tx` in the alert's facts.
+//! The network part, log arrival after block time (p50 0.83 s, p95 1.28 s in the architecture's
+//! measurements), is not measured: the fakes are on loopback. No end-to-end percentile is given:
+//! adding these percentiles to the arrival percentiles would not be a percentile of the sum. S1 legs never wait for a block
 //! to close; a followed wallet's S2/S3 group closes on the next head, which adds one block time by
 //! design and is not measured here.
 //!
@@ -21,6 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,17 +50,17 @@ use serde_json::{Value, json};
 
 use crate::u25a_skeleton::PASSWORD;
 
-/// Blocks timed, after one warm-up block.
+/// Blocks timed, after [`WARMUP`].
 const BLOCKS: usize = 40;
+/// Blocks mined first and left out: the chain feed starts stale, with the Data API failover
+/// carrying trades, until heads come again.
+const WARMUP: usize = 10;
 /// Polygon's block time.
 const BLOCK_TIME: Duration = Duration::from_secs(2);
 /// The longest one alert may take, in real time.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// How often the alert poll looks.
 const POLL: Duration = Duration::from_millis(10);
-/// The architecture's targets for the whole path, network included (A §19).
-const TARGET_P50: Duration = Duration::from_millis(1_200);
-const TARGET_P95: Duration = Duration::from_millis(2_000);
 
 const FIRST_BLOCK: u64 = 70_000_000;
 /// `finalized` is this many blocks behind the head.
@@ -249,30 +256,27 @@ fn serve(rpc: &FakeRpc, ledger: &Arc<Mutex<Ledger>>) {
     });
 }
 
-/// Every transition's time, in commit order.
-async fn transition_times(client: &Client, reader: &str) -> Vec<UtcMillis> {
-    transitions(client, Auth::Key(reader))
-        .await
-        .unwrap()
-        .iter()
-        .map(|transition| parse_rfc3339(transition["transition"]["at"].as_str().unwrap()).unwrap())
-        .collect()
-}
+/// The first sighting of each trade's alert, by the `tx` in its facts: its transition time and
+/// when a poll first returned it.
+type Sightings = Arc<Mutex<BTreeMap<String, (UtcMillis, UtcMillis)>>>;
 
-/// Polls until `count` transitions exist; returns the newest one's time and when the poll saw it.
-async fn nth_transition(client: &Client, reader: &str, count: usize) -> (UtcMillis, UtcMillis) {
-    let deadline = SystemClock.now().saturating_add(PATIENCE);
-    loop {
-        let times = transition_times(client, reader).await;
-        let seen = SystemClock.now();
-        if times.len() >= count {
-            return (times[count - 1], seen);
+/// Polls `/v1/alerts` every [`POLL`] until `stop`, recording each trade alert's first sighting.
+async fn watch_alerts(client: Client, reader: String, sightings: Sightings, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        let all = transitions(&client, Auth::Key(&reader)).await.unwrap();
+        let polled = SystemClock.now();
+        {
+            let mut sightings = sightings.lock().unwrap();
+            for transition in &all {
+                let Some(tx) = transition["facts"]["tx"].as_str() else {
+                    continue;
+                };
+                let at = transition["transition"]["at"].as_str().unwrap();
+                sightings
+                    .entry(tx.to_owned())
+                    .or_insert_with(|| (parse_rfc3339(at).unwrap(), polled));
+            }
         }
-        assert!(
-            seen < deadline,
-            "transition {count} never came: {} so far",
-            times.len()
-        );
         SystemClock.sleep(POLL).await;
     }
 }
@@ -280,7 +284,7 @@ async fn nth_transition(client: &Client, reader: &str, count: usize) -> (UtcMill
 fn report(name: &str, times: &mut [Duration]) {
     times.sort_unstable();
     println!(
-        "block_to_commit {name}: {} blocks, p50 {:?}, p95 {:?}, max {:?} (targets for the whole path, network included: p50 {TARGET_P50:?}, p95 {TARGET_P95:?})",
+        "block_to_commit {name}: {} trades, p50 {:?}, p95 {:?}, max {:?}",
         times.len(),
         percentile(times, 500),
         percentile(times, 950),
@@ -392,25 +396,82 @@ async fn log_arrival_to_commit_of_an_s1_trade_alert() {
         SystemClock.sleep(POLL).await;
     }
 
-    let (mut stamped, mut seen) = (Vec::new(), Vec::new());
-    for step in 0..=BLOCKS {
+    let sightings = Sightings::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = tokio::spawn(watch_alerts(
+        client.clone(),
+        reader.clone(),
+        Arc::clone(&sightings),
+        Arc::clone(&stop),
+    ));
+    let mut sent = Vec::with_capacity(WARMUP + BLOCKS);
+    for step in 0..WARMUP + BLOCKS {
         let begun = SystemClock.now();
         let tx = 1_000 + u64::try_from(step).unwrap();
         let (header, log) = fakes.ledger.lock().unwrap().mine(begun, &fakes.token, tx);
         fakes.rpc.notify(|params| params[0] == "newHeads", header);
-        let sent = SystemClock.now();
+        let at = SystemClock.now();
         let carried = fakes.rpc.notify(|params| params[0] == "logs", log);
         assert!(carried > 0, "no live S1 subscription carried the log");
-        let (at, polled) = nth_transition(&client, &reader, step + 1).await;
-        if step > 0 {
-            stamped.push(at.saturating_duration_since(sent));
-            seen.push(polled.saturating_duration_since(sent));
-        }
+        sent.push((format!("0x{tx:064x}"), at));
         SystemClock
             .sleep_until(begun.saturating_add(BLOCK_TIME))
             .await;
     }
-    report("log sent to transition time", &mut stamped);
-    report("log sent to the alert seen by a poll", &mut seen);
+    let measured = &sent[WARMUP..];
+    let deadline = SystemClock.now().saturating_add(PATIENCE);
+    loop {
+        let missing = {
+            let sightings = sightings.lock().unwrap();
+            measured
+                .iter()
+                .filter(|(tx, _)| !sightings.contains_key(tx))
+                .count()
+        };
+        if missing == 0 {
+            break;
+        }
+        assert!(
+            SystemClock.now() < deadline,
+            "{missing} of {BLOCKS} trades never alerted"
+        );
+        SystemClock.sleep(POLL).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    watcher.await.unwrap();
+
+    let sightings = sightings.lock().unwrap().clone();
+    let bracket = |(tx, at): &(String, UtcMillis)| {
+        sightings.get(tx).map(|(stamped, polled)| {
+            (
+                stamped.saturating_duration_since(*at),
+                polled.saturating_duration_since(*at),
+            )
+        })
+    };
+    let ms = |bracket: Option<(Duration, Duration)>| {
+        bracket.map_or_else(
+            || "none".to_owned(),
+            |(low, high)| format!("[{}, {}]", low.as_millis(), high.as_millis()),
+        )
+    };
+    let warmup: Vec<_> = sent[..WARMUP].iter().map(|sent| ms(bracket(sent))).collect();
+    let brackets: Vec<_> = measured.iter().filter_map(bracket).collect();
+    println!(
+        "block_to_commit: warm-up trades, ms from the log sent to [transition time, first seen by a poll]: {}",
+        warmup.join(" ")
+    );
+    println!(
+        "block_to_commit: per trade, ms from the log sent to [transition time, first seen by a poll]: {}",
+        brackets
+            .iter()
+            .map(|bracket| ms(Some(*bracket)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let mut lower: Vec<_> = brackets.iter().map(|(low, _)| *low).collect();
+    let mut upper: Vec<_> = brackets.iter().map(|(_, high)| *high).collect();
+    report("lower end, log sent to transition time (before COMMIT)", &mut lower);
+    report("upper end, log sent to the alert first seen (after COMMIT)", &mut upper);
     app.stop().await.unwrap().unwrap();
 }
