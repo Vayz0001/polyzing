@@ -81,7 +81,11 @@ fn serve_pid() -> u32 {
         // A thread that ended meanwhile has no file left; it had no child of interest.
         let children =
             std::fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default();
-        pids.extend(children.split_whitespace().map(|pid| pid.parse::<u32>().unwrap()));
+        pids.extend(
+            children
+                .split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap()),
+        );
     }
     let serving: Vec<u32> = pids
         .into_iter()

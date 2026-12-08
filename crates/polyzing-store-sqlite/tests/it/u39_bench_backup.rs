@@ -106,8 +106,13 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
     // Commit times are milliseconds since `origin`.
     let origin = SystemClock.now();
     let since_origin = move || {
-        u64::try_from(SystemClock.now().saturating_duration_since(origin).as_millis())
-            .unwrap_or(u64::MAX)
+        u64::try_from(
+            SystemClock
+                .now()
+                .saturating_duration_since(origin)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
     };
     let committed = Arc::new(AtomicU64::new(0));
     let last_commit = Arc::new(AtomicU64::new(since_origin()));

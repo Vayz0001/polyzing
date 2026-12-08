@@ -49,9 +49,7 @@ use polyzing_store::auth::AuditActor;
 use polyzing_store::batch::{Batch, BatchCommitter as _, BatchItem, BatchLane};
 use polyzing_store::events::{EventOrigin, NewEvent};
 use polyzing_store::outbox::NewDelivery;
-use polyzing_store::rules::{
-    AllowedMentions, DestinationStore as _, NewDestination, SealedConfig,
-};
+use polyzing_store::rules::{AllowedMentions, DestinationStore as _, NewDestination, SealedConfig};
 use polyzing_store::seen::{SeenChange, SeenFactWrite, SeenFacts as _, SeenState};
 use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
@@ -71,8 +69,7 @@ const WINDOW: usize = 50;
 /// The budget (A §19): a 256-item commit, with its two read queries, under 10 ms at p99.
 const BUDGET_P99: Duration = Duration::from_millis(10);
 /// A token id of the recorded catalogue's shape: 77 decimal digits.
-const TOKEN: &str =
-    "71321045679252212594626385532706912750332728571942532289631379312455583992563";
+const TOKEN: &str = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
 
 /// Sent now, with a push notification.
 const PUSH: RouteDecision = RouteDecision {
@@ -402,13 +399,7 @@ fn report(name: &str, measured: &Measured) {
     );
     let lines: Vec<_> = windows
         .iter()
-        .map(|window| {
-            format!(
-                "{} ms/{}",
-                window.slowest.as_millis(),
-                window.backlog
-            )
-        })
+        .map(|window| format!("{} ms/{}", window.slowest.as_millis(), window.backlog))
         .collect();
     println!(
         "commit_engine {name}: per {WINDOW} batches, slowest batch ms / rows not yet sent: {}",
@@ -424,6 +415,9 @@ async fn a_256_input_batch_commit_with_the_delivery_actors_running() {
         report(&format!("{} alone", mix.name), &alone);
         let busy = measure(mix, true).await;
         report(&format!("{} with actors", mix.name), &busy);
-        assert!(busy.sent > 0, "no delivery was sent while the batches committed");
+        assert!(
+            busy.sent > 0,
+            "no delivery was sent while the batches committed"
+        );
     }
 }

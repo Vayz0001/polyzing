@@ -303,7 +303,10 @@ async fn commit_to_send_start_for_discord_and_webhooks() {
     report("discord", &mut chat_lower, &mut chat_upper, DISCORD_P95);
     report("webhook", &mut hook_lower, &mut hook_upper, WEBHOOK_P95);
     println!("commit_to_send: {retried} rows sent more than once");
-    assert_eq!(retried, 0, "a retry would add a request to an event's window");
+    assert_eq!(
+        retried, 0,
+        "a retry would add a request to an event's window"
+    );
     assert!(
         hook_per_event.iter().all(|count| *count == 1),
         "webhook requests per event: {hook_per_event:?}"

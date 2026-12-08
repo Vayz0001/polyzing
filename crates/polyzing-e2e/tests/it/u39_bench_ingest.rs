@@ -28,10 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures_util::{StreamExt as _, stream};
 use polyzing_app::config::limits::{API_BURST, API_RATE};
 use polyzing_core::clock::{Clock, SystemClock};
 use polyzing_core::seams::IngestBatch;
-use futures_util::{StreamExt as _, stream};
 use polyzing_e2e::app::{Auth, Client, Reply};
 use polyzing_e2e::scenario::{deliveries, ingest, payment, transitions};
 use serde_json::{Value, json};
@@ -91,12 +91,7 @@ fn created_in(reply: &Reply) -> usize {
 
 /// Posts every body `bodies` yields from `clients` concurrent clients, and counts the answers
 /// by status and the events created.
-async fn post_all(
-    client: &Client,
-    key: &str,
-    bodies: Arc<Vec<Value>>,
-    clients: usize,
-) -> Answers {
+async fn post_all(client: &Client, key: &str, bodies: Arc<Vec<Value>>, clients: usize) -> Answers {
     let next = Arc::new(AtomicUsize::new(0));
     let workers: Vec<_> = (0..clients)
         .map(|_| {

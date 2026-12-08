@@ -456,7 +456,10 @@ async fn log_arrival_to_commit_of_an_s1_trade_alert() {
             |(low, high)| format!("[{}, {}]", low.as_millis(), high.as_millis()),
         )
     };
-    let warmup: Vec<_> = sent[..WARMUP].iter().map(|sent| ms(bracket(sent))).collect();
+    let warmup: Vec<_> = sent[..WARMUP]
+        .iter()
+        .map(|sent| ms(bracket(sent)))
+        .collect();
     let brackets: Vec<_> = measured.iter().filter_map(bracket).collect();
     println!(
         "block_to_commit: warm-up trades, ms from the log sent to [transition time, first seen by a poll]: {}",
@@ -472,7 +475,13 @@ async fn log_arrival_to_commit_of_an_s1_trade_alert() {
     );
     let mut lower: Vec<_> = brackets.iter().map(|(low, _)| *low).collect();
     let mut upper: Vec<_> = brackets.iter().map(|(_, high)| *high).collect();
-    report("lower end, log sent to transition time (before COMMIT)", &mut lower);
-    report("upper end, log sent to the alert first seen (after COMMIT)", &mut upper);
+    report(
+        "lower end, log sent to transition time (before COMMIT)",
+        &mut lower,
+    );
+    report(
+        "upper end, log sent to the alert first seen (after COMMIT)",
+        &mut upper,
+    );
     app.stop().await.unwrap().unwrap();
 }
