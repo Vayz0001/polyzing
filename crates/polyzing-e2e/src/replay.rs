@@ -39,13 +39,14 @@
 //!   the client's sends are counted by provider, so a call still on its way counts too; a frozen
 //!   provider holds every answer, and a call the client gives up on fails the replay unless a
 //!   freeze held it. A frame taken is not yet applied, an answer got not yet used and a timer that
-//!   fired not yet handled, and the app acknowledges none of them yet: every settle therefore also
-//!   waits in one place (`Replay::acknowledged`), where that acknowledgement plugs in once the
-//!   requested seam lands, and ends only when all of the above holds after it. Until the seam
-//!   lands it is a heuristic: unless nothing reached the app and no timer fired since it last
-//!   held, or only CLOB frames did and the clock's next move wakes no sleep (the app's clock
-//!   follows every pending sleep's deadline to count the timers a move fires and see the next),
-//!   the clock's sleepers stop changing. A recorded notification whose subscription the app has
+//!   fired not yet handled, and the app acknowledges none of them: every settle therefore also
+//!   waits in one place (`Replay::acknowledged`), and ends only when all of the above holds
+//!   after it. Unless nothing reached the app and no timer fired since it last held, or only CLOB
+//!   frames did and the clock's next move wakes no sleep (the app's clock follows every pending
+//!   sleep's deadline to count the timers a move fires and see the next), it waits until every
+//!   sleep a move made due was taken by its task and no task of the runtime runs or waits to run
+//!   but the replay's own (`quiesce`), so that a task the move woke reads the clock before it
+//!   moves again, however long a loaded machine keeps it from running. A recorded notification whose subscription the app has
 //!   not made yet (no live subscription takes all its recorded subscription brought) is held,
 //!   and every notification after it with it, so none overtakes another. While one is held the
 //!   clock moves only toward the next RPC answer due, since the app may subscribe only once one
@@ -102,6 +103,7 @@ use polyzing_testkit::fake_rpc::{FakeRpc, RpcReply};
 use polyzing_testkit::fake_webhook::{FakeWebhook, Received as Hooked};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Map, Value, json};
+use tokio::runtime::{RuntimeFlavor, RuntimeMetrics};
 
 use crate::app::{Client, HarnessError, InProcess, Method, Session};
 use crate::quiet::expect;
@@ -132,16 +134,12 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// The most the clock moves in one step (the recording format's replay rule).
 const STEP: Duration = Duration::from_secs(1);
 
-/// How long, in real time, the clock's sleepers must stay unchanged for the app to count as
-/// settled, sampled this often.
+/// How often, in real time, a wait for the app looks again.
 const SETTLE_SAMPLE: Duration = Duration::from_millis(2);
 
-/// Samples in a row without a change that count as settled.
-const SETTLE_SAMPLES: u32 = 3;
-
-/// The longest a settle waits for the sleepers to stop changing, in real time: a task that keeps
-/// re-arming a timer never stops changing them.
-const SETTLE_LIMIT: Duration = Duration::from_millis(250);
+/// The longest a settle waits, in real time, for the app's tasks to be back at a wait
+/// ([`quiesce`]): one that never is holds a replay up no longer.
+const SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
 /// How far, in virtual time, the clock may move toward the RPC answers due while a recorded
 /// notification is held for want of the app's subscription: in the recording the answer the app
@@ -1072,8 +1070,10 @@ impl RpcAnswers {
     }
 }
 
-/// The recorded answer to `method` with `params` nearest `at`, and when it arrived: from the
-/// provider's own answers `own` if it has any, else from the other providers' `others`.
+/// The recorded answer to `method` with `params` nearest `at`, and when it arrived: the
+/// provider's own (`own`), unless the other providers' (`others`) have one nearer by more than
+/// [`MAX_LATENCY`]. A moving tag such as `latest` the recording asked one provider for only
+/// once, at the start, is answered as the chain stood at `at`, not then.
 fn recorded_answer<'a>(
     own: &'a BTreeMap<String, RecordedCalls>,
     others: &'a BTreeMap<String, RecordedCalls>,
@@ -1081,10 +1081,23 @@ fn recorded_answer<'a>(
     params: &Value,
     at: u64,
 ) -> Option<(u64, &'a RpcReply)> {
-    [own, others]
-        .into_iter()
-        .find_map(|calls| calls.get(method)?.iter().find(|(asked, _)| asked == params))
-        .and_then(|(_, answers)| answer_at(answers, at))
+    let nearest = |calls: &'a BTreeMap<String, RecordedCalls>| {
+        calls
+            .get(method)?
+            .iter()
+            .find(|(asked, _)| asked == params)
+            .and_then(|(_, answers)| answer_at(answers, at))
+    };
+    let away = |(t, _): &(u64, &RpcReply)| u128::from(t.abs_diff(at));
+    match (nearest(own), nearest(others)) {
+        (Some(own), Some(other))
+            if away(&other).saturating_add(MAX_LATENCY.as_millis()) < away(&own) =>
+        {
+            Some(other)
+        }
+        (Some(own), _) => Some(own),
+        (None, other) => other,
+    }
 }
 
 fn not_recorded() -> RpcReply {
@@ -2226,11 +2239,10 @@ impl Replay {
     }
 
     /// Waits until the app has applied the frames it took, used the answers it got and handled
-    /// the timers that fired; every settle goes through here. The app's acknowledgement plugs in
-    /// here (the seam amendment U38 requested); until it lands, a heuristic: unless nothing
-    /// reached the app and no timer fired since it last held ([`Replay::activity`]), or only CLOB
-    /// frames did and the clock's next move wakes no sleep, the clock's sleepers stop changing for [`SETTLE_SAMPLES`] samples in a row, [`SETTLE_LIMIT`] at most,
-    /// as every task that was busy is back at a wait.
+    /// the timers that fired; every settle goes through here. Unless nothing reached the app and
+    /// no timer fired since it last held ([`Replay::activity`]), or only CLOB frames did and the
+    /// clock's next move wakes no sleep, it waits until every task that was busy is back at a wait
+    /// ([`quiesce`]).
     async fn acknowledged(&self) {
         let seen = self.activity();
         let books = self.tap.clob_frames.load(Ordering::Acquire);
@@ -2476,21 +2488,56 @@ impl Replay {
     }
 }
 
-/// Waits until every task the app had busy is back at a wait: the clock's sleepers stop changing
-/// for [`SETTLE_SAMPLES`] samples in a row, [`SETTLE_LIMIT`] at most.
+/// Waits, [`SETTLE_LIMIT`] at most, until every task the app had busy is back at a wait: every
+/// sleep the clock made due has been taken by its task, and no task of the runtime runs or waits
+/// to run but the caller ([`idle_workers`]), alike in two looks a yield apart, so the caller's
+/// own worker ran what it had queued in between. A task kept busy, as on a loaded machine, keeps
+/// its worker unparked for as long as it takes. Threads outside the runtime, such as the store's
+/// writer, are not seen: a task waiting on one is at a wait.
 async fn quiesce(watched: &Watched) {
+    let metrics = tokio::runtime::Handle::current().metrics();
     let limit = SystemClock.now().saturating_add(SETTLE_LIMIT);
-    let mut sleepers = watched.manual.pending_sleepers();
-    let mut still = 0;
-    while still < SETTLE_SAMPLES && SystemClock.now() < limit {
-        SystemClock.sleep(SETTLE_SAMPLE).await;
-        let now = watched.manual.pending_sleepers();
-        if now == sleepers {
-            still += 1;
-        } else {
-            (sleepers, still) = (now, 0);
+    let mut last = None;
+    let mut looks: u32 = 0;
+    loop {
+        tokio::task::yield_now().await;
+        let look = (!watched.wakes_by(watched.now()))
+            .then(|| idle_workers(&metrics))
+            .flatten();
+        if look.is_some() && look == last {
+            return;
+        }
+        last = look;
+        if SystemClock.now() >= limit {
+            return;
+        }
+        looks = looks.wrapping_add(1);
+        if looks.is_multiple_of(64) {
+            // A pause for the busy tasks; the caller's worker may park meanwhile, so the looks
+            // start again.
+            SystemClock.sleep(SETTLE_SAMPLE).await;
+            last = None;
         }
     }
+}
+
+/// Each worker's park and unpark count, when no task of the runtime runs or waits to run but the
+/// caller: the global queue empty and every worker parked but the caller's own, if it runs on
+/// one (as a spawned task, or on a current-thread runtime) rather than in `block_on`. A worker
+/// parks only once its own queue is empty; the caller's own queue is not visible, which a yield
+/// before the look takes care of.
+fn idle_workers(metrics: &RuntimeMetrics) -> Option<Vec<u64>> {
+    if metrics.global_queue_depth() > 0 {
+        return None;
+    }
+    let counts: Vec<u64> = (0..metrics.num_workers())
+        .map(|worker| metrics.worker_park_unpark_count(worker))
+        .collect();
+    let own = tokio::task::try_id().is_some()
+        || tokio::runtime::Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread;
+    // An odd count is a parked worker.
+    let running = counts.iter().filter(|count| *count % 2 == 0).count();
+    (running <= usize::from(own)).then_some(counts)
 }
 
 /// While a recorded notification has been held since `since`, the RPC answer the clock may move
@@ -3035,6 +3082,67 @@ mod tests {
         assert_eq!(held_answer(at(900), at(0), None), None);
         // At the limit, nothing more is due within it.
         assert_eq!(held_answer(at(limit), at(0), Some(at(limit + 1))), None);
+    }
+
+    #[test]
+    fn a_moving_tag_is_answered_from_the_provider_whose_answer_is_nearest_in_time() {
+        let head = |n: u64| RpcReply::Result(json!({ "number": format!("0x{n:x}") }));
+        let params = json!(["latest", false]);
+        let calls = |answers: Vec<(u64, RpcReply)>| {
+            BTreeMap::from([(
+                "eth_getBlockByNumber".to_owned(),
+                vec![(params.clone(), answers)],
+            )])
+        };
+        let pick = |own: &BTreeMap<String, RecordedCalls>,
+                    others: &BTreeMap<String, RecordedCalls>,
+                    at: u64| {
+            recorded_answer(own, others, "eth_getBlockByNumber", &params, at)
+                .map(|(t, reply)| (t, reply.clone()))
+        };
+        // The recording asked this provider for its head once, at the start; another provider
+        // all along. Six minutes in, the head is the other provider's of that moment.
+        let own = calls(vec![(342, head(1))]);
+        let others = calls(vec![(361_268, head(2)), (366_337, head(3))]);
+        assert_eq!(pick(&own, &others, 365_381), Some((366_337, head(3))));
+        // The provider's own answer stays when another's is no nearer by more than a latency.
+        let own = calls(vec![(364_800, head(4))]);
+        let others = calls(vec![(365_400, head(5))]);
+        assert_eq!(pick(&own, &others, 365_381), Some((364_800, head(4))));
+        // With no answer of its own, another provider's; with none at all, none.
+        assert_eq!(pick(&BTreeMap::new(), &others, 1), Some((365_400, head(5))));
+        assert_eq!(pick(&BTreeMap::new(), &BTreeMap::new(), 1), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quiet_wait_ends_only_once_the_task_a_timer_woke_is_done() {
+        let start = UtcMillis::from_millis(1_000_000);
+        let second = Duration::from_secs(1);
+        let watched = Watched::new(ManualClock::new(start));
+        let clock: Arc<dyn Clock> = Arc::new(watched.clone());
+        let seen = Arc::new(Mutex::new(None));
+        let task = tokio::spawn({
+            let clock = Arc::clone(&clock);
+            let seen = Arc::clone(&seen);
+            async move {
+                clock.sleep(second).await;
+                // Busy for longer than a few samples of the sleepers take, as a task on a
+                // loaded machine can be before it reads the clock.
+                let busy_until = SystemClock.now().saturating_add(Duration::from_millis(50));
+                while SystemClock.now() < busy_until {
+                    std::hint::spin_loop();
+                }
+                *lock(&seen) = Some(clock.now());
+            }
+        });
+        while !watched.wakes_by(start.saturating_add(second)) {
+            tokio::task::yield_now().await;
+        }
+        watched.advance(second);
+        quiesce(&watched).await;
+        watched.advance(second);
+        task.await.unwrap();
+        assert_eq!(*lock(&seen), Some(start.saturating_add(second)));
     }
 
     #[test]
