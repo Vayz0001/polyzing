@@ -1,30 +1,45 @@
 //! U39: RSS at 600 book tokens, 10,000 rules and 1,000 wallets. #[ignore] benchmark.
 //!
-//! The app runs in-process through `run_with` on the host clock with the fakes of
-//! `u39_bench_latency`. Through the API it gets 600 `book.price_move` rules, one per token of the
-//! recorded first CLOB frame, which the fake CLOB then sends, so 600 books are built; a wallet list
-//! of 1,000 wallets with one `position.changed` rule on it, so S2 and S3 subscribe them and
-//! seeding starts (at the Data API budget's pace, so not every wallet is seeded when measured); and
-//! 9,399 connector rules: 10,000 rules in all.
+//! The real `polyzing serve` runs as a child process on the host clock, with every Polymarket URL
+//! and the RPC pointed at the fakes of `u39_bench_latency`, which run in this test's process. So
+//! the RSS read is the app's alone: no harness, fake or request history is in it. Through the API
+//! the app gets 600 `book.price_move` rules, one per token of the recorded first CLOB frame, which
+//! the fake CLOB then sends, so 600 books are built; a wallet list of 1,000 wallets with one
+//! `position.changed` rule on it, so S2 and S3 subscribe them and seeding starts (at the Data API
+//! budget's pace, so not every wallet is seeded when measured); and 9,399 connector rules: 10,000
+//! rules in all.
 //!
-//! The process's RSS (`VmRSS` in `/proc/self/status`) is read before the app starts, with only
-//! the test harness and the fakes, once it started empty, once the rules and wallets are made, and
-//! after the books came and the app ran [`SETTLE`] with that load; the difference from the first
-//! is the app's share. `VmHWM` is the peak. The allocator's arenas count too: run once more with
-//! `MALLOC_ARENA_MAX=2` to see how much of the RSS is glibc keeping freed memory. Run with `cargo test --release -p polyzing --test it
+//! Before RSS is read, every book is shown to be live: each token gets a book with its best bid
+//! at 0.60 and then a price change that takes it to 0.50, and each of the 600 rules must fire for
+//! its own token. Then each token gets its recorded book back, stamped now, and the app runs
+//! [`SETTLE`] with that load.
+//!
+//! The child's `VmRSS` (`/proc/<pid>/status`) is read once it started empty, once the rules and
+//! wallets are made, and at the end; `VmHWM` is its peak. The allocator's arenas count too: run
+//! once more with `MALLOC_ARENA_MAX=2`, which the test passes on to the child, to see how much of
+//! the RSS is glibc keeping freed memory. Run with `cargo test --release -p polyzing --test it
 //! u39_bench_memory -- --ignored --nocapture`.
 
 #![cfg(test)]
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use polyzing_core::clock::{Clock, SystemClock};
-use polyzing_e2e::scenario::tiered_rule;
+use polyzing_app::config::core::{BIND, DATA_DIR, LOG};
+use polyzing_app::config::sources::{
+    CLOB_URL, CLOB_WS_URL, DATA_API_URL, GAMMA_URL, RPC_HTTPS, RPC_WSS,
+};
+use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
+use polyzing_e2e::app::{Auth, Client, Method, Session};
+use polyzing_e2e::process::{Binary, Serve};
+use polyzing_e2e::scenario::{tiered_rule, transitions};
 use polyzing_testkit::tempdir::TempDir;
 use serde_json::{Value, json};
 
+use crate::u25a_skeleton::PASSWORD;
 use crate::u39_bench_latency::{Fakes, answer, empty_page, post};
 
 const BOOK_TOKENS: usize = 600;
@@ -38,6 +53,10 @@ const SETTLE: Duration = Duration::from_secs(60);
 const BUDGET_MB: u64 = 300;
 /// The members one list request takes at most (`MAX_LIST_VALUES`).
 const MEMBERS_PER_REQUEST: usize = 500;
+/// The longest the app may take to start, subscribe its tokens or fire every book rule.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// The glibc setting passed on to the child when the test has it.
+const ARENAS: &str = "MALLOC_ARENA_MAX";
 
 const FIRST_FRAME: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -48,11 +67,97 @@ const POSITIONS_PAGE: &[u8] = include_bytes!(concat!(
     "/../polyzing-testkit/fixtures/data_api/v2_positions_open_p1.json"
 ));
 
-/// A field of `/proc/self/status` in kB.
-fn status_kb(field: &str) -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+/// A field of `/proc/<pid>/status` in kB.
+fn status_kb(pid: u32, field: &str) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let line = status.lines().find(|line| line.starts_with(field)).unwrap();
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// The pid of this process's one `polyzing serve` child, from each thread's `children`.
+fn serve_pid() -> u32 {
+    let mut pids = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        // A thread that ended meanwhile has no file left; it had no child of interest.
+        let children =
+            std::fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default();
+        pids.extend(children.split_whitespace().map(|pid| pid.parse::<u32>().unwrap()));
+    }
+    let serving: Vec<u32> = pids
+        .into_iter()
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|line| line.split(|byte| *byte == 0).any(|arg| arg == b"serve"))
+        })
+        .collect();
+    assert_eq!(serving.len(), 1, "polyzing serve children: {serving:?}");
+    serving[0]
+}
+
+/// Starts `polyzing serve` on `dir` with the fakes, sets it up and logs the Owner in.
+async fn serve(fakes: &Fakes, dir: &Path) -> (Serve, Client, Session) {
+    let data_dir = dir.join("data");
+    let mut binary = Binary::new(env!("CARGO_BIN_EXE_polyzing"), dir)
+        .env(DATA_DIR, data_dir.to_str().unwrap())
+        .env(BIND, "127.0.0.1:0")
+        .env(LOG, "info")
+        .env(DATA_API_URL, fakes.data.origin())
+        .env(GAMMA_URL, fakes.gamma.origin())
+        .env(CLOB_URL, fakes.clob.rest_origin())
+        .env(CLOB_WS_URL, fakes.clob.ws_url())
+        .env(RPC_WSS, fakes.rpc.ws_url())
+        .env(RPC_HTTPS, fakes.rpc.http_url());
+    if let Ok(arenas) = std::env::var(ARENAS) {
+        binary = binary.env(ARENAS, arenas);
+    }
+    let mut serve = binary.serve("memory").unwrap();
+    let addr = serve.listening(PATIENCE).await.unwrap();
+    let client = Client::new(addr).unwrap();
+    let token = std::fs::read_to_string(data_dir.join("setup-token")).unwrap();
+    client.setup(token.trim_end(), PASSWORD).await.unwrap();
+    let session = client.login(PASSWORD).await.unwrap();
+    (serve, client, session)
+}
+
+/// `book`'s token opened at `at` with bids at 0.50 and 0.60 and an ask at 0.70, as one
+/// `book` message.
+fn opening_book(book: &Value, at: UtcMillis) -> String {
+    json!({
+        "event_type": "book",
+        "market": book["market"],
+        "asset_id": book["asset_id"],
+        "timestamp": at.as_millis().to_string(),
+        "hash": "0",
+        "bids": [{"price": "0.50", "size": "100"}, {"price": "0.60", "size": "100"}],
+        "asks": [{"price": "0.70", "size": "100"}],
+        "tick_size": "0.01",
+        "last_trade_price": "0.6",
+    })
+    .to_string()
+}
+
+/// The 0.60 bid of [`opening_book`] gone at `at`: the best bid falls to 0.50.
+fn best_bid_gone(book: &Value, at: UtcMillis) -> String {
+    json!({
+        "event_type": "price_change",
+        "market": book["market"],
+        "timestamp": at.as_millis().to_string(),
+        "price_changes": [{
+            "asset_id": book["asset_id"], "price": "0.60", "size": "0", "side": "BUY",
+            "hash": "0", "best_bid": "0.50", "best_ask": "0.70",
+        }],
+    })
+    .to_string()
+}
+
+/// The distinct tokens the alerts so far fired for, read with `reader`.
+async fn fired_tokens(client: &Client, reader: &str) -> BTreeSet<String> {
+    transitions(client, Auth::Key(reader))
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|transition| transition["facts"]["token"].as_str().map(ToOwned::to_owned))
+        .collect()
 }
 
 fn wallet(n: usize) -> String {
@@ -71,17 +176,29 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         answer(200, br#"{"data":[]}"#.to_vec())
     });
     let frame: Vec<Value> = serde_json::from_str(FIRST_FRAME).unwrap();
-    let tokens: Vec<String> = frame
+    let books = &frame[..BOOK_TOKENS];
+    let tokens: Vec<String> = books
         .iter()
-        .take(BOOK_TOKENS)
         .map(|book| book["asset_id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(tokens.len(), BOOK_TOKENS);
-    let before_kb = status_kb("VmRSS:");
+    assert_eq!(
+        tokens.iter().collect::<BTreeSet<_>>().len(),
+        BOOK_TOKENS,
+        "distinct tokens"
+    );
 
     let dir = TempDir::new().unwrap();
-    let (app, client, session) = fakes.start(dir.path()).await;
-    let started_kb = status_kb("VmRSS:");
+    let (mut app, client, session) = serve(&fakes, dir.path()).await;
+    let pid = serve_pid();
+    let started_kb = status_kb(pid, "VmRSS:");
+    let key = post(
+        &client,
+        &session,
+        "/v1/keys",
+        &json!({"scopes": ["alerts:read"]}),
+    )
+    .await;
+    let reader = key["key"].as_str().unwrap().to_owned();
     let begun = SystemClock.now();
 
     let list = post(
@@ -101,9 +218,9 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         let path = format!("/v1/lists/{list}/members");
         let reply = client
             .send(
-                polyzing_e2e::app::Method::POST,
+                Method::POST,
                 &path,
-                polyzing_e2e::app::Auth::Session(&session),
+                Auth::Session(&session),
                 Some(&json!({"members": members})),
             )
             .await
@@ -165,10 +282,10 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         worker.await.unwrap();
     }
     let loaded = SystemClock.now().saturating_duration_since(begun);
-    let rules_kb = status_kb("VmRSS:");
+    let rules_kb = status_kb(pid, "VmRSS:");
 
     // The shards subscribe their tokens; then the recorded first frame builds the books.
-    let deadline = SystemClock.now().saturating_add(Duration::from_secs(120));
+    let deadline = SystemClock.now().saturating_add(PATIENCE);
     loop {
         let subscribed: usize = fakes
             .clob
@@ -188,10 +305,59 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
     let sockets = fakes
         .clob
         .send(|messages| !messages.is_empty(), FIRST_FRAME);
+    // Every book is live once each token's rule fires on a fall its own book shows.
+    SystemClock.sleep(Duration::from_secs(2)).await;
+    let at = SystemClock.now();
+    for book in books {
+        for message in [opening_book(book, at), best_bid_gone(book, at)] {
+            fakes.clob.send(|messages| !messages.is_empty(), &message);
+        }
+    }
+    let deadline = SystemClock.now().saturating_add(PATIENCE);
+    let live = loop {
+        let fired = fired_tokens(&client, &reader).await;
+        let live = tokens.iter().filter(|token| fired.contains(*token)).count();
+        if live == BOOK_TOKENS {
+            break live;
+        }
+        if SystemClock.now() >= deadline {
+            let metrics = client
+                .send(Method::GET, "/metrics", Auth::Anonymous, None)
+                .await
+                .unwrap()
+                .text();
+            let counters: Vec<&str> = metrics
+                .lines()
+                .filter(|line| {
+                    !line.starts_with('#') && (line.contains("clob") || line.contains("edge"))
+                })
+                .collect();
+            let all = transitions(&client, Auth::Key(&reader)).await.unwrap();
+            assert_eq!(
+                live,
+                BOOK_TOKENS,
+                "book rules fired; {} tokens alerted, {} alerts in all, the first {:?}; counters {counters:?}",
+                fired.len(),
+                all.len(),
+                all.first()
+            );
+        }
+        SystemClock.sleep(Duration::from_secs(1)).await;
+    };
+    // The recorded depth back on every book, stamped now so that it is not stale.
+    let at = SystemClock.now();
+    for book in books {
+        let mut restored = book.clone();
+        restored["event_type"] = json!("book");
+        restored["timestamp"] = json!(at.as_millis().to_string());
+        fakes
+            .clob
+            .send(|messages| !messages.is_empty(), &restored.to_string());
+    }
     SystemClock.sleep(SETTLE).await;
 
-    let after_kb = status_kb("VmRSS:");
-    let peak_kb = status_kb("VmHWM:");
+    let after_kb = status_kb(pid, "VmRSS:");
+    let peak_kb = status_kb(pid, "VmHWM:");
     let positions_asked = fakes
         .data
         .requests()
@@ -199,16 +365,16 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         .filter(|request| request.path.starts_with("/v2/positions"))
         .count();
     println!(
-        "rss: {RULES} rules, {BOOK_TOKENS} book tokens on {sockets} sockets, {WALLETS} wallets created in {loaded:?}; /v2/positions asked {positions_asked} times by the time RSS was read"
+        "rss: {RULES} rules, {BOOK_TOKENS} book tokens on {sockets} sockets ({live} books shown live), {WALLETS} wallets created in {loaded:?}; /v2/positions asked {positions_asked} times by the time RSS was read; {ARENAS}={}",
+        std::env::var(ARENAS).unwrap_or_else(|_| "unset".to_owned())
     );
     println!(
-        "rss: process {} MB before the app, {} MB once it started empty, {} MB with the rules and wallets made, {} MB after the books and {SETTLE:?}: the app's share {} MB (budget {BUDGET_MB} MB); peak {} MB",
-        before_kb / 1_024,
+        "rss: the polyzing serve child: {} MB once it started empty, {} MB with the rules and wallets made, {} MB after the books and {SETTLE:?} (budget {BUDGET_MB} MB); peak {} MB",
         started_kb / 1_024,
         rules_kb / 1_024,
         after_kb / 1_024,
-        after_kb.saturating_sub(before_kb) / 1_024,
         peak_kb / 1_024,
     );
-    app.stop().await.unwrap().unwrap();
+    app.terminate().unwrap();
+    assert!(app.exited(PATIENCE).await.unwrap().success());
 }
