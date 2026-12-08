@@ -41,6 +41,9 @@ const CHECK: Duration = Duration::from_secs(2);
 /// How long, in real time, the test waits for what it watches before it fails: the engine's
 /// commits run on real threads, however fast the clock is moved.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// Steps a fill waits to be read before another goes: past S1's silence limit, so a
+/// subscription that lost it is renewed meanwhile.
+const FILL_STEPS: u32 = 8;
 /// The virtual time each shutdown step moves on, and the real time it gives the app to end.
 const STOP_STEP: Duration = Duration::from_millis(100);
 const STOP_TURN: Duration = Duration::from_millis(20);
@@ -308,7 +311,7 @@ async fn ticking<T: Clone + std::fmt::Debug>(
             // A clone, not the watch's read guard, which would block its next publish.
             let seen = watch.borrow_and_update().clone();
             if done(&seen) {
-                return;
+                return seen;
             }
             tick(fakes, chain).await;
             // Real work, as the engine's commit, moves no matter the clock: give it the time.
@@ -316,9 +319,13 @@ async fn ticking<T: Clone + std::fmt::Debug>(
         }
     })
     .await;
-    let seen = watch.borrow().clone();
-    assert!(reached.is_ok() && done(&seen), "never: {what}; {seen:?}");
-    seen
+    // The snapshot that met `done`: a later one may show another producer's work.
+    assert!(
+        reached.is_ok(),
+        "never: {what}; {:?}",
+        watch.borrow().clone()
+    );
+    reached.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -355,27 +362,34 @@ async fn the_running_app_hands_out_live_chain_and_engine_progress() {
     let chain_before = chain.borrow().clone();
     let engine_before = *engine.borrow();
 
-    // A block, its head first, then its S1 fill: the leg goes out as the fill is read. A fill
-    // that reached a subscription S1 was just renewing is lost, so another goes until one is read.
-    let mut read = chain_before.clone();
-    for tx in 0xf100..0xf105 {
-        let next = lock(&fakes.blocks).head + 1;
-        let n = fakes.mine(vec![fill(next, tx)]);
-        assert_eq!(n, next);
-        fakes.announce(n);
-        fakes.rpc.notify(
-            |params| params[0] == "logs" && params[1].to_string().contains(ORDER_FILLED),
-            fill(n, tx),
-        );
-        let watched = chain.clone();
-        read = ticking(&fakes, &mut chain, &watched, "the fill read", |stats| {
-            stats.logs_read > chain_before.logs_read || stats.s1_resubscribes > read.s1_resubscribes
-        })
-        .await;
-        if read.logs_read > chain_before.logs_read {
-            break;
+    // A block, its head first, then its S1 fill: the leg goes out as the fill is read. The fake
+    // lists a subscription before its client knows the id, so a fill can be lost: each waits a
+    // few steps, whose heads let S1's silence watchdog renew a subscription that lost it, and
+    // another goes until one is read.
+    let fill_read = timeout(PATIENCE, async {
+        for tx in 0xf100_u64.. {
+            let next = lock(&fakes.blocks).head + 1;
+            let n = fakes.mine(vec![fill(next, tx)]);
+            assert_eq!(n, next);
+            fakes.announce(n);
+            fakes.rpc.notify(
+                |params| params[0] == "logs" && params[1].to_string().contains(ORDER_FILLED),
+                fill(n, tx),
+            );
+            for _ in 0..FILL_STEPS {
+                if chain.borrow().logs_read > chain_before.logs_read {
+                    return;
+                }
+                step(&fakes, &mut chain).await;
+            }
         }
-    }
+    })
+    .await;
+    assert!(
+        fill_read.is_ok(),
+        "never: the fill read; {:?}",
+        chain.borrow().clone()
+    );
     let watched = chain.clone();
     let read = ticking(
         &fakes,
