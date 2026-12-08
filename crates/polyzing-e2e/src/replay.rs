@@ -783,6 +783,9 @@ struct Shared {
     misses: Mutex<Vec<String>>,
     /// Calls the recording had no answer to, answered from the chain it shows.
     modelled: Mutex<Vec<String>>,
+    /// Reads of a moving tag answered with another provider's recorded answer in place of the
+    /// provider's own ([`Answerer::Swapped`]).
+    swapped: Mutex<Vec<String>>,
     /// Polymarket answers a scenario added, by request key, ahead of the recording's.
     added: Mutex<BTreeMap<String, Reply>>,
     /// The RPC calls the fakes admitted and the app's client has not ended yet.
@@ -925,6 +928,11 @@ impl Shared {
         let at = self.offset();
         lock(&self.modelled).push(format!("{at} ms: {what}"));
     }
+
+    fn swapped(&self, what: String) {
+        let at = self.offset();
+        lock(&self.swapped).push(format!("{at} ms: {what}"));
+    }
 }
 
 /// The recorded answers to one RPC method: each params asked with every answer and its arrival.
@@ -987,8 +995,17 @@ impl RpcAnswers {
     fn reply(&self, method: &str, params: &Value) -> (RpcReply, Option<u64>) {
         let shared = &self.shared;
         let at = shared.offset();
-        let recorded = recorded_answer(&self.calls, &self.others, method, params, at)
-            .map(|(t, reply)| (t, reply.clone()));
+        let recorded = recorded_answer(&self.calls, &self.others, method, params, at).map(
+            |(t, reply, answerer)| {
+                if answerer == Answerer::Swapped {
+                    shared.swapped(format!(
+                        "{} {method} {params}: another provider's answer of {t} ms",
+                        self.label
+                    ));
+                }
+                (t, reply.clone())
+            },
+        );
         let arrived = recorded.as_ref().map(|(t, _)| *t);
         let chain = lock(&shared.chain);
         let label = &self.label;
@@ -1067,17 +1084,50 @@ impl RpcAnswers {
     }
 }
 
-/// The recorded answer to `method` with `params` nearest `at`, and when it arrived: the
-/// provider's own (`own`), unless the other providers' (`others`) have one nearer by more than
-/// [`MAX_LATENCY`]. A moving tag such as `latest` the recording asked one provider for only
-/// once, at the start, is answered as the chain stood at `at`, not then.
+/// Whose recorded answer an RPC call got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answerer {
+    /// The provider's own.
+    Own,
+    /// Another provider's, the provider having none to the call.
+    Other,
+    /// Another provider's in place of the provider's own, nearer in time to a read of a moving
+    /// tag ([`reads_a_moving_tag`]).
+    Swapped,
+}
+
+/// The block tags whose block moves as the chain grows.
+const MOVING_TAGS: [&str; 4] = ["latest", "pending", "safe", "finalized"];
+
+/// Whether `method` with `params` reads the chain at a block that moves as it grows: the head's
+/// number, or a moving tag ([`MOVING_TAGS`]) as a parameter or as a log filter's bound. Its answer
+/// depends on when it is asked, not only on what.
+fn reads_a_moving_tag(method: &str, params: &Value) -> bool {
+    let moving = |value: &Value| value.as_str().is_some_and(|tag| MOVING_TAGS.contains(&tag));
+    method == "eth_blockNumber"
+        || params.as_array().is_some_and(|params| {
+            params.iter().any(|param| {
+                moving(param)
+                    || ["fromBlock", "toBlock"]
+                        .iter()
+                        .any(|bound| param.get(bound).is_some_and(moving))
+            })
+        })
+}
+
+/// The recorded answer to `method` with `params` nearest `at`, when it arrived and whose it
+/// is: the provider's own (`own`), or the other providers' (`others`) when it has none. A read of
+/// a moving tag ([`reads_a_moving_tag`]) such as `latest`, which the recording may have asked
+/// one provider for only once, at the start, takes another provider's answer nearer `at` by more
+/// than [`MAX_LATENCY`] instead, so it is answered as the chain stood at `at`, not then. Any
+/// other call keeps the provider's own answers, errors included.
 fn recorded_answer<'a>(
     own: &'a BTreeMap<String, RecordedCalls>,
     others: &'a BTreeMap<String, RecordedCalls>,
     method: &str,
     params: &Value,
     at: u64,
-) -> Option<(u64, &'a RpcReply)> {
+) -> Option<(u64, &'a RpcReply, Answerer)> {
     let nearest = |calls: &'a BTreeMap<String, RecordedCalls>| {
         calls
             .get(method)?
@@ -1087,13 +1137,15 @@ fn recorded_answer<'a>(
     };
     let away = |(t, _): &(u64, &RpcReply)| u128::from(t.abs_diff(at));
     match (nearest(own), nearest(others)) {
-        (Some(own), Some(other))
-            if away(&other).saturating_add(MAX_LATENCY.as_millis()) < away(&own) =>
+        (Some(own), Some((t, reply)))
+            if reads_a_moving_tag(method, params)
+                && away(&(t, reply)).saturating_add(MAX_LATENCY.as_millis()) < away(&own) =>
         {
-            Some(other)
+            Some((t, reply, Answerer::Swapped))
         }
-        (Some(own), _) => Some(own),
-        (None, other) => other,
+        (Some((t, reply)), _) => Some((t, reply, Answerer::Own)),
+        (None, Some((t, reply))) => Some((t, reply, Answerer::Other)),
+        (None, None) => None,
     }
 }
 
@@ -1524,6 +1576,9 @@ pub struct Outcome {
     pub misses: Vec<String>,
     /// Calls the recording had no answer to, answered from the chain it shows.
     pub modelled: Vec<String>,
+    /// Reads of a moving tag, such as the `latest` block, answered with another provider's
+    /// recorded answer nearer in time in place of the provider's own.
+    pub swapped: Vec<String>,
     /// Recorded frames that reached no socket, such as those of a frozen provider.
     pub unrouted: Vec<String>,
     /// What the fake Discord received.
@@ -1737,6 +1792,7 @@ impl Replay {
             chain: Mutex::new(Chain::of(&recording)),
             misses: Mutex::new(Vec::new()),
             modelled: Mutex::new(Vec::new()),
+            swapped: Mutex::new(Vec::new()),
             added: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(Calls::default()),
         });
@@ -2035,10 +2091,12 @@ impl Replay {
         closed?;
         let misses = lock(&self.shared.misses).clone();
         let modelled = lock(&self.shared.modelled).clone();
+        let swapped = lock(&self.shared.swapped).clone();
         Ok(Outcome {
             alerts,
             misses,
             modelled,
+            swapped,
             unrouted: std::mem::take(&mut self.unrouted),
             discord: self.fakes.discord.received(),
         })
@@ -3155,7 +3213,7 @@ mod tests {
                     others: &BTreeMap<String, RecordedCalls>,
                     at: u64| {
             recorded_answer(own, others, "eth_getBlockByNumber", &params, at)
-                .map(|(t, reply)| (t, reply.clone()))
+                .map(|(t, reply, _)| (t, reply.clone()))
         };
         // The recording asked this provider for its head once, at the start; another provider
         // all along. Six minutes in, the head is the other provider's of that moment.
@@ -3241,6 +3299,84 @@ mod tests {
         task.await.unwrap();
         writer.join().unwrap();
         assert_eq!(*lock(&seen), Some(start.saturating_add(second)));
+    }
+
+    #[test]
+    fn a_fixed_request_keeps_the_providers_own_answer_though_another_is_nearer() {
+        let receipt = json!(["0xabc"]);
+        let calls = |answers: Vec<(u64, RpcReply)>| {
+            BTreeMap::from([(
+                "eth_getTransactionReceipt".to_owned(),
+                vec![(receipt.clone(), answers)],
+            )])
+        };
+        let failed = RpcReply::Error {
+            code: -32_000,
+            message: "header not found".to_owned(),
+        };
+        let found = RpcReply::Result(json!({ "status": "0x1" }));
+        let own = calls(vec![(342, failed.clone())]);
+        let others = calls(vec![(366_337, found)]);
+        let picked = recorded_answer(
+            &own,
+            &others,
+            "eth_getTransactionReceipt",
+            &receipt,
+            365_381,
+        )
+        .map(|(t, reply, answerer)| (t, reply.clone(), answerer));
+        assert_eq!(picked, Some((342, failed, Answerer::Own)));
+        // A read of a moving tag takes the nearer answer, and says so.
+        let latest = json!(["latest", false]);
+        let heads = |answers: Vec<(u64, RpcReply)>| {
+            BTreeMap::from([(
+                "eth_getBlockByNumber".to_owned(),
+                vec![(latest.clone(), answers)],
+            )])
+        };
+        let head = RpcReply::Result(json!({ "number": "0x3" }));
+        let picked = recorded_answer(
+            &heads(vec![(342, RpcReply::Result(json!({ "number": "0x1" })))]),
+            &heads(vec![(366_337, head.clone())]),
+            "eth_getBlockByNumber",
+            &latest,
+            365_381,
+        )
+        .map(|(t, reply, answerer)| (t, reply.clone(), answerer));
+        assert_eq!(picked, Some((366_337, head, Answerer::Swapped)));
+    }
+
+    #[test]
+    fn a_moving_tag_is_a_tag_whose_block_moves_as_the_chain_grows() {
+        assert!(reads_a_moving_tag("eth_blockNumber", &json!([])));
+        assert!(reads_a_moving_tag(
+            "eth_getBlockByNumber",
+            &json!(["finalized", false])
+        ));
+        assert!(reads_a_moving_tag(
+            "eth_call",
+            &json!([{ "to": "0x1" }, "latest"])
+        ));
+        assert!(reads_a_moving_tag(
+            "eth_getLogs",
+            &json!([{ "fromBlock": "0x1", "toBlock": "safe" }])
+        ));
+        assert!(!reads_a_moving_tag(
+            "eth_getBlockByNumber",
+            &json!(["0x5e11fec", false])
+        ));
+        assert!(!reads_a_moving_tag(
+            "eth_getBlockByNumber",
+            &json!(["earliest", false])
+        ));
+        assert!(!reads_a_moving_tag(
+            "eth_getTransactionReceipt",
+            &json!(["0xabc"])
+        ));
+        assert!(!reads_a_moving_tag(
+            "eth_getLogs",
+            &json!([{ "fromBlock": "0x1", "toBlock": "0x2" }])
+        ));
     }
 
     #[test]
