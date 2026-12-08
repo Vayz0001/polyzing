@@ -403,7 +403,10 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         let reached = fakes
             .clob
             .send(|messages| !messages.is_empty(), &restored.to_string());
-        assert_eq!(reached, sockets, "sockets open when the books were restored");
+        assert_eq!(
+            reached, sockets,
+            "sockets open when the books were restored"
+        );
     }
     SystemClock.sleep(SETTLE).await;
 
@@ -427,7 +430,10 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         epoch,
         "a socket subscribed between the live check and the RSS read: its books started over"
     );
-    assert_eq!(restored_first, sockets, "sockets still open after the RSS read");
+    assert_eq!(
+        restored_first, sockets,
+        "sockets still open after the RSS read"
+    );
     let positions_asked = fakes
         .data
         .requests()

@@ -132,7 +132,8 @@ async fn a_1_gb_backup_keeps_the_commit_gap_bounded() {
     let stop = Arc::new(AtomicBool::new(false));
     let writer = store.writer().clone();
     let looping = {
-        let (committed, gaps, stop) = (Arc::clone(&committed), Arc::clone(&gaps), Arc::clone(&stop));
+        let (committed, gaps, stop) =
+            (Arc::clone(&committed), Arc::clone(&gaps), Arc::clone(&stop));
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 fill(&writer, 1, 100).await?;
