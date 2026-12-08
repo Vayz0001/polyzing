@@ -5,9 +5,11 @@
 //! S1 runs and the market is known from the catalogue (no `/v2/tokens` wait). A modelled chain
 //! mines a block every [`BLOCK_TIME`] carrying one S1 taker fill of that market's token, sends its
 //! head, then its log, as a provider's socket does, without waiting for the alert; a poller
-//! records each trade's alert as it appears. The first [`WARMUP`] blocks are left out: until heads
-//! come, the chain feed is stale and the Data API failover carries trades, so the first trades
-//! wait for the chain to recover.
+//! records each trade's alert as it appears. A block's time is in whole seconds, rounded down, and
+//! the engine records but never delivers a fact from before its rule's activation (A §3.3, §6.3),
+//! so the first block is mined at the next whole second after the rule is saved and S1 has
+//! subscribed. Every trade must alert. The first [`WARMUP`] blocks are reported but not timed:
+//! until heads come, the chain feed is stale and the Data API failover runs beside it.
 //!
 //! What is measured is the part of "block time to COMMIT" this process controls, as a bracket per
 //! injected trade, from the moment the fake sends its log: the lower end is the trade's alert's
@@ -52,8 +54,8 @@ use crate::u25a_skeleton::PASSWORD;
 
 /// Blocks timed, after [`WARMUP`].
 const BLOCKS: usize = 40;
-/// Blocks mined first and left out: the chain feed starts stale, with the Data API failover
-/// carrying trades, until heads come again.
+/// Blocks mined first and not timed: the chain feed starts stale, with the Data API failover
+/// running beside it, until heads come.
 const WARMUP: usize = 10;
 /// Polygon's block time.
 const BLOCK_TIME: Duration = Duration::from_secs(2);
@@ -405,6 +407,12 @@ async fn log_arrival_to_commit_of_an_s1_trade_alert() {
         Arc::clone(&sightings),
         Arc::clone(&stop),
     ));
+    // The first block's time, rounded down to its second, must not be before the rule's
+    // activation, or its trade is recorded and never alerted.
+    let next_second = (SystemClock.now().as_millis() / 1_000 + 1) * 1_000;
+    SystemClock
+        .sleep_until(UtcMillis::from_millis(next_second))
+        .await;
     let mut sent = Vec::with_capacity(WARMUP + BLOCKS);
     for step in 0..WARMUP + BLOCKS {
         let begun = SystemClock.now();
@@ -422,19 +430,20 @@ async fn log_arrival_to_commit_of_an_s1_trade_alert() {
     let measured = &sent[WARMUP..];
     let deadline = SystemClock.now().saturating_add(PATIENCE);
     loop {
-        let missing = {
+        let missing: Vec<usize> = {
             let sightings = sightings.lock().unwrap();
-            measured
-                .iter()
-                .filter(|(tx, _)| !sightings.contains_key(tx))
-                .count()
+            sent.iter()
+                .enumerate()
+                .filter(|(_, (tx, _))| !sightings.contains_key(tx))
+                .map(|(step, _)| step)
+                .collect()
         };
-        if missing == 0 {
+        if missing.is_empty() {
             break;
         }
         assert!(
             SystemClock.now() < deadline,
-            "{missing} of {BLOCKS} trades never alerted"
+            "trades of these blocks never alerted, counted from 0 with {WARMUP} warm-up blocks: {missing:?}"
         );
         SystemClock.sleep(POLL).await;
     }

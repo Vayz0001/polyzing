@@ -16,7 +16,8 @@
 //! its tokens' books over, empty until the fake sends them again, which this test never does. So
 //! the sockets that subscribed are read from the fake right before the live check and again right
 //! after the RSS read, and must be the same, each still open: the books shown live are the ones
-//! held when RSS is read. `/readyz` is read beside the RSS read too, for the record.
+//! held when RSS is read. The health page's `clob_books` row is read right before and right
+//! after the RSS read too, for the record.
 //!
 //! The child's `VmRSS` (`/proc/<pid>/status`) is read once it started empty, once the rules and
 //! wallets are made, and at the end; `VmHWM` is its peak. The allocator's arenas count too: run
@@ -169,13 +170,33 @@ fn subscribed_sockets(fakes: &Fakes) -> BTreeSet<usize> {
         .collect()
 }
 
-/// `/readyz`'s status and body.
-async fn readiness(client: &Client) -> String {
+/// The `clob_books` row of the health page as text: its state, since when, lag and details.
+async fn books_health(client: &Client, session: &Session) -> String {
     let reply = client
-        .send(Method::GET, "/readyz", Auth::Anonymous, None)
+        .send(Method::GET, "/health", Auth::Session(session), None)
         .await
         .unwrap();
-    format!("{} {}", reply.status, reply.text().trim_end())
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let page = reply.text();
+    let row = page
+        .split("<code>clob_books</code>")
+        .nth(1)
+        .and_then(|rest| rest.split("</tr>").next())
+        .unwrap_or("no clob_books row");
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in row.chars() {
+        match c {
+            '<' => {
+                in_tag = true;
+                text.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The distinct tokens the alerts so far fired for, read with `reader`.
@@ -386,10 +407,10 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
     }
     SystemClock.sleep(SETTLE).await;
 
-    let ready_before = readiness(&client).await;
+    let health_before = books_health(&client, &session).await;
     let after_kb = status_kb(pid, "VmRSS:");
     let peak_kb = status_kb(pid, "VmHWM:");
-    let ready_after = readiness(&client).await;
+    let health_after = books_health(&client, &session).await;
     // No socket came or went from the live check to the RSS read, so every book shown live was
     // still held, with its recorded depth, when RSS was read. A frame that only restores the
     // first book again counts the sockets still open.
@@ -414,7 +435,7 @@ async fn rss_at_600_book_tokens_10k_rules_and_1000_wallets() {
         .filter(|request| request.path.starts_with("/v2/positions"))
         .count();
     println!(
-        "rss: the same {} sockets from the live check to after the RSS read; /readyz before it: {ready_before}; after it: {ready_after}",
+        "rss: the same {} sockets from the live check to after the RSS read; the health page's clob_books row before it: {health_before}; after it: {health_after}",
         epoch.len()
     );
     println!(

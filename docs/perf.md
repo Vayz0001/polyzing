@@ -64,13 +64,13 @@ Everything runs against loopback fakes. No benchmark touches a live network.
 | Bursts of 2,000 | 2,000 posts at once: all 2,000 created, answered in 1.92 s. In a run at load 7-8, 1,326 were created and 674 answered 503 with `Retry-After` | PASS, noisy (see note 2) | 1.67 / 9.42 (7.36 / 8.46 for the 503 run) | `u39_bench_ingest` |
 | Book frames 3,000/s on under 1 core | Component-cost estimate, not a measured shard: parsing a recorded frame takes 14.5 µs (69,050 frames/s) and applying a price change 302 ns (3.31 M/s), so about 68,000 frames/s on one core | PASS as an estimate | 7.54 / 7.36 (parse, noisy); 2.28 / 2.28 (apply, noisy) | `u39_bench_book`, `u39_bench_sources::clob_frames_parsed_per_second_on_one_core` |
 | 256-item commit p99 under 10 ms (`synchronous=FULL`, the two queries of 6.7, deliveries running) | One engine batch of 256 trade legs with the production delivery actors running. Market flow (8 legs fire): **p99 30 ms** (alone 13 ms). Half the legs fire (128 alerts, 256 rows): **p99 634 ms** (alone 107 ms). The two queries: p99 2-6 ms. Details below | **MISS** (see note 3) | 1.30 / 2.39, noisy | `polyzing-delivery` `u39_bench_commit_actors` |
-| Block time to COMMIT p50 1.2 s, p95 2.0 s | In-process part only, per trade from the log sent: COMMIT lies between the transition time (p50 1, p95 2, max 4 ms) and the first poll that saw the alert (p50 20, p95 30, max 35 ms). The network part is not measured | In-process part well inside the budget; no end-to-end number (see note 4) | 4.93 / 7.22, noisy | `u39_bench_latency` |
-| COMMIT to send start: Discord p95 250 ms | Upper bound (post sent to request received) p50 25, **p95 34**, p99 759 ms; lower bound on COMMIT to arrival (201 to request received) p50 18, p95 25 ms. 200 requests | PASS on the upper bound, noisy (see note 5) | 2.39 / 1.67 | `u39_bench_delivery` |
-| COMMIT to send start: webhook p95 300 ms | Upper bound p50 24, **p95 34**, p99 887 ms; lower bound p50 17, p95 25 ms. 50 requests | PASS on the upper bound, noisy | 2.39 / 1.67 | `u39_bench_delivery` |
-| 300 MB RSS at 600 book tokens, 10k rules, 1,000 wallets | The `polyzing serve` child alone, 600 books shown live: **629 MB** with glibc's default arenas; **132 MB** with `MALLOC_ARENA_MAX=2`. Started empty: 41-42 MB | **MISS** with the default allocator (see note 6) | 7.22 / 2.48 (default); 2.48 / 1.57 (arenas 2), noisy | `u39_bench_memory` |
+| Block time to COMMIT p50 1.2 s, p95 2.0 s | In-process part only, per trade from the log sent: COMMIT lies between the transition time (p50 1, p95 3, max 4 ms) and the first poll that saw the alert (p50 19, p95 32, max 681 ms). 40 trades timed; all 50 alerted, warm-up included. The network part is not measured | In-process part well inside the budget; no end-to-end number (see note 4) | 13.29 / 4.20, noisy | `u39_bench_latency` |
+| COMMIT to send start: Discord p95 250 ms | Upper bound on COMMIT to send start (post sent to request seen) p50 25, **p95 34**, p99 759 ms. The 201 to request seen, a lower bound on COMMIT to the test seeing the request only: p50 18, p95 25 ms. 200 requests | PASS on the upper bound, noisy (see note 5) | 2.39 / 1.67 | `u39_bench_delivery` |
+| COMMIT to send start: webhook p95 300 ms | Upper bound p50 24, **p95 34**, p99 887 ms; 201 to request seen p50 17, p95 25 ms. 50 requests | PASS on the upper bound, noisy | 2.39 / 1.67 | `u39_bench_delivery` |
+| 300 MB RSS at 600 book tokens, 10k rules, 1,000 wallets | The `polyzing serve` child alone, 600 books shown live and still held at the read: **629-804 MB** with glibc's default arenas (629, 804, 630 MB in three runs); **132-135 MB** with `MALLOC_ARENA_MAX=2` (two runs). Started empty: 41-42 MB | **MISS** with the default allocator (see note 6) | default: 7.22 / 2.48, 7.12 / 11.59, 17.06 / 14.60; arenas 2: 2.48 / 1.57, 11.59 / 16.45; noisy | `u39_bench_memory` |
 | DB growth under 50 MB/day at 10k alerts/day | 30 MB per 10,000 alerts: 68.4 MB after 22,001 alerts and 44,000 delivery rows, counted through the API, measured after a checkpoint. Retention is not counted | PASS, noisy | 1.67 / 9.42 | `u39_bench_ingest` |
 | About 1 GB/day RPC with S1 on | Modelled JSON traffic, not wire bytes: 2,195 MB/day = live logs 1,144 + logs fetched again by sweeps and backfills 929 + heads 69 + other calls 51 | **MISS** (see note 7) | 7.54 / 7.36, noisy | `u39_bench_sources::rpc_volume_with_s1_on` |
-| 1 GB backup with a bounded commit gap (U06b at full size) | 1.107 GB copied with `VACUUM INTO` in 7.5 s; 678 writer commits meanwhile; longest time without a commit 326 ms, the end of the backup included (bound 2 s); `integrity_check` ok | PASS (the 2 s bound is U39's own), noisy | 9.39 / 7.54 | `u39_bench_backup` |
+| 1 GB backup with a bounded commit gap (U06b at full size) | 1.107 GB copied with `VACUUM INTO` in 6.5 s; 717 writer commits meanwhile; longest time without a commit 482 ms, the end of the backup included (bound 2 s); `integrity_check` ok. A 20 s and a 3 s stall of the commit loop both fail it | PASS (the 2 s bound is U39's own), noisy | 7.94 / 7.57 | `u39_bench_backup` |
 
 Not a budget, but measured alongside: 10,000 rules (1,000 wallet trade rules, 8,600 market rules
 with a notional `where`, 400 connector rules) build their index in 5 ms, and candidates plus
@@ -91,8 +91,9 @@ back, 400 timed after 20 warm-up. Load 1.30 / 2.39 on disk; 8.13 / 12.45 on tmpf
 | Market flow, 8 of 256 fire | 10 / 13 ms | 20 / 28 / 30 / 32 ms | 12 ms | 24 ms | 814 | 6,400 / 799 |
 | Half fire, 128 of 256 | 63 / 107 ms | 252 / 578 / 634 / 641 ms | 74 ms | 2.33 s | 802 | 102,400 / 748 |
 
-The writer jobs per COMMIT were at least 2.36-2.45 (a batch, plus `mark_sent` and the outcome per
-sent row; claims are not counted). The slowest batch per 50 grew with the backlog of rows not yet
+The writer jobs per COMMIT were about 2.36-2.45, an estimate: the batches plus twice the rows
+sent, taking each sent row as one `mark_sent` and one outcome job, which the bench does not
+count one by one; claims are left out. The slowest batch per 50 grew with the backlog of rows not yet
 sent, in the half-fire run from 99 ms at 17,776 rows to 641 ms at 106,727 rows, and in the market
 flow run from 18 ms at 970 rows to 32 ms at 5,879 rows.
 
@@ -129,23 +130,33 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
    percentile of the sum. Each bracket is matched to its trade by the `tx` in the alert's facts.
-   The first 10 blocks are left out: the feed starts stale, with the Data API failover carrying
-   trades, until heads come. In each of three runs the very first trade, sent while the feed was
-   stale, never alerted, not even by the end of the run, 50 blocks later. This was not investigated: it may be
-   the fake chain's answers or a real gap (see the HANDOFF). S1 legs never wait for a block close;
+   The first 10 blocks are reported but not timed: the feed starts stale, with the Data API
+   failover beside it, until heads come. Every trade must alert, warm-up included. In fix round 1
+   the very first trade never alerted. U39F found the cause in the bench: the fake chain stamps a
+   block with its time rounded down to whole seconds, and the first block was mined about 20 ms
+   after the rule was saved, so its block time came before the rule's activation, and the engine
+   records but never delivers such a fact (A §3.3, §6.3). The bench now mines the first block at
+   the next whole second after the rule is saved and S1 has subscribed. S1 legs never wait for a block close;
    a followed wallet's S2/S3 group closes on the next head, which adds one block time by design
    and is not measured.
 5. **COMMIT to send start.** The fakes record no arrival times, so the test stamps each arrival
    as it waits for the fake's request count. The ingest post is sent before COMMIT and its 201
-   comes after it, and a request arrives after its send started, so "post sent to request
-   received" bounds COMMIT to send start from above. Its p99 (759-887 ms) comes from a few slow
+   comes after it, and the test sees a request after its send started, so "post sent to request
+   seen" bounds COMMIT to send start from above. "201 to request seen" bounds only COMMIT to the
+   test seeing the request from below; the test sees a request some time after the fake got it,
+   so it is no bound on COMMIT to send start or to receipt. Its p99 (759-887 ms) comes from a few slow
    events; the upper bound includes the wait for the alert's own COMMIT, so it can overstate. In a run at load
    6 the upper bound's p95 was 522 ms for both kinds, over the Discord budget; in runs at load
    2-8 it was 34-54 ms. A quiet pass should confirm it.
 6. **RSS.** The app runs as a child process, so the RSS is its own: the fakes, the harness and
    their request histories are in the test's process. Before RSS is read, each of the 600 book
    rules must fire for its own token, which shows 600 live books; then each book gets its recorded
-   depth back. Most of the default allocator's 629 MB is freed memory glibc keeps in per-thread
+   depth back. Alerts outlive a reconnect but books do not, since a new socket starts its books
+   over. So the sockets that subscribed are read from the fake right before the live check and
+   right after the RSS read, and must be the same, each still open: the same 2 sockets were there
+   from the live check to after the read in every run, so the books shown live were held when RSS
+   was read. The health page's `clob_books` row read "healthy", unchanged since before the
+   books were sent, right before and right after the read. Most of the default allocator's 629 MB is freed memory glibc keeps in per-thread
    arenas: with `MALLOC_ARENA_MAX=2` the same load takes 132 MB. Making the rules and wallets
    through the API took 265-275 s.
 7. **RPC volume.** The calls are counted on the fakes over 30 blocks of 22 S1 logs (about 11
@@ -153,8 +164,9 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    the JSON sizes of the recorded `eth_getLogs` answer: 1,087 bytes a log in `eth_getLogs`, 1,204
    as a live notification. Framing, TLS and compression are not counted. No recorded `newHeads`
    exists, so a head is assumed to be 1,600 bytes and every other call 2,000 bytes. The live logs
-   alone come to 1,144 MB a day. The sweeps fetched logs for 27 of the 30 blocks again, which adds
-   929 MB.
+   alone come to 1,144 MB a day. The `eth_getLogs` ranges of sweeps and backfills summed to 27
+   block coverages over the 30 blocks; each coverage is priced as a full block of 22 logs,
+   whatever the range returned, which adds 929 MB.
 8. **WAL after a clean stop.** After the ingest benchmark the app stopped and left a WAL of about
    650 MB beside a 68 MB database (the store runs with `wal_autocheckpoint=0`). This is not a
    budget.
@@ -172,7 +184,7 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    claim cost independent of a destination's row count, (d) open a unit to give batches priority
    over delivery jobs, or to batch the actors' writes, since with back-to-back batches the actors
    sent about one row per destination per batch.
-2. **RSS.** The app alone takes 629 MB with glibc's default arenas against 300 MB, and 132 MB
+2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
    (c) raise the budget.
@@ -181,8 +193,9 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    (b) open a unit so sweeps skip blocks whose logs arrived live, which saves about 930 MB,
    (c) record a real `newHeads` notification to replace the head-size assumption.
 4. **Backup commit gap.** The 2 s bound in `u39_bench_backup` is U39's own, since none is
-   written down. Measured gaps were 326-485 ms with the end of the backup counted
-   (424-1,047 ms in earlier runs that did not count it). Confirm the bound or give one.
+   written down. Measured gaps were 326-485 ms with the end of the backup counted (482 ms in
+   the run that reads the last commit and the longest gap under one lock), and 424-1,047 ms in
+   earlier runs that did not count the end. Confirm the bound or give one.
 5. **WAL size after a clean stop.** Should a clean stop run a checkpoint? About 650 MB of WAL was
    left after 22,000 alerts.
 6. **Bursts under load.** At load 7-8 a third of a 2,000 burst was answered 503. Is a burst
