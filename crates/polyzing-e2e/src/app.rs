@@ -15,11 +15,14 @@ use polyzing_app::run::{Deps, RunError, run_with};
 use polyzing_app::start::StartError;
 use polyzing_core::clock::Clock;
 use polyzing_core::seams::{StopTrigger, stop_signal};
+use polyzing_engine::engine::EngineStats;
+use polyzing_sources::chain::pipeline::ChainStats;
 use polyzing_web::openapi;
 pub use polyzing_web::openapi::Operation;
 pub use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, LOCATION, ORIGIN, SET_COOKIE};
 use serde_json::Value;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// Every request's limit.
@@ -60,6 +63,8 @@ pub struct InProcess {
     addr: SocketAddr,
     stop: StopTrigger,
     task: JoinHandle<Result<(), RunError>>,
+    chain_stats: Option<watch::Receiver<ChainStats>>,
+    engine_stats: watch::Receiver<EngineStats>,
 }
 
 impl InProcess {
@@ -78,14 +83,35 @@ impl InProcess {
         let (stop, shutdown) = stop_signal();
         let app = run_with(cfg, Deps { clock, shutdown }).await?;
         let addr = app.local_addr();
+        let chain_stats = app.chain_stats();
+        let engine_stats = app.engine_stats();
         let task = tokio::spawn(app.wait());
-        Ok(Self { addr, stop, task })
+        Ok(Self {
+            addr,
+            stop,
+            task,
+            chain_stats,
+            engine_stats,
+        })
     }
 
     /// The address the web server listens on.
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The chain task's counters (`RunningApp::chain_stats`): `None` when the app runs no
+    /// sources component.
+    #[must_use]
+    pub fn chain_stats(&self) -> Option<watch::Receiver<ChainStats>> {
+        self.chain_stats.clone()
+    }
+
+    /// The engine's progress on the facts lane (`RunningApp::engine_stats`).
+    #[must_use]
+    pub fn engine_stats(&self) -> watch::Receiver<EngineStats> {
+        self.engine_stats.clone()
     }
 
     /// Asks the app to shut down and waits for it.
