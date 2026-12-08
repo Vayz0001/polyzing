@@ -133,18 +133,25 @@ impl FakeClob {
     /// Sends `frame` as a text frame, byte for byte, to every open socket whose messages so far
     /// `matches` accepts, and returns how many got it.
     pub fn send(&self, matches: impl Fn(&[Value]) -> bool, frame: &str) -> usize {
+        self.send_to(matches, frame).len()
+    }
+
+    /// As [`FakeClob::send`], returning the fake's number of every socket that got it, in the
+    /// order sockets connected.
+    pub fn send_to(&self, matches: impl Fn(&[Value]) -> bool, frame: &str) -> Vec<usize> {
         let state = self.shared.lock();
         state
             .sockets
-            .values()
-            .filter(|socket| matches(&socket.messages))
-            .filter(|socket| {
+            .iter()
+            .filter(|(_, socket)| matches(&socket.messages))
+            .filter(|(_, socket)| {
                 socket
                     .outgoing
                     .send(Outgoing::Text(frame.to_owned()))
                     .is_ok()
             })
-            .count()
+            .map(|(number, _)| *number)
+            .collect()
     }
 
     /// Closes every open socket with close `code`, such as 1006 or 1013.

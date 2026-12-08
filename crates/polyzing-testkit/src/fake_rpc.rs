@@ -212,15 +212,15 @@ impl FakeRpc {
         self.notify_to(matches, result).len()
     }
 
-    /// As [`FakeRpc::notify`], returning the id of every subscription that got it; each lives
-    /// on one socket.
-    pub fn notify_to(&self, matches: impl Fn(&Value) -> bool, result: Value) -> Vec<String> {
+    /// As [`FakeRpc::notify`], returning every subscription that got it: the fake's number of
+    /// the socket it lives on (in the order sockets connected), and its id.
+    pub fn notify_to(&self, matches: impl Fn(&Value) -> bool, result: Value) -> Vec<(u64, String)> {
         if !*self.shared.answering.borrow() {
             return Vec::new();
         }
         let state = self.shared.lock();
         let mut sent = Vec::new();
-        for socket in state.sockets.values() {
+        for (number, socket) in &state.sockets {
             for (id, params) in &socket.subscriptions {
                 if !matches(params) {
                     continue;
@@ -231,7 +231,7 @@ impl FakeRpc {
                     "params": { "subscription": id, "result": result },
                 });
                 if socket.outgoing.send(notification.to_string()).is_ok() {
-                    sent.push(id.clone());
+                    sent.push((*number, id.clone()));
                 }
             }
         }
@@ -419,9 +419,9 @@ async fn http_call(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         && due > shared.clock.now()
     {
         shared.clock.sleep_until(due).await;
-        // A freeze that began while the answer waited holds it too.
-        shared.until_answering().await;
     }
+    // A freeze that began while the answer was made or waited holds it too.
+    shared.until_answering().await;
     let answer = match reply {
         RpcReply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         RpcReply::Error { code, message } => error_answer(&id, code, &message),
@@ -571,5 +571,42 @@ mod tests {
         let response = call.await.unwrap();
         assert!(response.contains(r#""result":"0x1""#), "{response}");
         assert!(response.contains(r#""id":7"#), "{response}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_already_due_when_a_freeze_starts_waits_for_the_thaw() {
+        let start = UtcMillis::from_millis(1_700_000_000_000);
+        let manual = ManualClock::new(start);
+        let fake = FakeRpc::spawn(Arc::new(manual.clone())).await.unwrap();
+        // The answer is made while the test freezes the fake, and is due at once.
+        let (entered, on_entry) = std::sync::mpsc::channel();
+        let (go, on_go) = std::sync::mpsc::channel::<()>();
+        let on_go = Mutex::new(on_go);
+        fake.on_other_http_calls(move |_, _, _| {
+            entered.send(()).unwrap();
+            on_go.lock().unwrap().recv().unwrap();
+            (RpcReply::Result(json!("0x2")), Some(start))
+        });
+        let url = fake.http_url();
+        let call = tokio::spawn(async move {
+            post(
+                &url,
+                r#"{"jsonrpc":"2.0","id":8,"method":"eth_blockNumber","params":[]}"#,
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || on_entry.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        fake.freeze();
+        go.send(()).unwrap();
+        SystemClock.sleep(Duration::from_millis(200)).await;
+        assert!(!call.is_finished(), "answered while frozen");
+
+        fake.thaw();
+        let response = call.await.unwrap();
+        assert!(response.contains(r#""result":"0x2""#), "{response}");
+        assert!(response.contains(r#""id":8"#), "{response}");
     }
 }

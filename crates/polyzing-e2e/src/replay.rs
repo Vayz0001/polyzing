@@ -28,11 +28,13 @@
 //!   at a time, and before it moves, and before a chain frame goes out, the replay waits until
 //!   the app's readers received every frame it pushed, the app took every frame received
 //!   ([`polyzing_net::tap::frame_progress`], read after), every Polymarket request ended (by URL)
-//!   and every RPC call reached its fake and got its answer once due. Each copy of a pushed frame
-//!   is followed to its recipient: an RPC notification by its subscription (the fakes number
-//!   theirs apart, and each lives on one socket) and result, a CLOB frame by its text and the
-//!   socket that read it, so a second copy on one socket counts for nothing; a copy no push sent
-//!   there, or a frame a reader drops, fails the replay. An RPC call is followed by provider and
+//!   and every RPC call reached its fake and got its answer once due. Each push records the fake
+//!   sockets it went to, and each copy must arrive on the app socket bound to one of them: a
+//!   notification (keyed by its subscription, which the fakes number apart, and its result) on
+//!   the app socket that read that subscription's subscribe answer, a CLOB frame on the app
+//!   socket its fake socket's first copy reached, each fake socket bound to one app socket and
+//!   the other way round. A copy on any other socket, a second copy on one, a frame a reader
+//!   drops, fails the replay. An RPC call is followed by provider and
 //!   JSON-RPC id from when its fake admits it, ahead of any freeze, until the client ends it, and
 //!   the client's sends are counted by provider, so a call still on its way counts too; a frozen
 //!   provider holds every answer, and a call the client gives up on fails the replay unless a
@@ -52,7 +54,7 @@
 //! The recording tap is process-wide (one installed at a time), so a replay runs alone in its
 //! process: [`isolated`] runs a test again in a child process of its test binary.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1171,63 +1173,125 @@ struct Pushed {
     rpc_sent: Mutex<HashMap<String, u64>>,
 }
 
-/// The frames the replay pushed, by [`frame_key`]: each push's copies, followed to the sockets
-/// they reach.
+/// The frames the replay pushed, by [`frame_key`]: each push's expected recipients, matched to
+/// the app's sockets that read the copies.
+///
+/// A recipient is a fake's socket. The app's sockets are the tap's numbers, so each fake socket
+/// is bound to one app socket and each app socket to one fake socket: an RPC subscription's by
+/// the app socket that read its subscribe answer, a CLOB socket's by the first copy pushed to it.
+/// A copy on any other socket, a second copy on one, or a copy once all were received, fails the
+/// replay.
 #[derive(Debug, Default)]
 struct Frames {
-    pushes: HashMap<String, Vec<Delivery>>,
-    /// Copies no push was waiting for: a second copy of one push on one socket, or more copies
-    /// than a push sent.
+    /// Pushes whose copies are not all received, by key, each with the recipients still waiting.
+    pending: HashMap<String, Vec<Vec<Recipient>>>,
+    /// Keys every push of which was received: a copy of one more is surplus.
+    delivered: HashSet<String>,
+    /// Copies still to arrive, over every push.
+    outstanding: usize,
+    /// The app socket each fake socket is bound to, and the other way round.
+    app_socket: HashMap<Peer, u64>,
+    fake_socket: HashMap<u64, Peer>,
+    /// The app socket that read each subscription id's subscribe answer.
+    subscribed: HashMap<String, u64>,
+    /// Copies on a socket no push was waiting for them on.
     surplus: Vec<String>,
 }
 
-/// One push of a frame: how many of its copies are still to arrive, and the sockets that got one.
-#[derive(Debug, Default)]
-struct Delivery {
-    missing: usize,
-    sockets: BTreeSet<u64>,
+/// A fake's socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Peer {
+    /// The fake CLOB's socket by its number.
+    Clob(usize),
+    /// A fake RPC's socket: the fake's place in the recording's providers, and its number there.
+    Rpc(usize, u64),
+}
+
+/// One expected copy of a push: the fake socket it was sent to, and for a notification the
+/// subscription.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Recipient {
+    peer: Peer,
+    subscription: Option<String>,
 }
 
 impl Frames {
-    /// A push of the frame `key` sent `copies`, each to another socket.
-    fn pushed(&mut self, key: &str, copies: usize) {
-        if copies > 0 {
-            self.pushes
-                .entry(key.to_owned())
-                .or_default()
-                .push(Delivery {
-                    missing: copies,
-                    sockets: BTreeSet::new(),
-                });
+    /// A push of the frame `key` went to `recipients`.
+    fn pushed(&mut self, key: &str, recipients: Vec<Recipient>) {
+        if recipients.is_empty() {
+            return;
         }
+        self.outstanding += recipients.len();
+        self.pending
+            .entry(key.to_owned())
+            .or_default()
+            .push(recipients);
     }
 
-    /// A reader of the client socket `socket` received the frame `key`: a copy of the first
-    /// push still waiting for one on that socket.
+    /// The app socket `socket` read the answer `result` to a socket call: a subscription id,
+    /// when it answers `eth_subscribe`.
+    fn answered(&mut self, result: &str, socket: u64) {
+        self.subscribed.insert(result.to_owned(), socket);
+    }
+
+    /// The app socket `socket` received the frame `key`: a copy for the first push that has a
+    /// recipient waiting on that socket.
     fn received(&mut self, key: &str, socket: u64) {
+        let Self {
+            pending,
+            delivered,
+            outstanding,
+            app_socket,
+            fake_socket,
+            subscribed,
+            surplus,
+        } = self;
         // A frame no push sent is one the fakes sent by themselves: a `PONG`, an RPC answer.
-        let Some(pushes) = self.pushes.get_mut(key) else {
+        let Some(pushes) = pending.get_mut(key) else {
+            if delivered.contains(key) {
+                surplus.push(format!("socket {socket}: {key}"));
+            }
             return;
         };
-        let waiting = pushes
-            .iter_mut()
-            .find(|push| push.missing > 0 && !push.sockets.contains(&socket));
-        match waiting {
-            Some(push) => {
-                push.missing -= 1;
-                push.sockets.insert(socket);
-            }
-            None => self.surplus.push(format!("socket {socket}: {key}")),
+        let takes = |recipient: &Recipient, bound: bool| {
+            let subscribed = recipient
+                .subscription
+                .as_ref()
+                .is_none_or(|id| subscribed.get(id) == Some(&socket));
+            let bound_here = match app_socket.get(&recipient.peer) {
+                Some(app) => *app == socket,
+                None => !bound && !fake_socket.contains_key(&socket),
+            };
+            subscribed && bound_here
+        };
+        let found = [true, false].into_iter().find_map(|bound| {
+            pushes.iter().enumerate().find_map(|(push, recipients)| {
+                recipients
+                    .iter()
+                    .position(|recipient| takes(recipient, bound))
+                    .map(|at| (push, at))
+            })
+        });
+        let Some((push, at)) = found else {
+            surplus.push(format!("socket {socket}: {key}"));
+            return;
+        };
+        let recipient = pushes[push].swap_remove(at);
+        app_socket.insert(recipient.peer, socket);
+        fake_socket.insert(socket, recipient.peer);
+        *outstanding -= 1;
+        if pushes[push].is_empty() {
+            pushes.remove(push);
+        }
+        if pushes.is_empty() {
+            pending.remove(key);
+            delivered.insert(key.to_owned());
         }
     }
 
     /// Pushed copies not received yet.
-    fn unreceived(&self) -> usize {
-        self.pushes
-            .values()
-            .flatten()
-            .map(|push| push.missing)
-            .sum()
+    const fn unreceived(&self) -> usize {
+        self.outstanding
     }
 }
 
@@ -1248,6 +1312,17 @@ fn frame_key(text: &str) -> String {
         return delivery_key(subscription, &notification["params"]["result"]);
     }
     text.to_owned()
+}
+
+/// The result a JSON-RPC answer read on a socket carries, when it is a string: a subscription
+/// id, when it answers `eth_subscribe`.
+fn socket_answer(text: &str) -> Option<String> {
+    if !text.contains("\"jsonrpc\"") || text.contains("\"eth_subscription\"") {
+        return None;
+    }
+    let answer: Value = serde_json::from_str(text).ok()?;
+    answer.get("id")?;
+    answer.get("result")?.as_str().map(str::to_owned)
 }
 
 /// A provider's URL as the replay keys it: without a trailing `/`.
@@ -1324,7 +1399,12 @@ impl Tap for Pushed {
         let TappedPayload::Text(text) = frame.payload else {
             return;
         };
-        lock(&self.frames).received(&frame_key(text), frame.socket);
+        let mut frames = lock(&self.frames);
+        if let Some(result) = socket_answer(text) {
+            frames.answered(&result, frame.socket);
+            return;
+        }
+        frames.received(&frame_key(text), frame.socket);
     }
 
     fn reader_dropped(&self, dropped: u64) {
@@ -1432,17 +1512,22 @@ impl Watched {
         }
     }
 
-    /// Moves the clock on by `by`, counting the pending sleeps it makes due.
+    /// Moves the clock on by `by`, counting the pending sleeps it makes due. The count and the
+    /// move happen under the lock a sleep takes to count itself pending, which it does before
+    /// it waits on the clock, so no sleep the move wakes goes uncounted.
     fn advance(&self, by: Duration) {
+        let pending = lock(&self.sleeps.pending);
         let to = self.manual.now().saturating_add(by);
-        let due = lock(&self.sleeps.pending)
+        let due = pending
             .iter()
             .take_while(|(deadline, _)| *deadline <= to)
             .count();
         self.sleeps
             .fired
             .fetch_add(u64::try_from(due).unwrap_or(u64::MAX), Ordering::AcqRel);
+        // Waking only schedules the sleeps' tasks, so none of them takes the lock here.
         self.manual.advance(by);
+        drop(pending);
     }
 
     /// The sleeps moves of the clock made due so far.
@@ -1471,7 +1556,7 @@ impl Clock for Watched {
     }
 }
 
-/// A sleep on a [`Watched`] clock: pending from its first poll that does not end it.
+/// A sleep on a [`Watched`] clock: pending from its first poll until it ends.
 struct WatchedSleep {
     inner: Sleep,
     key: (UtcMillis, u64),
@@ -1483,17 +1568,15 @@ impl Future for WatchedSleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Counted before it waits on the clock: a move that wakes it counts it.
+        if !self.pending {
+            lock(&self.sleeps.pending).insert(self.key);
+            self.pending = true;
+        }
         let polled = self.inner.as_mut().poll(cx);
-        let pending = polled.is_pending();
-        if pending != self.pending {
-            let mut sleeps = lock(&self.sleeps.pending);
-            if pending {
-                sleeps.insert(self.key);
-            } else {
-                sleeps.remove(&self.key);
-            }
-            drop(sleeps);
-            self.pending = pending;
+        if polled.is_ready() {
+            lock(&self.sleeps.pending).remove(&self.key);
+            self.pending = false;
         }
         polled
     }
@@ -2079,11 +2162,21 @@ impl Replay {
         loop {
             let sent = {
                 let mut frames = lock(&self.tap.frames);
-                let sent = self
+                let sockets = self
                     .fakes
                     .clob
-                    .send(|messages| subscribes(messages, &token), data);
-                frames.pushed(data, sent);
+                    .send_to(|messages| subscribes(messages, &token), data);
+                let sent = sockets.len();
+                frames.pushed(
+                    data,
+                    sockets
+                        .into_iter()
+                        .map(|socket| Recipient {
+                            peer: Peer::Clob(socket),
+                            subscription: None,
+                        })
+                        .collect(),
+                );
                 sent
             };
             if sent > 0 {
@@ -2167,9 +2260,15 @@ impl Replay {
     fn notify_where(&self, matches: impl Fn(&Value) -> bool, result: &Value) -> usize {
         let mut frames = lock(&self.tap.frames);
         let mut sent = 0;
-        for rpc in &self.fakes.rpc {
-            for subscription in rpc.notify_to(&matches, result.clone()) {
-                frames.pushed(&delivery_key(&subscription, result), 1);
+        for (fake, rpc) in self.fakes.rpc.iter().enumerate() {
+            for (socket, subscription) in rpc.notify_to(&matches, result.clone()) {
+                frames.pushed(
+                    &delivery_key(&subscription, result),
+                    vec![Recipient {
+                        peer: Peer::Rpc(fake, socket),
+                        subscription: Some(subscription),
+                    }],
+                );
                 sent += 1;
             }
         }
@@ -2293,10 +2392,12 @@ async fn spawn_fakes(
     let mut rpc = Vec::new();
     for (index, provider) in recording.manifest.providers.iter().enumerate() {
         let fake = FakeRpc::spawn(Arc::clone(clock)).await?;
-        // Subscription ids no other fake gives, so a notification's id names its one socket.
+        // Subscription ids no other fake gives, and no small number another socket answer may
+        // hold, so a notification's id names its one socket and the answer that made it.
         fake.number_subscriptions_after(
             u64::try_from(index)
                 .unwrap_or(u64::MAX)
+                .saturating_add(1)
                 .saturating_mul(1 << 32),
         );
         let answers = RpcAnswers::of(recording, &provider.label, shared);
@@ -2616,10 +2717,24 @@ fn alert_line(rules: &[StoredRule], rows: &[TransitionRow]) -> Option<AlertLine>
 mod tests {
     use super::*;
 
+    fn clob(socket: usize) -> Recipient {
+        Recipient {
+            peer: Peer::Clob(socket),
+            subscription: None,
+        }
+    }
+
+    fn rpc(socket: u64, subscription: &str) -> Recipient {
+        Recipient {
+            peer: Peer::Rpc(0, socket),
+            subscription: Some(subscription.to_owned()),
+        }
+    }
+
     #[test]
     fn two_copies_on_one_socket_are_not_two_sockets_copies() {
         let mut frames = Frames::default();
-        frames.pushed("book", 2);
+        frames.pushed("book", vec![clob(0), clob(1)]);
         frames.received("book", 7);
         frames.received("book", 7);
         assert_eq!(frames.unreceived(), 1);
@@ -2631,15 +2746,62 @@ mod tests {
     #[test]
     fn a_copy_more_than_pushed_is_surplus_and_a_later_push_counts_anew() {
         let mut frames = Frames::default();
-        frames.pushed("0x1 {}", 1);
+        frames.answered("0x1", 3);
+        frames.pushed("0x1 {}", vec![rpc(1, "0x1")]);
         frames.received("0x1 {}", 3);
         assert!(frames.surplus.is_empty());
         frames.received("0x1 {}", 4);
         assert_eq!(frames.surplus, ["socket 4: 0x1 {}"]);
-        frames.pushed("0x1 {}", 1);
+        frames.pushed("0x1 {}", vec![rpc(1, "0x1")]);
         frames.received("0x1 {}", 3);
         assert_eq!(frames.unreceived(), 0);
         assert_eq!(frames.surplus.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_once_every_push_arrived_is_surplus() {
+        let mut frames = Frames::default();
+        frames.pushed("book", vec![clob(0)]);
+        frames.received("book", 7);
+        frames.received("book", 7);
+        assert_eq!(frames.surplus, ["socket 7: book"]);
+    }
+
+    #[test]
+    fn a_book_on_a_socket_it_was_not_pushed_to_fails_though_the_count_matches() {
+        let mut frames = Frames::default();
+        // The fake's sockets 0 and 1 are the app's sockets 10 and 11.
+        frames.pushed("first", vec![clob(0), clob(1)]);
+        frames.received("first", 10);
+        frames.received("first", 11);
+        assert!(frames.surplus.is_empty());
+        // Pushed to both again, read on 10 and on 12: two copies, but one on the wrong socket.
+        frames.pushed("second", vec![clob(0), clob(1)]);
+        frames.received("second", 10);
+        frames.received("second", 12);
+        assert_eq!(frames.surplus, ["socket 12: second"]);
+        assert_eq!(frames.unreceived(), 1);
+    }
+
+    #[test]
+    fn two_subscriptions_notifications_on_one_socket_fail_though_the_count_matches() {
+        let mut frames = Frames::default();
+        frames.answered("0xa", 20);
+        frames.answered("0xb", 21);
+        frames.pushed("0xa {}", vec![rpc(1, "0xa")]);
+        frames.pushed("0xb {}", vec![rpc(2, "0xb")]);
+        frames.received("0xa {}", 20);
+        frames.received("0xb {}", 20);
+        assert_eq!(frames.surplus, ["socket 20: 0xb {}"]);
+        assert_eq!(frames.unreceived(), 1);
+    }
+
+    #[test]
+    fn a_notification_before_its_subscribe_answer_fails() {
+        let mut frames = Frames::default();
+        frames.pushed("0xa {}", vec![rpc(1, "0xa")]);
+        frames.received("0xa {}", 20);
+        assert_eq!(frames.surplus, ["socket 20: 0xa {}"]);
     }
 
     #[test]
@@ -2648,6 +2810,24 @@ mod tests {
         frames.received("PONG", 1);
         assert_eq!(frames.unreceived(), 0);
         assert!(frames.surplus.is_empty());
+    }
+
+    #[test]
+    fn a_subscribe_answer_names_its_subscription_and_a_notification_is_none() {
+        assert_eq!(
+            socket_answer(r#"{"id":3,"jsonrpc":"2.0","result":"0x100000001"}"#).as_deref(),
+            Some("0x100000001")
+        );
+        assert_eq!(
+            socket_answer(r#"{"id":4,"jsonrpc":"2.0","result":true}"#),
+            None
+        );
+        assert_eq!(
+            socket_answer(
+                r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x1","result":"0x2"}}"#
+            ),
+            None
+        );
     }
 
     #[test]
