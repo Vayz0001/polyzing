@@ -1,5 +1,12 @@
-//! U39: commit latency of a 256-item batch under synchronous=FULL with deliveries running.
-//! #[ignore] benchmarks.
+//! U39: a store stress case: commit latency of 256 store items under synchronous=FULL with
+//! stand-in delivery loops running. #[ignore] benchmarks.
+//!
+//! This is not the budget's measurement, which `polyzing-delivery`'s `u39_bench_commit_actors`
+//! takes with 256 engine inputs and the production actors. Here a batch is 256 store items, and
+//! the delivery loops are stand-ins: each claims 32 rows and marks and completes them one by one,
+//! without the actors' due times, in-flight limits or concurrent sends. The with-deliveries tail
+//! depends on how long the run is and how large the backlog of rows grows, since the claim query
+//! costs more as a destination's rows grow; each report has a line per [`WINDOW`] rounds.
 //!
 //! Each round does what the engine does for one batch (A §6.7): the seen-facts lookup and the
 //! alert lookup for the batch's fact keys on the engine's reader, then `commit_batch` of 256
@@ -50,6 +57,8 @@ const ITEMS: usize = 256;
 const ROUNDS: usize = 400;
 /// Batches before timing starts.
 const WARMUP: usize = 20;
+/// Rounds per line of the latency and backlog over time.
+const WINDOW: usize = 50;
 /// Rows an actor claims at once.
 const CLAIM: u32 = 32;
 /// The lease an actor's claim takes.
@@ -227,6 +236,9 @@ struct Measured {
     rounds: Vec<Duration>,
     /// The two queries of each round, sorted.
     queries: Vec<Duration>,
+    /// Per [`WINDOW`] rounds: the slowest round and the rows committed but not yet completed at
+    /// its end.
+    windows: Vec<(Duration, u64)>,
     /// COMMITs on the write connection while the rounds ran.
     commits: u64,
     /// Writer jobs sent meanwhile: one per batch, and the actors'.
@@ -276,6 +288,9 @@ async fn measure(mix: Mix, deliveries: bool) -> Measured {
     let mut rounds = Vec::with_capacity(ROUNDS);
     let mut queries = Vec::with_capacity(ROUNDS);
     let mut started = None;
+    let rows_per_batch = u64::try_from(mix.facts.div_ceil(mix.fire_every) * to.len()).unwrap();
+    let mut windows = Vec::new();
+    let (mut committed, mut slowest) = (0, Duration::ZERO);
     for round in 0..WARMUP + ROUNDS {
         if round == WARMUP {
             started = Some((
@@ -292,9 +307,17 @@ async fn measure(mix: Mix, deliveries: bool) -> Measured {
         assert!(seen.is_empty() && alerts.is_empty());
         let queried = SystemClock.now();
         store.commit_batch(batch).await.unwrap();
+        let took = SystemClock.now().saturating_duration_since(begun);
+        committed += rows_per_batch;
         if round >= WARMUP {
-            rounds.push(SystemClock.now().saturating_duration_since(begun));
+            rounds.push(took);
             queries.push(queried.saturating_duration_since(begun));
+            slowest = slowest.max(took);
+            if (round - WARMUP + 1).is_multiple_of(WINDOW) {
+                let backlog = committed.saturating_sub(sent.load(Ordering::Relaxed));
+                windows.push((slowest, backlog));
+                slowest = Duration::ZERO;
+            }
         }
     }
     let (from, commits_before, jobs_before, sent_before) = started.unwrap();
@@ -312,6 +335,7 @@ async fn measure(mix: Mix, deliveries: bool) -> Measured {
     Measured {
         rounds,
         queries,
+        windows,
         commits,
         jobs,
         sent,
@@ -323,6 +347,7 @@ fn report(name: &str, measured: &Measured) {
     let Measured {
         rounds,
         queries,
+        windows,
         commits,
         jobs,
         sent,
@@ -340,6 +365,14 @@ fn report(name: &str, measured: &Measured) {
     println!(
         "{name}: {commits} COMMITs for {jobs} writer jobs ({:.2} jobs per COMMIT) in {elapsed:?}; {sent} deliveries completed meanwhile",
         *jobs as f64 / (*commits).max(1) as f64,
+    );
+    let lines: Vec<_> = windows
+        .iter()
+        .map(|(slowest, backlog)| format!("{} ms/{backlog}", slowest.as_millis()))
+        .collect();
+    println!(
+        "{name}: per {WINDOW} rounds, slowest round ms / rows not yet completed: {}",
+        lines.join(", ")
     );
 }
 

@@ -7,4 +7,5 @@ mod u00b3_registry;
 mod u15b_actor;
 mod u16_webhook;
 mod u23_digest;
+mod u39_bench_commit_actors;
 mod u49_bodies;
