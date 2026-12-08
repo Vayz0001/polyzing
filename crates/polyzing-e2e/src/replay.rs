@@ -44,12 +44,13 @@
 //!   after it. Unless nothing reached the app and no timer fired since it last held, or only CLOB
 //!   frames did and the clock's next move wakes no sleep (the app's clock follows every pending
 //!   sleep's deadline to count the timers a move fires and see the next), it waits until every
-//!   sleep a move made due was taken by its task and no thread of the process runs or waits to
-//!   run but the replay's own: no task of the runtime, nor a thread outside it such as the
-//!   store's writer (`quiesce`). A task the move woke, and the work it handed on, thus read the
-//!   clock before it moves again, however long a loaded machine keeps them from running. A
-//!   recorded notification whose subscription the app has not made yet (no live subscription takes all its recorded subscription brought) is held,
-//!   and every notification after it with it, so none overtakes another. While one is held the
+//!   sleep a move made due was taken by its task and no task of the runtime runs or waits to run
+//!   but the replay's own, nor, on Linux, any thread of the process outside the runtime, such as
+//!   the store's writer (`quiesce`; elsewhere such threads are not seen). A task the move woke,
+//!   and the work it handed on, thus read the clock before it moves again, however long a loaded
+//!   machine keeps them from running. A recorded notification whose subscription the app has not
+//!   made yet (no live subscription takes all its recorded subscription brought) is held, and
+//!   every notification after it with it, so none overtakes another. While one is held the
 //!   clock moves only toward the next RPC answer due, since the app may subscribe only once one
 //!   arrives (in the recording, its log subscriptions wait for the finalized block's answer, due
 //!   after the first log), so timers due on the way still fire, and only toward one due within
@@ -2550,7 +2551,17 @@ impl Replay {
 /// ([`idle_workers`]), alike in two looks a yield apart, so the caller's own worker ran what it
 /// had queued in between. A task kept busy, as on a loaded machine, keeps its worker unparked for
 /// as long as it takes, and a task waiting on a thread outside the runtime, such as the store's
-/// writer, is busy for as long as that thread is.
+/// writer, is busy for as long as that thread is (on Linux only, see [`busy_threads`]).
+///
+/// A thread asleep in the middle of a job looks at a wait all the same. The one such wait in the
+/// store is the writer's retry while another connection holds the write lock (`SQLITE_BUSY`,
+/// `Db::retrying` in polyzing-store-sqlite's `writer.rs`), and no store exposes when a job is
+/// done. A replay never meets it: while the app runs, its writer is the only connection that
+/// may write. The database is in WAL mode, where readers never block the writer; the read pool
+/// and the replay's chain-cursor reads open it read-only; the maintenance connection only runs
+/// `PASSIVE` checkpoints, which wait on nobody and hold no write lock, and `VACUUM INTO`
+/// backups, a read; the replay saves its rules before the app starts and reads the alerts after
+/// it stopped, each through a store of its own then.
 ///
 /// # Errors
 ///
@@ -2572,8 +2583,14 @@ async fn quiesce(watched: &Watched) -> Result<(), ReplayError> {
         }
         last = look;
         if SystemClock.now() >= deadline {
+            let queued = metrics.global_queue_depth();
+            let counts: Vec<u64> = (0..metrics.num_workers())
+                .map(|worker| metrics.worker_park_unpark_count(worker))
+                .collect();
             return Err(ReplayError::Stuck(format!(
-                "the app to be back at a wait: a sleep due not taken {due}, threads busy {busy:?}"
+                "the app to be back at a wait: a sleep due not taken {due}, threads busy \
+                 {busy:?}, tasks in the global queue {queued}, workers' park and unpark counts \
+                 {counts:?} (odd: parked)"
             )));
         }
         looks = looks.wrapping_add(1);
@@ -2649,7 +2666,7 @@ fn busy(thread: &Path) -> Option<String> {
 }
 
 /// Elsewhere threads outside the runtime are not seen: only the runtime's own tasks are waited
-/// for ([`idle_workers`]).
+/// for ([`idle_workers`]), and a task waiting on such a thread counts as at a wait.
 #[cfg(not(target_os = "linux"))]
 fn busy_threads() -> Vec<String> {
     Vec::new()
@@ -3231,6 +3248,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_quiet_wait_ends_only_once_the_task_a_timer_woke_is_done() {
+        // Alone in a process of its own: no other test's threads to wait for.
+        if !isolated("replay::tests::a_quiet_wait_ends_only_once_the_task_a_timer_woke_is_done")
+            .await
+            .unwrap()
+        {
+            return;
+        }
         let start = UtcMillis::from_millis(1_000_000);
         let second = Duration::from_secs(1);
         let watched = Watched::new(ManualClock::new(start));
@@ -3260,8 +3284,18 @@ mod tests {
         assert_eq!(*lock(&seen), Some(start.saturating_add(second)));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_quiet_wait_ends_only_once_a_thread_a_woken_task_waits_on_is_done() {
+        // Alone in a process of its own: no other test's threads to wait for.
+        if !isolated(
+            "replay::tests::a_quiet_wait_ends_only_once_a_thread_a_woken_task_waits_on_is_done",
+        )
+        .await
+        .unwrap()
+        {
+            return;
+        }
         let start = UtcMillis::from_millis(1_000_000);
         let second = Duration::from_secs(1);
         let watched = Watched::new(ManualClock::new(start));
@@ -3298,6 +3332,85 @@ mod tests {
         watched.advance(second);
         task.await.unwrap();
         writer.join().unwrap();
+        assert_eq!(*lock(&seen), Some(start.saturating_add(second)));
+    }
+
+    /// A sleep a quiet wait's caller made due, and the time its task reads once it took it. The
+    /// task is a thread of its own that polls the sleep and then waits, asleep, before it looks
+    /// again, as a task a loaded machine keeps from running does: nothing runs meanwhile, and only
+    /// the sleep, due and not taken, tells the app is not back at a wait.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quiet_wait_ends_only_once_a_sleep_made_due_is_taken() {
+        // Alone in a process of its own: no other test's threads to wait for.
+        if !isolated("replay::tests::a_quiet_wait_ends_only_once_a_sleep_made_due_is_taken")
+            .await
+            .unwrap()
+        {
+            return;
+        }
+        let start = UtcMillis::from_millis(1_000_000);
+        let second = Duration::from_secs(1);
+        let watched = Watched::new(ManualClock::new(start));
+        let clock: Arc<dyn Clock> = Arc::new(watched.clone());
+        let (polled, first_poll) = std::sync::mpsc::channel();
+        let (_awake, asleep) = std::sync::mpsc::channel::<()>();
+        let taker = std::thread::spawn(move || {
+            let mut sleep = clock.sleep(second);
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            assert!(sleep.as_mut().poll(&mut context).is_pending());
+            polled.send(()).unwrap();
+            loop {
+                let _ = asleep.recv_timeout(Duration::from_millis(50));
+                if sleep.as_mut().poll(&mut context).is_ready() {
+                    return clock.now();
+                }
+            }
+        });
+        first_poll.recv().unwrap();
+        watched.advance(second);
+        quiesce(&watched).await.unwrap();
+        watched.advance(second);
+        assert_eq!(taker.join().unwrap(), start.saturating_add(second));
+    }
+
+    /// A task a timer woke that then blocks its worker in a sleeping wait, as one waiting on a
+    /// lock or a thread synchronously does: no thread runs, but the worker is not parked.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quiet_wait_ends_only_once_a_task_blocking_its_worker_is_done() {
+        // Alone in a process of its own: no other test's threads to wait for.
+        if !isolated(
+            "replay::tests::a_quiet_wait_ends_only_once_a_task_blocking_its_worker_is_done",
+        )
+        .await
+        .unwrap()
+        {
+            return;
+        }
+        let start = UtcMillis::from_millis(1_000_000);
+        let second = Duration::from_secs(1);
+        let watched = Watched::new(ManualClock::new(start));
+        let clock: Arc<dyn Clock> = Arc::new(watched.clone());
+        let seen = Arc::new(Mutex::new(None));
+        let task = tokio::spawn({
+            let clock = Arc::clone(&clock);
+            let seen = Arc::clone(&seen);
+            async move {
+                clock.sleep(second).await;
+                let (awake, asleep) = std::sync::mpsc::channel::<()>();
+                let _ = asleep.recv_timeout(Duration::from_millis(50));
+                drop(awake);
+                *lock(&seen) = Some(clock.now());
+            }
+        });
+        while !watched.wakes_by(start.saturating_add(second)) {
+            tokio::task::yield_now().await;
+        }
+        watched.advance(second);
+        quiesce(&watched).await.unwrap();
+        watched.advance(second);
+        task.await.unwrap();
         assert_eq!(*lock(&seen), Some(start.saturating_add(second)));
     }
 
