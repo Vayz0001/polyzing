@@ -26,6 +26,10 @@
 //! and marked truncated, because a webhook's answer only matters for its status; a Polymarket or
 //! RPC body over [`API_BODY_LIMIT`] is an error, since a cut JSON document is useless.
 //!
+//! Polymarket and RPC clients ask for gzip, and their limit counts the inflated bytes as they
+//! are read, so a small compressed body cannot inflate past it. Egress and Discord clients
+//! neither ask for nor inflate gzip: their requests and answers stay byte for byte as sent.
+//!
 //! A Discord client sends only to its [`DiscordOrigin`]: `https://discord.com`, or the origin the
 //! admin setting `POLYZING_DISCORD_PROXY` names instead, the only place plain http reaches
 //! Discord. It never retries: Discord's answers, 429 and its waits included, and every failure go
@@ -126,6 +130,12 @@ impl ClientKind {
             Self::Egress(_) => EGRESS_BODY_LIMIT,
             Self::Discord(_) => DISCORD_BODY_LIMIT,
         }
+    }
+
+    /// Whether the client asks for gzip and inflates it. Webhook and Discord answers are small
+    /// and only their status or start matters, so they gain nothing from it.
+    const fn inflates_gzip(&self) -> bool {
+        matches!(self, Self::Polymarket | Self::Rpc)
     }
 
     const fn truncates(&self) -> bool {
@@ -820,6 +830,7 @@ fn builder(kind: &ClientKind, resolver: StaggeredResolver) -> reqwest::ClientBui
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(kind.timeouts().connect)
+        .gzip(kind.inflates_gzip())
         .pool_idle_timeout(POOL_IDLE)
         .redirect(redirect::Policy::none())
         .no_proxy()
@@ -978,6 +989,20 @@ mod tests {
         }
     }
 
+    /// Reads a request head, through its blank line, as lowercase text; `None` when the client
+    /// goes away first.
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut head = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => head.extend_from_slice(&buf[..read]),
+            }
+        }
+        Some(String::from_utf8_lossy(&head).to_ascii_lowercase())
+    }
+
     /// Answers one request with a chunked body of `len` bytes, and ends it.
     async fn chunked_server(len: usize) -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -986,13 +1011,8 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let mut head = Vec::new();
-            let mut buf = [0_u8; 1024];
-            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut buf).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(read) => head.extend_from_slice(&buf[..read]),
-                }
+            if read_head(&mut stream).await.is_none() {
+                return;
             }
             let mut out = Vec::from(&b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"[..]);
             let mut left = len;
@@ -1034,6 +1054,403 @@ mod tests {
             "{refused:?}"
         );
     }
+    /// Bits of a deflate stream, packed from each byte's low bit (RFC 1951 3.1.1).
+    #[derive(Default)]
+    struct Bits {
+        out: Vec<u8>,
+        byte: u8,
+        used: u8,
+    }
+
+    impl Bits {
+        fn bit(&mut self, set: bool) {
+            if set {
+                self.byte |= 1 << self.used;
+            }
+            self.used += 1;
+            if self.used == 8 {
+                self.out.push(self.byte);
+                self.byte = 0;
+                self.used = 0;
+            }
+        }
+
+        /// `count` bits of `value`, low bit first: block headers.
+        fn value(&mut self, value: u32, count: u32) {
+            for at in 0..count {
+                self.bit(value >> at & 1 == 1);
+            }
+        }
+
+        /// A Huffman code of `count` bits, high bit first.
+        fn code(&mut self, code: u32, count: u32) {
+            for at in (0..count).rev() {
+                self.bit(code >> at & 1 == 1);
+            }
+        }
+
+        /// The whole bytes written so far.
+        fn take(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.out)
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.out.push(self.byte);
+            }
+            self.out
+        }
+    }
+
+    // Fixed Huffman codes (RFC 1951 3.2.6).
+    /// Literal `x`: byte 0x78, code 0x30 + 0x78.
+    const LITERAL_X: u32 = 0xa8;
+    const LENGTH_258: u32 = 0xc0 + (285 - 280);
+    const DISTANCE_1: u32 = 0;
+    const END_OF_BLOCK: u32 = 0;
+
+    const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+
+    fn crc32(data: &[u8]) -> u32 {
+        let table: Vec<u32> = (0..256_u32)
+            .map(|mut crc| {
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        0xedb8_8320 ^ (crc >> 1)
+                    } else {
+                        crc >> 1
+                    };
+                }
+                crc
+            })
+            .collect();
+        !data.iter().fold(!0_u32, |crc, byte| {
+            table[usize::from(crc.to_le_bytes()[0] ^ byte)] ^ (crc >> 8)
+        })
+    }
+
+    fn gzip_trailer(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&crc32(data).to_le_bytes());
+        let size = u32::try_from(data.len() % (1 << 32)).unwrap();
+        out.extend_from_slice(&size.to_le_bytes());
+    }
+
+    /// `data` gzipped in one stored, uncompressed block.
+    fn gzip_stored(data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len()).unwrap();
+        let mut out = Vec::from(GZIP_HEADER);
+        // BFINAL set, BTYPE 00, padded to the byte.
+        out.push(1);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(data);
+        gzip_trailer(&mut out, data);
+        out
+    }
+
+    /// `len` (at least 1) bytes of `x` gzipped: one literal, then back-references of 258
+    /// bytes, about 600 times smaller than what they inflate to.
+    fn gzip_xs(len: usize) -> Vec<u8> {
+        let mut bits = Bits::default();
+        bits.value(1, 1);
+        bits.value(1, 2);
+        bits.code(LITERAL_X, 8);
+        let rest = len - 1;
+        for _ in 0..rest / 258 {
+            bits.code(LENGTH_258, 8);
+            bits.code(DISTANCE_1, 5);
+        }
+        for _ in 0..rest % 258 {
+            bits.code(LITERAL_X, 8);
+        }
+        bits.code(END_OF_BLOCK, 7);
+        let mut out = Vec::from(GZIP_HEADER);
+        out.extend_from_slice(&bits.finish());
+        gzip_trailer(&mut out, &vec![b'x'; len]);
+        out
+    }
+
+    /// Answers one request with `head` and `body`, and hands back the request head it read.
+    async fn one_answer_server(
+        head: String,
+        body: Vec<u8>,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, request) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(request) = read_head(&mut stream).await else {
+                return;
+            };
+            drop(seen.send(request));
+            let mut out = head.into_bytes();
+            out.extend_from_slice(&body);
+            drop(stream.write_all(&out).await);
+            stream.shutdown().await.ok();
+        });
+        (addr, request)
+    }
+
+    fn gzip_head(len: usize) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             content-encoding: gzip\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    #[test]
+    fn the_test_gzip_encoders_match_known_streams() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(
+            gzip_stored(b"{}"),
+            [
+                0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1, 2, 0, 0xfd, 0xff, b'{', b'}', 0x43, 0xbf,
+                0xa6, 0xa3, 2, 0, 0, 0
+            ]
+        );
+        // `printf x | gzip -n | tail -c +11`: the fixed-code block and trailer for one `x`.
+        assert_eq!(
+            gzip_xs(1)[10..],
+            [0xab, 0, 0, 0x83, 0x16, 0xdc, 0x8c, 1, 0, 0, 0]
+        );
+    }
+
+    #[tokio::test]
+    async fn api_clients_ask_for_gzip_and_decode_it() {
+        let clock: Arc<dyn Clock> =
+            Arc::new(ManualClock::new(UtcMillis::from_millis(1_700_000_000_000)));
+        let json = br#"{"jsonrpc":"2.0","id":1,"result":[{"slug":"will-it-rain"}]}"#;
+        let gzipped = gzip_stored(json);
+        for kind in [ClientKind::Polymarket, ClientKind::Rpc] {
+            let client = HttpClient::new(kind.clone(), Arc::clone(&clock)).unwrap();
+            let (addr, request) =
+                one_answer_server(gzip_head(gzipped.len()), gzipped.clone()).await;
+            let url = Url::parse(&format!("http://{addr}/")).unwrap();
+            let outgoing = match kind {
+                ClientKind::Rpc => Request::post(
+                    url,
+                    HeaderValue::from_static("application/json"),
+                    br#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#.to_vec(),
+                ),
+                _ => Request::get(url),
+            };
+            let response = client.send(outgoing).await.unwrap();
+            let head = request.await.unwrap();
+            assert!(
+                head.contains("\r\naccept-encoding: gzip\r\n"),
+                "{kind:?}: {head}"
+            );
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.body, json, "{kind:?}");
+            assert!(!response.truncated);
+            assert!(
+                !response.headers.contains_key("content-encoding"),
+                "{kind:?}: {:?}",
+                response.headers
+            );
+            let decoded: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(decoded["result"][0]["slug"], "will-it-rain");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_gzip_body_is_a_body_error() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Polymarket, Arc::new(clock)).unwrap();
+        let mut corrupt = gzip_stored(b"{}");
+        let crc_at = corrupt.len() - 8;
+        corrupt[crc_at] ^= 1;
+        let (addr, _) = one_answer_server(gzip_head(corrupt.len()), corrupt).await;
+        let failed = client
+            .send(Request::get(
+                Url::parse(&format!("http://{addr}/")).unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failed, HttpError::Transport(TransportError::Body)),
+            "{failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_is_limited_by_its_inflated_size() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Polymarket, Arc::new(clock)).unwrap();
+
+        let exact = gzip_xs(API_BODY_LIMIT);
+        assert!(exact.len() < API_BODY_LIMIT / 100, "{}", exact.len());
+        let (addr, _) = one_answer_server(gzip_head(exact.len()), exact).await;
+        let response = client
+            .send(Request::get(
+                Url::parse(&format!("http://{addr}/")).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.body.len(), API_BODY_LIMIT);
+        assert!(response.body.iter().all(|byte| *byte == b'x'));
+        assert!(!response.truncated);
+
+        let over = gzip_xs(API_BODY_LIMIT + 1);
+        let (addr, _) = one_answer_server(gzip_head(over.len()), over).await;
+        let refused = client
+            .send(Request::get(
+                Url::parse(&format!("http://{addr}/")).unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                HttpError::BodyTooLarge {
+                    status: StatusCode::OK,
+                    limit: API_BODY_LIMIT,
+                }
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// Answers one request with a chunked gzip body of `x`s that never ends, until the client
+    /// goes away; hands back how many gzip bytes it wrote by then.
+    async fn endless_gzip_server() -> (SocketAddr, tokio::sync::oneshot::Receiver<usize>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, written) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            if read_head(&mut stream).await.is_none() {
+                return;
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\n\
+                        transfer-encoding: chunked\r\n\r\n";
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut bits = Bits::default();
+            // A block that is not the last, so the stream can go on forever.
+            bits.value(0, 1);
+            bits.value(1, 2);
+            bits.code(LITERAL_X, 8);
+            let mut gzip = Vec::from(GZIP_HEADER);
+            let mut total = 0;
+            loop {
+                // About 2 MiB inflated per chunk of about 13 KiB.
+                for _ in 0..8 * 1024 {
+                    bits.code(LENGTH_258, 8);
+                    bits.code(DISTANCE_1, 5);
+                }
+                gzip.extend_from_slice(&bits.take());
+                let mut chunk = format!("{:x}\r\n", gzip.len()).into_bytes();
+                chunk.extend_from_slice(&gzip);
+                chunk.extend_from_slice(b"\r\n");
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                total += gzip.len();
+                gzip.clear();
+            }
+            done.send(total).ok();
+        });
+        (addr, written)
+    }
+
+    #[tokio::test]
+    async fn an_endless_gzip_body_fails_at_the_limit_without_inflating_it_all() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Polymarket, Arc::new(clock)).unwrap();
+        let (addr, written) = endless_gzip_server().await;
+        let request = Request::get(Url::parse(&format!("http://{addr}/")).unwrap());
+        let refused = tokio::time::timeout(Duration::from_secs(60), client.send(request))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                HttpError::BodyTooLarge {
+                    limit: API_BODY_LIMIT,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        // The client let go of the connection, and the gzip bytes on the wire stayed under the
+        // limit: only their inflated size can have tripped it.
+        let written = tokio::time::timeout(Duration::from_secs(60), written)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(written < API_BODY_LIMIT, "{written}");
+    }
+
+    #[tokio::test]
+    async fn webhook_and_discord_clients_neither_ask_for_nor_decode_gzip() {
+        let clock: Arc<dyn Clock> =
+            Arc::new(ManualClock::new(UtcMillis::from_millis(1_700_000_000_000)));
+        let gzipped = gzip_stored(b"{}");
+        for webhook in [true, false] {
+            let (addr, request) =
+                one_answer_server(gzip_head(gzipped.len()), gzipped.clone()).await;
+            let (kind, outgoing) = if webhook {
+                let policy =
+                    EgressPolicy::new(vec!["127.0.0.1/32".parse().unwrap()], Arc::clone(&clock));
+                let url = Url::parse(&format!("http://{addr}/hook")).unwrap();
+                let post = Request::post(
+                    url,
+                    HeaderValue::from_static("application/json"),
+                    b"{}".to_vec(),
+                );
+                (ClientKind::Egress(policy), post)
+            } else {
+                let origin = DiscordOrigin::replacement(&format!("http://{addr}")).unwrap();
+                let post = origin
+                    .post_json("/api/v10/webhooks/1/t", b"{}".to_vec())
+                    .unwrap();
+                (ClientKind::Discord(origin), post)
+            };
+            let client = HttpClient::new(kind.clone(), Arc::clone(&clock)).unwrap();
+            let response = client.send(outgoing).await.unwrap();
+            let head = request.await.unwrap();
+            assert!(!head.contains("accept-encoding"), "{kind:?}: {head}");
+            assert_eq!(response.body, gzipped, "{kind:?}");
+            assert_eq!(
+                response.headers.get("content-encoding"),
+                Some(&HeaderValue::from_static("gzip")),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_rpc_https_request_still_opens_tls() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Rpc, Arc::new(clock)).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request = Request::post(
+            Url::parse(&format!("https://{addr}/")).unwrap(),
+            HeaderValue::from_static("application/json"),
+            b"{}".to_vec(),
+        );
+        let sending = tokio::spawn(async move { client.send(request).await });
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut record = [0_u8; 6];
+        stream.read_exact(&mut record).await.unwrap();
+        sending.abort();
+        // A TLS handshake record carrying a ClientHello: nothing went out in plain text.
+        assert_eq!(record[..2], [0x16, 0x03], "{record:?}");
+        assert_eq!(record[5], 1, "{record:?}");
+    }
+
     #[test]
     fn a_discord_origin_is_discord_or_an_admin_origin() {
         let discord = DiscordOrigin::discord();
