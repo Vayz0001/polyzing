@@ -872,10 +872,7 @@ async fn the_first_start_syncs_v1_and_v2_markets_and_a_second_start_calls_nothin
     stop.stop();
     within_a_while(running).await.unwrap();
     let asked: Vec<String> = world.gamma.requests().iter().map(listing).collect();
-    assert_eq!(
-        asked,
-        ["updatedAt", "open", "createdAt", "closedTime"]
-    );
+    assert_eq!(asked, ["updatedAt", "open", "createdAt", "closedTime"]);
     assert_eq!(lane.watermarks(), [(GammaOrder::UpdatedAt, newest)]);
 
     let query = MarketQuery::new("eth up or down").unwrap();
@@ -905,11 +902,7 @@ async fn the_first_start_syncs_v1_and_v2_markets_and_a_second_start_calls_nothin
     stop.stop();
     within_a_while(running).await.unwrap();
     let asked: Vec<String> = world.gamma.requests().iter().skip(4).map(listing).collect();
-    assert_eq!(
-        asked,
-        ["createdAt", "closedTime"],
-        "no second sync"
-    );
+    assert_eq!(asked, ["createdAt", "closedTime"], "no second sync");
     assert!(
         world.data.requests().is_empty(),
         "the catalogue knew every token"
