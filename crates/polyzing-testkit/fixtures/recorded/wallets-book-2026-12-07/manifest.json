@@ -1,0 +1,80 @@
+{
+  "format": 1,
+  "started_at": 1796665282576,
+  "duration_ms": 600238,
+  "stop": "duration",
+  "inputs": {
+    "wallets": [
+      "0x280e296e5f14091642208ac24614826d9902fbd8",
+      "0x0cb038487586d1119b165466072e9baf666f3a90",
+      "0x92233ffb0255e97f5bea42e709f793c0b19bd8ac"
+    ],
+    "book_token": "63999032353053754768718274419640326763623447943560609546291253948082774563694",
+    "lifecycle": false,
+    "large_trade_usd": null
+  },
+  "providers": [
+    {
+      "label": "publicnode",
+      "wss": "wss",
+      "https": "https"
+    },
+    {
+      "label": "drpc",
+      "wss": "wss",
+      "https": "https"
+    }
+  ],
+  "streams": [
+    {
+      "file": "http.jsonl",
+      "count": 520,
+      "bytes": 2689022
+    },
+    {
+      "file": "ws.jsonl",
+      "count": 17385,
+      "bytes": 13523900
+    }
+  ],
+  "budgets": [
+    {
+      "family": "data_api",
+      "limit": 200,
+      "busiest": 4,
+      "breached": false
+    },
+    {
+      "family": "data_api_trades",
+      "limit": 75,
+      "busiest": 0,
+      "breached": false
+    },
+    {
+      "family": "data_api_positions",
+      "limit": 50,
+      "busiest": 3,
+      "breached": false
+    },
+    {
+      "family": "gamma_markets",
+      "limit": 75,
+      "busiest": 0,
+      "breached": false
+    },
+    {
+      "family": "clob_books",
+      "limit": 125,
+      "busiest": 2,
+      "breached": false
+    }
+  ],
+  "drops": {
+    "tap": 0,
+    "reader": 0,
+    "unclassified": 0,
+    "uncleared": 0,
+    "over_size": 0
+  },
+  "truncated": false
+}

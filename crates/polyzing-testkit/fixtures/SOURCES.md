@@ -355,3 +355,29 @@ ws.onmessage = (ev) => {
   if (done()) finish(0);
 };
 ```
+
+
+## recorded (U2F-b)
+
+### recorded/wallets-book-2026-12-07/
+
+- Source: `polyzing record` (U45g, main at 862c9ff, release build) against live public data, started 2026-12-07T17:41:22.576Z, 10 minutes, stop `duration`, not truncated, no drops.
+- Command: `polyzing record --out <dir> --duration 10m --wallet 0x280e296e5f14091642208ac24614826d9902fbd8 --wallet 0x0cb038487586d1119b165466072e9baf666f3a90 --wallet 0x92233ffb0255e97f5bea42e709f793c0b19bd8ac --book-token 63999032353053754768718274419640326763623447943560609546291253948082774563694 --max-bytes 16777216`, with `POLYZING_SOURCES=chain_trades,chain_wallet_fills,chain_wallet_transfers,chain_resolutions,chain_heads,positions,resolutions,clob_books,clob_lifecycle` and every other setting at its default (RPC: the default keyless publicnode and dRPC endpoints; Data API, CLOB and its market WebSocket at their default origins). No keys, tokens or logins.
+- Why these parts: earlier test runs that day showed the format records everything the app fetches. The Gamma catalogue sync (about 16 MB in 9 s), the Data API reconciler's global trade feed (about 830 KB every 15 s) and a market-wide `--large-trade` rule (every Polymarket trade on chain) each fill a 16 MiB recording within about 80 s, so they are switched off. `--lifecycle` and `--large-trade` are not used; the U2F fixtures already cover listings and V2 fills, and U38 replays on top of them.
+- Inputs: three public wallets picked on 2026-12-07 from the public `/v2/trades` feed for recent activity and few open positions (1 to 35); the book token is the "Under" outcome of the Venezia FC vs. US Sassuolo Calcio O/U 2.5 market, live during the recording.
+- Budgets (manifest, busiest 10 s against the 25% limit): data_api 4/200, data_api_trades 0/75, data_api_positions 3/50, gamma_markets 0/75, clob_books 2/125. None breached.
+- Content: 520 HTTP exchanges (Data API and Polygon JSON-RPC), 17,385 WebSocket frames (CLOB market channel and RPC subscriptions), and 98 alerts: 96 `position.changed` fired for the followed wallets, and one `book.price_move` fired and cleared on the book token.
+- Privacy: the recorder writes no hosts, URL paths of RPC endpoints, request headers or Discord ids; Data API profile fields are redacted as in Transforms; RPC error messages are omitted. A scan for http://, wss://, the provider hosts, polymarket.com, discord, authorization, user-agent and api keys found nothing; the only https:// text is public market icon URLs inside Data API rows.
+- sha256 and bytes (stored, as written by the recorder, no transform):
+```
+7650b04f310b772e51232ef55f323f05753c02c7d48753ecb8780d609c8f20be  manifest.json
+d1a00faf65b68e302bc86f5a26e85f3757fd2c79127614378fc6dbbf14882b99  http.jsonl
+d7c1f6f84f72d60f043132febc00e10423f48e31936d3b0a4949db7282ae482a  ws.jsonl
+40318d61b674bf6f3b4334e0c3eaa2ed2b514027b4517878936f49f8fccc5564  alerts.jsonl
+    1515 manifest.json
+ 2689022 http.jsonl
+13523900 ws.jsonl
+   58850 alerts.jsonl
+16273287 total
+```
+- Reviewer: TBD (owner review before merge).
