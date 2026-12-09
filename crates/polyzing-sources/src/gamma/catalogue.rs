@@ -34,7 +34,7 @@
 //! **Gamma by id** (A §3.2). The markets the app uses are kept fresh without a catalogue-wide
 //! poll: those resolution rules watch ([`Catalogue::watch_markets`]), those the token resolver
 //! links facts to (traded by a followed wallet, or in an alert), and those lifecycle looks up
-//! ([`Catalogue::markets`]). After its incremental reads each round reads, by condition, the
+//! ([`Catalogue::markets`]). Before its incremental reads each round reads, by condition, the
 //! ones not read in the last [`FRESH_FOR`], 100 a page and at most [`BY_ID_PAGES`] pages, so
 //! a watched market is read again hourly and another one at most hourly while it is used.
 //!
@@ -545,10 +545,13 @@ impl Inner {
         {
             unsynced.insert(start);
         }
+        // Before the incremental reads, so a round ends on its `closedTime` watermark, and a
+        // stage held for its market's tags waits no longer than it must.
+        self.refresh().await?;
         for order in POLLED {
             self.poll(order, polls).await?;
         }
-        self.refresh().await
+        Ok(())
     }
 
     /// The markets the rules' interest watches.
