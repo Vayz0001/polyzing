@@ -1129,10 +1129,15 @@ mod tests {
         })
     }
 
+    /// gzip's ISIZE: the length modulo 2^32, little-endian, so the low four bytes of `len`.
+    fn gzip_isize(len: usize) -> [u8; 4] {
+        let bytes = len.to_le_bytes();
+        [bytes[0], bytes[1], bytes[2], bytes[3]]
+    }
+
     fn gzip_trailer(out: &mut Vec<u8>, data: &[u8]) {
         out.extend_from_slice(&crc32(data).to_le_bytes());
-        let size = u32::try_from(data.len() % (1 << 32)).unwrap();
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&gzip_isize(data.len()));
     }
 
     /// `data` gzipped in one stored, uncompressed block.
@@ -1195,8 +1200,13 @@ mod tests {
     }
 
     fn gzip_head(len: usize) -> String {
+        gzip_head_with("200 OK", "", len)
+    }
+
+    /// A gzip JSON response head with `status` and the header lines `extra`, each ending in CRLF.
+    fn gzip_head_with(status: &str, extra: &str, len: usize) -> String {
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}\
              content-encoding: gzip\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
         )
     }
@@ -1218,6 +1228,9 @@ mod tests {
         );
     }
 
+    // Decoding sits above the transport, so it does not depend on TLS: this plain-http test
+    // covers RPC decoding, and RPC over https is covered by the U04 TLS tests. No test-only trust
+    // root exists for a certificate-validated loopback https exchange.
     #[tokio::test]
     async fn api_clients_ask_for_gzip_and_decode_it() {
         let clock: Arc<dyn Clock> =
@@ -1253,6 +1266,62 @@ mod tests {
             );
             let decoded: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(decoded["result"][0]["slug"], "will-it-rain");
+        }
+    }
+
+    #[tokio::test]
+    async fn gzipped_polymarket_errors_keep_their_status_retry_after_and_json() {
+        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
+        let client = HttpClient::new(ClientKind::Polymarket, Arc::new(clock)).unwrap();
+        for (status, code, extra, json) in [
+            (
+                "429 Too Many Requests",
+                StatusCode::TOO_MANY_REQUESTS,
+                "retry-after: 7\r\n",
+                &br#"{"error":"rate limited"}"#[..],
+            ),
+            (
+                "400 Bad Request",
+                StatusCode::BAD_REQUEST,
+                "",
+                &br#"{"error":"invalid limit"}"#[..],
+            ),
+        ] {
+            let gzipped = gzip_stored(json);
+            let head = gzip_head_with(status, extra, gzipped.len());
+            let (addr, _) = one_answer_server(head, gzipped).await;
+            let response = client
+                .send(Request::get(
+                    Url::parse(&format!("http://{addr}/")).unwrap(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status, code);
+            // What the Data API and Gamma clients read to wait out a 429 or report an error.
+            let retry_after = response
+                .headers
+                .get(reqwest::header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(
+                retry_after,
+                (code == StatusCode::TOO_MANY_REQUESTS).then_some("7")
+            );
+            assert!(!response.headers.contains_key("content-encoding"));
+            let error: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(
+                error,
+                serde_json::from_slice::<serde_json::Value>(json).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_isize_is_the_length_modulo_2_to_the_32() {
+        assert_eq!(gzip_isize(0), [0, 0, 0, 0]);
+        assert_eq!(gzip_isize(0x0102_0304), [4, 3, 2, 1]);
+        if let Ok(wrapped) = usize::try_from((1_u64 << 32) + 5) {
+            assert_eq!(gzip_isize(wrapped), [5, 0, 0, 0]);
+            assert_eq!(gzip_isize(usize::MAX), [0xff; 4]);
         }
     }
 
@@ -1425,30 +1494,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn an_rpc_https_request_still_opens_tls() {
-        let clock = ManualClock::new(UtcMillis::from_millis(1_700_000_000_000));
-        let client = HttpClient::new(ClientKind::Rpc, Arc::new(clock)).unwrap();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let request = Request::post(
-            Url::parse(&format!("https://{addr}/")).unwrap(),
-            HeaderValue::from_static("application/json"),
-            b"{}".to_vec(),
-        );
-        let sending = tokio::spawn(async move { client.send(request).await });
-        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut record = [0_u8; 6];
-        stream.read_exact(&mut record).await.unwrap();
-        sending.abort();
-        // A TLS handshake record carrying a ClientHello: nothing went out in plain text.
-        assert_eq!(record[..2], [0x16, 0x03], "{record:?}");
-        assert_eq!(record[5], 1, "{record:?}");
     }
 
     #[test]
