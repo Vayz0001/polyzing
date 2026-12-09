@@ -55,7 +55,7 @@ twilight-model = "=0.18.0"
 twilight-util = { version = "=0.18.0", default-features = false, features = ["builder"] }
 
 # Data. serde_json raw_value, never arbitrary_precision (it breaks internally tagged enums).
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
 # hooks: progress_handler (per-read time limit) and commit_hook (group-commit test), A 10.1.
 # Adds no crates (owner-approved 2026-11-30).
