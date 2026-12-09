@@ -864,7 +864,7 @@ async fn the_first_start_syncs_v1_and_v2_markets_and_a_second_start_calls_nothin
         let catalogue = catalogue.clone();
         async move { catalogue.run(signal).await }
     });
-    eventually(|| async { world.gamma.requests().len() == 5 }).await;
+    eventually(|| async { world.gamma.requests().len() == 4 }).await;
     let mut watermarks = lane.items.subscribe();
     within_a_while(watermarks.wait_for(|items| items.len() == 1))
         .await
@@ -874,7 +874,7 @@ async fn the_first_start_syncs_v1_and_v2_markets_and_a_second_start_calls_nothin
     let asked: Vec<String> = world.gamma.requests().iter().map(listing).collect();
     assert_eq!(
         asked,
-        ["updatedAt", "open", "updatedAt", "createdAt", "closedTime"]
+        ["updatedAt", "open", "createdAt", "closedTime"]
     );
     assert_eq!(lane.watermarks(), [(GammaOrder::UpdatedAt, newest)]);
 
@@ -901,13 +901,13 @@ async fn the_first_start_syncs_v1_and_v2_markets_and_a_second_start_calls_nothin
     let catalogue = world.catalogue(resolver.clone(), Arc::clone(&lane));
     let (stop, signal) = stop_signal();
     let running = tokio::spawn(async move { catalogue.run(signal).await });
-    eventually(|| async { world.gamma.requests().len() == 8 }).await;
+    eventually(|| async { world.gamma.requests().len() == 6 }).await;
     stop.stop();
     within_a_while(running).await.unwrap();
-    let asked: Vec<String> = world.gamma.requests().iter().skip(5).map(listing).collect();
+    let asked: Vec<String> = world.gamma.requests().iter().skip(4).map(listing).collect();
     assert_eq!(
         asked,
-        ["updatedAt", "createdAt", "closedTime"],
+        ["createdAt", "closedTime"],
         "no second sync"
     );
     assert!(
@@ -965,7 +965,7 @@ async fn gamma_overlap_after_a_restart_re_emits_nothing_new() {
     )
     .await
     .unwrap();
-    eventually(|| async { world.gamma.requests().len() == 3 }).await;
+    eventually(|| async { world.gamma.requests().len() == 2 }).await;
     stop.stop();
     within_a_while(running).await.unwrap();
     let before = lane.fact_keys();
@@ -998,7 +998,7 @@ async fn gamma_overlap_after_a_restart_re_emits_nothing_new() {
     within_a_while(items.wait_for(|items| matches!(items.last(), Some(FactsItem::Cursor(_)))))
         .await
         .unwrap();
-    eventually(|| async { world.gamma.requests().len() == requests + 3 }).await;
+    eventually(|| async { world.gamma.requests().len() == requests + 2 }).await;
     let after = lane.fact_keys();
     let new: Vec<&FactKey> = after.iter().filter(|key| !before.contains(key)).collect();
     assert_eq!(
@@ -1013,8 +1013,8 @@ async fn gamma_overlap_after_a_restart_re_emits_nothing_new() {
     assert_eq!(lane.watermarks(), [(GammaOrder::CreatedAt, at(50))]);
 
     // The next poll of the same run hands the listener nothing it already had.
-    world.clock.advance(Duration::from_secs(10));
-    eventually(|| async { world.gamma.requests().len() == requests + 6 }).await;
+    world.clock.advance(Duration::from_secs(30));
+    eventually(|| async { world.gamma.requests().len() == requests + 4 }).await;
     yield_a_while().await;
     stop.stop();
     within_a_while(running).await.unwrap();

@@ -1522,7 +1522,7 @@ async fn a_resolution_before_the_catalogue_knows_its_market_waits_for_its_tags()
     pages
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert("updatedAt", vec![gamma_market(3, at(4))]);
+        .insert("open", vec![gamma_market(3, at(4))]);
     let catalogue = world.first_round(&running).await;
     catalogue.stop().await;
     assert_eq!(
