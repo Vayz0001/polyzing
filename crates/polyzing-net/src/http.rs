@@ -1229,8 +1229,8 @@ mod tests {
     }
 
     // Decoding sits above the transport, so it does not depend on TLS: this plain-http test
-    // covers RPC decoding, and RPC over https is covered by the U04 TLS tests. No test-only trust
-    // root exists for a certificate-validated loopback https exchange.
+    // covers RPC decoding. The U04 TLS tests cover handshake failures and retries only; no
+    // test-only trust root exists for a certificate-validated loopback https exchange.
     #[tokio::test]
     async fn api_clients_ask_for_gzip_and_decode_it() {
         let clock: Arc<dyn Clock> =
