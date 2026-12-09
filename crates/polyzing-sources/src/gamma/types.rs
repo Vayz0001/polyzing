@@ -98,6 +98,9 @@ pub struct GammaMarket {
 pub struct GammaPage {
     /// The page's markets.
     pub markets: Rows<GammaMarket>,
+    /// Markets left out, neither parsed nor rejected, because they have no condition and no
+    /// token ids: listed by Gamma but never deployed, so nothing trades on them.
+    pub untradeable: usize,
     /// The next page's cursor; `None` on the last page.
     pub next: Option<GammaCursor>,
 }
@@ -313,14 +316,51 @@ pub fn parse_markets(body: &[u8], notes: &mut ParseNotes) -> Result<GammaPage, P
     let envelope: Envelope<'_> = object(text, ENVELOPE_FIELDS, "envelope.", notes)
         .map_err(|err| ParseError::Envelope(err.to_string()))?;
     let mut markets = Rows::new();
+    let mut untradeable = 0_usize;
     for (index, raw) in envelope.markets.into_iter().enumerate() {
         match market(raw.get(), notes) {
             Ok(parsed) => markets.parsed.push(parsed),
+            // Checked only once a market failed, so valid markets are not read twice.
+            Err(_) if undeployed(raw.get()) => untradeable = untradeable.saturating_add(1),
             Err(error) => markets.rejected.push(RejectedRow { index, error }),
         }
     }
     let next = envelope.next_cursor.as_deref().and_then(GammaCursor::new);
-    Ok(GammaPage { markets, next })
+    Ok(GammaPage {
+        markets,
+        untradeable,
+        next,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeploymentWire {
+    #[serde(default)]
+    condition_id: Option<String>,
+    #[serde(default)]
+    clob_token_ids: Option<String>,
+    #[serde(default)]
+    position_ids: Option<Vec<String>>,
+}
+
+/// Whether `raw` is a market Gamma lists that was never deployed: an empty `conditionId`, and
+/// no token ids in either field. A market missing `conditionId` altogether is malformed, not
+/// undeployed, and stays rejected. Live Gamma lists such markets as open (in live-1, 44 neg-risk weather
+/// markets with `ready` and `funded` false, long past their end dates).
+fn undeployed(raw: &str) -> bool {
+    let Ok(wire) = serde_json::from_str::<DeploymentWire>(raw) else {
+        return false;
+    };
+    let no_condition = wire
+        .condition_id
+        .is_some_and(|condition| condition.is_empty());
+    let no_clob_ids = wire.clob_token_ids.is_none_or(|encoded| {
+        encoded.is_empty()
+            || serde_json::from_str::<Vec<String>>(&encoded).is_ok_and(|ids| ids.is_empty())
+    });
+    let no_position_ids = wire.position_ids.is_none_or(|ids| ids.is_empty());
+    no_condition && no_clob_ids && no_position_ids
 }
 
 fn market(raw: &str, notes: &mut ParseNotes) -> Result<GammaMarket, RowError> {
@@ -419,7 +459,52 @@ fn optional_time(field: &'static str, text: Option<&str>) -> Result<Option<UtcMi
 
 #[cfg(test)]
 mod tests {
-    use super::{ENVELOPE_FIELDS, MARKET_FIELDS, TAG_FIELDS};
+    use super::{ENVELOPE_FIELDS, MARKET_FIELDS, TAG_FIELDS, parse_markets};
+    use crate::data_api::types::ParseNotes;
+
+    /// A market as live Gamma listed it among the open ones (live-1, 2026-12-09): no
+    /// `conditionId`, no `clobTokenIds`, `ready` and `funded` false.
+    const UNDEPLOYED: &str = include_str!("fixtures/undeployed_market.json");
+
+    fn page_of(markets: &[&str]) -> Vec<u8> {
+        format!(
+            r#"{{"markets":[{}],"next_cursor":null}}"#,
+            markets.join(",")
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_market_never_deployed_is_counted_apart_and_not_rejected() {
+        let page = parse_markets(&page_of(&[UNDEPLOYED]), &mut ParseNotes::default()).unwrap();
+        assert!(page.markets.parsed.is_empty());
+        assert!(
+            page.markets.rejected.is_empty(),
+            "{:?}",
+            page.markets.rejected
+        );
+        assert_eq!(page.untradeable, 1);
+    }
+
+    #[test]
+    fn a_market_with_a_condition_or_token_ids_but_no_tokens_is_still_rejected() {
+        let with_condition = UNDEPLOYED.replacen(
+            r#""conditionId": """#,
+            r#""conditionId": "0x0101010101010101010101010101010101010101010101010101010101010101""#,
+            1,
+        );
+        let with_ids = UNDEPLOYED.replacen(
+            r#""conditionId": "","#,
+            r#""conditionId": "", "clobTokenIds": "[\"1\", \"2\"]","#,
+            1,
+        );
+        for market in [with_condition, with_ids] {
+            assert_ne!(market, UNDEPLOYED);
+            let page = parse_markets(&page_of(&[&market]), &mut ParseNotes::default()).unwrap();
+            assert_eq!(page.untradeable, 0);
+            assert_eq!(page.markets.rejected.len(), 1);
+        }
+    }
 
     #[test]
     fn known_field_lists_are_sorted_for_their_binary_search() {

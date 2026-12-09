@@ -41,6 +41,8 @@ use time::format_description::well_known::Rfc3339;
 use url::Url;
 
 use crate::common::Lane;
+use polyzing_sources::gamma::catalogue::{FRESH_FOR, POLL_EVERY as CATALOGUE_EVERY, Rounds};
+use std::collections::BTreeSet;
 
 const START: UtcMillis = UtcMillis::from_millis(1_796_181_499_946);
 const GAMMA_P1: &[u8] = include_bytes!(concat!(
@@ -1018,4 +1020,499 @@ async fn gamma_overlap_after_a_restart_re_emits_nothing_new() {
     within_a_while(running).await.unwrap();
     assert_eq!(lane.fact_keys(), after);
     assert_eq!(lane.watermarks(), [(GammaOrder::CreatedAt, at(50))]);
+}
+
+/// The Gamma fake of the bandwidth tests: `open` markets created before [`START`], one new
+/// market every [`NEW_EVERY`] and one closure every [`CLOSED_EVERY`] since, plus
+/// [`CLOSED_BEFORE`] closures before it. Every market's `updatedAt` is the clock's current
+/// second, as live Gamma bumps it on active markets all the time. Pages follow `limit` and
+/// `after_cursor` (an offset), and `condition_ids` reads by condition.
+const NEW_EVERY: u64 = 5;
+const CLOSED_EVERY: u64 = 3;
+const CLOSED_BEFORE: u32 = 100;
+const OLD: u8 = 0x11;
+const NEW: u8 = 0x12;
+const CLOSED: u8 = 0x13;
+
+/// The condition of busy market `n` of `kind`.
+fn busy_condition(kind: u8, n: u32) -> ConditionId {
+    let mut bytes = [0_u8; 32];
+    bytes[0] = kind;
+    bytes[28..].copy_from_slice(&n.to_be_bytes());
+    ConditionId::from_bytes(bytes)
+}
+
+/// The Yes and No tokens of busy market `condition`.
+fn busy_tokens(condition: ConditionId) -> [TokenId; 2] {
+    let mut yes = *condition.as_bytes();
+    yes[0] = 0x9a;
+    let mut no = yes;
+    no[1] = 0xff;
+    [TokenId::from_be_bytes(yes), TokenId::from_be_bytes(no)]
+}
+
+/// Old busy market `n` as a sync stores it.
+fn busy_catalogue_market(n: u32) -> CatalogueMarket {
+    let condition = busy_condition(OLD, n);
+    let [yes, no] = busy_tokens(condition);
+    CatalogueMarket {
+        condition_id: condition,
+        question: format!("Busy market {OLD} {n}?"),
+        slug: None,
+        outcomes: vec![
+            OutcomeHit {
+                label: "Yes".to_owned(),
+                token: yes,
+            },
+            OutcomeHit {
+                label: "No".to_owned(),
+                token: no,
+            },
+        ],
+        tags: Vec::new(),
+        end_date: None,
+        protocol: ProtocolVersion::CtfV1,
+        closed: false,
+        updated_at: START,
+    }
+}
+
+/// The busy market `n` of `kind` as Gamma lists it at `now`, with `open` old markets.
+#[cfg(test)]
+fn busy_market(kind: u8, n: u32, open: u32, now: UtcMillis) -> Value {
+    let second = |seconds: i64| UtcMillis::from_millis(START.as_millis() + seconds * 1_000);
+    let (created, closed) = match kind {
+        OLD => (second(i64::from(n) - i64::from(open)), None),
+        NEW => (second(i64::from(n) * 5), None),
+        _ if n < CLOSED_BEFORE => {
+            let at = second(i64::from(n) - i64::from(CLOSED_BEFORE));
+            (second(-100_000), Some(at))
+        }
+        _ => {
+            let at = second(i64::from(n - CLOSED_BEFORE + 1) * 3);
+            (second(-100_000), Some(at))
+        }
+    };
+    let condition = busy_condition(kind, n);
+    let tokens = busy_tokens(condition).map(|token| token.to_string());
+    let updated = UtcMillis::from_millis(now.as_millis() - now.as_millis() % 1_000);
+    let mut market = json!({
+        "id": format!("{kind}-{n}"),
+        "question": format!("Busy market {kind} {n}?"),
+        "conditionId": condition.to_string(),
+        "version": "v1",
+        "closed": closed.is_some(),
+        "createdAt": iso(created),
+        "updatedAt": iso(updated.max(created)),
+        "outcomes": "[\"Yes\",\"No\"]",
+        "clobTokenIds": serde_json::to_string(&tokens).unwrap(),
+        "tags": [{"id": "2", "slug": "politics", "label": "Politics"}],
+    });
+    if let Some(closed) = closed {
+        market["closedTime"] = json!(iso(closed));
+    }
+    market
+}
+
+/// What the busy fake lists at `now` for a listing, as (kind, n), in its order; nothing for
+/// an ordering it does not know.
+#[cfg(test)]
+fn busy_listing(order: Option<&str>, open: u32, now: UtcMillis) -> Vec<(u8, u32)> {
+    let since = u64::try_from(now.as_millis() - START.as_millis()).unwrap() / 1_000;
+    let new = u32::try_from(since / NEW_EVERY).unwrap();
+    let closed = CLOSED_BEFORE + u32::try_from(since / CLOSED_EVERY).unwrap();
+    match order {
+        None | Some("updatedAt") => (0..open)
+            .map(|n| (OLD, n))
+            .chain((1..=new).map(|n| (NEW, n)))
+            .collect(),
+        Some("createdAt") => (1..=new)
+            .rev()
+            .map(|n| (NEW, n))
+            .chain((0..open).rev().map(|n| (OLD, n)))
+            .collect(),
+        Some("closedTime") => (0..closed).rev().map(|n| (CLOSED, n)).collect(),
+        Some(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+impl World {
+    /// Serves the busy fake with `open` old markets; returns the markets each answer listed,
+    /// in request order.
+    fn busy_gamma(
+        &self,
+        open: u32,
+        failing_at: Arc<Mutex<Option<usize>>>,
+    ) -> Arc<Mutex<Vec<usize>>> {
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let counting = Arc::clone(&served);
+        let clock = self.clock.clone();
+        self.gamma.on("/markets/keyset", move |request| {
+            let now = clock.now();
+            let limit: usize = param(request, "limit").unwrap().parse().unwrap();
+            let offset: usize = param(request, "after_cursor").map_or(0, |at| at.parse().unwrap());
+            let order = param(request, "order");
+            let fail = *failing_at.lock().unwrap();
+            if order.is_none() && fail == Some(offset) {
+                counting.lock().unwrap().push(0);
+                return Reply::Body {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                };
+            }
+            let asked: Vec<ConditionId> = request
+                .query
+                .iter()
+                .filter(|(key, _)| key == "condition_ids")
+                .map(|(_, id)| id.parse().unwrap())
+                .collect();
+            let (rows, next) = if asked.is_empty() {
+                let listed = busy_listing(order, open, now);
+                let end = offset.saturating_add(limit).min(listed.len());
+                let next = (end < listed.len()).then(|| end.to_string());
+                (listed[offset.min(end)..end].to_vec(), next)
+            } else {
+                let rows = asked
+                    .iter()
+                    .map(|condition| {
+                        let bytes = condition.as_bytes();
+                        let n = u32::from_be_bytes(bytes[28..].try_into().unwrap());
+                        (bytes[0], n)
+                    })
+                    .collect();
+                (rows, None)
+            };
+            counting.lock().unwrap().push(rows.len());
+            let markets: Vec<Value> = rows
+                .into_iter()
+                .map(|(kind, n)| busy_market(kind, n, open, now))
+                .collect();
+            ok(&serde_json::to_vec(&json!({"markets": markets, "next_cursor": next})).unwrap())
+        });
+        served
+    }
+
+    /// Moves the clock to the catalogue's next round and waits for it to complete.
+    async fn round(&self, rounds: &mut tokio::sync::watch::Receiver<Rounds>) {
+        within_a_while(self.clock.wait_for_sleepers(1)).await;
+        self.clock.advance(CATALOGUE_EVERY);
+        let now = self.clock.now();
+        within_a_while(rounds.wait_for(|rounds| rounds.last_complete == Some(now)))
+            .await
+            .unwrap();
+    }
+}
+
+/// What a request listed: its `order`, `byid` for a read by condition, `open` for the sync.
+fn kind_of(request: &Request) -> String {
+    if request.query.iter().any(|(key, _)| key == "condition_ids") {
+        return "byid".to_owned();
+    }
+    listing(request)
+}
+
+/// The most pages one round may read: one per ordering, while fewer than 20 markets are new.
+const MAX_PAGES_PER_ROUND: usize = 2;
+
+/// The most pages one hour of rounds may read after the first sync: two orderings, one page
+/// each per 30 s round, as long as fewer than 20 markets are new between rounds, for the 120
+/// rounds of the hour and the one right after the sync. The `updatedAt` walk this replaced read
+/// all 200 pages of this catalogue every 10 s: 72,000 pages an hour.
+const MAX_PAGES_PER_HOUR: usize = 242;
+
+#[tokio::test]
+async fn an_hour_against_a_gamma_that_bumps_every_market_each_second_reads_a_bounded_number_of_pages()
+ {
+    const OPEN: u32 = 20_000;
+    let world = World::new().await;
+    // A completed first sync of every open market: 200 pages of 100.
+    let open: Vec<CatalogueMarket> = (0..OPEN).map(busy_catalogue_market).collect();
+    for chunk in open.chunks(1_000) {
+        world
+            .store
+            .upsert_markets(chunk.to_vec(), START)
+            .await
+            .unwrap();
+    }
+    world
+        .commit_cursor(SourceCursor::GammaWatermark {
+            order: GammaOrder::UpdatedAt,
+            newest: START,
+        })
+        .await;
+    let served = world.busy_gamma(OPEN, Arc::new(Mutex::new(None)));
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    let pages = || world.gamma.requests().len();
+    // Waits for the round at `now` to complete, or to read more pages than a round may.
+    let round_ends = |from: usize, now: UtcMillis| {
+        let rounds = rounds.clone();
+        async move {
+            eventually(|| async {
+                rounds.borrow().last_complete == Some(now) || pages() - from > MAX_PAGES_PER_ROUND
+            })
+            .await;
+            assert!(
+                pages() - from <= MAX_PAGES_PER_ROUND,
+                "{} pages in one round",
+                pages() - from
+            );
+        }
+    };
+    round_ends(0, START).await;
+    for _ in 0..3_600 / CATALOGUE_EVERY.as_secs() {
+        let from = pages();
+        within_a_while(world.clock.wait_for_sleepers(1)).await;
+        world.clock.advance(CATALOGUE_EVERY);
+        round_ends(from, world.clock.now()).await;
+    }
+    let end = world.clock.now();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+
+    let after: Vec<String> = world.gamma.requests().iter().map(kind_of).collect();
+    assert!(
+        after
+            .iter()
+            .all(|kind| kind == "createdAt" || kind == "closedTime"),
+        "{after:?}"
+    );
+    assert!(
+        after.len() <= MAX_PAGES_PER_HOUR,
+        "{} pages in an hour",
+        after.len()
+    );
+    let hour_markets: usize = served.lock().unwrap().iter().sum();
+    let sync_markets = usize::try_from(OPEN).unwrap();
+    assert!(
+        hour_markets * 4 < sync_markets,
+        "{hour_markets} markets read in an hour, {sync_markets} in one sync"
+    );
+
+    // Nothing was missed or handed twice: each new market and closure once. Those up to the
+    // first round are its baseline.
+    let handed = listings.handed.lock().unwrap().clone();
+    let of = |order: GammaOrder| -> Vec<ConditionId> {
+        let mut conditions: Vec<ConditionId> = handed
+            .iter()
+            .filter(|(got, _)| *got == order)
+            .map(|(_, condition)| *condition)
+            .collect();
+        conditions.sort_unstable();
+        conditions
+    };
+    let to = u32::try_from((end.as_millis() - START.as_millis()) / 1_000).unwrap();
+    let every = |period: u64| u32::try_from(period).unwrap();
+    let mut new: Vec<ConditionId> = (1..=to / every(NEW_EVERY))
+        .map(|n| busy_condition(NEW, n))
+        .collect();
+    new.sort_unstable();
+    assert_eq!(new.len(), 720);
+    assert_eq!(of(GammaOrder::CreatedAt), new);
+    let mut closed: Vec<ConditionId> = (CLOSED_BEFORE..CLOSED_BEFORE + to / every(CLOSED_EVERY))
+        .map(|n| busy_condition(CLOSED, n))
+        .collect();
+    closed.sort_unstable();
+    assert_eq!(closed.len(), 1_200);
+    assert_eq!(of(GammaOrder::ClosedTime), closed);
+}
+
+#[tokio::test]
+async fn a_sync_cut_short_starts_over_and_a_restart_after_a_complete_one_never_syncs_again() {
+    const OPEN: u32 = 1_000;
+    let mut world = World::new().await;
+    let failing_at = Arc::new(Mutex::new(Some(500)));
+    let _served = world.busy_gamma(OPEN, Arc::clone(&failing_at));
+    let run = |world: &World, listings: &Arc<Listings>| {
+        let lane = Lane::new(Arc::clone(&world.store));
+        let catalogue = world.catalogue(world.resolver(), lane);
+        catalogue.set_listener(Arc::clone(listings) as Arc<dyn CatalogueListener>);
+        let rounds = catalogue.rounds();
+        let (stop, signal) = stop_signal();
+        let task = tokio::spawn(async move { catalogue.run(signal).await });
+        (rounds, stop, task)
+    };
+    let synced_mark = |world: &World| {
+        let store = Arc::clone(&world.store);
+        async move {
+            let key = [polyzing_core::seams::CursorKey::GammaWatermark(
+                GammaOrder::UpdatedAt,
+            )];
+            use polyzing_store::markets::SourceCursors as _;
+            store.source_cursors(&key).await.unwrap()
+        }
+    };
+
+    // The first sync fails half way through its walk: no mark of a completed sync.
+    let listings = Arc::new(Listings::default());
+    let (mut rounds, stop, task) = run(&world, &listings);
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row > 0))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(task).await.unwrap();
+    assert!(synced_mark(&world).await.is_empty());
+    let cut_short = world.gamma.requests().len();
+
+    // The next start syncs again from the first page, and completes.
+    world.restart().await;
+    *failing_at.lock().unwrap() = None;
+    let (mut rounds, stop, task) = run(&world, &listings);
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(task).await.unwrap();
+    let second = &world.gamma.requests()[cut_short..];
+    let walk: Vec<&Request> = second.iter().filter(|r| kind_of(r) == "open").collect();
+    assert!(
+        param(walk[0], "after_cursor").is_none(),
+        "from the first page"
+    );
+    assert_eq!(walk.len(), 10);
+    assert_eq!(synced_mark(&world).await.len(), 1);
+    let complete = world.gamma.requests().len();
+
+    // Ten minutes down, then a restart: no sync, and the downtime's new markets are found.
+    world.restart().await;
+    world.clock.advance(Duration::from_secs(600));
+    let (mut rounds, stop, task) = run(&world, &listings);
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        world.round(&mut rounds).await;
+    }
+    stop.stop();
+    within_a_while(task).await.unwrap();
+    let third: Vec<String> = world.gamma.requests()[complete..]
+        .iter()
+        .map(kind_of)
+        .collect();
+    assert!(
+        third
+            .iter()
+            .all(|kind| kind == "createdAt" || kind == "closedTime"),
+        "no sync and no updatedAt read after a restart: {third:?}"
+    );
+    let handed: BTreeSet<ConditionId> = listings
+        .handed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(order, _)| *order == GammaOrder::CreatedAt)
+        .map(|(_, condition)| *condition)
+        .collect();
+    let downtime = 600 / NEW_EVERY;
+    for n in 1..=u32::try_from(downtime).unwrap() {
+        assert!(handed.contains(&busy_condition(NEW, n)), "new market {n}");
+    }
+}
+
+#[tokio::test]
+async fn markets_in_use_are_read_by_condition_in_batches_and_at_most_hourly() {
+    const OPEN: u32 = 300;
+    let world = World::new().await;
+    world.data_knows(Vec::new());
+    let _served = world.busy_gamma(OPEN, Arc::new(Mutex::new(None)));
+    let lane = Lane::new(Arc::clone(&world.store));
+    let resolver = world.resolver();
+    let catalogue = world.catalogue(resolver.clone(), lane);
+    // Watched by a resolution rule: a closed market the sync of open ones never stores.
+    let watched = busy_condition(CLOSED, 5);
+    let interest = polyzing_core::rules::interest::SourceInterest {
+        markets: [(watched, 1)].into_iter().collect(),
+        ..polyzing_core::rules::interest::SourceInterest::default()
+    };
+    let (_interest, receiver) = tokio::sync::watch::channel(Arc::new(interest));
+    catalogue.watch_markets(receiver);
+    // Looked up by lifecycle, and linked by the token resolver to a trade.
+    let looked_up: Vec<ConditionId> = (0..150).map(|n| busy_condition(OLD, n)).collect();
+    within_a_while(catalogue.markets(&looked_up)).await.unwrap();
+    // Below the newest 20, which the first `createdAt` read already makes fresh.
+    let traded = busy_condition(OLD, 200);
+    let token = token(0x9a, 0x55);
+    world
+        .store
+        .put_tokens(vec![polyzing_store::markets::TokenEntry {
+            token,
+            condition_id: traded,
+            outcome: Some("Yes".to_owned()),
+            outcome_index: Some(0),
+            protocol: ProtocolVersion::CtfV1,
+            question: None,
+            slug: None,
+        }])
+        .await
+        .unwrap();
+    within_a_while(resolver.markets(&[token])).await;
+
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    let by_id = |from: usize| -> Vec<Request> {
+        world.gamma.requests()[from..]
+            .iter()
+            .filter(|request| kind_of(request) == "byid")
+            .cloned()
+            .collect()
+    };
+    let first = by_id(0);
+    let sizes: Vec<usize> = first
+        .iter()
+        .map(|request| {
+            request
+                .query
+                .iter()
+                .filter(|(key, _)| key == "condition_ids")
+                .count()
+        })
+        .collect();
+    assert_eq!(sizes, [100, 52], "152 markets in batches of at most 100");
+    assert!(
+        first
+            .iter()
+            .all(|request| param(request, "closed") == Some("any"))
+    );
+    let stored = within_a_while(catalogue.markets(&[watched, traded]))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 2, "both read by id and stored");
+
+    // Fresh for an hour: asked again, nothing is read; then only the watched market is.
+    let mark = world.gamma.requests().len();
+    within_a_while(catalogue.markets(&looked_up)).await.unwrap();
+    let rounds_per_hour = FRESH_FOR.as_secs() / CATALOGUE_EVERY.as_secs();
+    for _ in 0..rounds_per_hour - 1 {
+        world.round(&mut rounds).await;
+    }
+    assert!(by_id(mark).is_empty(), "nothing read by id within the hour");
+    world.round(&mut rounds).await;
+    let again = by_id(mark);
+    assert_eq!(again.len(), 1);
+    let asked: Vec<&str> = again[0]
+        .query
+        .iter()
+        .filter(|(key, _)| key == "condition_ids")
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(asked, [watched.to_string()]);
+    stop.stop();
+    within_a_while(running).await.unwrap();
 }

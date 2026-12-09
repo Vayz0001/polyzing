@@ -12,7 +12,8 @@
 //!
 //! Tags and end dates come from the catalogue's market, when the store holds it; the question too,
 //! else `/v2/tokens`' title. Market rows are cached by condition, absent ones too, and the
-//! catalogue refreshes the cache whenever it writes a market.
+//! catalogue refreshes the cache whenever it writes a market. Every market a lookup links to is
+//! reported to the catalogue as in use, which reads it by id when it is not fresh.
 //!
 //! A connector subject naming a PositionManager combo id gets `MarketLink::Combo` of its
 //! condition without any lookup: `/v2/tokens` never knows a combo.
@@ -44,6 +45,7 @@ use crate::clob::MarketHint;
 use crate::data_api::MarketResolver;
 use crate::data_api::client::{DataApiClient, TokenBatch};
 use crate::data_api::types::TokenRow;
+use crate::gamma::catalogue::Demand;
 
 /// How many token entries the resolver keeps in memory.
 pub const TOKEN_CAPACITY: usize = 200_000;
@@ -164,6 +166,8 @@ struct Inner {
     store: Arc<dyn DynStore>,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
+    /// The catalogue's markets in use, once a catalogue is built on this resolver.
+    demand: Mutex<Option<Arc<Demand>>>,
     lookups: AtomicU64,
     unresolved: AtomicU64,
 }
@@ -251,6 +255,7 @@ impl TokenResolver {
                     collecting: None,
                     in_flight: HashMap::new(),
                 }),
+                demand: Mutex::new(None),
                 lookups: AtomicU64::new(0),
                 unresolved: AtomicU64::new(0),
             }),
@@ -294,6 +299,15 @@ impl TokenResolver {
                 self.inner.join_batch(&mut state, *token, true);
             }
         }
+    }
+
+    /// Reports the markets lookups link to as in use to `demand`, replacing any before it.
+    pub(crate) fn set_demand(&self, demand: Arc<Demand>) {
+        *self
+            .inner
+            .demand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(demand);
     }
 
     /// Takes in markets the catalogue just stored: their outcome tokens become known and their
@@ -563,6 +577,14 @@ impl Inner {
         &self,
         conditions: &[ConditionId],
     ) -> HashMap<ConditionId, Option<Arc<CatalogueMarket>>> {
+        let demand = self
+            .demand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(demand) = demand {
+            demand.need(conditions);
+        }
         let mut rows = HashMap::new();
         let mut missing = Vec::new();
         {

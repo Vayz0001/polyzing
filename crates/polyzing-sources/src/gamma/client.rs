@@ -1,5 +1,6 @@
 //! Typed `/markets/keyset` calls with both versions, `include_tag`, `_cb`, the incremental
-//! orderings, and connect retries for TLS resets (A §3.5, §3.11).
+//! orderings, reads by condition ("Gamma by id", A §3.2), and connect retries for TLS resets
+//! (A §3.5, §3.11).
 //!
 //! Every read asks for `version=v1&version=v2` (Gamma's default has changed under its own docs)
 //! and `include_tag=true`, and carries `_cb` because Gamma's CDN caches listings for 300 s.
@@ -10,6 +11,7 @@
 use std::sync::Arc;
 
 use polyzing_core::clock::Clock;
+use polyzing_core::ids::ConditionId;
 use polyzing_core::seams::GammaOrder;
 use polyzing_net::budget::{Budget, GAMMA_MARKETS};
 use polyzing_net::http::HttpClient;
@@ -26,6 +28,13 @@ pub struct GammaLimit(u8);
 impl GammaLimit {
     /// 100 markets, the most Gamma allows.
     pub const MAX: Self = Self(100);
+
+    /// 20 markets: the catalogue's incremental reads, sized to what is new between two of
+    /// them.
+    pub const INCREMENTAL: Self = Self(20);
+
+    /// One market: the newest of an ordering, and nothing else.
+    pub const ONE: Self = Self(1);
 
     /// `markets` markets, or `None` outside 1 to 100.
     #[must_use]
@@ -52,6 +61,38 @@ pub enum GammaListing {
     /// Newest first by one ordering, for the incremental reads: open markets by `updatedAt` or
     /// `createdAt`, closed ones by `closedTime`.
     Newest(GammaOrder),
+}
+
+/// 1 to 100 distinct conditions for one read by condition, in first-seen order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GammaConditions(Vec<ConditionId>);
+
+impl GammaConditions {
+    /// The most conditions one read takes: Gamma's limit per identifier filter.
+    pub const MAX: usize = 100;
+
+    /// The distinct conditions of `conditions`, or `None` for none or more than
+    /// [`Self::MAX`].
+    #[must_use]
+    pub fn new(conditions: impl IntoIterator<Item = ConditionId>) -> Option<Self> {
+        let mut kept: Vec<ConditionId> = Vec::new();
+        for condition in conditions {
+            if kept.contains(&condition) {
+                continue;
+            }
+            if kept.len() == Self::MAX {
+                return None;
+            }
+            kept.push(condition);
+        }
+        (!kept.is_empty()).then_some(Self(kept))
+    }
+
+    /// The conditions.
+    #[must_use]
+    pub fn conditions(&self) -> &[ConditionId] {
+        &self.0
+    }
 }
 
 /// The Gamma client. Clones share connections and budgets.
@@ -109,6 +150,39 @@ impl GammaClient {
         if let Some(cursor) = cursor {
             params.push(("after_cursor", cursor.as_str().to_owned()));
         }
+        self.read(params).await
+    }
+
+    /// The markets of `conditions`, open or closed (`closed=any`, which Gamma allows only
+    /// with an identifier filter): "Gamma by id". One condition is one market, so they fit one
+    /// page and no cursor is followed.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`] when the page could not be read.
+    pub async fn markets_by_condition(
+        &self,
+        conditions: &GammaConditions,
+    ) -> Result<GammaPage, ApiError> {
+        let mut params = vec![
+            ("version", "v1".to_owned()),
+            ("version", "v2".to_owned()),
+            ("include_tag", "true".to_owned()),
+            ("limit", GammaLimit::MAX.get().to_string()),
+            ("closed", "any".to_owned()),
+        ];
+        params.extend(
+            conditions
+                .conditions()
+                .iter()
+                .map(|condition| ("condition_ids", condition.to_string())),
+        );
+        self.read(params).await
+    }
+
+    /// One `/markets/keyset` page with `params` and a cache buster, from the `/markets`
+    /// budget.
+    async fn read(&self, mut params: Vec<(&str, String)>) -> Result<GammaPage, ApiError> {
         params.push(self.fetch.cache_buster());
         let url = self.fetch.url("/markets/keyset", &params);
         let body = self.fetch.get(url, &[GAMMA_MARKETS]).await?;
@@ -118,6 +192,11 @@ impl GammaClient {
         self.fetch.report("gamma_markets", &notes);
         let page = parsed?;
         count_rejected("gamma_markets", &page.markets);
+        if page.untradeable > 0 {
+            let count = u64::try_from(page.untradeable).unwrap_or(u64::MAX);
+            metrics::counter!("gamma_markets_untradeable_total").increment(count);
+            tracing::debug!(count, "skipped markets with no condition and no token ids");
+        }
         Ok(page)
     }
 }

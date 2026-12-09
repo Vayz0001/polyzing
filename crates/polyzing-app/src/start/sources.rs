@@ -449,6 +449,7 @@ pub(crate) async fn start_observed(
     });
 
     let interest = ctx.engine.source_interest();
+    catalogue.watch_markets(interest.clone());
     let initial = Arc::clone(&interest.borrow());
     let chain = start_chain(
         Shared {
