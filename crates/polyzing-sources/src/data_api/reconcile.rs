@@ -68,6 +68,17 @@
 //!   after the facts it covers. The 60 s publication lag lets a row the API publishes late be
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
 //!   again. A feed never reconciled starts 60 s before the reconciler first started.
+//! - **Bounded walks.** A hold keeps `reconciled_through` back so a restart reads the row again,
+//!   but a walk reads back only to what this run already read and judged: a held row it does not
+//!   read is judged again from the rows it was held with. So a row waiting on its receipt, for up
+//!   to the 2 h a walk reaches, never makes each walk read further back. Only a row a receipt
+//!   found is read again while it waits for its legs, at most [`FOUND_WAIT`].
+//! - **Before the chain covered it.** A feed reconciled for the first time reads rows from the
+//!   minute before this run started, when no chain filter covered them yet (the filters start
+//!   with the app). Such a row, older than S1's coverage and its wallet's as the stored
+//!   `covered_from` blocks say, is settled without a receipt or a count. Each would otherwise be
+//!   asked as API only: with S1 on, about 1,500 taker rows on a first start, asked 20 a read
+//!   while they held `reconciled_through` for about 20 minutes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
@@ -211,6 +222,9 @@ where
         counts: ReconcileStats::default(),
         started,
         marks: None,
+        read_through: None,
+        first: FirstRun::default(),
+        covered: HashMap::new(),
         judged: HashMap::new(),
         held: HashMap::new(),
         scanned: None,
@@ -245,6 +259,58 @@ impl Marks {
         } else {
             self.full
         }
+    }
+}
+
+/// What a judgement knows besides the rows: the recorded S1 gaps, where the chain filters began
+/// covering, and how far back no later walk reads each feed.
+struct Known<'a> {
+    gaps: &'a [(UtcMillis, UtcMillis)],
+    reach: &'a Reach,
+    floors: Marks,
+}
+
+/// Which feeds this run reconciles for the first time, with no stored `reconciled_through`.
+#[derive(Clone, Copy, Debug, Default)]
+struct FirstRun {
+    taker: bool,
+    full: bool,
+}
+
+/// Where the chain filters began covering, for the rows that a feed reconciled for the first time
+/// reads from before this run started. The filters start with the app, so such a row may be older
+/// than every filter that would have seen its leg: the chain was never to find it, and asking its
+/// receipt only costs a call. On a first start with S1 that was every taker row of the minute
+/// before, about 1,500 rows, asked 20 a read while they held `reconciled_through` back.
+#[derive(Debug, Default)]
+struct Reach {
+    /// When this run started, while a feed reconciled for the first time still reads rows before
+    /// it; `None` once none does, and every row counts as covered.
+    started: Option<UtcMillis>,
+    first: FirstRun,
+    /// When S1 began covering, while it runs: it sees every taker leg, whatever the wallet.
+    trades: Option<UtcMillis>,
+    /// When each followed wallet's filters began covering: they see its legs in either role.
+    wallets: HashMap<Wallet, UtcMillis>,
+}
+
+impl Reach {
+    /// Whether `group` may be a leg the chain covered. A full-feed row may be a taker's fill
+    /// too, so S1 covers it as well.
+    fn covers(&self, rows: &Rows, group: &RowGroup) -> bool {
+        let at = group_at(group);
+        let first = (group.taker.is_empty() || self.first.taker)
+            && (group.full.is_empty() || self.first.full);
+        if !first || self.started.is_none_or(|started| at > started) {
+            return true;
+        }
+        let trades = rows.takers && self.trades.is_some_and(|from| from <= at);
+        let wallet = rows.followed.contains(&group.key.wallet)
+            && self
+                .wallets
+                .get(&group.key.wallet)
+                .is_some_and(|from| *from <= at);
+        trades || wallet
     }
 }
 
@@ -283,8 +349,8 @@ impl Held {
         rows.wants(wallet, self.taker || self.taker_leg)
             && match self.why {
                 Why::Receipt(_) => now.saturating_duration_since(self.at) < MAX_WALK_BACK,
-                Why::Found => now.saturating_duration_since(self.since) < FOUND_WAIT,
-                Why::Deferred => true,
+                Why::Found(_) => now.saturating_duration_since(self.since) < FOUND_WAIT,
+                Why::Deferred(_) => true,
             }
     }
 
@@ -312,17 +378,17 @@ impl Held {
     }
 }
 
-/// Why a row is held.
+/// Why a row is held, with its rows, to judge it again from once no walk reads it.
 #[derive(Debug)]
 enum Why {
-    /// Its receipt has not answered: one failed, or was past a read's limit. Its rows, to ask it
-    /// again from while the walk is skipped.
+    /// Its receipt has not answered: one failed, or was past a read's limit. Its rows also ask it
+    /// again while the walk is skipped.
     Receipt(RowGroup),
     /// A receipt found it on chain; the legs the chain task sends are not in `seen_facts` yet.
-    Found,
+    Found(RowGroup),
     /// Not on chain; its Data API leg waits for a walk to build it: the builder refused it until
     /// its rows tell it, or its receipt answered while the walk was skipped.
-    Deferred,
+    Deferred(RowGroup),
 }
 
 /// A chain leg below the cursor no row has shown yet.
@@ -405,6 +471,15 @@ struct State<S> {
     /// When it started.
     started: UtcMillis,
     marks: Option<Marks>,
+    /// How far this run's walks read and judged both feeds: every row at or before it is settled,
+    /// or held here with its rows. Walks read back only to it, whatever holds keep
+    /// `reconciled_through` below it, so a row that waits does not make them grow.
+    read_through: Option<UtcMillis>,
+    /// Which feeds this run reconciles for the first time, once `marks` were read.
+    first: FirstRun,
+    /// The first block of each running filter the reach was read for, with its time estimated
+    /// from the cursor it was first seen at, which is then nearest to it.
+    covered: HashMap<ChainFilter, (BlockNumber, UtcMillis)>,
     /// Keys judged, by row time, until `reconciled_through` passes them.
     judged: HashMap<RowKey, UtcMillis>,
     /// The rows held below `reconciled_through`, and why. One a walk does not read stays until
@@ -496,26 +571,36 @@ where
         let now = self.deps.clock.now();
         self.scan(cursor, takers, &followed, now).await;
         // A feed reconciled through the eligible time has nothing to compare until the cursor
-        // moves: reading it again would only read further back each turn of a finality stall.
+        // moves. One held below it is walked again, but only back to what this run read.
         let due = |feed: TradeFeed| marks.of(feed) < eligible;
         if !due(TradeFeed::Taker) && !due(TradeFeed::Full) {
             self.settle_chain_only(marks, now);
             return Ok(());
         }
+        let floors = self.floors(marks);
         let Some(gaps) = self.s1_gaps(cursor, now).await else {
             self.count(Count::FailedRead);
             return Ok(());
         };
+        let Some(reach) = self.reach(cursor, floors, takers, &followed).await else {
+            self.count(Count::FailedRead);
+            return Ok(());
+        };
+        let known = Known {
+            gaps: &gaps,
+            reach: &reach,
+            floors,
+        };
         if self.receipt_bound == Some(cursor) {
             return self
-                .ask_again(takers, followed, &gaps, cursor, marks, now)
+                .ask_again(takers, followed, &known, cursor, marks, now)
                 .await;
         }
         let full = self
-            .walk(TradeFeed::Full, marks.full, due(TradeFeed::Full))
+            .walk(TradeFeed::Full, floors.full, due(TradeFeed::Full))
             .await;
         let taker = self
-            .walk(TradeFeed::Taker, marks.taker, due(TradeFeed::Taker))
+            .walk(TradeFeed::Taker, floors.taker, due(TradeFeed::Taker))
             .await;
         let both = Read { full, taker };
         self.count(Count::Read);
@@ -539,28 +624,29 @@ where
         // A row held for its receipt that this walk did not read, its wallet unfollowed while S1
         // still wants it say, takes its turn in the receipt queue from the rows it was held with:
         // while the cursor moves, no receipts-only turn would ask it.
-        let waiting = self.waiting(&rows, now);
+        let waiting = self.waiting(&rows, floors, now);
         rows.kept = waiting.iter().map(|group| group.key).collect();
         rows.groups.extend(waiting);
-        let Some(holds) = self.judge(&rows, &gaps, cursor, marks, now).await? else {
+        let Some(holds) = self.judge(&rows, &known, cursor, now).await? else {
             self.count(Count::FailedRead);
             return Ok(());
         };
         let reads = [
-            (TradeFeed::Taker, taker.through),
-            (TradeFeed::Full, full.through),
+            (TradeFeed::Taker, taker.through, due(TradeFeed::Taker)),
+            (TradeFeed::Full, full.through, due(TradeFeed::Full)),
         ];
         let mut next = marks;
-        for (feed, read_at) in reads {
+        let mut read_through: Option<UtcMillis> = None;
+        for (feed, read_at, walked) in reads {
             let hold = holds
                 .iter()
                 .filter(|(held, _)| *held == feed)
                 .map(|(_, at)| at.saturating_sub(Duration::from_millis(1)))
                 .min();
-            let through = read_at
-                .saturating_sub(PUBLICATION_LAG)
-                .min(eligible)
-                .min(hold.unwrap_or(eligible));
+            let unheld = read_at.saturating_sub(PUBLICATION_LAG).min(eligible);
+            let read = if walked { unheld } else { floors.of(feed) };
+            read_through = Some(read_through.map_or(read, |through| through.min(read)));
+            let through = unheld.min(hold.unwrap_or(eligible));
             if through > marks.of(feed) {
                 self.deps
                     .facts
@@ -576,6 +662,7 @@ where
             }
         }
         self.marks = Some(next);
+        self.read_through = self.read_through.max(read_through);
         self.settle_chain_only(next, now);
         let lowest = next.lowest();
         self.judged.retain(|_, at| *at > lowest);
@@ -591,7 +678,7 @@ where
         &mut self,
         takers: bool,
         followed: BTreeSet<Wallet>,
-        gaps: &[(UtcMillis, UtcMillis)],
+        known: &Known<'_>,
         cursor: ChainBlock,
         marks: Marks,
         now: UtcMillis,
@@ -602,9 +689,9 @@ where
             takers,
             followed,
         };
-        rows.groups = self.waiting(&rows, now);
+        rows.groups = self.waiting(&rows, known.floors, now);
         rows.kept = rows.groups.iter().map(|group| group.key).collect();
-        let judged = self.judge(&rows, gaps, cursor, marks, now).await?;
+        let judged = self.judge(&rows, known, cursor, now).await?;
         if judged.is_none() {
             self.count(Count::FailedRead);
         }
@@ -612,22 +699,102 @@ where
         Ok(())
     }
 
-    /// The rows held for their receipts that the walks would still hold and `rows` lack, oldest
-    /// first: one no rule wants, or older than a walk reaches, is dropped by the judgement instead
-    /// of asked again.
-    fn waiting(&self, rows: &Rows, now: UtcMillis) -> Vec<RowGroup> {
+    /// The held rows that the walks would still hold and `rows` lack, oldest first: those held
+    /// for their receipts, and the others at or before the walks' `floors`, which no walk reads
+    /// again. One no rule wants, or older than a walk reaches, is dropped by the judgement
+    /// instead of asked again.
+    fn waiting(&self, rows: &Rows, floors: Marks, now: UtcMillis) -> Vec<RowGroup> {
         let read: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
+        let unread = |held: &Held| held.at <= floors.lowest();
         let mut groups: Vec<RowGroup> = self
             .held
             .iter()
             .filter(|(key, held)| !read.contains(key) && held.kept(key.wallet, rows, now))
             .filter_map(|(_, held)| match &held.why {
                 Why::Receipt(group) => Some(group.clone()),
-                Why::Found | Why::Deferred => None,
+                Why::Found(group) | Why::Deferred(group) => unread(held).then(|| group.clone()),
             })
             .collect();
         groups.sort_by_key(group_at);
         groups
+    }
+
+    /// Where each feed's walk reads back to: its `reconciled_through`, or how far this run read it
+    /// already when that is later. A row a receipt found is read again while it waits for its
+    /// legs, at most [`FOUND_WAIT`], so a row of its transaction the API publishes meanwhile is
+    /// read beside it; a row waiting on its receipt is not, however long it waits.
+    fn floors(&self, marks: Marks) -> Marks {
+        let found = self
+            .held
+            .values()
+            .filter(|held| matches!(held.why, Why::Found(_)))
+            .map(|held| held.at.saturating_sub(Duration::from_millis(1)))
+            .min();
+        let read = match (self.read_through, found) {
+            (Some(read), Some(found)) => Some(read.min(found)),
+            (read, _) => read,
+        };
+        let floor = |mark: UtcMillis| read.map_or(mark, |read| read.max(mark));
+        Marks {
+            taker: floor(marks.taker),
+            full: floor(marks.full),
+        }
+    }
+
+    /// Where the chain filters began covering, read from the store while a feed reconciled for
+    /// the first time still reads rows from before this run started. `None` while the store
+    /// fails.
+    async fn reach(
+        &mut self,
+        cursor: ChainBlock,
+        floors: Marks,
+        takers: bool,
+        followed: &BTreeSet<Wallet>,
+    ) -> Option<Reach> {
+        let first = self.first;
+        let before = |reads: bool, floor: UtcMillis| reads && floor < self.started;
+        if !before(first.taker, floors.taker) && !before(first.full, floors.full) {
+            self.covered.clear();
+            return Some(Reach::default());
+        }
+        let keys: Vec<CursorKey> = takers
+            .then_some(ChainFilter::Trades)
+            .into_iter()
+            .chain(followed.iter().map(|wallet| ChainFilter::Wallet(*wallet)))
+            .map(CursorKey::CoveredFrom)
+            .collect();
+        let stored = match self.deps.store.source_cursors(&keys).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                warn!(%error, "chain coverage could not be read; the read waits");
+                return None;
+            }
+        };
+        let mut reach = Reach {
+            started: Some(self.started),
+            first,
+            ..Reach::default()
+        };
+        let mut covered = HashMap::with_capacity(stored.len());
+        for stored in stored {
+            let SourceCursor::CoveredFrom { filter, from } = stored else {
+                continue;
+            };
+            let at = match self.covered.get(&filter) {
+                Some((seen, at)) if *seen == from => *at,
+                _ => block_time(cursor, from),
+            };
+            covered.insert(filter, (from, at));
+            match filter {
+                ChainFilter::Trades => reach.trades = Some(at),
+                ChainFilter::Wallet(wallet) => {
+                    reach.wallets.insert(wallet, at);
+                }
+                ChainFilter::Resolutions => {}
+            }
+        }
+        self.covered = covered;
+        Some(reach)
     }
 
     /// `feed` read newest first back to `mark` when `due`; else a walk that read nothing and
@@ -693,19 +860,21 @@ where
         };
         let fresh = self.started.saturating_sub(PUBLICATION_LAG);
         let of = |wanted: TradeFeed| {
-            stored
-                .iter()
-                .find_map(|cursor| match *cursor {
-                    SourceCursor::ReconciledThrough { feed, through } if feed == wanted => {
-                        Some(through)
-                    }
-                    _ => None,
-                })
-                .unwrap_or(fresh)
+            stored.iter().find_map(|cursor| match *cursor {
+                SourceCursor::ReconciledThrough { feed, through } if feed == wanted => {
+                    Some(through)
+                }
+                _ => None,
+            })
+        };
+        let (taker, full) = (of(TradeFeed::Taker), of(TradeFeed::Full));
+        self.first = FirstRun {
+            taker: taker.is_none(),
+            full: full.is_none(),
         };
         let marks = Marks {
-            taker: of(TradeFeed::Taker),
-            full: of(TradeFeed::Full),
+            taker: taker.unwrap_or(fresh),
+            full: full.unwrap_or(fresh),
         };
         self.marks = Some(marks);
         Some(marks)
@@ -806,11 +975,11 @@ where
     async fn judge(
         &mut self,
         rows: &Rows,
-        gaps: &[(UtcMillis, UtcMillis)],
+        known: &Known<'_>,
         cursor: ChainBlock,
-        marks: Marks,
         now: UtcMillis,
     ) -> Result<Option<Vec<(TradeFeed, UtcMillis)>>, EngineStopped> {
+        let floors = known.floors;
         self.judgements = self.judgements.saturating_add(1);
         let keys: Vec<FactKey> = rows
             .groups
@@ -836,7 +1005,7 @@ where
         let mut compared: Vec<&RowGroup> = Vec::new();
         let mut unfound: Vec<RowGroup> = Vec::new();
         for group in &rows.groups {
-            let verdict = self.compare(rows, group, &seen, gaps, now).await?;
+            let verdict = self.compare(rows, group, &seen, known, now).await?;
             match verdict {
                 Verdict::Done => {
                     if sizes(rows, group, &seen) {
@@ -848,7 +1017,7 @@ where
                 Verdict::Ask => wanting.push(group),
                 Verdict::Held { .. } => {
                     walk_again = true;
-                    holds.extend(self.hold(Why::Found, group, now));
+                    holds.extend(self.hold(Why::Found(group.clone()), group, now));
                 }
             }
         }
@@ -898,12 +1067,12 @@ where
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
                 // walk this answer resumes builds its leg from fresh rows, asking no receipt.
                 Some(Verdict::Build) if rows.kept.contains(&group.key) => {
-                    holds.extend(self.hold(Why::Deferred, group, now));
+                    holds.extend(self.hold(Why::Deferred(group.clone()), group, now));
                 }
                 Some(Verdict::Build) => unfound.push(group.clone()),
                 Some(Verdict::Held { taker_leg }) => {
                     walk_again = true;
-                    holds.extend(self.hold(Why::Found, group, now));
+                    holds.extend(self.hold(Why::Found(group.clone()), group, now));
                     if let Some(held) = self.held.get_mut(&group.key) {
                         held.taker_leg |= taker_leg;
                         for role in shown {
@@ -936,7 +1105,7 @@ where
             match why {
                 // No later walk of the taker feed reads back to its time: the role stays
                 // unknown, and holding it would hold reconciled_through until the walk cap.
-                Some(Unbuilt::RoleUnknown) if marks.taker >= group_at(group) => {
+                Some(Unbuilt::RoleUnknown) if floors.taker >= group_at(group) => {
                     warn!(
                         tx = %group.key.tx,
                         wallet = %group.key.wallet,
@@ -946,7 +1115,7 @@ where
                     self.settled(group);
                 }
                 Some(_) => {
-                    holds.extend(self.hold(Why::Deferred, group, now));
+                    holds.extend(self.hold(Why::Deferred(group.clone()), group, now));
                     walk_again = true;
                 }
                 None => self.settled(group),
@@ -964,7 +1133,7 @@ where
             .iter()
             .filter(|(key, held)| {
                 !judged_now.contains(key)
-                    && matches!(held.why, Why::Found)
+                    && matches!(held.why, Why::Found(_))
                     && now.saturating_duration_since(held.since) >= FOUND_WAIT
             })
             .map(|(key, held)| (*key, held.at))
@@ -1026,7 +1195,7 @@ where
     fn found(&self, key: &RowKey) -> Option<&Held> {
         self.held
             .get(key)
-            .filter(|held| matches!(held.why, Why::Found))
+            .filter(|held| matches!(held.why, Why::Found(_)))
     }
 
     /// Compares one group with the chain legs `seen_facts` holds of its key.
@@ -1035,7 +1204,7 @@ where
         rows: &Rows,
         group: &RowGroup,
         seen: &HashMap<FactKey, SeenFact>,
-        gaps: &[(UtcMillis, UtcMillis)],
+        known: &Known<'_>,
         now: UtcMillis,
     ) -> Result<Verdict, EngineStopped> {
         let provisional = |role: Role| {
@@ -1074,7 +1243,7 @@ where
         if self
             .held
             .get(&group.key)
-            .is_some_and(|held| matches!(held.why, Why::Deferred))
+            .is_some_and(|held| matches!(held.why, Why::Deferred(_)))
         {
             return Ok(Verdict::Build);
         }
@@ -1082,11 +1251,15 @@ where
         let provisional_any = provisional(Role::Taker) || provisional(Role::Maker);
         if !provisional_any
             && !rows.followed.contains(&group.key.wallet)
-            && gaps
+            && known
+                .gaps
                 .iter()
                 .any(|(from, through)| *from <= at && at <= *through)
         {
             self.count(Count::InGap);
+            return Ok(Verdict::Done);
+        }
+        if !provisional_any && !known.reach.covers(rows, group) {
             return Ok(Verdict::Done);
         }
         Ok(Verdict::Ask)
