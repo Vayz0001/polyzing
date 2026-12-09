@@ -50,6 +50,7 @@ use polyzing_core::seams::{EdgeRefused, EdgeSink, EngineStopped};
 use polyzing_net::backoff::{Backoff, CONNECT};
 use polyzing_net::ws::{
     Frame, Reader, ReaderEvent, ReaderLimits, WsConnector, WsError, WsStream, connect_with_retry,
+    local_addr,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -781,11 +782,16 @@ impl Shard {
     /// Serves one connected socket until it ends.
     async fn serve(&mut self, stream: WsStream, breaks: &mut Backoff) -> Ended {
         let clock = Arc::clone(&self.deps.clock);
+        let local = local_addr(&stream);
         let (sink, stream) = stream.split();
         let counters = Arc::clone(&self.counters);
         let stream = stream.inspect(move |_| bump(&counters.received, 1));
-        let mut reader =
-            Reader::spawn(stream, Arc::clone(&clock), ReaderLimits::new(READER_FRAMES));
+        let mut reader = Reader::spawn_with_local(
+            stream,
+            local,
+            Arc::clone(&clock),
+            ReaderLimits::new(READER_FRAMES),
+        );
         let (outgoing, queued) = mpsc::unbounded_channel();
         let (pings, mut pinged) = mpsc::unbounded_channel();
         let mut writer = JoinSet::new();

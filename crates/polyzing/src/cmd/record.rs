@@ -63,7 +63,7 @@ use polyzing_store::error::StoreError;
 use polyzing_store::rules::{RuleStore as _, StoredRule};
 use polyzing_store::tenancy::TenantStore as _;
 use polyzing_store_sqlite::store::SqliteStore;
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use url::Url;
 
 use self::format::{Counted, Halt, SharedOrigin, Targets, Written};
@@ -971,32 +971,17 @@ fn alert_lines(
                 .find(|rule| rule.id == first.transition.rule_id)
                 .filter(|rule| !rule.built_in)?;
             let latest = latest.as_ref().unwrap_or(&first);
-            let key = first.fact_key.as_str();
-            let fact = key
-                .strip_prefix(&format!("sig:{}:", first.transition.rule_id))
-                .map_or_else(|| key.to_owned(), |rest| format!("sig:{rest}"));
-            let facts = &first.transition.facts;
-            Some(AlertLine {
-                rule: rule.current.body.name.to_string(),
-                kind: rule.current.body.trigger.kind.as_str().to_owned(),
-                fact,
-                wallet: text_fact(facts, "wallet"),
-                token: text_fact(facts, "token"),
-                market: text_fact(facts, "market"),
-                tx: text_fact(facts, "tx"),
-                block: facts.get("block").and_then(Value::as_u64),
-                severity: latest.transition.severity.as_str().to_owned(),
-                transition: latest.transition.kind.type_name().to_owned(),
-            })
+            Some(AlertLine::of(
+                &rule.current.body.name.to_string(),
+                rule.current.body.trigger.kind.as_str(),
+                &first.fact_key,
+                &first.transition,
+                &latest.transition,
+            ))
         })
         .collect();
     lines.sort();
     lines
-}
-
-/// The fact `name` when it is text.
-fn text_fact(facts: &Map<String, Value>, name: &str) -> Option<String> {
-    facts.get(name).and_then(Value::as_str).map(str::to_owned)
 }
 
 #[cfg(test)]

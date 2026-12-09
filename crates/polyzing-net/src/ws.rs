@@ -21,6 +21,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -350,6 +351,17 @@ struct Counters {
     buffered: AtomicUsize,
 }
 
+/// The local address of `stream`'s connection, if the OS still has it: what
+/// [`Reader::spawn_with_local`] tells a recording tap.
+#[must_use]
+pub fn local_addr(stream: &WsStream) -> Option<SocketAddr> {
+    let tcp = match stream.get_ref() {
+        MaybeTlsStream::Plain(tcp) => tcp,
+        MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+    };
+    tcp.local_addr().ok()
+}
+
 /// The reading task of one socket and the consumer's end of its buffer. Dropping it stops the
 /// task.
 #[derive(Debug)]
@@ -369,6 +381,22 @@ impl Reader {
     where
         S: Stream<Item = Result<Message, tokio_websockets::Error>> + Send + Unpin + 'static,
     {
+        Self::spawn_with_local(stream, None, clock, limits)
+    }
+
+    /// As [`Reader::spawn`], for a connection whose local end is `local` ([`local_addr`]): a
+    /// recording tap is told it, so a test can tell which of its server's sockets this reader
+    /// reads.
+    #[must_use]
+    pub fn spawn_with_local<S>(
+        stream: S,
+        local: Option<SocketAddr>,
+        clock: Arc<dyn Clock>,
+        limits: ReaderLimits,
+    ) -> Self
+    where
+        S: Stream<Item = Result<Message, tokio_websockets::Error>> + Send + Unpin + 'static,
+    {
         let (events_tx, events) = mpsc::channel(limits.frames.get().min(MAX_READER_BUFFER));
         let counters = Arc::new(Counters::default());
         let buffer = Buffer {
@@ -376,7 +404,7 @@ impl Reader {
             counters: Arc::clone(&counters),
             byte_limit: limits.bytes,
         };
-        let task = tokio::spawn(read(stream, buffer, Arc::clone(&clock)));
+        let task = tokio::spawn(read(stream, local, buffer, Arc::clone(&clock)));
         Self {
             events,
             counters,
@@ -469,12 +497,15 @@ impl Buffer {
 
 /// The reader task: reads every frame as it comes, never waiting for the consumer, and reports
 /// what it had to drop as soon as the buffer has a free slot again.
-async fn read<S>(mut stream: S, buffer: Buffer, clock: Arc<dyn Clock>)
+async fn read<S>(mut stream: S, local: Option<SocketAddr>, buffer: Buffer, clock: Arc<dyn Clock>)
 where
     S: Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
 {
     let mut unreported: u64 = 0;
     let socket = crate::tap::next_socket();
+    if let Some(local) = local {
+        crate::tap::report_socket(&clock, socket, local);
+    }
     let end = loop {
         tokio::select! {
             biased;

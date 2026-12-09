@@ -42,16 +42,19 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use polyzing_core::clock::{Clock, UtcMillis};
+use polyzing_core::event::alert::AlertTransition;
+use polyzing_core::event::fact::FactKey;
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
 use crate::http::{ClientKind, HttpError, Response, TransportError};
@@ -72,6 +75,11 @@ pub trait Tap: Send + Sync {
 
     /// One text or close frame a socket reader received.
     fn frame(&self, frame: &TappedFrame<'_>);
+
+    /// A socket reader that was told its connection's local address `local` starts: its frames
+    /// come as [`TappedFrame::socket`] `socket`, and before this call none do. A test's server
+    /// sees `local` as its peer's address, so it can tell which of its sockets the reader reads.
+    fn socket(&self, _socket: u64, _local: SocketAddr) {}
 
     /// A socket reader's buffer had no room for `dropped` frames it had received.
     fn reader_dropped(&self, dropped: u64);
@@ -365,6 +373,14 @@ pub(crate) fn report_frame(clock: &Arc<dyn Clock>, socket: u64, frame: &Frame) {
     });
 }
 
+/// The hook as a [`crate::ws::Reader`] task told its connection's local address starts: reports
+/// the address to the tap of `clock`, if one is installed.
+pub(crate) fn report_socket(clock: &Arc<dyn Clock>, socket: u64, local: SocketAddr) {
+    if let Some(tap) = tap_for(clock) {
+        tap.socket(socket, local);
+    }
+}
+
 /// The hook after the [`crate::ws::Reader`] task offers a frame to its buffer: reports the frames
 /// the buffer dropped, if any, to the tap of `clock`.
 pub(crate) fn report_reader_drops(clock: &Arc<dyn Clock>, dropped: u64) {
@@ -656,6 +672,44 @@ pub struct AlertLine {
     pub severity: String,
     /// The latest transition, such as `alert.fired`.
     pub transition: String,
+}
+
+impl AlertLine {
+    /// The line of an alert of the rule named `rule` with trigger kind `kind` on `fact`, from
+    /// its `first` and `latest` transitions: a detector edge's fact key drops its rule id, the
+    /// evidence comes from the first transition's facts, and the severity and transition from the
+    /// latest.
+    #[must_use]
+    pub fn of(
+        rule: &str,
+        kind: &str,
+        fact: &FactKey,
+        first: &AlertTransition,
+        latest: &AlertTransition,
+    ) -> Self {
+        let key = fact.as_str();
+        let fact = key
+            .strip_prefix(&format!("sig:{}:", first.rule_id))
+            .map_or_else(|| key.to_owned(), |rest| format!("sig:{rest}"));
+        let facts = &first.facts;
+        Self {
+            rule: rule.to_owned(),
+            kind: kind.to_owned(),
+            fact,
+            wallet: text_fact(facts, "wallet"),
+            token: text_fact(facts, "token"),
+            market: text_fact(facts, "market"),
+            tx: text_fact(facts, "tx"),
+            block: facts.get("block").and_then(Value::as_u64),
+            severity: latest.severity.as_str().to_owned(),
+            transition: latest.kind.type_name().to_owned(),
+        }
+    }
+}
+
+/// The fact `name` when it is text.
+fn text_fact(facts: &Map<String, Value>, name: &str) -> Option<String> {
+    facts.get(name).and_then(Value::as_str).map(str::to_owned)
 }
 
 /// Why a recording stopped.
@@ -987,6 +1041,8 @@ mod tests {
         seen: Mutex<Vec<String>>,
         requests: Mutex<Vec<String>>,
         dropped: AtomicU64,
+        /// The socket number of each frame, in order.
+        frame_sockets: Mutex<Vec<u64>>,
     }
 
     impl Collect {
@@ -996,6 +1052,7 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 dropped: AtomicU64::new(0),
+                frame_sockets: Mutex::new(Vec::new()),
             })
         }
 
@@ -1035,6 +1092,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("frame {:?}", frame.payload));
+            self.frame_sockets.lock().unwrap().push(frame.socket);
+        }
+
+        fn socket(&self, socket: u64, local: SocketAddr) {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("socket {socket} {local}"));
         }
 
         fn reader_dropped(&self, dropped: u64) {
@@ -1147,6 +1212,37 @@ mod tests {
             "the tap sees a frame before the buffer"
         );
         drop(reader);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn a_reader_told_its_local_address_reports_it_before_its_frames() {
+        let _turn = INSTALLING.lock().await;
+        let clock = clock();
+        let tap = Collect::new(&clock);
+        let guard = install(Arc::clone(&tap) as Arc<dyn Tap>).unwrap();
+        let local = SocketAddr::from(([127, 0, 0, 1], 18_123));
+        let limits = ReaderLimits::new(std::num::NonZeroUsize::MIN.saturating_add(1));
+        let frames = stream::iter(vec![Ok(Message::text("one"))]);
+        let mut told = Reader::spawn_with_local(frames, Some(local), Arc::clone(&clock), limits);
+        assert!(matches!(told.recv().await, Some(ReaderEvent::Frame(_))));
+        let untold = stream::iter(vec![Ok(Message::text("two"))]);
+        let mut untold = Reader::spawn(untold, Arc::clone(&clock), limits);
+        assert!(matches!(untold.recv().await, Some(ReaderEvent::Frame(_))));
+        let seen = tap.seen();
+        let sockets = tap.frame_sockets.lock().unwrap().clone();
+        assert_eq!(sockets.len(), 2);
+        assert_eq!(
+            seen.len(),
+            3,
+            "only the reader told its address reports one: {seen:?}"
+        );
+        assert_eq!(seen[0], format!("socket {} 127.0.0.1:18123", sockets[0]));
+        assert!(
+            seen[1].starts_with("frame "),
+            "before its first frame: {seen:?}"
+        );
+        assert_ne!(sockets[1], sockets[0]);
         drop(guard);
     }
 
