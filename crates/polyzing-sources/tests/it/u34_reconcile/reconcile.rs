@@ -3108,7 +3108,11 @@ mod coverage_and_bounds {
             h.feeds.add(TradeFeed::Full, row.clone());
         }
         let newest = early.iter().map(|row| row.at).max().unwrap();
-        h.start().await;
+        // As in the app, the reconciler starts with the chain task, before the cursor reaches
+        // the wallet's first block: that cursor places the block's time.
+        h.start_subscribed().await;
+        h.start_reconciler();
+        h.turn().await;
         h.cursor_past(newest).await;
         // Until the reads are a publication lag and a turn past the early rows.
         while h.now() < newest.saturating_add(Duration::from_secs(80)) {
@@ -3182,6 +3186,234 @@ mod coverage_and_bounds {
             let n = h.block(vec![fill.clone()], true).await;
             h.feeds.add(TradeFeed::Full, row_of(&fill, n, 1_000_000));
         }
+        assert_eq!(h.lane.alerts(&stuck.leg()), 1, "{:?}", h.stats());
+        assert!(
+            reconciled(&h, TradeFeed::Full).is_some_and(|through| through >= held.at),
+            "{:?}",
+            reconciled(&h, TradeFeed::Full)
+        );
+        h.stop().await;
+    }
+
+    impl Harness {
+        /// Starts the chain task and waits until it subscribes, starting no reconciler.
+        async fn start_subscribed(&mut self) {
+            self.start_chain().await;
+            self.until("the chain task subscribes", 20, |h| {
+                h.rig.hot.subscriptions().iter().any(is_logs)
+            })
+            .await;
+        }
+    }
+
+    /// S1's side of the live run 1 stall: on a first start, the taker rows of the minute before
+    /// S1 began at the head cost no receipt.
+    #[tokio::test]
+    async fn taker_rows_from_before_s1_covered_them_cost_no_receipt_on_a_first_start() {
+        let mut h = Harness::new(trades()).await;
+        let mut early = Vec::new();
+        for block in 0..4_u64 {
+            let specs: Vec<Spec> = (0..50)
+                .map(|i| Spec::fill(9_000 + block * 100 + i, wallet(0x0c), None, 7, 1_000_000))
+                .collect();
+            let n = h.rig.model().mine(specs.clone());
+            lock(&h.mined).insert(n, specs.clone());
+            early.extend(specs.iter().map(|spec| row_of(spec, n, 1_000_000)));
+        }
+        for _ in 0..2 {
+            h.rig.model().mine(Vec::new());
+        }
+        for row in &early {
+            h.feeds.add(TradeFeed::Taker, row.clone());
+        }
+        let newest = early.iter().map(|row| row.at).max().unwrap();
+        h.start().await;
+        h.cursor_past(newest).await;
+        while h.now() < newest.saturating_add(Duration::from_secs(80)) {
+            h.turn().await;
+        }
+        assert!(
+            reconciled(&h, TradeFeed::Taker).is_some_and(|through| through >= newest),
+            "reconciled_through passed the early rows: {:?} rows to {newest:?}, stats {:?}",
+            reconciled(&h, TradeFeed::Taker),
+            h.stats()
+        );
+        assert_eq!(h.receipts_asked(), 0, "{:?}", h.stats());
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        h.stop().await;
+    }
+
+    /// The coverage estimate errs early: blocks that came slower than Polygon's 2 s between the
+    /// wallet's first block and the cursor do not make a fill the filter covered look older.
+    #[tokio::test]
+    async fn a_fill_the_wallet_filter_covered_before_a_run_of_slow_blocks_still_gets_its_receipt() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        let fill = Spec::fill(7_401, followed, Some(wallet(0x0e)), 7, 2_000_000);
+        let n = {
+            let mut model = h.rig.model();
+            model.omit.insert(fill.tx);
+            let n = model.mine(vec![fill.clone()]);
+            // The blocks after it come 7 s late, as after missed slots.
+            model.shift = Some((n + 1, 7));
+            n
+        };
+        lock(&h.mined).insert(n, vec![fill.clone()]);
+        let row = row_of(&fill, n, 2_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        // The fill's block is not final when the chain task starts, so the wallet's filter covers
+        // it; the reconciler first starts once the cursor is past the slow blocks.
+        h.start_subscribed().await;
+        for _ in 0..6 {
+            h.block(Vec::new(), true).await;
+        }
+        h.start_reconciler();
+        h.cursor_past(row.at).await;
+        h.turns(2).await;
+        let stats = h.stats();
+        assert_eq!(h.lane.alerts(&fill.leg()), 1, "{stats:?}");
+        assert_eq!((stats.receipts, stats.found), (1, 1), "{stats:?}");
+        h.stop().await;
+    }
+
+    /// A row from before coverage whose provisional leg failover sent is still checked: the
+    /// leg may be wrong, whatever the chain covered.
+    #[tokio::test]
+    async fn a_row_from_before_coverage_with_a_provisional_leg_is_still_checked() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        // A maker fill before any filter covered the wallet, which failover took for a taker's.
+        let early = Spec::fill(7_501, followed, Some(wallet(0x0e)), 7, 1_000_000);
+        let n = {
+            let mut model = h.rig.model();
+            let n = model.mine(vec![early.clone()]);
+            // The wallet's filter begins well after it, past any slow blocks an estimate allows.
+            model.shift = Some((n + 1, 40));
+            for _ in 0..4 {
+                model.mine(Vec::new());
+            }
+            n
+        };
+        lock(&h.mined).insert(n, vec![early.clone()]);
+        let row = row_of(&early, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.start_subscribed().await;
+        let provisional = h.seed_provisional(&row, Role::Taker).await;
+        h.start_reconciler();
+        h.cursor_past(row.at).await;
+        h.turns(2).await;
+        assert_eq!(
+            h.lane.retractions(&provisional),
+            [RetractReason::RoleMismatch],
+            "{:?}",
+            h.stats()
+        );
+        h.stop().await;
+    }
+
+    /// The taker feed stays blind for two minutes, past what the walks read, before it shows the
+    /// row's role: the walks still read the row again, and its leg goes before
+    /// `reconciled_through` passes it.
+    #[tokio::test]
+    async fn an_api_only_row_whose_role_the_taker_feed_tells_only_after_two_minutes_still_goes() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        h.start().await;
+        *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+        let ghost = Spec::fill(7_201, followed, Some(wallet(0x0e)), 7, 1_000_000);
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.cursor_past(row.at).await;
+        h.turns(8).await;
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        *lock(&h.feeds.unparsed) = None;
+        h.turns(3).await;
+        assert_eq!(
+            h.api_legs(),
+            [ghost.leg()],
+            "a maker: not in the taker feed: {:?}",
+            h.stats()
+        );
+        let (leg, cursor) = h.lane.order(&ghost.leg(), TradeFeed::Full, row.at);
+        assert!(
+            leg.is_some() && cursor.is_some() && leg < cursor,
+            "{:?}",
+            h.lane.took()
+        );
+        assert_eq!(h.stats().role_unknown, 0, "{:?}", h.stats());
+        h.stop().await;
+    }
+
+    /// A row whose receipt fails until the walks read past it, and that the taker feed shows only
+    /// then: once its receipt finds nothing, its leg goes in the role the taker feed shows, not
+    /// the one the rows it was held with told.
+    #[tokio::test]
+    async fn a_row_whose_receipt_answers_past_the_read_goes_out_in_the_role_the_taker_feed_shows() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        h.start().await;
+        let ghost = Spec::fill(7_301, followed, None, 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(ghost.tx));
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        while h.now() < row.at.saturating_add(Duration::from_secs(100)) {
+            h.block(Vec::new(), true).await;
+        }
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        h.feeds.add(TradeFeed::Taker, row.clone());
+        lock(&h.refused).clear();
+        for _ in 0..30 {
+            h.block(Vec::new(), true).await;
+        }
+        assert_eq!(
+            h.api_legs(),
+            [leg_in(&ghost, Role::Taker)],
+            "{:?}",
+            h.stats()
+        );
+        h.stop().await;
+    }
+
+    /// A receipt that fails for minutes and then finds its row on chain does not make the next
+    /// walk read back to the row: it is judged from the rows it was held with.
+    #[tokio::test]
+    async fn a_receipt_that_finds_its_row_long_after_does_not_make_the_next_walk_read_back_to_it() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        let paged = Arc::new(Paged {
+            feeds: Arc::clone(&h.feeds),
+            size: 5,
+            served: Mutex::new(0),
+        });
+        h.pager = Some(Arc::clone(&paged) as Arc<dyn TradePages>);
+        h.start().await;
+        let stuck = Spec::fill(8_001, followed, Some(wallet(0x0e)), 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(stuck.tx));
+        let n = h.missed(vec![stuck.clone()]).await;
+        let held = row_of(&stuck, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, held.clone());
+        for i in 0..210_u64 {
+            let fill = Spec::fill(8_100 + i, followed, Some(wallet(0x0e)), 7, 1_000_000);
+            let n = h.block(vec![fill.clone()], true).await;
+            h.feeds.add(TradeFeed::Full, row_of(&fill, n, 1_000_000));
+        }
+        lock(&h.refused).clear();
+        let mut recovery = Vec::new();
+        for i in 0..20_u64 {
+            let fill = Spec::fill(8_400 + i, followed, Some(wallet(0x0e)), 7, 1_000_000);
+            let before = paged.served();
+            let n = h.block(vec![fill.clone()], true).await;
+            h.feeds.add(TradeFeed::Full, row_of(&fill, n, 1_000_000));
+            recovery.push(paged.served() - before);
+        }
+        // As while it waited: the 15 s since the last walk and the 60 s publication lag.
+        let deepest = recovery.iter().copied().max().unwrap();
+        assert!(
+            deepest <= 50,
+            "a walk after the receipt answered read {deepest} rows: {recovery:?}"
+        );
         assert_eq!(h.lane.alerts(&stuck.leg()), 1, "{:?}", h.stats());
         assert!(
             reconciled(&h, TradeFeed::Full).is_some_and(|through| through >= held.at),
