@@ -1965,3 +1965,96 @@ async fn a_read_whose_second_page_failed_advances_its_watermark_when_retried_qui
     let new: Vec<ConditionId> = (1..=20).rev().map(condition).collect();
     assert_eq!(handed, new, "each once");
 }
+
+#[tokio::test]
+async fn closures_read_before_a_late_sample_are_baseline_down_to_the_newest_closures_overlap() {
+    let world = World::new().await;
+    // An empty store: the sync samples `updatedAt` at 100 s, and 25 markets closed from 60 s
+    // down to 36 s, before it.
+    let second = |seconds: i64| UtcMillis::from_millis(START.as_millis() + seconds * 1_000);
+    let sampled = second(100);
+    let closures: Vec<Value> = (1..=25)
+        .map(|n| gamma_closed(n, second(61 - i64::from(n))))
+        .collect();
+    let sample = page(vec![gamma_market(30, sampled, sampled)]);
+    let walk = page(vec![gamma_market(30, sampled, sampled)]);
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("updatedAt") => ok(&sample),
+            None => ok(&walk),
+            Some("closedTime") => paged(request, &closures),
+            Some(_) => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    world.round(&mut rounds).await;
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    assert!(
+        listings.handed.lock().unwrap().is_empty(),
+        "historical closures sent: {:?}",
+        listings.handed.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_market_with_no_created_at_is_skipped_and_the_read_walks_on() {
+    let world = World::new().await;
+    synced_at(&world, START).await;
+    let second = |seconds: i64| UtcMillis::from_millis(START.as_millis() + seconds * 1_000);
+    // A burst of 25 new markets; market 10, on the first page, has no `createdAt`.
+    let created: Vec<Value> = (1..=25)
+        .map(|n| {
+            let at = second(200 - i64::from(n) * 6);
+            let mut market = gamma_market(n, at, at);
+            if n == 10
+                && let Some(fields) = market.as_object_mut()
+            {
+                fields.remove("createdAt");
+            }
+            market
+        })
+        .collect();
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("createdAt") => paged(request, &created),
+            _ => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    let handed: Vec<ConditionId> = listings
+        .handed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, condition)| *condition)
+        .collect();
+    let listed: Vec<ConditionId> = (1..=25).filter(|n| *n != 10).map(condition).collect();
+    assert_eq!(handed, listed);
+}

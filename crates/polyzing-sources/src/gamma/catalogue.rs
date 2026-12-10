@@ -48,6 +48,9 @@
 //! ([`Catalogue::markets`]). Before its incremental reads each round reads, by condition, the
 //! ones not read in the last [`FRESH_FOR`], 100 a page and at most [`BY_ID_PAGES`] pages, so
 //! a watched market is read again hourly and another one at most hourly while it is used.
+//! With S1 (chain trades) on, the token resolver links every market a taker trades, so each of
+//! them is read by id about hourly while it trades: [`BY_ID_PAGES`] bounds that at 1,000
+//! markets a round, and the rest wait for the next rounds.
 //! The read tells the listener the incremental reads' watermarks: a market it stores first
 //! (or stores closed) at or before one, no more than [`OVERLAP`] below it, may be a late one
 //! the incremental read has not reached. That read would find it stored and, after a restart,
@@ -918,8 +921,11 @@ impl Inner {
             let mut fresh: Vec<GammaMarket> = Vec::new();
             let mut taken: Vec<(UtcMillis, ConditionId)> = Vec::new();
             for market in page.markets {
+                // A market Gamma gives no time in this ordering cannot be placed against the
+                // watermark: it is skipped, and the read walks on past it.
                 let Some(at) = time_in(order, &market) else {
-                    walk_on = false;
+                    metrics::counter!("gamma_markets_untimed_total").increment(1);
+                    tracing::debug!(?order, condition = %market.condition, "a market with no time in its ordering was skipped");
                     continue;
                 };
                 newest = newest.max(Some(at));
