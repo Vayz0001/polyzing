@@ -32,9 +32,6 @@
 //!
 //! **Closures** come from Gamma's `closedTime` read, keyed `mkt:<condition>:closed:0`, by the
 //! same rule: closed after the read's starting watermark, or stored open or not at all before.
-//! A closed market the store did not hold, open for a while and created no more than the overlap
-//! below the `createdAt` watermark or after it, is listed first: the `createdAt` read lists open
-//! markets only, so one listed and closed between two 30 s reads would otherwise never be.
 //! A watermark commits only after the facts before it, so a market stored before a crash that
 //! came before its watermark is still newer than the watermark after the restart, and is
 //! reported then; if its fact had committed, seen facts drop the repeat.
@@ -97,9 +94,7 @@ use crate::chain::ChainResolution;
 use crate::clob::MarketHint;
 use crate::data_api::client::ApiError;
 use crate::data_api::tokens::{DynStore, TokenResolver};
-use crate::gamma::catalogue::{
-    Catalogue, CatalogueListener, CatalogueRead, OVERLAP, ReadMarket, Stored,
-};
+use crate::gamma::catalogue::{Catalogue, CatalogueListener, CatalogueRead, ReadMarket, Stored};
 
 /// The most markets lifecycle remembers a read by id stored first or closed; past it the oldest
 /// is forgotten and counted in `lifecycle_by_id_memory_evicted_total`.
@@ -110,12 +105,11 @@ const BY_ID_MEMORY: usize = 10_000;
 pub const LISTING_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How long a stage of a market the catalogue does not hold waits for it before it is emitted
-/// without tags: two catalogue rounds, 30 s apart; the first reads the market by id, the second
-/// is its retry.
+/// without tags: several catalogue rounds, 10 s apart; the first reads the market by id, the
+/// rest are its retries.
 pub const UNTAGGED_HOLD: Duration = Duration::from_secs(60);
 
-/// How long the catalogue lookup of due stages waits after it failed: a third of a catalogue
-/// round, so a store that recovers serves the next try well before the next round.
+/// How long the catalogue lookup of due stages waits after it failed: one catalogue cycle.
 pub const LOOKUP_RETRY: Duration = Duration::from_secs(10);
 
 /// The most conditions whose last stage is kept in memory; past it the memory starts again from
@@ -868,21 +862,17 @@ impl Inner {
         if self.listings().entered.contains_key(&condition) {
             return Ok(true);
         }
-        Ok(self.created_mark().await?.is_none())
-    }
-
-    /// The stored `createdAt` watermark, if a `createdAt` read set one.
-    async fn created_mark(&self) -> Result<Option<UtcMillis>, StoreError> {
         let key = [CursorKey::GammaWatermark(GammaOrder::CreatedAt)];
-        Ok(self
-            .store
-            .source_cursors(&key)
-            .await?
-            .into_iter()
-            .find_map(|cursor| match cursor {
-                SourceCursor::GammaWatermark { newest, .. } => Some(newest),
-                _ => None,
-            }))
+        let mark =
+            self.store
+                .source_cursors(&key)
+                .await?
+                .into_iter()
+                .find_map(|cursor| match cursor {
+                    SourceCursor::GammaWatermark { newest, .. } => Some(newest),
+                    _ => None,
+                });
+        Ok(mark.is_none())
     }
 
     /// The listings and closures of markets a catalogue read found: a waiting hint's market from
@@ -892,7 +882,6 @@ impl Inner {
         &self,
         read: CatalogueRead,
         markets: &[ReadMarket],
-        listed_from: Option<UtcMillis>,
     ) -> Vec<(FactsItem, Reported)> {
         if markets.is_empty() {
             return Vec::new();
@@ -933,25 +922,6 @@ impl Inner {
                 let item = listing(&row.market, SourceRef::Clob, hinted_at, now);
                 items.push((item, Reported::Listed(condition)));
             }
-            // Listed and closed between two reads: the `createdAt` read lists open markets only.
-            // One closed when it was created was never open, and is not listed.
-            if let CatalogueRead::Since {
-                order: GammaOrder::ClosedTime,
-                ..
-            } = read
-                && let Some(created_at) = row.created_at
-                && row.stored == Stored::Absent
-                && row.market.closed
-                && row
-                    .closed_time
-                    .is_some_and(|closed_at| closed_at > created_at)
-                && listed_from.is_some_and(|from| created_at >= from)
-                && !listings.listed.contains_key(&condition)
-                && listed_here.insert(condition)
-            {
-                let item = listing(&row.market, SourceRef::Gamma, created_at, now);
-                items.push((item, Reported::Listed(condition)));
-            }
             if let CatalogueRead::Since { order, mark } = read
                 && let Some((item, reported)) = news(&mut listings, order, mark, row, now)
                 && (reported != Reported::Listed(condition) || listed_here.insert(condition))
@@ -974,16 +944,6 @@ impl Inner {
         if markets.is_empty() {
             return Ok(());
         }
-        let listed_from = match read {
-            CatalogueRead::Since {
-                order: GammaOrder::ClosedTime,
-                ..
-            } => self
-                .created_mark()
-                .await?
-                .map(|mark| mark.saturating_sub(OVERLAP)),
-            _ => None,
-        };
         let mut stages = self.stages.lock().await;
         let conditions: Vec<ConditionId> = markets
             .iter()
@@ -994,7 +954,7 @@ impl Inner {
         if stopped(self.settle(&mut stages, &conditions, now).await) {
             return Err(EngineStopped.into());
         }
-        for (item, reported) in self.catalogued(read, markets, listed_from) {
+        for (item, reported) in self.catalogued(read, markets) {
             self.facts.send(item).await?;
             self.listings().record(reported, now);
         }

@@ -2480,23 +2480,25 @@ async fn what_a_read_by_id_found_outlasts_two_hours_of_failing_closures() {
 }
 
 #[tokio::test]
-async fn a_market_listed_and_closed_within_a_round_is_listed_then_closed() {
+async fn a_market_a_read_by_id_closes_below_the_watermark_is_still_closed_by_the_closed_time_read()
+{
     let world = World::new().await;
-    world.synced_at(at(0)).await;
-    world.clock.advance(Duration::from_secs(30));
-    // Open at 5 s and closed at 20 s: the `createdAt` read, open markets only, never shows it.
-    let pages = Arc::new(Mutex::new(BTreeMap::from([(
-        "closedTime",
-        vec![created_and_closed(8, at(5), at(20))],
-    )])));
+    world.catalogue(&[6]).await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Stored open; it closed 4 s below the `closedTime` watermark, and is read by id first.
+    let closing = closed_market(6, at(6));
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![closing.clone()]),
+        ("closedTime", vec![closing]),
+    ])));
     world.gamma_serves(Arc::clone(&pages));
     let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(6)]))
+        .await
+        .unwrap();
     let catalogue = world.first_round(&running).await;
-    assert_eq!(
-        running.fact_keys(),
-        [listed(8), stage(8, MarketStageKind::Closed, 0)]
-    );
-    assert_eq!(running.facts()[0].source, SourceRef::Gamma);
+    assert_eq!(running.fact_keys(), [stage(6, MarketStageKind::Closed, 0)]);
     catalogue.stop().await;
     running.stop().await;
 }

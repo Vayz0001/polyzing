@@ -12,7 +12,7 @@
 //!
 //! **Incremental reads** (deviation from A §3.5, M2.1): `updatedAt` is not polled, since Gamma
 //! bumps it on most active markets all the time and each walk back to its watermark read
-//! thousands of markets. Every 30 s `createdAt` (new markets) and `closedTime` (closures) are
+//! thousands of markets. Every 10 s `createdAt` (new markets) and `closedTime` (closures) are
 //! read newest first, [`GammaLimit::INCREMENTAL`] markets a page, Gamma's own server time and
 //! never local time. A read walks on while a full page holds no market more than [`OVERLAP`]
 //! below the watermark, so it always reads back at least that far. The markets read are stored and
@@ -31,16 +31,17 @@
 //! **Late markets.** Gamma can show a market late with a time already behind the watermark.
 //! Every read reaches back at least [`OVERLAP`] below the watermark, however many markets are
 //! new: after the page that crosses the watermark it reads on until a page holds a market older
-//! than that, or the listing ends. At live rates (about 6 listings and 11 closures per 30 s) the
-//! crossing page usually reaches that far for listings and needs about one more page for
-//! closures. A market it has not seen within that window is taken, so a late one is found
+//! than that, or the listing ends. At live rates (about 2 listings and 4 closures per 10 s)
+//! the crossing page usually reaches that far for both. A market it has not seen within that window is taken, so a late one is found
 //! whatever the burst before it. Each run remembers, per ordering, the markets it took within
 //! [`OVERLAP`] of its newest (at most [`SEEN_CAP`]): one of them read again is neither stored
 //! again nor handed to the listener. After a restart the memory is empty, so markets at or
 //! below the watermark are handed again, with what the store held of each before the read and
 //! the watermark the read started from, and the listener tells a market it already reported
-//! from a new one at any downtime. A market shown later than [`OVERLAP`] behind its time is
-//! missed, as it was with the `updatedAt` walk this replaced.
+//! from a new one at any downtime. A market Gamma shows more than [`OVERLAP`] behind its time
+//! is missed. Accepted residual (no live case found): an open market shown that late, with a
+//! CLOB frame, was listed by the `updatedAt` walk this replaced, which confirmed the frame, and
+//! is not listed here.
 //!
 //! **Gamma by id** (A §3.2). The markets the app uses are kept fresh without a catalogue-wide
 //! poll: those resolution rules watch ([`Catalogue::watch_markets`]), those the token resolver
@@ -95,7 +96,7 @@ use crate::data_api::client::ApiError;
 use crate::data_api::tokens::{DynStore, TokenResolver};
 
 /// How often the incremental reads and the reads by id run.
-pub const POLL_EVERY: Duration = Duration::from_secs(30);
+pub const POLL_EVERY: Duration = Duration::from_secs(10);
 
 /// How far below its watermark a read still takes a market it has not seen: Gamma can show a
 /// market late with an older time.
@@ -436,7 +437,7 @@ impl Catalogue {
         self.inner.rounds.subscribe()
     }
 
-    /// Syncs the catalogue if it never was, then polls every 30 s until `stop` or until the
+    /// Syncs the catalogue if it never was, then polls every 10 s until `stop` or until the
     /// engine stops. A failed round is logged and tried again at the next tick.
     pub async fn run(&self, stop: StopSignal) {
         let work = pin!(self.inner.work());
@@ -877,9 +878,9 @@ impl Inner {
     /// it is more than [`OVERLAP`] below the watermark of a [`Reach::Below`] read (see the
     /// module docs on late markets). It walks on while a full page holds no market older than
     /// where `reach` stops, and a baseline while it has read no time yet; a baseline at most
-    /// [`CATCH_UP_PAGES`] pages. Returns the newest
-    /// time read, whether taken now or seen before, so a retry after a failed page still
-    /// advances the watermark, and where a baseline cut short goes on.
+    /// [`CATCH_UP_PAGES`] pages. Returns the newest time read, whether taken now or seen
+    /// before, so a retry after a failed page still advances the watermark, and where a
+    /// baseline cut short goes on.
     async fn walk(
         &self,
         order: GammaOrder,

@@ -77,11 +77,11 @@ pub const SEARCH_DEMAND: Duration = Duration::from_secs(10 * 60);
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
 /// How long the catalogue may go without a complete round before health calls it stale: a round
-/// runs every 30 s, but the first sync of every open market takes a few minutes.
+/// runs every 10 s, but the first sync of every open market takes a few minutes.
 pub const CATALOGUE_SILENT_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// The catalogue rounds that may fail in a row, 30 s apart (about 90 s), before health calls it
-/// stale: one failed read is retried at the next tick and is no outage.
+/// The catalogue rounds that may fail in a row, 10 s apart, before health calls it stale: one
+/// failed read is retried at the next tick and is no outage.
 pub const CATALOGUE_FAILED_ROUNDS: u32 = 3;
 
 /// How long the resolutions poller may go without a successful poll before health calls it
