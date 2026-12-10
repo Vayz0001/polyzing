@@ -61,7 +61,11 @@
 //! carries the tags, question and end date the store held, which may be old; the read it asks
 //! for corrects the next ones. Across about 125,000 markets read in two live runs
 //! (2026-12-09, a few minutes apart), tags, questions and end dates changed 0 times, and a
-//! trade rule naming a market does not select it by its tags.
+//! trade rule naming a market does not select it by its tags. The same evidence covers a market
+//! in use whose tags Gamma edits between two reads by id: the hour until the next read holds the
+//! old tags, where the replaced `updatedAt` walk could have picked the edit up within a round.
+//! A first `closedTime` baseline that spans pages can also store, as baseline, a market that
+//! closed between its page reads; that read runs once per install, for milliseconds.
 //!
 //! [`Catalogue::rounds`] tells health how the rounds go: when the latest round that read every
 //! ordering ended without an error, a round that found nothing new included, and how many rounds
