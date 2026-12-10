@@ -297,7 +297,7 @@ impl DataApiClient {
             params.push(("user", user.to_string()));
         }
         if let Some(start) = query.start {
-            params.push(("start", (start.as_millis() / 1_000).to_string()));
+            params.push(("start", start_seconds(start).to_string()));
         }
         if let Some(cursor) = cursor {
             params.push(("cursor", cursor.as_str().to_owned()));
@@ -632,9 +632,27 @@ struct ErrorBody {
     code: Option<String>,
 }
 
+/// `start=` in whole seconds, floored: a row at the start's own second is never cut.
+const fn start_seconds(start: UtcMillis) -> i64 {
+    start.as_millis().div_euclid(1_000)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SEEN_FIELDS, OTHER_FIELD, SeenFields};
+    use polyzing_core::clock::UtcMillis;
+
+    use super::{MAX_SEEN_FIELDS, OTHER_FIELD, SeenFields, start_seconds};
+
+    #[test]
+    fn start_seconds_floor_on_both_sides_of_the_epoch() {
+        let seconds = |millis: i64| start_seconds(UtcMillis::from_millis(millis));
+        assert_eq!(seconds(1_796_181_399_999), 1_796_181_399);
+        assert_eq!(seconds(1_000), 1);
+        assert_eq!(seconds(0), 0);
+        assert_eq!(seconds(-1), -1);
+        assert_eq!(seconds(-1_000), -1);
+        assert_eq!(seconds(-1_001), -2);
+    }
 
     #[test]
     fn the_seen_names_are_bounded_over_every_endpoint() {
