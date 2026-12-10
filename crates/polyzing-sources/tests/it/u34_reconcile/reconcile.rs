@@ -1796,8 +1796,7 @@ async fn a_row_held_for_its_receipt_is_no_longer_asked_once_older_than_a_walk_re
     h.feeds.add(TradeFeed::Full, row.clone());
     for feed in [TradeFeed::Taker, TradeFeed::Full] {
         h.lane
-            .send(FactsItem::Cursor(SourceCursor::WalletReconciledThrough {
-                wallet: followed,
+            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
                 feed,
                 through: row.at.saturating_sub(SECOND),
             }))
@@ -2134,8 +2133,7 @@ async fn a_row_whose_role_the_taker_mark_has_passed_is_settled_and_counted_not_h
         (TradeFeed::Full, row.at.saturating_sub(SECOND)),
     ] {
         h.lane
-            .send(FactsItem::Cursor(SourceCursor::WalletReconciledThrough {
-                wallet: followed,
+            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
                 feed,
                 through,
             }))
