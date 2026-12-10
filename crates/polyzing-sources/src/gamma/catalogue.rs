@@ -47,11 +47,14 @@
 //! poll: those resolution rules watch ([`Catalogue::watch_markets`]), those the token resolver
 //! links facts to (traded by a followed wallet, or in an alert), and those lifecycle looks up
 //! ([`Catalogue::markets`]). Before its incremental reads each round reads, by condition, the
-//! ones not read in the last [`FRESH_FOR`], 100 a page and at most [`BY_ID_PAGES`] pages, so
-//! a watched market is read again hourly and another one at most hourly while it is used.
+//! ones not read in the last [`FRESH_FOR`], [`GammaConditions::MAX`] (44) a page, so the URL
+//! stays within what Gamma's CDN takes, and at most [`BY_ID_MARKETS`] a round, so a watched
+//! market is read again hourly and another one at most hourly while it is used.
 //! With S1 (chain trades) on, the token resolver links every market a taker trades, so each of
-//! them is read by id about hourly while it trades: [`BY_ID_PAGES`] bounds that at 1,000
-//! markets a round, and the rest wait for the next rounds.
+//! them is read by id about hourly while it trades: [`BY_ID_MARKETS`] bounds that at 1,000
+//! markets (23 pages) a round, and the rest wait for the next rounds. A failed read by id is
+//! counted (`gamma_by_id_errors_total`) and asked again next round; it does not fail the round,
+//! so health judges the catalogue by its ordered reads alone.
 //! A read by id only refreshes what the store holds (tags, question, end date and the rest).
 //! Lifecycle decides no listing or closure from it: it judges the ordered reads and CLOB hints
 //! as if the read by id had not run (see [`crate::lifecycle`]).
@@ -69,7 +72,7 @@
 //!
 //! [`Catalogue::rounds`] tells health how the rounds go: when the latest round that read every
 //! ordering ended without an error, a round that found nothing new included, and how many rounds
-//! have failed in a row since. It is a report only and never touches a watermark.
+//! have failed in a row since. Reads by id count for neither. It is a report only and never touches a watermark.
 //!
 //! Frozen by U2C: the name [`Catalogue`].
 
@@ -109,8 +112,9 @@ pub const OVERLAP: Duration = Duration::from_secs(30);
 /// How long a market read by id or by an incremental read counts as fresh.
 pub const FRESH_FOR: Duration = Duration::from_secs(3_600);
 
-/// The most pages of reads by id in one round; the rest wait for the next.
-pub const BY_ID_PAGES: usize = 10;
+/// The most markets read by id in one round, [`GammaConditions::MAX`] a page; the rest wait
+/// for the next.
+pub const BY_ID_MARKETS: usize = 1_000;
 
 /// The most markets per ordering a run remembers near its watermark between reads. It is
 /// applied once a read is done, never while it walks, so it bounds what is kept, not a read's
@@ -591,21 +595,20 @@ impl Inner {
         }
         // Before the incremental reads, so a round ends on its `closedTime` watermark, and a
         // stage held for its market's tags waits no longer than it must. A failed read by id
-        // fails the round, but only after the incremental reads ran: listings and closures go
-        // on while Gamma refuses it.
-        let by_id = match self.refresh().await {
+        // is counted and logged but does not fail the round: only the ordered reads say whether
+        // the catalogue keeps up, and the markets it did not read are due again next round.
+        match self.refresh().await {
             Err(RoundError::Stopped(stopped)) => return Err(stopped.into()),
             Err(error) => {
                 metrics::counter!("gamma_by_id_errors_total").increment(1);
                 tracing::warn!(%error, "reading markets by id failed; the incremental reads go on");
-                Err(error)
             }
-            Ok(()) => Ok(()),
-        };
+            Ok(()) => {}
+        }
         for order in POLLED {
             self.poll(order, polls).await?;
         }
-        by_id
+        Ok(())
     }
 
     /// The markets the rules' interest watches.
@@ -618,12 +621,9 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    /// Reads by id the markets in use that are not fresh, at most [`BY_ID_PAGES`] pages.
+    /// Reads by id the markets in use that are not fresh, at most [`BY_ID_MARKETS`].
     async fn refresh(&self) -> Result<(), RoundError> {
-        let due = self.demand.due(
-            &self.watched(),
-            BY_ID_PAGES.saturating_mul(GammaConditions::MAX),
-        );
+        let due = self.demand.due(&self.watched(), BY_ID_MARKETS);
         for chunk in due.chunks(GammaConditions::MAX) {
             let Some(conditions) = GammaConditions::new(chunk.iter().copied()) else {
                 continue;

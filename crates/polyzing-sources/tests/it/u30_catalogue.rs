@@ -1483,7 +1483,12 @@ async fn markets_in_use_are_read_by_condition_in_batches_and_at_most_hourly() {
                 .count()
         })
         .collect();
-    assert_eq!(sizes, [100, 52], "152 markets in batches of at most 100");
+    assert_eq!(
+        sizes,
+        [44, 44, 44, 20],
+        "152 markets in batches of at most 44"
+    );
+    assert!(first.iter().all(|request| url_bytes(request) <= 4_096));
     assert!(
         first
             .iter()
@@ -1554,7 +1559,7 @@ async fn synced_at(world: &World, mark: UtcMillis) {
 }
 
 #[tokio::test]
-async fn a_failed_read_by_id_fails_the_round_but_listings_and_closures_go_on() {
+async fn a_failed_read_by_id_leaves_rounds_healthy_while_listings_and_closures_go_on() {
     let world = World::new().await;
     synced_at(&world, START).await;
     let later = UtcMillis::from_millis(START.as_millis() + 20_000);
@@ -1585,9 +1590,20 @@ async fn a_failed_read_by_id_fails_the_round_but_listings_and_closures_go_on() {
         let catalogue = catalogue.clone();
         async move { catalogue.run(signal).await }
     });
-    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
-        .await
-        .unwrap();
+    within_a_while(
+        rounds.wait_for(|rounds| rounds.last_complete.is_some() || rounds.failed_in_a_row > 0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *rounds.borrow(),
+        Rounds {
+            run: 1,
+            last_complete: Some(START),
+            failed_in_a_row: 0,
+        },
+        "the ordered reads alone decide a round's health"
+    );
     let asked: Vec<String> = world.gamma.requests().iter().map(kind_of).collect();
     assert_eq!(asked, ["byid", "createdAt", "closedTime"]);
     assert_eq!(lane.watermarks(), [(GammaOrder::CreatedAt, later)]);
@@ -1596,17 +1612,88 @@ async fn a_failed_read_by_id_fails_the_round_but_listings_and_closures_go_on() {
         [(GammaOrder::CreatedAt, condition(3))]
     );
 
-    within_a_while(world.clock.wait_for_sleepers(1)).await;
-    world.clock.advance(CATALOGUE_EVERY);
-    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 2))
-        .await
-        .unwrap();
+    // 11 minutes of a failing read by id: longer than health waits for a complete round
+    // (10 minutes), and far more than the 3 failed rounds that make it call the catalogue stale.
+    // Every round completes, and every round asks again.
+    const ROUNDS: usize = 66;
+    for _ in 0..ROUNDS {
+        world.round(&mut rounds).await;
+        assert_eq!(rounds.borrow().failed_in_a_row, 0);
+    }
     let asked: Vec<String> = world.gamma.requests().iter().skip(3).map(kind_of).collect();
     assert_eq!(
         asked,
-        ["byid", "createdAt", "closedTime"],
+        ["byid", "createdAt", "closedTime"].repeat(ROUNDS),
         "still read every round"
     );
+    stop.stop();
+    within_a_while(running).await.unwrap();
+}
+
+/// The longest path and query Gamma's CDN (CloudFront) takes: it answers a longer one with 414
+/// and an HTML body, as it did live to reads by id of 100 conditions.
+#[cfg(test)]
+const CDN_URL_LIMIT: usize = 8_192;
+
+/// The bytes of `request`'s path and query, as sent.
+#[cfg(test)]
+fn url_bytes(request: &Request) -> usize {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(&request.query)
+        .finish();
+    request.path.len() + "?".len() + query.len()
+}
+
+#[tokio::test]
+async fn reads_by_id_of_100_markets_fit_the_urls_gammas_cdn_takes() {
+    let world = World::new().await;
+    synced_at(&world, START).await;
+    world.gamma.on("/markets/keyset", |request| {
+        if url_bytes(request) > CDN_URL_LIMIT {
+            return Reply::Body {
+                status: 414,
+                headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+                body: b"ERROR".to_vec(),
+            };
+        }
+        let asked: Vec<Value> = request
+            .query
+            .iter()
+            .filter(|(key, _)| key == "condition_ids")
+            .map(|(_, id)| {
+                let condition: ConditionId = id.parse().unwrap();
+                gamma_market(condition.as_bytes()[0], START, START)
+            })
+            .collect();
+        ok(&page(asked))
+    });
+    let catalogue = world.catalogue(world.resolver(), Lane::new(Arc::clone(&world.store)));
+    let used: Vec<ConditionId> = (1..=100).map(condition).collect();
+    within_a_while(catalogue.markets(&used)).await.unwrap();
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(
+        rounds.wait_for(|rounds| rounds.last_complete.is_some() || rounds.failed_in_a_row > 0),
+    )
+    .await
+    .unwrap();
+    let too_long: Vec<usize> = world
+        .gamma
+        .requests()
+        .iter()
+        .map(url_bytes)
+        .filter(|bytes| *bytes > CDN_URL_LIMIT)
+        .collect();
+    assert!(
+        too_long.is_empty(),
+        "URLs the CDN refuses: {too_long:?} bytes"
+    );
+    let stored = within_a_while(catalogue.markets(&used)).await.unwrap();
+    assert_eq!(stored.len(), used.len(), "every market in use read by id");
     stop.stop();
     within_a_while(running).await.unwrap();
 }

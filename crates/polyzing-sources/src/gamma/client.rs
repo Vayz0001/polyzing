@@ -63,13 +63,26 @@ pub enum GammaListing {
     Newest(GammaOrder),
 }
 
-/// 1 to 100 distinct conditions for one read by condition, in first-seen order.
+/// The most bytes of path and query one `/markets/keyset` read sends. Gamma's CDN (CloudFront)
+/// answers 414 to more than 8,192; half that leaves room for its other limits.
+pub const URL_BUDGET: usize = 4_096;
+
+/// The bytes a read by condition spends on all but its conditions: the path, the other
+/// parameters and `_cb`, under 100 today, with room for more.
+const BY_CONDITION_REST: usize = 512;
+
+/// The bytes one condition adds to a read by condition: `&condition_ids=` and its `0x` hex.
+const BY_CONDITION_EACH: usize = "&condition_ids=0x".len() + 64;
+
+/// 1 to [`GammaConditions::MAX`] distinct conditions for one read by condition, in first-seen
+/// order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GammaConditions(Vec<ConditionId>);
 
 impl GammaConditions {
-    /// The most conditions one read takes: Gamma's limit per identifier filter.
-    pub const MAX: usize = 100;
+    /// The most conditions one read takes, 44: as many as fit [`URL_BUDGET`]. Gamma itself
+    /// takes 100 per identifier filter, but a read of 100 is a URL its CDN refuses.
+    pub const MAX: usize = (URL_BUDGET - BY_CONDITION_REST) / BY_CONDITION_EACH;
 
     /// The distinct conditions of `conditions`, or `None` for none or more than
     /// [`Self::MAX`].
@@ -164,27 +177,13 @@ impl GammaClient {
         &self,
         conditions: &GammaConditions,
     ) -> Result<GammaPage, ApiError> {
-        let mut params = vec![
-            ("version", "v1".to_owned()),
-            ("version", "v2".to_owned()),
-            ("include_tag", "true".to_owned()),
-            ("limit", GammaLimit::MAX.get().to_string()),
-            ("closed", "any".to_owned()),
-        ];
-        params.extend(
-            conditions
-                .conditions()
-                .iter()
-                .map(|condition| ("condition_ids", condition.to_string())),
-        );
-        self.read(params).await
+        self.read(by_condition(conditions)).await
     }
 
     /// One `/markets/keyset` page with `params` and a cache buster, from the `/markets`
     /// budget.
-    async fn read(&self, mut params: Vec<(&str, String)>) -> Result<GammaPage, ApiError> {
-        params.push(self.fetch.cache_buster());
-        let url = self.fetch.url("/markets/keyset", &params);
+    async fn read(&self, params: Vec<(&str, String)>) -> Result<GammaPage, ApiError> {
+        let url = self.keyset_url(params);
         let body = self.fetch.get(url, &[GAMMA_MARKETS]).await?;
         let mut notes = ParseNotes::default();
         let parsed = parse_markets(&body, &mut notes);
@@ -198,5 +197,73 @@ impl GammaClient {
             tracing::debug!(count, "skipped markets with no condition and no token ids");
         }
         Ok(page)
+    }
+
+    /// The `/markets/keyset` URL with `params` and a cache buster.
+    fn keyset_url(&self, mut params: Vec<(&str, String)>) -> Url {
+        params.push(self.fetch.cache_buster());
+        self.fetch.url("/markets/keyset", &params)
+    }
+}
+
+/// The parameters of a read of `conditions`.
+fn by_condition(conditions: &GammaConditions) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+        ("version", "v1".to_owned()),
+        ("version", "v2".to_owned()),
+        ("include_tag", "true".to_owned()),
+        ("limit", GammaLimit::MAX.get().to_string()),
+        ("closed", "any".to_owned()),
+    ];
+    params.extend(
+        conditions
+            .conditions()
+            .iter()
+            .map(|condition| ("condition_ids", condition.to_string())),
+    );
+    params
+}
+
+#[cfg(test)]
+mod tests {
+    use polyzing_core::clock::SystemClock;
+    use polyzing_net::http::ClientKind;
+
+    use super::*;
+
+    /// A client of Gamma's real origin; nothing is sent.
+    fn client() -> GammaClient {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let budget = Arc::new(Budget::new(Arc::clone(&clock), [GAMMA_MARKETS]).unwrap());
+        let http = HttpClient::new(ClientKind::Polymarket, Arc::clone(&clock)).unwrap();
+        let origin = Url::parse("https://gamma-api.polymarket.com").unwrap();
+        GammaClient::new(http, origin, budget, clock).unwrap()
+    }
+
+    #[test]
+    fn a_full_read_by_condition_is_a_url_within_the_budget() {
+        let full = GammaConditions::new(
+            (0..GammaConditions::MAX)
+                .map(|n| ConditionId::from_bytes([u8::try_from(n).unwrap(); 32])),
+        )
+        .unwrap();
+        assert_eq!(full.conditions().len(), GammaConditions::MAX);
+        let url = client().keyset_url(by_condition(&full));
+        let query = url.query().unwrap();
+        let bytes = url.path().len() + "?".len() + query.len();
+        assert!(bytes <= URL_BUDGET, "{bytes} bytes");
+        assert!(query.contains("&_cb="));
+    }
+
+    #[test]
+    fn one_condition_more_than_the_most_is_refused() {
+        let conditions = |count: usize| {
+            GammaConditions::new(
+                (0..count).map(|n| ConditionId::from_bytes([u8::try_from(n).unwrap(); 32])),
+            )
+        };
+        assert!(conditions(GammaConditions::MAX).is_some());
+        assert!(conditions(GammaConditions::MAX + 1).is_none());
+        assert!(conditions(0).is_none());
     }
 }
