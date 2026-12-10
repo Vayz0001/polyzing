@@ -1006,7 +1006,7 @@ async fn gamma_overlap_after_a_restart_re_emits_nothing_new() {
     assert_eq!(lane.watermarks(), [(GammaOrder::CreatedAt, at(50))]);
 
     // The next poll of the same run hands the listener nothing it already had.
-    world.clock.advance(Duration::from_secs(30));
+    world.clock.advance(Duration::from_secs(10));
     eventually(|| async { world.gamma.requests().len() == requests + 4 }).await;
     yield_a_while().await;
     stop.stop();
