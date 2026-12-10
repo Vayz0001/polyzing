@@ -7,11 +7,16 @@
 //!   `reconciled_through` (`CursorKey::WalletReconciledThrough`). The user shape also serves a
 //!   multi-wallet account's siblings, so only rows whose `proxyWallet` is the followed wallet are
 //!   kept. Everything below holds per wallet: its walks, held rows, receipts-only turns, first-start
-//!   coverage and marks. Past [`PER_WALLET_MAX`] the global feeds are walked as before, with the
-//!   global `ReconciledThrough` marks. A wallet's first mark, and the global marks on a switch
-//!   back, start at the lowest mark of the scopes already read, else 60 s before they were first
-//!   read; global marks left from before a long per-wallet period may be old, and the walk then
-//!   reads back at most 2 h.
+//!   coverage and marks, except that a held row holds every wallet's marks below it and its
+//!   rereads take every wallet's walk back to it, as with the global walk: a row of its
+//!   transaction that another wallet's feeds publish late is still read. A wallet with no held
+//!   row of its own that read at this cursor already waits while every held row waits on its
+//!   receipt, as the global walk does. Past [`PER_WALLET_MAX`] the global feeds are walked as
+//!   before, with the global `ReconciledThrough` marks. Across the switch either way, the new
+//!   marks start at the lowest mark of those they replace, and a run's first read carries both
+//!   kinds of stored marks (an upgrade has global ones only), so no row they had not read and
+//!   judged is passed. An unfollowed wallet's held rows, judgements and unmatched chain legs go at
+//!   once, also when no wallet is left.
 //! - **Compared.** Followed wallets' full-feed rows against their legs of either role, since the
 //!   feeds carry no role (A §3.4); the taker feed only tells their role. S1 is not reconciled:
 //!   chain logs are primary for it (A §3.2), so nothing here walks the taker feed for it, and
@@ -365,6 +370,8 @@ struct Track {
     /// The cursor of its last judgement when it held rows, every one waiting on its receipt, and
     /// no receipt answered.
     receipt_bound: Option<ChainBlock>,
+    /// The cursor of its last walk that read and judged both feeds.
+    walked: Option<ChainBlock>,
 }
 
 /// The track that reads `wallet`'s rows: its own, or the global one.
@@ -372,6 +379,33 @@ fn track_of(tracks: &HashMap<Scope, Track>, wallet: Wallet) -> Option<&Track> {
     tracks
         .get(&Scope::Wallet(wallet))
         .or_else(|| tracks.get(&Scope::Global))
+}
+
+/// Where `scope`'s `feed` starts on a run's first read, from the `stored` marks of both
+/// kinds, `None` with none. The global walk that followed a time of per-wallet reads began at
+/// the lowest of their marks, and each wallet's reads that followed it at the global mark, so a
+/// wallet was read and judged through the later of its own mark and the global one:
+/// - a wallet starts there;
+/// - the global walk starts at the lowest of those over the followed wallets with a mark of their
+///   own, else at its own mark. A wallet without one was first followed under the global walk,
+///   or is new.
+fn carried(
+    scope: Scope,
+    stored: &[SourceCursor],
+    followed: &BTreeSet<Wallet>,
+    feed: TradeFeed,
+) -> Option<UtcMillis> {
+    let of = |scope: Scope| stored.iter().find_map(|cursor| scope.through(cursor, feed));
+    let global = of(Scope::Global);
+    match scope {
+        Scope::Wallet(_) => of(scope).max(global),
+        Scope::Global => followed
+            .iter()
+            .filter_map(|wallet| of(Scope::Wallet(*wallet)))
+            .map(|own| global.map_or(own, |global| own.max(global)))
+            .min()
+            .or(global),
+    }
 }
 
 /// `reconciled_through` of both feeds.
@@ -386,13 +420,6 @@ impl Marks {
         Self {
             taker: self.taker.min(other.taker),
             full: self.full.min(other.full),
-        }
-    }
-
-    fn max(self, other: Self) -> Self {
-        Self {
-            taker: self.taker.max(other.taker),
-            full: self.full.max(other.full),
         }
     }
 
@@ -734,7 +761,17 @@ where
         } else {
             BTreeSet::new()
         };
+        // Nothing of a wallet no longer followed stays, even with none left: its held rows would
+        // hold the other wallets' marks, and come back stale were it followed again.
+        self.held.retain(|key, _| followed.contains(&key.wallet));
+        self.judged.retain(|key, _| followed.contains(&key.wallet));
+        self.unmatched
+            .retain(|_, unmatched| followed.contains(&unmatched.row.wallet));
+        self.covered.retain(
+            |filter, _| matches!(filter, ChainFilter::Wallet(wallet) if followed.contains(wallet)),
+        );
         if followed.is_empty() {
+            self.tracks.clear();
             return Ok(());
         }
         let Some(cursor) = self.cursor().await else {
@@ -750,13 +787,10 @@ where
             vec![Scope::Global]
         };
         let now = self.deps.clock.now();
-        if !self.load(&scopes, now).await {
+        if !self.load(&scopes, &followed, now).await {
             self.count(Count::FailedRead);
             return Ok(());
         }
-        self.covered.retain(
-            |filter, _| matches!(filter, ChainFilter::Wallet(wallet) if followed.contains(wallet)),
-        );
         self.scan(cursor, &followed, now).await;
         self.receipts_left = RECEIPTS_PER_READ;
         let first = self.turns % scopes.len();
@@ -790,6 +824,16 @@ where
         // moves. One held below it is walked again, but only back to what this run read.
         let due = |feed: TradeFeed| marks.of(feed) < eligible;
         if !due(TradeFeed::Taker) && !due(TradeFeed::Full) {
+            return Ok(());
+        }
+        // A wallet that read at this cursor already, held below only by other wallets' rows each
+        // waiting on its receipt, waits with them as the global walk did: its walk resumes once
+        // the cursor moves or an answer comes.
+        let walked = self.tracks.get(&scope).and_then(|track| track.walked);
+        if matches!(scope, Scope::Wallet(_))
+            && walked == Some(cursor)
+            && self.bound_by_others(scope, cursor)
+        {
             return Ok(());
         }
         let floors = self.floors(scope, marks, now);
@@ -877,6 +921,7 @@ where
         if let Some(track) = self.tracks.get_mut(&scope) {
             track.marks = next;
             track.read_through = track.read_through.max(read_through);
+            track.walked = Some(cursor);
         }
         if due(TradeFeed::Taker) {
             for held in self
@@ -894,6 +939,17 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Whether rows are held, none of them `scope`'s, and each one's own scope asks only receipts
+    /// at `cursor`.
+    fn bound_by_others(&self, scope: Scope, cursor: ChainBlock) -> bool {
+        !self.held.is_empty()
+            && self.held.keys().all(|key| {
+                !scope.owns(key.wallet)
+                    && track_of(&self.tracks, key.wallet)
+                        .is_some_and(|track| track.receipt_bound == Some(cursor))
+            })
     }
 
     /// While the cursor stands and every held row waits on its receipt, asks those receipts again
@@ -952,7 +1008,7 @@ where
     }
 
     /// Where each of `scope`'s feeds' walk reads back to: its `reconciled_through`, or how far
-    /// this run read it already when that is later, but below each of its held rows that
+    /// this run read it already when that is later, but below each held row, of any wallet, that
     /// [`Held::rereads`]: rows of its transaction the API publishes meanwhile, or the role the
     /// taker feed shows late, then come with it.
     fn floors(&self, scope: Scope, marks: Marks, now: UtcMillis) -> Marks {
@@ -960,7 +1016,7 @@ where
         let read = read_through.map(|read| {
             self.held
                 .iter()
-                .filter(|(key, held)| scope.owns(key.wallet) && held.rereads(read, now))
+                .filter(|(_, held)| held.rereads(read, now))
                 .map(|(_, held)| held.at.saturating_sub(Duration::from_millis(1)))
                 .fold(read, UtcMillis::min)
         });
@@ -1086,18 +1142,51 @@ where
     }
 
     /// Reads the marks of the `scopes` this run has not reconciled yet, and forgets the others: a
-    /// wallet unfollowed, or the switch across [`PER_WALLET_MAX`]. A feed never reconciled starts
-    /// [`PUBLICATION_LAG`] before this run began reconciling it. A scope new to a run that already
-    /// reconciles others starts no lower than they reached, so a wallet followed meanwhile, or the
-    /// switch, does not walk back over rows the run already judged. False while the store fails.
-    async fn load(&mut self, scopes: &[Scope], now: UtcMillis) -> bool {
+    /// wallet unfollowed, or the switch across [`PER_WALLET_MAX`]. A new scope starts no later
+    /// than a row the scopes before it have not read and judged, and below every held row:
+    /// - across the switch, at the lowest mark of this run's scopes it replaces;
+    /// - a wallet followed meanwhile, at the lowest mark of this run's other wallets, as the global
+    ///   walk would have read it, or at its stored mark when that is later: rows from before it was
+    ///   followed again are not wanted;
+    /// - on a run's first read, or the first after none was followed, from the stored marks of
+    ///   both kinds ([`carried`]). A feed with none starts [`PUBLICATION_LAG`] before this run
+    ///   began reconciling it.
+    ///
+    /// False while the store fails.
+    async fn load(
+        &mut self,
+        scopes: &[Scope],
+        followed: &BTreeSet<Wallet>,
+        now: UtcMillis,
+    ) -> bool {
         let missing: Vec<Scope> = scopes
             .iter()
             .filter(|scope| !self.tracks.contains_key(scope))
             .copied()
             .collect();
-        if !missing.is_empty() {
-            let keys: Vec<CursorKey> = missing.iter().flat_map(|scope| scope.keys()).collect();
+        if let Some(kind) = missing.first().copied() {
+            let global = kind == Scope::Global;
+            // This run's scopes of the other kind, which the new ones replace, or of the same.
+            let marks_of = |replaces: bool| {
+                self.tracks
+                    .iter()
+                    .filter(|(scope, _)| ((**scope == Scope::Global) != global) == replaces)
+                    .map(|(_, track)| track.marks)
+                    .reduce(Marks::min)
+            };
+            let (replaced, joined) = (marks_of(true), marks_of(false));
+            let mut keys: Vec<CursorKey> = missing.iter().flat_map(|scope| scope.keys()).collect();
+            if replaced.is_none() && joined.is_none() {
+                if global {
+                    keys.extend(
+                        followed
+                            .iter()
+                            .flat_map(|wallet| Scope::Wallet(*wallet).keys()),
+                    );
+                } else {
+                    keys.extend(Scope::Global.keys());
+                }
+            }
             let stored = match self.deps.store.source_cursors(&keys).await {
                 Ok(stored) => stored,
                 Err(error) => {
@@ -1105,31 +1194,48 @@ where
                     return false;
                 }
             };
-            let reached = self
-                .tracks
-                .values()
-                .map(|track| track.marks)
-                .reduce(Marks::min);
             let started = if self.loaded { now } else { self.started };
             self.loaded = true;
             let fresh = started.saturating_sub(PUBLICATION_LAG);
+            let below = |feed: TradeFeed| {
+                self.held
+                    .values()
+                    .flat_map(Held::holds)
+                    .filter(|(of, _)| *of == feed)
+                    .map(|(_, at)| at.saturating_sub(Duration::from_millis(1)))
+                    .min()
+            };
+            let held = (below(TradeFeed::Taker), below(TradeFeed::Full));
             for scope in missing {
-                let of =
+                let own =
                     |feed: TradeFeed| stored.iter().find_map(|cursor| scope.through(cursor, feed));
-                let (taker, full) = (of(TradeFeed::Taker), of(TradeFeed::Full));
-                let marks = Marks {
-                    taker: taker.unwrap_or(fresh),
-                    full: full.unwrap_or(fresh),
+                let start = |feed: TradeFeed| {
+                    let at = match (replaced, joined) {
+                        (Some(replaced), _) => replaced.of(feed),
+                        (None, Some(joined)) => {
+                            own(feed).map_or(joined.of(feed), |own| own.max(joined.of(feed)))
+                        }
+                        (None, None) => carried(scope, &stored, followed, feed).unwrap_or(fresh),
+                    };
+                    let held = match feed {
+                        TradeFeed::Taker => held.0,
+                        TradeFeed::Full => held.1,
+                    };
+                    held.map_or(at, |held| at.min(held))
                 };
                 let track = Track {
-                    marks: reached.map_or(marks, |reached| marks.max(reached)),
+                    marks: Marks {
+                        taker: start(TradeFeed::Taker),
+                        full: start(TradeFeed::Full),
+                    },
                     first: Feeds {
-                        taker: taker.is_none(),
-                        full: full.is_none(),
+                        taker: own(TradeFeed::Taker).is_none(),
+                        full: own(TradeFeed::Full).is_none(),
                     },
                     started,
                     read_through: None,
                     receipt_bound: None,
+                    walked: None,
                 };
                 self.tracks.insert(scope, track);
             }
@@ -1358,9 +1464,14 @@ where
                 || judged_now.contains(key)
                 || held.kept(key.wallet, rows, now)
         });
+        // Every held row holds each scope's marks below it, as it held the global ones: a row of
+        // its transaction that another wallet's feeds publish late is still read.
         for (key, held) in &self.held {
-            if rows.scope.owns(key.wallet) && !judged_now.contains(key) {
-                holds.extend(held.holds());
+            if judged_now.contains(key) {
+                continue;
+            }
+            holds.extend(held.holds());
+            if rows.scope.owns(key.wallet) {
                 walk_again |= !matches!(held.why, Why::Receipt(_));
             }
         }

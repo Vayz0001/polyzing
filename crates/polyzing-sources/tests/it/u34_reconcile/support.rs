@@ -335,18 +335,15 @@ impl Lane {
         let leg = took
             .iter()
             .position(|took| matches!(took, Took::Leg { key: taken, .. } if taken == key));
-        // The wallet's own mark while each followed wallet is reconciled on its own (U56), else
-        // the global one.
-        let wallet = leg_identity(key).map(|(_, wallet, ..)| wallet);
+        // The global mark, or any wallet's own while each followed wallet is reconciled on its
+        // own (U56): a held row holds every wallet's marks below it, as it held the global ones.
         let cursor = took.iter().position(|took| match took {
-            Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through }) => {
-                *of == feed && *through >= at
-            }
-            Took::Cursor(SourceCursor::WalletReconciledThrough {
-                wallet: mine,
-                feed: of,
-                through,
-            }) => Some(*mine) == wallet && *of == feed && *through >= at,
+            Took::Cursor(
+                SourceCursor::ReconciledThrough { feed: of, through }
+                | SourceCursor::WalletReconciledThrough {
+                    feed: of, through, ..
+                },
+            ) => *of == feed && *through >= at,
             _ => false,
         });
         (leg, cursor)
@@ -394,6 +391,8 @@ pub(super) struct Feeds {
     pub(super) unparsed: Mutex<Option<TradeFeed>>,
     /// While set, every page of this feed fails.
     pub(super) failing: Mutex<Option<TradeFeed>>,
+    /// While set, every page of this wallet's own reads (`user=`) fails.
+    pub(super) failing_user: Mutex<Option<Wallet>>,
     /// While set, this feed serves the rows of this transaction as rows that do not parse.
     pub(super) rejecting: Mutex<Option<(TradeFeed, TxHash)>>,
 }
@@ -407,6 +406,11 @@ impl Feeds {
     pub(super) fn taker(&self, row: &TradeRow) {
         self.add(TradeFeed::Taker, row.clone());
         self.add(TradeFeed::Full, row.clone());
+    }
+
+    /// The API stops serving `tx`'s rows.
+    pub(super) fn remove(&self, tx: TxHash) {
+        lock(&self.rows).retain(|(_, row)| row.tx != tx);
     }
 
     pub(super) fn pages(&self) -> u64 {
@@ -428,7 +432,9 @@ impl TradePages for Feeds {
         Box::pin(async move {
             *lock(&self.pages) += 1;
             lock(&self.queries).push((query.feed, query.user, query.start));
-            if *lock(&self.failing) == Some(query.feed) {
+            if *lock(&self.failing) == Some(query.feed)
+                || (query.user.is_some() && *lock(&self.failing_user) == query.user)
+            {
                 return Err(ApiError::Status {
                     status: 500,
                     code: None,
