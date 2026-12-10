@@ -28,8 +28,8 @@
 //!   not found, but whose leg the builder cannot make yet (its rows do not tell its role yet, not
 //!   all its fills are in, or it has no chain cursor to reference yet), stays held without asking
 //!   its receipt again, and the walks read back to it for fresh rows. When its role is still
-//!   unknown once it is [`REREAD_BACK`] below what the walks read, no taker walk tells its role
-//!   any more: it is settled without a leg and counted `reconcile_role_unknown_total`. A
+//!   unknown once they no longer do (see bounded walks), no taker walk tells its role any more:
+//!   it is settled without a leg and counted `reconcile_role_unknown_total`. A
 //!   restart forgets the rows held this way, so it asks and counts `reconcile_api_only_total`
 //!   for them again.
 //! - **Receipts only.** While the chain cursor stands and every held row waits on its receipt
@@ -38,9 +38,8 @@
 //!   walk resumes once the cursor moves or any receipt answers, even while others still fail, so
 //!   a chain outage leaves the Data API's budget to the failover poller. A row such a turn finds
 //!   not on chain gets its leg from the walks that resume, which read it again for fresh rows
-//!   while it is within [`REREAD_BACK`] of what they read, since the taker feed may have shown
-//!   its role meanwhile; past that, from the rows it was held with, read a publication lag past
-//!   it.
+//!   while they still read held rows (see bounded walks), since the taker feed may have shown its
+//!   role meanwhile; past that, from the rows it was held with.
 //! - **Provisional legs** (no block hash, from failover) are retracted `RoleMismatch` when a
 //!   chain leg in `seen_facts` or a found, wholly decoded receipt has the key in the other role,
 //!   and `NotOnChain` only on a found, wholly decoded receipt without it. A receipt not found
@@ -74,19 +73,23 @@
 //! - **Bounded walks.** A hold keeps `reconciled_through` back so a restart reads the row again,
 //!   but a walk reads back only to what this run already read and judged: a held row it does not
 //!   read is judged again from the rows it was held with. So a row waiting on its receipt, for up
-//!   to the 2 h a walk reaches, never makes each walk read further back. Only a row a receipt
-//!   found, while it waits for its legs, and one whose leg waits for rows that tell it are read
-//!   again, never more than [`REREAD_BACK`] below what was read, however late a receipt answers.
+//!   to the 2 h a walk reaches, never makes each walk read further back. A held row is read again,
+//!   for rows of its transaction published meanwhile or a role the taker feed shows late, only
+//!   for [`REREAD_BACK`] after it was first held for its reason, and never from more than
+//!   [`REREAD_BACK`] below what was read: however late a receipt answers, and however long
+//!   finality stands, a walk reads back no further. Past that it is judged from the rows it was
+//!   held with.
 //! - **Before the chain covered it.** A feed reconciled for the first time reads rows from the
 //!   minute before this run started, when no chain filter covered them yet (the filters start
 //!   with the app). Such a row, older than the earliest S1 and its wallet's filters can have begun
 //!   covering, is settled without a receipt or a count. Each would otherwise be asked as API
 //!   only: with S1 on, about 1,500 taker rows on a first start, asked 20 a read while they held
-//!   `reconciled_through` for about 20 minutes. That earliest time is the stored `covered_from`
-//!   block's, seen from the cursor: at least a second a block past a cursor below it, else with
-//!   blocks taken as no slower than [`SLOW_BLOCK_TIME`] on average, so the estimate errs early
-//!   and a row near the start costs a receipt. A filter whose first block is not stored may have
-//!   covered any row: those are compared as usual, and so is a row with a provisional leg.
+//!   `reconciled_through` for about 20 minutes. That earliest time is only ever what a cursor
+//!   showed: the cursor's own time once it stood at the stored `covered_from` block, or at least
+//!   a second a block past its time while it stood below. A cursor past that block bounds its
+//!   time only from above, so it changes nothing, and with no such bound, from a reconciler that
+//!   first read the cursor past the block, or no stored block, rows are compared as usual. So is
+//!   a row with a provisional leg.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
@@ -147,16 +150,10 @@ pub const RECEIPTS_PER_READ: usize = 20;
 const BLOCK_TIME: Duration = Duration::from_secs(2);
 const GAP_MARGIN: Duration = Duration::from_secs(60);
 
-/// The slowest average block time a coverage estimate allows for, over the blocks between a
-/// filter's first block and the cursor: Polygon targets 2 s, and live run 1 averaged 1.5 s.
-/// Taking blocks slower puts the filter's start earlier, so a row near it costs a receipt rather
-/// than going unchecked.
-const SLOW_BLOCK_TIME: Duration = Duration::from_secs(3);
-
-/// How far below what this run already read a walk reads again for a held row that needs fresh
-/// rows: one a receipt found, while it waits for its legs, or one whose leg waits for rows that
-/// tell its role. However late a receipt answers, a walk reads back no further; a row older than
-/// that is judged from the rows it was held with, read a publication lag past it.
+/// How long after a row was first held for its reason, and how far below what this run already
+/// read, a walk reads it again for fresh rows: rows of its transaction published meanwhile, or
+/// the role the taker feed shows late. Past either, however late its receipt answers and however
+/// long finality stands, it is judged from the rows it was held with.
 const REREAD_BACK: Duration = Duration::from_secs(180);
 
 /// How far back recorded S1 gaps are read: past the 2 h a walk reaches.
@@ -618,7 +615,7 @@ where
             self.settle_chain_only(marks, now);
             return Ok(());
         }
-        let floors = self.floors(marks);
+        let floors = self.floors(marks, now);
         let Some(gaps) = self.s1_gaps(cursor, now).await else {
             self.count(Count::FailedRead);
             return Ok(());
@@ -761,18 +758,17 @@ where
     }
 
     /// Where each feed's walk reads back to: its `reconciled_through`, or how far this run read it
-    /// already when that is later. A row a receipt found is read again while it waits for its
-    /// legs, at most [`FOUND_WAIT`], so a row of its transaction the API publishes meanwhile is
-    /// read beside it; so is one whose leg waits for rows that tell its role, or bring its other
-    /// fills. Neither is read more than [`REREAD_BACK`] below what was read, and a row waiting on
-    /// its receipt is not read again at all, however long it waits.
-    fn floors(&self, marks: Marks) -> Marks {
+    /// already when that is later. A held row is read again for [`REREAD_BACK`] after it was
+    /// first held for its reason, and while it is less than that below what was read: rows of its
+    /// transaction the API publishes meanwhile, or the role the taker feed shows late, then come
+    /// with it. Past either, however long it waits, the walks do not read back to it.
+    fn floors(&self, marks: Marks, now: UtcMillis) -> Marks {
         let read = self.read_through.map(|read| {
             let deepest = read.saturating_sub(REREAD_BACK);
             self.held
                 .values()
                 .filter(|held| {
-                    matches!(held.why, Why::Found(_) | Why::Deferred(_)) && held.at > deepest
+                    held.at > deepest && now.saturating_duration_since(held.since) < REREAD_BACK
                 })
                 .map(|held| held.at.saturating_sub(Duration::from_millis(1)))
                 .fold(read, UtcMillis::min)
@@ -823,10 +819,15 @@ where
             let SourceCursor::CoveredFrom { filter, from } = stored else {
                 continue;
             };
+            // What an earlier cursor showed stays: one past the block shows nothing of it.
+            let seen = self
+                .covered
+                .get(&filter)
+                .filter(|(block, _)| *block == from)
+                .map(|(_, at)| *at);
             let since = covered_since(cursor, from);
-            let at = match self.covered.get(&filter) {
-                Some((seen, at)) if *seen == from => (*at).max(since),
-                _ => since,
+            let Some(at) = seen.max(since) else {
+                continue;
             };
             covered.insert(filter, (from, at));
             match filter {
@@ -1109,9 +1110,9 @@ where
                     self.settled(group);
                 }
                 // Its kept rows may be stale: the taker feed may have shown its role since. The
-                // walks this answer resumes read it again for fresh rows while it is within
-                // REREAD_BACK of what they read, and build its leg from them, asking no receipt;
-                // past that, from these rows, which were read a publication lag past it.
+                // walks this answer resumes read it again for fresh rows while floors() still
+                // reads held rows, and build its leg from them, asking no receipt; past that,
+                // from these rows, as fresh as the last walk that read it.
                 Some(Verdict::Build) if rows.kept.contains(&group.key) => {
                     holds.extend(self.hold(Why::Deferred(group.clone()), group, now));
                 }
@@ -1151,7 +1152,7 @@ where
             match why {
                 // No later walk of the taker feed reads back to its time, past REREAD_BACK: the
                 // role stays unknown, and holding it would hold reconciled_through until the
-                // walk cap.
+                // walk cap, or for as long as finality stands.
                 Some(Unbuilt::RoleUnknown) if floors.taker >= group_at(group) => {
                     warn!(
                         tx = %group.key.tx,
@@ -1646,20 +1647,17 @@ fn hashed(fact: Option<&SeenFact>) -> bool {
         .is_some_and(|block| block.hash.is_some())
 }
 
-/// The earliest `from` can have been made, seen from `cursor`. Past the cursor, a block's
-/// timestamp is at least a second past its parent's; at or below it, blocks are taken as no
-/// slower than [`SLOW_BLOCK_TIME`] on average.
-fn covered_since(cursor: ChainBlock, from: BlockNumber) -> UtcMillis {
-    let (low, high) = (cursor.number.get(), from.get());
-    if high > low {
-        return cursor
+/// The earliest `from` can have been made, as `cursor` shows it: the cursor's own time at
+/// `from`, and past it at least a second a block, a block's timestamp being at least a second past
+/// its parent's. `None` when the cursor is past `from`: a later block's time bounds an earlier
+/// one's only from above.
+fn covered_since(cursor: ChainBlock, from: BlockNumber) -> Option<UtcMillis> {
+    let (at, first) = (cursor.number.get(), from.get());
+    (first >= at).then(|| {
+        cursor
             .time
-            .saturating_add(Duration::from_secs(high.saturating_sub(low)));
-    }
-    let blocks = u32::try_from(low.saturating_sub(high)).unwrap_or(u32::MAX);
-    cursor
-        .time
-        .saturating_sub(SLOW_BLOCK_TIME.saturating_mul(blocks))
+            .saturating_add(Duration::from_secs(first.saturating_sub(at)))
+    })
 }
 
 /// `block`'s time estimated from the cursor's at Polygon's block time.
@@ -1792,14 +1790,17 @@ mod tests {
         };
         assert_eq!(
             covered_since(cursor, BlockNumber::new(1_003)),
-            UtcMillis::from_millis(603_000),
+            Some(UtcMillis::from_millis(603_000)),
             "a second a block past the cursor"
         );
         assert_eq!(
             covered_since(cursor, BlockNumber::new(996)),
-            UtcMillis::from_millis(588_000),
-            "slow blocks below it"
+            None,
+            "a block below the cursor may be of any earlier time"
         );
-        assert_eq!(covered_since(cursor, BlockNumber::new(1_000)), cursor.time);
+        assert_eq!(
+            covered_since(cursor, BlockNumber::new(1_000)),
+            Some(cursor.time)
+        );
     }
 }
