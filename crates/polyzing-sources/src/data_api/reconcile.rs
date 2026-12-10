@@ -77,7 +77,9 @@
 //!   for rows of its transaction published meanwhile or a role the taker feed shows late, only
 //!   for [`REREAD_BACK`] after it was first held, whatever it waits on since, then once more on
 //!   the next walk, its last look, so a row the taker feed showed while finality stood and no
-//!   walk ran is still read. Never from more than [`REREAD_BACK`] below what was read: however
+//!   walk ran is still read. The next [`MIN_REREADS`] walks after it was first held read it
+//!   however far back, for a walk catching up after an outage reads minutes at once; after
+//!   those, never from more than [`REREAD_BACK`] below what was read: however
 //!   late a receipt answers, and however long finality stands, a walk reads back no further.
 //!   Past that it is judged from the rows it was held with, which keep everything any read saw
 //!   of it: a page that rejects a row later takes nothing back. A row only the full feed showed
@@ -90,6 +92,10 @@
 //!   failing receipt can only delay a last look, never bring it forward, so it misses no role
 //!   published before that look. A row more than [`REREAD_BACK`] below what was read when its
 //!   look is due is not read again: one the full feed alone showed is counted `role_unknown`.
+//!   A row whose taker row does not parse is not taken for a maker's fill: it waits for a read
+//!   that parses it, and is counted `role_unknown` when none comes. A case that needs such a
+//!   rejected taker row and another fault at the same time is left as it falls; rejected rows
+//!   are counted and logged.
 //! - **Before the chain covered it.** A feed reconciled for the first time reads rows from the
 //!   minute before this run started, when no chain filter covered them yet (the filters start
 //!   with the app). Such a row, older than the earliest S1 and its wallet's filters can have begun
@@ -166,6 +172,12 @@ const GAP_MARGIN: Duration = Duration::from_secs(60);
 /// taker feed shows late. Past that, one last walk reads it; then, however late its receipt
 /// answers and however long finality stands, it is judged from the rows it was held with.
 const REREAD_BACK: Duration = Duration::from_secs(180);
+
+/// How many walks read a held row again after it was first held, however far below what this
+/// run read: a walk catching up after an outage reads minutes at once, and a row it first held
+/// still gets the next walks' fresh rows. Two, so one more page that rejects its rows does not
+/// end them.
+const MIN_REREADS: u8 = 2;
 
 /// How far back recorded S1 gaps are read: past the 2 h a walk reaches.
 const GAPS_SINCE: Duration = Duration::from_secs(3 * 3_600);
@@ -374,6 +386,8 @@ struct Held {
     first: UtcMillis,
     /// Whether a walk read it again once its rereads ended: its last look.
     looked: bool,
+    /// How many walks read it again since it was first held, up to [`MIN_REREADS`].
+    reread: u8,
     /// Its rows' time.
     at: UtcMillis,
     /// Whether the taker feed carried it.
@@ -413,6 +427,7 @@ impl Held {
             since,
             first: since,
             looked: false,
+            reread: 0,
             queued,
             at: group_at(group),
             taker: !group.taker.is_empty(),
@@ -424,12 +439,14 @@ impl Held {
         }
     }
 
-    /// Whether walks read it again: for [`REREAD_BACK`] after it was first held, whatever it was
-    /// held for since, then once more, its last look; and never from more than [`REREAD_BACK`]
-    /// below `read`, what this run already read.
+    /// Whether walks read it again: [`MIN_REREADS`] times after it was first held, however far
+    /// below `read`, what this run already read; past those, for [`REREAD_BACK`] after it was
+    /// first held, whatever it was held for since, then once more, its last look, and never from
+    /// more than [`REREAD_BACK`] below `read`.
     fn rereads(&self, read: UtcMillis, now: UtcMillis) -> bool {
-        self.at > read.saturating_sub(REREAD_BACK)
-            && (now.saturating_duration_since(self.first) < REREAD_BACK || !self.looked)
+        self.reread < MIN_REREADS
+            || (self.at > read.saturating_sub(REREAD_BACK)
+                && (now.saturating_duration_since(self.first) < REREAD_BACK || !self.looked))
     }
 
     /// The rows it was held with, to judge it from when no walk reads it. Past its rereads with
@@ -755,10 +772,11 @@ where
         self.marks = Some(next);
         self.read_through = self.read_through.max(read_through);
         if due(TradeFeed::Taker) {
-            for held in self.held.values_mut() {
-                if held.at > floors.taker
-                    && now.saturating_duration_since(held.first) >= REREAD_BACK
-                {
+            for held in self.held.values_mut().filter(|held| held.at > floors.taker) {
+                if held.first < now {
+                    held.reread = held.reread.saturating_add(1);
+                }
+                if now.saturating_duration_since(held.first) >= REREAD_BACK {
                     held.looked = true;
                 }
             }
@@ -1280,6 +1298,7 @@ where
             held.owed.clone_from(&before.owed);
             held.first = before.first;
             held.looked = before.looked;
+            held.reread = before.reread;
             if mem::discriminant(&before.why) == mem::discriminant(&held.why) {
                 held.since = before.since;
                 held.queued = before.queued;
@@ -1616,10 +1635,9 @@ where
     }
 }
 
-/// The time of a group's rows: one transaction's rows share its block's time.
-/// Adds to `fresh` what `kept`, an earlier read of its key, saw and it lacks: rows a page
-/// rejected since, and a check of the taker feed a blind page could not repeat. Evidence is
-/// never dropped for a read that saw less.
+/// Adds to `fresh` the rows `kept`, an earlier read of its key, saw and it lacks: rows a page
+/// rejected since. Only rows seen count: an earlier read's absence from the taker feed tells
+/// nothing of a taker row a page rejects now.
 fn merge(fresh: &mut RowGroup, kept: &RowGroup) {
     if fresh.taker.is_empty() && !kept.taker.is_empty() {
         fresh.taker.clone_from(&kept.taker);
@@ -1632,13 +1650,11 @@ fn merge(fresh: &mut RowGroup, kept: &RowGroup) {
     fresh.seen = match (fresh.taker.is_empty(), fresh.full.is_empty()) {
         (false, true) => Seen::Taker,
         (false, false) => Seen::TakerAndFull,
-        (true, _) if fresh.seen == Seen::FullUnchecked && kept.seen == Seen::FullOnly => {
-            Seen::FullOnly
-        }
         (true, _) => fresh.seen,
     };
 }
 
+/// The time of a group's rows: one transaction's rows share its block's time.
 fn group_at(group: &RowGroup) -> UtcMillis {
     group
         .taker

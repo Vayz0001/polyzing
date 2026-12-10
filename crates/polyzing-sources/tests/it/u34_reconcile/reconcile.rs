@@ -3757,9 +3757,10 @@ mod coverage_and_bounds {
         }
         assert_eq!(h.cursor_time(), stalled, "finality still stalled");
         // Each walk at the standing cursor pages from the head back to it, through every row
-        // published since: the last look and the walk that settles the row, then none.
+        // published since: the row's two rereads after it was first held, the second its last
+        // look, and the walk that settles it, then none.
         let walks = recovery.iter().filter(|rows| **rows > 0).count();
-        assert!(walks <= 2, "{walks} walks read {recovery:?}");
+        assert!(walks <= 3, "{walks} walks read {recovery:?}");
         let stats = h.stats();
         assert_eq!(stats.role_unknown, 1, "{stats:?} walks {recovery:?}");
         assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
@@ -3866,6 +3867,116 @@ mod coverage_and_bounds {
             [leg_in(&ghost, Role::Taker)],
             "{:?}",
             h.stats()
+        );
+        h.stop().await;
+    }
+
+    /// A clean first read shows only the full row, and the receipt fails. On the next walk the
+    /// taker feed has the row but it does not parse, and the receipt answers that it is not on
+    /// chain. That earlier absence is no evidence the rejected taker row is not its own: the row
+    /// waits, and goes out in the role the next clean read of the taker feed shows.
+    #[tokio::test]
+    async fn an_earlier_absence_from_the_taker_feed_does_not_outweigh_a_rejected_taker_row() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        h.start().await;
+        let ghost = Spec::fill(8_601, followed, None, 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(ghost.tx));
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.until("its receipt is asked", 30, |h| h.receipts_asked() > 0)
+            .await;
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        lock(&h.refused).clear();
+        h.feeds.add(TradeFeed::Taker, row.clone());
+        h.walk_rejecting(TradeFeed::Taker, row.tx).await;
+        for _ in 0..30 {
+            h.block(Vec::new(), true).await;
+        }
+        let stats = h.stats();
+        assert_eq!(h.api_legs(), [leg_in(&ghost, Role::Taker)], "{stats:?}");
+        assert_eq!(stats.role_unknown, 0, "{stats:?}");
+        h.stop().await;
+    }
+
+    /// The Data API fails for five minutes while finality moves on; the walk that catches up reads
+    /// back past a row published early in the outage, whose taker row does not parse, and the
+    /// row is not on chain. what this run read then jumps minutes past the row, but a row is read
+    /// again at least twice after it is first held: the next walk parses its taker row, and its
+    /// leg goes out as the taker's before the durable mark passes it. Only those walks read back
+    /// that far; the walks after read the usual 15 s and the publication lag.
+    #[tokio::test]
+    async fn a_row_first_held_by_a_catch_up_walk_is_read_again_however_far_the_read_jumped() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        let paged = Arc::new(Paged {
+            feeds: Arc::clone(&h.feeds),
+            size: 5,
+            served: Mutex::new(0),
+        });
+        h.pager = Some(Arc::clone(&paged) as Arc<dyn TradePages>);
+        h.start().await;
+        let mut spec = 0_u64;
+        // Another wallet fills every block.
+        let mut busy_block = async |h: &mut Harness| {
+            let fill = Spec::fill(9_500 + spec, wallet(0x0c), None, 7, 1_000_000);
+            spec += 1;
+            let n = h.block(Vec::new(), true).await;
+            h.feeds.add(TradeFeed::Full, row_of(&fill, n, 1_000_000));
+            n
+        };
+        *lock(&h.feeds.failing) = Some(TradeFeed::Taker);
+        let down = h.now();
+        while h.now() < down.saturating_add(Duration::from_secs(30)) {
+            busy_block(&mut h).await;
+        }
+        let ghost = Spec::fill(8_501, followed, None, 7, 1_000_000);
+        let n = busy_block(&mut h).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.feeds.add(TradeFeed::Taker, row.clone());
+        while h.now() < down.saturating_add(Duration::from_secs(300)) {
+            busy_block(&mut h).await;
+        }
+        assert!(
+            reconciled(&h, TradeFeed::Taker).is_none_or(|at| at < row.at),
+            "{:?}",
+            reconciled(&h, TradeFeed::Taker)
+        );
+        *lock(&h.feeds.failing) = None;
+        let before = paged.served();
+        h.walk_rejecting(TradeFeed::Taker, row.tx).await;
+        let catch_up = paged.served() - before;
+        let taker = [leg_in(&ghost, Role::Taker)];
+        let mut per_block = Vec::new();
+        for _ in 0..90 {
+            let before = paged.served();
+            busy_block(&mut h).await;
+            per_block.push(paged.served() - before);
+            let passed = [TradeFeed::Taker, TradeFeed::Full]
+                .into_iter()
+                .any(|feed| reconciled(&h, feed).is_some_and(|at| at >= row.at));
+            assert!(
+                !passed || h.api_legs() == taker,
+                "the mark passed the row first: {:?} {:?}",
+                h.api_legs(),
+                h.stats()
+            );
+        }
+        let stats = h.stats();
+        assert_eq!(h.api_legs(), taker, "{stats:?}");
+        assert_eq!(stats.role_unknown, 0, "{stats:?}");
+        // Bound: besides the catch-up, at most two walks read back to the row, each no deeper
+        // than the catch-up; every other walk reads at most 50 rows.
+        let deep: Vec<usize> = per_block
+            .iter()
+            .copied()
+            .filter(|rows| *rows > 50)
+            .collect();
+        assert!(
+            deep.len() <= 2 && deep.iter().all(|rows| *rows <= catch_up + 10),
+            "catch-up {catch_up}, then {per_block:?}"
         );
         h.stop().await;
     }
