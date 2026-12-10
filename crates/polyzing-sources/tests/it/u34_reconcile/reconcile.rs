@@ -3668,4 +3668,205 @@ mod coverage_and_bounds {
         );
         h.stop().await;
     }
+
+    /// A row both feeds showed, held for its receipt, whose taker row the later walks within
+    /// its rereads reject: what an earlier walk saw of it stays, so the late answer that it is
+    /// not on chain builds its leg in the role the taker feed showed, not one of unknown role.
+    #[tokio::test]
+    async fn a_taker_row_a_later_reread_rejects_still_tells_the_role_of_a_late_answer() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        h.start().await;
+        let ghost = Spec::fill(8_901, followed, None, 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(ghost.tx));
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.feeds.add(TradeFeed::Taker, row.clone());
+        while h.now() < row.at.saturating_add(Duration::from_secs(60)) {
+            h.block(Vec::new(), true).await;
+        }
+        *lock(&h.feeds.rejecting) = Some((TradeFeed::Taker, row.tx));
+        while h.now() < row.at.saturating_add(Duration::from_secs(400)) {
+            h.block(Vec::new(), true).await;
+        }
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        lock(&h.refused).clear();
+        for _ in 0..30 {
+            h.block(Vec::new(), true).await;
+        }
+        let stats = h.stats();
+        assert_eq!(h.api_legs(), [leg_in(&ghost, Role::Taker)], "{stats:?}");
+        assert_eq!(stats.role_unknown, 0, "{stats:?}");
+        h.stop().await;
+    }
+
+    /// Finality stands just past a row held for its receipt for ten minutes while the feeds
+    /// grow, and the taker feed reads blind; then the receipt answers that it is not on chain.
+    /// The row's rereads count from when it was first held, not from the answer: one last look
+    /// reads back to it, it is settled with its role unknown, and the walks stop, rather than
+    /// each paging back to it from a newer head for minutes more. Until then the durable mark
+    /// stays below it.
+    #[tokio::test]
+    async fn a_late_answer_after_finality_stood_for_minutes_does_not_restart_the_rereads() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        let paged = Arc::new(Paged {
+            feeds: Arc::clone(&h.feeds),
+            size: 5,
+            served: Mutex::new(0),
+        });
+        h.pager = Some(Arc::clone(&paged) as Arc<dyn TradePages>);
+        h.start().await;
+        *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
+        let ghost = Spec::fill(8_801, followed, Some(wallet(0x0e)), 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(ghost.tx));
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.cursor_past(row.at).await;
+        let stalled = h.cursor_time();
+        // Blocks keep coming every 2 s, finality standing, and another wallet fills each one.
+        let mut spec = 0_u64;
+        let mut busy_block = async |h: &mut Harness| {
+            h.rig.model().finalized_lag += 1;
+            let fill = Spec::fill(9_000 + spec, wallet(0x0c), None, 7, 1_000_000);
+            spec += 1;
+            let mut busy = row_of(&fill, n, 1_000_000);
+            busy.at = h.now();
+            h.feeds.add(TradeFeed::Full, busy);
+            h.block(Vec::new(), true).await;
+        };
+        let below = |h: &Harness| reconciled(h, TradeFeed::Full).is_none_or(|at| at < row.at);
+        for _ in 0..300 {
+            busy_block(&mut h).await;
+            assert!(below(&h), "{:?}", reconciled(&h, TradeFeed::Full));
+        }
+        assert_eq!(h.cursor_time(), stalled, "finality still stalled");
+        lock(&h.refused).clear();
+        let mut recovery = Vec::new();
+        for _ in 0..150 {
+            let before = paged.served();
+            busy_block(&mut h).await;
+            recovery.push(paged.served() - before);
+            assert!(
+                h.stats().role_unknown > 0 || below(&h),
+                "the mark passed an unresolved row: {:?}",
+                reconciled(&h, TradeFeed::Full)
+            );
+        }
+        assert_eq!(h.cursor_time(), stalled, "finality still stalled");
+        // Each walk at the standing cursor pages from the head back to it, through every row
+        // published since: the last look and the walk that settles the row, then none.
+        let walks = recovery.iter().filter(|rows| **rows > 0).count();
+        assert!(walks <= 2, "{walks} walks read {recovery:?}");
+        let stats = h.stats();
+        assert_eq!(stats.role_unknown, 1, "{stats:?} walks {recovery:?}");
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        assert!(!below(&h), "{:?}", reconciled(&h, TradeFeed::Full));
+        h.stop().await;
+    }
+
+    /// The taker feed shows a row, held for its receipt, while finality stands and no walk
+    /// reads the feeds; finality resumes only after the row's rereads ended, and the receipt
+    /// answers later still. The row's last look reads the taker row, so its leg goes in the
+    /// role the taker feed showed, not as the maker's fill the full feed alone suggested.
+    #[tokio::test]
+    async fn a_taker_row_published_while_walks_were_skipped_is_read_by_the_rows_last_look() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        h.start().await;
+        let ghost = Spec::fill(8_701, followed, None, 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(ghost.tx));
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        while h.now() < row.at.saturating_add(Duration::from_secs(100)) {
+            h.block(Vec::new(), true).await;
+        }
+        let stalled = h.stall().await;
+        let pages = h.feeds.pages();
+        h.feeds.add(TradeFeed::Taker, row.clone());
+        while h.now() < row.at.saturating_add(Duration::from_secs(400)) {
+            h.turn().await;
+        }
+        assert_eq!(h.cursor_time(), Some(stalled), "finality still stalled");
+        assert_eq!(
+            h.feeds.pages(),
+            pages,
+            "no walk while it stood: {:?}",
+            h.stats()
+        );
+        h.rig.model().fail_sweeps = false;
+        while h.now() < row.at.saturating_add(Duration::from_secs(700)) {
+            h.block(Vec::new(), true).await;
+        }
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        lock(&h.refused).clear();
+        for _ in 0..30 {
+            h.block(Vec::new(), true).await;
+        }
+        assert_eq!(
+            h.api_legs(),
+            [leg_in(&ghost, Role::Taker)],
+            "{:?}",
+            h.stats()
+        );
+        h.stop().await;
+    }
+
+    /// As above with blocks still coming while finality stands, as on Polygon: the taker row
+    /// shown during receipts-only turns, past the row's rereads by the time finality resumes,
+    /// is still read by its last look.
+    #[tokio::test]
+    async fn a_taker_row_shown_while_finality_stands_and_blocks_come_is_read_by_the_last_look() {
+        let followed = wallet(0x0f);
+        let mut h = Harness::new(following(&[followed])).await;
+        h.start().await;
+        let ghost = Spec::fill(7_993, followed, None, 7, 1_000_000);
+        lock(&h.refused).insert(tx_hash(ghost.tx));
+        let n = h.block(Vec::new(), true).await;
+        let row = row_of(&ghost, n, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        while h.now() < row.at.saturating_add(Duration::from_secs(90)) {
+            h.block(Vec::new(), true).await;
+        }
+        for _ in 0..10 {
+            h.rig.model().finalized_lag += 1;
+            h.block(Vec::new(), true).await;
+        }
+        let stalled = h.cursor_time();
+        let (pages, reads) = (h.feeds.pages(), h.stats().reads);
+        while h.now() < row.at.saturating_add(Duration::from_secs(150)) {
+            h.rig.model().finalized_lag += 1;
+            h.block(Vec::new(), true).await;
+        }
+        h.feeds.add(TradeFeed::Taker, row.clone());
+        while h.now() < row.at.saturating_add(Duration::from_secs(330)) {
+            h.rig.model().finalized_lag += 1;
+            h.block(Vec::new(), true).await;
+        }
+        assert_eq!(h.cursor_time(), stalled, "finality stood");
+        assert_eq!(
+            (h.feeds.pages(), h.stats().reads),
+            (pages, reads),
+            "no walk while it stood: {:?}",
+            h.stats()
+        );
+        h.rig.model().finalized_lag = 0;
+        for _ in 0..3 {
+            h.block(Vec::new(), true).await;
+        }
+        lock(&h.refused).clear();
+        for _ in 0..30 {
+            h.block(Vec::new(), true).await;
+        }
+        assert_eq!(
+            h.api_legs(),
+            [leg_in(&ghost, Role::Taker)],
+            "{:?}",
+            h.stats()
+        );
+        h.stop().await;
+    }
 }
