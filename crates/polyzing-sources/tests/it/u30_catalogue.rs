@@ -1206,14 +1206,16 @@ fn kind_of(request: &Request) -> String {
     listing(request)
 }
 
-/// The most pages one round may read: one per ordering, while fewer than 20 markets are new.
-const MAX_PAGES_PER_ROUND: usize = 2;
+/// The most pages one round may read while fewer than 20 markets are new: one per ordering and
+/// one more for closures, which reach back 30 s below the watermark, and in the first rounds
+/// two more, as the fake's markets before the sync are one a second.
+const MAX_PAGES_PER_ROUND: usize = 5;
 
-/// The most pages one hour of rounds may read after the first sync: two orderings, one page
-/// each per 30 s round, as long as fewer than 20 markets are new between rounds, for the 120
-/// rounds of the hour and the one right after the sync. The `updatedAt` walk this replaced read
+/// The most pages one hour of rounds may read after the first sync: three per 30 s round, as
+/// long as fewer than 20 markets are new between rounds, for the 120 rounds of the hour and the
+/// one right after the sync, and four more in the first rounds. The `updatedAt` walk this replaced read
 /// all 200 pages of this catalogue every 10 s: 72,000 pages an hour.
-const MAX_PAGES_PER_HOUR: usize = 242;
+const MAX_PAGES_PER_HOUR: usize = 367;
 
 #[tokio::test]
 async fn an_hour_against_a_gamma_that_bumps_every_market_each_second_reads_a_bounded_number_of_pages()
@@ -1288,7 +1290,7 @@ async fn an_hour_against_a_gamma_that_bumps_every_market_each_second_reads_a_bou
     let hour_markets: usize = served.lock().unwrap().iter().sum();
     let sync_markets = usize::try_from(OPEN).unwrap();
     assert!(
-        hour_markets * 4 < sync_markets,
+        hour_markets * 2 < sync_markets,
         "{hour_markets} markets read in an hour, {sync_markets} in one sync"
     );
 
@@ -1733,6 +1735,51 @@ async fn a_late_market_tied_with_the_watermark_on_the_next_page_is_found() {
         .collect();
     created.push(gamma_market(1, mark, mark));
     created.push(gamma_market(2, mark, mark));
+    created.push(gamma_market(3, second(-100), second(-100)));
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("createdAt") => paged(request, &created),
+            _ => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    let handed: Vec<ConditionId> = listings
+        .handed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, condition)| *condition)
+        .collect();
+    assert!(handed.contains(&condition(2)), "{handed:?}");
+    assert!(!handed.contains(&condition(3)), "past the overlap");
+}
+
+#[tokio::test]
+async fn a_late_market_25_s_below_the_watermark_is_found_after_a_burst_of_19() {
+    let world = World::new().await;
+    let mark = START;
+    synced_at(&world, mark).await;
+    let second = |seconds: i64| UtcMillis::from_millis(mark.as_millis() + seconds * 1_000);
+    // 19 new markets, then known ones below the watermark from 1 s down, then market 2, shown
+    // late 25 s below the watermark, on the second page.
+    let mut created: Vec<Value> = (0..19)
+        .map(|k| gamma_market(40 - k, second(i64::from(40 - k)), second(i64::from(40 - k))))
+        .collect();
+    for (n, below) in [(10, -1), (11, -5), (12, -10), (13, -15), (14, -20)] {
+        created.push(gamma_market(n, second(below), second(below)));
+    }
+    created.push(gamma_market(2, second(-25), second(-25)));
     created.push(gamma_market(3, second(-100), second(-100)));
     world.gamma.on("/markets/keyset", move |request| {
         match param(request, "order") {

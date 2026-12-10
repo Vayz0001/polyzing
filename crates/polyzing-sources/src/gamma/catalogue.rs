@@ -14,29 +14,29 @@
 //! bumps it on most active markets all the time and each walk back to its watermark read
 //! thousands of markets. Every 30 s `createdAt` (new markets) and `closedTime` (closures) are
 //! read newest first, [`GammaLimit::INCREMENTAL`] markets a page, Gamma's own server time and
-//! never local time. A read walks on only while a full page holds no market older than the
-//! watermark, so it stops on the first page that passes it. The markets read are stored and
+//! never local time. A read walks on while a full page holds no market more than [`OVERLAP`]
+//! below the watermark, so it always reads back at least that far. The markets read are stored and
 //! handed to the token resolver, the listener's facts for them go on the facts lane, and the new
 //! watermark follows them, so it never commits before them (A §6.7). A market counts as taken
 //! only once that succeeded, so a round that fails reads it again. An ordering with no
-//! watermark yet reads a baseline, so a first start is not a burst of listings: `createdAt` its
-//! newest page, `closedTime` every page back to the sync's sample when a sync completed, so
-//! markets that closed while the sync walked are stored closed.
+//! watermark yet reads a baseline, so a first start is not a burst of listings: back to
+//! [`OVERLAP`] below its newest market, or for `closedTime` when a sync completed, below the
+//! sync's sample, so markets that closed while the sync walked are stored closed. Either way
+//! the next read finds the markets of its window already seen.
 //!
-//! **Late markets.** Gamma can show a market late with a time already behind the watermark. A
-//! read takes any market it has not seen down to [`OVERLAP`] below the watermark, but only on
-//! the pages it reads anyway: it does not read on to that depth. Exactly: with `n` markets newer
-//! than the watermark at a read, the last page read holds the `20 - n mod 20` newest markets at
-//! or below it (more when a page ends on a tie with the watermark, which is walked through), and
-//! a late market is found only if fewer than that many sort between it and the watermark. At
-//! live rates (about 6 listings and 11 closures per 30 s) that is 14 and 9 markets, about 70 s
-//! and 25 s back; after a burst with `n mod 20 = 19` it is a single market, and a late market
-//! behind it is missed. Each run remembers, per ordering, the markets it took within [`OVERLAP`]
-//! of its newest (at most [`SEEN_CAP`]): one of them on a later page is neither stored again nor
-//! handed to the listener, and one it does not hold is late and taken. After a restart the
-//! memory is empty, so markets at or below the watermark are handed again, with what the store
-//! held of each before the read and the watermark the read started from, and the listener tells
-//! a market it already reported from a new one at any downtime.
+//! **Late markets.** Gamma can show a market late with a time already behind the watermark.
+//! Every read reaches back at least [`OVERLAP`] below the watermark, however many markets are
+//! new: after the page that crosses the watermark it reads on until a page holds a market older
+//! than that, or the listing ends. At live rates (about 6 listings and 11 closures per 30 s) the
+//! crossing page usually reaches that far for listings and needs about one more page for
+//! closures. A market it has not seen within that window is taken, so a late one is found
+//! whatever the burst before it. Each run remembers, per ordering, the markets it took within
+//! [`OVERLAP`] of its newest (at most [`SEEN_CAP`]): one of them read again is neither stored
+//! again nor handed to the listener. After a restart the memory is empty, so markets at or
+//! below the watermark are handed again, with what the store held of each before the read and
+//! the watermark the read started from, and the listener tells a market it already reported
+//! from a new one at any downtime. A market shown later than [`OVERLAP`] behind its time is
+//! missed, as it was with the `updatedAt` walk this replaced.
 //!
 //! **Gamma by id** (A §3.2). The markets the app uses are kept fresh without a catalogue-wide
 //! poll: those resolution rules watch ([`Catalogue::watch_markets`]), those the token resolver
@@ -44,6 +44,13 @@
 //! ([`Catalogue::markets`]). Before its incremental reads each round reads, by condition, the
 //! ones not read in the last [`FRESH_FOR`], 100 a page and at most [`BY_ID_PAGES`] pages, so
 //! a watched market is read again hourly and another one at most hourly while it is used.
+//!
+//! Accepted residual (orchestrator ruling, M2.1): a quiet market that no resolution rule
+//! watches, named by a trade rule, is read by id only once a fact uses it, so that first fact
+//! carries the tags, question and end date the store held, which may be old; the read it asks
+//! for corrects the next ones. Across about 125,000 markets read in two live runs
+//! (2026-12-09, a few minutes apart), tags, questions and end dates changed 0 times, and a
+//! trade rule naming a market does not select it by its tags.
 //!
 //! [`Catalogue::rounds`] tells health how the rounds go: when the latest round that read every
 //! ordering ended without an error, a round that found nothing new included, and how many rounds
@@ -761,13 +768,13 @@ impl Inner {
         Ok(Some(start))
     }
 
-    /// Reads `order` newest first while full pages reach no market older than its watermark,
-    /// and sends what it found before the new watermark. A market is taken when it is newer
+    /// Reads `order` newest first while full pages reach no market more than [`OVERLAP`]
+    /// below its watermark, and sends what it found before the new watermark. A market is taken when it is newer
     /// than the watermark, or no more than [`OVERLAP`] below it, unless this run took it
     /// already (see the module docs on late markets). With no watermark the read is a baseline:
-    /// the newest page, or for closures after a completed sync, every page back to the sync's
-    /// `updatedAt` sample (at most [`CATCH_UP_PAGES`]), so markets that closed while the sync
-    /// walked are stored closed.
+    /// back to [`OVERLAP`] below its newest market, or for closures after a completed sync, below
+    /// the sync's `updatedAt` sample (at most [`CATCH_UP_PAGES`] pages), so markets that closed
+    /// while the sync walked are stored closed.
     async fn poll(&self, order: GammaOrder, polls: &mut Polls) -> Result<(), RoundError> {
         let marks = polls.marks.get_or_insert_with(BTreeMap::new);
         let mark = marks.get(&order).copied();
@@ -794,9 +801,17 @@ impl Inner {
                 .await?;
             pages = pages.saturating_add(1);
             // Walk on only while every market of a full page is at or after where the read
-            // stops: the watermark (a tie may hide a late market on the next page), or a
-            // baseline's sync sample.
-            let stop_before = mark.or(back_to);
+            // stops: [`OVERLAP`] below the watermark, so late markets are reached, or below a
+            // baseline's sync sample or newest market, so the next read finds them all seen.
+            let first = page
+                .markets
+                .first()
+                .and_then(|market| time_in(order, market));
+            let stop_before = mark
+                .or(back_to)
+                .or(newest)
+                .or(first)
+                .map(|at| at.saturating_sub(OVERLAP));
             let mut walk_on = page.full && stop_before.is_some();
             let mut fresh: Vec<GammaMarket> = Vec::new();
             let mut taken: Vec<(UtcMillis, ConditionId)> = Vec::new();
@@ -822,14 +837,15 @@ impl Inner {
             // Seen only once handled: a failed round reads them again.
             self.take(read, fresh).await?;
             seen.extend(taken);
-            if let Some(newest) = newest {
-                forget_seen(seen, newest.saturating_sub(OVERLAP));
-            }
             let within = mark.is_some() || pages < CATCH_UP_PAGES;
             match page.next {
                 Some(next) if walk_on && within => cursor = Some(next),
                 _ => break,
             }
+        }
+        // Only once the read is done: its later pages still reach down to its own floor.
+        if let Some(newest) = newest {
+            forget_seen(seen, newest.saturating_sub(OVERLAP));
         }
         if let Some(newest) = newest
             && Some(newest) > mark
