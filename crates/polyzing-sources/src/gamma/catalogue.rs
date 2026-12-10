@@ -18,11 +18,15 @@
 //! below the watermark, so it always reads back at least that far. The markets read are stored and
 //! handed to the token resolver, the listener's facts for them go on the facts lane, and the new
 //! watermark follows them, so it never commits before them (A §6.7). A market counts as taken
-//! only once that succeeded, so a round that fails reads it again. An ordering with no
-//! watermark yet reads a baseline, so a first start is not a burst of listings: back to
-//! [`OVERLAP`] below its newest market, or for `closedTime` when a sync completed, below the
-//! sync's sample, so markets that closed while the sync walked are stored closed. Either way
-//! the next read finds the markets of its window already seen.
+//! only once that succeeded, so a round that fails reads it again. The new watermark is the
+//! newest market the read listed, taken now or seen before, so a retry after a failed page
+//! still advances it. An ordering with no watermark yet reads a baseline, so a first start is
+//! not a burst of listings: back to [`OVERLAP`] below its newest market and, for `closedTime`
+//! when a sync completed, below the sync's sample too, so markets that closed while the sync
+//! walked are stored closed. Either way the next read finds the markets of its window already
+//! seen. A baseline longer than [`CATCH_UP_PAGES`] goes on in the next rounds, after their own
+//! reads, and its watermark is withheld until it is done, so a restart starts it over rather
+//! than leave markets stored open behind it.
 //!
 //! **Late markets.** Gamma can show a market late with a time already behind the watermark.
 //! Every read reaches back at least [`OVERLAP`] below the watermark, however many markets are
@@ -44,6 +48,11 @@
 //! ([`Catalogue::markets`]). Before its incremental reads each round reads, by condition, the
 //! ones not read in the last [`FRESH_FOR`], 100 a page and at most [`BY_ID_PAGES`] pages, so
 //! a watched market is read again hourly and another one at most hourly while it is used.
+//! The read tells the listener the incremental reads' watermarks: a market it stores first
+//! (or stores closed) at or before one, no more than [`OVERLAP`] below it, may be a late one
+//! the incremental read has not reached. That read would find it stored and, after a restart,
+//! could not tell it from one already reported, so lifecycle reports it from the read by id. One
+//! after the watermark is still news to the incremental read, after a restart too.
 //!
 //! Accepted residual (orchestrator ruling, M2.1): a quiet market that no resolution rule
 //! watches, named by a trade rule, is read by id only once a fact uses it, so that first fact
@@ -97,11 +106,13 @@ pub const FRESH_FOR: Duration = Duration::from_secs(3_600);
 /// The most pages of reads by id in one round; the rest wait for the next.
 pub const BY_ID_PAGES: usize = 10;
 
-/// The most markets per ordering a run remembers near its watermark, trimmed after each page.
+/// The most markets per ordering a run remembers near its watermark between reads. It is
+/// applied once a read is done, never while it walks, so it bounds what is kept, not a read's
+/// peak.
 pub const SEEN_CAP: usize = 1_000;
 
-/// The most pages a closures baseline reads back to the sync's sample: 1,000 closures, about
-/// 45 minutes of them at live rates, far more than a sync takes.
+/// The most pages a baseline reads in one round: 1,000 closures, about 45 minutes of them at
+/// live rates, far more than a sync takes. A longer one goes on in the next rounds.
 pub const CATCH_UP_PAGES: usize = 50;
 
 /// The most markets waiting to be read by id; more are dropped and counted.
@@ -147,7 +158,7 @@ pub trait CatalogueListener: Send + Sync {
                     markets.iter().map(|read| read.market.clone()).collect();
                 self.facts(order, &markets).await
             }),
-            CatalogueRead::Sync | CatalogueRead::First(_) | CatalogueRead::ById => {
+            CatalogueRead::Sync | CatalogueRead::First(_) | CatalogueRead::ById { .. } => {
                 Box::pin(future::ready(Vec::new()))
             }
         }
@@ -161,8 +172,16 @@ pub enum CatalogueRead {
     Sync,
     /// An ordering's first read, its newest page: a baseline.
     First(GammaOrder),
-    /// A read by condition of markets the app uses.
-    ById,
+    /// A read by condition of markets the app uses, with the watermarks of this run's
+    /// incremental reads. A market the store did not hold (or held open, for a closure), at or
+    /// before a watermark and no more than [`OVERLAP`] below it, may be one Gamma showed late
+    /// that the incremental read has not reached yet: that read finds it stored already.
+    ById {
+        /// The `createdAt` watermark; `None` before its first read.
+        created: Option<UtcMillis>,
+        /// The `closedTime` watermark; `None` before its first read.
+        closed: Option<UtcMillis>,
+    },
     /// An incremental read of `order` from `mark`, its watermark before the read. A market
     /// at or before `mark`, down to [`OVERLAP`] below it, may be one an earlier read, before a
     /// restart, already found, or one Gamma showed late.
@@ -257,11 +276,14 @@ enum RoundError {
 /// What one run knows of its orderings.
 #[derive(Debug, Default)]
 struct Polls {
-    /// The watermarks, once read from the store.
+    /// The watermarks, read from the store and then advanced by the reads; a baseline going on
+    /// holds its ordering's ahead of the store's.
     marks: Option<BTreeMap<GammaOrder, UtcMillis>>,
     /// Per ordering, the markets this run took within [`OVERLAP`] of its newest, by their
     /// time in that ordering.
     seen: BTreeMap<GammaOrder, BTreeSet<(UtcMillis, ConditionId)>>,
+    /// Per ordering, a baseline that goes on in the next rounds.
+    catching_up: BTreeMap<GammaOrder, CatchUp>,
 }
 
 /// The markets the app uses, to be read by id when not fresh (A §3.2). Shared with the token
@@ -567,7 +589,11 @@ impl Inner {
         // stage held for its market's tags waits no longer than it must. A failed read by id
         // fails the round, but only after the incremental reads ran: listings and closures go
         // on while Gamma refuses it.
-        let by_id = match self.refresh().await {
+        let read = CatalogueRead::ById {
+            created: marks.get(&GammaOrder::CreatedAt).copied(),
+            closed: marks.get(&GammaOrder::ClosedTime).copied(),
+        };
+        let by_id = match self.refresh(read).await {
             Err(RoundError::Stopped(stopped)) => return Err(stopped.into()),
             Err(error) => {
                 metrics::counter!("gamma_by_id_errors_total").increment(1);
@@ -592,8 +618,9 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    /// Reads by id the markets in use that are not fresh, at most [`BY_ID_PAGES`] pages.
-    async fn refresh(&self) -> Result<(), RoundError> {
+    /// Reads by id the markets in use that are not fresh, at most [`BY_ID_PAGES`] pages, as
+    /// `read`.
+    async fn refresh(&self, read: CatalogueRead) -> Result<(), RoundError> {
         let due = self.demand.due(
             &self.watched(),
             BY_ID_PAGES.saturating_mul(GammaConditions::MAX),
@@ -603,7 +630,7 @@ impl Inner {
                 continue;
             };
             let page = self.gamma.markets_by_condition(&conditions).await?;
-            self.take(CatalogueRead::ById, page.markets.parsed).await?;
+            self.take(read, page.markets.parsed).await?;
             // A condition Gamma does not know is not asked again until it is stale too.
             self.demand.read(chunk);
         }
@@ -768,88 +795,69 @@ impl Inner {
         Ok(Some(start))
     }
 
-    /// Reads `order` newest first while full pages reach no market more than [`OVERLAP`]
-    /// below its watermark, and sends what it found before the new watermark. A market is taken when it is newer
-    /// than the watermark, or no more than [`OVERLAP`] below it, unless this run took it
-    /// already (see the module docs on late markets). With no watermark the read is a baseline:
-    /// back to [`OVERLAP`] below its newest market, or for closures after a completed sync, below
-    /// the sync's `updatedAt` sample (at most [`CATCH_UP_PAGES`] pages), so markets that closed
-    /// while the sync walked are stored closed.
+    /// Reads `order` newest first (see [`Inner::walk`]) and sends what it found before the new
+    /// watermark. With no watermark the read is a baseline: back to [`OVERLAP`] below its
+    /// newest market and, for closures after a completed sync, below the sync's `updatedAt`
+    /// sample too, so markets that closed while the sync walked are stored closed. A baseline
+    /// longer than [`CATCH_UP_PAGES`] goes on in the next rounds, after their own reads, and its
+    /// watermark is withheld until it is done: a restart reads it again rather than leave the
+    /// markets behind it stored open.
     async fn poll(&self, order: GammaOrder, polls: &mut Polls) -> Result<(), RoundError> {
-        let marks = polls.marks.get_or_insert_with(BTreeMap::new);
+        let Polls {
+            marks,
+            seen,
+            catching_up,
+        } = polls;
+        let marks = marks.get_or_insert_with(BTreeMap::new);
         let mark = marks.get(&order).copied();
-        let back_to = match (mark, order) {
-            (None, GammaOrder::ClosedTime) => marks.get(&GammaOrder::UpdatedAt).copied(),
-            _ => None,
-        };
-        let floor = mark.map(|mark| mark.saturating_sub(OVERLAP));
-        let seen = polls.seen.entry(order).or_default();
-        let read = match mark {
-            Some(mark) => CatalogueRead::Since { order, mark },
-            None => CatalogueRead::First(order),
-        };
-        let mut newest = mark;
-        let mut cursor = None;
-        let mut pages = 0_usize;
-        loop {
-            let page = self
-                .page(
-                    GammaListing::Newest(order),
-                    GammaLimit::INCREMENTAL,
-                    cursor.as_ref(),
-                )
-                .await?;
-            pages = pages.saturating_add(1);
-            // Walk on only while every market of a full page is at or after where the read
-            // stops: [`OVERLAP`] below the watermark, so late markets are reached, or below a
-            // baseline's sync sample or newest market, so the next read finds them all seen.
-            let first = page
-                .markets
-                .first()
-                .and_then(|market| time_in(order, market));
-            let stop_before = mark
-                .or(back_to)
-                .or(newest)
-                .or(first)
-                .map(|at| at.saturating_sub(OVERLAP));
-            let mut walk_on = page.full && stop_before.is_some();
-            let mut fresh: Vec<GammaMarket> = Vec::new();
-            let mut taken: Vec<(UtcMillis, ConditionId)> = Vec::new();
-            for market in page.markets {
-                let Some(at) = time_in(order, &market) else {
-                    walk_on = false;
-                    continue;
+        let seen = seen.entry(order).or_default();
+        let walked = match mark {
+            Some(mark) => {
+                let read = CatalogueRead::Since { order, mark };
+                self.walk(order, read, Reach::Below(mark), None, seen)
+                    .await?
+            }
+            None => {
+                let sample = match order {
+                    GammaOrder::ClosedTime => marks.get(&GammaOrder::UpdatedAt).copied(),
+                    _ => None,
                 };
-                if stop_before.is_some_and(|stop| at < stop) {
-                    walk_on = false;
-                }
-                if floor.is_some_and(|floor| at < floor) {
-                    continue;
-                }
-                let key = (at, market.condition);
-                if seen.contains(&key) || taken.contains(&key) {
-                    continue;
-                }
-                newest = newest.max(Some(at));
-                taken.push(key);
-                fresh.push(market);
+                let read = CatalogueRead::First(order);
+                self.walk(order, read, Reach::Baseline(sample), None, seen)
+                    .await?
             }
-            // Seen only once handled: a failed round reads them again.
-            self.take(read, fresh).await?;
-            seen.extend(taken);
-            let within = mark.is_some() || pages < CATCH_UP_PAGES;
-            match page.next {
-                Some(next) if walk_on && within => cursor = Some(next),
-                _ => break,
-            }
-        }
+        };
         // Only once the read is done: its later pages still reach down to its own floor.
-        if let Some(newest) = newest {
+        if let Some(newest) = walked.newest {
             forget_seen(seen, newest.saturating_sub(OVERLAP));
         }
-        if let Some(newest) = newest
-            && Some(newest) > mark
-        {
+        let mut caught_up = false;
+        if let Some(left) = walked.left {
+            catching_up.insert(order, left);
+        } else if let Some(left) = catching_up.get(&order).cloned() {
+            let read = CatalogueRead::First(order);
+            let reach = Reach::Fixed(left.stop);
+            let more = self
+                .walk(order, read, reach, Some(left.cursor), &mut BTreeSet::new())
+                .await?;
+            match more.left {
+                Some(left) => {
+                    catching_up.insert(order, left);
+                }
+                None => {
+                    catching_up.remove(&order);
+                    caught_up = true;
+                }
+            }
+        }
+        let advanced = walked.newest.filter(|newest| Some(*newest) > mark);
+        if catching_up.contains_key(&order) {
+            if let Some(newest) = advanced {
+                marks.insert(order, newest);
+            }
+            return Ok(());
+        }
+        if let Some(newest) = advanced.or(mark.filter(|_| caught_up)) {
             self.facts
                 .send(FactsItem::Cursor(SourceCursor::GammaWatermark {
                     order,
@@ -860,6 +868,117 @@ impl Inner {
         }
         Ok(())
     }
+
+    /// Reads `order` newest first from `cursor`, and takes each market it has not seen, unless
+    /// it is more than [`OVERLAP`] below the watermark of a [`Reach::Below`] read (see the
+    /// module docs on late markets). It walks on while a full page holds no market older than
+    /// where `reach` stops, a baseline at most [`CATCH_UP_PAGES`] pages. Returns the newest
+    /// time read, whether taken now or seen before, so a retry after a failed page still
+    /// advances the watermark, and where a baseline cut short goes on.
+    async fn walk(
+        &self,
+        order: GammaOrder,
+        read: CatalogueRead,
+        reach: Reach,
+        mut cursor: Option<GammaCursor>,
+        seen: &mut BTreeSet<(UtcMillis, ConditionId)>,
+    ) -> Result<Walked, RoundError> {
+        let floor = match reach {
+            Reach::Below(mark) => Some(mark.saturating_sub(OVERLAP)),
+            Reach::Baseline(_) | Reach::Fixed(_) => None,
+        };
+        let mut newest = match reach {
+            Reach::Below(mark) => Some(mark),
+            Reach::Baseline(_) | Reach::Fixed(_) => None,
+        };
+        let mut pages = 0_usize;
+        loop {
+            let page = self
+                .page(
+                    GammaListing::Newest(order),
+                    GammaLimit::INCREMENTAL,
+                    cursor.as_ref(),
+                )
+                .await?;
+            pages = pages.saturating_add(1);
+            let first = page
+                .markets
+                .first()
+                .and_then(|market| time_in(order, market));
+            let stop = match reach {
+                Reach::Below(_) => floor,
+                Reach::Fixed(stop) => Some(stop),
+                Reach::Baseline(sample) => [sample, newest.or(first)]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .map(|at| at.saturating_sub(OVERLAP)),
+            };
+            let mut walk_on = page.full && stop.is_some();
+            let mut fresh: Vec<GammaMarket> = Vec::new();
+            let mut taken: Vec<(UtcMillis, ConditionId)> = Vec::new();
+            for market in page.markets {
+                let Some(at) = time_in(order, &market) else {
+                    walk_on = false;
+                    continue;
+                };
+                newest = newest.max(Some(at));
+                if stop.is_some_and(|stop| at < stop) {
+                    walk_on = false;
+                }
+                if floor.is_some_and(|floor| at < floor) {
+                    continue;
+                }
+                let key = (at, market.condition);
+                if seen.contains(&key) || taken.contains(&key) {
+                    continue;
+                }
+                taken.push(key);
+                fresh.push(market);
+            }
+            // Seen only once handled: a failed round reads them again.
+            self.take(read, fresh).await?;
+            seen.extend(taken);
+            let Some(next) = page.next.filter(|_| walk_on) else {
+                return Ok(Walked { newest, left: None });
+            };
+            if pages >= CATCH_UP_PAGES
+                && floor.is_none()
+                && let Some(stop) = stop
+            {
+                let left = CatchUp { cursor: next, stop };
+                return Ok(Walked {
+                    newest,
+                    left: Some(left),
+                });
+            }
+            cursor = Some(next);
+        }
+    }
+}
+
+/// Where a read stops: it walks on while a full page holds no market older than this.
+#[derive(Clone, Copy, Debug)]
+enum Reach {
+    /// [`OVERLAP`] below the watermark.
+    Below(UtcMillis),
+    /// A baseline: [`OVERLAP`] below its newest market, and below the sync's sample, if any.
+    Baseline(Option<UtcMillis>),
+    /// A baseline going on, which stops where it was set to when it started.
+    Fixed(UtcMillis),
+}
+
+/// What a read found: the newest time it read, and where a baseline cut short goes on.
+struct Walked {
+    newest: Option<UtcMillis>,
+    left: Option<CatchUp>,
+}
+
+/// A baseline cut short at [`CATCH_UP_PAGES`]: its next page, and where it stops.
+#[derive(Clone, Debug)]
+struct CatchUp {
+    cursor: GammaCursor,
+    stop: UtcMillis,
 }
 
 /// One page of an incremental or sync read.

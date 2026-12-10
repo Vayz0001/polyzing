@@ -2051,3 +2051,51 @@ async fn a_round_whose_store_write_fails_reads_its_markets_again_and_sends_them_
     CatalogueRun { stop, task }.stop().await;
     running.stop().await;
 }
+
+#[tokio::test]
+async fn a_late_market_read_by_id_before_a_restart_is_listed_and_closed_once() {
+    let mut world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    let (late, closing) = (gamma_market(4, at(5)), closed_market(6, at(6)));
+    // The first run reads both by id, then its incremental reads fail: it stops before them.
+    let by_id = page(&[late.clone(), closing.clone()]);
+    world.gamma.on("/markets/keyset", move |request| {
+        if param(request, "order").is_some() {
+            return Reply::Body {
+                status: 500,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            };
+        }
+        ok(&by_id)
+    });
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(4), condition(6)]))
+        .await
+        .unwrap();
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
+        .await
+        .unwrap();
+    let mut sent = running.fact_keys();
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+
+    world.restart().await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![late.clone(), closing.clone()]),
+        ("createdAt", vec![late]),
+        ("closedTime", vec![closing]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    let catalogue = world.first_round(&running).await;
+    sent.extend(running.fact_keys());
+    assert_eq!(sent, [listed(4), stage(6, MarketStageKind::Closed, 0)]);
+    catalogue.stop().await;
+    running.stop().await;
+}
