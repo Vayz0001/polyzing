@@ -425,6 +425,17 @@ pub enum SourceCursor {
         /// The newest compared row time.
         through: UtcMillis,
     },
+    /// `reconciled_through` of one followed wallet's `/v2/trades?user=` feed, while each followed
+    /// wallet is reconciled on its own (U56): as [`SourceCursor::ReconciledThrough`], for the
+    /// rows of that wallet alone.
+    WalletReconciledThrough {
+        /// The followed wallet.
+        wallet: Wallet,
+        /// The feed.
+        feed: TradeFeed,
+        /// The newest compared row time.
+        through: UtcMillis,
+    },
     /// The newest Gamma server timestamp an incremental read reached for one ordering; the next
     /// read goes back to it minus 30 s, never to local time (A §3.5).
     GammaWatermark {
@@ -452,6 +463,9 @@ impl SourceCursor {
         match *self {
             Self::CoveredFrom { filter, .. } => CursorKey::CoveredFrom(filter),
             Self::ReconciledThrough { feed, .. } => CursorKey::ReconciledThrough(feed),
+            Self::WalletReconciledThrough { wallet, feed, .. } => {
+                CursorKey::WalletReconciledThrough(wallet, feed)
+            }
             Self::GammaWatermark { order, .. } => CursorKey::GammaWatermark(order),
             Self::ResolutionStage { condition, .. } => CursorKey::ResolutionStage(condition),
         }
@@ -465,6 +479,8 @@ pub enum CursorKey {
     CoveredFrom(ChainFilter),
     /// A trade feed's `reconciled_through`.
     ReconciledThrough(TradeFeed),
+    /// One followed wallet's trade feed's `reconciled_through`.
+    WalletReconciledThrough(Wallet, TradeFeed),
     /// A Gamma ordering's watermark.
     GammaWatermark(GammaOrder),
     /// A watched condition's last emitted resolution stage.
@@ -1627,6 +1643,16 @@ mod tests {
                 feed: TradeFeed::Full,
                 through: at,
             },
+            SourceCursor::WalletReconciledThrough {
+                wallet,
+                feed: TradeFeed::Taker,
+                through: at,
+            },
+            SourceCursor::WalletReconciledThrough {
+                wallet,
+                feed: TradeFeed::Full,
+                through: at,
+            },
             SourceCursor::GammaWatermark {
                 order: GammaOrder::UpdatedAt,
                 newest: at,
@@ -1654,6 +1680,8 @@ mod tests {
                 CursorKey::CoveredFrom(ChainFilter::Wallet(wallet)),
                 CursorKey::ReconciledThrough(TradeFeed::Taker),
                 CursorKey::ReconciledThrough(TradeFeed::Full),
+                CursorKey::WalletReconciledThrough(wallet, TradeFeed::Taker),
+                CursorKey::WalletReconciledThrough(wallet, TradeFeed::Full),
                 CursorKey::GammaWatermark(GammaOrder::UpdatedAt),
                 CursorKey::GammaWatermark(GammaOrder::CreatedAt),
                 CursorKey::GammaWatermark(GammaOrder::ClosedTime),

@@ -3,6 +3,10 @@
 //! appeared in, and the one builder of Data API legs that the reconciler (U34b) and the failover
 //! poller (U34c) share.
 //!
+//! - **Wallet walks.** [`walk_wallet`] reads one wallet's own trades (`user=`), asking from a
+//!   second below its floor (`start=` is in whole seconds), and keeps only the wallet's rows: the
+//!   user shape also serves a multi-wallet account's siblings, whose rows still show how far a
+//!   page reached.
 //! - **Walks.** A walk reads pages until one reaches its floor (the watermark, or 2 h before the
 //!   read when that is later) or the feed ends. Only then does it report what it covered: every
 //!   row the API served at the read, timed after the floor and up to the read, was on a fully
@@ -261,6 +265,32 @@ pub async fn walk(
     limit: PageLimit,
     watermark: Option<UtcMillis>,
 ) -> Walk {
+    walk_of(client, clock, feed, limit, watermark, None).await
+}
+
+/// [`walk`] over one wallet's `/v2/trades?user=` feed, asking only rows from a second below the
+/// floor on (`start=`), so a quiet wallet's read is a page of its new rows rather than of its
+/// history. The `user=` shape aggregates the sibling wallets of a multi-wallet account, so only
+/// rows whose `proxy_wallet` is `wallet` are kept; the others still mark how far a page reached.
+pub async fn walk_wallet(
+    client: &dyn TradePages,
+    clock: &dyn Clock,
+    wallet: Wallet,
+    feed: TradeFeed,
+    limit: PageLimit,
+    watermark: Option<UtcMillis>,
+) -> Walk {
+    walk_of(client, clock, feed, limit, watermark, Some(wallet)).await
+}
+
+async fn walk_of(
+    client: &dyn TradePages,
+    clock: &dyn Clock,
+    feed: TradeFeed,
+    limit: PageLimit,
+    watermark: Option<UtcMillis>,
+    user: Option<Wallet>,
+) -> Walk {
     let through = clock.now();
     let cap = through.saturating_sub(MAX_WALK_BACK);
     let (after, at_floor) = match watermark {
@@ -270,7 +300,8 @@ pub async fn walk(
     let query = TradesQuery {
         feed,
         limit,
-        user: None,
+        user,
+        start: user.map(|_| after.saturating_sub(Duration::from_secs(1))),
     };
     let mut walk = Walk {
         feed,
@@ -310,7 +341,7 @@ pub async fn walk(
             .rows
             .parsed
             .into_iter()
-            .filter(|row| row.at > after)
+            .filter(|row| row.at > after && user.is_none_or(|user| row.wallet == user))
             .collect();
         let merged = keep_once(&mut kept, &mut walk.rows, newer);
         walk.merged = walk.merged.saturating_add(merged);

@@ -26,7 +26,7 @@ use polyzing_sources::data_api::client::{ApiError, DataApiClient, PageLimit, Tra
 use polyzing_sources::data_api::feeds::{
     Blind, BuiltLeg, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, NoExchange,
     Reached, Read, Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk, WalkError,
-    WalkOutcome, Watermarks, group, max_walk_pages, read, walk,
+    WalkOutcome, Watermarks, group, max_walk_pages, read, walk, walk_wallet,
 };
 use polyzing_sources::data_api::types::{
     DataCursor, Lenient, Page, RejectedRow, RowError, Rows, TradeRow,
@@ -1683,4 +1683,103 @@ fn merged_repeats_are_counted_by_feed() {
         counters.get("data_api_rows_merged_total{feed=taker}"),
         Some(&2)
     );
+}
+
+/// One page of fixed rows, newest first, recording each query.
+struct Fixed {
+    rows: Vec<TradeRow>,
+    asked: Mutex<Vec<TradesQuery>>,
+}
+
+impl TradePages for Fixed {
+    fn trades<'a>(
+        &'a self,
+        query: &'a TradesQuery,
+        _cursor: Option<&'a DataCursor>,
+    ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
+        Box::pin(async move {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(*query);
+            let mut rows = Rows::new();
+            rows.parsed.clone_from(&self.rows);
+            Ok(Page { rows, next: None })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_wallets_walk_asks_from_a_second_below_its_floor_and_keeps_only_its_own_rows() {
+    let clock = ManualClock::new(START);
+    let now = secs(START);
+    let (mine, sibling) = (wallet(0x01), wallet(0x02));
+    // The user shape aggregates a multi-wallet account's siblings: each row names its wallet.
+    let fixed = Fixed {
+        rows: vec![
+            row(mine, tx(1), at_secs(now - 1)),
+            row(sibling, tx(2), at_secs(now - 2)),
+            row(mine, tx(3), at_secs(now - 3)),
+            row(sibling, tx(4), at_secs(now - 20)),
+        ],
+        asked: Mutex::new(Vec::new()),
+    };
+    for feed in [TradeFeed::Full, TradeFeed::Taker] {
+        let walked = bounded(walk_wallet(
+            &fixed,
+            &clock,
+            mine,
+            feed,
+            limit(50),
+            Some(at_secs(now - 10)),
+        ))
+        .await;
+        let kept: Vec<TxHash> = walked.rows.iter().map(|row| row.tx).collect();
+        assert_eq!(kept, [tx(1), tx(3)], "{feed:?}");
+        // A sibling's row still shows how far the page reached.
+        assert_eq!(covered(&walked).reached, Reached::Watermark, "{feed:?}");
+    }
+    let asked = fixed
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(asked.len(), 2);
+    for (query, feed) in asked.iter().zip([TradeFeed::Full, TradeFeed::Taker]) {
+        assert_eq!(query.feed, feed);
+        assert_eq!(query.user, Some(mine));
+        assert_eq!(
+            query.start,
+            Some(at_secs(now - 11)),
+            "a second below the floor"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_global_walk_asks_no_user_and_no_start() {
+    let clock = ManualClock::new(START);
+    let now = secs(START);
+    let fixed = Fixed {
+        rows: vec![
+            row(wallet(0x01), tx(1), at_secs(now - 1)),
+            row(wallet(0x02), tx(2), at_secs(now - 20)),
+        ],
+        asked: Mutex::new(Vec::new()),
+    };
+    let walked = bounded(walk(
+        &fixed,
+        &clock,
+        TradeFeed::Full,
+        limit(50),
+        Some(at_secs(now - 10)),
+    ))
+    .await;
+    assert_eq!(walked.rows.len(), 1);
+    let asked = fixed
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!((asked[0].user, asked[0].start), (None, None));
 }

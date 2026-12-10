@@ -187,7 +187,7 @@ fn distinct<T: PartialEq>(
 }
 
 /// One `/v2/trades` read: the feed, the first page's size and, for a wallet's own trades, the
-/// wallet. Later pages of a walk re-send the same query with the cursor.
+/// wallet and where its rows start. Later pages of a walk re-send the same query with the cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TradesQuery {
     /// `taker_only=true` ([`TradeFeed::Taker`]) or `false` ([`TradeFeed::Full`]).
@@ -196,6 +196,9 @@ pub struct TradesQuery {
     pub limit: PageLimit,
     /// `user=`: one wallet's trades instead of the global feed.
     pub user: Option<Wallet>,
+    /// `start=`, in whole seconds: only rows at or after it. Only the `user=` shape honours it;
+    /// the global feed ignores it.
+    pub start: Option<UtcMillis>,
 }
 
 /// One `/v2/positions` read of a wallet's OPEN positions, always with `filter_amount=0` so dust
@@ -292,6 +295,9 @@ impl DataApiClient {
         ];
         if let Some(user) = query.user {
             params.push(("user", user.to_string()));
+        }
+        if let Some(start) = query.start {
+            params.push(("start", (start.as_millis() / 1_000).to_string()));
         }
         if let Some(cursor) = cursor {
             params.push(("cursor", cursor.as_str().to_owned()));

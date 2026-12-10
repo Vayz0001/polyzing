@@ -1592,7 +1592,7 @@ async fn a_found_row_stays_held_through_a_walk_that_rejects_it_until_its_leg_lan
 async fn rows_of_a_wallet_no_longer_followed_drop_their_holds_at_once() {
     let kept = wallet(0x0f);
     let (asking, waiting, deferred) = (wallet(0x1a), wallet(0x1b), wallet(0x1c));
-    let mut h = Harness::new(following(&[kept, asking, waiting, deferred])).await;
+    let mut h = Harness::new(following(&global(&[kept, asking, waiting, deferred]))).await;
     h.start().await;
     // The deferred wallet's leg waits on its role: the taker walk cannot tell it.
     *lock(&h.feeds.unparsed) = Some(TradeFeed::Taker);
@@ -1615,7 +1615,8 @@ async fn rows_of_a_wallet_no_longer_followed_drop_their_holds_at_once() {
         "held below the rows: {:?}",
         h.lane.took()
     );
-    h.interest.send_replace(Arc::new(following(&[kept])));
+    h.interest
+        .send_replace(Arc::new(following(&global(&[kept]))));
     h.turns(2).await;
     for feed in [TradeFeed::Full, TradeFeed::Taker] {
         assert!(
@@ -1690,6 +1691,15 @@ impl Harness {
     }
 }
 
+/// `wallets` and enough others that the followed set passes [`reconcile::PER_WALLET_MAX`]: the
+/// reconciler then walks the global feeds, every followed wallet's rows under one pair of marks.
+fn global(wallets: &[Wallet]) -> Vec<Wallet> {
+    let others = reconcile::PER_WALLET_MAX + 1 - wallets.len();
+    let mut all = wallets.to_vec();
+    all.extend((0..others).map(|i| wallet(0xa0 + u8::try_from(i).unwrap())));
+    all
+}
+
 fn takers_and(wallets: &[Wallet]) -> SourceInterest {
     interest(
         &[
@@ -1721,7 +1731,6 @@ async fn a_found_row_the_taker_feed_shows_late_stays_wanted_when_its_wallet_is_u
     // S1 is not reconciled (U56): once its wallet is unfollowed no rule wants it as a taker's
     // fill, and its holds go, so the hold assertions this test made are obsolete.
     h.set_interest(takers_and(&[other]));
-    h.walk_rejecting(TradeFeed::Taker, row.tx).await;
     lock(&h.hidden).clear();
     h.turns(3).await;
     assert_eq!(h.lane.alerts(&fill.leg()), 1);
@@ -1788,7 +1797,8 @@ async fn a_row_held_for_its_receipt_is_no_longer_asked_once_older_than_a_walk_re
     h.feeds.add(TradeFeed::Full, row.clone());
     for feed in [TradeFeed::Taker, TradeFeed::Full] {
         h.lane
-            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+            .send(FactsItem::Cursor(SourceCursor::WalletReconciledThrough {
+                wallet: followed,
                 feed,
                 through: row.at.saturating_sub(SECOND),
             }))
@@ -1825,8 +1835,8 @@ async fn a_row_held_for_its_receipt_is_no_longer_asked_once_older_than_a_walk_re
 async fn a_full_only_row_held_for_its_receipt_lets_go_when_its_wallet_is_unfollowed_with_s1_on() {
     let (followed, other) = (wallet(0x0f), wallet(0x1b));
     // Another followed wallet keeps the walks going once this one is unfollowed: S1 alone no
-    // longer walks (U56).
-    let mut h = Harness::new(takers_and(&[followed, other])).await;
+    // longer walks (U56). The global walk keeps its marks shared, as this test was written for.
+    let mut h = Harness::new(takers_and(&global(&[followed, other]))).await;
     h.start().await;
     let ghost = Spec::fill(7_101, followed, Some(wallet(0x0e)), 7, 1_000_000);
     lock(&h.refused).insert(tx_hash(ghost.tx));
@@ -1840,7 +1850,7 @@ async fn a_full_only_row_held_for_its_receipt_lets_go_when_its_wallet_is_unfollo
     h.turns(2).await;
     assert_eq!(h.feeds.pages(), pages, "its receipt fails: {:?}", h.stats());
     let reads = h.stats().reads;
-    h.set_interest(takers_and(&[other]));
+    h.set_interest(takers_and(&global(&[other])));
     h.turns(2).await;
     let receipts = h.stats().receipts;
     h.turns(2).await;
@@ -1983,7 +1993,7 @@ async fn chain_legs_below_the_cursor_when_the_reconciler_starts_never_count_as_c
 
 #[tokio::test]
 async fn a_chain_leg_counts_as_chain_only_only_once_reconciled_through_passes_it() {
-    let mut h = Harness::new(takers_and(&[wallet(0x0c), wallet(0x0d)])).await;
+    let mut h = Harness::new(takers_and(&global(&[wallet(0x0c), wallet(0x0d)]))).await;
     h.start().await;
     h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
         .await;
@@ -2125,7 +2135,8 @@ async fn a_row_whose_role_the_taker_mark_has_passed_is_settled_and_counted_not_h
         (TradeFeed::Full, row.at.saturating_sub(SECOND)),
     ] {
         h.lane
-            .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+            .send(FactsItem::Cursor(SourceCursor::WalletReconciledThrough {
+                wallet: followed,
                 feed,
                 through,
             }))
@@ -2229,7 +2240,6 @@ async fn a_found_full_only_rows_taker_leg_keeps_its_hold_when_its_wallet_is_unfo
     // is unfollowed no rule wants it, and its holds go: the hold assertions this test made while
     // S1 kept it wanted are obsolete.
     h.set_interest(takers_and(&[other]));
-    h.walk_rejecting(TradeFeed::Full, row.tx).await;
     lock(&h.hidden).clear();
     h.turns(10).await;
     assert_eq!(h.lane.alerts(&fill.leg()), 1);
@@ -2831,7 +2841,7 @@ async fn a_removed_log_in_a_receipt_is_no_evidence_against_a_role_mismatch() {
 async fn a_role_mismatch_whose_leg_an_earlier_receipt_of_its_transaction_handed_on_still_alerts_once()
  {
     let (followed, other) = (wallet(0x0f), wallet(0x1a));
-    let mut h = Harness::new(following(&[followed, other])).await;
+    let mut h = Harness::new(following(&global(&[followed, other]))).await;
     h.start().await;
     h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
         .await;
@@ -3036,11 +3046,12 @@ mod coverage_and_bounds {
             .took()
             .into_iter()
             .filter_map(|took| match took {
-                Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through })
-                    if of == feed =>
-                {
-                    Some(through)
-                }
+                Took::Cursor(
+                    SourceCursor::ReconciledThrough { feed: of, through }
+                    | SourceCursor::WalletReconciledThrough {
+                        feed: of, through, ..
+                    },
+                ) if of == feed => Some(through),
                 _ => None,
             })
             .max()
@@ -4002,4 +4013,365 @@ async fn with_s1_and_a_followed_wallet_only_the_followed_wallets_rows_are_compar
         "{stats:?}"
     );
     h.stop().await;
+}
+
+mod per_wallet {
+    use futures_util::future::BoxFuture;
+    use polyzing_sources::data_api::client::{ApiError, TradesQuery};
+    use polyzing_sources::data_api::types::{DataCursor, Page, Rows};
+
+    use super::*;
+
+    /// The wallets' own marks the lane took, in order: `(wallet, feed, through)`.
+    fn wallet_marks(h: &Harness) -> Vec<(Wallet, TradeFeed, UtcMillis)> {
+        h.lane
+            .took()
+            .into_iter()
+            .filter_map(|took| match took {
+                Took::Cursor(SourceCursor::WalletReconciledThrough {
+                    wallet,
+                    feed,
+                    through,
+                }) => Some((wallet, feed, through)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn global_marks(h: &Harness) -> usize {
+        h.lane
+            .took()
+            .into_iter()
+            .filter(|took| matches!(took, Took::Cursor(SourceCursor::ReconciledThrough { .. })))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn each_followed_wallet_is_read_on_its_own_from_just_below_its_own_mark() {
+        let (a, b) = (wallet(0x0f), wallet(0x1d));
+        let mut h = Harness::new(following(&[a, b])).await;
+        h.start().await;
+        let fill = Spec::fill(9_401, a, None, 7, 1_000_000);
+        let n = h.block(vec![fill.clone()], true).await;
+        let row = row_of(&fill, n, 1_000_000);
+        h.feeds.taker(&row);
+        // Another wallet's row in the feed, as the user shape serves a sibling's: never compared.
+        let sibling = Spec::fill(9_402, wallet(0x0c), None, 7, 1_000_000);
+        h.feeds.taker(&row_of(&sibling, n, 1_000_000));
+        h.cursor_past(row.at).await;
+        h.past_the_lag(row.at).await;
+        h.turns(2).await;
+        assert_eq!(h.stats().confirmed, 1, "{:?}", h.stats());
+        assert_eq!(h.receipts_asked(), 0, "{:?}", h.stats());
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        let queries = h.feeds.queries();
+        assert!(!queries.is_empty());
+        for wallet in [a, b] {
+            for feed in [TradeFeed::Full, TradeFeed::Taker] {
+                assert!(
+                    queries
+                        .iter()
+                        .any(|(of, user, _)| *of == feed && *user == Some(wallet)),
+                    "{wallet:?} {feed:?}: {queries:?}"
+                );
+            }
+        }
+        assert!(
+            queries
+                .iter()
+                .all(|(_, user, start)| user.is_some() && start.is_some()),
+            "no global walk: {queries:?}"
+        );
+        // Each walk asks from a second below the mark its wallet had when it read.
+        let marks = wallet_marks(&h);
+        let a_full = marks
+            .iter()
+            .filter(|(wallet, feed, _)| *wallet == a && *feed == TradeFeed::Full)
+            .map(|(_, _, through)| *through)
+            .max()
+            .unwrap();
+        assert!(a_full >= row.at, "a's mark passed its row: {marks:?}");
+        assert_eq!(global_marks(&h), 0, "{:?}", h.lane.took());
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn each_wallets_reconciled_through_survives_a_restart_and_the_next_walk_starts_there() {
+        let (a, b) = (wallet(0x0f), wallet(0x1d));
+        let mut h = Harness::new(following(&[a, b])).await;
+        h.start().await;
+        let fill = Spec::fill(9_501, a, None, 7, 1_000_000);
+        let n = h.block(vec![fill.clone()], true).await;
+        let row = row_of(&fill, n, 1_000_000);
+        h.feeds.taker(&row);
+        h.cursor_past(row.at).await;
+        h.past_the_lag(row.at).await;
+        h.turns(2).await;
+        assert_eq!(h.stats().confirmed, 1, "{:?}", h.stats());
+        h.stop_reconciler().await;
+        let last = |h: &Harness, wallet: Wallet, feed: TradeFeed| {
+            wallet_marks(h)
+                .into_iter()
+                .filter(|(of, by, _)| *of == wallet && *by == feed)
+                .map(|(_, _, through)| through)
+                .max()
+                .unwrap()
+        };
+        let stored: Vec<(Wallet, TradeFeed, UtcMillis)> = [a, b]
+            .into_iter()
+            .flat_map(|wallet| {
+                [TradeFeed::Full, TradeFeed::Taker]
+                    .map(|feed| (wallet, feed, last(&h, wallet, feed)))
+            })
+            .collect();
+        // a's mark is past its row; b's, with no row of its own, moved on all the same.
+        assert!(
+            stored.iter().all(|(_, _, through)| *through >= row.at),
+            "{stored:?}"
+        );
+        let before = h.feeds.queries().len();
+        h.start_reconciler();
+        h.until("a walk after the restart", 20, |h| {
+            h.feeds.queries().len() >= before + 4
+        })
+        .await;
+        let after = h.feeds.queries()[before..].to_vec();
+        for (wallet, feed, through) in &stored {
+            let (_, _, start) = after
+                .iter()
+                .find(|(of, user, _)| of == feed && *user == Some(*wallet))
+                .unwrap();
+            let floor = through.saturating_sub(SECOND);
+            assert!(
+                start.is_some_and(|start| start >= floor),
+                "{wallet:?} {feed:?} starts from its stored mark: {start:?} below {through:?}"
+            );
+        }
+        h.turns(2).await;
+        let stats = h.stats();
+        assert_eq!(
+            (stats.confirmed, stats.receipts),
+            (0, 0),
+            "not judged again: {stats:?}"
+        );
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn up_to_40_wallets_each_is_read_on_its_own_and_at_41_the_global_feeds_are_walked() {
+        let wallets: Vec<Wallet> = (0..41_u8).map(|i| wallet(0x40 + i)).collect();
+        let forty = &wallets[..reconcile::PER_WALLET_MAX];
+        let mut h = Harness::new(following(forty)).await;
+        h.start().await;
+        h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+            .await;
+        h.turns(2).await;
+        let read = h.feeds.queries();
+        let users: BTreeSet<Option<Wallet>> = read.iter().map(|(_, user, _)| *user).collect();
+        let want: BTreeSet<Option<Wallet>> = forty.iter().copied().map(Some).collect();
+        assert_eq!(users, want, "40 wallets, each on its own");
+        let seen = read.len();
+        h.set_interest(following(&wallets));
+        h.until("a read of both global feeds", 30, |h| {
+            h.feeds.queries()[seen..].len() >= 2
+        })
+        .await;
+        let after = h.feeds.queries()[seen..].to_vec();
+        assert!(!after.is_empty());
+        assert!(
+            after
+                .iter()
+                .all(|(_, user, start)| user.is_none() && start.is_none()),
+            "41 wallets: the global feeds: {after:?}"
+        );
+        assert!(
+            [TradeFeed::Full, TradeFeed::Taker]
+                .iter()
+                .all(|feed| after.iter().any(|(of, ..)| of == feed))
+        );
+        h.until("a global mark", 60, |h| global_marks(h) > 0).await;
+        // Back to 40: each on its own again.
+        let seen = h.feeds.queries().len();
+        h.set_interest(following(forty));
+        h.until("a read of the wallets' own feeds", 30, |h| {
+            h.feeds.queries().len() > seen
+        })
+        .await;
+        let back = h.feeds.queries()[seen..].to_vec();
+        assert!(!back.is_empty());
+        assert!(back.iter().all(|(_, user, _)| user.is_some()), "{back:?}");
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn each_wallets_role_is_told_from_its_own_feeds_a_late_taker_row_included() {
+        let (maker, taker) = (wallet(0x0f), wallet(0x1d));
+        let mut h = Harness::new(following(&[maker, taker])).await;
+        h.start().await;
+        *lock(&h.refuse) = true;
+        let made = Spec::fill(9_701, maker, Some(wallet(0x0e)), 7, 1_000_000);
+        let took = Spec::fill(9_702, taker, None, 7, 1_000_000);
+        let n = h.block(Vec::new(), true).await;
+        let (made_row, took_row) = (row_of(&made, n, 1_000_000), row_of(&took, n, 1_000_000));
+        h.feeds.add(TradeFeed::Full, made_row.clone());
+        h.feeds.add(TradeFeed::Full, took_row.clone());
+        h.cursor_past(made_row.at).await;
+        h.turns(2).await;
+        assert!(h.api_legs().is_empty(), "receipts fail: {:?}", h.api_legs());
+        // Only now does the taker's wallet feed show its taker row, while both receipts fail.
+        h.feeds.add(TradeFeed::Taker, took_row);
+        h.turns(2).await;
+        *lock(&h.refuse) = false;
+        h.turns(3).await;
+        let legs = h.api_legs();
+        assert_eq!(legs.len(), 2, "{legs:?} {:?}", h.stats());
+        assert!(legs.contains(&leg_in(&made, Role::Maker)), "{legs:?}");
+        assert!(legs.contains(&leg_in(&took, Role::Taker)), "{legs:?}");
+        assert_eq!(h.lane.alerts(&leg_in(&took, Role::Maker)), 0);
+        assert_eq!(h.lane.alerts(&leg_in(&made, Role::Taker)), 0);
+        assert_eq!(h.stats().role_unknown, 0, "{:?}", h.stats());
+        h.stop().await;
+    }
+
+    /// A busy global feed, every trade on Polymarket at 40 a second, and each followed wallet's own
+    /// feed, which honours `start=` as the Data API does. Counts pages and rows served.
+    struct Busy {
+        clock: ManualClock,
+        began: UtcMillis,
+        wallets: Mutex<Vec<(TradeFeed, TradeRow)>>,
+        global_pages: Mutex<u64>,
+        wallet_pages: Mutex<u64>,
+        served: Mutex<u64>,
+    }
+
+    const PER_SECOND: i64 = 40;
+
+    impl Busy {
+        fn add(&self, row: &TradeRow) {
+            for feed in [TradeFeed::Taker, TradeFeed::Full] {
+                lock(&self.wallets).push((feed, row.clone()));
+            }
+        }
+
+        fn global(&self, query: &TradesQuery, cursor: Option<&DataCursor>) -> Page<TradeRow> {
+            let began = self.began.as_millis();
+            let newest = (self.clock.now().as_millis() - began) * PER_SECOND / 1_000;
+            let from: i64 = cursor.map_or(newest, |cursor| cursor.as_str().parse().unwrap());
+            let size = i64::from(query.limit.get());
+            let spec = Spec::fill(1, wallet(0xaa), None, 7, 1_000_000);
+            let mut rows = Rows::new();
+            rows.parsed = (0..size)
+                .map(|back| from - back)
+                .filter(|index| *index >= 0)
+                .map(|index| {
+                    let mut row = row_of(&spec, FIRST_BLOCK, 1_000_000);
+                    row.at = UtcMillis::from_millis(began + index * 1_000 / PER_SECOND);
+                    row
+                })
+                .collect();
+            let next =
+                (from - size >= 0).then(|| DataCursor::new(&(from - size).to_string()).unwrap());
+            Page { rows, next }
+        }
+
+        fn wallet(&self, query: &TradesQuery, user: Wallet) -> Page<TradeRow> {
+            let start = query.start.map(|start| start.as_millis() / 1_000 * 1_000);
+            let mut served: Vec<TradeRow> = lock(&self.wallets)
+                .iter()
+                .filter(|(feed, row)| {
+                    *feed == query.feed
+                        && row.wallet == user
+                        && start.is_none_or(|start| row.at.as_millis() >= start)
+                })
+                .map(|(_, row)| row.clone())
+                .collect();
+            served.sort_by_key(|row| std::cmp::Reverse(row.at));
+            served.truncate(usize::from(query.limit.get()));
+            let mut rows = Rows::new();
+            rows.parsed = served;
+            Page { rows, next: None }
+        }
+    }
+
+    impl TradePages for Busy {
+        fn trades<'a>(
+            &'a self,
+            query: &'a TradesQuery,
+            cursor: Option<&'a DataCursor>,
+        ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
+            Box::pin(async move {
+                let page = match query.user {
+                    None => {
+                        *lock(&self.global_pages) += 1;
+                        self.global(query, cursor)
+                    }
+                    Some(user) => {
+                        *lock(&self.wallet_pages) += 1;
+                        self.wallet(query, user)
+                    }
+                };
+                *lock(&self.served) += u64::try_from(page.rows.parsed.len()).unwrap();
+                Ok(page)
+            })
+        }
+    }
+
+    /// The bandwidth bound of U56: three followed wallets trading a few times a minute beside a
+    /// global feed of 40 trades a second. Read per wallet, an hour costs about two pages a wallet
+    /// per 15 s turn and a few rows each, where the global walk read several pages of 1,000 rows
+    /// every turn.
+    #[tokio::test]
+    async fn an_hour_of_three_quiet_wallets_beside_a_busy_feed_reads_few_pages_and_rows() {
+        let wallets = [wallet(0x0f), wallet(0x1d), wallet(0x1e)];
+        let mut h = Harness::new(following(&wallets)).await;
+        let busy = Arc::new(Busy {
+            clock: h.rig.clock.clone(),
+            began: h.now().saturating_sub(Duration::from_secs(3 * 3_600)),
+            wallets: Mutex::new(Vec::new()),
+            global_pages: Mutex::new(0),
+            wallet_pages: Mutex::new(0),
+            served: Mutex::new(0),
+        });
+        h.pager = Some(Arc::clone(&busy) as Arc<dyn TradePages>);
+        h.start().await;
+        h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+            .await;
+        let (pages, served) = (*lock(&busy.wallet_pages), *lock(&busy.served));
+        let hour = h.now().saturating_add(Duration::from_secs(3_600));
+        let mut next = h.now();
+        let mut fills = 0_u64;
+        while h.now() < hour {
+            if h.now() >= next {
+                let owner = wallets[usize::try_from(fills % 3).unwrap()];
+                let spec = Spec::fill(20_000 + fills, owner, None, 7, 1_000_000);
+                let n = h.block(vec![spec.clone()], true).await;
+                busy.add(&row_of(&spec, n, 1_000_000));
+                fills += 1;
+                // Each wallet trades every 30 s: twice a minute.
+                next = next.saturating_add(Duration::from_secs(10));
+            } else {
+                h.block(Vec::new(), true).await;
+            }
+        }
+        let pages = *lock(&busy.wallet_pages) - pages;
+        let served = *lock(&busy.served) - served;
+        let stats = h.stats();
+        assert_eq!(
+            *lock(&busy.global_pages),
+            0,
+            "the busy feed is never walked"
+        );
+        // 240 turns of 3 wallets times 2 feeds is 1,440 pages.
+        assert!(
+            (1_000..=1_500).contains(&pages),
+            "{pages} pages an hour: {stats:?}"
+        );
+        // A few rows a read: the global feeds served about 3,000 rows a feed a turn, some
+        // 1.4 million an hour.
+        assert!(served <= 6_000, "{served} rows an hour");
+        assert!(stats.confirmed + 10 >= fills, "{fills} fills: {stats:?}");
+        assert_eq!(stats.receipts, 0, "{stats:?}");
+        assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+        h.stop().await;
+    }
 }

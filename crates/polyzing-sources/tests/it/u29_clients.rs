@@ -234,6 +234,7 @@ async fn both_trade_feeds_parse_and_walk_by_cursor_with_a_cache_buster() {
             feed,
             limit: PageLimit::MAX,
             user: None,
+            start: None,
         };
         let first = client.trades(&query, None).await.unwrap();
         assert_eq!(first.rows.parsed.len(), 100, "{feed:?}");
@@ -338,6 +339,7 @@ async fn a_wallets_trades_are_attributed_by_proxy_wallet_and_combo_rows_miss_the
         feed: TradeFeed::Full,
         limit: PageLimit::new(50).unwrap(),
         user: Some(holder),
+        start: None,
     };
 
     let page = client.trades(&query, None).await.unwrap();
@@ -377,6 +379,30 @@ async fn a_wallets_trades_are_attributed_by_proxy_wallet_and_combo_rows_miss_the
     assert_eq!(page.rows.parsed[0].wallet, other.parse::<Wallet>().unwrap());
     assert_eq!(page.rows.parsed[0].outcome_index, Some(0), "0 is an index");
     assert_eq!(page.next, None);
+    fake.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_wallets_trades_read_sends_its_start_in_whole_seconds_on_every_page() {
+    let fake = FakeDataApi::spawn().await.unwrap();
+    fake.on("/v2/trades", |_| ok(TRADES_COMBO_HOLDER));
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(START));
+    let client = data_client(Arc::clone(&clock), &fake.origin(), budget(clock));
+    let query = TradesQuery {
+        feed: TradeFeed::Taker,
+        limit: PageLimit::new(50).unwrap(),
+        user: Some(COMBO_HOLDER.parse().unwrap()),
+        start: Some(UtcMillis::from_millis(1_796_181_399_999)),
+    };
+    let page = client.trades(&query, None).await.unwrap();
+    client.trades(&query, page.next.as_ref()).await.unwrap();
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(param(request, "start"), Some("1796181399"));
+        assert_eq!(param(request, "user"), Some(COMBO_HOLDER));
+        assert_eq!(param(request, "taker_only"), Some("true"));
+    }
     fake.shutdown().await.unwrap();
 }
 
@@ -929,6 +955,7 @@ async fn other_statuses_are_errors_with_the_apis_code() {
         feed: TradeFeed::Taker,
         limit: PageLimit::MAX,
         user: None,
+        start: None,
     };
 
     let refused = client.trades(&query, None).await.unwrap_err();

@@ -14,7 +14,7 @@ use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role};
-use polyzing_core::ids::{ConditionId, TokenId, TxHash};
+use polyzing_core::ids::{ConditionId, TokenId, TxHash, Wallet};
 use polyzing_core::money::{Price, Rounded, Shares};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::seams::{
@@ -335,8 +335,19 @@ impl Lane {
         let leg = took
             .iter()
             .position(|took| matches!(took, Took::Leg { key: taken, .. } if taken == key));
-        let cursor = took.iter().position(|took| {
-            matches!(took, Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through }) if *of == feed && *through >= at)
+        // The wallet's own mark while each followed wallet is reconciled on its own (U56), else
+        // the global one.
+        let wallet = leg_identity(key).map(|(_, wallet, ..)| wallet);
+        let cursor = took.iter().position(|took| match took {
+            Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through }) => {
+                *of == feed && *through >= at
+            }
+            Took::Cursor(SourceCursor::WalletReconciledThrough {
+                wallet: mine,
+                feed: of,
+                through,
+            }) => Some(*mine) == wallet && *of == feed && *through >= at,
+            _ => false,
         });
         (leg, cursor)
     }
@@ -368,12 +379,17 @@ impl FactSink for Lane {
     }
 }
 
+/// A page's query: its feed, `user=` and `start=`.
+pub(super) type Asked = (TradeFeed, Option<Wallet>, Option<UtcMillis>);
+
 /// Both trade feeds in memory, each served whole on one page, newest first.
 #[derive(Default)]
 pub(super) struct Feeds {
     rows: Mutex<Vec<(TradeFeed, TradeRow)>>,
     /// Pages served.
     pages: Mutex<u64>,
+    /// Each page's query.
+    queries: Mutex<Vec<Asked>>,
     /// While set, this feed's newest row does not parse, so the walk is blind to every row.
     pub(super) unparsed: Mutex<Option<TradeFeed>>,
     /// While set, every page of this feed fails.
@@ -396,6 +412,11 @@ impl Feeds {
     pub(super) fn pages(&self) -> u64 {
         *lock(&self.pages)
     }
+
+    /// The queries of the pages served, in order.
+    pub(super) fn queries(&self) -> Vec<Asked> {
+        lock(&self.queries).clone()
+    }
 }
 
 impl TradePages for Feeds {
@@ -406,6 +427,7 @@ impl TradePages for Feeds {
     ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
         Box::pin(async move {
             *lock(&self.pages) += 1;
+            lock(&self.queries).push((query.feed, query.user, query.start));
             if *lock(&self.failing) == Some(query.feed) {
                 return Err(ApiError::Status {
                     status: 500,

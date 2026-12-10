@@ -2,6 +2,16 @@
 //! the legs in `seen_facts`, up to the chain cursor's block time less 2 s, so a leg the chain
 //! missed is found and a provisional leg that was wrong is retracted.
 //!
+//! - **Per wallet (U56).** While at most [`PER_WALLET_MAX`] wallets are followed, each is read on
+//!   its own: `/v2/trades?user=`, full shape and `taker_only=true`, from a second below its own
+//!   `reconciled_through` (`CursorKey::WalletReconciledThrough`). The user shape also serves a
+//!   multi-wallet account's siblings, so only rows whose `proxyWallet` is the followed wallet are
+//!   kept. Everything below holds per wallet: its walks, held rows, receipts-only turns, first-start
+//!   coverage and marks. Past [`PER_WALLET_MAX`] the global feeds are walked as before, with the
+//!   global `ReconciledThrough` marks. A wallet's first mark, and the global marks on a switch
+//!   back, start at the lowest mark of the scopes already read, else 60 s before they were first
+//!   read; global marks left from before a long per-wallet period may be old, and the walk then
+//!   reads back at most 2 h.
 //! - **Compared.** Followed wallets' full-feed rows against their legs of either role, since the
 //!   feeds carry no role (A §3.4); the taker feed only tells their role. S1 is not reconciled:
 //!   chain logs are primary for it (A §3.2), so nothing here walks the taker feed for it, and
@@ -18,7 +28,7 @@
 //!   `reconciled_through` stays below the row until they are in `seen_facts`, at most
 //!   [`FOUND_WAIT`]: a leg the engine had not recorded that is still unsent then is lost if a
 //!   crash comes before it goes (an accepted residual). Not found: a provisional Data API leg from U34a's builder, counted
-//!   `reconcile_api_only_total`. At most [`RECEIPTS_PER_READ`] receipts are asked per read; the rest wait in one queue with the
+//!   `reconcile_api_only_total`. At most [`RECEIPTS_PER_READ`] receipts are asked per turn, across wallets; the rest wait in one queue with the
 //!   receipts to ask again, each from when it was last asked or first needed asking.
 //! - **Held rows** keep the taker feed's `reconciled_through` below them too, so a later taker walk
 //!   can still tell a full-feed row's role. Each keeps its holds through a walk that does not read
@@ -141,7 +151,7 @@ use crate::chain::pipeline::{ChainTask, ReceiptLeg, ReceiptReply, ReceiptRequest
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
     Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey, Seen,
-    TradePages, Walk, WalkOutcome, group, walk,
+    TradePages, Walk, WalkOutcome, group, walk, walk_wallet,
 };
 
 /// How far below the chain cursor's block time a row must be to be compared (A §3.8).
@@ -160,8 +170,18 @@ pub const CHAIN_ONLY_AFTER: Duration = Duration::from_secs(120);
 /// `seen_facts`: they come from the chain task, another sender on the facts lane.
 pub const FOUND_WAIT: Duration = Duration::from_secs(120);
 
-/// The most receipts one read asks for; the rows past it wait for the next read.
+/// The most receipts one turn asks for, across the wallets it reads; the rows past it wait for the
+/// next turn.
 pub const RECEIPTS_PER_READ: usize = 20;
+
+/// While the followed set holds at most this many wallets, each is reconciled on its own
+/// `/v2/trades?user=` reads, both shapes, from a second below its own `reconciled_through`:
+/// two small pages a wallet a turn, of its new rows only. The global feeds carry every trade on
+/// Polymarket (about 40 a second): several pages of 1,000 rows a turn, measured at about 1.9 GB a
+/// day gzipped, whatever the wallet count. Past 40 wallets, the 80 per-wallet pages a turn (53 per
+/// 10 s) near the 75-page `/v2/trades` budget per 10 s that the failover poller shares, so the
+/// global walk, whose cost does not grow with wallets, is used instead.
+pub const PER_WALLET_MAX: usize = 40;
 
 /// How long after a row was first held, and how far below what this run already read, a walk
 /// reads it again for fresh rows: rows of its transaction published meanwhile, or the role the
@@ -251,21 +271,107 @@ where
         stats: stats_tx,
         counts: ReconcileStats::default(),
         started,
-        marks: None,
-        read_through: None,
-        first: Feeds::default(),
+        tracks: HashMap::new(),
+        loaded: false,
+        receipts_left: RECEIPTS_PER_READ,
+        turns: 0,
         covered: HashMap::new(),
         judged: HashMap::new(),
         held: HashMap::new(),
         scanned: None,
         unmatched: HashMap::new(),
-        receipt_bound: None,
         judgements: 0,
     };
     Reconciler {
         stats,
         task: tokio::spawn(state.run(interval, stop)),
     }
+}
+
+/// What one read covers: every followed wallet through the global feeds, or one wallet through
+/// its own `/v2/trades?user=` feeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scope {
+    Global,
+    Wallet(Wallet),
+}
+
+impl Scope {
+    /// Whether a row of `wallet` is this scope's to read and hold.
+    fn owns(self, wallet: Wallet) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Wallet(mine) => mine == wallet,
+        }
+    }
+
+    /// The keys of its feeds' `reconciled_through`.
+    const fn keys(self) -> [CursorKey; 2] {
+        match self {
+            Self::Global => [
+                CursorKey::ReconciledThrough(TradeFeed::Taker),
+                CursorKey::ReconciledThrough(TradeFeed::Full),
+            ],
+            Self::Wallet(wallet) => [
+                CursorKey::WalletReconciledThrough(wallet, TradeFeed::Taker),
+                CursorKey::WalletReconciledThrough(wallet, TradeFeed::Full),
+            ],
+        }
+    }
+
+    /// Its `feed`'s `reconciled_through` at `through`.
+    const fn cursor(self, feed: TradeFeed, through: UtcMillis) -> SourceCursor {
+        match self {
+            Self::Global => SourceCursor::ReconciledThrough { feed, through },
+            Self::Wallet(wallet) => SourceCursor::WalletReconciledThrough {
+                wallet,
+                feed,
+                through,
+            },
+        }
+    }
+
+    /// Its `feed`'s `reconciled_through`, if `cursor` is that.
+    fn through(self, cursor: &SourceCursor, feed: TradeFeed) -> Option<UtcMillis> {
+        match (self, *cursor) {
+            (Self::Global, SourceCursor::ReconciledThrough { feed: of, through }) if of == feed => {
+                Some(through)
+            }
+            (
+                Self::Wallet(mine),
+                SourceCursor::WalletReconciledThrough {
+                    wallet,
+                    feed: of,
+                    through,
+                },
+            ) if mine == wallet && of == feed => Some(through),
+            _ => None,
+        }
+    }
+}
+
+/// One scope as this run reconciles it.
+#[derive(Debug)]
+struct Track {
+    marks: Marks,
+    /// Which of its feeds this run reconciles for the first time, with no stored mark.
+    first: Feeds,
+    /// When this run began reconciling it.
+    started: UtcMillis,
+    /// How far this run's walks read and judged both its feeds: every row at or before it is
+    /// settled, or held with its rows. Walks read back only to it, whatever holds keep
+    /// `reconciled_through` below it, so a row that waits does not make them grow.
+    read_through: Option<UtcMillis>,
+    /// The cursor of its last judgement when it held rows, every one waiting on its receipt, and
+    /// no receipt answered.
+    receipt_bound: Option<ChainBlock>,
+}
+
+/// The track that reads `wallet`'s rows: its own, or the global one.
+fn track_of(tracks: &HashMap<Scope, Track>, wallet: Wallet) -> Option<&Track> {
+    tracks
+        .get(&Scope::Wallet(wallet))
+        .or_else(|| tracks.get(&Scope::Global))
 }
 
 /// `reconciled_through` of both feeds.
@@ -276,6 +382,20 @@ struct Marks {
 }
 
 impl Marks {
+    fn min(self, other: Self) -> Self {
+        Self {
+            taker: self.taker.min(other.taker),
+            full: self.full.min(other.full),
+        }
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self {
+            taker: self.taker.max(other.taker),
+            full: self.full.max(other.full),
+        }
+    }
+
     const fn of(&self, feed: TradeFeed) -> UtcMillis {
         match feed {
             TradeFeed::Taker => self.taker,
@@ -335,7 +455,7 @@ impl Reach {
     }
 
     /// [`Reach::covers`] for `group` of `rows`.
-    fn covers_group(&self, rows: &Rows, group: &RowGroup) -> bool {
+    fn covers_group(&self, rows: &Rows<'_>, group: &RowGroup) -> bool {
         let wallet = group.key.wallet;
         let carried = Feeds {
             taker: !group.taker.is_empty(),
@@ -378,7 +498,7 @@ struct Held {
 impl Held {
     /// Whether it stays held while no walk reads it: a rule still wants it, and its wait has
     /// not ended. A row held for its receipt waits while a walk could still read it.
-    fn kept(&self, wallet: Wallet, rows: &Rows, now: UtcMillis) -> bool {
+    fn kept(&self, wallet: Wallet, rows: &Rows<'_>, now: UtcMillis) -> bool {
         rows.wants(wallet)
             && match self.why {
                 Why::Receipt(_) => now.saturating_duration_since(self.at) < MAX_WALK_BACK,
@@ -466,15 +586,17 @@ struct Unmatched {
 }
 
 /// The rows of one read to judge, with what the reconciler knows of them.
-struct Rows {
+struct Rows<'a> {
     groups: Vec<RowGroup>,
     /// The groups among them no walk read this turn, kept from an earlier walk while their
     /// receipts are owed: their rows may be stale.
     kept: HashSet<RowKey>,
-    followed: BTreeSet<Wallet>,
+    followed: &'a BTreeSet<Wallet>,
+    /// The scope read: only its held rows are judged and held with these rows.
+    scope: Scope,
 }
 
-impl Rows {
+impl Rows<'_> {
     /// Whether a rule still wants a row of `wallet`, and a chain leg of it in either role answers
     /// its rows: the wallet is followed.
     fn wants(&self, wallet: Wallet) -> bool {
@@ -527,13 +649,16 @@ struct State<S> {
     counts: ReconcileStats,
     /// When it started.
     started: UtcMillis,
-    marks: Option<Marks>,
-    /// How far this run's walks read and judged both feeds: every row at or before it is settled,
-    /// or held here with its rows. Walks read back only to it, whatever holds keep
-    /// `reconciled_through` below it, so a row that waits does not make them grow.
-    read_through: Option<UtcMillis>,
-    /// Which feeds this run reconciles for the first time, once `marks` were read.
-    first: Feeds,
+    /// Each scope this run reconciles: every followed wallet through the global feeds, or each
+    /// through its own (see [`PER_WALLET_MAX`]).
+    tracks: HashMap<Scope, Track>,
+    /// Whether a scope's marks were read yet: the first scopes start from when it started.
+    loaded: bool,
+    /// Receipts this turn may still ask, across its scopes.
+    receipts_left: usize,
+    /// Turns so far: the scopes take turns going first, so one wallet's failing receipts never
+    /// take every turn's receipts from the rest.
+    turns: usize,
     /// The first block of each running filter the reach was read for, with the earliest its
     /// time can be, from every cursor it was read at.
     covered: HashMap<ChainFilter, (BlockNumber, UtcMillis)>,
@@ -545,9 +670,6 @@ struct State<S> {
     /// The highest block whose chain legs were noted.
     scanned: Option<BlockNumber>,
     unmatched: HashMap<FactKey, Unmatched>,
-    /// The cursor of the last judgement when it held rows, every one waiting on its receipt, and
-    /// no receipt answered.
-    receipt_bound: Option<ChainBlock>,
     /// Judgements so far. It orders the receipt queue, since the wall clock can step back.
     judgements: u64,
 }
@@ -604,7 +726,7 @@ where
         metrics::counter!(name).increment(1);
     }
 
-    /// One read and its comparison. An error only when the engine stopped.
+    /// One turn: each scope's read and its comparison. An error only when the engine stopped.
     async fn cycle(&mut self) -> Result<(), EngineStopped> {
         let interest = Arc::clone(&*self.deps.interest.borrow());
         let followed: BTreeSet<Wallet> = if interest.parts.contains(&SourcePart::WalletActivity) {
@@ -619,21 +741,59 @@ where
             return Ok(());
         };
         let eligible = cursor.time.saturating_sub(BELOW_CURSOR);
-        let Some(marks) = self.marks().await else {
-            self.count(Count::FailedRead);
-            return Ok(());
+        let scopes: Vec<Scope> = if followed.len() <= PER_WALLET_MAX {
+            followed
+                .iter()
+                .map(|wallet| Scope::Wallet(*wallet))
+                .collect()
+        } else {
+            vec![Scope::Global]
         };
         let now = self.deps.clock.now();
+        if !self.load(&scopes, now).await {
+            self.count(Count::FailedRead);
+            return Ok(());
+        }
+        self.covered.retain(
+            |filter, _| matches!(filter, ChainFilter::Wallet(wallet) if followed.contains(wallet)),
+        );
         self.scan(cursor, &followed, now).await;
+        self.receipts_left = RECEIPTS_PER_READ;
+        let first = self.turns % scopes.len();
+        self.turns = self.turns.wrapping_add(1);
+        for scope in scopes.iter().skip(first).chain(scopes.iter().take(first)) {
+            self.reconcile(*scope, &followed, cursor, eligible, now)
+                .await?;
+        }
+        self.settle_chain_only(now);
+        let tracks = &self.tracks;
+        self.judged.retain(|key, at| {
+            track_of(tracks, key.wallet).is_some_and(|track| *at > track.marks.lowest())
+        });
+        Ok(())
+    }
+
+    /// One scope's read and its comparison. An error only when the engine stopped.
+    async fn reconcile(
+        &mut self,
+        scope: Scope,
+        followed: &BTreeSet<Wallet>,
+        cursor: ChainBlock,
+        eligible: UtcMillis,
+        now: UtcMillis,
+    ) -> Result<(), EngineStopped> {
+        let Some(track) = self.tracks.get(&scope) else {
+            return Ok(());
+        };
+        let (marks, receipt_bound) = (track.marks, track.receipt_bound);
         // A feed reconciled through the eligible time has nothing to compare until the cursor
         // moves. One held below it is walked again, but only back to what this run read.
         let due = |feed: TradeFeed| marks.of(feed) < eligible;
         if !due(TradeFeed::Taker) && !due(TradeFeed::Full) {
-            self.settle_chain_only(marks, now);
             return Ok(());
         }
-        let floors = self.floors(marks, now);
-        let Some(reach) = self.reach(cursor, floors, &followed).await else {
+        let floors = self.floors(scope, marks, now);
+        let Some(reach) = self.reach(scope, cursor, floors, followed).await else {
             self.count(Count::FailedRead);
             return Ok(());
         };
@@ -641,14 +801,14 @@ where
             reach: &reach,
             floors,
         };
-        if self.receipt_bound == Some(cursor) {
-            return self.ask_again(followed, &known, cursor, marks, now).await;
+        if receipt_bound == Some(cursor) {
+            return self.ask_again(scope, followed, &known, cursor, now).await;
         }
         let full = self
-            .walk(TradeFeed::Full, floors.full, due(TradeFeed::Full))
+            .walk(scope, TradeFeed::Full, floors.full, due(TradeFeed::Full))
             .await;
         let taker = self
-            .walk(TradeFeed::Taker, floors.taker, due(TradeFeed::Taker))
+            .walk(scope, TradeFeed::Taker, floors.taker, due(TradeFeed::Taker))
             .await;
         let both = Read { full, taker };
         self.count(Count::Read);
@@ -657,16 +817,18 @@ where
             return Ok(());
         };
         let mut rows = Rows {
-            groups: group(&both, &followed)
+            groups: group(&both, followed)
                 .into_iter()
                 .filter(|group| {
                     group_at(group) <= eligible
                         && followed.contains(&group.key.wallet)
+                        && scope.owns(group.key.wallet)
                         && !self.judged.contains_key(&group.key)
                 })
                 .collect(),
             kept: HashSet::new(),
             followed,
+            scope,
         };
         // A held row read again keeps what earlier reads saw of it: a page that rejected a row
         // since is no evidence against it.
@@ -704,10 +866,7 @@ where
             if through > marks.of(feed) {
                 self.deps
                     .facts
-                    .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
-                        feed,
-                        through,
-                    }))
+                    .send(FactsItem::Cursor(scope.cursor(feed, through)))
                     .await?;
                 match feed {
                     TradeFeed::Taker => next.taker = through,
@@ -715,10 +874,17 @@ where
                 }
             }
         }
-        self.marks = Some(next);
-        self.read_through = self.read_through.max(read_through);
+        if let Some(track) = self.tracks.get_mut(&scope) {
+            track.marks = next;
+            track.read_through = track.read_through.max(read_through);
+        }
         if due(TradeFeed::Taker) {
-            for held in self.held.values_mut().filter(|held| held.at > floors.taker) {
+            for held in self
+                .held
+                .iter_mut()
+                .filter(|(key, held)| scope.owns(key.wallet) && held.at > floors.taker)
+                .map(|(_, held)| held)
+            {
                 if held.first < now {
                     held.reread = held.reread.saturating_add(1);
                 }
@@ -727,9 +893,6 @@ where
                 }
             }
         }
-        self.settle_chain_only(next, now);
-        let lowest = next.lowest();
-        self.judged.retain(|_, at| *at > lowest);
         Ok(())
     }
 
@@ -740,16 +903,17 @@ where
     /// the Data API's budget to the failover poller.
     async fn ask_again(
         &mut self,
-        followed: BTreeSet<Wallet>,
+        scope: Scope,
+        followed: &BTreeSet<Wallet>,
         known: &Known<'_>,
         cursor: ChainBlock,
-        marks: Marks,
         now: UtcMillis,
     ) -> Result<(), EngineStopped> {
         let mut rows = Rows {
             groups: Vec::new(),
             kept: HashSet::new(),
             followed,
+            scope,
         };
         rows.groups = self.waiting(&rows, known.floors, now);
         rows.kept = rows.groups.iter().map(|group| group.key).collect();
@@ -757,21 +921,25 @@ where
         if judged.is_none() {
             self.count(Count::FailedRead);
         }
-        self.settle_chain_only(marks, now);
         Ok(())
     }
 
-    /// The held rows that the walks would still hold and `rows` lack, oldest first: those held
+    /// The held rows of `rows`' scope that its walks would still hold and `rows` lack, oldest
+    /// first: those held
     /// for their receipts, and the others at or before the walks' `floors`, which no walk reads
     /// again. One no rule wants, or older than a walk reaches, is dropped by the judgement
     /// instead of asked again.
-    fn waiting(&self, rows: &Rows, floors: Marks, now: UtcMillis) -> Vec<RowGroup> {
+    fn waiting(&self, rows: &Rows<'_>, floors: Marks, now: UtcMillis) -> Vec<RowGroup> {
         let read: HashSet<RowKey> = rows.groups.iter().map(|group| group.key).collect();
         let unread = |held: &Held| held.at <= floors.lowest();
         let mut groups: Vec<RowGroup> = self
             .held
             .iter()
-            .filter(|(key, held)| !read.contains(key) && held.kept(key.wallet, rows, now))
+            .filter(|(key, held)| {
+                rows.scope.owns(key.wallet)
+                    && !read.contains(key)
+                    && held.kept(key.wallet, rows, now)
+            })
             .filter_map(|(_, held)| match &held.why {
                 Why::Receipt(group) => Some(held.rows(group, now)),
                 Why::Found(group) | Why::Deferred(group) => {
@@ -783,16 +951,17 @@ where
         groups
     }
 
-    /// Where each feed's walk reads back to: its `reconciled_through`, or how far this run read it
-    /// already when that is later, but below each held row that [`Held::rereads`]: rows of its
-    /// transaction the API publishes meanwhile, or the role the taker feed shows late, then come
-    /// with it.
-    fn floors(&self, marks: Marks, now: UtcMillis) -> Marks {
-        let read = self.read_through.map(|read| {
+    /// Where each of `scope`'s feeds' walk reads back to: its `reconciled_through`, or how far
+    /// this run read it already when that is later, but below each of its held rows that
+    /// [`Held::rereads`]: rows of its transaction the API publishes meanwhile, or the role the
+    /// taker feed shows late, then come with it.
+    fn floors(&self, scope: Scope, marks: Marks, now: UtcMillis) -> Marks {
+        let read_through = self.tracks.get(&scope).and_then(|track| track.read_through);
+        let read = read_through.map(|read| {
             self.held
-                .values()
-                .filter(|held| held.rereads(read, now))
-                .map(|held| held.at.saturating_sub(Duration::from_millis(1)))
+                .iter()
+                .filter(|(key, held)| scope.owns(key.wallet) && held.rereads(read, now))
+                .map(|(_, held)| held.at.saturating_sub(Duration::from_millis(1)))
                 .fold(read, UtcMillis::min)
         });
         let floor = |mark: UtcMillis| read.map_or(mark, |read| read.max(mark));
@@ -802,24 +971,36 @@ where
         }
     }
 
-    /// Where the chain filters began covering, read from the store while a feed reconciled for
-    /// the first time still reads rows from before this run started. `None` while the store
-    /// fails.
+    /// Where the chain filters of `scope`'s wallets began covering, read from the store while a
+    /// feed it reconciles for the first time still reads rows from before this run began
+    /// reconciling it. `None` while the store fails.
     async fn reach(
         &mut self,
+        scope: Scope,
         cursor: ChainBlock,
         floors: Marks,
         followed: &BTreeSet<Wallet>,
     ) -> Option<Reach> {
-        let first = self.first;
-        let before = |reads: bool, floor: UtcMillis| reads && floor < self.started;
+        let Some(track) = self.tracks.get(&scope) else {
+            return Some(Reach::default());
+        };
+        let (first, started) = (track.first, track.started);
+        let filters: Vec<ChainFilter> = followed
+            .iter()
+            .filter(|wallet| scope.owns(**wallet))
+            .map(|wallet| ChainFilter::Wallet(*wallet))
+            .collect();
+        let before = |reads: bool, floor: UtcMillis| reads && floor < started;
         if !before(first.taker, floors.taker) && !before(first.full, floors.full) {
-            self.covered.clear();
+            for filter in &filters {
+                self.covered.remove(filter);
+            }
             return Some(Reach::default());
         }
-        let keys: Vec<CursorKey> = followed
+        let keys: Vec<CursorKey> = filters
             .iter()
-            .map(|wallet| CursorKey::CoveredFrom(ChainFilter::Wallet(*wallet)))
+            .copied()
+            .map(CursorKey::CoveredFrom)
             .collect();
         let stored = match self.deps.store.source_cursors(&keys).await {
             Ok(stored) => stored,
@@ -829,7 +1010,7 @@ where
             }
         };
         let mut reach = Reach {
-            started: Some(self.started),
+            started: Some(started),
             first,
             ..Reach::default()
         };
@@ -853,22 +1034,25 @@ where
                 reach.wallets.insert(wallet, at);
             }
         }
-        self.covered = covered;
+        for filter in &filters {
+            self.covered.remove(filter);
+        }
+        self.covered.extend(covered);
         Some(reach)
     }
 
-    /// `feed` read newest first back to `mark` when `due`; else a walk that read nothing and
-    /// covers nothing, so no row is inferred absent from it.
-    async fn walk(&self, feed: TradeFeed, mark: UtcMillis, due: bool) -> Walk {
+    /// `scope`'s `feed` read newest first back to `mark` when `due`: the global feed, or one
+    /// wallet's; else a walk that read nothing and covers nothing, so no row is inferred absent
+    /// from it.
+    async fn walk(&self, scope: Scope, feed: TradeFeed, mark: UtcMillis, due: bool) -> Walk {
         if due {
-            return walk(
-                &*self.deps.feeds,
-                &*self.deps.clock,
-                feed,
-                self.deps.limit,
-                Some(mark),
-            )
-            .await;
+            let (feeds, clock, limit) = (&*self.deps.feeds, &*self.deps.clock, self.deps.limit);
+            return match scope {
+                Scope::Global => walk(feeds, clock, feed, limit, Some(mark)).await,
+                Scope::Wallet(wallet) => {
+                    walk_wallet(feeds, clock, wallet, feed, limit, Some(mark)).await
+                }
+            };
         }
         Walk {
             feed,
@@ -901,43 +1085,57 @@ where
         }
     }
 
-    /// `reconciled_through` of both feeds, read once from the store; a feed never reconciled
-    /// starts [`PUBLICATION_LAG`] before the reconciler started. `None` while the store fails.
-    async fn marks(&mut self) -> Option<Marks> {
-        if let Some(marks) = self.marks {
-            return Some(marks);
-        }
-        let keys = [
-            CursorKey::ReconciledThrough(TradeFeed::Taker),
-            CursorKey::ReconciledThrough(TradeFeed::Full),
-        ];
-        let stored = match self.deps.store.source_cursors(&keys).await {
-            Ok(stored) => stored,
-            Err(error) => {
-                warn!(%error, "reconciled_through could not be read; it is read again");
-                return None;
-            }
-        };
-        let fresh = self.started.saturating_sub(PUBLICATION_LAG);
-        let of = |wanted: TradeFeed| {
-            stored.iter().find_map(|cursor| match *cursor {
-                SourceCursor::ReconciledThrough { feed, through } if feed == wanted => {
-                    Some(through)
+    /// Reads the marks of the `scopes` this run has not reconciled yet, and forgets the others: a
+    /// wallet unfollowed, or the switch across [`PER_WALLET_MAX`]. A feed never reconciled starts
+    /// [`PUBLICATION_LAG`] before this run began reconciling it. A scope new to a run that already
+    /// reconciles others starts no lower than they reached, so a wallet followed meanwhile, or the
+    /// switch, does not walk back over rows the run already judged. False while the store fails.
+    async fn load(&mut self, scopes: &[Scope], now: UtcMillis) -> bool {
+        let missing: Vec<Scope> = scopes
+            .iter()
+            .filter(|scope| !self.tracks.contains_key(scope))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            let keys: Vec<CursorKey> = missing.iter().flat_map(|scope| scope.keys()).collect();
+            let stored = match self.deps.store.source_cursors(&keys).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    warn!(%error, "reconciled_through could not be read; it is read again");
+                    return false;
                 }
-                _ => None,
-            })
-        };
-        let (taker, full) = (of(TradeFeed::Taker), of(TradeFeed::Full));
-        self.first = Feeds {
-            taker: taker.is_none(),
-            full: full.is_none(),
-        };
-        let marks = Marks {
-            taker: taker.unwrap_or(fresh),
-            full: full.unwrap_or(fresh),
-        };
-        self.marks = Some(marks);
-        Some(marks)
+            };
+            let reached = self
+                .tracks
+                .values()
+                .map(|track| track.marks)
+                .reduce(Marks::min);
+            let started = if self.loaded { now } else { self.started };
+            self.loaded = true;
+            let fresh = started.saturating_sub(PUBLICATION_LAG);
+            for scope in missing {
+                let of =
+                    |feed: TradeFeed| stored.iter().find_map(|cursor| scope.through(cursor, feed));
+                let (taker, full) = (of(TradeFeed::Taker), of(TradeFeed::Full));
+                let marks = Marks {
+                    taker: taker.unwrap_or(fresh),
+                    full: full.unwrap_or(fresh),
+                };
+                let track = Track {
+                    marks: reached.map_or(marks, |reached| marks.max(reached)),
+                    first: Feeds {
+                        taker: taker.is_none(),
+                        full: full.is_none(),
+                    },
+                    started,
+                    read_through: None,
+                    receipt_bound: None,
+                };
+                self.tracks.insert(scope, track);
+            }
+        }
+        self.tracks.retain(|scope, _| scopes.contains(scope));
+        true
     }
 
     /// Notes the chain legs below the cursor not noted yet, from the cursor at the first read
@@ -991,7 +1189,7 @@ where
     /// failed and nothing was judged.
     async fn judge(
         &mut self,
-        rows: &Rows,
+        rows: &Rows<'_>,
         known: &Known<'_>,
         cursor: ChainBlock,
         now: UtcMillis,
@@ -1051,8 +1249,9 @@ where
                     None => (held.queued, false),
                 })
         });
-        let later = wanting.split_off(wanting.len().min(RECEIPTS_PER_READ));
+        let later = wanting.split_off(wanting.len().min(self.receipts_left));
         let asks = wanting;
+        self.receipts_left = self.receipts_left.saturating_sub(asks.len());
         for group in later {
             holds.extend(self.hold(Why::Receipt(group.clone()), group, now));
         }
@@ -1144,7 +1343,8 @@ where
             .held
             .iter()
             .filter(|(key, held)| {
-                !judged_now.contains(key)
+                rows.scope.owns(key.wallet)
+                    && !judged_now.contains(key)
                     && matches!(held.why, Why::Found(_))
                     && now.saturating_duration_since(held.since) >= FOUND_WAIT
             })
@@ -1153,19 +1353,24 @@ where
         for (key, at) in waited {
             self.settle(key, at);
         }
-        self.held
-            .retain(|key, held| judged_now.contains(key) || held.kept(key.wallet, rows, now));
+        self.held.retain(|key, held| {
+            !rows.scope.owns(key.wallet)
+                || judged_now.contains(key)
+                || held.kept(key.wallet, rows, now)
+        });
         for (key, held) in &self.held {
-            if !judged_now.contains(key) {
+            if rows.scope.owns(key.wallet) && !judged_now.contains(key) {
                 holds.extend(held.holds());
                 walk_again |= !matches!(held.why, Why::Receipt(_));
             }
         }
         let asking = self
             .held
-            .values()
-            .any(|held| matches!(held.why, Why::Receipt(_)));
-        self.receipt_bound = (!walk_again && asking).then_some(cursor);
+            .iter()
+            .any(|(key, held)| rows.scope.owns(key.wallet) && matches!(held.why, Why::Receipt(_)));
+        if let Some(track) = self.tracks.get_mut(&rows.scope) {
+            track.receipt_bound = (!walk_again && asking).then_some(cursor);
+        }
         Ok(Some(holds))
     }
 
@@ -1214,7 +1419,7 @@ where
     /// Compares one group with the chain legs `seen_facts` holds of its key.
     async fn compare(
         &mut self,
-        rows: &Rows,
+        rows: &Rows<'_>,
         group: &RowGroup,
         seen: &HashMap<FactKey, SeenFact>,
         known: &Known<'_>,
@@ -1293,7 +1498,7 @@ where
     /// due, `None` when it says nothing yet.
     async fn answered(
         &mut self,
-        rows: &Rows,
+        rows: &Rows<'_>,
         group: &RowGroup,
         seen: &HashMap<FactKey, SeenFact>,
         answer: ReceiptReply,
@@ -1479,19 +1684,21 @@ where
     /// Counts the chain legs no row showed in time, once `reconciled_through` passed them.
     /// What a stalled read leaves past the 2 h a walk reaches is forgotten uncounted, as is a
     /// found row the feeds stopped serving.
-    fn settle_chain_only(&mut self, marks: Marks, now: UtcMillis) {
+    fn settle_chain_only(&mut self, now: UtcMillis) {
         self.unmatched
             .retain(|_, unmatched| now.saturating_duration_since(unmatched.noted) < MAX_WALK_BACK);
         self.held.retain(|_, held| {
             matches!(held.why, Why::Receipt(_))
                 || now.saturating_duration_since(held.since) < MAX_WALK_BACK
         });
+        let tracks = &self.tracks;
         let due: Vec<FactKey> = self
             .unmatched
             .iter()
             .filter(|(_, unmatched)| {
                 now.saturating_duration_since(unmatched.noted) >= CHAIN_ONLY_AFTER
-                    && marks.full >= unmatched.by
+                    && track_of(tracks, unmatched.row.wallet)
+                        .is_some_and(|track| track.marks.full >= unmatched.by)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -1571,12 +1778,12 @@ fn shows(answer: &ReceiptReply, group: &RowGroup, role: Role) -> bool {
 /// Whether `group`'s rows are compared with its chain legs' stored shares: a chain leg answers
 /// them, and a walk read them this turn. Kept rows may be stale, their wallet unfollowed since
 /// say: their key and chain legs still decide a retraction, but not a size.
-fn sizes(rows: &Rows, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
+fn sizes(rows: &Rows<'_>, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
     !rows.kept.contains(&group.key) && confirmed(rows, group, seen)
 }
 
 /// Whether `seen` has a chain leg of `group` in a role that answers its rows.
-fn confirmed(rows: &Rows, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
+fn confirmed(rows: &Rows<'_>, group: &RowGroup, seen: &HashMap<FactKey, SeenFact>) -> bool {
     [Role::Taker, Role::Maker]
         .into_iter()
         .any(|role| rows.wants(group.key.wallet) && hashed(seen.get(&leg_key(group, role))))
