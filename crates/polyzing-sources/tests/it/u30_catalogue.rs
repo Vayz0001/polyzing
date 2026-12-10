@@ -2058,3 +2058,106 @@ async fn a_market_with_no_created_at_is_skipped_and_the_read_walks_on() {
     let listed: Vec<ConditionId> = (1..=25).filter(|n| *n != 10).map(condition).collect();
     assert_eq!(handed, listed);
 }
+
+#[tokio::test]
+async fn a_capped_closures_baseline_keeps_the_next_round_from_taking_markets_it_has_not_reached() {
+    let world = World::new().await;
+    world
+        .commit_cursor(SourceCursor::GammaWatermark {
+            order: GammaOrder::UpdatedAt,
+            newest: START,
+        })
+        .await;
+    // 1,001 markets closed in the same millisecond since the sync's sample: one more than a
+    // round's baseline pages.
+    let tied = UtcMillis::from_millis(START.as_millis() + 60_000);
+    let numbers = CLOSED_BEFORE..CLOSED_BEFORE + 1_001;
+    let closures: Vec<Value> = numbers
+        .clone()
+        .map(|n| {
+            let mut market = busy_market(CLOSED, n, 0, START);
+            market["closedTime"] = json!(iso(tied));
+            market
+        })
+        .collect();
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("closedTime") => paged(request, &closures),
+            _ => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    assert_eq!(lane.watermarks(), []);
+    world.round(&mut rounds).await;
+    assert_eq!(lane.watermarks(), [(GammaOrder::ClosedTime, tied)]);
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    assert!(
+        listings.handed.lock().unwrap().is_empty(),
+        "taken as news: {:?}",
+        listings.handed.lock().unwrap()
+    );
+    let conditions: Vec<ConditionId> = numbers.map(|n| busy_condition(CLOSED, n)).collect();
+    let stored = world.store.markets(&conditions).await.unwrap();
+    assert_eq!(stored.len(), 1_001);
+    assert!(stored.iter().all(|market| market.closed));
+}
+
+#[tokio::test]
+async fn a_closures_baseline_stops_by_its_first_timed_market_not_an_untimed_one_before_it() {
+    let world = World::new().await;
+    // The probe of the closures baseline, with a closed market Gamma gives no `closedTime`
+    // listed first.
+    let second = |seconds: i64| UtcMillis::from_millis(START.as_millis() + seconds * 1_000);
+    let sampled = second(100);
+    let mut untimed = gamma_closed(26, second(99));
+    if let Some(fields) = untimed.as_object_mut() {
+        fields.remove("closedTime");
+    }
+    let closures: Vec<Value> = std::iter::once(untimed)
+        .chain((1..=25).map(|n| gamma_closed(n, second(61 - i64::from(n)))))
+        .collect();
+    let sample = page(vec![gamma_market(30, sampled, sampled)]);
+    let walk = page(vec![gamma_market(30, sampled, sampled)]);
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("updatedAt") => ok(&sample),
+            None => ok(&walk),
+            Some("closedTime") => paged(request, &closures),
+            Some(_) => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    world.round(&mut rounds).await;
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    assert!(
+        listings.handed.lock().unwrap().is_empty(),
+        "historical closures sent: {:?}",
+        listings.handed.lock().unwrap()
+    );
+}

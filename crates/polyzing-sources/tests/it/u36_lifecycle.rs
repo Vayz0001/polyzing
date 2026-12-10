@@ -2099,3 +2099,26 @@ async fn a_late_market_read_by_id_before_a_restart_is_listed_and_closed_once() {
     catalogue.stop().await;
     running.stop().await;
 }
+
+#[tokio::test]
+async fn a_waiting_hint_is_not_listed_when_the_read_by_id_finds_its_market_closed() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Closed long before the watermark: neither a listing nor a closure is news.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![closed_market(7, at(-100))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    within_a_while(running.catalogue.markets(&[condition(7)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.fact_keys(), []);
+    catalogue.stop().await;
+    running.stop().await;
+}

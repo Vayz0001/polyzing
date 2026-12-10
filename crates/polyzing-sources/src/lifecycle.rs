@@ -31,8 +31,9 @@
 //! reported then; if its fact had committed, seen facts drop the repeat.
 //!
 //! Known gap: a late market, at or below its ordering's restored watermark, that any Gamma read
-//! stored before a crash or a demand stop, and whose listing or closure never committed, is not
-//! reported: afterwards it is stored and inside the overlap, like one already reported. Telling
+//! (a read by id included) stored before a crash or a demand stop, and whose listing or closure
+//! never committed, is not reported: afterwards it is stored and inside the overlap, like one
+//! already reported. Telling
 //! the two apart needs a durable record of what was reported, which `source_cursors` cannot
 //! hold without a migration.
 //!
@@ -870,6 +871,7 @@ impl Inner {
             let new = row.stored == Stored::Absent || listings.entered.contains_key(&condition);
             if let Some((hinted_at, _)) = listings.waiting.get(&condition).copied()
                 && new
+                && !row.market.closed
                 && !listings.listed.contains_key(&condition)
                 && listed_here.insert(condition)
             {

@@ -24,9 +24,9 @@
 //! not a burst of listings: back to [`OVERLAP`] below its newest market and, for `closedTime`
 //! when a sync completed, below the sync's sample too, so markets that closed while the sync
 //! walked are stored closed. Either way the next read finds the markets of its window already
-//! seen. A baseline longer than [`CATCH_UP_PAGES`] goes on in the next rounds, after their own
-//! reads, and its watermark is withheld until it is done, so a restart starts it over rather
-//! than leave markets stored open behind it.
+//! seen. A baseline longer than [`CATCH_UP_PAGES`] goes on in the next rounds, instead of
+//! their reads from the top, and its watermark is withheld until it is done, so a restart
+//! starts it over rather than leave markets stored open behind it.
 //!
 //! **Late markets.** Gamma can show a market late with a time already behind the watermark.
 //! Every read reaches back at least [`OVERLAP`] below the watermark, however many markets are
@@ -802,9 +802,9 @@ impl Inner {
     /// watermark. With no watermark the read is a baseline: back to [`OVERLAP`] below its
     /// newest market and, for closures after a completed sync, below the sync's `updatedAt`
     /// sample too, so markets that closed while the sync walked are stored closed. A baseline
-    /// longer than [`CATCH_UP_PAGES`] goes on in the next rounds, after their own reads, and its
-    /// watermark is withheld until it is done: a restart reads it again rather than leave the
-    /// markets behind it stored open.
+    /// longer than [`CATCH_UP_PAGES`] goes on in the next rounds, instead of their reads from
+    /// the top, and its watermark is withheld until it is done: a restart reads it again rather
+    /// than leave the markets behind it stored open.
     async fn poll(&self, order: GammaOrder, polls: &mut Polls) -> Result<(), RoundError> {
         let Polls {
             marks,
@@ -814,20 +814,29 @@ impl Inner {
         let marks = marks.get_or_insert_with(BTreeMap::new);
         let mark = marks.get(&order).copied();
         let seen = seen.entry(order).or_default();
-        let walked = match mark {
-            Some(mark) => {
-                let read = CatalogueRead::Since { order, mark };
-                self.walk(order, read, Reach::Below(mark), None, seen)
-                    .await?
+        // While a baseline goes on, the read from the top waits for it: a market it has not
+        // reached yet would otherwise be taken as news.
+        let walked = if catching_up.contains_key(&order) {
+            Walked {
+                newest: None,
+                left: None,
             }
-            None => {
-                let sample = match order {
-                    GammaOrder::ClosedTime => marks.get(&GammaOrder::UpdatedAt).copied(),
-                    _ => None,
-                };
-                let read = CatalogueRead::First(order);
-                self.walk(order, read, Reach::Baseline(sample), None, seen)
-                    .await?
+        } else {
+            match mark {
+                Some(mark) => {
+                    let read = CatalogueRead::Since { order, mark };
+                    self.walk(order, read, Reach::Below(mark), None, seen)
+                        .await?
+                }
+                None => {
+                    let sample = match order {
+                        GammaOrder::ClosedTime => marks.get(&GammaOrder::UpdatedAt).copied(),
+                        _ => None,
+                    };
+                    let read = CatalogueRead::First(order);
+                    self.walk(order, read, Reach::Baseline(sample), None, seen)
+                        .await?
+                }
             }
         };
         // Only once the read is done: its later pages still reach down to its own floor.
@@ -906,8 +915,8 @@ impl Inner {
             pages = pages.saturating_add(1);
             let first = page
                 .markets
-                .first()
-                .and_then(|market| time_in(order, market));
+                .iter()
+                .find_map(|market| time_in(order, market));
             let stop = match reach {
                 Reach::Below(_) => floor,
                 Reach::Fixed(stop) => Some(stop),
