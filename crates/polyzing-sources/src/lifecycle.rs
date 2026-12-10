@@ -11,16 +11,18 @@
 //! incremental `createdAt` read lists a market created after the watermark the read started
 //! from, or one no read had stored before. A market in the overlap, at or before that watermark
 //! and stored already, was found by an earlier read, before a restart too, and is not listed
-//! again; a baseline market is stored by the baseline. A read by id (a market in use, read
-//! before Gamma's incremental reads reach it) reports a market it stores first, open, itself
-//! when it was created at or before the `createdAt` watermark and no more than the overlap
-//! below it, and a market it stores closed, unknown or open before, when it closed in that
-//! window of the `closedTime` watermark: otherwise a restart before the incremental read would
-//! leave it stored and unreported. One after a watermark is the incremental read's, after a
-//! restart too. The read by id records as stored first only what it reports, so a hint the
-//! socket repeats later lists no historical market it stored. A hint for a market the store
-//! holds is news only when such a read stored it, or before any `createdAt` read set a watermark; otherwise Gamma's
-//! reads decided it by its `createdAt`, so a frame the socket repeats after a restart, whatever
+//! again; a baseline market is stored by the baseline.
+//!
+//! A read by id (a market in use, refreshed for its tags and the rest) decides nothing: it
+//! lists and closes nothing, confirms no hint and marks nothing as stored first. Per run,
+//! lifecycle remembers what the store held of a market before a read by id first stored it or
+//! stored it closed, and judges the ordered reads (the sync, first and incremental reads) and
+//! the hints by that, until an ordered read handles the market. Within a run, listings and
+//! closures then come as if no read by id had run.
+//!
+//! A hint for a market the store holds is news only when an incremental read of this run stored
+//! it first, or before any `createdAt` read set a watermark; otherwise Gamma's reads decided it
+//! by its `createdAt`, so a frame the socket repeats after a restart, whatever
 //! its stamp, lists nothing. A waiting hint is confirmed only by a market new to the store. A
 //! listing or closure is recorded only once sent. Listed conditions and waiting hints are
 //! remembered for [`LISTING_MEMORY`].
@@ -32,11 +34,12 @@
 //! reported then; if its fact had committed, seen facts drop the repeat.
 //!
 //! Known gap: a late market, at or below its ordering's restored watermark, that any Gamma read
-//! (a read by id included) stored before a crash or a demand stop, and whose listing or closure
-//! never committed, is not reported: afterwards it is stored and inside the overlap, like one
-//! already reported. Telling
-//! the two apart needs a durable record of what was reported, which `source_cursors` cannot
-//! hold without a migration.
+//! stored before a crash or a demand stop, and whose listing or closure never committed, is not
+//! reported: afterwards it is stored and inside the overlap, like one already reported. A read
+//! by id is one such read: a restart between it and the ordered read that would have reported
+//! the market forgets what the store held before it, as the `updatedAt` read it replaced did.
+//! Telling the two apart needs a durable record of what was reported, which `source_cursors`
+//! cannot hold without a migration.
 //!
 //! **Resolution stages** come from the `/v2/resolutions` poller
 //! ([`crate::data_api::resolutions`]) for watched markets, and from the chain's finalized
@@ -82,9 +85,7 @@ use crate::chain::ChainResolution;
 use crate::clob::MarketHint;
 use crate::data_api::client::ApiError;
 use crate::data_api::tokens::{DynStore, TokenResolver};
-use crate::gamma::catalogue::{
-    Catalogue, CatalogueListener, CatalogueRead, OVERLAP, ReadMarket, Stored,
-};
+use crate::gamma::catalogue::{Catalogue, CatalogueListener, CatalogueRead, ReadMarket, Stored};
 
 /// How long a listed condition and a waiting hint are remembered: the seen-facts horizon, past
 /// which a repeat is no longer a no-op anyway.
@@ -218,6 +219,9 @@ struct Listings {
     /// Markets an incremental read stored closed, unknown or open before, which a later read of
     /// this run still closes.
     closing: HashMap<ConditionId, UtcMillis>,
+    /// What the store held of markets before a read by id of this run first stored them or
+    /// stored them closed, until an ordered read handles them.
+    before_by_id: HashMap<ConditionId, (Stored, UtcMillis)>,
 }
 
 impl Listings {
@@ -226,6 +230,29 @@ impl Listings {
         self.waiting.retain(|_, (_, at)| *at >= floor);
         self.entered.retain(|_, at| *at >= floor);
         self.closing.retain(|_, at| *at >= floor);
+        self.before_by_id.retain(|_, (_, at)| *at >= floor);
+    }
+
+    /// Remembers what the store held of `row`'s market when a read by id stores it first or
+    /// stores it closed, unless an earlier read by id did.
+    fn read_by_id(&mut self, row: &ReadMarket, now: UtcMillis) {
+        let changes = match row.stored {
+            Stored::Absent => true,
+            Stored::Open => row.market.closed,
+            Stored::Closed => false,
+        };
+        if changes {
+            self.before_by_id
+                .entry(row.market.condition_id)
+                .or_insert((row.stored, now));
+        }
+    }
+
+    /// Whether the store held `condition`'s market only because a read by id stored it.
+    fn absent_but_by_id(&self, condition: &ConditionId) -> bool {
+        self.before_by_id
+            .get(condition)
+            .is_some_and(|(stored, _)| *stored == Stored::Absent)
     }
 
     /// Records `reported` as sent at `now`.
@@ -590,40 +617,6 @@ fn first_stored(listings: &mut Listings, row: &ReadMarket, now: UtcMillis) {
     }
 }
 
-/// What a read by id reports of `row` itself, as a late market the incremental reads may not
-/// have reached: its listing when the store did not hold it, it is open and it was created
-/// within the overlap of the `created` watermark; its closure when the store did not hold it
-/// closed and it closed within the overlap of the `closed` watermark. One after a watermark is
-/// the incremental read's to report, after a restart too.
-fn by_id_news(
-    row: &ReadMarket,
-    created: Option<UtcMillis>,
-    closed: Option<UtcMillis>,
-    now: UtcMillis,
-) -> [Option<(FactsItem, Reported)>; 2] {
-    let market = &row.market;
-    let condition = market.condition_id;
-    let listed = row
-        .created_at
-        .filter(|at| row.stored == Stored::Absent && !market.closed && in_overlap(*at, created))
-        .map(|at| {
-            (
-                listing(market, SourceRef::Gamma, at, now),
-                Reported::Listed(condition),
-            )
-        });
-    let closed = row
-        .closed_time
-        .filter(|at| market.closed && row.stored != Stored::Closed && in_overlap(*at, closed))
-        .map(|at| (closure(market, at, now), Reported::Closed(condition)));
-    [listed, closed]
-}
-
-/// Whether `at` is at or before `mark` and no more than [`OVERLAP`] below it.
-fn in_overlap(at: UtcMillis, mark: Option<UtcMillis>) -> bool {
-    mark.is_some_and(|mark| at <= mark && at >= mark.saturating_sub(OVERLAP))
-}
-
 /// What an incremental read of `order` from watermark `mark` reports of `row`: a listing
 /// from `createdAt`, a closure from `closedTime`, each only when new (see the module docs).
 /// Nothing is recorded as reported until it is sent.
@@ -802,7 +795,10 @@ impl Inner {
                 return Err(error.into());
             }
         };
-        let Some(market) = market else {
+        // A market only a read by id stored is one the catalogue does not hold yet, as far as
+        // lifecycle goes.
+        let held = market.filter(|_| !self.listings().absent_but_by_id(condition_id));
+        let Some(market) = held else {
             self.wait_for_gamma(*condition_id, *at, now);
             return Ok(());
         };
@@ -853,16 +849,35 @@ impl Inner {
         read: CatalogueRead,
         markets: &[ReadMarket],
     ) -> Vec<(FactsItem, Reported)> {
-        if markets.is_empty() || !self.wanted() {
+        if markets.is_empty() {
             return Vec::new();
         }
         let now = self.clock.now();
         let mut listings = self.listings();
         listings.forget_before(now.saturating_sub(LISTING_MEMORY));
+        if read == CatalogueRead::ById {
+            for row in markets {
+                listings.read_by_id(row, now);
+            }
+            return Vec::new();
+        }
+        let wanted = self.wanted();
         let mut listed_here = HashSet::new();
         let mut items = Vec::new();
         for row in markets {
             let condition = row.market.condition_id;
+            // Judged by what the store held before any read by id of this run wrote it.
+            let unread = listings
+                .before_by_id
+                .remove(&condition)
+                .map(|(stored, _)| ReadMarket {
+                    stored,
+                    ..row.clone()
+                });
+            if !wanted {
+                continue;
+            }
+            let row = unread.as_ref().unwrap_or(row);
             // A waiting hint is confirmed only by a market new to the store, never by one an
             // earlier read stored, which that read decided; a hint whose lookup failed waits
             // without knowing which it is.
@@ -874,23 +889,6 @@ impl Inner {
             {
                 let item = listing(&row.market, SourceRef::Clob, hinted_at, now);
                 items.push((item, Reported::Listed(condition)));
-            }
-            if let CatalogueRead::ById { created, closed } = read {
-                for (item, reported) in by_id_news(row, created, closed, now).into_iter().flatten()
-                {
-                    // Stored first by this run only when inside the window: a historical market
-                    // this read stores is no news to a hint the socket repeats later.
-                    match reported {
-                        Reported::Listed(_) => listings.entered.insert(condition, now),
-                        Reported::Closed(_) => listings.closing.insert(condition, now),
-                    };
-                    if reported != Reported::Listed(condition)
-                        || !listings.listed.contains_key(&condition)
-                            && listed_here.insert(condition)
-                    {
-                        items.push((item, reported));
-                    }
-                }
             }
             if let CatalogueRead::Since { order, mark } = read
                 && let Some((item, reported)) = news(&mut listings, order, mark, row, now)

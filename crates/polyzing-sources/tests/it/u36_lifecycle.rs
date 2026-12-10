@@ -2053,12 +2053,13 @@ async fn a_round_whose_store_write_fails_reads_its_markets_again_and_sends_them_
 }
 
 #[tokio::test]
-async fn a_late_market_read_by_id_before_a_restart_is_listed_and_closed_once() {
-    let mut world = World::new().await;
+async fn a_late_market_read_by_id_in_a_failed_round_is_listed_and_closed_once_by_the_ordered_read()
+{
+    let world = World::new().await;
     world.synced_at(at(10)).await;
     world.clock.advance(Duration::from_secs(20));
     let (late, closing) = (gamma_market(4, at(5)), closed_market(6, at(6)));
-    // The first run reads both by id, then its incremental reads fail: it stops before them.
+    // The first round reads both by id, then its incremental reads fail.
     let by_id = page(&[late.clone(), closing.clone()]);
     world.gamma.on("/markets/keyset", move |request| {
         if param(request, "order").is_some() {
@@ -2081,22 +2082,21 @@ async fn a_late_market_read_by_id_before_a_restart_is_listed_and_closed_once() {
     within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
         .await
         .unwrap();
-    let mut sent = running.fact_keys();
-    CatalogueRun { stop, task }.stop().await;
-    running.stop().await;
+    assert_eq!(running.fact_keys(), [], "a read by id reports nothing");
 
-    world.restart().await;
+    // The next round's ordered reads report both, once.
     let pages = Arc::new(Mutex::new(BTreeMap::from([
         ("open", vec![late.clone(), closing.clone()]),
         ("createdAt", vec![late]),
         ("closedTime", vec![closing]),
     ])));
     world.gamma_serves(Arc::clone(&pages));
-    let running = world.start(&[]);
-    let catalogue = world.first_round(&running).await;
-    sent.extend(running.fact_keys());
-    assert_eq!(sent, [listed(4), stage(6, MarketStageKind::Closed, 0)]);
-    catalogue.stop().await;
+    world.next_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(4), stage(6, MarketStageKind::Closed, 0)]
+    );
+    CatalogueRun { stop, task }.stop().await;
     running.stop().await;
 }
 
@@ -2198,5 +2198,62 @@ async fn a_read_by_id_during_a_closures_baseline_reports_no_closure() {
     world.next_round(&running).await;
     assert_eq!(running.fact_keys(), []);
     CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_hint_waiting_for_a_historical_closed_market_stays_waiting_after_a_read_by_id() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Closed long ago: only the read by id shows it, as main's ordered reads never would.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![closed_market(7, at(-100))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    within_a_while(running.catalogue.markets(&[condition(7)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.fact_keys(), [], "still waiting, as on main");
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_market_first_seen_closed_by_id_before_its_hint_is_listed_by_the_closed_time_read() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // New, and already closed when Gamma first shows it: the read by id stores it first.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![closed_market(8, at(25))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(8)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.fact_keys(), []);
+
+    // Its CLOB frame comes next and waits, as on main; the `closedTime` read confirms it.
+    running.hints.send(hint(8)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    pages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert("closedTime", vec![closed_market(8, at(25))]);
+    world.next_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(8), stage(8, MarketStageKind::Closed, 0)]
+    );
+    catalogue.stop().await;
     running.stop().await;
 }

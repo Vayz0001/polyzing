@@ -51,11 +51,9 @@
 //! With S1 (chain trades) on, the token resolver links every market a taker trades, so each of
 //! them is read by id about hourly while it trades: [`BY_ID_PAGES`] bounds that at 1,000
 //! markets a round, and the rest wait for the next rounds.
-//! The read tells the listener the incremental reads' watermarks: a market it stores first
-//! (or stores closed) at or before one, no more than [`OVERLAP`] below it, may be a late one
-//! the incremental read has not reached. That read would find it stored and, after a restart,
-//! could not tell it from one already reported, so lifecycle reports it from the read by id. One
-//! after the watermark is still news to the incremental read, after a restart too.
+//! A read by id only refreshes what the store holds (tags, question, end date and the rest).
+//! Lifecycle decides no listing or closure from it: it judges the ordered reads and CLOB hints
+//! as if the read by id had not run (see [`crate::lifecycle`]).
 //!
 //! Accepted residual (orchestrator ruling, M2.1): a quiet market that no resolution rule
 //! watches, named by a trade rule, is read by id only once a fact uses it, so that first fact
@@ -161,7 +159,7 @@ pub trait CatalogueListener: Send + Sync {
                     markets.iter().map(|read| read.market.clone()).collect();
                 self.facts(order, &markets).await
             }),
-            CatalogueRead::Sync | CatalogueRead::First(_) | CatalogueRead::ById { .. } => {
+            CatalogueRead::Sync | CatalogueRead::First(_) | CatalogueRead::ById => {
                 Box::pin(future::ready(Vec::new()))
             }
         }
@@ -175,18 +173,9 @@ pub enum CatalogueRead {
     Sync,
     /// An ordering's first read, its newest page: a baseline.
     First(GammaOrder),
-    /// A read by condition of markets the app uses, with the watermarks of this run's
-    /// incremental reads. A market the store did not hold (or held open, for a closure), at or
-    /// before a watermark and no more than [`OVERLAP`] below it, may be one Gamma showed late
-    /// that the incremental read has not reached yet: that read finds it stored already.
-    ById {
-        /// The `createdAt` watermark; `None` before its first read and while its baseline goes
-        /// on.
-        created: Option<UtcMillis>,
-        /// The `closedTime` watermark; `None` before its first read and while its baseline goes
-        /// on.
-        closed: Option<UtcMillis>,
-    },
+    /// A read by condition of markets the app uses. It refreshes what the store holds, and a
+    /// listener decides nothing from it.
+    ById,
     /// An incremental read of `order` from `mark`, its watermark before the read. A market
     /// at or before `mark`, down to [`OVERLAP`] below it, may be one an earlier read, before a
     /// restart, already found, or one Gamma showed late.
@@ -594,19 +583,7 @@ impl Inner {
         // stage held for its market's tags waits no longer than it must. A failed read by id
         // fails the round, but only after the incremental reads ran: listings and closures go
         // on while Gamma refuses it.
-        // A baseline still going on has no watermark yet: what the read by id stores of it is
-        // the baseline's, never news.
-        let mark = |order| {
-            marks
-                .get(&order)
-                .copied()
-                .filter(|_| !polls.catching_up.contains_key(&order))
-        };
-        let read = CatalogueRead::ById {
-            created: mark(GammaOrder::CreatedAt),
-            closed: mark(GammaOrder::ClosedTime),
-        };
-        let by_id = match self.refresh(read).await {
+        let by_id = match self.refresh().await {
             Err(RoundError::Stopped(stopped)) => return Err(stopped.into()),
             Err(error) => {
                 metrics::counter!("gamma_by_id_errors_total").increment(1);
@@ -631,9 +608,8 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    /// Reads by id the markets in use that are not fresh, at most [`BY_ID_PAGES`] pages, as
-    /// `read`.
-    async fn refresh(&self, read: CatalogueRead) -> Result<(), RoundError> {
+    /// Reads by id the markets in use that are not fresh, at most [`BY_ID_PAGES`] pages.
+    async fn refresh(&self) -> Result<(), RoundError> {
         let due = self.demand.due(
             &self.watched(),
             BY_ID_PAGES.saturating_mul(GammaConditions::MAX),
@@ -643,7 +619,7 @@ impl Inner {
                 continue;
             };
             let page = self.gamma.markets_by_condition(&conditions).await?;
-            self.take(read, page.markets.parsed).await?;
+            self.take(CatalogueRead::ById, page.markets.parsed).await?;
             // A condition Gamma does not know is not asked again until it is stale too.
             self.demand.read(chunk);
         }
@@ -944,7 +920,11 @@ impl Inner {
                 // watermark: it is skipped, and the read walks on past it.
                 let Some(at) = time_in(order, &market) else {
                     metrics::counter!("gamma_markets_untimed_total").increment(1);
-                    tracing::debug!(?order, condition = %market.condition, "a market with no time in its ordering was skipped");
+                    tracing::debug!(
+                        ?order,
+                        condition = %market.condition,
+                        "a market with no time in its ordering was skipped"
+                    );
                     continue;
                 };
                 newest = newest.max(Some(at));
