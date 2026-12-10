@@ -17,8 +17,9 @@
 //! below it, and a market it stores closed, unknown or open before, when it closed in that
 //! window of the `closedTime` watermark: otherwise a restart before the incremental read would
 //! leave it stored and unreported. One after a watermark is the incremental read's, after a
-//! restart too. The read by id also records what it stored first. A hint for a market the store holds is news only
-//! when such a read stored it, or before any `createdAt` read set a watermark; otherwise Gamma's
+//! restart too. The read by id records as stored first only what it reports, so a hint the
+//! socket repeats later lists no historical market it stored. A hint for a market the store
+//! holds is news only when such a read stored it, or before any `createdAt` read set a watermark; otherwise Gamma's
 //! reads decided it by its `createdAt`, so a frame the socket repeats after a restart, whatever
 //! its stamp, lists nothing. A waiting hint is confirmed only by a market new to the store. A
 //! listing or closure is recorded only once sent. Listed conditions and waiting hints are
@@ -862,16 +863,12 @@ impl Inner {
         let mut items = Vec::new();
         for row in markets {
             let condition = row.market.condition_id;
-            if let CatalogueRead::ById { .. } = read {
-                first_stored(&mut listings, row, now);
-            }
             // A waiting hint is confirmed only by a market new to the store, never by one an
             // earlier read stored, which that read decided; a hint whose lookup failed waits
             // without knowing which it is.
             let new = row.stored == Stored::Absent || listings.entered.contains_key(&condition);
             if let Some((hinted_at, _)) = listings.waiting.get(&condition).copied()
                 && new
-                && !row.market.closed
                 && !listings.listed.contains_key(&condition)
                 && listed_here.insert(condition)
             {
@@ -881,6 +878,12 @@ impl Inner {
             if let CatalogueRead::ById { created, closed } = read {
                 for (item, reported) in by_id_news(row, created, closed, now).into_iter().flatten()
                 {
+                    // Stored first by this run only when inside the window: a historical market
+                    // this read stores is no news to a hint the socket repeats later.
+                    match reported {
+                        Reported::Listed(_) => listings.entered.insert(condition, now),
+                        Reported::Closed(_) => listings.closing.insert(condition, now),
+                    };
                     if reported != Reported::Listed(condition)
                         || !listings.listed.contains_key(&condition)
                             && listed_here.insert(condition)

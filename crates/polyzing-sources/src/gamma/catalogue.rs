@@ -180,9 +180,11 @@ pub enum CatalogueRead {
     /// before a watermark and no more than [`OVERLAP`] below it, may be one Gamma showed late
     /// that the incremental read has not reached yet: that read finds it stored already.
     ById {
-        /// The `createdAt` watermark; `None` before its first read.
+        /// The `createdAt` watermark; `None` before its first read and while its baseline goes
+        /// on.
         created: Option<UtcMillis>,
-        /// The `closedTime` watermark; `None` before its first read.
+        /// The `closedTime` watermark; `None` before its first read and while its baseline goes
+        /// on.
         closed: Option<UtcMillis>,
     },
     /// An incremental read of `order` from `mark`, its watermark before the read. A market
@@ -592,9 +594,17 @@ impl Inner {
         // stage held for its market's tags waits no longer than it must. A failed read by id
         // fails the round, but only after the incremental reads ran: listings and closures go
         // on while Gamma refuses it.
+        // A baseline still going on has no watermark yet: what the read by id stores of it is
+        // the baseline's, never news.
+        let mark = |order| {
+            marks
+                .get(&order)
+                .copied()
+                .filter(|_| !polls.catching_up.contains_key(&order))
+        };
         let read = CatalogueRead::ById {
-            created: marks.get(&GammaOrder::CreatedAt).copied(),
-            closed: marks.get(&GammaOrder::ClosedTime).copied(),
+            created: mark(GammaOrder::CreatedAt),
+            closed: mark(GammaOrder::ClosedTime),
         };
         let by_id = match self.refresh(read).await {
             Err(RoundError::Stopped(stopped)) => return Err(stopped.into()),

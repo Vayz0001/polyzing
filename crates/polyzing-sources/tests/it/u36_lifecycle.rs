@@ -2101,24 +2101,102 @@ async fn a_late_market_read_by_id_before_a_restart_is_listed_and_closed_once() {
 }
 
 #[tokio::test]
-async fn a_waiting_hint_is_not_listed_when_the_read_by_id_finds_its_market_closed() {
+async fn a_hint_replayed_after_a_read_by_id_stored_a_historical_market_lists_nothing() {
     let world = World::new().await;
     world.synced_at(at(10)).await;
     world.clock.advance(Duration::from_secs(20));
-    // Closed long before the watermark: neither a listing nor a closure is news.
+    // In use and closed long before the watermarks: the read by id stores it as history.
     let pages = Arc::new(Mutex::new(BTreeMap::from([(
         "open",
         vec![closed_market(7, at(-100))],
     )])));
     world.gamma_serves(Arc::clone(&pages));
     let running = world.start(&[]);
-    running.hints.send(hint(7)).unwrap();
-    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
     within_a_while(running.catalogue.markets(&[condition(7)]))
         .await
         .unwrap();
     let catalogue = world.first_round(&running).await;
+    // The socket repeats market 7's frame.
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(running.fact_keys(), []);
     catalogue.stop().await;
+    running.stop().await;
+}
+
+/// Closed market `k` of many, closed at `closed`.
+#[cfg(test)]
+fn numbered_closure(k: u32, closed: UtcMillis) -> Value {
+    let mut bytes = [0x13_u8; 32];
+    bytes[28..].copy_from_slice(&k.to_be_bytes());
+    let tokens = [0_u8, 1].map(|side| {
+        let mut token = bytes;
+        token[0] = 0x9b;
+        token[1] = side;
+        TokenId::from_be_bytes(token).to_string()
+    });
+    let mut market = closed_market(1, closed);
+    market["id"] = json!(format!("{}", 10_000 + k));
+    market["conditionId"] = json!(ConditionId::from_bytes(bytes).to_string());
+    market["clobTokenIds"] = json!(serde_json::to_string(&tokens).unwrap());
+    market
+}
+
+#[tokio::test]
+async fn a_read_by_id_during_a_closures_baseline_reports_no_closure() {
+    let world = World::new().await;
+    world
+        .commit_cursor(SourceCursor::GammaWatermark {
+            order: GammaOrder::UpdatedAt,
+            newest: at(0),
+        })
+        .await;
+    // 1,001 markets closed at once since the sync's sample: the baseline reads 1,000 a round.
+    let closures: Vec<Value> = (0..1_001).map(|k| numbered_closure(k, at(60))).collect();
+    let last = closures[1_000]["conditionId"].as_str().unwrap().to_owned();
+    world.gamma.on("/markets/keyset", move |request| {
+        let asked: Vec<&str> = request
+            .query
+            .iter()
+            .filter(|(key, _)| key == "condition_ids")
+            .map(|(_, id)| id.as_str())
+            .collect();
+        if !asked.is_empty() {
+            let found: Vec<Value> = closures
+                .iter()
+                .filter(|market| asked.contains(&market["conditionId"].as_str().unwrap()))
+                .cloned()
+                .collect();
+            return ok(&page(&found));
+        }
+        if param(request, "order") != Some("closedTime") {
+            return ok(EMPTY_PAGE);
+        }
+        let limit: usize = param(request, "limit").unwrap().parse().unwrap();
+        let offset: usize = param(request, "after_cursor").map_or(0, |at| at.parse().unwrap());
+        let end = offset.saturating_add(limit).min(closures.len());
+        let next = (end < closures.len()).then(|| end.to_string());
+        let body = json!({"markets": closures[offset.min(end)..end], "next_cursor": next});
+        ok(&serde_json::to_vec(&body).unwrap())
+    });
+    let running = world.start(&[]);
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    // The market the baseline has not reached yet is asked for by id before the next round.
+    let unreached: ConditionId = last.parse().unwrap();
+    within_a_while(running.catalogue.markets(&[unreached]))
+        .await
+        .unwrap();
+    world.next_round(&running).await;
+    assert_eq!(running.fact_keys(), []);
+    CatalogueRun { stop, task }.stop().await;
     running.stop().await;
 }
