@@ -1,7 +1,9 @@
 //! The failover poller (A §3.8): while every chain provider has been stale for [`STALE_FOR`], both
 //! trade feeds are read every 3 s and their rows go out as provisional Data API legs, so new
 //! trades still alert. Fresh heads end the episode; the chain then backfills the same leg keys,
-//! and U34b's reconciler retracts a leg whose role the feeds got wrong.
+//! and U34b's reconciler retracts a followed wallet's leg whose role the feeds got wrong. S1 is not
+//! reconciled (U56): an S1 leg of a wallet nobody follows is settled by the chain backfill alone,
+//! and one the chain never confirms is not retracted, nor counted below.
 //!
 //! An episode starts at the chain cursor's block time ([`ChainHealth::cursor`], else the stored
 //! cursor): rows at or before it are the reconciler's. With no cursor known it reads from a minute

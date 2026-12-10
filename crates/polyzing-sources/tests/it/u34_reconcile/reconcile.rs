@@ -701,7 +701,7 @@ async fn a_taker_projection_lagging_the_full_one_never_yields_a_second_alert() {
 
 #[tokio::test]
 async fn a_row_whose_receipt_is_not_found_goes_out_from_the_api_and_is_counted() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c)])).await;
     h.start().await;
     let ghost = Spec::fill(3_701, wallet(0x0c), None, 7, 1_000_000);
     let n = h.block(Vec::new(), true).await;
@@ -876,20 +876,17 @@ async fn rows_in_a_recorded_s1_gap_cost_no_receipt_and_count_nothing() {
         .add(TradeFeed::Taker, row_of(&after, late, 1_000_000));
     h.cursor_past(block_time(late)).await;
     h.turns(2).await;
+    // S1 is not reconciled (U56): neither row, in the gap or past it, costs a receipt.
     let stats = h.stats();
-    assert_eq!(
-        (stats.in_gap, stats.receipts, stats.api_only),
-        (1, 1, 1),
-        "{stats:?}"
-    );
-    assert_eq!(h.api_legs(), [after.leg()]);
+    assert_eq!((stats.receipts, stats.api_only), (0, 0), "{stats:?}");
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
     assert!(m > n);
     h.stop().await;
 }
 
 #[tokio::test]
 async fn a_chain_leg_no_row_shows_within_two_minutes_counts_as_chain_only() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c), wallet(0x0d)])).await;
     h.start().await;
     h.turn().await;
     let shown = Spec::fill(4_301, wallet(0x0c), None, 7, 1_000_000);
@@ -1081,7 +1078,7 @@ async fn a_found_row_with_a_provisional_leg_in_the_other_role_holds_until_the_ch
 
 #[tokio::test]
 async fn while_finality_stalls_the_feeds_are_not_read_once_reconciled_through_reaches_the_cursor() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c)])).await;
     h.start().await;
     h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
         .await;
@@ -1156,7 +1153,7 @@ async fn an_api_only_row_whose_role_cannot_be_told_yet_holds_reconciled_through_
 
 #[tokio::test]
 async fn a_row_the_api_publishes_late_within_the_publication_lag_is_still_compared() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c)])).await;
     h.start().await;
     h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
         .await;
@@ -1212,7 +1209,7 @@ impl Harness {
 
 #[tokio::test]
 async fn a_chain_legs_row_the_api_publishes_45_s_late_is_still_compared_not_counted_chain_only() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c)])).await;
     h.start().await;
     h.blocks_ahead(60).await;
     h.turn().await;
@@ -1706,8 +1703,10 @@ fn takers_and(wallets: &[Wallet]) -> SourceInterest {
 
 #[tokio::test]
 async fn a_found_row_the_taker_feed_shows_late_stays_wanted_when_its_wallet_is_unfollowed() {
-    let followed = wallet(0x0f);
-    let mut h = Harness::new(takers_and(&[followed])).await;
+    let (followed, other) = (wallet(0x0f), wallet(0x1b));
+    // Another followed wallet keeps the walks going once this one is unfollowed: S1 alone no
+    // longer walks (U56).
+    let mut h = Harness::new(takers_and(&[followed, other])).await;
     h.start().await;
     // The followed wallet took this fill; the taker feed has not shown it yet.
     let fill = Spec::fill(7_201, followed, None, 7, 1_000_000);
@@ -1719,29 +1718,14 @@ async fn a_found_row_the_taker_feed_shows_late_stays_wanted_when_its_wallet_is_u
         .await;
     h.feeds.add(TradeFeed::Taker, row.clone());
     h.past_the_lag(row.at).await;
-    // S1 still wants it as a taker's fill.
-    h.set_interest(takers_and(&[]));
+    // S1 is not reconciled (U56): once its wallet is unfollowed no rule wants it as a taker's
+    // fill, and its holds go, so the hold assertions this test made are obsolete.
+    h.set_interest(takers_and(&[other]));
     h.walk_rejecting(TradeFeed::Taker, row.tx).await;
-    for feed in [TradeFeed::Full, TradeFeed::Taker] {
-        assert_eq!(
-            h.lane.order(&fill.leg(), feed, row.at).1,
-            None,
-            "{feed:?} still held below the row: {:?}",
-            h.lane.took()
-        );
-    }
     lock(&h.hidden).clear();
     h.turns(3).await;
     assert_eq!(h.lane.alerts(&fill.leg()), 1);
     assert_eq!(h.stats().found, 1, "{:?}", h.stats());
-    for feed in [TradeFeed::Full, TradeFeed::Taker] {
-        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
-        assert!(
-            leg.is_some() && cursor.is_some() && leg < cursor,
-            "{feed:?} passed the row only after its leg: {:?}",
-            h.lane.took()
-        );
-    }
     h.stop().await;
 }
 
@@ -1839,8 +1823,10 @@ async fn a_row_held_for_its_receipt_is_no_longer_asked_once_older_than_a_walk_re
 
 #[tokio::test]
 async fn a_full_only_row_held_for_its_receipt_lets_go_when_its_wallet_is_unfollowed_with_s1_on() {
-    let followed = wallet(0x0f);
-    let mut h = Harness::new(takers_and(&[followed])).await;
+    let (followed, other) = (wallet(0x0f), wallet(0x1b));
+    // Another followed wallet keeps the walks going once this one is unfollowed: S1 alone no
+    // longer walks (U56).
+    let mut h = Harness::new(takers_and(&[followed, other])).await;
     h.start().await;
     let ghost = Spec::fill(7_101, followed, Some(wallet(0x0e)), 7, 1_000_000);
     lock(&h.refused).insert(tx_hash(ghost.tx));
@@ -1854,7 +1840,7 @@ async fn a_full_only_row_held_for_its_receipt_lets_go_when_its_wallet_is_unfollo
     h.turns(2).await;
     assert_eq!(h.feeds.pages(), pages, "its receipt fails: {:?}", h.stats());
     let reads = h.stats().reads;
-    h.set_interest(takers_and(&[]));
+    h.set_interest(takers_and(&[other]));
     h.turns(2).await;
     let receipts = h.stats().receipts;
     h.turns(2).await;
@@ -1955,19 +1941,13 @@ async fn followed_wallets_and_provisional_legs_in_a_recorded_s1_gap_still_ask_th
     h.cursor_past(block_time(n)).await;
     h.turns(2).await;
     assert_eq!(h.lane.alerts(&mine.leg()), 1, "found in the gap");
-    assert_eq!(
-        h.lane.retractions(&provisional),
-        [RetractReason::NotOnChain]
-    );
+    // S1 is not reconciled (U56): the unfollowed wallet's provisional taker leg is left to the
+    // chain backfill, and its row costs no receipt.
+    assert!(h.lane.retractions(&provisional).is_empty());
     let stats = h.stats();
     assert_eq!(
-        (
-            stats.in_gap,
-            stats.receipts,
-            stats.found,
-            stats.not_on_chain
-        ),
-        (0, 2, 1, 1),
+        (stats.receipts, stats.found, stats.not_on_chain),
+        (1, 1, 0),
         "{stats:?}"
     );
     h.stop().await;
@@ -1975,7 +1955,7 @@ async fn followed_wallets_and_provisional_legs_in_a_recorded_s1_gap_still_ask_th
 
 #[tokio::test]
 async fn chain_legs_below_the_cursor_when_the_reconciler_starts_never_count_as_chain_only() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c), wallet(0x0d)])).await;
     h.start().await;
     h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
         .await;
@@ -2003,7 +1983,7 @@ async fn chain_legs_below_the_cursor_when_the_reconciler_starts_never_count_as_c
 
 #[tokio::test]
 async fn a_chain_leg_counts_as_chain_only_only_once_reconciled_through_passes_it() {
-    let mut h = Harness::new(trades()).await;
+    let mut h = Harness::new(takers_and(&[wallet(0x0c), wallet(0x0d)])).await;
     h.start().await;
     h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
         .await;
@@ -2012,7 +1992,7 @@ async fn a_chain_leg_counts_as_chain_only_only_once_reconciled_through_passes_it
     *lock(&h.refuse) = true;
     let ghost = Spec::fill(5_201, wallet(0x0c), None, 7, 1_000_000);
     let n = h.block(Vec::new(), true).await;
-    h.feeds.add(TradeFeed::Taker, row_of(&ghost, n, 1_000_000));
+    h.feeds.taker(&row_of(&ghost, n, 1_000_000));
     let unshown = Spec::fill(5_202, wallet(0x0d), None, 7, 1_000_000);
     let m = h.block(vec![unshown], true).await;
     h.cursor_past(block_time(m)).await;
@@ -2231,8 +2211,10 @@ async fn more_held_rows_than_one_read_asks_take_turns_so_an_answerable_tail_is_a
 #[tokio::test]
 async fn a_found_full_only_rows_taker_leg_keeps_its_hold_when_its_wallet_is_unfollowed_with_s1_on()
 {
-    let followed = wallet(0x0f);
-    let mut h = Harness::new(takers_and(&[followed])).await;
+    let (followed, other) = (wallet(0x0f), wallet(0x1b));
+    // Another followed wallet keeps the walks going once this one is unfollowed: S1 alone no
+    // longer walks (U56).
+    let mut h = Harness::new(takers_and(&[followed, other])).await;
     h.start().await;
     // The followed wallet took this fill; no taker feed shows it.
     let fill = Spec::fill(7_501, followed, None, 7, 1_000_000);
@@ -2243,30 +2225,15 @@ async fn a_found_full_only_rows_taker_leg_keeps_its_hold_when_its_wallet_is_unfo
     h.until("its receipt finds it", 30, |h| h.stats().found == 1)
         .await;
     h.past_the_lag(row.at).await;
-    // Only its receipt shows it is a taker's fill, which S1 still wants.
-    h.set_interest(takers_and(&[]));
+    // Only its receipt shows it is a taker's fill. S1 is not reconciled (U56), so once its wallet
+    // is unfollowed no rule wants it, and its holds go: the hold assertions this test made while
+    // S1 kept it wanted are obsolete.
+    h.set_interest(takers_and(&[other]));
     h.walk_rejecting(TradeFeed::Full, row.tx).await;
-    for feed in [TradeFeed::Full, TradeFeed::Taker] {
-        assert_eq!(
-            h.lane.order(&fill.leg(), feed, row.at).1,
-            None,
-            "{feed:?} still held below the row: {:?}",
-            h.lane.took()
-        );
-    }
     lock(&h.hidden).clear();
-    // No walk reads its row now, so its hold lasts until its found wait ends.
     h.turns(10).await;
     assert_eq!(h.lane.alerts(&fill.leg()), 1);
     assert_eq!(h.stats().found, 1, "{:?}", h.stats());
-    for feed in [TradeFeed::Full, TradeFeed::Taker] {
-        let (leg, cursor) = h.lane.order(&fill.leg(), feed, row.at);
-        assert!(
-            leg.is_some() && cursor.is_some() && leg < cursor,
-            "{feed:?} passed the row only after its leg: {:?}",
-            h.lane.took()
-        );
-    }
     h.stop().await;
 }
 
@@ -2553,14 +2520,15 @@ async fn a_role_mismatch_past_a_reads_receipts_keeps_its_taker_demand_when_its_w
     assert_eq!(h.receipts_of(fill.tx), 0, "past the read's receipts");
     h.set_interest(takers_and(&[kept]));
     h.turns(3).await;
-    assert_eq!(
-        h.lane.retractions(&maker),
-        [RetractReason::RoleMismatch],
-        "S1 still wants the taker's fill: {:?}",
+    // S1 is not reconciled (U56): no rule wants the taker's fill once its wallet is unfollowed,
+    // so, as for any unfollowed wallet, nothing is retracted or sent.
+    assert!(
+        h.lane.retractions(&maker).is_empty(),
+        "no taker demand: {:?}",
         h.stats()
     );
-    assert_eq!(h.delayed_chain_legs(&fill.leg()), 1, "{:?}", h.lane.took());
-    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.delayed_chain_legs(&fill.leg()), 0, "{:?}", h.lane.took());
+    assert_eq!(h.lane.alerts(&fill.leg()), 0);
     h.stop().await;
 }
 
@@ -2645,14 +2613,11 @@ async fn a_role_mismatch_past_a_reads_receipts_is_asked_by_walks_while_the_curso
             .await;
         h.turn().await;
     }
-    assert_eq!(
-        h.lane.retractions(&maker),
-        [RetractReason::RoleMismatch],
-        "{:?}",
-        h.stats()
-    );
-    assert_eq!(h.delayed_chain_legs(&fill.leg()), 1, "{:?}", h.lane.took());
-    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    // S1 is not reconciled (U56): no rule wants the row once its wallet is unfollowed, so no walk
+    // asks it, and nothing is retracted or sent.
+    assert!(h.lane.retractions(&maker).is_empty(), "{:?}", h.stats());
+    assert_eq!(h.delayed_chain_legs(&fill.leg()), 0, "{:?}", h.lane.took());
+    assert_eq!(h.lane.alerts(&fill.leg()), 0);
     h.stop().await;
 }
 
@@ -2722,11 +2687,12 @@ async fn a_role_mismatch_asked_from_kept_rows_compares_no_sizes_after_an_unfollo
             .await;
         h.turn().await;
     }
-    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    // S1 is not reconciled (U56): unfollowed, the row is not asked or retracted at all.
+    assert!(h.lane.retractions(&maker).is_empty());
     let stats = h.stats();
     assert_eq!(
         (stats.role_mismatches, stats.mismatched),
-        (1, 0),
+        (0, 0),
         "no walk read its row since its wallet was unfollowed: {stats:?}"
     );
     h.stop().await;
@@ -3310,10 +3276,11 @@ mod coverage_and_bounds {
         while h.now() < newest.saturating_add(Duration::from_secs(80)) {
             h.turn().await;
         }
-        assert!(
-            reconciled(&h, TradeFeed::Taker).is_some_and(|through| through >= newest),
-            "reconciled_through passed the early rows: {:?} rows to {newest:?}, stats {:?}",
-            reconciled(&h, TradeFeed::Taker),
+        // S1 is not reconciled (U56): no taker walk reads them at all.
+        assert_eq!(
+            (reconciled(&h, TradeFeed::Taker), h.feeds.pages()),
+            (None, 0),
+            "rows to {newest:?}, stats {:?}",
             h.stats()
         );
         assert_eq!(h.receipts_asked(), 0, "{:?}", h.stats());
@@ -3980,4 +3947,59 @@ mod coverage_and_bounds {
         );
         h.stop().await;
     }
+}
+
+#[tokio::test]
+async fn s1_alone_reads_no_trade_page_and_asks_no_receipt() {
+    let mut h = Harness::new(trades()).await;
+    h.start().await;
+    // A taker row the chain never saw, of a wallet nobody follows.
+    let ghost = Spec::fill(9_101, wallet(0x0c), None, 7, 1_000_000);
+    let n = h.block(Vec::new(), true).await;
+    let row = row_of(&ghost, n, 1_000_000);
+    h.feeds.taker(&row);
+    h.cursor_past(row.at).await;
+    h.turns(4).await;
+    let stats = h.stats();
+    assert_eq!(h.feeds.pages(), 0, "no taker walk for S1: {stats:?}");
+    assert_eq!(
+        (stats.reads, stats.receipts, stats.api_only),
+        (0, 0, 0),
+        "{stats:?}"
+    );
+    assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn with_s1_and_a_followed_wallet_only_the_followed_wallets_rows_are_compared() {
+    let followed = wallet(0x0f);
+    let mut h = Harness::new(takers_and(&[followed])).await;
+    h.start().await;
+    let ghost = Spec::fill(9_201, wallet(0x0c), None, 7, 1_000_000);
+    let mine = Spec::fill(9_202, followed, Some(wallet(0x0e)), 7, 1_000_000);
+    let n = h.missed(vec![mine.clone()]).await;
+    let ghost_row = row_of(&ghost, n, 1_000_000);
+    h.feeds.taker(&ghost_row);
+    let row = row_of(&mine, n, 1_000_000);
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.cursor_past(row.at).await;
+    h.turns(3).await;
+    assert_eq!(
+        h.lane.alerts(&mine.leg()),
+        1,
+        "the followed wallet's fill is found"
+    );
+    assert!(
+        h.api_legs().is_empty(),
+        "no S1 leg from the API: {:?}",
+        h.api_legs()
+    );
+    let stats = h.stats();
+    assert_eq!(
+        (stats.receipts, stats.found, stats.api_only),
+        (1, 1, 0),
+        "{stats:?}"
+    );
+    h.stop().await;
 }
