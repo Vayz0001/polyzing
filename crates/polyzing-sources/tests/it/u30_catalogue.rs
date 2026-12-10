@@ -2161,3 +2161,59 @@ async fn a_closures_baseline_stops_by_its_first_timed_market_not_an_untimed_one_
         listings.handed.lock().unwrap()
     );
 }
+
+#[tokio::test]
+async fn a_first_created_at_read_walks_past_a_page_of_rejected_markets() {
+    let world = World::new().await;
+    world
+        .commit_cursor(SourceCursor::GammaWatermark {
+            order: GammaOrder::UpdatedAt,
+            newest: START,
+        })
+        .await;
+    let second = |seconds: i64| UtcMillis::from_millis(START.as_millis() + seconds * 1_000);
+    // A full first page of rows that do not parse, then one that does.
+    let mut created: Vec<Value> = (1..=20)
+        .map(|n| {
+            let mut market = gamma_market(n, second(50), second(50));
+            market["conditionId"] = json!("not a condition");
+            market
+        })
+        .collect();
+    created.push(gamma_market(21, second(40), second(40)));
+    let served = Arc::new(Mutex::new(created));
+    let serving = Arc::clone(&served);
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("createdAt") => paged(request, &serving.lock().unwrap()),
+            _ => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    assert_eq!(lane.watermarks(), [(GammaOrder::CreatedAt, second(40))]);
+
+    // A new market next round is news.
+    served
+        .lock()
+        .unwrap()
+        .insert(0, gamma_market(22, second(60), second(60)));
+    world.round(&mut rounds).await;
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    assert_eq!(
+        *listings.handed.lock().unwrap(),
+        [(GammaOrder::CreatedAt, condition(22))]
+    );
+}

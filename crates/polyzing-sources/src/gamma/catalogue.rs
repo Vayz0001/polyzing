@@ -144,6 +144,11 @@ pub trait CatalogueListener: Send + Sync {
         Box::pin(future::ready(Vec::new()))
     }
 
+    /// Told what the store holds of `markets`, found by `read`, before the store writes them,
+    /// so the listener can know it before anything else reads the store. The default does
+    /// nothing.
+    fn before_write(&self, _read: CatalogueRead, _markets: &[ReadMarket]) {}
+
     /// The items to send for `markets`, found by `read`, before the watermark that covers
     /// them. Each market comes after the store holds it, with what the store held before the
     /// read. The default hands incremental reads to [`CatalogueListener::facts`] and nothing
@@ -711,6 +716,7 @@ impl Inner {
                 market: catalogue_market(market),
             })
             .collect();
+        listener.before_write(read, &rows);
         let markets: Vec<CatalogueMarket> = rows.iter().map(|row| row.market.clone()).collect();
         self.keep(&markets).await?;
         for item in listener.read(read, &rows).await {
@@ -870,7 +876,8 @@ impl Inner {
     /// Reads `order` newest first from `cursor`, and takes each market it has not seen, unless
     /// it is more than [`OVERLAP`] below the watermark of a [`Reach::Below`] read (see the
     /// module docs on late markets). It walks on while a full page holds no market older than
-    /// where `reach` stops, a baseline at most [`CATCH_UP_PAGES`] pages. Returns the newest
+    /// where `reach` stops, and a baseline while it has read no time yet; a baseline at most
+    /// [`CATCH_UP_PAGES`] pages. Returns the newest
     /// time read, whether taken now or seen before, so a retry after a failed page still
     /// advances the watermark, and where a baseline cut short goes on.
     async fn walk(
@@ -912,7 +919,8 @@ impl Inner {
                     .min()
                     .map(|at| at.saturating_sub(OVERLAP)),
             };
-            let mut walk_on = page.full && stop.is_some();
+            // A baseline that has read no time yet walks on while pages are full.
+            let mut walk_on = page.full;
             let mut fresh: Vec<GammaMarket> = Vec::new();
             let mut taken: Vec<(UtcMillis, ConditionId)> = Vec::new();
             for market in page.markets {
@@ -947,15 +955,10 @@ impl Inner {
             let Some(next) = page.next.filter(|_| walk_on) else {
                 return Ok(Walked { newest, left: None });
             };
-            if pages >= CATCH_UP_PAGES
-                && floor.is_none()
-                && let Some(stop) = stop
-            {
-                let left = CatchUp { cursor: next, stop };
-                return Ok(Walked {
-                    newest,
-                    left: Some(left),
-                });
+            if pages >= CATCH_UP_PAGES && floor.is_none() {
+                // One that still has read no time starts over next round.
+                let left = stop.map(|stop| CatchUp { cursor: next, stop });
+                return Ok(Walked { newest, left });
             }
             cursor = Some(next);
         }

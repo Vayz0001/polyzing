@@ -15,10 +15,13 @@
 //!
 //! A read by id (a market in use, refreshed for its tags and the rest) decides nothing: it
 //! lists and closes nothing, confirms no hint and marks nothing as stored first. Per run,
-//! lifecycle remembers what the store held of a market before a read by id first stored it or
-//! stored it closed, and judges the ordered reads (the sync, first and incremental reads) and
-//! the hints by that, until an ordered read handles the market. Within a run, listings and
-//! closures then come as if no read by id had run.
+//! lifecycle learns what the store held of a market before a read by id writes it, and when
+//! that write stores it first or stores it closed, judges the ordered reads (the sync, first
+//! and incremental reads) and the hints by what the store held before, until an ordered read
+//! handles the market. It is learnt before the write, so a hint never sees the write without
+//! it, and kept however long the ordered reads fail, for at most [`BY_ID_MEMORY`] markets: past
+//! that the oldest is forgotten, counted in `lifecycle_by_id_memory_evicted_total`. Within a
+//! run, listings and closures then come as if no read by id had run.
 //!
 //! A hint for a market the store holds is news only when an incremental read of this run stored
 //! it first, or before any `createdAt` read set a watermark; otherwise Gamma's reads decided it
@@ -29,6 +32,9 @@
 //!
 //! **Closures** come from Gamma's `closedTime` read, keyed `mkt:<condition>:closed:0`, by the
 //! same rule: closed after the read's starting watermark, or stored open or not at all before.
+//! A closed market the store did not hold, open for a while and created no more than the overlap
+//! below the `createdAt` watermark or after it, is listed first: the `createdAt` read lists open
+//! markets only, so one listed and closed between two 30 s reads would otherwise never be.
 //! A watermark commits only after the facts before it, so a market stored before a crash that
 //! came before its watermark is still newer than the watermark after the restart, and is
 //! reported then; if its fact had committed, seen facts drop the repeat.
@@ -40,6 +46,12 @@
 //! the market forgets what the store held before it, as the `updatedAt` read it replaced did.
 //! Telling the two apart needs a durable record of what was reported, which `source_cursors`
 //! cannot hold without a migration.
+//!
+//! Accepted residual: a hinted market Gamma gives no `createdAt` is skipped by the `createdAt`
+//! read (counted in `gamma_markets_untimed_total`; 0 of 200 in live data), so only a read that
+//! shows it closed, the sync or a first read confirms its waiting hint. If it stays open past
+//! [`LISTING_MEMORY`], the hint and its listing are lost; the `updatedAt` read this replaced
+//! confirmed it.
 //!
 //! **Resolution stages** come from the `/v2/resolutions` poller
 //! ([`crate::data_api::resolutions`]) for watched markets, and from the chain's finalized
@@ -85,7 +97,13 @@ use crate::chain::ChainResolution;
 use crate::clob::MarketHint;
 use crate::data_api::client::ApiError;
 use crate::data_api::tokens::{DynStore, TokenResolver};
-use crate::gamma::catalogue::{Catalogue, CatalogueListener, CatalogueRead, ReadMarket, Stored};
+use crate::gamma::catalogue::{
+    Catalogue, CatalogueListener, CatalogueRead, OVERLAP, ReadMarket, Stored,
+};
+
+/// The most markets lifecycle remembers a read by id stored first or closed; past it the oldest
+/// is forgotten and counted in `lifecycle_by_id_memory_evicted_total`.
+const BY_ID_MEMORY: usize = 10_000;
 
 /// How long a listed condition and a waiting hint are remembered: the seen-facts horizon, past
 /// which a repeat is no longer a no-op anyway.
@@ -220,7 +238,8 @@ struct Listings {
     /// this run still closes.
     closing: HashMap<ConditionId, UtcMillis>,
     /// What the store held of markets before a read by id of this run first stored them or
-    /// stored them closed, until an ordered read handles them.
+    /// stored them closed, and when, until an ordered read handles them: never by age, at most
+    /// [`BY_ID_MEMORY`], the oldest evicted first.
     before_by_id: HashMap<ConditionId, (Stored, UtcMillis)>,
 }
 
@@ -230,7 +249,6 @@ impl Listings {
         self.waiting.retain(|_, (_, at)| *at >= floor);
         self.entered.retain(|_, at| *at >= floor);
         self.closing.retain(|_, at| *at >= floor);
-        self.before_by_id.retain(|_, (_, at)| *at >= floor);
     }
 
     /// Remembers what the store held of `row`'s market when a read by id stores it first or
@@ -241,11 +259,21 @@ impl Listings {
             Stored::Open => row.market.closed,
             Stored::Closed => false,
         };
-        if changes {
-            self.before_by_id
-                .entry(row.market.condition_id)
-                .or_insert((row.stored, now));
+        let condition = row.market.condition_id;
+        if !changes || self.before_by_id.contains_key(&condition) {
+            return;
         }
+        if self.before_by_id.len() >= BY_ID_MEMORY
+            && let Some(oldest) = self
+                .before_by_id
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(oldest, _)| *oldest)
+        {
+            self.before_by_id.remove(&oldest);
+            metrics::counter!("lifecycle_by_id_memory_evicted_total").increment(1);
+        }
+        self.before_by_id.insert(condition, (row.stored, now));
     }
 
     /// Whether the store held `condition`'s market only because a read by id stored it.
@@ -359,6 +387,18 @@ impl Stages {
 struct Listener(Weak<Inner>);
 
 impl CatalogueListener for Listener {
+    fn before_write(&self, read: CatalogueRead, markets: &[ReadMarket]) {
+        if read == CatalogueRead::ById
+            && let Some(inner) = self.0.upgrade()
+        {
+            let now = inner.clock.now();
+            let mut listings = inner.listings();
+            for row in markets {
+                listings.read_by_id(row, now);
+            }
+        }
+    }
+
     fn read<'a>(
         &'a self,
         read: CatalogueRead,
@@ -828,17 +868,21 @@ impl Inner {
         if self.listings().entered.contains_key(&condition) {
             return Ok(true);
         }
+        Ok(self.created_mark().await?.is_none())
+    }
+
+    /// The stored `createdAt` watermark, if a `createdAt` read set one.
+    async fn created_mark(&self) -> Result<Option<UtcMillis>, StoreError> {
         let key = [CursorKey::GammaWatermark(GammaOrder::CreatedAt)];
-        let mark =
-            self.store
-                .source_cursors(&key)
-                .await?
-                .into_iter()
-                .find_map(|cursor| match cursor {
-                    SourceCursor::GammaWatermark { newest, .. } => Some(newest),
-                    _ => None,
-                });
-        Ok(mark.is_none())
+        Ok(self
+            .store
+            .source_cursors(&key)
+            .await?
+            .into_iter()
+            .find_map(|cursor| match cursor {
+                SourceCursor::GammaWatermark { newest, .. } => Some(newest),
+                _ => None,
+            }))
     }
 
     /// The listings and closures of markets a catalogue read found: a waiting hint's market from
@@ -848,6 +892,7 @@ impl Inner {
         &self,
         read: CatalogueRead,
         markets: &[ReadMarket],
+        listed_from: Option<UtcMillis>,
     ) -> Vec<(FactsItem, Reported)> {
         if markets.is_empty() {
             return Vec::new();
@@ -855,10 +900,8 @@ impl Inner {
         let now = self.clock.now();
         let mut listings = self.listings();
         listings.forget_before(now.saturating_sub(LISTING_MEMORY));
+        // A read by id decides nothing: what the store held before it came in `before_write`.
         if read == CatalogueRead::ById {
-            for row in markets {
-                listings.read_by_id(row, now);
-            }
             return Vec::new();
         }
         let wanted = self.wanted();
@@ -890,6 +933,25 @@ impl Inner {
                 let item = listing(&row.market, SourceRef::Clob, hinted_at, now);
                 items.push((item, Reported::Listed(condition)));
             }
+            // Listed and closed between two reads: the `createdAt` read lists open markets only.
+            // One closed when it was created was never open, and is not listed.
+            if let CatalogueRead::Since {
+                order: GammaOrder::ClosedTime,
+                ..
+            } = read
+                && let Some(created_at) = row.created_at
+                && row.stored == Stored::Absent
+                && row.market.closed
+                && row
+                    .closed_time
+                    .is_some_and(|closed_at| closed_at > created_at)
+                && listed_from.is_some_and(|from| created_at >= from)
+                && !listings.listed.contains_key(&condition)
+                && listed_here.insert(condition)
+            {
+                let item = listing(&row.market, SourceRef::Gamma, created_at, now);
+                items.push((item, Reported::Listed(condition)));
+            }
             if let CatalogueRead::Since { order, mark } = read
                 && let Some((item, reported)) = news(&mut listings, order, mark, row, now)
                 && (reported != Reported::Listed(condition) || listed_here.insert(condition))
@@ -912,6 +974,16 @@ impl Inner {
         if markets.is_empty() {
             return Ok(());
         }
+        let listed_from = match read {
+            CatalogueRead::Since {
+                order: GammaOrder::ClosedTime,
+                ..
+            } => self
+                .created_mark()
+                .await?
+                .map(|mark| mark.saturating_sub(OVERLAP)),
+            _ => None,
+        };
         let mut stages = self.stages.lock().await;
         let conditions: Vec<ConditionId> = markets
             .iter()
@@ -922,7 +994,7 @@ impl Inner {
         if stopped(self.settle(&mut stages, &conditions, now).await) {
             return Err(EngineStopped.into());
         }
-        for (item, reported) in self.catalogued(read, markets) {
+        for (item, reported) in self.catalogued(read, markets, listed_from) {
             self.facts.send(item).await?;
             self.listings().record(reported, now);
         }
