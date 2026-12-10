@@ -11,8 +11,9 @@
 //! incremental `createdAt` read lists a market created after the watermark the read started
 //! from, or one no read had stored before. A market in the overlap, at or before that watermark
 //! and stored already, was found by an earlier read, before a restart too, and is not listed
-//! again; a baseline market is stored by the baseline. A market that an `updatedAt` read of the
-//! same run stored first still counts as new. A hint for a market the store holds is news only
+//! again; a baseline market is stored by the baseline. A market that a read by id of the same
+//! run stored first (one in use, read before Gamma's incremental reads reach it) still counts as
+//! new: the read by id emits nothing itself, but records what it stored first. A hint for a market the store holds is news only
 //! when such a read stored it, or before any `createdAt` read set a watermark; otherwise Gamma's
 //! reads decided it by its `createdAt`, so a frame the socket repeats after a restart, whatever
 //! its stamp, lists nothing. A waiting hint is confirmed only by a market new to the store. A
@@ -82,10 +83,12 @@ use crate::gamma::catalogue::{Catalogue, CatalogueListener, CatalogueRead, ReadM
 pub const LISTING_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How long a stage of a market the catalogue does not hold waits for it before it is emitted
-/// without tags: about one catalogue cycle and its retry.
+/// without tags: two catalogue rounds, 30 s apart; the first reads the market by id, the second
+/// is its retry.
 pub const UNTAGGED_HOLD: Duration = Duration::from_secs(60);
 
-/// How long the catalogue lookup of due stages waits after it failed: one catalogue cycle.
+/// How long the catalogue lookup of due stages waits after it failed: a third of a catalogue
+/// round, so a store that recovers serves the next try well before the next round.
 pub const LOOKUP_RETRY: Duration = Duration::from_secs(10);
 
 /// The most conditions whose last stage is kept in memory; past it the memory starts again from
@@ -567,6 +570,18 @@ fn stage_items(
     [fact, cursor]
 }
 
+/// Records `row` as stored first by a read of this run: entered when the store did not hold
+/// it, closing when the store did not hold it closed.
+fn first_stored(listings: &mut Listings, row: &ReadMarket, now: UtcMillis) {
+    let condition = row.market.condition_id;
+    if row.stored == Stored::Absent {
+        listings.entered.insert(condition, now);
+    }
+    if row.market.closed && row.stored != Stored::Closed {
+        listings.closing.insert(condition, now);
+    }
+}
+
 /// What an incremental read of `order` from watermark `mark` reports of `row`: a listing
 /// from `createdAt`, a closure from `closedTime`, each only when new (see the module docs).
 /// Nothing is recorded as reported until it is sent.
@@ -577,14 +592,9 @@ fn news(
     row: &ReadMarket,
     now: UtcMillis,
 ) -> Option<(FactsItem, Reported)> {
+    first_stored(listings, row, now);
     let market = &row.market;
     let condition = market.condition_id;
-    if row.stored == Stored::Absent {
-        listings.entered.insert(condition, now);
-    }
-    if market.closed && row.stored != Stored::Closed {
-        listings.closing.insert(condition, now);
-    }
     match order {
         GammaOrder::CreatedAt => {
             let created_at = row.created_at?;
@@ -811,6 +821,11 @@ impl Inner {
         let mut items = Vec::new();
         for row in markets {
             let condition = row.market.condition_id;
+            // A read by id reports nothing itself: the incremental read that reaches the market
+            // decides it, and must see it as stored first by this run.
+            if read == CatalogueRead::ById {
+                first_stored(&mut listings, row, now);
+            }
             // A waiting hint is confirmed only by a market new to the store, never by one an
             // earlier read stored, which that read decided; a hint whose lookup failed waits
             // without knowing which it is.

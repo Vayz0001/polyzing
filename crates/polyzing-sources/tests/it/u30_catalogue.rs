@@ -1509,3 +1509,256 @@ async fn markets_in_use_are_read_by_condition_in_batches_and_at_most_hourly() {
     stop.stop();
     within_a_while(running).await.unwrap();
 }
+
+/// Answers a listing request with `markets` a page at a time, by `limit` and an offset cursor.
+#[cfg(test)]
+fn paged(request: &Request, markets: &[Value]) -> Reply {
+    let limit: usize = param(request, "limit").unwrap().parse().unwrap();
+    let offset: usize = param(request, "after_cursor").map_or(0, |at| at.parse().unwrap());
+    let end = offset.saturating_add(limit).min(markets.len());
+    let next = (end < markets.len()).then(|| end.to_string());
+    let body = json!({"markets": markets[offset.min(end)..end], "next_cursor": next});
+    ok(&serde_json::to_vec(&body).unwrap())
+}
+
+/// Market `n` closed at `closed`.
+#[cfg(test)]
+fn gamma_closed(n: u8, closed: UtcMillis) -> Value {
+    let mut market = gamma_market(n, START, closed);
+    market["closed"] = json!(true);
+    market["closedTime"] = json!(iso(closed));
+    market
+}
+
+/// The watermarks of a synced store whose orderings were all read up to `mark`.
+#[cfg(test)]
+async fn synced_at(world: &World, mark: UtcMillis) {
+    for order in [
+        GammaOrder::UpdatedAt,
+        GammaOrder::CreatedAt,
+        GammaOrder::ClosedTime,
+    ] {
+        world
+            .commit_cursor(SourceCursor::GammaWatermark {
+                order,
+                newest: mark,
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_by_id_fails_the_round_but_listings_and_closures_go_on() {
+    let world = World::new().await;
+    synced_at(&world, START).await;
+    let later = UtcMillis::from_millis(START.as_millis() + 20_000);
+    let created = page(vec![gamma_market(3, later, later)]);
+    world.gamma.on("/markets/keyset", move |request| {
+        if request.query.iter().any(|(key, _)| key == "condition_ids") {
+            return Reply::Body {
+                status: 500,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            };
+        }
+        match param(request, "order") {
+            Some("createdAt") => ok(&created),
+            _ => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    within_a_while(catalogue.markets(&[condition(9)]))
+        .await
+        .unwrap();
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
+        .await
+        .unwrap();
+    let asked: Vec<String> = world.gamma.requests().iter().map(kind_of).collect();
+    assert_eq!(asked, ["byid", "createdAt", "closedTime"]);
+    assert_eq!(lane.watermarks(), [(GammaOrder::CreatedAt, later)]);
+    assert_eq!(
+        *listings.handed.lock().unwrap(),
+        [(GammaOrder::CreatedAt, condition(3))]
+    );
+
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
+    world.clock.advance(CATALOGUE_EVERY);
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 2))
+        .await
+        .unwrap();
+    let asked: Vec<String> = world.gamma.requests().iter().skip(3).map(kind_of).collect();
+    assert_eq!(
+        asked,
+        ["byid", "createdAt", "closedTime"],
+        "still read every round"
+    );
+    stop.stop();
+    within_a_while(running).await.unwrap();
+}
+
+#[tokio::test]
+async fn markets_that_close_while_the_first_sync_walks_are_stored_closed_without_a_burst() {
+    let world = World::new().await;
+    // The sync samples `updatedAt` 7 minutes before its walk ends; 60 markets close 10 s
+    // apart back from now, 43 of them since the sample.
+    let sampled = UtcMillis::from_millis(START.as_millis() - 420_000);
+    let closed_at = |k: u8| UtcMillis::from_millis(START.as_millis() - i64::from(k) * 10_000);
+    let open: Vec<Value> = (1..=60)
+        .map(|n| gamma_market(n, sampled, sampled))
+        .collect();
+    let closures: Vec<Value> = (0..60).map(|k| gamma_closed(k + 1, closed_at(k))).collect();
+    let sample = page(vec![gamma_market(1, sampled, sampled)]);
+    let walk = page(open);
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("updatedAt") => ok(&sample),
+            None => ok(&walk),
+            Some("closedTime") => paged(request, &closures),
+            Some(_) => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+
+    let since_sample: Vec<ConditionId> = (1..=43).map(condition).collect();
+    let stored = catalogue.markets(&since_sample).await.unwrap();
+    assert_eq!(stored.len(), 43);
+    let open: Vec<ConditionId> = stored
+        .iter()
+        .filter(|market| !market.closed)
+        .map(|market| market.condition_id)
+        .collect();
+    assert!(
+        open.is_empty(),
+        "closed while the sync walked, stored open: {open:?}"
+    );
+    let pages = world
+        .gamma
+        .requests()
+        .iter()
+        .filter(|request| kind_of(request) == "closedTime")
+        .count();
+    assert_eq!(pages, 3, "back to the sample, and no further");
+    assert!(lane.fact_keys().is_empty(), "a baseline, not a burst");
+    assert!(listings.handed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sync_whose_sample_does_not_parse_still_completes_and_is_not_repeated() {
+    let mut world = World::new().await;
+    // The newest open market was never deployed: no condition and no token ids.
+    let mut undeployed = gamma_market(1, START, START);
+    undeployed["conditionId"] = json!("");
+    if let Some(fields) = undeployed.as_object_mut() {
+        fields.remove("clobTokenIds");
+    }
+    let sample = page(vec![undeployed]);
+    let walk = page(vec![
+        gamma_market(2, START, START),
+        gamma_market(3, START, START),
+    ]);
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("updatedAt") => ok(&sample),
+            None => ok(&walk),
+            Some(_) => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    assert_eq!(lane.watermarks(), [(GammaOrder::UpdatedAt, START)]);
+
+    world.restart().await;
+    let asked = world.gamma.requests().len();
+    let lane = Lane::new(Arc::clone(&world.store));
+    let catalogue = world.catalogue(world.resolver(), lane);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    let again: Vec<String> = world
+        .gamma
+        .requests()
+        .iter()
+        .skip(asked)
+        .map(kind_of)
+        .collect();
+    assert_eq!(again, ["createdAt", "closedTime"], "no second sync");
+}
+
+#[tokio::test]
+async fn a_late_market_tied_with_the_watermark_on_the_next_page_is_found() {
+    let world = World::new().await;
+    let mark = START;
+    synced_at(&world, mark).await;
+    let second = |seconds: i64| UtcMillis::from_millis(mark.as_millis() + seconds * 1_000);
+    // Page one: 19 new markets and market 1 at the watermark; page two starts with market 2,
+    // shown late at the watermark too.
+    let mut created: Vec<Value> = (0..19)
+        .map(|k| gamma_market(30 - k, second(i64::from(30 - k)), second(i64::from(30 - k))))
+        .collect();
+    created.push(gamma_market(1, mark, mark));
+    created.push(gamma_market(2, mark, mark));
+    created.push(gamma_market(3, second(-100), second(-100)));
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            Some("createdAt") => paged(request, &created),
+            _ => ok(EMPTY_PAGE),
+        }
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let listings = Arc::new(Listings::default());
+    let catalogue = world.catalogue(world.resolver(), Arc::clone(&lane));
+    catalogue.set_listener(Arc::clone(&listings) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+    let handed: Vec<ConditionId> = listings
+        .handed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, condition)| *condition)
+        .collect();
+    assert!(handed.contains(&condition(2)), "{handed:?}");
+    assert!(!handed.contains(&condition(3)), "past the overlap");
+}

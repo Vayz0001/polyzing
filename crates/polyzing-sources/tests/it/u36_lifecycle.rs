@@ -1971,3 +1971,83 @@ async fn a_reads_watermark_never_commits_before_the_listing_it_found() {
     CatalogueRun { stop, task }.stop().await;
     running.stop().await;
 }
+
+#[tokio::test]
+async fn a_late_market_read_by_id_first_is_still_listed_and_closed() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Both show up late, inside the overlap; both are in use, so the round reads them by id
+    // (an unordered request) before its `createdAt` and `closedTime` reads.
+    let (late, closing) = (gamma_market(4, at(5)), closed_market(6, at(6)));
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![late.clone(), closing.clone()]),
+        ("createdAt", vec![late]),
+        ("closedTime", vec![closing]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(4), condition(6)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(4), stage(6, MarketStageKind::Closed, 0)]
+    );
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_round_whose_store_write_fails_reads_its_markets_again_and_sends_them_before_the_watermark()
+ {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(4, at(5))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let gated = GatedStore::new(&world.store);
+    let running = world.start_with(
+        &[],
+        Arc::clone(&gated),
+        |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+        Sinks::Lifecycle,
+    );
+    // The first round reads market 4 but cannot read the store to hand it over.
+    gated.fail(true);
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
+        .await
+        .unwrap();
+    assert_eq!(running.fact_keys(), []);
+
+    // The store is back: the next round lists it, and its watermark comes after the listing.
+    gated.fail(false);
+    world.next_round(&running).await;
+    assert_eq!(running.fact_keys(), [listed(4)]);
+    let items = running.lane.items.borrow().clone();
+    let listing = items.iter().position(
+        |item| matches!(item, FactsItem::Fact(envelope) if envelope.fact_key == listed(4)),
+    );
+    let watermark = items.iter().position(|item| {
+        matches!(
+            item,
+            FactsItem::Cursor(SourceCursor::GammaWatermark {
+                order: GammaOrder::CreatedAt,
+                ..
+            })
+        )
+    });
+    assert!(
+        listing.is_some() && listing < watermark,
+        "{listing:?} {watermark:?}"
+    );
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
