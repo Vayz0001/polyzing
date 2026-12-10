@@ -95,7 +95,10 @@
 //!   A row whose taker row does not parse is not taken for a maker's fill: it waits for a read
 //!   that parses it, and is counted `role_unknown` when none comes. A case that needs such a
 //!   rejected taker row and another fault at the same time is left as it falls; rejected rows
-//!   are counted and logged.
+//!   are counted and logged. The same holds for size: a further fill of a held key that the feed
+//!   publishes after the key's last reread is not in its leg, which goes at the size read by
+//!   then. Reading back to it would mean walking from the held mark, the unbounded walk this
+//!   bound replaces.
 //! - **Before the chain covered it.** A feed reconciled for the first time reads rows from the
 //!   minute before this run started, when no chain filter covered them yet (the filters start
 //!   with the app). Such a row, older than the earliest S1 and its wallet's filters can have begun
