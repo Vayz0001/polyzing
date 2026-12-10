@@ -11,10 +11,21 @@
 //! incremental `createdAt` read lists a market created after the watermark the read started
 //! from, or one no read had stored before. A market in the overlap, at or before that watermark
 //! and stored already, was found by an earlier read, before a restart too, and is not listed
-//! again; a baseline market is stored by the baseline. A market that an `updatedAt` read of the
-//! same run stored first still counts as new. A hint for a market the store holds is news only
-//! when such a read stored it, or before any `createdAt` read set a watermark; otherwise Gamma's
-//! reads decided it by its `createdAt`, so a frame the socket repeats after a restart, whatever
+//! again; a baseline market is stored by the baseline.
+//!
+//! A read by id (a market in use, refreshed for its tags and the rest) decides nothing: it
+//! lists and closes nothing, confirms no hint and marks nothing as stored first. Per run,
+//! lifecycle learns what the store held of a market before a read by id writes it, and when
+//! that write stores it first or stores it closed, judges the ordered reads (the sync, first
+//! and incremental reads) and the hints by what the store held before, until an ordered read
+//! handles the market. It is learnt before the write, so a hint never sees the write without
+//! it, and kept however long the ordered reads fail, for at most [`BY_ID_MEMORY`] markets: past
+//! that the oldest is forgotten, counted in `lifecycle_by_id_memory_evicted_total`. Within a
+//! run, listings and closures then come as if no read by id had run.
+//!
+//! A hint for a market the store holds is news only when an incremental read of this run stored
+//! it first, or before any `createdAt` read set a watermark; otherwise Gamma's reads decided it
+//! by its `createdAt`, so a frame the socket repeats after a restart, whatever
 //! its stamp, lists nothing. A waiting hint is confirmed only by a market new to the store. A
 //! listing or closure is recorded only once sent. Listed conditions and waiting hints are
 //! remembered for [`LISTING_MEMORY`].
@@ -27,9 +38,17 @@
 //!
 //! Known gap: a late market, at or below its ordering's restored watermark, that any Gamma read
 //! stored before a crash or a demand stop, and whose listing or closure never committed, is not
-//! reported: afterwards it is stored and inside the overlap, like one already reported. Telling
-//! the two apart needs a durable record of what was reported, which `source_cursors` cannot
-//! hold without a migration.
+//! reported: afterwards it is stored and inside the overlap, like one already reported. A read
+//! by id is one such read: a restart between it and the ordered read that would have reported
+//! the market forgets what the store held before it, as the `updatedAt` read it replaced did.
+//! Telling the two apart needs a durable record of what was reported, which `source_cursors`
+//! cannot hold without a migration.
+//!
+//! Accepted residual: a hinted market Gamma gives no `createdAt` is skipped by the `createdAt`
+//! read (counted in `gamma_markets_untimed_total`; 0 of 200 in live data), so only a read that
+//! shows it closed, the sync or a first read confirms its waiting hint. If it stays open past
+//! [`LISTING_MEMORY`], the hint and its listing are lost; the `updatedAt` read this replaced
+//! confirmed it.
 //!
 //! **Resolution stages** come from the `/v2/resolutions` poller
 //! ([`crate::data_api::resolutions`]) for watched markets, and from the chain's finalized
@@ -77,12 +96,17 @@ use crate::data_api::client::ApiError;
 use crate::data_api::tokens::{DynStore, TokenResolver};
 use crate::gamma::catalogue::{Catalogue, CatalogueListener, CatalogueRead, ReadMarket, Stored};
 
+/// The most markets lifecycle remembers a read by id stored first or closed; past it the oldest
+/// is forgotten and counted in `lifecycle_by_id_memory_evicted_total`.
+const BY_ID_MEMORY: usize = 10_000;
+
 /// How long a listed condition and a waiting hint are remembered: the seen-facts horizon, past
 /// which a repeat is no longer a no-op anyway.
 pub const LISTING_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How long a stage of a market the catalogue does not hold waits for it before it is emitted
-/// without tags: about one catalogue cycle and its retry.
+/// without tags: several catalogue rounds, 10 s apart; the first reads the market by id, the
+/// rest are its retries.
 pub const UNTAGGED_HOLD: Duration = Duration::from_secs(60);
 
 /// How long the catalogue lookup of due stages waits after it failed: one catalogue cycle.
@@ -207,6 +231,10 @@ struct Listings {
     /// Markets an incremental read stored closed, unknown or open before, which a later read of
     /// this run still closes.
     closing: HashMap<ConditionId, UtcMillis>,
+    /// What the store held of markets before a read by id of this run first stored them or
+    /// stored them closed, and when, until an ordered read handles them: never by age, at most
+    /// [`BY_ID_MEMORY`], the oldest evicted first.
+    before_by_id: HashMap<ConditionId, (Stored, UtcMillis)>,
 }
 
 impl Listings {
@@ -215,6 +243,38 @@ impl Listings {
         self.waiting.retain(|_, (_, at)| *at >= floor);
         self.entered.retain(|_, at| *at >= floor);
         self.closing.retain(|_, at| *at >= floor);
+    }
+
+    /// Remembers what the store held of `row`'s market when a read by id stores it first or
+    /// stores it closed, unless an earlier read by id did.
+    fn read_by_id(&mut self, row: &ReadMarket, now: UtcMillis) {
+        let changes = match row.stored {
+            Stored::Absent => true,
+            Stored::Open => row.market.closed,
+            Stored::Closed => false,
+        };
+        let condition = row.market.condition_id;
+        if !changes || self.before_by_id.contains_key(&condition) {
+            return;
+        }
+        if self.before_by_id.len() >= BY_ID_MEMORY
+            && let Some(oldest) = self
+                .before_by_id
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(oldest, _)| *oldest)
+        {
+            self.before_by_id.remove(&oldest);
+            metrics::counter!("lifecycle_by_id_memory_evicted_total").increment(1);
+        }
+        self.before_by_id.insert(condition, (row.stored, now));
+    }
+
+    /// Whether the store held `condition`'s market only because a read by id stored it.
+    fn absent_but_by_id(&self, condition: &ConditionId) -> bool {
+        self.before_by_id
+            .get(condition)
+            .is_some_and(|(stored, _)| *stored == Stored::Absent)
     }
 
     /// Records `reported` as sent at `now`.
@@ -321,6 +381,18 @@ impl Stages {
 struct Listener(Weak<Inner>);
 
 impl CatalogueListener for Listener {
+    fn before_write(&self, read: CatalogueRead, markets: &[ReadMarket]) {
+        if read == CatalogueRead::ById
+            && let Some(inner) = self.0.upgrade()
+        {
+            let now = inner.clock.now();
+            let mut listings = inner.listings();
+            for row in markets {
+                listings.read_by_id(row, now);
+            }
+        }
+    }
+
     fn read<'a>(
         &'a self,
         read: CatalogueRead,
@@ -567,6 +639,18 @@ fn stage_items(
     [fact, cursor]
 }
 
+/// Records `row` as stored first by a read of this run: entered when the store did not hold
+/// it, closing when the store did not hold it closed.
+fn first_stored(listings: &mut Listings, row: &ReadMarket, now: UtcMillis) {
+    let condition = row.market.condition_id;
+    if row.stored == Stored::Absent {
+        listings.entered.insert(condition, now);
+    }
+    if row.market.closed && row.stored != Stored::Closed {
+        listings.closing.insert(condition, now);
+    }
+}
+
 /// What an incremental read of `order` from watermark `mark` reports of `row`: a listing
 /// from `createdAt`, a closure from `closedTime`, each only when new (see the module docs).
 /// Nothing is recorded as reported until it is sent.
@@ -577,14 +661,9 @@ fn news(
     row: &ReadMarket,
     now: UtcMillis,
 ) -> Option<(FactsItem, Reported)> {
+    first_stored(listings, row, now);
     let market = &row.market;
     let condition = market.condition_id;
-    if row.stored == Stored::Absent {
-        listings.entered.insert(condition, now);
-    }
-    if market.closed && row.stored != Stored::Closed {
-        listings.closing.insert(condition, now);
-    }
     match order {
         GammaOrder::CreatedAt => {
             let created_at = row.created_at?;
@@ -750,7 +829,10 @@ impl Inner {
                 return Err(error.into());
             }
         };
-        let Some(market) = market else {
+        // A market only a read by id stored is one the catalogue does not hold yet, as far as
+        // lifecycle goes.
+        let held = market.filter(|_| !self.listings().absent_but_by_id(condition_id));
+        let Some(market) = held else {
             self.wait_for_gamma(*condition_id, *at, now);
             return Ok(());
         };
@@ -801,16 +883,33 @@ impl Inner {
         read: CatalogueRead,
         markets: &[ReadMarket],
     ) -> Vec<(FactsItem, Reported)> {
-        if markets.is_empty() || !self.wanted() {
+        if markets.is_empty() {
             return Vec::new();
         }
         let now = self.clock.now();
         let mut listings = self.listings();
         listings.forget_before(now.saturating_sub(LISTING_MEMORY));
+        // A read by id decides nothing: what the store held before it came in `before_write`.
+        if read == CatalogueRead::ById {
+            return Vec::new();
+        }
+        let wanted = self.wanted();
         let mut listed_here = HashSet::new();
         let mut items = Vec::new();
         for row in markets {
             let condition = row.market.condition_id;
+            // Judged by what the store held before any read by id of this run wrote it.
+            let unread = listings
+                .before_by_id
+                .remove(&condition)
+                .map(|(stored, _)| ReadMarket {
+                    stored,
+                    ..row.clone()
+                });
+            if !wanted {
+                continue;
+            }
+            let row = unread.as_ref().unwrap_or(row);
             // A waiting hint is confirmed only by a market new to the store, never by one an
             // earlier read stored, which that read decided; a hint whose lookup failed waits
             // without knowing which it is.

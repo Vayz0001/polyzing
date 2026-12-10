@@ -1522,7 +1522,7 @@ async fn a_resolution_before_the_catalogue_knows_its_market_waits_for_its_tags()
     pages
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert("updatedAt", vec![gamma_market(3, at(4))]);
+        .insert("open", vec![gamma_market(3, at(4))]);
     let catalogue = world.first_round(&running).await;
     catalogue.stop().await;
     assert_eq!(
@@ -1969,5 +1969,536 @@ async fn a_reads_watermark_never_commits_before_the_listing_it_found() {
         .position(|item| item.contains("GammaWatermark") && item.contains("CreatedAt"));
     assert!(listing.is_some() && listing < watermark, "{order:?}");
     CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_late_market_read_by_id_first_is_still_listed_and_closed() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Both show up late, inside the overlap; both are in use, so the round reads them by id
+    // (an unordered request) before its `createdAt` and `closedTime` reads.
+    let (late, closing) = (gamma_market(4, at(5)), closed_market(6, at(6)));
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![late.clone(), closing.clone()]),
+        ("createdAt", vec![late]),
+        ("closedTime", vec![closing]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(4), condition(6)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(4), stage(6, MarketStageKind::Closed, 0)]
+    );
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_round_whose_store_write_fails_reads_its_markets_again_and_sends_them_before_the_watermark()
+ {
+    let world = World::new().await;
+    world.synced_at(at(0)).await;
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "createdAt",
+        vec![gamma_market(4, at(5))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let gated = GatedStore::new(&world.store);
+    let running = world.start_with(
+        &[],
+        Arc::clone(&gated),
+        |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+        Sinks::Lifecycle,
+    );
+    // The first round reads market 4 but cannot read the store to hand it over.
+    gated.fail(true);
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
+        .await
+        .unwrap();
+    assert_eq!(running.fact_keys(), []);
+
+    // The store is back: the next round lists it, and its watermark comes after the listing.
+    gated.fail(false);
+    world.next_round(&running).await;
+    assert_eq!(running.fact_keys(), [listed(4)]);
+    let items = running.lane.items.borrow().clone();
+    let listing = items.iter().position(
+        |item| matches!(item, FactsItem::Fact(envelope) if envelope.fact_key == listed(4)),
+    );
+    let watermark = items.iter().position(|item| {
+        matches!(
+            item,
+            FactsItem::Cursor(SourceCursor::GammaWatermark {
+                order: GammaOrder::CreatedAt,
+                ..
+            })
+        )
+    });
+    assert!(
+        listing.is_some() && listing < watermark,
+        "{listing:?} {watermark:?}"
+    );
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_late_market_read_by_id_in_a_failed_round_is_listed_and_closed_once_by_the_ordered_read()
+{
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    let (late, closing) = (gamma_market(4, at(5)), closed_market(6, at(6)));
+    // The first round reads both by id, then its incremental reads fail.
+    let by_id = page(&[late.clone(), closing.clone()]);
+    world.gamma.on("/markets/keyset", move |request| {
+        if param(request, "order").is_some() {
+            return Reply::Body {
+                status: 500,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            };
+        }
+        ok(&by_id)
+    });
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(4), condition(6)]))
+        .await
+        .unwrap();
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
+        .await
+        .unwrap();
+    assert_eq!(running.fact_keys(), [], "a read by id reports nothing");
+
+    // The next round's ordered reads report both, once.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![late.clone(), closing.clone()]),
+        ("createdAt", vec![late]),
+        ("closedTime", vec![closing]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    world.next_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(4), stage(6, MarketStageKind::Closed, 0)]
+    );
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_hint_replayed_after_a_read_by_id_stored_a_historical_market_lists_nothing() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // In use and closed long before the watermarks: the read by id stores it as history.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![closed_market(7, at(-100))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(7)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    // The socket repeats market 7's frame.
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(running.fact_keys(), []);
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+/// Closed market `k` of many, closed at `closed`.
+#[cfg(test)]
+fn numbered_closure(k: u32, closed: UtcMillis) -> Value {
+    let mut bytes = [0x13_u8; 32];
+    bytes[28..].copy_from_slice(&k.to_be_bytes());
+    let tokens = [0_u8, 1].map(|side| {
+        let mut token = bytes;
+        token[0] = 0x9b;
+        token[1] = side;
+        TokenId::from_be_bytes(token).to_string()
+    });
+    let mut market = closed_market(1, closed);
+    market["id"] = json!(format!("{}", 10_000 + k));
+    market["conditionId"] = json!(ConditionId::from_bytes(bytes).to_string());
+    market["clobTokenIds"] = json!(serde_json::to_string(&tokens).unwrap());
+    market
+}
+
+#[tokio::test]
+async fn a_read_by_id_during_a_closures_baseline_reports_no_closure() {
+    let world = World::new().await;
+    world
+        .commit_cursor(SourceCursor::GammaWatermark {
+            order: GammaOrder::UpdatedAt,
+            newest: at(0),
+        })
+        .await;
+    // 1,001 markets closed at once since the sync's sample: the baseline reads 1,000 a round.
+    let closures: Vec<Value> = (0..1_001).map(|k| numbered_closure(k, at(60))).collect();
+    let last = closures[1_000]["conditionId"].as_str().unwrap().to_owned();
+    world.gamma.on("/markets/keyset", move |request| {
+        let asked: Vec<&str> = request
+            .query
+            .iter()
+            .filter(|(key, _)| key == "condition_ids")
+            .map(|(_, id)| id.as_str())
+            .collect();
+        if !asked.is_empty() {
+            let found: Vec<Value> = closures
+                .iter()
+                .filter(|market| asked.contains(&market["conditionId"].as_str().unwrap()))
+                .cloned()
+                .collect();
+            return ok(&page(&found));
+        }
+        if param(request, "order") != Some("closedTime") {
+            return ok(EMPTY_PAGE);
+        }
+        let limit: usize = param(request, "limit").unwrap().parse().unwrap();
+        let offset: usize = param(request, "after_cursor").map_or(0, |at| at.parse().unwrap());
+        let end = offset.saturating_add(limit).min(closures.len());
+        let next = (end < closures.len()).then(|| end.to_string());
+        let body = json!({"markets": closures[offset.min(end)..end], "next_cursor": next});
+        ok(&serde_json::to_vec(&body).unwrap())
+    });
+    let running = world.start(&[]);
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    // The market the baseline has not reached yet is asked for by id before the next round.
+    let unreached: ConditionId = last.parse().unwrap();
+    within_a_while(running.catalogue.markets(&[unreached]))
+        .await
+        .unwrap();
+    world.next_round(&running).await;
+    assert_eq!(running.fact_keys(), []);
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_hint_waiting_for_a_historical_closed_market_stays_waiting_after_a_read_by_id() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Closed long ago: only the read by id shows it, as main's ordered reads never would.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![closed_market(7, at(-100))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    running.hints.send(hint(7)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    within_a_while(running.catalogue.markets(&[condition(7)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.fact_keys(), [], "still waiting, as on main");
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_market_first_seen_closed_by_id_before_its_hint_is_listed_by_the_closed_time_read() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // New, and already closed when Gamma first shows it: the read by id stores it first.
+    let pages = Arc::new(Mutex::new(BTreeMap::from([(
+        "open",
+        vec![closed_market(8, at(25))],
+    )])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(8)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.fact_keys(), []);
+
+    // Its CLOB frame comes next and waits, as on main; the `closedTime` read confirms it.
+    running.hints.send(hint(8)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    pages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert("closedTime", vec![closed_market(8, at(25))]);
+    world.next_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(8), stage(8, MarketStageKind::Closed, 0)]
+    );
+    catalogue.stop().await;
+    running.stop().await;
+}
+
+/// The store, pausing once right after it writes `watched`, until opened; it counts the lone
+/// reads of `watched`.
+struct PausingStore {
+    store: Arc<SqliteStore>,
+    watched: ConditionId,
+    paused: AtomicBool,
+    written: Notify,
+    gate: Semaphore,
+    lookups: AtomicUsize,
+}
+
+#[cfg(test)]
+impl PausingStore {
+    fn new(store: &Arc<SqliteStore>, watched: ConditionId) -> Arc<Self> {
+        Arc::new(Self {
+            store: Arc::clone(store),
+            watched,
+            paused: AtomicBool::new(false),
+            written: Notify::new(),
+            gate: Semaphore::new(0),
+            lookups: AtomicUsize::new(0),
+        })
+    }
+
+    fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+}
+
+impl MarketStore for PausingStore {
+    async fn upsert_markets(
+        &self,
+        markets: Vec<CatalogueMarket>,
+        now: UtcMillis,
+    ) -> StoreResult<()> {
+        let writes_watched = markets
+            .iter()
+            .any(|market| market.condition_id == self.watched);
+        MarketStore::upsert_markets(self.store.as_ref(), markets, now).await?;
+        if writes_watched && !self.paused.swap(true, Ordering::SeqCst) {
+            self.written.notify_one();
+            let _opened = self.gate.acquire().await;
+        }
+        Ok(())
+    }
+
+    async fn markets(&self, conditions: &[ConditionId]) -> StoreResult<Vec<CatalogueMarket>> {
+        if conditions == [self.watched] {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+        }
+        MarketStore::markets(self.store.as_ref(), conditions).await
+    }
+
+    async fn put_tokens(&self, entries: Vec<TokenEntry>) -> StoreResult<()> {
+        MarketStore::put_tokens(self.store.as_ref(), entries).await
+    }
+
+    async fn tokens(&self, tokens: &[TokenId]) -> StoreResult<Vec<TokenEntry>> {
+        MarketStore::tokens(self.store.as_ref(), tokens).await
+    }
+
+    async fn search_markets(
+        &self,
+        query: &MarketQuery,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<MarketHit>> {
+        MarketStore::search_markets(self.store.as_ref(), query, limit).await
+    }
+
+    async fn market_by_slug(&self, slug: &MarketSlug) -> StoreResult<Option<MarketHit>> {
+        MarketStore::market_by_slug(self.store.as_ref(), slug).await
+    }
+}
+
+impl SourceCursors for PausingStore {
+    async fn source_cursors(&self, keys: &[CursorKey]) -> StoreResult<Vec<SourceCursor>> {
+        SourceCursors::source_cursors(self.store.as_ref(), keys).await
+    }
+
+    async fn set_coverage(&self, coverage: Vec<(ChainFilter, BlockNumber)>) -> StoreResult<()> {
+        SourceCursors::set_coverage(self.store.as_ref(), coverage).await
+    }
+
+    async fn delete_source_cursors(&self, keys: Vec<CursorKey>) -> StoreResult<u64> {
+        SourceCursors::delete_source_cursors(self.store.as_ref(), keys).await
+    }
+}
+
+/// Market `n` created at `created` and closed at `closed`.
+#[cfg(test)]
+fn created_and_closed(n: u8, created: UtcMillis, closed: UtcMillis) -> Value {
+    let mut market = closed_market(n, closed);
+    market["createdAt"] = json!(iso(created));
+    market
+}
+
+#[tokio::test]
+async fn a_hint_that_reads_the_store_right_after_a_read_by_id_writes_it_still_waits() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // New, already closed when Gamma first shows it, and created long ago by Gamma's clock.
+    let market = created_and_closed(8, at(-100), at(25));
+    let pages = Arc::new(Mutex::new(BTreeMap::from([("open", vec![market.clone()])])));
+    world.gamma_serves(Arc::clone(&pages));
+    let store = PausingStore::new(&world.store, condition(8));
+    let running = world.start_with(
+        &[],
+        Arc::clone(&store),
+        |lane| Arc::clone(lane) as Arc<dyn FactSink>,
+        Sinks::Lifecycle,
+    );
+    within_a_while(running.catalogue.markets(&[condition(8)]))
+        .await
+        .unwrap();
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+
+    // The read by id has written the market and is held there; the CLOB frame comes now and
+    // reads the store.
+    within_a_while(store.written.notified()).await;
+    let lookups = store.lookups();
+    running.hints.send(hint(8)).unwrap();
+    eventually(|| async { store.lookups() > lookups }).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    store.gate.add_permits(1);
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete.is_some()))
+        .await
+        .unwrap();
+    assert_eq!(running.fact_keys(), []);
+
+    pages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert("closedTime", vec![market]);
+    world.next_round(&running).await;
+    assert_eq!(
+        running.fact_keys(),
+        [listed(8), stage(8, MarketStageKind::Closed, 0)]
+    );
+    assert_eq!(
+        running.facts()[0].source,
+        SourceRef::Clob,
+        "the hint's listing"
+    );
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn what_a_read_by_id_found_outlasts_two_hours_of_failing_closures() {
+    let world = World::new().await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    let market = created_and_closed(8, at(-100), at(25));
+    let by_id = page(std::slice::from_ref(&market));
+    let closures = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let serving = Arc::clone(&closures);
+    world.gamma.on("/markets/keyset", move |request| {
+        match param(request, "order") {
+            None => ok(&by_id),
+            Some("closedTime") => match serving.lock().unwrap().clone() {
+                Some(body) => ok(&body),
+                None => Reply::Body {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                },
+            },
+            Some(_) => ok(EMPTY_PAGE),
+        }
+    });
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(8)]))
+        .await
+        .unwrap();
+    let mut rounds = running.catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let catalogue = running.catalogue.clone();
+    let task = tokio::spawn(async move { catalogue.run(signal).await });
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 1))
+        .await
+        .unwrap();
+
+    // Over two hours later, still failing, the market is read by id again.
+    within_a_while(running.catalogue.markets(&[condition(8)]))
+        .await
+        .unwrap();
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
+    world.clock.advance(Duration::from_secs(2 * 3_600 + 60));
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 2))
+        .await
+        .unwrap();
+    assert_eq!(running.fact_keys(), []);
+
+    // A fresh frame, then closures recover.
+    running.hints.send(hint(8)).unwrap();
+    eventually(|| async { running.lifecycle.stats().hints == 1 }).await;
+    *closures.lock().unwrap() = Some(page(&[market]));
+    within_a_while(world.clock.wait_for_sleepers(1)).await;
+    world.clock.advance(CATALOGUE_EVERY);
+    within_a_while(rounds.wait_for(|rounds| rounds.failed_in_a_row == 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        running.fact_keys(),
+        [listed(8), stage(8, MarketStageKind::Closed, 0)]
+    );
+    assert_eq!(
+        running.facts()[0].source,
+        SourceRef::Clob,
+        "the hint's listing"
+    );
+    CatalogueRun { stop, task }.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_market_a_read_by_id_closes_below_the_watermark_is_still_closed_by_the_closed_time_read()
+{
+    let world = World::new().await;
+    world.catalogue(&[6]).await;
+    world.synced_at(at(10)).await;
+    world.clock.advance(Duration::from_secs(20));
+    // Stored open; it closed 4 s below the `closedTime` watermark, and is read by id first.
+    let closing = closed_market(6, at(6));
+    let pages = Arc::new(Mutex::new(BTreeMap::from([
+        ("open", vec![closing.clone()]),
+        ("closedTime", vec![closing]),
+    ])));
+    world.gamma_serves(Arc::clone(&pages));
+    let running = world.start(&[]);
+    within_a_while(running.catalogue.markets(&[condition(6)]))
+        .await
+        .unwrap();
+    let catalogue = world.first_round(&running).await;
+    assert_eq!(running.fact_keys(), [stage(6, MarketStageKind::Closed, 0)]);
+    catalogue.stop().await;
     running.stop().await;
 }
