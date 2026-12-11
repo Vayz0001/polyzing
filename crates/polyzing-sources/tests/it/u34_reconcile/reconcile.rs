@@ -4059,6 +4059,52 @@ async fn with_s1_and_a_followed_wallet_only_the_followed_wallets_rows_are_compar
     h.stop().await;
 }
 
+#[tokio::test]
+async fn a_role_mismatch_whose_leg_an_earlier_receipt_of_its_transaction_handed_on_still_alerts_once_with_the_wallets_read_the_other_way_round()
+ {
+    // Each wallet's own reads come in wallet order: here the other wallet's first.
+    let (followed, other) = (wallet(0x1a), wallet(0x0f));
+    let mut h = Harness::new(following(&[followed, other])).await;
+    h.start().await;
+    h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+        .await;
+    let fill = Spec::fill(9_601, followed, None, 7, 1_000_000);
+    lock(&h.lane.suppressed).insert(fill.leg());
+    let n = h.block(vec![fill.clone()], true).await;
+    // Its receipt also has the other wallet's maker fill, which no subscription heard.
+    let made = Spec::fill(9_601, other, Some(wallet(0x0e)), 8, 1_000_000);
+    lock(&h.mined).get_mut(&n).unwrap().push(made.clone());
+    h.until_final(&fill.leg()).await;
+    let row = row_of(&fill, n, 1_000_000);
+    h.cursor_past(row.at).await;
+    // At a cursor that stands, the other wallet's row brings in the transaction's covered legs,
+    // the taker leg among them, before failover's maker leg alerts.
+    let stalled = h.stall().await;
+    h.feeds.add(TradeFeed::Full, row_of(&made, n, 1_000_000));
+    h.until("the other wallet's receipt is found", 10, |h| {
+        h.stats().found == 1
+    })
+    .await;
+    assert_eq!(h.lane.alerts(&made.leg()), 1);
+    assert_eq!(h.lane.alerts(&fill.leg()), 0, "a cooldown stopped it");
+    let maker = h.seed_provisional(&row, Role::Maker).await;
+    assert_eq!(maker, leg_in(&fill, Role::Maker));
+    h.feeds.add(TradeFeed::Full, row.clone());
+    h.turns(3).await;
+    assert_eq!(h.cursor_time(), Some(stalled), "finality still stands");
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    assert_eq!(
+        h.lane.alerts(&fill.leg()),
+        1,
+        "the replacement fires: {:?}",
+        h.lane.took()
+    );
+    h.turns(3).await;
+    assert_eq!(h.lane.alerts(&fill.leg()), 1);
+    assert_eq!(h.lane.retractions(&maker), [RetractReason::RoleMismatch]);
+    h.stop().await;
+}
+
 mod per_wallet {
     use futures_util::future::BoxFuture;
     use polyzing_sources::data_api::client::{ApiError, TradesQuery};
@@ -4570,6 +4616,23 @@ mod per_wallet {
         h.stop().await;
     }
 
+    /// With no wallet left there is no judging that drops an unfollowed wallet's held rows: only
+    /// the turn's pruning does, so the same wallet followed straight back finds nothing held.
+    #[tokio::test]
+    async fn a_wallet_followed_again_straight_after_none_was_followed_brings_back_nothing_it_held()
+    {
+        let (mut h, gone, _, receipts) = unfollowed_while_held(&[]).await;
+        h.set_interest(following(&[gone]));
+        blocks(&mut h, 30).await;
+        assert!(
+            h.api_legs().is_empty(),
+            "nothing replayed: {:?}",
+            h.api_legs()
+        );
+        assert_eq!(h.stats().receipts, receipts, "{:?}", h.stats());
+        h.stop().await;
+    }
+
     /// 41 wallets through the global feeds and a followed wallet's fill no subscription heard,
     /// whose row the API publishes at most 49 s after its block, after the last global read; then
     /// one wallet is unfollowed. With `stall`, the cursor stands below the row from its block on,
@@ -4621,5 +4684,60 @@ mod per_wallet {
     async fn a_row_published_late_before_the_switch_to_each_wallet_is_read_after_the_cursor_stood()
     {
         a_late_row_across_the_switch_to_each_wallet(true).await;
+    }
+
+    /// A followed with S1 on until marks exist, then unfollowed for 20 minutes, its API-only maker
+    /// trade from the middle of that time still served, then followed again with a new trade.
+    /// With `restart`, the reconciler restarts before A is followed again.
+    async fn a_trade_while_no_wallet_was_followed(restart: bool) {
+        let a = wallet(0x0f);
+        let mut h = Harness::new(takers_and(&[a])).await;
+        h.start().await;
+        h.until("both marks", 60, |h| {
+            global_mark(h, TradeFeed::Full).is_some() && global_mark(h, TradeFeed::Taker).is_some()
+        })
+        .await;
+        h.set_interest(takers_and(&[]));
+        blocks(&mut h, 300).await;
+        let gap = Spec::fill(9_951, a, Some(wallet(0x0e)), 7, 1_000_000);
+        let n = h.block(Vec::new(), true).await;
+        h.feeds.add(TradeFeed::Full, row_of(&gap, n, 1_000_000));
+        blocks(&mut h, 300).await;
+        if restart {
+            h.stop_reconciler().await;
+            h.start_reconciler();
+            blocks(&mut h, 15).await;
+        }
+        h.set_interest(takers_and(&[a]));
+        blocks(&mut h, 15).await;
+        let later = Spec::fill(9_952, a, Some(wallet(0x0e)), 7, 1_000_000);
+        let m = h.block(Vec::new(), true).await;
+        let row = row_of(&later, m, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.cursor_past(row.at).await;
+        h.until("the later trade alerts", 60, |h| {
+            h.lane.alerts(&later.leg()) > 0
+        })
+        .await;
+        blocks(&mut h, 30).await;
+        assert_eq!(
+            h.lane.alerts(&gap.leg()),
+            0,
+            "not followed then: {:?}",
+            h.stats()
+        );
+        assert_eq!(h.lane.alerts(&later.leg()), 1, "{:?}", h.stats());
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_trade_while_no_wallet_was_followed_does_not_alert_once_its_wallet_is_followed_again()
+    {
+        a_trade_while_no_wallet_was_followed(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_trade_while_no_wallet_was_followed_does_not_alert_after_a_restart_either() {
+        a_trade_while_no_wallet_was_followed(true).await;
     }
 }

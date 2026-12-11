@@ -26,7 +26,7 @@ use polyzing_sources::data_api::client::{ApiError, DataApiClient, PageLimit, Tra
 use polyzing_sources::data_api::feeds::{
     Blind, BuiltLeg, Cadence, Covered, Fills, LegBuilder, LegError, MAX_WALK_BACK, NoExchange,
     Reached, Read, Refused, RowGroup, RowKey, Seen, TradePages, WaitingForCursor, Walk, WalkError,
-    WalkOutcome, Watermarks, group, max_walk_pages, read, walk, walk_wallet,
+    WalkOutcome, Watermarks, group, max_walk_pages, read, walk, walk_wallet, walk_wallets,
 };
 use polyzing_sources::data_api::types::{
     DataCursor, Lenient, Page, RejectedRow, RowError, Rows, TradeRow,
@@ -1782,4 +1782,53 @@ async fn the_global_walk_asks_no_user_and_no_start() {
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     assert_eq!((asked[0].user, asked[0].start), (None, None));
+}
+
+/// Empty pages, the clock a second on after each.
+struct Ticking {
+    clock: ManualClock,
+}
+
+impl TradePages for Ticking {
+    fn trades<'a>(
+        &'a self,
+        _query: &'a TradesQuery,
+        _cursor: Option<&'a DataCursor>,
+    ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
+        Box::pin(async move {
+            self.clock.advance(Duration::from_secs(1));
+            Ok(Page {
+                rows: Rows::new(),
+                next: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn wallets_read_one_after_another_cover_from_the_latest_floor_through_the_first_read() {
+    let clock = ManualClock::new(START);
+    let pages = Ticking {
+        clock: clock.clone(),
+    };
+    let wallets: BTreeSet<Wallet> = [wallet(0x01), wallet(0x02)].into();
+    let walked = bounded(walk_wallets(
+        &pages,
+        &clock,
+        &wallets,
+        TradeFeed::Full,
+        limit(50),
+        None,
+    ))
+    .await;
+    assert_eq!(walked.pages, 2);
+    let covered = covered(&walked);
+    assert_eq!(covered.through, START, "when the first wallet was read");
+    assert_eq!(
+        covered.after,
+        START
+            .saturating_add(Duration::from_secs(1))
+            .saturating_sub(MAX_WALK_BACK),
+        "the second wallet's floor, 2 h before its read"
+    );
 }
