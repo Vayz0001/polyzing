@@ -23,7 +23,7 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 use url::Url;
 
-use crate::u04_http::{RawServer, START, answer, read_request};
+use crate::u04_http::{RawServer, START, answer, hear_every_callsite, read_request};
 
 /// Every denied IPv4 range as its first and last address (BUILD-PLAN U04).
 const DENIED_V4: [(&str, &str); 14] = [
@@ -549,8 +549,16 @@ async fn transport_errors_never_show_the_resolved_peer() {
 }
 
 /// Collects the warnings logged while it is the default subscriber.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Warnings(Arc<Mutex<Vec<String>>>);
+
+#[cfg(test)]
+impl Default for Warnings {
+    fn default() -> Self {
+        hear_every_callsite();
+        Self(Arc::default())
+    }
+}
 
 #[cfg(test)]
 impl Warnings {

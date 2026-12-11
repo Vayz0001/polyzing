@@ -9,7 +9,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use polyzing_core::clock::{Clock, Interval, Sleep, UtcMillis};
@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
 use url::Url;
 
@@ -1061,8 +1062,51 @@ async fn idle_time_pays_down_notification_debt_before_the_bucket_caps() {
 
 /// Collects every event logged while it is the default subscriber, one line per event:
 /// `<target>: <field>=<value> ...`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Logged(Arc<Mutex<Vec<String>>>);
+
+#[cfg(test)]
+impl Default for Logged {
+    fn default() -> Self {
+        hear_every_callsite();
+        Self(Arc::default())
+    }
+}
+
+/// Makes every log line reach the logger of the thread that logs it, whichever thread reached
+/// the line first.
+///
+/// While only one logger is live, tracing-core 0.1.36 decides a line's interest, when the line is
+/// first reached, from that thread's logger alone. A test thread with no logger then caches
+/// "never" for a line another test's thread-local logger is waiting on, and that logger never
+/// hears it. A global logger that answers "sometimes" and records nothing keeps any line from
+/// being cached "never", so each event is asked of its own thread's logger.
+#[cfg(test)]
+pub(crate) fn hear_every_callsite() {
+    static GLOBAL: Once = Once::new();
+    GLOBAL.call_once(|| tracing::subscriber::set_global_default(Sometimes).unwrap());
+}
+
+/// The global logger of [`hear_every_callsite`]: interested in every line, records none.
+struct Sometimes;
+
+#[cfg(test)]
+impl Subscriber for Sometimes {
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, _: &Event<'_>) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
 
 #[cfg(test)]
 impl Logged {
@@ -1146,4 +1190,19 @@ async fn an_rpc_client_never_names_its_host_in_errors_or_logs() {
         assert!(!shown.contains(&addr.ip().to_string()), "{shown}");
         assert!(!shown.contains(&format!(":{}", addr.port())), "{shown}");
     }
+}
+
+/// Logs one line under PolyZing's target, from one place in the code.
+fn probe() {
+    tracing::info!(target: "polyzing_net::probe", "probe");
+}
+
+#[test]
+fn a_threads_logger_hears_a_line_another_thread_reached_first() {
+    let logged = Logged::default();
+    let _logging = tracing::subscriber::set_default(logged.clone());
+    // A thread with no logger of its own reaches the line first.
+    std::thread::spawn(probe).join().unwrap();
+    probe();
+    assert_eq!(logged.ours().len(), 1, "{:?}", logged.ours());
 }
