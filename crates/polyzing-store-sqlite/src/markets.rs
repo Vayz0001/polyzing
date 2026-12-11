@@ -53,8 +53,7 @@ fn upsert_cursor(tx: &Transaction<'_>, cursor: &SourceCursor) -> rusqlite::Resul
         SourceCursor::CoveredFrom { from, .. } => {
             (Some(col::signed(from.get())?), None, None, None)
         }
-        SourceCursor::ReconciledThrough { through, .. }
-        | SourceCursor::WalletReconciledThrough { through, .. } => {
+        SourceCursor::ReconciledThrough { through, .. } => {
             (None, Some(through.as_millis()), None, None)
         }
         SourceCursor::GammaWatermark { newest, .. } => (None, Some(newest.as_millis()), None, None),
@@ -80,9 +79,6 @@ fn cursor_key(key: CursorKey) -> String {
             format!("covered_from:wallet:{wallet}")
         }
         CursorKey::ReconciledThrough(feed) => format!("reconciled_through:{}", feed_name(feed)),
-        CursorKey::WalletReconciledThrough(wallet, feed) => {
-            format!("reconciled_through:wallet:{wallet}:{}", feed_name(feed))
-        }
         CursorKey::GammaWatermark(order) => format!("gamma_watermark:{}", order_name(order)),
         CursorKey::ResolutionStage(condition) => format!("resolution_stage:{condition}"),
     }
@@ -115,15 +111,6 @@ fn parse_cursor_key(text: &str) -> Option<CursorKey> {
         }
         ("reconciled_through", "taker") => CursorKey::ReconciledThrough(TradeFeed::Taker),
         ("reconciled_through", "full") => CursorKey::ReconciledThrough(TradeFeed::Full),
-        ("reconciled_through", subject) => {
-            let (wallet, feed) = subject.strip_prefix("wallet:")?.split_once(':')?;
-            let feed = match feed {
-                "taker" => TradeFeed::Taker,
-                "full" => TradeFeed::Full,
-                _ => return None,
-            };
-            CursorKey::WalletReconciledThrough(wallet.parse().ok()?, feed)
-        }
         ("gamma_watermark", "updated_at") => CursorKey::GammaWatermark(GammaOrder::UpdatedAt),
         ("gamma_watermark", "created_at") => CursorKey::GammaWatermark(GammaOrder::CreatedAt),
         ("gamma_watermark", "closed_time") => CursorKey::GammaWatermark(GammaOrder::ClosedTime),
@@ -143,11 +130,6 @@ fn source_cursor(row: &Row<'_>) -> rusqlite::Result<SourceCursor> {
             from: BlockNumber::new(col::int(row, 1)?),
         },
         CursorKey::ReconciledThrough(feed) => SourceCursor::ReconciledThrough {
-            feed,
-            through: col::millis(row, 2)?,
-        },
-        CursorKey::WalletReconciledThrough(wallet, feed) => SourceCursor::WalletReconciledThrough {
-            wallet,
             feed,
             through: col::millis(row, 2)?,
         },
@@ -544,8 +526,6 @@ mod tests {
             CursorKey::CoveredFrom(ChainFilter::Wallet(wallet)),
             CursorKey::ReconciledThrough(TradeFeed::Taker),
             CursorKey::ReconciledThrough(TradeFeed::Full),
-            CursorKey::WalletReconciledThrough(wallet, TradeFeed::Taker),
-            CursorKey::WalletReconciledThrough(wallet, TradeFeed::Full),
             CursorKey::GammaWatermark(GammaOrder::UpdatedAt),
             CursorKey::GammaWatermark(GammaOrder::CreatedAt),
             CursorKey::GammaWatermark(GammaOrder::ClosedTime),
@@ -558,9 +538,6 @@ mod tests {
             "",
             "covered_from",
             "covered_from:wallet:0x12",
-            "reconciled_through:wallet:0x1111111111111111111111111111111111111111",
-            "reconciled_through:wallet:0x1111111111111111111111111111111111111111:maker",
-            "reconciled_through:wallet:0x12:full",
             "gamma_watermark:x",
         ] {
             assert_eq!(parse_cursor_key(text), None, "{text}");

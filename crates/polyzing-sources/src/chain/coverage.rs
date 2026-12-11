@@ -38,7 +38,6 @@ impl Coverage {
             .filter_map(|cursor| match *cursor {
                 SourceCursor::CoveredFrom { filter, from } => Some((filter, from)),
                 SourceCursor::ReconciledThrough { .. }
-                | SourceCursor::WalletReconciledThrough { .. }
                 | SourceCursor::GammaWatermark { .. }
                 | SourceCursor::ResolutionStage { .. } => None,
             })

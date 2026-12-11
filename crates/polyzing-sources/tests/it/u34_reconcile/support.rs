@@ -335,16 +335,8 @@ impl Lane {
         let leg = took
             .iter()
             .position(|took| matches!(took, Took::Leg { key: taken, .. } if taken == key));
-        // The global mark, or any wallet's own while each followed wallet is reconciled on its
-        // own (U56): a held row holds every wallet's marks below it, as it held the global ones.
-        let cursor = took.iter().position(|took| match took {
-            Took::Cursor(
-                SourceCursor::ReconciledThrough { feed: of, through }
-                | SourceCursor::WalletReconciledThrough {
-                    feed: of, through, ..
-                },
-            ) => *of == feed && *through >= at,
-            _ => false,
+        let cursor = took.iter().position(|took| {
+            matches!(took, Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through }) if *of == feed && *through >= at)
         });
         (leg, cursor)
     }

@@ -6,7 +6,8 @@
 //! - **Wallet walks.** [`walk_wallet`] reads one wallet's own trades (`user=`), asking from a
 //!   second below its floor (`start=` is in whole seconds), and keeps only the wallet's rows: the
 //!   user shape also serves a multi-wallet account's siblings, whose rows still show how far a
-//!   page reached.
+//!   page reached. [`walk_wallets`] reads several so, as one walk of the feed that covers only
+//!   what every wallet's read covered.
 //! - **Walks.** A walk reads pages until one reaches its floor (the watermark, or 2 h before the
 //!   read when that is later) or the feed ends. Only then does it report what it covered: every
 //!   row the API served at the read, timed after the floor and up to the read, was on a fully
@@ -38,6 +39,7 @@
 //!   the feeds: a taker-feed row is a taker, a followed wallet's full-feed row missing from the
 //!   taker feed over the same window a maker.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -283,6 +285,79 @@ pub async fn walk_wallet(
     walk_of(client, clock, feed, limit, watermark, Some(wallet)).await
 }
 
+/// [`walk_wallet`] for each of `wallets` in turn, as one walk of `feed`: their rows together,
+/// newest first, covering only what every wallet's read covered. A wallet whose read fails fails
+/// the walk, as a page that fails fails a walk of the whole feed, and the wallets after it are not
+/// read. With no wallet it covers its floor through now, with no row.
+pub async fn walk_wallets(
+    client: &dyn TradePages,
+    clock: &dyn Clock,
+    wallets: &BTreeSet<Wallet>,
+    feed: TradeFeed,
+    limit: PageLimit,
+    watermark: Option<UtcMillis>,
+) -> Walk {
+    let through = clock.now();
+    let mut whole = Walk {
+        feed,
+        rows: Vec::new(),
+        pages: 0,
+        rejected: 0,
+        truncated_at: None,
+        blind: Vec::new(),
+        merged: 0,
+        outcome: WalkOutcome::Covered(Covered {
+            after: floor(through, watermark).0,
+            through,
+            reached: Reached::FeedEnd,
+        }),
+    };
+    let mut covered: Option<Covered> = None;
+    for wallet in wallets {
+        let walk = walk_wallet(client, clock, *wallet, feed, limit, watermark).await;
+        whole.rows.extend(walk.rows);
+        whole.pages = whole.pages.saturating_add(walk.pages);
+        whole.rejected = whole.rejected.saturating_add(walk.rejected);
+        whole.merged = whole.merged.saturating_add(walk.merged);
+        whole.blind.extend(walk.blind);
+        whole.truncated_at = whole.truncated_at.max(walk.truncated_at);
+        match walk.outcome {
+            WalkOutcome::Covered(one) => {
+                covered = Some(covered.map_or(one, |all| Covered {
+                    after: all.after.max(one.after),
+                    through: all.through.min(one.through),
+                    reached: if all.reached == one.reached {
+                        one.reached
+                    } else if all.reached == Reached::Cap || one.reached == Reached::Cap {
+                        Reached::Cap
+                    } else {
+                        Reached::Watermark
+                    },
+                }));
+            }
+            WalkOutcome::Failed(error) => {
+                whole.outcome = WalkOutcome::Failed(error);
+                break;
+            }
+        }
+    }
+    whole.rows.sort_by_key(|row| Reverse(row.at));
+    if let (WalkOutcome::Covered(_), Some(covered)) = (&whole.outcome, covered) {
+        whole.outcome = WalkOutcome::Covered(covered);
+    }
+    whole
+}
+
+/// The floor of a walk read at `through` from `watermark`: the watermark, or 2 h before
+/// `through` when that is later, with what reaching it means.
+fn floor(through: UtcMillis, watermark: Option<UtcMillis>) -> (UtcMillis, Reached) {
+    let cap = through.saturating_sub(MAX_WALK_BACK);
+    match watermark {
+        Some(watermark) if watermark >= cap => (watermark, Reached::Watermark),
+        Some(_) | None => (cap, Reached::Cap),
+    }
+}
+
 async fn walk_of(
     client: &dyn TradePages,
     clock: &dyn Clock,
@@ -292,11 +367,7 @@ async fn walk_of(
     user: Option<Wallet>,
 ) -> Walk {
     let through = clock.now();
-    let cap = through.saturating_sub(MAX_WALK_BACK);
-    let (after, at_floor) = match watermark {
-        Some(watermark) if watermark >= cap => (watermark, Reached::Watermark),
-        Some(_) | None => (cap, Reached::Cap),
-    };
+    let (after, at_floor) = floor(through, watermark);
     let query = TradesQuery {
         feed,
         limit,

@@ -2504,7 +2504,8 @@ async fn a_role_mismatch_of_a_wallet_unfollowed_meanwhile_sends_nothing() {
 #[tokio::test]
 async fn a_role_mismatch_past_a_reads_receipts_keeps_its_taker_demand_when_its_wallet_is_unfollowed_with_s1_on()
  {
-    let (followed, kept) = (wallet(0x0f), wallet(0x1a));
+    // Per-wallet reads judge same-time rows in wallet order, so the fillers' wallet sorts first.
+    let (followed, kept) = (wallet(0x0f), wallet(0x0a));
     let mut h = Harness::new(takers_and(&[followed, kept])).await;
     h.start().await;
     let (fill, row, maker) = chain_first_race(&mut h, 8_601, followed).await;
@@ -2594,7 +2595,8 @@ async fn a_role_mismatch_counts_its_chain_leg_confirmed_and_compares_its_shares(
 #[tokio::test]
 async fn a_role_mismatch_past_a_reads_receipts_is_asked_by_walks_while_the_cursor_moves_after_an_unfollow()
  {
-    let (followed, kept) = (wallet(0x0f), wallet(0x1a));
+    // Per-wallet reads judge same-time rows in wallet order, so the fillers' wallet sorts first.
+    let (followed, kept) = (wallet(0x0f), wallet(0x0a));
     let mut h = Harness::new(takers_and(&[followed, kept])).await;
     h.start().await;
     let (fill, row, maker) = chain_first_race(&mut h, 8_901, followed).await;
@@ -2667,7 +2669,8 @@ async fn a_receipt_that_showed_the_provisional_role_keeps_it_from_retraction_whi
 
 #[tokio::test]
 async fn a_role_mismatch_asked_from_kept_rows_compares_no_sizes_after_an_unfollow() {
-    let (followed, kept) = (wallet(0x0f), wallet(0x1a));
+    // Per-wallet reads judge same-time rows in wallet order, so the fillers' wallet sorts first.
+    let (followed, kept) = (wallet(0x0f), wallet(0x0a));
     let mut h = Harness::new(takers_and(&[followed, kept])).await;
     h.start().await;
     let (fill, mut row, maker) = chain_first_race(&mut h, 9_201, followed).await;
@@ -3088,12 +3091,11 @@ mod coverage_and_bounds {
             .took()
             .into_iter()
             .filter_map(|took| match took {
-                Took::Cursor(
-                    SourceCursor::ReconciledThrough { feed: of, through }
-                    | SourceCursor::WalletReconciledThrough {
-                        feed: of, through, ..
-                    },
-                ) if of == feed => Some(through),
+                Took::Cursor(SourceCursor::ReconciledThrough { feed: of, through })
+                    if of == feed =>
+                {
+                    Some(through)
+                }
                 _ => None,
             })
             .max()
@@ -4064,32 +4066,8 @@ mod per_wallet {
 
     use super::*;
 
-    /// The wallets' own marks the lane took, in order: `(wallet, feed, through)`.
-    fn wallet_marks(h: &Harness) -> Vec<(Wallet, TradeFeed, UtcMillis)> {
-        h.lane
-            .took()
-            .into_iter()
-            .filter_map(|took| match took {
-                Took::Cursor(SourceCursor::WalletReconciledThrough {
-                    wallet,
-                    feed,
-                    through,
-                }) => Some((wallet, feed, through)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn global_marks(h: &Harness) -> usize {
-        h.lane
-            .took()
-            .into_iter()
-            .filter(|took| matches!(took, Took::Cursor(SourceCursor::ReconciledThrough { .. })))
-            .count()
-    }
-
     #[tokio::test]
-    async fn each_followed_wallet_is_read_on_its_own_from_just_below_its_own_mark() {
+    async fn each_followed_wallet_is_read_on_its_own_from_just_below_the_shared_mark() {
         let (a, b) = (wallet(0x0f), wallet(0x1d));
         let mut h = Harness::new(following(&[a, b])).await;
         h.start().await;
@@ -4124,78 +4102,22 @@ mod per_wallet {
                 .all(|(_, user, start)| user.is_some() && start.is_some()),
             "no global walk: {queries:?}"
         );
-        // Each walk asks from a second below the mark its wallet had when it read.
-        let marks = wallet_marks(&h);
-        let a_full = marks
-            .iter()
-            .filter(|(wallet, feed, _)| *wallet == a && *feed == TradeFeed::Full)
-            .map(|(_, _, through)| *through)
-            .max()
-            .unwrap();
-        assert!(a_full >= row.at, "a's mark passed its row: {marks:?}");
-        assert_eq!(global_marks(&h), 0, "{:?}", h.lane.took());
-        h.stop().await;
-    }
-
-    #[tokio::test]
-    async fn each_wallets_reconciled_through_survives_a_restart_and_the_next_walk_starts_there() {
-        let (a, b) = (wallet(0x0f), wallet(0x1d));
-        let mut h = Harness::new(following(&[a, b])).await;
-        h.start().await;
-        let fill = Spec::fill(9_501, a, None, 7, 1_000_000);
-        let n = h.block(vec![fill.clone()], true).await;
-        let row = row_of(&fill, n, 1_000_000);
-        h.feeds.taker(&row);
-        h.cursor_past(row.at).await;
-        h.past_the_lag(row.at).await;
-        h.turns(2).await;
-        assert_eq!(h.stats().confirmed, 1, "{:?}", h.stats());
-        h.stop_reconciler().await;
-        let last = |h: &Harness, wallet: Wallet, feed: TradeFeed| {
-            wallet_marks(h)
-                .into_iter()
-                .filter(|(of, by, _)| *of == wallet && *by == feed)
-                .map(|(_, _, through)| through)
-                .max()
-                .unwrap()
-        };
-        let stored: Vec<(Wallet, TradeFeed, UtcMillis)> = [a, b]
-            .into_iter()
-            .flat_map(|wallet| {
-                [TradeFeed::Full, TradeFeed::Taker]
-                    .map(|feed| (wallet, feed, last(&h, wallet, feed)))
-            })
-            .collect();
-        // a's mark is past its row; b's, with no row of its own, moved on all the same.
-        assert!(
-            stored.iter().all(|(_, _, through)| *through >= row.at),
-            "{stored:?}"
-        );
-        let before = h.feeds.queries().len();
-        h.start_reconciler();
-        h.until("a walk after the restart", 20, |h| {
-            h.feeds.queries().len() >= before + 4
-        })
-        .await;
-        let after = h.feeds.queries()[before..].to_vec();
-        for (wallet, feed, through) in &stored {
-            let (_, _, start) = after
-                .iter()
-                .find(|(of, user, _)| of == feed && *user == Some(*wallet))
-                .unwrap();
-            assert_eq!(
-                *start,
-                Some(through.saturating_sub(SECOND)),
-                "{wallet:?} {feed:?} starts a second below its stored mark"
+        // Both wallets' walks of a feed ask from a second below the one shared mark.
+        for feed in [TradeFeed::Full, TradeFeed::Taker] {
+            let last = |wallet: Wallet| {
+                queries
+                    .iter()
+                    .rev()
+                    .find(|(of, user, _)| *of == feed && *user == Some(wallet))
+                    .map(|(_, _, start)| *start)
+            };
+            assert_eq!(last(a), last(b), "{feed:?}: {queries:?}");
+            assert!(
+                global_mark(&h, feed).is_some_and(|mark| mark >= row.at),
+                "{:?}",
+                h.lane.took()
             );
         }
-        h.turns(2).await;
-        let stats = h.stats();
-        assert_eq!(
-            (stats.confirmed, stats.receipts),
-            (0, 0),
-            "not judged again: {stats:?}"
-        );
         h.stop().await;
     }
 
@@ -4231,7 +4153,6 @@ mod per_wallet {
                 .iter()
                 .all(|feed| after.iter().any(|(of, ..)| of == feed))
         );
-        h.until("a global mark", 60, |h| global_marks(h) > 0).await;
         // Back to 40: each on its own again.
         let seen = h.feeds.queries().len();
         h.set_interest(following(forty));
@@ -4417,15 +4338,6 @@ mod per_wallet {
         h.stop().await;
     }
 
-    /// The last mark the lane took of `wallet`'s own `feed`.
-    fn last_mark(h: &Harness, wallet: Wallet, feed: TradeFeed) -> Option<UtcMillis> {
-        wallet_marks(h)
-            .into_iter()
-            .filter(|(of, by, _)| *of == wallet && *by == feed)
-            .map(|(_, _, through)| through)
-            .max()
-    }
-
     /// Blocks come until the clock is `seconds` past `at`.
     async fn past(h: &mut Harness, at: UtcMillis, seconds: u64) {
         let until = at.saturating_add(Duration::from_secs(seconds));
@@ -4433,8 +4345,8 @@ mod per_wallet {
     }
 
     /// Forty wallets each read on their own, one whose reads fail while the API publishes its
-    /// taker fill that no chain filter heard: three minutes on, the others' marks are well past
-    /// the fill and its wallet's still below it.
+    /// taker fill that no chain filter heard: three minutes on, the shared marks are still below
+    /// it, held by the failing wallet as a failing global read holds them.
     async fn a_wallet_lagging_with_a_missed_fill(wallets: &[Wallet]) -> (Harness, Spec) {
         let forty = &wallets[..reconcile::PER_WALLET_MAX];
         let lagging = forty[0];
@@ -4451,17 +4363,15 @@ mod per_wallet {
         h.cursor_past(row.at).await;
         past(&mut h, row.at, 180).await;
         assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
-        let moved = row.at.saturating_add(Duration::from_secs(60));
         for feed in [TradeFeed::Full, TradeFeed::Taker] {
-            assert!(last_mark(&h, lagging, feed).is_none_or(|mark| mark < row.at));
-            assert!(last_mark(&h, forty[1], feed).is_some_and(|mark| mark > moved));
+            assert!(global_mark(&h, feed).is_none_or(|mark| mark < row.at));
         }
         *lock(&h.feeds.failing_user) = None;
         (h, ghost)
     }
 
     #[tokio::test]
-    async fn at_41_wallets_the_global_walk_starts_at_the_lowest_wallet_mark() {
+    async fn at_41_wallets_the_global_walk_starts_at_the_shared_mark() {
         let wallets: Vec<Wallet> = (0..41_u8).map(|i| wallet(0x40 + i)).collect();
         let (mut h, ghost) = a_wallet_lagging_with_a_missed_fill(&wallets).await;
         h.set_interest(following(&wallets));
@@ -4472,8 +4382,7 @@ mod per_wallet {
     }
 
     #[tokio::test]
-    async fn at_41_wallets_after_a_restart_the_global_walk_starts_at_the_lowest_stored_wallet_mark()
-    {
+    async fn at_41_wallets_after_a_restart_the_global_walk_starts_at_the_stored_shared_mark() {
         let wallets: Vec<Wallet> = (0..41_u8).map(|i| wallet(0x40 + i)).collect();
         let (mut h, ghost) = a_wallet_lagging_with_a_missed_fill(&wallets).await;
         h.stop_reconciler().await;
@@ -4504,7 +4413,6 @@ mod per_wallet {
         h.cursor_past(row.at).await;
         past(&mut h, row.at, 180).await;
         assert!(h.api_legs().is_empty(), "{:?}", h.api_legs());
-        assert!(wallet_marks(&h).is_empty());
         *lock(&h.feeds.failing) = None;
         (h, wallets, ghost)
     }
@@ -4542,6 +4450,7 @@ mod per_wallet {
         h.stop_reconciler().await;
         let forty = &wallets[..reconcile::PER_WALLET_MAX];
         h.set_interest(following(forty));
+        let marks = [TradeFeed::Full, TradeFeed::Taker].map(|feed| global_mark(&h, feed));
         let before = h.feeds.queries().len();
         h.start_reconciler();
         h.until("each wallet's first reads", 30, |h| {
@@ -4555,7 +4464,7 @@ mod per_wallet {
                     .iter()
                     .find(|(of, user, _)| *of == feed && *user == Some(*wallet))
                     .unwrap();
-                let mark = global_mark(&h, feed).unwrap();
+                let mark = marks[usize::from(feed == TradeFeed::Taker)].unwrap();
                 assert_eq!(
                     *start,
                     Some(mark.saturating_sub(SECOND)),
@@ -4619,11 +4528,11 @@ mod per_wallet {
         }
     }
 
-    /// Whether `wallet`'s marks of both feeds passed `at`.
-    fn passed(h: &Harness, wallet: Wallet, at: UtcMillis) -> bool {
+    /// Whether the marks of both feeds passed `at`.
+    fn passed(h: &Harness, at: UtcMillis) -> bool {
         [TradeFeed::Full, TradeFeed::Taker]
             .into_iter()
-            .all(|feed| last_mark(h, wallet, feed).is_some_and(|mark| mark >= at))
+            .all(|feed| global_mark(h, feed).is_some_and(|mark| mark >= at))
     }
 
     #[tokio::test]
@@ -4631,11 +4540,7 @@ mod per_wallet {
      {
         let stays = wallet(0x1d);
         let (mut h, gone, at, receipts) = unfollowed_while_held(&[stays]).await;
-        assert!(
-            passed(&h, stays, at),
-            "no longer held: {:?}",
-            wallet_marks(&h)
-        );
+        assert!(passed(&h, at), "no longer held: {:?}", h.lane.took());
         h.set_interest(following(&[gone, stays]));
         h.turns(4).await;
         assert!(
@@ -4652,10 +4557,8 @@ mod per_wallet {
         let (mut h, gone, at, receipts) = unfollowed_while_held(&[]).await;
         let next = wallet(0x1e);
         h.set_interest(following(&[next]));
-        h.until("nothing holds the next wallet's marks", 30, |h| {
-            passed(h, next, at)
-        })
-        .await;
+        h.until("nothing holds the marks", 60, |h| passed(h, at))
+            .await;
         h.set_interest(following(&[gone, next]));
         h.turns(4).await;
         assert!(
