@@ -1,7 +1,15 @@
 //! The failover poller (A §3.8): while every chain provider has been stale for [`STALE_FOR`], both
 //! trade feeds are read every 3 s and their rows go out as provisional Data API legs, so new
 //! trades still alert. Fresh heads end the episode; the chain then backfills the same leg keys,
-//! and U34b's reconciler retracts a leg whose role the feeds got wrong.
+//! and U34b's reconciler retracts a followed wallet's leg whose role the feeds got wrong. S1 is not
+//! reconciled (U56): an S1 leg of a wallet nobody follows is settled by the chain backfill alone,
+//! and one the chain never confirms is not retracted, nor counted below.
+//!
+//! The poller reads the global feeds even while the reconciler reads each followed wallet on its
+//! own (U56). Per wallet every 3 s would cost two pages a wallet a turn: about 267 pages per 10 s
+//! at 40 wallets, and 20 at 3, against the 75-page `/v2/trades` budget per 10 s that the
+//! reconciler shares. The global reads cost about 7 pages per 10 s whatever the wallet count, and
+//! an outage is the rare case, so their bandwidth is accepted there.
 //!
 //! An episode starts at the chain cursor's block time ([`ChainHealth::cursor`], else the stored
 //! cursor): rows at or before it are the reconciler's. With no cursor known it reads from a minute

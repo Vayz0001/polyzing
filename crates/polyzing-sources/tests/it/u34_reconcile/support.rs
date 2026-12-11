@@ -14,7 +14,7 @@ use polyzing_core::event::envelope::{Envelope, Finality, SourceRef};
 use polyzing_core::event::fact::{ContentHash, FactKey};
 use polyzing_core::event::json::event_v1;
 use polyzing_core::event::kinds::{EventKind, MarketLink, RetractReason, Role};
-use polyzing_core::ids::{ConditionId, TokenId, TxHash};
+use polyzing_core::ids::{ConditionId, TokenId, TxHash, Wallet};
 use polyzing_core::money::{Price, Rounded, Shares};
 use polyzing_core::rules::interest::SourceInterest;
 use polyzing_core::seams::{
@@ -368,16 +368,23 @@ impl FactSink for Lane {
     }
 }
 
+/// A page's query: its feed, `user=` and `start=`.
+pub(super) type Asked = (TradeFeed, Option<Wallet>, Option<UtcMillis>);
+
 /// Both trade feeds in memory, each served whole on one page, newest first.
 #[derive(Default)]
 pub(super) struct Feeds {
     rows: Mutex<Vec<(TradeFeed, TradeRow)>>,
     /// Pages served.
     pages: Mutex<u64>,
+    /// Each page's query.
+    queries: Mutex<Vec<Asked>>,
     /// While set, this feed's newest row does not parse, so the walk is blind to every row.
     pub(super) unparsed: Mutex<Option<TradeFeed>>,
     /// While set, every page of this feed fails.
     pub(super) failing: Mutex<Option<TradeFeed>>,
+    /// While set, every page of this wallet's own reads (`user=`) fails.
+    pub(super) failing_user: Mutex<Option<Wallet>>,
     /// While set, this feed serves the rows of this transaction as rows that do not parse.
     pub(super) rejecting: Mutex<Option<(TradeFeed, TxHash)>>,
 }
@@ -393,8 +400,18 @@ impl Feeds {
         self.add(TradeFeed::Full, row.clone());
     }
 
+    /// The API stops serving `tx`'s rows.
+    pub(super) fn remove(&self, tx: TxHash) {
+        lock(&self.rows).retain(|(_, row)| row.tx != tx);
+    }
+
     pub(super) fn pages(&self) -> u64 {
         *lock(&self.pages)
+    }
+
+    /// The queries of the pages served, in order.
+    pub(super) fn queries(&self) -> Vec<Asked> {
+        lock(&self.queries).clone()
     }
 }
 
@@ -406,7 +423,10 @@ impl TradePages for Feeds {
     ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
         Box::pin(async move {
             *lock(&self.pages) += 1;
-            if *lock(&self.failing) == Some(query.feed) {
+            lock(&self.queries).push((query.feed, query.user, query.start));
+            if *lock(&self.failing) == Some(query.feed)
+                || (query.user.is_some() && *lock(&self.failing_user) == query.user)
+            {
                 return Err(ApiError::Status {
                     status: 500,
                     code: None,
