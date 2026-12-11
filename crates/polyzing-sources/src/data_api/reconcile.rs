@@ -274,6 +274,7 @@ where
         marks: None,
         read_through: None,
         first: Feeds::default(),
+        stored: Feeds::default(),
         covered: HashMap::new(),
         judged: HashMap::new(),
         held: HashMap::new(),
@@ -332,6 +333,13 @@ impl Feeds {
         match feed {
             TradeFeed::Taker => self.taker,
             TradeFeed::Full => self.full,
+        }
+    }
+
+    const fn set(&mut self, feed: TradeFeed) {
+        match feed {
+            TradeFeed::Taker => self.taker = true,
+            TradeFeed::Full => self.full = true,
         }
     }
 }
@@ -563,6 +571,9 @@ struct State<S> {
     read_through: Option<UtcMillis>,
     /// Which feeds this run reconciles for the first time, once `marks` were read.
     first: Feeds,
+    /// Which feeds have a `reconciled_through` in the store: read there, or sent by this run.
+    /// Unlike `first`, it turns true once this run sends a feed its first mark.
+    stored: Feeds,
     /// The first block of each running filter the reach was read for, with the earliest its
     /// time can be, from every cursor it was read at.
     covered: HashMap<ChainFilter, (BlockNumber, UtcMillis)>,
@@ -754,6 +765,7 @@ where
                         through,
                     }))
                     .await?;
+                self.stored.set(feed);
                 match feed {
                     TradeFeed::Taker => next.taker = through,
                     TradeFeed::Full => next.full = through,
@@ -952,9 +964,9 @@ where
 
     /// With no wallet followed no row is wanted: both marks move as a walk that read nothing would
     /// move them, to the read less [`PUBLICATION_LAG`] and no later than the cursor allows, so a
-    /// wallet followed later is not read back over the time nobody followed it. A stored mark goes
-    /// out like any other, so a restart keeps it; one never stored stays unstored, since a restart
-    /// starts it again at its own start. Nothing is read. With no chain cursor they wait.
+    /// wallet followed later is not read back over the time nobody followed it. A mark in the store,
+    /// read there or sent by this run, goes out like any other, so a restart keeps it; one never
+    /// stored stays unstored, since a restart starts it again at its own start. Nothing is read. With no chain cursor they wait.
     async fn pass_unfollowed(&mut self) -> Result<(), EngineStopped> {
         let Some(cursor) = self.cursor().await else {
             return Ok(());
@@ -970,10 +982,10 @@ where
             .saturating_sub(PUBLICATION_LAG)
             .min(eligible);
         let mut next = marks;
-        let first = self.first;
+        let stored = self.stored;
         for feed in [TradeFeed::Taker, TradeFeed::Full] {
             if through > marks.of(feed) {
-                if !first.of(feed) {
+                if stored.of(feed) {
                     self.deps
                         .facts
                         .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
@@ -1022,6 +1034,10 @@ where
         self.first = Feeds {
             taker: taker.is_none(),
             full: full.is_none(),
+        };
+        self.stored = Feeds {
+            taker: taker.is_some(),
+            full: full.is_some(),
         };
         let marks = Marks {
             taker: taker.unwrap_or(fresh),

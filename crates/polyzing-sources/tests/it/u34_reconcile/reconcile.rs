@@ -4730,6 +4730,48 @@ mod per_wallet {
         h.stop().await;
     }
 
+    /// The marks first stored by this run, from a fresh start, then left behind while no wallet
+    /// was followed; the reconciler restarts with A already followed again, so no turn without a
+    /// followed wallet runs before its first read.
+    #[tokio::test]
+    async fn a_trade_while_no_wallet_was_followed_does_not_alert_when_a_restart_follows_it_at_once()
+    {
+        let a = wallet(0x0f);
+        let mut h = Harness::new(takers_and(&[a])).await;
+        h.start().await;
+        h.until("both marks", 60, |h| {
+            global_mark(h, TradeFeed::Full).is_some() && global_mark(h, TradeFeed::Taker).is_some()
+        })
+        .await;
+        h.set_interest(takers_and(&[]));
+        blocks(&mut h, 300).await;
+        let gap = Spec::fill(9_953, a, Some(wallet(0x0e)), 7, 1_000_000);
+        let n = h.block(Vec::new(), true).await;
+        h.feeds.add(TradeFeed::Full, row_of(&gap, n, 1_000_000));
+        blocks(&mut h, 300).await;
+        h.stop_reconciler().await;
+        h.set_interest(takers_and(&[a]));
+        h.start_reconciler();
+        let later = Spec::fill(9_954, a, Some(wallet(0x0e)), 7, 1_000_000);
+        let m = h.block(Vec::new(), true).await;
+        let row = row_of(&later, m, 1_000_000);
+        h.feeds.add(TradeFeed::Full, row.clone());
+        h.cursor_past(row.at).await;
+        h.until("the later trade alerts", 60, |h| {
+            h.lane.alerts(&later.leg()) > 0
+        })
+        .await;
+        blocks(&mut h, 30).await;
+        assert_eq!(
+            h.lane.alerts(&gap.leg()),
+            0,
+            "not followed then: {:?}",
+            h.stats()
+        );
+        assert_eq!(h.lane.alerts(&later.leg()), 1, "{:?}", h.stats());
+        h.stop().await;
+    }
+
     #[tokio::test]
     async fn a_trade_while_no_wallet_was_followed_does_not_alert_once_its_wallet_is_followed_again()
     {
