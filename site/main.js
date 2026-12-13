@@ -72,10 +72,15 @@
     let cycle = -1;
     let step = LAST;
     let timer = 0;
+    // The destination that should be showing. A view transition's update runs a frame after it
+    // was asked for and applies this, so a choice made in between is not undone.
+    let current = tabs[0];
     let fading = false;
     let inView = false;
-    let hovered = false;
-    let focused = false;
+    // The script can start late, with the pointer already resting on the panel or the focus
+    // already inside it, and neither will send an event to say so.
+    let hovered = lanes.matches(':hover');
+    let focused = lanes.contains(document.activeElement);
 
     const setStep = (next) => {
       step = next;
@@ -85,6 +90,7 @@
     };
 
     const apply = (tab) => {
+      current = tab;
       for (const other of tabs) {
         const on = other === tab;
         other.setAttribute('aria-selected', String(on));
@@ -101,10 +107,11 @@
         apply(tab);
         return;
       }
+      current = tab;
       fading = true;
       demo.classList.add('vt');
       try {
-        await document.startViewTransition(() => apply(tab)).finished;
+        await document.startViewTransition(() => apply(current)).finished;
       } finally {
         fading = false;
         demo.classList.remove('vt');
