@@ -83,11 +83,13 @@
 //!   2 s)`, held below every row still owed an answer, and goes out as a `FactsItem::Cursor`
 //!   after the facts it covers. The 60 s publication lag lets a row the API publishes late be
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
-//!   again. A feed never reconciled starts 60 s before the reconciler first started. That floor
-//!   is stored before the feed's first walk: a run whose every read fails stores no other mark,
-//!   and a restart starting again at its own start would skip the rows published meanwhile. It
-//!   claims nothing past where the walks start; this run still reconciles the feed for the first
-//!   time (see below), and a restart resumes from the floor as from any stored mark.
+//!   again. A feed never reconciled starts 60 s before the reconciler first started, or at the
+//!   other feed's stored mark when that is earlier, since a crash between the two marks' writes
+//!   can store one alone. That floor is stored before the feed's first walk: a run whose every
+//!   read fails stores no other mark, and a restart starting again at its own start would skip
+//!   the rows published meanwhile. It claims nothing past where the walks start; this run still
+//!   reconciles the feed for the first time (see below), and a restart resumes from the floor as
+//!   from any stored mark.
 //! - **Bounded walks.** A hold keeps `reconciled_through` back so a restart reads the row again,
 //!   but a walk reads back only to what this run already read and judged: a held row it does not
 //!   read is judged again from the rows it was held with. So a row waiting on its receipt, for up
@@ -1028,7 +1030,8 @@ where
     }
 
     /// `reconciled_through` of both feeds, read once from the store; a feed never reconciled
-    /// starts [`PUBLICATION_LAG`] before the reconciler started. `None` while the store fails.
+    /// starts [`PUBLICATION_LAG`] before the reconciler started, or at the other feed's stored
+    /// mark when that is earlier. `None` while the store fails.
     async fn marks(&mut self) -> Option<Marks> {
         if let Some(marks) = self.marks {
             return Some(marks);
@@ -1062,9 +1065,13 @@ where
             taker: taker.is_some(),
             full: full.is_some(),
         };
+        // The two marks are separate jobs on the facts lane, which may commit in separate
+        // batches: a feed with no mark beside one with a mark may have lost its own to a crash in
+        // between, so it starts no later than the other's, or it would skip the rows since.
+        let floor = |other: Option<UtcMillis>| other.map_or(fresh, |other| other.min(fresh));
         let marks = Marks {
-            taker: taker.unwrap_or(fresh),
-            full: full.unwrap_or(fresh),
+            taker: taker.unwrap_or_else(|| floor(full)),
+            full: full.unwrap_or_else(|| floor(taker)),
         };
         self.marks = Some(marks);
         Some(marks)

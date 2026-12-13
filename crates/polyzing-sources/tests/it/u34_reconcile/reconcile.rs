@@ -5143,5 +5143,70 @@ mod per_wallet {
             );
             h.stop().await;
         }
+
+        /// Only the taker feed's mark survived a crash: the two marks are separate jobs on the facts
+        /// lane, which may commit in separate batches. A maker fill of A that no chain filter heard
+        /// is in the full feed alone, after that mark and more than the publication lag before
+        /// the reconciler starts. It goes out once, as the maker's.
+        async fn a_full_only_fill_after_the_only_surviving_mark(wallets: &[Wallet]) {
+            let a = wallets[0];
+            let mut h = Harness::new(following(wallets)).await;
+            h.start_chain().await;
+            h.until("the chain task subscribes", 20, |h| {
+                h.rig.hot.subscriptions().iter().any(is_logs)
+            })
+            .await;
+            h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+                .await;
+            let survived = h.now().saturating_sub(reconcile::PUBLICATION_LAG);
+            h.lane
+                .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+                    feed: TradeFeed::Taker,
+                    through: survived,
+                }))
+                .await
+                .unwrap();
+            let made = Spec::fill(9_974, a, Some(wallet(0x0e)), 7, 1_000_000);
+            let n = h.block(Vec::new(), true).await;
+            let row = row_of(&made, n, 1_000_000);
+            h.feeds.add(TradeFeed::Full, row.clone());
+            h.cursor_past(row.at).await;
+            past(&mut h, row.at, 180).await;
+            assert!(row.at > survived, "{:?} after {survived:?}", row.at);
+            h.start_reconciler();
+            h.until("the maker fill goes out", 30, |h| !h.api_legs().is_empty())
+                .await;
+            blocks(&mut h, 30).await;
+            let maker = leg_in(&made, Role::Maker);
+            assert_eq!(
+                h.api_legs(),
+                [leg_in(&made, Role::Maker)],
+                "{:?}",
+                h.stats()
+            );
+            assert_eq!(h.lane.alerts(&maker), 1, "{:?}", h.stats());
+            assert_eq!(h.lane.alerts(&leg_in(&made, Role::Taker)), 0);
+            for feed in [TradeFeed::Taker, TradeFeed::Full] {
+                assert!(
+                    marks(&h, feed)
+                        .first()
+                        .is_some_and(|first| *first <= survived),
+                    "{feed:?} from {survived:?}: {:?}",
+                    h.lane.took()
+                );
+            }
+            h.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_full_only_fill_after_the_only_surviving_taker_mark_goes_out_once() {
+            a_full_only_fill_after_the_only_surviving_mark(&[wallet(0x0f), wallet(0x1d)]).await;
+        }
+
+        #[tokio::test]
+        async fn on_the_global_walk_a_full_only_fill_after_the_only_surviving_taker_mark_goes_out_once()
+         {
+            a_full_only_fill_after_the_only_surviving_mark(&global(&[wallet(0x0f)])).await;
+        }
     }
 }
