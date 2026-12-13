@@ -5144,11 +5144,13 @@ mod per_wallet {
             h.stop().await;
         }
 
-        /// Only the taker feed's mark survived a crash: the two marks are separate jobs on the facts
-        /// lane, which may commit in separate batches. A maker fill of A that no chain filter heard
-        /// is in the full feed alone, after that mark and more than the publication lag before
-        /// the reconciler starts. It goes out once, as the maker's.
-        async fn a_full_only_fill_after_the_only_surviving_mark(wallets: &[Wallet]) {
+        /// Only `survived`'s mark survived a crash: the two marks are separate jobs on the facts
+        /// lane, which may commit in separate batches. A fill of A that no chain filter heard sits
+        /// after that mark and more than the publication lag before the reconciler starts, and
+        /// telling it needs the feed that lost its mark: with the taker mark alone, a maker fill
+        /// in the full feed alone; with the full mark alone, a taker fill, whose role only the
+        /// taker feed tells. It goes out once, in its role.
+        async fn a_fill_after_the_only_surviving_mark(wallets: &[Wallet], survived: TradeFeed) {
             let a = wallets[0];
             let mut h = Harness::new(following(wallets)).await;
             h.start_chain().await;
@@ -5158,40 +5160,48 @@ mod per_wallet {
             .await;
             h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
                 .await;
-            let survived = h.now().saturating_sub(reconcile::PUBLICATION_LAG);
+            let through = h.now().saturating_sub(reconcile::PUBLICATION_LAG);
             h.lane
                 .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
-                    feed: TradeFeed::Taker,
-                    through: survived,
+                    feed: survived,
+                    through,
                 }))
                 .await
                 .unwrap();
-            let made = Spec::fill(9_974, a, Some(wallet(0x0e)), 7, 1_000_000);
+            let (fill, role, other) = match survived {
+                TradeFeed::Taker => (
+                    Spec::fill(9_974, a, Some(wallet(0x0e)), 7, 1_000_000),
+                    Role::Maker,
+                    Role::Taker,
+                ),
+                TradeFeed::Full => (
+                    Spec::fill(9_975, a, None, 7, 1_000_000),
+                    Role::Taker,
+                    Role::Maker,
+                ),
+            };
             let n = h.block(Vec::new(), true).await;
-            let row = row_of(&made, n, 1_000_000);
-            h.feeds.add(TradeFeed::Full, row.clone());
+            let row = row_of(&fill, n, 1_000_000);
+            match survived {
+                TradeFeed::Taker => h.feeds.add(TradeFeed::Full, row.clone()),
+                TradeFeed::Full => h.feeds.taker(&row),
+            }
             h.cursor_past(row.at).await;
             past(&mut h, row.at, 180).await;
-            assert!(row.at > survived, "{:?} after {survived:?}", row.at);
+            assert!(row.at > through, "{:?} after {through:?}", row.at);
             h.start_reconciler();
-            h.until("the maker fill goes out", 30, |h| !h.api_legs().is_empty())
+            h.until("the fill goes out", 30, |h| !h.api_legs().is_empty())
                 .await;
             blocks(&mut h, 30).await;
-            let maker = leg_in(&made, Role::Maker);
-            assert_eq!(
-                h.api_legs(),
-                [leg_in(&made, Role::Maker)],
-                "{:?}",
-                h.stats()
-            );
-            assert_eq!(h.lane.alerts(&maker), 1, "{:?}", h.stats());
-            assert_eq!(h.lane.alerts(&leg_in(&made, Role::Taker)), 0);
+            assert_eq!(h.api_legs(), [leg_in(&fill, role)], "{:?}", h.stats());
+            assert_eq!(h.lane.alerts(&leg_in(&fill, role)), 1, "{:?}", h.stats());
+            assert_eq!(h.lane.alerts(&leg_in(&fill, other)), 0, "{:?}", h.stats());
             for feed in [TradeFeed::Taker, TradeFeed::Full] {
                 assert!(
                     marks(&h, feed)
                         .first()
-                        .is_some_and(|first| *first <= survived),
-                    "{feed:?} from {survived:?}: {:?}",
+                        .is_some_and(|first| *first <= through),
+                    "{feed:?} from {through:?}: {:?}",
                     h.lane.took()
                 );
             }
@@ -5200,13 +5210,26 @@ mod per_wallet {
 
         #[tokio::test]
         async fn a_full_only_fill_after_the_only_surviving_taker_mark_goes_out_once() {
-            a_full_only_fill_after_the_only_surviving_mark(&[wallet(0x0f), wallet(0x1d)]).await;
+            let wallets = [wallet(0x0f), wallet(0x1d)];
+            a_fill_after_the_only_surviving_mark(&wallets, TradeFeed::Taker).await;
         }
 
         #[tokio::test]
         async fn on_the_global_walk_a_full_only_fill_after_the_only_surviving_taker_mark_goes_out_once()
          {
-            a_full_only_fill_after_the_only_surviving_mark(&global(&[wallet(0x0f)])).await;
+            a_fill_after_the_only_surviving_mark(&global(&[wallet(0x0f)]), TradeFeed::Taker).await;
+        }
+
+        #[tokio::test]
+        async fn a_taker_fill_after_the_only_surviving_full_mark_goes_out_once() {
+            let wallets = [wallet(0x0f), wallet(0x1d)];
+            a_fill_after_the_only_surviving_mark(&wallets, TradeFeed::Full).await;
+        }
+
+        #[tokio::test]
+        async fn on_the_global_walk_a_taker_fill_after_the_only_surviving_full_mark_goes_out_once()
+        {
+            a_fill_after_the_only_surviving_mark(&global(&[wallet(0x0f)]), TradeFeed::Full).await;
         }
     }
 }
