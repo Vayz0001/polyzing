@@ -474,8 +474,9 @@ impl Harness {
         self.take(out);
     }
 
-    /// Ticks at the same time until `check` holds, letting the tracker's own reads run. Gives up
-    /// once 30 s pass without a Data API request: a seed walks every OPEN page, and eleven pages
+    /// Ticks at the same time until `check` holds, letting the tracker's own reads run. Waits in
+    /// 30 s windows and gives up after a window with no new Data API request, so a stall is
+    /// reported 30 to 60 s after the last request: a seed walks every OPEN page, and eleven pages
     /// of 1,000 rows, served and parsed unoptimised, can take longer than that in all on a loaded
     /// host, while each page takes a small part of it. Gives up after [`UNTIL_CEILING`] in all.
     pub(crate) async fn until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
