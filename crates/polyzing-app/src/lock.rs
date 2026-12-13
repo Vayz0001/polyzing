@@ -100,7 +100,7 @@ impl Drop for InstanceLock {
     /// lock held past this drop while any thread of the process is starting a child.
     fn drop(&mut self) {
         if let Err(error) = self.file.unlock() {
-            tracing::warn!(path = %self.path.display(), %error, "could not unlock the instance lock; closing the file releases it");
+            tracing::warn!(path = %self.path.display(), %error, "could not unlock the instance lock; it is released only once the last descriptor of the lock file closes");
         }
     }
 }
