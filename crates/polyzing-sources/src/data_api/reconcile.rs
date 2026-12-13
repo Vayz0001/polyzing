@@ -10,9 +10,12 @@
 //!   wallet whose read fails fails it. So it stands for the global walk filtered to the followed
 //!   wallets, and everything below holds unchanged: one `reconciled_through` per feed, shared by
 //!   both ways of reading, so the switch across [`PER_WALLET_MAX`] and a restart carry it as it
-//!   is. An unfollowed wallet's held rows, judgements and unmatched chain legs go at the next
-//!   turn, also when no wallet is left; while none is, both marks move on without a read, so a
-//!   wallet followed again is not read back over that time.
+//!   is. Only a row that does not parse tells more here: one in a wallet's own taker read is that
+//!   wallet's or a sibling's, so the time around it is blind for that wallet's rows alone, where
+//!   on the global walk it is blind for every wallet's. An unfollowed wallet's held rows,
+//!   judgements and unmatched chain legs go at the next turn, also when no wallet is left; while
+//!   none is, both marks move on without a read, so a wallet followed again is not read back over
+//!   that time.
 //! - **Compared.** Followed wallets' full-feed rows against their legs of either role, since the
 //!   feeds carry no role (A §3.4); the taker feed only tells their role. S1 is not reconciled:
 //!   chain logs are primary for it (A §3.2), so nothing here walks the taker feed for it, and
@@ -104,12 +107,13 @@
 //!   published before that look. A row more than [`REREAD_BACK`] below what was read when its
 //!   look is due is not read again: one the full feed alone showed is counted `role_unknown`.
 //!   A row whose taker row does not parse is not taken for a maker's fill: it waits for a read
-//!   that parses it, and is counted `role_unknown` when none comes. A case that needs such a
-//!   rejected taker row and another fault at the same time is left as it falls; rejected rows
-//!   are counted and logged. The same holds for size: a further fill of a held key that the feed
-//!   publishes after the key's last reread is not in its leg, which goes at the size read by
-//!   then. Reading back to it would mean walking from the held mark, the unbounded walk this
-//!   bound replaces.
+//!   that parses it, and is counted `role_unknown` when none comes. On the global walk such a
+//!   row names no wallet, so every followed wallet's full-feed row at its time waits the same
+//!   way. A case that needs such a rejected taker row and another fault at the same time is left
+//!   as it falls; rejected rows are counted and logged. The same holds for size: a further fill
+//!   of a held key that the feed publishes after the key's last reread is not in its leg, which
+//!   goes at the size read by then. Reading back to it would mean walking from the held mark, the
+//!   unbounded walk this bound replaces.
 //! - **Before the chain covered it.** A feed reconciled for the first time reads rows from the
 //!   minute before this run started, when no chain filter covered them yet (the filters start
 //!   with the app). Such a row, older than the earliest its wallet's filter can have begun
@@ -121,7 +125,7 @@
 //!   first read the cursor past the block, or no stored block, rows are compared as usual. So is
 //!   a row with a provisional leg.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -151,8 +155,8 @@ use crate::chain::finality::leg_identity;
 use crate::chain::pipeline::{ChainTask, ReceiptLeg, ReceiptReply, ReceiptRequest, retraction};
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
-    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey, Seen,
-    TradePages, Walk, WalkOutcome, group, walk, walk_wallets,
+    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey,
+    ScopedWalk, Seen, TradePages, Walk, WalkOutcome, group_scoped, walk, walk_wallets_scoped,
 };
 
 /// How far below the chain cursor's block time a row must be to be compared (A §3.8).
@@ -698,7 +702,10 @@ where
                 due(TradeFeed::Full),
             )
             .await;
-        let taker = self
+        let ScopedWalk {
+            walk: taker,
+            wallet_blind,
+        } = self
             .walk(
                 &followed,
                 TradeFeed::Taker,
@@ -706,14 +713,17 @@ where
                 due(TradeFeed::Taker),
             )
             .await;
-        let both = Read { full, taker };
+        let both = Read {
+            full: full.walk,
+            taker,
+        };
         self.count(Count::Read);
         let (Some(taker), Some(full)) = (both.taker.covered(), both.full.covered()) else {
             self.count(Count::FailedRead);
             return Ok(());
         };
         let mut rows = Rows {
-            groups: group(&both, &followed)
+            groups: group_scoped(&both, &followed, &wallet_blind)
                 .into_iter()
                 .filter(|group| {
                     group_at(group) <= eligible
@@ -915,35 +925,41 @@ where
     }
 
     /// `feed` read newest first back to `mark` when `due`: each of the `followed` wallets' own
-    /// feed while there are at most [`PER_WALLET_MAX`] of them, else the global one. When not
-    /// `due`, a walk that read nothing and covers nothing, so no row is inferred absent from it.
+    /// feed while there are at most [`PER_WALLET_MAX`] of them, each wallet's blind spans kept
+    /// with it, else the global one. When not `due`, a walk that read nothing and covers nothing,
+    /// so no row is inferred absent from it.
     async fn walk(
         &self,
         followed: &BTreeSet<Wallet>,
         feed: TradeFeed,
         mark: UtcMillis,
         due: bool,
-    ) -> Walk {
+    ) -> ScopedWalk {
         let (feeds, clock, limit) = (&*self.deps.feeds, &*self.deps.clock, self.deps.limit);
         if due && followed.len() <= PER_WALLET_MAX {
-            return walk_wallets(feeds, clock, followed, feed, limit, Some(mark)).await;
+            return walk_wallets_scoped(feeds, clock, followed, feed, limit, Some(mark)).await;
         }
-        if due {
-            return walk(feeds, clock, feed, limit, Some(mark)).await;
-        }
-        Walk {
-            feed,
-            rows: Vec::new(),
-            pages: 0,
-            rejected: 0,
-            truncated_at: None,
-            blind: Vec::new(),
-            merged: 0,
-            outcome: WalkOutcome::Covered(Covered {
-                after: mark,
-                through: mark,
-                reached: Reached::Watermark,
-            }),
+        let walk = if due {
+            walk(feeds, clock, feed, limit, Some(mark)).await
+        } else {
+            Walk {
+                feed,
+                rows: Vec::new(),
+                pages: 0,
+                rejected: 0,
+                truncated_at: None,
+                blind: Vec::new(),
+                merged: 0,
+                outcome: WalkOutcome::Covered(Covered {
+                    after: mark,
+                    through: mark,
+                    reached: Reached::Watermark,
+                }),
+            }
+        };
+        ScopedWalk {
+            walk,
+            wallet_blind: BTreeMap::new(),
         }
     }
 

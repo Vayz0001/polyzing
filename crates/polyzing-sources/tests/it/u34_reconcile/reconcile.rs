@@ -4782,4 +4782,124 @@ mod per_wallet {
     async fn a_trade_while_no_wallet_was_followed_does_not_alert_after_a_restart_either() {
         a_trade_while_no_wallet_was_followed(true).await;
     }
+
+    /// What a rejected taker row in one wallet's own read hides, on either way of reading.
+    mod blind_spans {
+        use polyzing_sources::data_api::types::{RejectedRow, RowError};
+
+        use super::*;
+
+        /// The feeds as the Data API serves wallets of unrelated accounts: a `user=` read holds
+        /// that wallet's rows only. While `rejecting` is set, that feed serves the rows of that
+        /// transaction as rows that do not parse, to every read that holds them.
+        struct OwnRows {
+            feeds: Arc<Feeds>,
+            rejecting: Mutex<Option<(TradeFeed, TxHash)>>,
+        }
+
+        impl TradePages for OwnRows {
+            fn trades<'a>(
+                &'a self,
+                query: &'a TradesQuery,
+                cursor: Option<&'a DataCursor>,
+            ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
+                Box::pin(async move {
+                    let page = self.feeds.trades(query, cursor).await?;
+                    let rejecting = *lock(&self.rejecting);
+                    let own = page
+                        .rows
+                        .parsed
+                        .into_iter()
+                        .filter(|row| query.user.is_none_or(|user| row.wallet == user));
+                    let mut rows = Rows::new();
+                    for (index, row) in own.enumerate() {
+                        if rejecting == Some((query.feed, row.tx)) {
+                            rows.rejected.push(RejectedRow {
+                                index,
+                                error: RowError::Shape("not a row".to_owned()),
+                            });
+                        } else {
+                            rows.parsed.push(row);
+                        }
+                    }
+                    Ok(Page {
+                        rows,
+                        next: page.next,
+                    })
+                })
+            }
+        }
+
+        /// `followed` read through [`OwnRows`]: `rejected`'s taker fill, which the chain
+        /// heard, is served as a row that does not parse on every read of the taker feed, and
+        /// `maker`'s maker fill, which the chain never mined, is in the full feed at the same
+        /// time. Blocks come until five minutes past them, past every reread of the maker's row.
+        /// Returns the maker's fill.
+        async fn a_maker_fill_beside_a_rejected_taker_row(
+            followed: &[Wallet],
+            rejected: Wallet,
+            maker: Wallet,
+        ) -> (Harness, Spec) {
+            let mut h = Harness::new(following(followed)).await;
+            let own = Arc::new(OwnRows {
+                feeds: Arc::clone(&h.feeds),
+                rejecting: Mutex::new(None),
+            });
+            h.pager = Some(Arc::clone(&own) as Arc<dyn TradePages>);
+            h.start().await;
+            h.until("a chain cursor", 30, |h| h.cursor_time().is_some())
+                .await;
+            let took = Spec::fill(9_961, rejected, None, 7, 1_000_000);
+            let made = Spec::fill(9_962, maker, Some(wallet(0x0e)), 7, 1_000_000);
+            let n = h.block(vec![took.clone()], true).await;
+            let took_row = row_of(&took, n, 1_000_000);
+            *lock(&own.rejecting) = Some((TradeFeed::Taker, took_row.tx));
+            h.feeds.taker(&took_row);
+            h.feeds.add(TradeFeed::Full, row_of(&made, n, 1_000_000));
+            past(&mut h, block_time(n), 300).await;
+            (h, made)
+        }
+
+        /// Two unrelated wallets, each read on its own. The row that does not parse is in B's
+        /// `user=` response, so it is B's or a sibling's, never A's: A's taker read is not blind
+        /// at A's fill, which goes out once, as the maker's.
+        #[tokio::test]
+        async fn another_wallets_rejected_taker_row_does_not_hide_a_makers_api_only_fill() {
+            let (a, b) = (wallet(0x0f), wallet(0x1d));
+            let (mut h, made) = a_maker_fill_beside_a_rejected_taker_row(&[a, b], b, a).await;
+            let stats = h.stats();
+            assert_eq!(h.api_legs(), [leg_in(&made, Role::Maker)], "{stats:?}");
+            assert_eq!(h.lane.alerts(&leg_in(&made, Role::Maker)), 1, "{stats:?}");
+            assert_eq!(stats.role_unknown, 0, "{stats:?}");
+            h.stop().await;
+        }
+
+        /// The control: B's own maker fill beside the row that does not parse in B's read, which
+        /// may be the fill's own taker row. B's taker read stays blind there: the fill is settled
+        /// with its role unknown, and no leg goes.
+        #[tokio::test]
+        async fn a_wallets_own_rejected_taker_row_still_hides_its_api_only_fill() {
+            let (a, b) = (wallet(0x0f), wallet(0x1d));
+            let (mut h, made) = a_maker_fill_beside_a_rejected_taker_row(&[a, b], b, b).await;
+            let stats = h.stats();
+            assert!(h.api_legs().is_empty(), "{:?} {stats:?}", h.api_legs());
+            assert_eq!(h.lane.alerts(&leg_in(&made, Role::Maker)), 0, "{stats:?}");
+            assert_eq!(stats.role_unknown, 1, "{stats:?}");
+            h.stop().await;
+        }
+
+        /// On the global walk a row that does not parse names no wallet: it may be A's own taker
+        /// row, so A's fill at its time is not taken for a maker's.
+        #[tokio::test]
+        async fn on_the_global_walk_a_rejected_taker_row_still_hides_any_wallets_api_only_fill() {
+            let (a, b) = (wallet(0x0f), wallet(0x1d));
+            let (mut h, made) =
+                a_maker_fill_beside_a_rejected_taker_row(&global(&[a, b]), b, a).await;
+            let stats = h.stats();
+            assert!(h.api_legs().is_empty(), "{:?} {stats:?}", h.api_legs());
+            assert_eq!(h.lane.alerts(&leg_in(&made, Role::Maker)), 0, "{stats:?}");
+            assert_eq!(stats.role_unknown, 1, "{stats:?}");
+            h.stop().await;
+        }
+    }
 }
