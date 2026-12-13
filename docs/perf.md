@@ -130,14 +130,15 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    and on the rows per destination.
 
    U59 (owner question 1, option (c)) took the finished rows out of the claim. Migration 0018 adds
-   three partial indexes and widens one:
+   four partial indexes and widens one:
 
    - `deliveries_unsent` `(tenant_id, destination_id, priority, seq, id)` on pending, retrying
      and leased rows: a destination's unfinished rows in claim order, so the claim walks them in
      order and needs no temporary B-tree.
-   - `deliveries_alert_waits` `(alert_id, destination_id, transition_n)` on transition rows that
-     are unfinished or digested: what a later transition of the alert may wait for. Sent and other
-     finished transition rows stay out.
+   - `deliveries_unsent_alert` `(alert_id, destination_id, transition_n)` on unfinished
+     transition rows: what a later transition of the alert waits for first.
+   - `deliveries_digested_alert` `(alert_id, destination_id, transition_n)` on digested members:
+     a later transition waits for one while its window's digest row is unfinished.
    - `deliveries_unsent_digests` `(tenant_id, destination_id, seq)` on unfinished digest rows:
      whether a digest row has an unfinished one before it is one search by `seq` (digest ids,
      derived through SHA-256, carry no order).
@@ -146,43 +147,51 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
 
    `CLAIMABLE` repeats each partial index's WHERE term word for word so SQLite can use it, and
    pins every dependency check to its index with `INDEXED BY`, so a plan that would walk
-   finished rows fails to prepare. A transition with `transition_n > 1` walks its alert's earlier
-   unfinished or digested transitions (at most `transition_n - 1`) and looks up each digested
-   one's window by key; a first transition returns before it searches. A digest row makes one
-   `seq` search for an earlier unfinished digest row, then does the same for each member that is
-   a later transition of its alert, skipping its own window. `next_due` uses the same predicate
-   and reaches the destination's rows through `deliveries_claim` with `status` bound.
+   finished rows fails to prepare. A transition with `transition_n > 1` first looks for an
+   earlier unfinished transition of its alert, and only if there is none walks its alert's
+   earlier digested transitions, looking up each one's window by key; a first transition returns
+   before either search. A digest row makes one `seq` search for an earlier unfinished digest
+   row, then makes the same two checks for each member that is a later transition of its alert,
+   skipping its own window. `next_due` uses the same predicate and reaches the destination's rows
+   through `deliveries_claim` with `status` bound.
 
-   Bounds: a claim or `next_due` costs the destination's unfinished rows it walks, plus, for each
-   correction, its alert's earlier unfinished or digested transitions, plus, for each digest row,
-   its window's members, each a correction or a first transition. Nothing grows with sent or other
-   finished rows, with the number of unfinished windows except through their own digest rows, or with
-   the square of a window. Per-alert digested history is walked; a member of a sent window stays
-   `digested`, so an alert that is digested often costs its corrections one lookup per earlier
+   Bounds: a claim or `next_due` costs the destination's unfinished rows it walks; plus, for a
+   correction with no unfinished transition before it, its alert's earlier digested transitions
+   (one lookup each, at most `transition_n - 1`); a correction queued behind an unfinished one
+   stops at one index search. A digest row adds its window's members, each costing what a
+   transition costs. Nothing grows with sent or other finished non-digested rows, with the number
+   of unfinished windows except through their own digest rows, or with the square of a window.
+   Per-alert digested history is walked: a member of a sent window stays `digested`, so an alert
+   that is digested often costs the first correction in its queue one lookup per earlier
    digested transition. While unfinished, a transition row is in `deliveries_unsent` and
-   `deliveries_alert_waits`; a digest row in `deliveries_unsent` and `deliveries_unsent_digests`;
-   a digested member in `deliveries_alert_waits`, and in `deliveries_digest` as before.
+   `deliveries_unsent_alert`, a digest row in `deliveries_unsent` and `deliveries_unsent_digests`;
+   a digested member is in `deliveries_digested_alert`, and in `deliveries_digest` as before.
 
    Counted in SQLite VM steps, which do not depend on the host's load (`outbox::tests`). The
    Before column gives the revision each test fails on:
 
    | Case | Before | After |
    |---|---|---|
-   | Claim of 8 rows, no history / 100,000 finished rows of the destination | 2,195 / 1,227,207 (before U59) | 2,565 / 2,565 |
-   | Claim of a queued transition and a queued digest whose alerts have 2,000 sent transitions each, against none | (passes before) | 707 against 687 |
-   | The same with 1,000 / 2,000 digested transitions of each alert in a sent window | (passes before) | 51,729 / 102,729, linear |
-   | Claim of a transition and a digest row beside two unfinished windows of disjoint alerts, 1,000 / 2,000 members each | 15,068,845 / 60,136,845 (U59 second revision, cc39064) | 7,691 / 14,691 |
-   | Claim of a transition beside two such windows leased, 0 / 2,000 members each | 420 / 24,420 (cc39064) | 379 / 379 |
-   | `next_due` beside two such windows, 1,000 / 2,000 members each | 15,080,367 / 60,160,367 (cc39064) | 7,199 / 14,199 |
-   | `next_due`, 100 / 5,000 retrying first transitions beside 2 / 200 windows: (100, 2), (100, 200), (5,000, 2), (5,000, 200) | 14,594,957 at (5,000, 200) (third revision, 1d73ecf, one due transition) | 5,379, 13,101, 176,879, 184,601 |
-   | The claim, same grid with 50 due first transitions | 102,953 beside 200 windows against 12,269 beside 2 (1d73ecf) | 10,925, 12,905, 59,925, 61,905 |
-   | 20 / 400 unfinished digest rows whose ids fall as `seq` rises: `next_due`; claim with every digest row due | 5,088 / 510,108 (fourth revision, 255afa5) | 2,580 / 17,400; 10,597 / 23,897 |
-   | `next_due`, 2,000 / 20,000 corrections beside 288 windows, and 20,000 beside 2 | 82,148,814 at (20,000, 288) against 1,800,260 at (20,000, 2) (255afa5) | 103,334 / 931,334, and 920,180 |
+   | Claim of 8 rows, no history / 100,000 finished rows of the destination | 2,195 / 1,227,207 (before U59) | 2,688 / 2,688 |
+   | Claim of a queued transition and a queued digest whose alerts have 2,000 sent transitions each, against none | (passes before) | 779 against 741 |
+   | The same with 1,000 / 2,000 digested transitions of each alert in a sent window | (passes before) | 33,801 / 66,801, linear |
+   | `next_due`, 30 alerts each with 480 digested transitions and a chain of 240 queued corrections; chains alone; history with chains of 1 | 83,167,701; 223,360; 347,031 (fifth revision, 2897b01) | 426,170; 209,440; 218,240 |
+   | Claim of a transition and a digest row beside two unfinished windows of disjoint alerts, 1,000 / 2,000 members each | 15,068,845 / 60,136,845 (second revision, cc39064) | 14,739 / 28,739 |
+   | Claim of a transition beside two such windows leased, 0 / 2,000 members each | 420 / 24,420 (cc39064) | 393 / 393 |
+   | `next_due` beside two such windows, 1,000 / 2,000 members each | 15,080,367 / 60,160,367 (cc39064) | 14,249 / 28,249 |
+   | `next_due`, 100 / 5,000 retrying first transitions beside 2 / 200 windows: (100, 2), (100, 200), (5,000, 2), (5,000, 200) | 14,594,957 at (5,000, 200) (third revision, 1d73ecf, one due transition) | 7,528, 16,636, 247,628, 256,736 |
+   | The claim, same grid with 50 due first transitions | 102,953 beside 200 windows against 12,269 beside 2 (1d73ecf) | 11,342, 13,322, 60,342, 62,322 |
+   | 20 / 400 unfinished digest rows whose ids fall as `seq` rises: `next_due`; claim with every digest row due | 5,088 / 510,108 (fourth revision, 255afa5) | 3,455 / 20,935; 11,181 / 27,141 |
+   | `next_due`, 2,000 / 20,000 corrections beside 288 windows, and 20,000 beside 2 | 82,148,814 at (20,000, 288) against 1,800,260 at (20,000, 2) (255afa5) | 151,385 / 1,393,385, and 1,380,229 |
 
-   A further test checks behaviour, not cost: a digest row whose member's alert has an earlier
-   transition in another unfinished window is not claimed, even when that window's digest row has
-   the later `seq`; it fails when that check is removed. The actors' backlog above is made of
-   unfinished rows.
+   `first_transitions_skip_every_dependency_search` fails when any one `transition_n > 1` guard
+   is removed: 5,050 first transitions cost 247,628 steps with the guards and 282,986 or more
+   without one, and two digest rows of 1,000 first-transition members 14,249 and 21,249. Two
+   behaviour tests check what is claimed, not its cost: a digest row whose member's alert has an
+   earlier transition in another unfinished window is not claimed, even when that window's digest
+   row has the later `seq`; and a digest row waits for an earlier unfinished digest row but not
+   for one of the same `seq`. Each fails when its check is removed (or, for the second, made
+   `<=`). The actors' backlog above is made of unfinished rows.
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a

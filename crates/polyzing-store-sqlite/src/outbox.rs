@@ -560,11 +560,13 @@ fn members(
 /// word, which SQLite needs to use a partial index. `INDEXED BY` pins every dependency check to its
 /// index, so a plan that would walk finished rows fails to prepare instead.
 ///
-/// - A transition waits for its alert's earlier transitions (at most `transition_n - 1`, found
-///   through `deliveries_alert_waits`) that are unfinished, or digested into a window whose digest
-///   row is unfinished, looked up by key (`g`: the window's row without an alert). A first
-///   transition (`transition_n = 1`) waits for nothing, so the check returns before it searches:
-///   a constant term like `d.transition_n > 1` is tested once, ahead of the subquery's loops.
+/// - A transition waits for an earlier transition of its alert that is unfinished
+///   (`deliveries_unsent_alert`), or digested into a window whose digest row is unfinished
+///   (`deliveries_digested_alert`, then the window's row without an alert, `g`, by key). The
+///   unfinished check comes first, so a correction queued behind another stops there and never
+///   walks its alert's digested history, which members of sent windows keep. A first transition
+///   (`transition_n = 1`) waits for nothing, so each check returns before it searches: a
+///   constant term like `d.transition_n > 1` is tested once, ahead of the subquery's loops.
 /// - A digest row waits for an earlier unfinished digest row (`q`, one search by `seq`), and for
 ///   each member that is a later transition, as a transition does, except that its own window
 ///   does not hold it back.
@@ -573,32 +575,40 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
     AND ((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= :now)
          OR (d.status = 'leased' AND d.lease_until <= :now))
     AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = :tenant AND t.status = 'active')
-    AND NOT EXISTS (SELECT 1 FROM deliveries p INDEXED BY deliveries_alert_waits
+    AND NOT EXISTS (SELECT 1 FROM deliveries p INDEXED BY deliveries_unsent_alert
                     WHERE d.transition_n > 1
                       AND p.alert_id = d.alert_id AND p.destination_id = d.destination_id
                       AND p.transition_n < d.transition_n
-                      AND p.status IN ('pending', 'retrying', 'leased', 'digested')
-                      AND (p.status <> 'digested'
-                           OR EXISTS (SELECT 1 FROM deliveries g INDEXED BY deliveries_digest
-                                      WHERE g.digest_id = p.digest_id AND g.alert_id IS NULL
-                                        AND g.status IN ('pending', 'retrying', 'leased'))))
+                      AND p.status IN ('pending', 'retrying', 'leased'))
+    AND NOT EXISTS (SELECT 1 FROM deliveries m INDEXED BY deliveries_digested_alert
+                        JOIN deliveries g INDEXED BY deliveries_digest
+                        ON g.digest_id = m.digest_id AND g.alert_id IS NULL
+                           AND g.status IN ('pending', 'retrying', 'leased')
+                    WHERE d.transition_n > 1
+                      AND m.alert_id = d.alert_id AND m.destination_id = d.destination_id
+                      AND m.transition_n < d.transition_n AND m.status = 'digested')
     AND NOT EXISTS (SELECT 1 FROM deliveries q INDEXED BY deliveries_unsent_digests
                     WHERE d.transition_id IS NULL AND q.transition_id IS NULL
                       AND q.tenant_id = d.tenant_id AND q.destination_id = d.destination_id
                       AND q.seq < d.seq AND q.id <> d.id
                       AND q.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries m INDEXED BY deliveries_digest
-                        JOIN deliveries p INDEXED BY deliveries_alert_waits
+                        JOIN deliveries p INDEXED BY deliveries_unsent_alert
                         ON p.alert_id = m.alert_id AND p.destination_id = m.destination_id
                            AND p.transition_n < m.transition_n
-                           AND p.status IN ('pending', 'retrying', 'leased', 'digested')
+                           AND p.status IN ('pending', 'retrying', 'leased')
                     WHERE d.transition_id IS NULL AND m.digest_id = d.digest_id
-                      AND m.status = 'digested' AND m.transition_n > 1
-                      AND (p.status <> 'digested'
-                           OR (p.digest_id <> m.digest_id
-                               AND EXISTS (SELECT 1 FROM deliveries g INDEXED BY deliveries_digest
-                                           WHERE g.digest_id = p.digest_id AND g.alert_id IS NULL
-                                             AND g.status IN ('pending', 'retrying', 'leased')))))";
+                      AND m.status = 'digested' AND m.transition_n > 1)
+    AND NOT EXISTS (SELECT 1 FROM deliveries m INDEXED BY deliveries_digest
+                        JOIN deliveries o INDEXED BY deliveries_digested_alert
+                        ON o.alert_id = m.alert_id AND o.destination_id = m.destination_id
+                           AND o.transition_n < m.transition_n AND o.status = 'digested'
+                           AND o.digest_id <> m.digest_id
+                        JOIN deliveries g INDEXED BY deliveries_digest
+                        ON g.digest_id = o.digest_id AND g.alert_id IS NULL
+                           AND g.status IN ('pending', 'retrying', 'leased')
+                    WHERE d.transition_id IS NULL AND m.digest_id = d.digest_id
+                      AND m.status = 'digested' AND m.transition_n > 1)";
 
 /// Leases up to `:max` [`CLAIMABLE`] rows to `:token` until `:until`, in claim order, returning
 /// their ids.
@@ -2181,6 +2191,86 @@ mod tests {
         conn
     }
 
+    /// A migrated in-memory database with an active tenant and, at `DESTINATION`, `alerts`
+    /// alerts, each with `digested` transitions digested into a sent window and then a chain of
+    /// `chained` due transitions, each but the first waiting for the one before it.
+    fn outbox_with_chains(alerts: u32, digested: i64, chained: i64) -> Connection {
+        const SENT_WINDOW: u128 = 300;
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS, T0).unwrap();
+        // The synthetic rows reference no alerts, transitions or digests.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tenants (id, slug, status, created_at) VALUES (?1, 'a', 'active', 0)",
+            [key(TENANT)],
+        )
+        .unwrap();
+        let mut next = 10_000_u128;
+        let mut add = |status, transition: Option<(u128, i64)>, digest: Option<u128>| {
+            next += 1;
+            Synthetic {
+                id: next,
+                destination: DESTINATION,
+                seq: i64::try_from(next).unwrap(),
+                status,
+                transition,
+                digest,
+            }
+            .insert(&tx)
+            .unwrap();
+        };
+        add("sent", None, Some(SENT_WINDOW));
+        for alert in 0..u128::from(alerts) {
+            let alert = 100_000_000 + alert;
+            for n in 1..=digested {
+                add("digested", Some((alert, n)), Some(SENT_WINDOW));
+            }
+            for n in digested + 1..=digested + chained {
+                add("pending", Some((alert, n)), None);
+            }
+        }
+        drop(add);
+        tx.commit().unwrap();
+        conn
+    }
+
+    /// One digest row per entry of `seqs`, each of its own window with one member of an alert of
+    /// its own, all due: the rows a claim takes.
+    fn claimed_digests(seqs: &[i64]) -> usize {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS, T0).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tenants (id, slug, status, created_at) VALUES (?1, 'a', 'active', 0)",
+            [key(TENANT)],
+        )
+        .unwrap();
+        for (window, seq) in (0_u128..).zip(seqs) {
+            let member = Synthetic {
+                id: 100 + window,
+                destination: DESTINATION,
+                seq: seq - 1,
+                status: "digested",
+                transition: Some((1_000 + window, 1)),
+                digest: Some(500 + window),
+            };
+            member.insert(&tx).unwrap();
+            Synthetic {
+                id: 200 + window,
+                seq: *seq,
+                status: "pending",
+                transition: None,
+                ..member
+            }
+            .insert(&tx)
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        claim_cost(&mut conn).0
+    }
+
     /// The SQLite VM steps of `next_due` at `DESTINATION`, which must find a due time.
     fn next_due_cost(conn: &Connection) -> i32 {
         let mut next_due = conn.prepare(&next_due_sql()).unwrap();
@@ -2236,10 +2326,10 @@ mod tests {
     }
 
     /// What a plan must search each outbox alias by: the destination's rows (`d`) among its
-    /// unfinished rows, an alert's earlier unfinished or digested transitions (`p`), a window's
-    /// digest row by key (`g`), earlier unfinished digest rows by `seq` (`q`), and the claimed
-    /// digest's members (`m`).
-    const SEARCHES: [(&str, &[&str]); 5] = [
+    /// unfinished rows, an alert's earlier unfinished transitions (`p`) or digested ones (`m`,
+    /// `o`), a window's digest row by key (`g`), earlier unfinished digest rows by `seq` (`q`),
+    /// and the claimed digest's members (`m`).
+    const SEARCHES: [(&str, &[&str]); 6] = [
         (
             "d",
             &[
@@ -2249,14 +2339,24 @@ mod tests {
         ),
         (
             "p",
-            &["deliveries_alert_waits (alert_id=? AND destination_id=? AND transition_n<?)"],
+            &["deliveries_unsent_alert (alert_id=? AND destination_id=? AND transition_n<?)"],
         ),
         ("g", &["deliveries_digest (digest_id=? AND alert_id=?)"]),
         (
             "q",
             &["deliveries_unsent_digests (tenant_id=? AND destination_id=? AND seq<?)"],
         ),
-        ("m", &["deliveries_digest (digest_id=?)"]),
+        (
+            "m",
+            &[
+                "deliveries_digested_alert (alert_id=? AND destination_id=? AND transition_n<?)",
+                "deliveries_digest (digest_id=?)",
+            ],
+        ),
+        (
+            "o",
+            &["deliveries_digested_alert (alert_id=? AND destination_id=? AND transition_n<?)"],
+        ),
     ];
 
     /// Asserts the plan searches every outbox alias of [`CLAIMABLE`], each only by one of its
@@ -2506,6 +2606,54 @@ mod tests {
         };
         assert_eq!(claimed("leased"), 0, "the earlier window is unfinished");
         assert_eq!(claimed("sent"), 1, "the earlier window is sent");
+    }
+
+    #[test]
+    fn chained_corrections_do_not_walk_their_alerts_digested_history() {
+        // Only each chain's first transition walks its alert's digested history; the rest find
+        // the unfinished transition before them first.
+        let next_due =
+            |digested, chained| next_due_cost(&outbox_with_chains(30, digested, chained));
+        let claim =
+            |digested, chained| claim_cost(&mut outbox_with_chains(30, digested, chained)).1;
+        for (what, cost) in [
+            ("next_due", &next_due as &dyn Fn(i64, i64) -> i32),
+            ("a claim", &claim),
+        ] {
+            let (chains, history, both) = (cost(0, 240), cost(480, 1), cost(480, 240));
+            assert!(
+                (0..=(chains + history) + (chains + history) / 10).contains(&both),
+                "{what}: {both} VM steps for chains of 240 behind 480 digested transitions, \
+                 {chains} with no history, {history} for chains of 1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_digest_row_waits_for_an_earlier_unfinished_digest_row_only() {
+        assert_eq!(claimed_digests(&[10, 20]), 1, "the later digest row waits");
+        assert_eq!(
+            claimed_digests(&[10, 10]),
+            2,
+            "digest rows of one seq wait for neither"
+        );
+    }
+
+    #[test]
+    fn first_transitions_skip_every_dependency_search() {
+        // The bundled SQLite (3.54.1) counts 247,628 steps for the first and 14,249 for the
+        // second. With any one `transition_n > 1` guard removed, the checks it guards search an
+        // index instead: 282,986 or more for the first, 21,249 for the second.
+        let transitions = next_due_cost(&outbox_with_backlog(5_000, 2, false));
+        assert!(
+            (0..=262_000).contains(&transitions),
+            "{transitions} VM steps for 5,050 first transitions"
+        );
+        let members = next_due_cost(&outbox_with_windows(1_000, false));
+        assert!(
+            (0..=17_500).contains(&members),
+            "{members} VM steps for two digest rows of 1,000 first transitions each"
+        );
     }
 
     #[test]
