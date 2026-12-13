@@ -3,8 +3,10 @@
 //! the stop or loses a committed row.
 
 use std::fs;
+use std::future::Future as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use polyzing_core::clock::UtcMillis;
@@ -12,7 +14,7 @@ use polyzing_core::ids::Seq;
 use polyzing_store_sqlite::store::{CHECKPOINT_CUT_MARGIN, SqliteStore};
 use polyzing_store_sqlite::writer::{WriteLane, Writer, WriterHandle, WriterOptions};
 use polyzing_testkit::clock::ManualClock;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use tokio::sync::oneshot;
 
 use crate::u06a_writer::{JobResult, database, queue};
@@ -24,6 +26,23 @@ const JOBS: u32 = 4;
 
 /// A bound on a stop that must not hang.
 const STOP_GUARD: Duration = Duration::from_secs(30);
+
+/// How long a test waits in real time to see that something does not happen.
+const NEGATIVE_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a real-time wait checks its condition.
+const REAL_TIME_STEP: Duration = Duration::from_millis(10);
+
+/// Waits in real time until `done` holds or `limit` has passed. Paced by a receive nothing ever
+/// answers, as `std::thread::sleep` is banned; blocks the calling thread.
+fn wait_real_time(limit: Duration, mut done: impl FnMut() -> bool) {
+    let (_never, nothing) = mpsc::channel::<()>();
+    let mut waited = Duration::ZERO;
+    while waited < limit && !done() {
+        let _timed_out = nothing.recv_timeout(REAL_TIME_STEP);
+        waited += REAL_TIME_STEP;
+    }
+}
 
 async fn create_log(writer: &WriterHandle) -> JobResult<()> {
     writer
@@ -379,24 +398,27 @@ async fn a_drain_that_crosses_the_cutoff_never_starts_the_checkpoint() {
 
     let cut_in = Duration::from_secs(1);
     let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
-    let closing = store.clone();
-    let closed = tokio::spawn(async move { closing.close_by(deadline).await });
-    tokio::time::timeout(STOP_GUARD, manual.wait_for_sleepers(1))
-        .await
-        .unwrap();
-    // The cutoff passes while the job still holds the writer; the job is released at once,
-    // without waiting for close_by to see the time, so only the writer can stop the checkpoint.
+    // Polled once by hand, which closes the queue and arms the cut's wait, then left alone: the
+    // cutoff passes while the job still holds the writer, and nothing runs close_by's loop, so
+    // only the cutoff the writer checks itself can stop the checkpoint from starting.
+    let mut closing = Box::pin(store.close_by(deadline));
+    assert!(
+        closing
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
     manual.advance(cut_in);
     release.send(()).unwrap();
-
     tokio::time::timeout(STOP_GUARD, last)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    tokio::time::timeout(STOP_GUARD, closed)
+    // A checkpoint that started anyway would truncate the WAL well within this.
+    wait_real_time(NEGATIVE_WAIT, || wal_bytes(&path) < before);
+    tokio::time::timeout(STOP_GUARD, closing)
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
     assert!(
@@ -427,4 +449,120 @@ async fn the_longest_stop_checkpoint_busy_timeout_does_not_fail_the_stop() {
         assert!(matches!(stopped, Ok(Ok(()))), "cut {cut}: {stopped:?}");
         assert_eq!(rows(&path).unwrap(), EVERY_ROW);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_while_a_job_is_mid_statement_leaves_the_job_and_its_row_committed() {
+    let (_dir, path) = database().unwrap();
+    let writer = Writer::spawn(&path, Seq::ZERO).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+    fill(&handle).await.unwrap();
+
+    let (release, held) = mpsc::channel::<()>();
+    let (started_tx, started) = oneshot::channel();
+    let job = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .run(WriteLane::Control, move |tx, _| -> JobResult<i64> {
+                    let mut statement = tx.prepare("SELECT n FROM log ORDER BY n")?;
+                    let mut read = statement.query([])?;
+                    let mut seen = 0_i64;
+                    if read.next()?.is_some() {
+                        seen += 1;
+                    }
+                    // The statement is mid-step while the test cuts: an interrupt sent now would
+                    // stay set and fail its next step.
+                    let _told = started_tx.send(());
+                    let _released = held.recv();
+                    while read.next()?.is_some() {
+                        seen += 1;
+                    }
+                    drop(read);
+                    drop(statement);
+                    tx.execute("INSERT INTO log (body) VALUES (x'01')", [])?;
+                    Ok(seen)
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(STOP_GUARD, started)
+        .await
+        .unwrap()
+        .unwrap();
+    writer.checkpoint_cut().cut();
+    release.send(()).unwrap();
+
+    let seen = tokio::time::timeout(STOP_GUARD, job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, EVERY_ROW);
+    let stopped = tokio::time::timeout(STOP_GUARD, writer.shutdown()).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_by_interrupts_a_checkpoint_already_running_at_the_cutoff() {
+    let (_dir, path) = database().unwrap();
+    let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
+    let store = SqliteStore::open(&path, Arc::new(manual.clone()))
+        .await
+        .unwrap();
+    create_log(store.writer()).await.unwrap();
+    fill(store.writer()).await.unwrap();
+    // A reader whose snapshot ends before the next writes: a running checkpoint first waits for
+    // it (500 ms, which no interrupt ends), then copies the frames before its snapshot.
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let seen: i64 = reader
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(seen, EVERY_ROW);
+    fill(store.writer()).await.unwrap();
+    let database_bytes = fs::metadata(&path).unwrap().len();
+
+    let cut_in = Duration::from_secs(1);
+    let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
+    let mut closing = Box::pin(store.close_by(deadline));
+    assert!(
+        closing
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    // A TRUNCATE checkpoint holds the WAL write lock from its start, so a write that cannot
+    // begin shows the checkpoint statement is running.
+    let probe = Connection::open(&path).unwrap();
+    probe.busy_timeout(Duration::ZERO).unwrap();
+    let mut running = false;
+    wait_real_time(STOP_GUARD, || {
+        match probe.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => probe.execute_batch("ROLLBACK").unwrap(),
+            Err(error) => {
+                assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+                running = true;
+            }
+        }
+        running
+    });
+    assert!(running, "the checkpoint never started");
+
+    manual.advance(cut_in);
+    tokio::time::timeout(STOP_GUARD, closing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        database_bytes,
+        "the checkpoint copied pages after the cut"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    drop(probe);
+    assert_eq!(rows(&path).unwrap(), 2 * EVERY_ROW);
+    drop(store);
 }

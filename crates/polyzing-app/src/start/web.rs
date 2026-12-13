@@ -9,8 +9,8 @@
 //! - a read that waits [`IDLE_LIMIT`] while nothing moved either way fails: a request head that
 //!   never ends, or a connection that never sends one, is closed like hyper's 30 s header-read
 //!   timeout would, while a live stream, whose keepalives write every 15 s, is not;
-//! - on shutdown, once the store has closed and [`CLOSE_GRACE`] passed, every connection left
-//!   fails at once, so graceful shutdown never waits on one.
+//! - on shutdown, once the writer has published its last commit and [`CLOSE_GRACE`] passed,
+//!   every connection left fails at once, so graceful shutdown never waits on one.
 //!
 //! The web's per-process state (login lockout, ingest buckets, the stream limiter) lives in the
 //! routes themselves.
@@ -148,8 +148,9 @@ pub async fn start(
 }
 
 /// Serves until `serving` ends. Once `stop` has fired, the writer's high-water mark has closed
-/// (the store is closed) and [`CLOSE_GRACE`] has passed, it cuts the connections still open,
-/// which the graceful shutdown would otherwise wait for.
+/// (its last commit is published, while its WAL checkpoint on stop may still run) and
+/// [`CLOSE_GRACE`] has passed, it cuts the connections still open, which the graceful shutdown
+/// would otherwise wait for.
 async fn serve_until_closed(
     serving: impl Future<Output = io::Result<()>>,
     stop: StopSignal,
@@ -160,7 +161,7 @@ async fn serve_until_closed(
     tokio::pin!(serving);
     let leftovers = async {
         stop.stopped().await;
-        // Every change until the sender goes; the writer drops it when it stops.
+        // Every change until the sender goes; the writer drops it after its last commit.
         while commits.changed().await.is_ok() {}
         clock
             .sleep_until(clock.now().saturating_add(CLOSE_GRACE))
