@@ -472,20 +472,31 @@ impl Harness {
         self.take(out);
     }
 
-    /// Ticks at the same time until `check` holds, letting the tracker's own reads run.
+    /// Ticks at the same time until `check` holds, letting the tracker's own reads run. Gives up
+    /// once 30 s pass without a Data API request: a seed walks every OPEN page, and eleven pages
+    /// of 1,000 rows, served and parsed unoptimised, can take longer than that in all on a loaded
+    /// host, while each page takes a small part of it.
     pub(crate) async fn until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
-        let waited = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let out = self.tracker.poll(self.now);
-                self.take(out);
-                if check(self) {
-                    return;
+        let mut asked = self.api.requests().len();
+        loop {
+            let waited = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let out = self.tracker.poll(self.now);
+                    self.take(out);
+                    if check(self) {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
+            })
+            .await;
+            if waited.is_ok() {
+                return;
             }
-        })
-        .await;
-        assert!(waited.is_ok(), "never: {what}");
+            let since = self.api.requests().len();
+            assert!(since > asked, "never: {what}");
+            asked = since;
+        }
     }
 
     /// Follows `wallet` from the block after the seed and waits until it is live.
