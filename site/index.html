@@ -101,7 +101,7 @@ docker compose up -d</code></pre>
             <button type="button" role="tab" id="tab-inbox" aria-controls="pv-inbox" aria-selected="false" tabindex="-1">Inbox</button>
           </div>
           <div class="previews">
-            <div class="pv on" id="pv-discord" role="tabpanel" aria-labelledby="tab-discord">
+            <div class="pv on" id="pv-discord" role="tabpanel" aria-labelledby="tab-discord" tabindex="0">
               <p class="pv-where">Posted to a Discord channel</p>
               <div class="embed">
                 <p class="embed-title">Taker trades over $50k</p>
@@ -113,7 +113,7 @@ docker compose up -d</code></pre>
                 <p class="embed-foot">warn · alert.fired · <time datetime="2025-11-30T12:00:01Z">2025-11-30 12:00 UTC</time></p>
               </div>
             </div>
-            <div class="pv" id="pv-webhook" role="tabpanel" aria-labelledby="tab-webhook">
+            <div class="pv" id="pv-webhook" role="tabpanel" aria-labelledby="tab-webhook" tabindex="0">
               <p class="pv-where">Signed POST to your endpoint</p>
               <pre><code>webhook-id: dlv_…
 webhook-timestamp: 1764504001
@@ -129,7 +129,7 @@ webhook-signature: v1,…
   }
 }</code></pre>
             </div>
-            <div class="pv" id="pv-inbox" role="tabpanel" aria-labelledby="tab-inbox">
+            <div class="pv" id="pv-inbox" role="tabpanel" aria-labelledby="tab-inbox" tabindex="0">
               <p class="pv-where">Recorded in the web inbox</p>
               <div class="inbox-row">
                 <span class="sev">warn</span>
@@ -156,7 +156,7 @@ webhook-signature: v1,…
   <div class="wrap split" data-reveal>
     <h2 id="watches-title">What it watches</h2>
     <div class="flow">
-      <p class="intro">Rules listen to public Polymarket activity, and a source connects only while a rule needs it. Each row names the trigger a rule uses.</p>
+      <p class="intro">Rules listen to public Polymarket activity. Each source runs only while a rule needs it, with one exception: a market search in the rule editor runs the market catalogue for 10 minutes. Each row names the trigger a rule uses.</p>
       <ul class="rows" role="list">
         <li><h3>Chain trades</h3><p>Trades read from Polygon chain logs, on both exchange generations.</p><span class="kinds"><code>trade</code></span></li>
         <li><h3>Followed wallets</h3><p>Fills by the wallets you follow, whether they made or took the order.</p><span class="kinds"><code>trade</code></span></li>
@@ -211,7 +211,7 @@ webhook-signature: v1,…
           <div><dt>Pause and mute</dt><dd>Pause stops new alerts. Mutes and quiet hours change delivery, not whether an alert is recorded.</dd></div>
         </dl>
       </div>
-      <p class="note">Before a rule goes live you can validate it, dry-run it over stored events, or run it in shadow to see what it would have matched without sending anything. <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/rules.md">Read the rules guide</a>.</p>
+      <p class="note">The two destination IDs are examples: replace them with the IDs of your own destinations. Before a rule goes live you can validate it, dry-run it over stored events, or run it in shadow to see what it would have matched without sending anything. <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/rules.md">Read the rules guide</a>.</p>
     </div>
   </div>
 </section>
@@ -236,13 +236,15 @@ webhook-signature: v1,…
     <h2 id="connector-title">Connector API</h2>
     <div class="flow">
       <p class="intro">Your own apps can use the same pipeline. Send an event with an API key, let rules decide which events become alerts, and read the alerts back over HTTP or the stream.</p>
+      <p class="note">You need Bash and a key with the <code>events:write</code> scope: on <b>Connector</b>, create a source and copy its key when it is shown. Set <code>BASE</code> to your instance's origin. The command then waits for you to paste the key.</p>
       <div class="code">
         <div class="code-bar">
           <span>Send an event</span>
           <button type="button" class="copy" data-copy="cmd-event">Copy</button>
           <span class="vh" role="status"></span>
         </div>
-        <pre><code id="cmd-event">read -rs POLYZING_KEY
+        <pre><code id="cmd-event">BASE=http://127.0.0.1:18080
+read -rs POLYZING_KEY
 printf 'Authorization: Bearer %s\n' "$POLYZING_KEY" | curl -fsS --max-time 15 -H @- \
   -H 'Content-Type: application/json' \
   --data '{"kind":"app.deploy","title":"Deployed","dedup_key":"deploy-42"}' \
@@ -312,7 +314,7 @@ docker compose exec -T polyzing polyzing admin setup-url</code></pre>
         <li><h3>Public data only</h3><p>PolyZing reads only public market data: Polygon chain logs and Polymarket's public APIs.</p></li>
         <li><h3>No keys</h3><p>It never asks for, holds or needs a wallet key.</p></li>
         <li><h3>No orders</h3><p>It never places orders. It only sends notifications.</p></li>
-        <li><h3>Self-hosted</h3><p>Rules, alerts and history stay in a database on your own host. Alerts leave it only for the destinations you set up.</p></li>
+        <li><h3>Self-hosted</h3><p>Rules, alerts and history are stored in a database on your own host. Alerts leave it for the destinations you set up, and for any client that pulls or streams them with a read key you created.</p></li>
       </ul>
       <p class="note">Also by default: the Compose file publishes the port on loopback only, destination credentials are encrypted in the database, and API keys are scoped and can be revoked. Read the <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/security.md">security</a> and <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/privacy.md">privacy</a> notes.</p>
     </div>
@@ -364,7 +366,7 @@ docker compose exec -T polyzing polyzing admin setup-url</code></pre>
       </details>
       <details>
         <summary>Where does my data go?</summary>
-        <p>Events, alerts, rules and delivery records stay in the instance's local database. Matching alerts leave the host only for the destinations you set up. To read public data the instance connects to Polygon RPC endpoints and Polymarket's public APIs, and you can change which ones in the configuration.</p>
+        <p>Events, alerts, rules and delivery records are stored in the instance's local database. Matching alerts are sent to the destinations you set up. Anyone with a read key you created can also pull or stream the alerts and events that key allows. To read public data the instance connects to Polygon RPC endpoints and Polymarket's public APIs, and you can change which ones in the configuration.</p>
       </details>
       <details>
         <summary>Is this financial advice?</summary>

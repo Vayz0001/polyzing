@@ -1,7 +1,7 @@
 /* PolyZing landing page.
-   One token set serves both themes and follows the OS. Nothing moves unless the visitor allows
-   motion: every transform, entrance and scroll-linked effect sits inside
-   prefers-reduced-motion: no-preference, and only transform and opacity are animated. */
+   One token set serves both themes and follows the OS. Only transform and opacity ever animate,
+   and every transition and animation sits in the one block at the end, which applies on screen
+   and only when the visitor allows motion. Colour, background and border changes are instant. */
 
 :root {
   color-scheme: light dark;
@@ -74,7 +74,6 @@ a {
   text-decoration-thickness: 1px;
   text-underline-offset: .2em;
   text-decoration-color: var(--line-strong);
-  transition: color var(--d-hover) var(--ease-ui), text-decoration-color var(--d-hover) var(--ease-ui);
 }
 
 :focus-visible {
@@ -172,7 +171,6 @@ a {
   font-size: 1rem;
   font-weight: 550;
   text-decoration: none;
-  transition: background-color var(--d-hover) var(--ease-ui), border-color var(--d-hover) var(--ease-ui);
 }
 .btn-primary {
   border-color: transparent;
@@ -187,7 +185,6 @@ a {
   color: var(--muted);
   font: inherit;
   cursor: pointer;
-  transition: color var(--d-hover) var(--ease-ui), background-color var(--d-hover) var(--ease-ui);
 }
 .copy, .demo-toggle {
   display: none;
@@ -249,6 +246,9 @@ a {
   font-size: .8125rem;
 }
 pre { overflow-x: auto; line-height: 1.7; }
+/* A code block that scrolls takes keyboard focus. Its ring is drawn inside the block, because
+   the frame around it clips whatever lies outside. */
+pre:focus-visible { outline-offset: -2px; }
 .code pre { padding: 16px; }
 
 /* The demo: a public trade, the rule it matches, the alert delivered. In HTML it rests in its
@@ -310,23 +310,28 @@ pre { overflow-x: auto; line-height: 1.7; }
 }
 
 /* The destination tabs sit on their own row, so the lane's layout never depends on whether
-   they fit beside its title. They need the script, so they stay hidden without it. */
+   they fit beside its title. They need the script, so they stay invisible without it, but the
+   row keeps its space: nothing shifts when the script arrives. */
 .tabs {
-  display: none;
+  display: flex;
   gap: 2px;
   width: fit-content;
   margin-bottom: 16px;
   padding: 2px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  visibility: hidden;
 }
-.js .tabs { display: flex; }
+.js .tabs { visibility: visible; }
 .tabs button {
   min-height: 28px;
   padding: 0 12px;
+  border: 1px solid transparent;
   font-size: .8125rem;
 }
+/* The tint alone is too faint to mark the selected tab, so it also carries an ink outline. */
 .tabs [aria-selected="true"] {
+  border-color: var(--ink);
   background: var(--line);
   color: var(--ink);
 }
@@ -524,6 +529,7 @@ pre { overflow-x: auto; line-height: 1.7; }
 
 @media (hover: hover) {
   a:hover { color: var(--amber-ink); text-decoration-color: currentColor; }
+  .skip:hover { color: var(--paper); }
   .btn:hover { border-color: var(--ink); color: var(--ink); }
   .btn-primary:hover {
     border-color: transparent;
@@ -534,7 +540,8 @@ pre { overflow-x: auto; line-height: 1.7; }
   .tabs button:hover { color: var(--ink); }
 }
 
-/* Motion. Outside this block nothing moves and the demo rests in its final state. */
+/* Motion. Outside this block nothing moves, nothing waits hidden and the demo rests in its
+   final state. It is for screens only, so a printed page is always complete. */
 
 @keyframes rise {
   from { opacity: 0; transform: translateY(var(--rise)); }
@@ -543,27 +550,22 @@ pre { overflow-x: auto; line-height: 1.7; }
   from { opacity: 0; }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  /* One load sequence, hero only. The headline stays put. */
-  .lede, .cta, .hero-side, .demo {
+@media screen and (prefers-reduced-motion: no-preference) {
+  /* One load sequence, hero only. The headline and the copy stay put. */
+  .cta, .hero-side .code, .demo {
     animation: rise var(--d-hero) var(--ease-out) backwards;
     animation-delay: calc(120ms + var(--i) * var(--stagger));
   }
-  .lede { --i: 0; }
-  .cta { --i: 1; }
-  .hero-side { --i: 2; }
-  .demo { --i: 3; }
+  .cta { --i: 0; }
+  .hero-side .code { --i: 1; }
+  .demo { --i: 2; }
 
-  .btn, .copy, .demo-toggle {
-    transition:
-      background-color var(--d-hover) var(--ease-ui),
-      border-color var(--d-hover) var(--ease-ui),
-      transform var(--d-press) var(--ease-ui);
-  }
+  .btn, .copy, .demo-toggle { transition: transform var(--d-press) var(--ease-ui); }
   .btn:active, .copy:active, .demo-toggle:active { transform: scale(.98); }
   .faq summary::after { transition: transform var(--d-hover) var(--ease-ui); }
 
-  .js .demo-toggle { display: inline-block; }
+  /* The script marks the demo playable only where it can tell that the demo is on screen. */
+  .playable .demo-toggle { display: inline-block; }
 
   /* Section reveals: the script adds .wait only to sections still below the fold and removes
      it once, when the section scrolls in. Hiding is instant; only the arrival is animated. */
@@ -605,12 +607,13 @@ pre { overflow-x: auto; line-height: 1.7; }
     transition: opacity var(--d-hover) var(--ease-in);
   }
 
-  /* Tab switch: a view transition where the browser has one (the script adds .vt for its
-     duration), otherwise this opacity crossfade. */
-  .pv { transition: opacity var(--d-ui) var(--ease-ui), visibility 0s linear var(--d-ui); }
+  /* Tab switch: a crossfade through a view transition where the browser has one (the script
+     adds .vt for its duration); otherwise the chosen preview fades in. The transition's overlay
+     lets clicks through, so a second tab can be chosen while it runs. */
   .pv.on { transition: opacity var(--d-ui) var(--ease-ui); }
-  .vt .pv { transition: none; }
+  .vt .pv.on { transition: none; }
   :root { view-transition-name: none; }
+  ::view-transition { pointer-events: none; }
   .previews { view-transition-name: delivered; }
   ::view-transition-group(delivered),
   ::view-transition-old(delivered),
