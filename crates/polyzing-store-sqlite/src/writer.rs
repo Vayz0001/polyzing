@@ -19,6 +19,14 @@
 //! failure of them fails the whole group; when [`classify`] calls it fatal, the writer also stops,
 //! and the process is expected to exit with code 75 (A §6.7).
 //!
+//! The writer never checkpoints while it runs (`wal_autocheckpoint=0`). Once a shutdown has let it
+//! commit every queued job, it runs one `PRAGMA wal_checkpoint(TRUNCATE)` before it closes the
+//! connection, so a clean stop does not leave the WAL behind at its full size: with the read
+//! connections still open, closing the write connection does not checkpoint on its own. A reader
+//! that keeps part of the WAL in use makes that checkpoint report busy, and a
+//! [`CheckpointCut`] cuts it short when the shutdown deadline comes; either way the stop goes on,
+//! and the next start recovers whatever the WAL still holds.
+//!
 //! Frozen by U00b2: `WriteLane`'s variants, `SeqAlloc` and the job signature of
 //! `WriterHandle::run`.
 
@@ -33,10 +41,11 @@ use std::thread;
 use std::time::Duration;
 use std::vec;
 
+use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::ids::Seq;
 use polyzing_store::error::{BackendError, StoreError, StoreResult};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, ffi};
+use rusqlite::{Connection, ErrorCode, InterruptHandle, Transaction, TransactionBehavior, ffi};
 use tokio::sync::{oneshot, watch};
 
 use crate::pragmas::{self, PragmaError};
@@ -50,6 +59,10 @@ const ROLLBACK_TO: &str = "ROLLBACK TO polyzing_writer_job";
 /// The shortest `busy_timeout` the writer uses, so that a retry after `SQLITE_BUSY` always waits
 /// inside SQLite instead of spinning.
 const MIN_BUSY_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// The default [`WriterOptions::stop_checkpoint_busy_timeout`]. Short, because an interrupt cannot
+/// end SQLite's busy wait, so this bounds how late a [`CheckpointCut`] can take effect.
+pub const STOP_CHECKPOINT_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Default room in each lane. Callers keep few jobs in flight (the engine has one batch
 /// outstanding), so a lane this full means the writer has fallen far behind. The two capacities
@@ -146,6 +159,10 @@ pub struct WriterOptions {
     /// How long one attempt waits on another connection's lock before the writer tries again;
     /// raised to 1 ms when shorter.
     pub busy_timeout: Duration,
+    /// How long the WAL checkpoint on a clean stop waits for a reader or another lock holder
+    /// before it copies what it can and reports busy; raised to 1 ms when shorter and capped at
+    /// SQLite's largest, `i32::MAX` ms. A cut cannot end this wait.
+    pub stop_checkpoint_busy_timeout: Duration,
 }
 
 impl Default for WriterOptions {
@@ -154,6 +171,7 @@ impl Default for WriterOptions {
             control_capacity: LANE_CAPACITY,
             facts_capacity: LANE_CAPACITY,
             busy_timeout: pragmas::BUSY_TIMEOUT,
+            stop_checkpoint_busy_timeout: STOP_CHECKPOINT_BUSY_TIMEOUT,
         }
     }
 }
@@ -182,6 +200,8 @@ pub struct Writer {
     handle: WriterHandle,
     /// The thread's outcome, sent once it has closed the connection.
     stopped: oneshot::Receiver<StoreResult<()>>,
+    /// Cuts the checkpoint on stop short.
+    cut: CheckpointCut,
 }
 
 impl Writer {
@@ -210,7 +230,7 @@ impl Writer {
         let queue = Arc::new(Queue::new(options));
         let (publish, high_water) = watch::channel(start);
         let (report, stopped) = oneshot::channel();
-        let (opened, open_outcome) = mpsc::sync_channel(1);
+        let (opened, open_outcome) = mpsc::sync_channel::<Result<CheckpointCut, PragmaError>>(1);
         let path = path.to_owned();
         let thread_queue = Arc::clone(&queue);
         let thread_counters = Arc::clone(&counters);
@@ -227,8 +247,13 @@ impl Writer {
                         return;
                     }
                 };
-                let _ = opened.send(Ok(()));
+                let cut = CheckpointCut::new(conn.get_interrupt_handle());
+                let _ = opened.send(Ok(cut.clone()));
                 let writer = WriterThread {
+                    checkpoint_busy_timeout: options
+                        .stop_checkpoint_busy_timeout
+                        .max(MIN_BUSY_TIMEOUT),
+                    cut,
                     conn,
                     queue: thread_queue,
                     seqs: SeqAlloc { last: start },
@@ -240,15 +265,15 @@ impl Writer {
                 let _ = report.send(writer.run());
             })
             .map_err(|error| StoreError::Backend(error.into()))?;
-        match open_outcome.recv() {
-            Ok(Ok(())) => {}
+        let cut = match open_outcome.recv() {
+            Ok(Ok(cut)) => cut,
             Ok(Err(error)) => return Err(StoreError::Backend(error.into())),
             Err(_) => {
                 return Err(StoreError::Backend(
                     "the writer thread ended before opening the database".into(),
                 ));
             }
-        }
+        };
         Ok(Self {
             handle: WriterHandle {
                 sender: Arc::new(Sender { queue }),
@@ -256,6 +281,7 @@ impl Writer {
                 counters,
             },
             stopped,
+            cut,
         })
     }
 
@@ -265,12 +291,23 @@ impl Writer {
         self.handle.clone()
     }
 
-    /// Stops taking jobs, lets the writer finish every job already queued, and waits until its
-    /// thread has closed the connection. Every handle answers [`StoreError::Closed`] from then on.
+    /// A handle that cuts short the WAL checkpoint the writer runs on a clean stop, for a
+    /// shutdown whose deadline is near.
+    #[must_use]
+    pub fn checkpoint_cut(&self) -> CheckpointCut {
+        self.cut.clone()
+    }
+
+    /// Stops taking jobs, lets the writer finish every job already queued, runs one
+    /// `wal_checkpoint(TRUNCATE)`, and waits until its thread has closed the connection. Every
+    /// handle answers [`StoreError::Closed`] from then on.
+    ///
+    /// The checkpoint's outcome is logged, never returned: a checkpoint that a reader blocks or
+    /// that fails leaves the WAL for the next start to recover, and the stop still succeeds.
     ///
     /// If another connection keeps the database locked, the writer gives up after its next busy
-    /// timeout instead of finishing: it rolls back, and the jobs it could not commit get
-    /// [`StoreError::Closed`].
+    /// timeout instead of finishing: it rolls back, skips the checkpoint, and the jobs it could
+    /// not commit get [`StoreError::Closed`].
     ///
     /// # Errors
     ///
@@ -317,8 +354,9 @@ impl WriterHandle {
     }
 
     /// The highest `seq` committed so far, starting at the writer's `start`. It changes after a
-    /// COMMIT and before that group's jobs get their results, and closes once the writer thread
-    /// has stopped. The receiver starts with the current value marked as seen.
+    /// COMMIT and before that group's jobs get their results, and closes once the writer has
+    /// committed its last group, before its checkpoint on stop, so whoever waits for it need not
+    /// wait for the checkpoint too. The receiver starts with the current value marked as seen.
     #[must_use]
     pub fn high_water(&self) -> watch::Receiver<Seq> {
         let mut high_water = self.high_water.clone();
@@ -333,6 +371,109 @@ impl WriterHandle {
             commits: self.counters.commits.load(Ordering::Relaxed),
             busy_retries: self.counters.busy_retries.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Cuts short the WAL checkpoint the writer runs on a clean stop. Cheap to clone.
+///
+/// A cut before the checkpoint starts makes the writer skip it; a cut while it runs interrupts it,
+/// which SQLite notices between pages. A cut while the writer still commits queued jobs touches
+/// only the checkpoint, and cutting again is harmless. A cutoff set with
+/// [`CheckpointCut::cut_from`] is checked by the writer itself as it starts the checkpoint.
+#[derive(Clone)]
+pub struct CheckpointCut(Arc<CutState>);
+
+struct CutState {
+    gate: Mutex<Gate>,
+    interrupt: InterruptHandle,
+}
+
+struct Gate {
+    phase: CheckpointPhase,
+    /// From this time on its clock, the checkpoint no longer starts.
+    cutoff: Option<(Arc<dyn Clock>, UtcMillis)>,
+}
+
+/// Where the writer is with its checkpoint on stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointPhase {
+    /// Not reached yet.
+    Pending,
+    /// Running.
+    Running,
+    /// Cut before it started: the writer skips it.
+    Cut,
+    /// Ended or skipped.
+    Done,
+}
+
+impl CheckpointCut {
+    fn new(interrupt: InterruptHandle) -> Self {
+        Self(Arc::new(CutState {
+            gate: Mutex::new(Gate {
+                phase: CheckpointPhase::Pending,
+                cutoff: None,
+            }),
+            interrupt,
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Gate> {
+        // Every update under the lock is a single assignment, so the gate stays valid even after
+        // a panic elsewhere poisoned it.
+        self.0.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The checkpoint does not start once `clock` has reached `at`, however late the caller gets
+    /// to [`CheckpointCut::cut`]. A checkpoint already running then needs that cut to stop.
+    pub fn cut_from(&self, clock: Arc<dyn Clock>, at: UtcMillis) {
+        self.lock().cutoff = Some((clock, at));
+    }
+
+    /// Cuts the checkpoint short: the writer skips it if it has not started, and SQLite stops it
+    /// if it runs.
+    ///
+    /// SQLite drops an interrupt that arrives in the instant before its statement starts, so a
+    /// caller that must bound the checkpoint calls this again until the writer has stopped.
+    pub fn cut(&self) {
+        let mut gate = self.lock();
+        match gate.phase {
+            CheckpointPhase::Pending => gate.phase = CheckpointPhase::Cut,
+            // Under the lock: the writer marks the checkpoint done before any later statement, so
+            // the interrupt reaches nothing but the checkpoint.
+            CheckpointPhase::Running => self.0.interrupt.interrupt(),
+            CheckpointPhase::Cut | CheckpointPhase::Done => {}
+        }
+    }
+
+    /// The writer is about to checkpoint: false when a cut came first or the cutoff has passed.
+    fn start(&self) -> bool {
+        let mut gate = self.lock();
+        let past_cutoff = gate
+            .cutoff
+            .as_ref()
+            .is_some_and(|(clock, at)| clock.now() >= *at);
+        let starts = gate.phase == CheckpointPhase::Pending && !past_cutoff;
+        gate.phase = if starts {
+            CheckpointPhase::Running
+        } else {
+            CheckpointPhase::Done
+        };
+        starts
+    }
+
+    fn finish(&self) {
+        self.lock().phase = CheckpointPhase::Done;
+    }
+}
+
+impl fmt::Debug for CheckpointCut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let gate = self.lock();
+        f.debug_struct("CheckpointCut")
+            .field("phase", &gate.phase)
+            .field("cutoff", &gate.cutoff.as_ref().map(|(_, at)| at))
+            .finish_non_exhaustive()
     }
 }
 
@@ -540,6 +681,9 @@ where
 
 /// Everything the writer thread owns.
 struct WriterThread {
+    /// The `busy_timeout` of the checkpoint on stop.
+    checkpoint_busy_timeout: Duration,
+    cut: CheckpointCut,
     conn: Connection,
     queue: Arc<Queue>,
     seqs: SeqAlloc,
@@ -551,9 +695,11 @@ struct WriterThread {
 
 impl WriterThread {
     /// Commits groups until the queue is closed and empty or something stops the writer, then
-    /// closes the connection.
+    /// closes the connection: after the last group of a clean stop, it checkpoints first.
     fn run(self) -> StoreResult<()> {
         let Self {
+            checkpoint_busy_timeout,
+            cut,
             conn,
             queue,
             mut seqs,
@@ -568,8 +714,10 @@ impl WriterThread {
             in_job: &in_job,
         };
         let mut outcome = Ok(());
+        let mut drained = true;
         while let Some(group) = queue.take() {
             if let Err(stop) = commit_group(db, &mut seqs, &high_water, group) {
+                drained = false;
                 queue.close_and_refuse();
                 if stop.severity == Severity::Fatal {
                     tracing::error!(%stop, "the writer stopped on a fatal storage error");
@@ -580,10 +728,97 @@ impl WriterThread {
                 break;
             }
         }
+        // Every commit is published: a live stream or the web's close grace waiting for this
+        // close must not also wait for the checkpoint.
+        drop(high_water);
+        if drained {
+            checkpoint_on_stop(&conn, &cut, checkpoint_busy_timeout);
+        }
         if let Err((_, error)) = conn.close() {
             tracing::error!(%error, "closing the write connection failed");
         }
         outcome
+    }
+}
+
+/// What the checkpoint on a clean stop did.
+#[derive(Debug)]
+enum StopCheckpoint {
+    /// Every frame is in the database file and the WAL is truncated to zero bytes; SQLite then
+    /// reports the pages of the emptied WAL, normally both zero.
+    Truncated { wal_pages: i64, checkpointed: i64 },
+    /// A reader or another lock holder kept the WAL in use: `checkpointed` of its `wal_pages`
+    /// were copied, and the WAL keeps its size.
+    Busy { wal_pages: i64, checkpointed: i64 },
+    /// A cut or the cutoff came before it started.
+    Skipped,
+    /// SQLite refused it, or a cut interrupted it.
+    Failed(rusqlite::Error),
+}
+
+/// Runs the checkpoint on stop ([`stop_checkpoint`]), waiting at most `busy_timeout` for a
+/// reader or another lock holder, and logs the outcome once. Every job has been answered by now,
+/// so the checkpoint delays no commit; whatever it leaves in the WAL, the next start recovers.
+fn checkpoint_on_stop(
+    conn: &Connection,
+    cut: &CheckpointCut,
+    busy_timeout: Duration,
+) -> StopCheckpoint {
+    // Saturating: rusqlite's own busy_timeout panics past i32::MAX ms.
+    let outcome = match pragmas::set_busy_timeout(conn, busy_timeout) {
+        Ok(()) => stop_checkpoint(conn, cut),
+        Err(error) => StopCheckpoint::Failed(error),
+    };
+    match &outcome {
+        StopCheckpoint::Truncated {
+            wal_pages,
+            checkpointed,
+        } => tracing::info!(
+            busy = false,
+            wal_pages,
+            checkpointed_pages = checkpointed,
+            "checkpointed and truncated the WAL on stop"
+        ),
+        StopCheckpoint::Busy {
+            wal_pages,
+            checkpointed,
+        } => tracing::warn!(
+            busy = true,
+            wal_pages,
+            checkpointed_pages = checkpointed,
+            "the checkpoint on stop was busy (a reader or another lock holder), so the WAL stays in place; the next start recovers from it"
+        ),
+        StopCheckpoint::Skipped => tracing::warn!(
+            "the shutdown deadline came before the WAL checkpoint on stop; the next start recovers from the WAL"
+        ),
+        StopCheckpoint::Failed(error) => tracing::warn!(
+            %error,
+            "the WAL checkpoint on stop did not finish; the next start recovers from the WAL"
+        ),
+    }
+    outcome
+}
+
+/// `PRAGMA wal_checkpoint(TRUNCATE)` on the write connection with its current busy handler,
+/// unless `cut` stops it from starting.
+fn stop_checkpoint(conn: &Connection, cut: &CheckpointCut) -> StopCheckpoint {
+    if !cut.start() {
+        return StopCheckpoint::Skipped;
+    }
+    let ran = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
+    });
+    cut.finish();
+    match ran {
+        Ok((0, wal_pages, checkpointed)) => StopCheckpoint::Truncated {
+            wal_pages,
+            checkpointed,
+        },
+        Ok((_, wal_pages, checkpointed)) => StopCheckpoint::Busy {
+            wal_pages,
+            checkpointed,
+        },
+        Err(error) => StopCheckpoint::Failed(error),
     }
 }
 
@@ -806,4 +1041,265 @@ fn open(
         }
     }))?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use polyzing_testkit::clock::ManualClock;
+    use polyzing_testkit::tempdir::TempDir;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    use super::*;
+
+    /// Every event logged on the thread it is the default for, as its level and fields.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<String>>>);
+
+    impl Logs {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    struct Fields(String);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            write!(self.0, " {}={value:?}", field.name()).unwrap();
+        }
+    }
+
+    impl Subscriber for Logs {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// A database in WAL holding 100 rows of 4 KiB, all of them still in the WAL, and its write
+    /// connection, configured as the writer's.
+    fn written(dir: &TempDir) -> (Connection, PathBuf) {
+        let path = dir.path().join("polyzing.db");
+        let conn = Connection::open(&path).unwrap();
+        pragmas::configure_writer(&conn, MIN_BUSY_TIMEOUT).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (body BLOB NOT NULL) STRICT;
+             WITH RECURSIVE i(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM i WHERE k < 100)
+             INSERT INTO t SELECT randomblob(4096) FROM i;",
+        )
+        .unwrap();
+        (conn, path)
+    }
+
+    fn wal_bytes(path: &Path) -> u64 {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        fs::metadata(wal).map_or(0, |meta| meta.len())
+    }
+
+    fn rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn checkpoint_logged(conn: &Connection, cut: &CheckpointCut) -> (StopCheckpoint, Vec<String>) {
+        let logs = Logs::default();
+        let outcome = tracing::subscriber::with_default(logs.clone(), || {
+            checkpoint_on_stop(conn, cut, MIN_BUSY_TIMEOUT)
+        });
+        (outcome, logs.take())
+    }
+
+    #[test]
+    fn a_checkpoint_on_stop_truncates_the_wal_and_logs_it_once() {
+        let dir = TempDir::new().unwrap();
+        let (conn, path) = written(&dir);
+        assert!(wal_bytes(&path) > 0);
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+
+        let (outcome, logged) = checkpoint_logged(&conn, &cut);
+        assert!(
+            matches!(outcome, StopCheckpoint::Truncated { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(wal_bytes(&path), 0);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].starts_with("INFO"), "{logged:?}");
+        for field in ["busy=false", "wal_pages=0", "checkpointed_pages=0"] {
+            assert!(logged[0].contains(field), "{field} missing: {logged:?}");
+        }
+        assert_eq!(rows(&conn), 100);
+    }
+
+    #[test]
+    fn a_checkpoint_a_reader_blocks_is_logged_once_as_busy_with_its_pages() {
+        let dir = TempDir::new().unwrap();
+        let (conn, path) = written(&dir);
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(rows(&reader), 100);
+        let before = wal_bytes(&path);
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+
+        let (outcome, logged) = checkpoint_logged(&conn, &cut);
+        let busy = match outcome {
+            StopCheckpoint::Busy {
+                wal_pages,
+                checkpointed,
+            } => Some((wal_pages, checkpointed)),
+            _ => None,
+        };
+        let (wal_pages, checkpointed) = busy.expect("the checkpoint reports busy");
+        // The reader's snapshot is the whole WAL, so every page is copied; only the truncation
+        // waits for it.
+        assert!(wal_pages > 0);
+        assert_eq!(checkpointed, wal_pages);
+        assert_eq!(wal_bytes(&path), before);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].starts_with("WARN"), "{logged:?}");
+        for field in [
+            "busy=true".to_owned(),
+            format!("wal_pages={wal_pages}"),
+            format!("checkpointed_pages={checkpointed}"),
+        ] {
+            assert!(logged[0].contains(&field), "{field} missing: {logged:?}");
+        }
+        reader.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn a_cut_before_the_checkpoint_skips_it_and_later_cuts_change_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (conn, path) = written(&dir);
+        let before = wal_bytes(&path);
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+        cut.cut();
+        cut.cut();
+
+        let (outcome, logged) = checkpoint_logged(&conn, &cut);
+        assert!(matches!(outcome, StopCheckpoint::Skipped), "{outcome:?}");
+        assert_eq!(wal_bytes(&path), before);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].starts_with("WARN"), "{logged:?}");
+        // A cut once the checkpoint is over interrupts nothing that follows.
+        cut.cut();
+        assert_eq!(rows(&conn), 100);
+    }
+
+    #[test]
+    fn a_cut_after_a_finished_checkpoint_interrupts_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (conn, _path) = written(&dir);
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+        let (outcome, _) = checkpoint_logged(&conn, &cut);
+        assert!(
+            matches!(outcome, StopCheckpoint::Truncated { .. }),
+            "{outcome:?}"
+        );
+        cut.cut();
+        assert_eq!(rows(&conn), 100);
+    }
+    /// Set by [`blocked`] once the checkpoint is inside SQLite's busy wait.
+    static IN_BUSY_WAIT: AtomicBool = AtomicBool::new(false);
+    /// Makes [`blocked`] give up waiting.
+    static GIVE_UP: AtomicBool = AtomicBool::new(false);
+
+    /// A busy handler that waits, spinning, until [`GIVE_UP`].
+    fn blocked(_attempts: i32) -> bool {
+        IN_BUSY_WAIT.store(true, Ordering::SeqCst);
+        !GIVE_UP.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_cut_interrupts_a_checkpoint_that_is_running() {
+        let dir = TempDir::new().unwrap();
+        let (mut conn, path) = written(&dir);
+        // A reader whose snapshot ends before the next writes: the checkpoint must wait for it
+        // before it may copy those frames, and copies the earlier ones once it gives up.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(rows(&reader), 100);
+        conn.execute_batch(
+            "WITH RECURSIVE i(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM i WHERE k < 100)
+             INSERT INTO t SELECT randomblob(4096) FROM i;",
+        )
+        .unwrap();
+        conn.busy_handler(Some(blocked)).unwrap();
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+
+        let running = {
+            let cut = cut.clone();
+            std::thread::spawn(move || stop_checkpoint(&conn, &cut))
+        };
+        while !IN_BUSY_WAIT.load(Ordering::SeqCst) && !running.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(
+            IN_BUSY_WAIT.load(Ordering::SeqCst),
+            "the checkpoint never waited"
+        );
+        // The statement is running, so the interrupt stays set until SQLite checks it.
+        cut.cut();
+        GIVE_UP.store(true, Ordering::SeqCst);
+        let outcome = running.join().unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                StopCheckpoint::Failed(error)
+                    if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted)
+            ),
+            "{outcome:?}"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        assert_eq!(rows(&reader), 200);
+    }
+
+    #[test]
+    fn a_cutoff_already_passed_stops_the_checkpoint_from_starting() {
+        let dir = TempDir::new().unwrap();
+        let (conn, path) = written(&dir);
+        let before = wal_bytes(&path);
+        let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+        cut.cut_from(Arc::new(manual.clone()), UtcMillis::UNIX_EPOCH);
+
+        let outcome = stop_checkpoint(&conn, &cut);
+        assert!(matches!(outcome, StopCheckpoint::Skipped), "{outcome:?}");
+        assert_eq!(wal_bytes(&path), before);
+        assert_eq!(rows(&conn), 100);
+    }
+
+    #[test]
+    fn a_cutoff_still_ahead_lets_the_checkpoint_run() {
+        let dir = TempDir::new().unwrap();
+        let (conn, path) = written(&dir);
+        let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
+        let cut = CheckpointCut::new(conn.get_interrupt_handle());
+        let at = UtcMillis::UNIX_EPOCH.saturating_add(Duration::from_millis(1));
+        cut.cut_from(Arc::new(manual.clone()), at);
+
+        let outcome = stop_checkpoint(&conn, &cut);
+        assert!(
+            matches!(outcome, StopCheckpoint::Truncated { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(wal_bytes(&path), 0);
+    }
 }

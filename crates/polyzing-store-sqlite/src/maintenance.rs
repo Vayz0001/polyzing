@@ -1,8 +1,9 @@
 //! The maintenance thread on its own connection: `PASSIVE` checkpoints with `busy_timeout=0` and
 //! `VACUUM INTO` backups after a free-space check (A §10.1, §10.5).
 //!
-//! The writer never checkpoints (`wal_autocheckpoint=0`), so no commit pays for one; this
-//! connection does, every [`CHECKPOINT_PERIOD`] when its owner calls [`Maintenance::checkpoint`].
+//! The writer never checkpoints while it runs (`wal_autocheckpoint=0`), so no commit pays for one;
+//! this connection does, every [`CHECKPOINT_PERIOD`] when its owner calls
+//! [`Maintenance::checkpoint`]. The writer runs one more, on a clean stop after its last commit.
 //! A `PASSIVE` checkpoint with `busy_timeout=0` never waits on a reader or the writer: it copies
 //! what it can and returns. A backup is a read transaction, so the writer keeps committing while it
 //! runs; checkpoints wait behind it on this thread.

@@ -28,3 +28,4 @@ mod u31_chain;
 mod u33_positions;
 mod u39_bench_backup;
 mod u39_bench_commit;
+mod u61_wal_checkpoint;

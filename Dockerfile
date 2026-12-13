@@ -25,8 +25,11 @@ COPY --from=build /src/target/release/polyzing /usr/local/bin/polyzing
 COPY --from=df /bin/busybox /usr/bin/df
 COPY --from=build --chown=65532:65532 /data /data
 
+# MALLOC_ARENA_MAX=2 caps glibc's malloc arenas: under load RSS falls from about 700 MB to about
+# 135 MB (docs/perf.md, note 6). distroless/cc is glibc, so it applies here.
 ENV POLYZING_BIND=0.0.0.0:18080 \
-    POLYZING_DATA_DIR=/data
+    POLYZING_DATA_DIR=/data \
+    MALLOC_ARENA_MAX=2
 USER 65532:65532
 VOLUME /data
 EXPOSE 18080

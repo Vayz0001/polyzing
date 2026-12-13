@@ -180,7 +180,8 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    whatever the range returned, which adds 929 MB.
 8. **WAL after a clean stop.** After the ingest benchmark the app stopped and left a WAL of about
    650 MB beside a 68 MB database (the store runs with `wal_autocheckpoint=0`). This is not a
-   budget.
+   budget. Since U61 a clean stop runs `wal_checkpoint(TRUNCATE)` on the writer after its last
+   commit, so the WAL is left empty; see owner question 5.
 9. **Helper copies.** The percentile helper is repeated in four bench files and U06b's
    `create_log`/`fill` in `u39_bench_backup`, because U39 owns only its own files. A shared
    testkit helper would need the owner's approval.
@@ -200,7 +201,10 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
-   (c) raise the budget.
+   (c) raise the budget. **Decided: (a), applied.** `MALLOC_ARENA_MAX=2` is set in
+   `docs/polyzing.service`, the Dockerfile's runtime stage and `docker-compose.example.yml`,
+   and explained in `docs/self-hosting.md` ("Memory"). The RSS row above still records the
+   default allocator's MISS.
 3. **RPC volume.** The modelled JSON traffic is 2,195 MB/day against about 1 GB; the live S1 logs
    alone are about 1.1 GB at 11 logs/s. Options: (a) raise the budget to about 2.2 GB/day,
    (b) open a unit so sweeps skip blocks whose logs arrived live, which saves about 930 MB,
@@ -212,6 +216,12 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    still open when the backup returns counts only up to that moment, so a long stall that begins
    during a short backup can pass. Confirm the bound or give one.
 5. **WAL size after a clean stop.** Should a clean stop run a checkpoint? About 650 MB of WAL was
-   left after 22,000 alerts.
+   left after 22,000 alerts. **Decided: yes (U61).** On a clean stop (SIGTERM, SIGINT, or the
+   stop before an exit 75 restart while the writer still runs) the writer runs one
+   `wal_checkpoint(TRUNCATE)` after its last commit and logs the outcome once. It waits at most
+   500 ms for a reader or another lock holder, does not start once it is 1 s before the 10 s
+   shutdown limit and is interrupted from then on if it runs. The writer publishes its last commit
+   before the checkpoint, so the web's close grace runs alongside it. A checkpoint that is busy,
+   cut short or fails leaves the WAL in place, and the next start recovers from it.
 6. **Bursts under load.** At load 7-8 a third of a 2,000 burst was answered 503. Is a burst
    that the app spreads with 503 and `Retry-After` within the budget?

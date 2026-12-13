@@ -8,7 +8,8 @@
 //! 2. the engine drains its lanes and commits what it holds;
 //! 3. delivery actors and every other component stop taking work and record the outcome of each
 //!    request in flight, which needs the writer, so they finish before it closes;
-//! 4. the writer commits its queued jobs and closes (flush), and the maintenance thread stops;
+//! 4. the writer commits its queued jobs (flush), checkpoints the WAL unless the deadline is
+//!    near, and closes, and the maintenance thread stops;
 //! 5. the web's last connections end: live streams close once the writer has.
 //!
 //! The whole sequence has [`SHUTDOWN_LIMIT`] on the app's clock. Past it every task still running
@@ -22,7 +23,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use polyzing_core::clock::{Clock, Sleep};
+use polyzing_core::clock::{Clock, Sleep, UtcMillis};
 use polyzing_core::seams::{StopSignal, StopTrigger};
 use polyzing_store::error::StoreError;
 use polyzing_store_sqlite::store::SqliteStore;
@@ -242,7 +243,8 @@ impl Supervisor {
         if let Some(failure) = failure {
             self.record(failure);
         }
-        let mut deadline = clock.sleep_until(clock.now().saturating_add(SHUTDOWN_LIMIT));
+        let deadline_at = clock.now().saturating_add(SHUTDOWN_LIMIT);
+        let mut deadline = clock.sleep_until(deadline_at);
         let others: Vec<ComponentName> = ComponentName::ALL
             .into_iter()
             .filter(|name| !matches!(name, ComponentName::Web | ComponentName::Engine))
@@ -252,7 +254,7 @@ impl Supervisor {
             && self.finish(&others, &mut deadline).await;
         // One close, never dropped half-way: a second call would find the writer taken and
         // answer `Closed` while it may still run.
-        let closing = close(store);
+        let closing = close(store, deadline_at);
         tokio::pin!(closing);
         let mut closed = None;
         if in_time {
@@ -345,9 +347,10 @@ impl Supervisor {
 }
 
 /// Closes `store`, if any: the writer commits its queued jobs and stops.
-async fn close(store: Option<&SqliteStore>) -> Result<(), StoreError> {
+/// Closes `store`, cutting its WAL checkpoint short before `deadline`.
+async fn close(store: Option<&SqliteStore>, deadline: UtcMillis) -> Result<(), StoreError> {
     match store {
-        Some(store) => store.close().await,
+        Some(store) => store.close_by(deadline).await,
         None => Ok(()),
     }
 }
@@ -362,6 +365,7 @@ mod tests {
 
     use polyzing_core::clock::UtcMillis;
     use polyzing_core::seams::stop_signal;
+    use polyzing_store_sqlite::store::CHECKPOINT_CUT_MARGIN;
     use polyzing_testkit::clock::ManualClock;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -501,6 +505,103 @@ mod tests {
         assert!(
             matches!(store.close().await, Err(StoreError::Closed)),
             "the writer was left running"
+        );
+    }
+
+    fn wal_bytes(path: &std::path::Path) -> u64 {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::metadata(wal).map_or(0, |meta| meta.len())
+    }
+
+    /// A store at `path` on `clock` with about 4 MB committed, all of it still in the WAL.
+    async fn filled_store(path: &std::path::Path, clock: &Arc<dyn Clock>) -> SqliteStore {
+        let store = SqliteStore::open(path, Arc::clone(clock)).await.unwrap();
+        store
+            .writer()
+            .run(
+                polyzing_store_sqlite::writer::WriteLane::Facts,
+                |tx, _| -> Result<(), StoreError> {
+                    tx.execute_batch(
+                        "CREATE TABLE filler (body BLOB NOT NULL) STRICT;
+                         WITH RECURSIVE i(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM i WHERE k < 1000)
+                         INSERT INTO filler SELECT randomblob(4096) FROM i;",
+                    )
+                    .map_err(|error| StoreError::Backend(error.into()))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            wal_bytes(path) > 4_096_000,
+            "the WAL holds {} bytes",
+            wal_bytes(path)
+        );
+        store
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clean_stop_leaves_the_wal_truncated() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let path = dir.path().join("polyzing.db");
+        let (_, clock) = clock();
+        let store = filled_store(&path, &clock).await;
+
+        let stopped = timeout(HANG, Supervisor::new().stop(None, Some(&store), &clock))
+            .await
+            .unwrap();
+        stopped.outcome.unwrap();
+        assert!(stopped.writer_stopped);
+        assert_eq!(wal_bytes(&path), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_still_busy_at_the_cutoff_commits_but_skips_the_checkpoint() {
+        let dir = polyzing_testkit::tempdir::TempDir::new().unwrap();
+        let path = dir.path().join("polyzing.db");
+        let (manual, clock) = clock();
+        let store = filled_store(&path, &clock).await;
+        let before = wal_bytes(&path);
+        // A job that holds the writer until the cutoff has passed.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = oneshot::channel();
+        let writer = store.writer().clone();
+        let job = tokio::spawn(async move {
+            writer
+                .run(
+                    polyzing_store_sqlite::writer::WriteLane::Control,
+                    move |tx, _| -> Result<(), StoreError> {
+                        let _told = started_tx.send(());
+                        let _released = held.recv();
+                        tx.execute("INSERT INTO filler (body) VALUES (x'00')", [])
+                            .map_err(|error| StoreError::Backend(error.into()))?;
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        timeout(HANG, started).await.unwrap().unwrap();
+        let closing = store.clone();
+        let stop_clock = Arc::clone(&clock);
+        let stopping = tokio::spawn(async move {
+            Supervisor::new()
+                .stop(None, Some(&closing), &stop_clock)
+                .await
+        });
+        // The shutdown deadline and the store's cut both wait.
+        timeout(HANG, manual.wait_for_sleepers(2)).await.unwrap();
+        manual.advance(SHUTDOWN_LIMIT - CHECKPOINT_CUT_MARGIN);
+        // The cut fired and waits again.
+        timeout(HANG, manual.wait_for_sleepers(2)).await.unwrap();
+        release.send(()).unwrap();
+
+        timeout(HANG, job).await.unwrap().unwrap().unwrap();
+        let stopped = timeout(HANG, stopping).await.unwrap().unwrap();
+        stopped.outcome.unwrap();
+        assert!(stopped.writer_stopped);
+        assert!(
+            wal_bytes(&path) >= before,
+            "the checkpoint ran past the cutoff"
         );
     }
 
