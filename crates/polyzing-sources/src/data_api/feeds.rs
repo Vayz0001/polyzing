@@ -7,7 +7,8 @@
 //!   second below its floor (`start=` is in whole seconds), and keeps only the wallet's rows: the
 //!   user shape also serves a multi-wallet account's siblings, whose rows still show how far a
 //!   page reached. [`walk_wallets`] reads several so, as one walk of the feed that covers only
-//!   what every wallet's read covered.
+//!   what every wallet's read covered; [`walk_wallets_scoped`] also keeps each wallet's blind
+//!   spans with it.
 //! - **Walks.** A walk reads pages until one reaches its floor (the watermark, or 2 h before the
 //!   read when that is later) or the feed ends. Only then does it report what it covered: every
 //!   row the API served at the read, timed after the floor and up to the read, was on a fully
@@ -29,7 +30,11 @@
 //!   floor) through the one before it (or the read's time), both ends included. This assumes
 //!   times never increase from one row to the next, across a cursor boundary as within a page,
 //!   as a newest-first keyset walk serves them; a feed that broke that order could hide a
-//!   rejected row outside its span.
+//!   rejected row outside its span. A rejected row of the global feed names no wallet, so its
+//!   span may hide any wallet's row. One in a wallet's own (`user=`) response is that wallet's
+//!   or a sibling's, so its span may hide only that wallet's rows: a followed sibling's own read
+//!   serves the same rows, and so has the span itself. [`group_scoped`] applies such spans to
+//!   their wallet's rows alone.
 //! - **Pacing.** Every page is taken from U29's page budget (the `/v2` and `/v2/trades`
 //!   families) before it is sent, so a walk never outruns it: it waits instead. A read is both
 //!   feeds, the full feed first (A §3.4), at the [`Cadence`] of its caller.
@@ -41,7 +46,7 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -288,7 +293,9 @@ pub async fn walk_wallet(
 /// [`walk_wallet`] for each of `wallets` in turn, as one walk of `feed`: their rows together,
 /// newest first, covering only what every wallet's read covered. A wallet whose read fails fails
 /// the walk, as a page that fails fails a walk of the whole feed, and the wallets after it are not
-/// read. With no wallet it covers its floor through now, with no row.
+/// read. With no wallet it covers its floor through now, with no row. Every wallet's blind spans
+/// are the walk's, which may hide any wallet's rows; [`walk_wallets_scoped`] keeps each with its
+/// wallet.
 pub async fn walk_wallets(
     client: &dyn TradePages,
     clock: &dyn Clock,
@@ -297,6 +304,35 @@ pub async fn walk_wallets(
     limit: PageLimit,
     watermark: Option<UtcMillis>,
 ) -> Walk {
+    let ScopedWalk {
+        mut walk,
+        wallet_blind,
+    } = walk_wallets_scoped(client, clock, wallets, feed, limit, watermark).await;
+    walk.blind = wallet_blind.into_values().flatten().collect();
+    walk
+}
+
+/// A walk whose blind spans are each kept with the wallet whose own read saw them.
+#[derive(Debug)]
+pub struct ScopedWalk {
+    /// The walk. Its own [`Walk::blind`] spans may hide any wallet's rows.
+    pub walk: Walk,
+    /// Spans that may hide only one wallet's rows, by that wallet; a wallet with none has no
+    /// entry.
+    pub wallet_blind: BTreeMap<Wallet, Vec<Blind>>,
+}
+
+/// [`walk_wallets`], each wallet's blind spans kept in [`ScopedWalk::wallet_blind`] and none in
+/// the walk's own [`Walk::blind`]: a row a wallet's `user=` response rejected is that wallet's or
+/// a sibling's, so it may hide only that wallet's rows (see the module doc on blind spans).
+pub async fn walk_wallets_scoped(
+    client: &dyn TradePages,
+    clock: &dyn Clock,
+    wallets: &BTreeSet<Wallet>,
+    feed: TradeFeed,
+    limit: PageLimit,
+    watermark: Option<UtcMillis>,
+) -> ScopedWalk {
     let through = clock.now();
     let mut whole = Walk {
         feed,
@@ -312,6 +348,7 @@ pub async fn walk_wallets(
             reached: Reached::FeedEnd,
         }),
     };
+    let mut wallet_blind: BTreeMap<Wallet, Vec<Blind>> = BTreeMap::new();
     let mut covered: Option<Covered> = None;
     for wallet in wallets {
         let walk = walk_wallet(client, clock, *wallet, feed, limit, watermark).await;
@@ -319,7 +356,9 @@ pub async fn walk_wallets(
         whole.pages = whole.pages.saturating_add(walk.pages);
         whole.rejected = whole.rejected.saturating_add(walk.rejected);
         whole.merged = whole.merged.saturating_add(walk.merged);
-        whole.blind.extend(walk.blind);
+        if !walk.blind.is_empty() {
+            wallet_blind.insert(*wallet, walk.blind);
+        }
         whole.truncated_at = whole.truncated_at.max(walk.truncated_at);
         match walk.outcome {
             WalkOutcome::Covered(one) => {
@@ -345,7 +384,10 @@ pub async fn walk_wallets(
     if let (WalkOutcome::Covered(_), Some(covered)) = (&whole.outcome, covered) {
         whole.outcome = WalkOutcome::Covered(covered);
     }
-    whole
+    ScopedWalk {
+        walk: whole,
+        wallet_blind,
+    }
 }
 
 /// The floor of a walk read at `through` from `watermark`: the watermark, or 2 h before
@@ -632,7 +674,7 @@ pub enum Seen {
     /// The full feed only, at a time the taker walk covered.
     FullOnly,
     /// The full feed only, at a time the taker walk did not cover (after it failed, or where it
-    /// rejected rows), so its absence there says nothing.
+    /// rejected rows that may be its wallet's), so its absence there says nothing.
     FullUnchecked,
 }
 
@@ -650,9 +692,20 @@ impl Seen {
 }
 
 /// The rows of `read` by key, in first-seen order: every taker-feed row, and the full-feed rows of
-/// `followed` wallets.
+/// `followed` wallets. The taker walk's blind spans may hide any wallet's rows.
 #[must_use]
 pub fn group(read: &Read, followed: &BTreeSet<Wallet>) -> Vec<RowGroup> {
+    group_scoped(read, followed, &BTreeMap::new())
+}
+
+/// [`group`], where the taker walk's spans in `wallet_blind` (its [`ScopedWalk::wallet_blind`])
+/// may hide only their own wallet's rows, and its own [`Walk::blind`] spans any wallet's.
+#[must_use]
+pub fn group_scoped(
+    read: &Read,
+    followed: &BTreeSet<Wallet>,
+    wallet_blind: &BTreeMap<Wallet, Vec<Blind>>,
+) -> Vec<RowGroup> {
     let mut groups: Vec<RowGroup> = Vec::new();
     let mut index: HashMap<RowKey, usize> = HashMap::new();
     let mut slot = |groups: &mut Vec<RowGroup>, key: RowKey| -> usize {
@@ -706,10 +759,18 @@ pub fn group(read: &Read, followed: &BTreeSet<Wallet>) -> Vec<RowGroup> {
             (false, true) => Seen::Taker,
             (false, false) => Seen::TakerAndFull,
             (true, _) => {
+                let own: &[Blind] = wallet_blind
+                    .get(&group.key.wallet)
+                    .map_or(&[], Vec::as_slice);
                 let checked = taker_window.is_some_and(|window| {
                     group.full.iter().all(|row| {
                         window.contains(row.at)
-                            && !read.taker.blind.iter().any(|gap| gap.contains(row.at))
+                            && !read
+                                .taker
+                                .blind
+                                .iter()
+                                .chain(own)
+                                .any(|gap| gap.contains(row.at))
                     })
                 });
                 if checked {
