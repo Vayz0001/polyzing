@@ -134,8 +134,8 @@ cannot expose metrics to the internet. Two consequences:
 with the same path. It exists for tests against a fake Discord. Do not set it to reach Discord
 through an HTTP proxy.
 
-Use [Discord webhooks](discord.md) for channel notifications. A bot token is not needed;
-the Discord bot is not available in this version.
+Use [Discord webhooks](discord.md) for channel notifications; they need no bot token. The Discord
+bot needs one, set with `POLYZING_DISCORD_TOKEN_FILE` ([Configuration](configuration.md)).
 
 ## Backups and the master key
 
