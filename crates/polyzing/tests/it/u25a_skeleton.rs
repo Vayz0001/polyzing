@@ -538,22 +538,25 @@ impl Spawners {
     const MAX_CHILDREN: u32 = 20_000;
 
     fn start(count: usize) -> Self {
-        let spawning = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let threads = (0..count)
-            .map(|_| {
-                let spawning = Arc::clone(&spawning);
-                std::thread::spawn(move || {
-                    for _ in 0..Self::MAX_CHILDREN {
-                        if !spawning.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let status = std::process::Command::new("true").status();
-                        assert!(status.is_ok_and(|status| status.success()));
+        // The guard exists before the first thread, so a spawn that panics midway still stops
+        // and joins the threads already started.
+        let mut spawners = Self {
+            spawning: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            threads: Vec::with_capacity(count),
+        };
+        for _ in 0..count {
+            let spawning = Arc::clone(&spawners.spawning);
+            spawners.threads.push(std::thread::spawn(move || {
+                for _ in 0..Self::MAX_CHILDREN {
+                    if !spawning.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
                     }
-                })
-            })
-            .collect();
-        Self { spawning, threads }
+                    let status = std::process::Command::new("true").status();
+                    assert!(status.is_ok_and(|status| status.success()));
+                }
+            }));
+        }
+        spawners
     }
 }
 
