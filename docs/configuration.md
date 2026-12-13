@@ -19,8 +19,8 @@ Set environment variables before starting PolyZing. `polyzing config check` vali
 | `POLYZING_LIMIT_ANY_RULES` | `200` | Rules with unrestricted subjects per tenant. |
 | `POLYZING_LIMIT_WALLETS` | `unlimited` | Followed wallets. |
 | `POLYZING_LIMIT_MARKETS` | `unlimited` | Followed markets. |
-| `POLYZING_LIMIT_BOOK_TOKENS` | `unlimited` | Book tokens; built-in market feeds are not yet available. |
-| `POLYZING_LIMIT_DETECTORS_PER_TOKEN` | `16` | Distinct book detectors per token; built-in market feeds are not yet available. |
+| `POLYZING_LIMIT_BOOK_TOKENS` | `unlimited` | Book tokens. |
+| `POLYZING_LIMIT_DETECTORS_PER_TOKEN` | `16` | Distinct book detectors per token. |
 | `POLYZING_LIMIT_DESTINATIONS` | `unlimited` | Destinations per tenant. |
 | `POLYZING_LIMIT_DESTINATION_KINDS` | `all` | Allowed kinds. To restrict the current kinds, use `webhook`, `discord_webhook`, `discord_bot_channel`, or several separated by commas. |
 | `POLYZING_LIMIT_SOURCES` | `unlimited` | Connector sources per tenant. |
@@ -35,8 +35,8 @@ Set environment variables before starting PolyZing. `polyzing config check` vali
 | `POLYZING_RETENTION_SUPPRESSIONS_DAYS` | `7` | Recorded suppressions. |
 | `POLYZING_RETENTION_RULE_COUNTERS_DAYS` | `400` | Daily rule counters. |
 | `POLYZING_RETENTION_USAGE_DAYS` | `400` | Daily usage totals. |
-| `POLYZING_RETENTION_PUBLIC_EVENTS_DAYS` | `90` | Unreferenced public events; built-in market feeds are not yet available. |
-| `POLYZING_SOURCES` | `auto` | Polymarket source parts allowed to run: `auto` (all), `none`, or a comma-separated list of part names as the health page shows them. A part runs only while a rule (active or shadow) needs it, so this can only switch parts off. One exception to rule demand: a market search in the rule editor runs `gamma_catalogue` for 10 minutes. |
+| `POLYZING_RETENTION_PUBLIC_EVENTS_DAYS` | `90` | Unreferenced public events. |
+| `POLYZING_SOURCES` | `auto` | Polymarket source parts allowed to run: `auto` (all), `none`, or a comma-separated list of part names as the health page shows them. A part runs only while a rule (active or shadow) needs it, so this can only switch parts off. Exceptions to rule demand: when `gamma_catalogue` is enabled, a market search (`GET /v1/markets`) or pasting market URLs into a list runs it for 10 minutes; a connector event that names a market token can trigger a Data API lookup, even with `none`; and known or unknown market conditions may be refreshed on Gamma while the catalogue runs. See [Privacy](privacy.md). |
 | `POLYZING_RPC_WSS` | publicnode, dRPC | Comma-separated Polygon RPC WebSocket endpoints, one per provider. `wss://` only; `ws://` is accepted for loopback addresses. Treat as a secret when it carries a key. The chain source connects to them only while a rule needs it. |
 | `POLYZING_RPC_HTTPS` | publicnode, dRPC | The providers' HTTPS endpoints, in the same order as `POLYZING_RPC_WSS`; set both lists or neither. `https://` only; `http://` is accepted for loopback addresses. |
 | `POLYZING_RPC_HOT` | `1` | How many providers, from the first, carry the live subscriptions; the rest stand by. 1 up to the number of providers, and at most one may stand by, so with three providers it must be at least 2. |
