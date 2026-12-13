@@ -10,9 +10,12 @@
 //!   wallet whose read fails fails it. So it stands for the global walk filtered to the followed
 //!   wallets, and everything below holds unchanged: one `reconciled_through` per feed, shared by
 //!   both ways of reading, so the switch across [`PER_WALLET_MAX`] and a restart carry it as it
-//!   is. An unfollowed wallet's held rows, judgements and unmatched chain legs go at the next
-//!   turn, also when no wallet is left; while none is, both marks move on without a read, so a
-//!   wallet followed again is not read back over that time.
+//!   is. Only a row that does not parse tells more here: one in a wallet's own taker read is that
+//!   wallet's or a sibling's, so the time around it is blind for that wallet's rows alone, where
+//!   on the global walk it is blind for every wallet's. An unfollowed wallet's held rows,
+//!   judgements and unmatched chain legs go at the next turn, also when no wallet is left; while
+//!   none is, both marks move on without a read, so a wallet followed again is not read back over
+//!   that time.
 //! - **Compared.** Followed wallets' full-feed rows against their legs of either role, since the
 //!   feeds carry no role (A §3.4); the taker feed only tells their role. S1 is not reconciled:
 //!   chain logs are primary for it (A §3.2), so nothing here walks the taker feed for it, and
@@ -80,7 +83,13 @@
 //!   2 s)`, held below every row still owed an answer, and goes out as a `FactsItem::Cursor`
 //!   after the facts it covers. The 60 s publication lag lets a row the API publishes late be
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
-//!   again. A feed never reconciled starts 60 s before the reconciler first started.
+//!   again. A feed never reconciled starts 60 s before the reconciler first started, or at the
+//!   other feed's stored mark when that is earlier, since a crash between the two marks' writes
+//!   can store one alone. That floor is stored before the feed's first walk: a run whose every
+//!   read fails stores no other mark, and a restart starting again at its own start would skip
+//!   the rows published meanwhile. It claims nothing past where the walks start; this run still
+//!   reconciles the feed for the first time (see below), and a restart resumes from the floor as
+//!   from any stored mark.
 //! - **Bounded walks.** A hold keeps `reconciled_through` back so a restart reads the row again,
 //!   but a walk reads back only to what this run already read and judged: a held row it does not
 //!   read is judged again from the rows it was held with. So a row waiting on its receipt, for up
@@ -104,12 +113,13 @@
 //!   published before that look. A row more than [`REREAD_BACK`] below what was read when its
 //!   look is due is not read again: one the full feed alone showed is counted `role_unknown`.
 //!   A row whose taker row does not parse is not taken for a maker's fill: it waits for a read
-//!   that parses it, and is counted `role_unknown` when none comes. A case that needs such a
-//!   rejected taker row and another fault at the same time is left as it falls; rejected rows
-//!   are counted and logged. The same holds for size: a further fill of a held key that the feed
-//!   publishes after the key's last reread is not in its leg, which goes at the size read by
-//!   then. Reading back to it would mean walking from the held mark, the unbounded walk this
-//!   bound replaces.
+//!   that parses it, and is counted `role_unknown` when none comes. On the global walk such a
+//!   row names no wallet, so every followed wallet's full-feed row at its time waits the same
+//!   way. A case that needs such a rejected taker row and another fault at the same time is left
+//!   as it falls; rejected rows are counted and logged. The same holds for size: a further fill
+//!   of a held key that the feed publishes after the key's last reread is not in its leg, which
+//!   goes at the size read by then. Reading back to it would mean walking from the held mark, the
+//!   unbounded walk this bound replaces.
 //! - **Before the chain covered it.** A feed reconciled for the first time reads rows from the
 //!   minute before this run started, when no chain filter covered them yet (the filters start
 //!   with the app). Such a row, older than the earliest its wallet's filter can have begun
@@ -121,7 +131,7 @@
 //!   first read the cursor past the block, or no stored block, rows are compared as usual. So is
 //!   a row with a provisional leg.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -151,8 +161,8 @@ use crate::chain::finality::leg_identity;
 use crate::chain::pipeline::{ChainTask, ReceiptLeg, ReceiptReply, ReceiptRequest, retraction};
 use crate::data_api::client::PageLimit;
 use crate::data_api::feeds::{
-    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey, Seen,
-    TradePages, Walk, WalkOutcome, group, walk, walk_wallets,
+    Cadence, Covered, LegBuilder, LegError, MAX_WALK_BACK, Reached, Read, RowGroup, RowKey,
+    ScopedWalk, Seen, TradePages, Walk, WalkOutcome, group_scoped, walk, walk_wallets_scoped,
 };
 
 /// How far below the chain cursor's block time a row must be to be compared (A §3.8).
@@ -569,7 +579,8 @@ struct State<S> {
     /// or held here with its rows. Walks read back only to it, whatever holds keep
     /// `reconciled_through` below it, so a row that waits does not make them grow.
     read_through: Option<UtcMillis>,
-    /// Which feeds this run reconciles for the first time, once `marks` were read.
+    /// Which feeds this run reconciles for the first time, once `marks` were read: decided by
+    /// the store alone, so the floor this run stores before its first walk leaves it set.
     first: Feeds,
     /// Which feeds have a `reconciled_through` in the store: read there, or sent by this run.
     /// Unlike `first`, it turns true once this run sends a feed its first mark.
@@ -669,6 +680,7 @@ where
             self.count(Count::FailedRead);
             return Ok(());
         };
+        self.store_floors(marks).await?;
         let now = self.deps.clock.now();
         self.scan(cursor, &followed, now).await;
         // A feed reconciled through the eligible time has nothing to compare until the cursor
@@ -698,7 +710,10 @@ where
                 due(TradeFeed::Full),
             )
             .await;
-        let taker = self
+        let ScopedWalk {
+            walk: taker,
+            wallet_blind,
+        } = self
             .walk(
                 &followed,
                 TradeFeed::Taker,
@@ -706,14 +721,17 @@ where
                 due(TradeFeed::Taker),
             )
             .await;
-        let both = Read { full, taker };
+        let both = Read {
+            full: full.walk,
+            taker,
+        };
         self.count(Count::Read);
         let (Some(taker), Some(full)) = (both.taker.covered(), both.full.covered()) else {
             self.count(Count::FailedRead);
             return Ok(());
         };
         let mut rows = Rows {
-            groups: group(&both, &followed)
+            groups: group_scoped(&both, &followed, &wallet_blind)
                 .into_iter()
                 .filter(|group| {
                     group_at(group) <= eligible
@@ -915,35 +933,41 @@ where
     }
 
     /// `feed` read newest first back to `mark` when `due`: each of the `followed` wallets' own
-    /// feed while there are at most [`PER_WALLET_MAX`] of them, else the global one. When not
-    /// `due`, a walk that read nothing and covers nothing, so no row is inferred absent from it.
+    /// feed while there are at most [`PER_WALLET_MAX`] of them, each wallet's blind spans kept
+    /// with it, else the global one. When not `due`, a walk that read nothing and covers nothing,
+    /// so no row is inferred absent from it.
     async fn walk(
         &self,
         followed: &BTreeSet<Wallet>,
         feed: TradeFeed,
         mark: UtcMillis,
         due: bool,
-    ) -> Walk {
+    ) -> ScopedWalk {
         let (feeds, clock, limit) = (&*self.deps.feeds, &*self.deps.clock, self.deps.limit);
         if due && followed.len() <= PER_WALLET_MAX {
-            return walk_wallets(feeds, clock, followed, feed, limit, Some(mark)).await;
+            return walk_wallets_scoped(feeds, clock, followed, feed, limit, Some(mark)).await;
         }
-        if due {
-            return walk(feeds, clock, feed, limit, Some(mark)).await;
-        }
-        Walk {
-            feed,
-            rows: Vec::new(),
-            pages: 0,
-            rejected: 0,
-            truncated_at: None,
-            blind: Vec::new(),
-            merged: 0,
-            outcome: WalkOutcome::Covered(Covered {
-                after: mark,
-                through: mark,
-                reached: Reached::Watermark,
-            }),
+        let walk = if due {
+            walk(feeds, clock, feed, limit, Some(mark)).await
+        } else {
+            Walk {
+                feed,
+                rows: Vec::new(),
+                pages: 0,
+                rejected: 0,
+                truncated_at: None,
+                blind: Vec::new(),
+                merged: 0,
+                outcome: WalkOutcome::Covered(Covered {
+                    after: mark,
+                    through: mark,
+                    reached: Reached::Watermark,
+                }),
+            }
+        };
+        ScopedWalk {
+            walk,
+            wallet_blind: BTreeMap::new(),
         }
     }
 
@@ -965,8 +989,9 @@ where
     /// With no wallet followed no row is wanted: both marks move as a walk that read nothing would
     /// move them, to the read less [`PUBLICATION_LAG`] and no later than the cursor allows, so a
     /// wallet followed later is not read back over the time nobody followed it. A mark in the store,
-    /// read there or sent by this run, goes out like any other, so a restart keeps it; one never
-    /// stored stays unstored, since a restart starts it again at its own start. Nothing is read. With no chain cursor they wait.
+    /// read there or sent by this run, goes out like any other, so a restart keeps it; one not
+    /// stored yet, while no turn with a followed wallet has stored its floor, stays unstored,
+    /// since a restart starts it again at its own start. Nothing is read. With no chain cursor they wait.
     async fn pass_unfollowed(&mut self) -> Result<(), EngineStopped> {
         let Some(cursor) = self.cursor().await else {
             return Ok(());
@@ -1005,7 +1030,8 @@ where
     }
 
     /// `reconciled_through` of both feeds, read once from the store; a feed never reconciled
-    /// starts [`PUBLICATION_LAG`] before the reconciler started. `None` while the store fails.
+    /// starts [`PUBLICATION_LAG`] before the reconciler started, or at the other feed's stored
+    /// mark when that is earlier. `None` while the store fails.
     async fn marks(&mut self) -> Option<Marks> {
         if let Some(marks) = self.marks {
             return Some(marks);
@@ -1039,12 +1065,37 @@ where
             taker: taker.is_some(),
             full: full.is_some(),
         };
+        // The two marks are separate jobs on the facts lane, which may commit in separate
+        // batches: a feed with no mark beside one with a mark may have lost its own to a crash in
+        // between, so it starts no later than the other's, or it would skip the rows since.
+        let floor = |other: Option<UtcMillis>| other.map_or(fresh, |other| other.min(fresh));
         let marks = Marks {
-            taker: taker.unwrap_or(fresh),
-            full: full.unwrap_or(fresh),
+            taker: taker.unwrap_or_else(|| floor(full)),
+            full: full.unwrap_or_else(|| floor(taker)),
         };
         self.marks = Some(marks);
         Some(marks)
+    }
+
+    /// Stores the mark in `marks` of each feed with none in the store, before a walk reads from
+    /// it: a run whose every read fails would otherwise leave none, and a restart would start
+    /// again at its own start, past the rows published meanwhile. The mark is where the walks
+    /// start, so it claims nothing past what they read from. Turns without a followed wallet store
+    /// nothing (see [`State::pass_unfollowed`]).
+    async fn store_floors(&mut self, marks: Marks) -> Result<(), EngineStopped> {
+        for feed in [TradeFeed::Taker, TradeFeed::Full] {
+            if !self.stored.of(feed) {
+                self.deps
+                    .facts
+                    .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+                        feed,
+                        through: marks.of(feed),
+                    }))
+                    .await?;
+                self.stored.set(feed);
+            }
+        }
+        Ok(())
     }
 
     /// Notes the chain legs below the cursor not noted yet, from the cursor at the first read
