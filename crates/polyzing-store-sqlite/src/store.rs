@@ -7,8 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use polyzing_core::clock::Clock;
+use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::ids::Seq;
 use polyzing_store::error::{StoreError, StoreResult};
 use rusqlite::Connection;
@@ -18,7 +19,7 @@ use crate::migrate::{self, MIGRATIONS};
 use crate::outbox::QueueChanges;
 use crate::pragmas::{self, PragmaError};
 use crate::read_pool::{EngineReader, READ_TIME_LIMIT, ReadPool};
-use crate::writer::{ErrorClass, Writer, WriterHandle, classify};
+use crate::writer::{ErrorClass, STOP_CHECKPOINT_BUSY_TIMEOUT, Writer, WriterHandle, classify};
 
 /// The columns that hold a committed `seq` (A §10.2): assigned to events and alert transitions
 /// (migration 0002), kept in `retention_marks` once the pruner has removed every row up to it,
@@ -30,6 +31,20 @@ const SEQ_COLUMNS: [(&str, &str); 4] = [
     ("retention_marks", "pruned_through_seq"),
     ("instance", "seq_floor"),
 ];
+
+/// How long before its deadline [`SqliteStore::close_by`] cuts short the writer's WAL checkpoint
+/// on stop, leaving the writer time to end SQLite's busy wait, which an interrupt cannot cut, and
+/// to close the connection.
+pub const CHECKPOINT_CUT_MARGIN: Duration = Duration::from_secs(1);
+
+const _: () = assert!(
+    CHECKPOINT_CUT_MARGIN.as_millis() > STOP_CHECKPOINT_BUSY_TIMEOUT.as_millis(),
+    "the margin must outlast the checkpoint's busy wait"
+);
+
+/// How often [`SqliteStore::close_by`] cuts again after its first cut, since SQLite drops an
+/// interrupt that arrives just before the checkpoint statement starts.
+const CUT_AGAIN_EVERY: Duration = Duration::from_millis(50);
 
 /// The SQLite implementation of the polyzing-store traits. Cheap to clone; every clone shares
 /// one writer, read pool, engine reader and maintenance thread.
@@ -43,6 +58,8 @@ pub struct SqliteStore {
     queue: QueueChanges,
     /// The writer's owning side, taken by [`SqliteStore::close`].
     owner: Arc<Mutex<Option<Writer>>>,
+    /// For [`SqliteStore::close_by`]'s deadline.
+    clock: Arc<dyn Clock>,
 }
 
 impl SqliteStore {
@@ -67,7 +84,7 @@ impl SqliteStore {
     fn open_blocking(path: PathBuf, clock: Arc<dyn Clock>) -> StoreResult<Self> {
         let start = prepare(&path, clock.as_ref())?;
         let writer = Writer::spawn(&path, start)?;
-        let reads = ReadPool::open(&path, clock, READ_TIME_LIMIT)?;
+        let reads = ReadPool::open(&path, Arc::clone(&clock), READ_TIME_LIMIT)?;
         let engine = EngineReader::open(&path)?;
         let maintenance = Maintenance::spawn(&path, Arc::new(DfFreeSpace::default()))?;
         Ok(Self {
@@ -78,6 +95,7 @@ impl SqliteStore {
             maintenance,
             queue: QueueChanges::new(),
             owner: Arc::new(Mutex::new(Some(writer))),
+            clock,
         })
     }
 
@@ -118,24 +136,53 @@ impl SqliteStore {
         &self.maintenance
     }
 
-    /// Shuts the writer down after its queued jobs and stops the maintenance thread; from then
-    /// on every clone's writes and maintenance answer [`StoreError::Closed`]. Read connections
-    /// close with the last clone.
+    /// Shuts the writer down after its queued jobs and its WAL checkpoint on stop
+    /// ([`Writer::shutdown`]) and stops the maintenance thread; from then on every clone's writes
+    /// and maintenance answer [`StoreError::Closed`]. Read connections close with the last clone.
     ///
     /// # Errors
     ///
     /// [`StoreError::Fatal`] when the writer had stopped on a fatal error, and
     /// [`StoreError::Closed`] when it was closed already.
     pub async fn close(&self) -> StoreResult<()> {
-        let writer = self
-            .owner
+        let stopped = self.take_writer()?.shutdown().await;
+        self.maintenance.close().await;
+        stopped
+    }
+
+    /// [`SqliteStore::close`] for a shutdown that must end by `deadline` on the store's clock:
+    /// from [`CHECKPOINT_CUT_MARGIN`] before it, the WAL checkpoint on stop is skipped if it has
+    /// not started and cut short if it runs. Committing the queued jobs is never cut.
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteStore::close`].
+    pub async fn close_by(&self, deadline: UtcMillis) -> StoreResult<()> {
+        let writer = self.take_writer()?;
+        let cut = writer.checkpoint_cut();
+        let stopping = writer.shutdown();
+        tokio::pin!(stopping);
+        let mut cut_at = deadline.saturating_sub(CHECKPOINT_CUT_MARGIN);
+        let stopped = loop {
+            tokio::select! {
+                stopped = &mut stopping => break stopped,
+                () = self.clock.sleep_until(cut_at) => {
+                    cut.cut();
+                    cut_at = self.clock.now().saturating_add(CUT_AGAIN_EVERY);
+                }
+            }
+        };
+        self.maintenance.close().await;
+        stopped
+    }
+
+    /// The writer's owning side, once: a second close finds it gone.
+    fn take_writer(&self) -> StoreResult<Writer> {
+        self.owner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .ok_or(StoreError::Closed)?;
-        let stopped = writer.shutdown().await;
-        self.maintenance.close().await;
-        stopped
+            .ok_or(StoreError::Closed)
     }
 }
 

@@ -31,8 +31,9 @@ pub enum PragmaError {
 /// lose acknowledged commits on power loss), foreign keys, `journal_size_limit` and
 /// `wal_autocheckpoint=0`.
 ///
-/// The writer never checkpoints, so no commit pays for one: checkpoints belong to the maintenance
-/// connection (U06b, A §10.1), and without it the WAL grows until the last connection closes.
+/// The writer never checkpoints while it runs, so no commit pays for one: checkpoints belong to the
+/// maintenance connection (U06b, A §10.1), and the writer runs only one, on a clean stop, after its
+/// last commit (`crate::writer`).
 ///
 /// # Errors
 ///

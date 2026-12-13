@@ -1,0 +1,231 @@
+//! U61: a clean stop runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer after its last commit,
+//! so the WAL does not stay behind at its full size; a busy or cut-short checkpoint never fails
+//! the stop or loses a committed row.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use polyzing_core::clock::UtcMillis;
+use polyzing_core::ids::Seq;
+use polyzing_store_sqlite::store::{CHECKPOINT_CUT_MARGIN, SqliteStore};
+use polyzing_store_sqlite::writer::{WriteLane, Writer, WriterHandle, WriterOptions};
+use polyzing_testkit::clock::ManualClock;
+use rusqlite::Connection;
+use tokio::sync::oneshot;
+
+use crate::u06a_writer::{JobResult, database};
+
+/// Rows per filling job and their size: about 4 MiB a job, well past one WAL page.
+const ROWS_PER_JOB: u32 = 1_000;
+const ROW_BYTES: u32 = 4_096;
+const JOBS: u32 = 4;
+
+/// A bound on a stop that must not hang.
+const STOP_GUARD: Duration = Duration::from_secs(30);
+
+async fn create_log(writer: &WriterHandle) -> JobResult<()> {
+    writer
+        .run(WriteLane::Control, |tx, _| -> JobResult<()> {
+            tx.execute_batch(
+                "CREATE TABLE log (n INTEGER PRIMARY KEY, body BLOB NOT NULL) STRICT",
+            )?;
+            Ok(())
+        })
+        .await
+}
+
+/// Commits [`JOBS`] jobs of [`ROWS_PER_JOB`] rows of [`ROW_BYTES`] random bytes.
+async fn fill(writer: &WriterHandle) -> JobResult<()> {
+    for _ in 0..JOBS {
+        writer
+            .run(WriteLane::Facts, |tx, _| -> JobResult<()> {
+                tx.execute(
+                    "WITH RECURSIVE i(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM i WHERE k < ?1)
+                     INSERT INTO log (body) SELECT randomblob(?2) FROM i",
+                    (ROWS_PER_JOB, ROW_BYTES),
+                )?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+fn wal(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+/// The WAL's size in bytes; a missing WAL is empty.
+fn wal_bytes(path: &Path) -> u64 {
+    fs::metadata(wal(path)).map_or(0, |meta| meta.len())
+}
+
+fn rows(path: &Path) -> rusqlite::Result<i64> {
+    let conn = Connection::open(path)?;
+    conn.query_row("SELECT count(*) FROM log", [], |row| row.get(0))
+}
+
+const EVERY_ROW: i64 = (ROWS_PER_JOB * JOBS) as i64;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_stop_truncates_the_wal_while_readers_stay_open() {
+    let (_dir, path) = database().unwrap();
+    let clock = Arc::new(ManualClock::new(UtcMillis::UNIX_EPOCH));
+    let store = SqliteStore::open(&path, clock).await.unwrap();
+    create_log(store.writer()).await.unwrap();
+    fill(store.writer()).await.unwrap();
+    let before = wal_bytes(&path);
+    assert!(
+        before > u64::from(ROWS_PER_JOB * ROW_BYTES),
+        "the WAL holds {before} bytes"
+    );
+
+    // The store's read connections stay open after close, as in the app, so closing the write
+    // connection is not the last close that would checkpoint on its own.
+    tokio::time::timeout(STOP_GUARD, store.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wal_bytes(&path),
+        0,
+        "the WAL was {before} bytes before the stop"
+    );
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+    drop(store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_a_reader_blocks_does_not_fail_the_stop_or_lose_a_row() {
+    let (_dir, path) = database().unwrap();
+    let options = WriterOptions {
+        busy_timeout: Duration::from_millis(1),
+        ..WriterOptions::default()
+    };
+    let writer = Writer::spawn_with(&path, Seq::ZERO, options).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+    fill(&handle).await.unwrap();
+
+    // A read transaction that started after the writes keeps the WAL in use: the checkpoint can
+    // copy every frame but not restart or truncate the WAL, and reports busy.
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let seen: i64 = reader
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(seen, EVERY_ROW);
+
+    let stopped = tokio::time::timeout(STOP_GUARD, writer.shutdown()).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert!(
+        wal_bytes(&path) > 0,
+        "a busy checkpoint cannot truncate the WAL"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_cut_before_the_stop_leaves_the_wal_and_every_row_for_the_next_start() {
+    let (_dir, path) = database().unwrap();
+    let writer = Writer::spawn(&path, Seq::ZERO).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+    fill(&handle).await.unwrap();
+    // Idle after one read, like the store's read pool: it keeps the write connection's close from
+    // being the last, which would checkpoint on its own.
+    let idle = Connection::open(&path).unwrap();
+    let seen: i64 = idle
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(seen, EVERY_ROW);
+    let before = wal_bytes(&path);
+
+    writer.checkpoint_cut().cut();
+    let stopped = tokio::time::timeout(STOP_GUARD, writer.shutdown()).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert_eq!(wal_bytes(&path), before);
+    drop(idle);
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_by_cuts_the_checkpoint_near_the_deadline_but_commits_every_queued_job() {
+    let (_dir, path) = database().unwrap();
+    let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
+    let store = SqliteStore::open(&path, Arc::new(manual.clone()))
+        .await
+        .unwrap();
+    create_log(store.writer()).await.unwrap();
+    fill(store.writer()).await.unwrap();
+
+    // A job holds the writer, so the cut lands while the queue is still being committed.
+    let (release, held) = mpsc::channel::<()>();
+    let (started_tx, started) = oneshot::channel();
+    let writer = store.writer().clone();
+    let last = tokio::spawn(async move {
+        writer
+            .run(WriteLane::Control, move |tx, _| -> JobResult<()> {
+                let _told = started_tx.send(());
+                let _released = held.recv();
+                tx.execute("INSERT INTO log (body) VALUES (x'00')", [])?;
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(STOP_GUARD, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = wal_bytes(&path);
+
+    let cut_in = Duration::from_secs(1);
+    let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
+    let closing = store.clone();
+    let closed = tokio::spawn(async move { closing.close_by(deadline).await });
+    manual.wait_for_sleepers(1).await;
+    manual.advance(cut_in);
+    // The cut re-arms its wait once it has cut.
+    manual.wait_for_sleepers(1).await;
+    release.send(()).unwrap();
+
+    tokio::time::timeout(STOP_GUARD, last)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(STOP_GUARD, closed)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        wal_bytes(&path) >= before,
+        "the checkpoint ran after the cut"
+    );
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW + 1);
+    drop(store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_by_a_distant_deadline_truncates_the_wal() {
+    let (_dir, path) = database().unwrap();
+    let clock = Arc::new(ManualClock::new(UtcMillis::UNIX_EPOCH));
+    let store = SqliteStore::open(&path, clock).await.unwrap();
+    create_log(store.writer()).await.unwrap();
+    fill(store.writer()).await.unwrap();
+
+    let deadline = UtcMillis::UNIX_EPOCH.saturating_add(Duration::from_secs(10));
+    tokio::time::timeout(STOP_GUARD, store.close_by(deadline))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wal_bytes(&path), 0);
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+    drop(store);
+}

@@ -180,7 +180,8 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    whatever the range returned, which adds 929 MB.
 8. **WAL after a clean stop.** After the ingest benchmark the app stopped and left a WAL of about
    650 MB beside a 68 MB database (the store runs with `wal_autocheckpoint=0`). This is not a
-   budget.
+   budget. Since U61 a clean stop runs `wal_checkpoint(TRUNCATE)` on the writer after its last
+   commit, so the WAL is left empty; see owner question 5.
 9. **Helper copies.** The percentile helper is repeated in four bench files and U06b's
    `create_log`/`fill` in `u39_bench_backup`, because U39 owns only its own files. A shared
    testkit helper would need the owner's approval.
@@ -212,6 +213,11 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    still open when the backup returns counts only up to that moment, so a long stall that begins
    during a short backup can pass. Confirm the bound or give one.
 5. **WAL size after a clean stop.** Should a clean stop run a checkpoint? About 650 MB of WAL was
-   left after 22,000 alerts.
+   left after 22,000 alerts. **Decided: yes (U61).** On a clean stop (SIGTERM, SIGINT, or the
+   stop before an exit 75 restart while the writer still runs) the writer runs one
+   `wal_checkpoint(TRUNCATE)` after its last commit and logs the outcome once. It waits at most
+   500 ms for readers and is cut short 1 s before the 10 s shutdown limit; a checkpoint that a
+   reader blocks, that is cut short, or that fails leaves the WAL in place, and the next start
+   recovers from it.
 6. **Bursts under load.** At load 7-8 a third of a 2,000 burst was answered 503. Is a burst
    that the app spreads with 503 and `Retry-After` within the budget?
