@@ -47,6 +47,8 @@ pub(crate) const START: UtcMillis = UtcMillis::from_millis(1_764_504_000_000);
 /// The block before every followed wallet's coverage: where seeds are read.
 pub(crate) const SEED: u64 = 1_000;
 const WINDOW: u64 = 95;
+/// The longest [`Harness::until`] waits while reads progress, so a walk that never ends fails.
+const UNTIL_CEILING: Duration = Duration::from_secs(180);
 pub(crate) const CTF_EXCHANGE: &str = "0xe111180000d2663c0091e4f400237545b87b996b";
 pub(crate) const CONDITIONAL_TOKENS: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
 
@@ -472,20 +474,38 @@ impl Harness {
         self.take(out);
     }
 
-    /// Ticks at the same time until `check` holds, letting the tracker's own reads run.
+    /// Ticks at the same time until `check` holds, letting the tracker's own reads run. Waits in
+    /// 30 s windows and gives up after a window with no new Data API request, so a stall is
+    /// reported 30 to 60 s after the last request: a seed walks every OPEN page, and eleven pages
+    /// of 1,000 rows, served and parsed unoptimised, can take longer than that in all on a loaded
+    /// host, while each page takes a small part of it. Gives up after [`UNTIL_CEILING`] in all.
     pub(crate) async fn until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
-        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        let held = tokio::time::timeout(UNTIL_CEILING, async {
+            let mut asked = self.api.requests().len();
             loop {
-                let out = self.tracker.poll(self.now);
-                self.take(out);
-                if check(self) {
-                    return;
+                let waited = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let out = self.tracker.poll(self.now);
+                        self.take(out);
+                        if check(self) {
+                            return;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                if waited.is_ok() {
+                    return true;
                 }
-                tokio::task::yield_now().await;
+                let since = self.api.requests().len();
+                if since <= asked {
+                    return false;
+                }
+                asked = since;
             }
         })
         .await;
-        assert!(waited.is_ok(), "never: {what}");
+        assert!(matches!(held, Ok(true)), "never: {what}");
     }
 
     /// Follows `wallet` from the block after the seed and waits until it is live.
