@@ -19,7 +19,9 @@ use crate::migrate::{self, MIGRATIONS};
 use crate::outbox::QueueChanges;
 use crate::pragmas::{self, PragmaError};
 use crate::read_pool::{EngineReader, READ_TIME_LIMIT, ReadPool};
-use crate::writer::{ErrorClass, STOP_CHECKPOINT_BUSY_TIMEOUT, Writer, WriterHandle, classify};
+use crate::writer::{
+    ErrorClass, STOP_CHECKPOINT_BUSY_TIMEOUT, Writer, WriterHandle, WriterOptions, classify,
+};
 
 /// The columns that hold a committed `seq` (A §10.2): assigned to events and alert transitions
 /// (migration 0002), kept in `retention_marks` once the pruner has removed every row up to it,
@@ -75,15 +77,34 @@ impl SqliteStore {
     /// was applied or failed ([`migrate::MigrateError`] as the source), or a thread cannot start;
     /// [`StoreError::Fatal`] for an I/O, full-disk or corruption error while migrating.
     pub async fn open(path: &Path, clock: Arc<dyn Clock>) -> StoreResult<Self> {
+        Self::open_with(path, clock, WriterOptions::default()).await
+    }
+
+    /// [`SqliteStore::open`] with the writer sized by `writer`. A
+    /// [`WriterOptions::stop_checkpoint_busy_timeout`] longer than [`CHECKPOINT_CUT_MARGIN`] can
+    /// make [`SqliteStore::close_by`] overrun its deadline.
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteStore::open`].
+    pub async fn open_with(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        writer: WriterOptions,
+    ) -> StoreResult<Self> {
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || Self::open_blocking(path, clock))
+        tokio::task::spawn_blocking(move || Self::open_blocking(path, clock, writer))
             .await
             .map_err(|error| StoreError::Backend(error.into()))?
     }
 
-    fn open_blocking(path: PathBuf, clock: Arc<dyn Clock>) -> StoreResult<Self> {
+    fn open_blocking(
+        path: PathBuf,
+        clock: Arc<dyn Clock>,
+        options: WriterOptions,
+    ) -> StoreResult<Self> {
         let start = prepare(&path, clock.as_ref())?;
-        let writer = Writer::spawn(&path, start)?;
+        let writer = Writer::spawn_with(&path, start, options)?;
         let reads = ReadPool::open(&path, Arc::clone(&clock), READ_TIME_LIMIT)?;
         let engine = EngineReader::open(&path)?;
         let maintenance = Maintenance::spawn(&path, Arc::new(DfFreeSpace::default()))?;

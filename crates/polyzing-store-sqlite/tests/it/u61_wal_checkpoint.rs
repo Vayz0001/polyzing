@@ -3,13 +3,11 @@
 //! the stop or loses a committed row.
 
 use std::fs;
-use std::future::Future as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::task::{Context, Waker};
 use std::time::Duration;
 
-use polyzing_core::clock::UtcMillis;
+use polyzing_core::clock::{Clock, Interval, Sleep, UtcMillis};
 use polyzing_core::ids::Seq;
 use polyzing_store_sqlite::store::{CHECKPOINT_CUT_MARGIN, SqliteStore};
 use polyzing_store_sqlite::writer::{WriteLane, Writer, WriterHandle, WriterOptions};
@@ -27,9 +25,6 @@ const JOBS: u32 = 4;
 /// A bound on a stop that must not hang.
 const STOP_GUARD: Duration = Duration::from_secs(30);
 
-/// How long a test waits in real time to see that something does not happen.
-const NEGATIVE_WAIT: Duration = Duration::from_secs(2);
-
 /// How often a real-time wait checks its condition.
 const REAL_TIME_STEP: Duration = Duration::from_millis(10);
 
@@ -41,6 +36,37 @@ fn wait_real_time(limit: Duration, mut done: impl FnMut() -> bool) {
     while waited < limit && !done() {
         let _timed_out = nothing.recv_timeout(REAL_TIME_STEP);
         waited += REAL_TIME_STEP;
+    }
+}
+
+/// A clock whose reads and waits are moved apart: `now` follows `reads`, every wait follows
+/// `waits`, so a test can move time past a cutoff without waking the wait for it.
+#[derive(Clone, Debug)]
+struct SplitClock {
+    reads: ManualClock,
+    waits: ManualClock,
+}
+
+impl Default for SplitClock {
+    fn default() -> Self {
+        Self {
+            reads: ManualClock::new(UtcMillis::UNIX_EPOCH),
+            waits: ManualClock::new(UtcMillis::UNIX_EPOCH),
+        }
+    }
+}
+
+impl Clock for SplitClock {
+    fn now(&self) -> UtcMillis {
+        self.reads.now()
+    }
+
+    fn sleep_until(&self, deadline: UtcMillis) -> Sleep {
+        self.waits.sleep_until(deadline)
+    }
+
+    fn interval(&self, period: Duration) -> Interval {
+        self.waits.interval(period)
     }
 }
 
@@ -317,14 +343,16 @@ async fn the_high_water_mark_closes_before_the_checkpoint_on_stop_ends() {
     release.send(()).unwrap();
     // The web waits for this close before its own close grace starts, so it must not wait for
     // the checkpoint too.
-    let mut last = *commits.borrow();
-    tokio::time::timeout(STOP_GUARD, async {
-        while commits.changed().await.is_ok() {
-            last = *commits.borrow_and_update();
-        }
-    })
-    .await
-    .unwrap();
+    // The numbered job's group is the only one that moves the mark: one change, then the close.
+    tokio::time::timeout(STOP_GUARD, commits.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let last = *commits.borrow_and_update();
+    let closed = tokio::time::timeout(STOP_GUARD, commits.changed())
+        .await
+        .unwrap();
+    assert!(closed.is_err(), "the mark changed again instead of closing");
     assert!(
         !stopping.is_finished(),
         "the checkpoint still waits for the reader"
@@ -370,8 +398,8 @@ async fn close_by_a_deadline_already_past_never_starts_the_checkpoint() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_that_crosses_the_cutoff_never_starts_the_checkpoint() {
     let (_dir, path) = database().unwrap();
-    let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
-    let store = SqliteStore::open(&path, Arc::new(manual.clone()))
+    let clock = SplitClock::default();
+    let store = SqliteStore::open(&path, Arc::new(clock.clone()))
         .await
         .unwrap();
     create_log(store.writer()).await.unwrap();
@@ -398,27 +426,25 @@ async fn a_drain_that_crosses_the_cutoff_never_starts_the_checkpoint() {
 
     let cut_in = Duration::from_secs(1);
     let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
-    // Polled once by hand, which closes the queue and arms the cut's wait, then left alone: the
-    // cutoff passes while the job still holds the writer, and nothing runs close_by's loop, so
+    let closing = store.clone();
+    let closed = tokio::spawn(async move { closing.close_by(deadline).await });
+    // close_by has set the cutoff and waits for it.
+    tokio::time::timeout(STOP_GUARD, clock.waits.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    // The cutoff passes for every reader of the clock, while close_by's wait for it never ends:
     // only the cutoff the writer checks itself can stop the checkpoint from starting.
-    let mut closing = Box::pin(store.close_by(deadline));
-    assert!(
-        closing
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    manual.advance(cut_in);
+    clock.reads.advance(cut_in);
     release.send(()).unwrap();
+
     tokio::time::timeout(STOP_GUARD, last)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    // A checkpoint that started anyway would truncate the WAL well within this.
-    wait_real_time(NEGATIVE_WAIT, || wal_bytes(&path) < before);
-    tokio::time::timeout(STOP_GUARD, closing)
+    tokio::time::timeout(STOP_GUARD, closed)
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     assert!(
@@ -509,13 +535,18 @@ async fn a_cut_while_a_job_is_mid_statement_leaves_the_job_and_its_row_committed
 async fn close_by_interrupts_a_checkpoint_already_running_at_the_cutoff() {
     let (_dir, path) = database().unwrap();
     let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
-    let store = SqliteStore::open(&path, Arc::new(manual.clone()))
+    // Long enough that only the reader's commit below ends the checkpoint's wait.
+    let options = WriterOptions {
+        stop_checkpoint_busy_timeout: Duration::from_secs(3_600),
+        ..WriterOptions::default()
+    };
+    let store = SqliteStore::open_with(&path, Arc::new(manual.clone()), options)
         .await
         .unwrap();
     create_log(store.writer()).await.unwrap();
     fill(store.writer()).await.unwrap();
-    // A reader whose snapshot ends before the next writes: a running checkpoint first waits for
-    // it (500 ms, which no interrupt ends), then copies the frames before its snapshot.
+    // A reader whose snapshot ends before the next writes: the checkpoint waits for it before it
+    // may copy anything past that snapshot, and copies the frames before it once it may go on.
     let reader = Connection::open(&path).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     let seen: i64 = reader
@@ -527,15 +558,10 @@ async fn close_by_interrupts_a_checkpoint_already_running_at_the_cutoff() {
 
     let cut_in = Duration::from_secs(1);
     let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
-    let mut closing = Box::pin(store.close_by(deadline));
-    assert!(
-        closing
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
+    let closing = store.clone();
+    let closed = tokio::spawn(async move { closing.close_by(deadline).await });
     // A TRUNCATE checkpoint holds the WAL write lock from its start, so a write that cannot
-    // begin shows the checkpoint statement is running.
+    // begin shows the checkpoint statement is running; the reader keeps it there.
     let probe = Connection::open(&path).unwrap();
     probe.busy_timeout(Duration::ZERO).unwrap();
     let mut running = false;
@@ -551,9 +577,19 @@ async fn close_by_interrupts_a_checkpoint_already_running_at_the_cutoff() {
     });
     assert!(running, "the checkpoint never started");
 
-    manual.advance(cut_in);
-    tokio::time::timeout(STOP_GUARD, closing)
+    tokio::time::timeout(STOP_GUARD, manual.wait_for_sleepers(1))
         .await
+        .unwrap();
+    manual.advance(cut_in);
+    // close_by waits again only once it has cut.
+    tokio::time::timeout(STOP_GUARD, manual.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    reader.execute_batch("COMMIT").unwrap();
+
+    tokio::time::timeout(STOP_GUARD, closed)
+        .await
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -561,7 +597,6 @@ async fn close_by_interrupts_a_checkpoint_already_running_at_the_cutoff() {
         database_bytes,
         "the checkpoint copied pages after the cut"
     );
-    reader.execute_batch("COMMIT").unwrap();
     drop(probe);
     assert_eq!(rows(&path).unwrap(), 2 * EVERY_ROW);
     drop(store);
