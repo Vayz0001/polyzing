@@ -528,6 +528,42 @@ async fn the_setup_token_survives_restarts_until_setup_and_never_after() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_restart_is_not_refused_while_the_process_starts_children() {
+    // A child holds a duplicate of every descriptor from fork until exec closes the lock file's
+    // (it is close-on-exec); other tests in this binary start children all the time.
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let spawning = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let spawners: Vec<_> = (0..4)
+        .map(|_| {
+            let spawning = Arc::clone(&spawning);
+            std::thread::spawn(move || {
+                while spawning.load(std::sync::atomic::Ordering::Relaxed) {
+                    let status = std::process::Command::new("true").status().unwrap();
+                    assert!(status.success());
+                }
+            })
+        })
+        .collect();
+    let mut refused = None;
+    for _ in 0..20 {
+        match InProcess::start(in_process_env(&data).unwrap(), Arc::clone(&clock)).await {
+            Ok(app) => app.stop().await.unwrap().unwrap(),
+            Err(error) => {
+                refused = Some(error);
+                break;
+            }
+        }
+    }
+    spawning.store(false, std::sync::atomic::Ordering::Relaxed);
+    for spawner in spawners {
+        spawner.join().unwrap();
+    }
+    assert!(refused.is_none(), "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_exposed_or_unusable_setup_token_file_is_replaced() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");

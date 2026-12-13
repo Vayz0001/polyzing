@@ -17,8 +17,8 @@ pub const LOCK_FILE: &str = "polyzing.lock";
 /// The held instance lock; dropping it releases the lock.
 #[derive(Debug)]
 pub struct InstanceLock {
-    /// Holds the lock while open.
-    _file: File,
+    /// Holds the lock until unlocked on drop.
+    file: File,
     path: PathBuf,
 }
 
@@ -81,7 +81,7 @@ impl InstanceLock {
             .open(&path)
             .map_err(io_error(&path))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file, path }),
+            Ok(()) => Ok(Self { file, path }),
             Err(TryLockError::WouldBlock) => Err(LockError::Held { path }),
             Err(TryLockError::Error(source)) => Err(LockError::Io { path, source }),
         }
@@ -91,6 +91,17 @@ impl InstanceLock {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for InstanceLock {
+    /// Unlocks before the file closes. The lock belongs to the open file, which a child process
+    /// shares from fork until its exec closes the descriptor, so closing alone would leave the
+    /// lock held past this drop while any thread of the process is starting a child.
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(path = %self.path.display(), %error, "could not unlock the instance lock; closing the file releases it");
+        }
     }
 }
 
@@ -119,6 +130,19 @@ mod tests {
             InstanceLock::acquire(&data),
             Err(LockError::Held { .. })
         ));
+        drop(again);
+    }
+
+    #[test]
+    fn a_duplicate_of_the_descriptor_does_not_keep_the_lock_after_drop() {
+        // What a child process holds from fork until exec closes the close-on-exec descriptor.
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        let first = InstanceLock::acquire(&data).unwrap();
+        let duplicate = first.file.try_clone().unwrap();
+        drop(first);
+        let again = InstanceLock::acquire(&data).unwrap();
+        drop(duplicate);
         drop(again);
     }
 
