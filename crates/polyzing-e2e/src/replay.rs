@@ -2577,31 +2577,41 @@ impl Replay {
 ///
 /// [`ReplayError::Stuck`] when the app is not back at a wait within [`PATIENCE`].
 async fn quiesce(watched: &Watched) -> Result<(), ReplayError> {
+    let quiet = || !watched.wakes_by(watched.now()) && busy_threads().is_empty();
+    if idle_within(PATIENCE, quiet).await {
+        return Ok(());
+    }
+    let due = watched.wakes_by(watched.now());
+    let busy = busy_threads();
     let metrics = tokio::runtime::Handle::current().metrics();
-    let deadline = SystemClock.now().saturating_add(PATIENCE);
+    let queued = metrics.global_queue_depth();
+    let counts: Vec<u64> = (0..metrics.num_workers())
+        .map(|worker| metrics.worker_park_unpark_count(worker))
+        .collect();
+    Err(ReplayError::Stuck(format!(
+        "the app to be back at a wait: a sleep due not taken {due}, threads busy \
+         {busy:?}, tasks in the global queue {queued}, workers' park and unpark counts \
+         {counts:?} (odd: parked)"
+    )))
+}
+
+/// Whether, within `limit`, `quiet` holds and no task of the runtime but the caller runs or
+/// waits to run ([`idle_workers`]), alike in two looks a yield apart, so the caller's own worker
+/// ran what it had queued in between.
+async fn idle_within(limit: Duration, mut quiet: impl FnMut() -> bool) -> bool {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let deadline = SystemClock.now().saturating_add(limit);
     let mut last = None;
     let mut looks: u32 = 0;
     loop {
         tokio::task::yield_now().await;
-        let due = watched.wakes_by(watched.now());
-        let busy = busy_threads();
-        let look = (!due && busy.is_empty())
-            .then(|| idle_workers(&metrics))
-            .flatten();
+        let look = quiet().then(|| idle_workers(&metrics)).flatten();
         if look.is_some() && look == last {
-            return Ok(());
+            return true;
         }
         last = look;
         if SystemClock.now() >= deadline {
-            let queued = metrics.global_queue_depth();
-            let counts: Vec<u64> = (0..metrics.num_workers())
-                .map(|worker| metrics.worker_park_unpark_count(worker))
-                .collect();
-            return Err(ReplayError::Stuck(format!(
-                "the app to be back at a wait: a sleep due not taken {due}, threads busy \
-                 {busy:?}, tasks in the global queue {queued}, workers' park and unpark counts \
-                 {counts:?} (odd: parked)"
-            )));
+            return false;
         }
         looks = looks.wrapping_add(1);
         if looks.is_multiple_of(64) {
@@ -2663,16 +2673,20 @@ fn busy(thread: &Path) -> Option<String> {
         Ok(stat) => stat,
         Err(error) => return Some(format!("{}: {error}", thread.display())),
     };
-    // The state follows the name, which is in parentheses and may itself hold any character.
-    let named = stat
-        .split_once('(')
-        .and_then(|(_, after)| after.rsplit_once(')'))
-        .map(|(name, rest)| (name, rest.trim_start().chars().next()));
-    match named {
+    match name_and_state(&stat) {
         Some((_, Some(state))) if !matches!(state, 'R' | 'D') => None,
         Some((name, Some(state))) => Some(format!("{name} {state}")),
         _ => Some(format!("{}: {stat}", thread.display())),
     }
+}
+
+/// A thread's name and state from its `stat` file.
+#[cfg(target_os = "linux")]
+fn name_and_state(stat: &str) -> Option<(&str, Option<char>)> {
+    // The state follows the name, which is in parentheses and may itself hold any character.
+    stat.split_once('(')
+        .and_then(|(_, after)| after.rsplit_once(')'))
+        .map(|(name, rest)| (name, rest.trim_start().chars().next()))
 }
 
 /// Elsewhere threads outside the runtime are not seen: only the runtime's own tasks are waited
