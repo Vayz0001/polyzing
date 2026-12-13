@@ -156,7 +156,7 @@ webhook-signature: v1,…
   <div class="wrap split" data-reveal>
     <h2 id="watches-title">What it watches</h2>
     <div class="flow">
-      <p class="intro">Rules listen to public Polymarket activity. Each source runs only while a rule needs it, with one exception: a market search in the rule editor runs the market catalogue for 10 minutes. Each row names the trigger a rule uses.</p>
+      <p class="intro">Rules listen to public Polymarket activity. Each source runs only while a rule needs it, with a few exceptions: a market search or pasting market URLs into a list runs the market catalogue for 10 minutes, and connector events that name markets can be looked up. Each row names the trigger a rule uses.</p>
       <ul class="rows" role="list">
         <li><h3>Chain trades</h3><p>Trades read from Polygon chain logs, on both exchange generations.</p><span class="kinds"><code>trade</code></span></li>
         <li><h3>Followed wallets</h3><p>Fills by the wallets you follow, whether they made or took the order.</p><span class="kinds"><code>trade</code></span></li>
