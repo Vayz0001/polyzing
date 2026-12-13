@@ -2577,31 +2577,91 @@ impl Replay {
 ///
 /// [`ReplayError::Stuck`] when the app is not back at a wait within [`PATIENCE`].
 async fn quiesce(watched: &Watched) -> Result<(), ReplayError> {
+    let quiet = || !watched.wakes_by(watched.now()) && busy_threads().is_empty();
+    if idle_within(PATIENCE, quiet).await {
+        return Ok(());
+    }
+    let due = watched.wakes_by(watched.now());
+    let busy = busy_threads();
+    Err(ReplayError::Stuck(format!(
+        "the app to be back at a wait: a sleep due not taken {due}, threads busy {busy:?}, {}",
+        runtime_state()
+    )))
+}
+
+/// The current runtime's global queue depth and its workers' park and unpark counts, for a wait
+/// that gave up.
+fn runtime_state() -> String {
     let metrics = tokio::runtime::Handle::current().metrics();
-    let deadline = SystemClock.now().saturating_add(PATIENCE);
+    let queued = metrics.global_queue_depth();
+    let counts: Vec<u64> = (0..metrics.num_workers())
+        .map(|worker| metrics.worker_park_unpark_count(worker))
+        .collect();
+    format!(
+        "tasks in the global queue {queued}, workers' park and unpark counts {counts:?} (odd: \
+         parked)"
+    )
+}
+
+/// Waits until an app run in this process looks idle while other tests share the process: no task
+/// of the current runtime but the caller runs or waits to run ([`idle_workers`]) and no store
+/// writer thread runs or waits on the disk ([`writer_threads`]), alike in two looks a yield apart.
+/// Other tests' writers are waited for too, as their threads share the name; their jobs are short.
+///
+/// A heuristic, not a completion barrier: it paces a test to a loaded app, and what the app was
+/// doing may still be unfinished when it returns. It cannot see a blocking read (its thread
+/// cannot be told from other runtimes' workers, so a task waiting on one counts as at a wait), a
+/// socket event the kernel has not yet handed to the runtime, or a writer asleep in the middle of
+/// a transaction, as SQLite's busy retry puts it.
+///
+/// # Errors
+///
+/// [`HarnessError::Unexpected`] when that does not hold within `limit`, or when no writer thread
+/// is found.
+pub async fn in_process_idle(limit: Duration) -> Result<(), HarnessError> {
+    let writers = writer_threads().map_err(HarnessError::Unexpected)?;
+    // While a writer is busy, the looks between two pauses of `idle_within` read no thread
+    // again: tests sharing the process would otherwise lose a core to reading `/proc`.
+    let mut busy_until = SystemClock.now();
+    let quiet = || {
+        let now = SystemClock.now();
+        if now < busy_until {
+            return false;
+        }
+        let quiet = busy_threads_of(&writers).is_empty();
+        if !quiet {
+            busy_until = now.saturating_add(SETTLE_SAMPLE);
+        }
+        quiet
+    };
+    if idle_within(limit, quiet).await {
+        return Ok(());
+    }
+    Err(HarnessError::Unexpected(format!(
+        "the app to look idle within {limit:?}: busy writers {:?}, {}",
+        busy_threads_of(&writers),
+        runtime_state()
+    )))
+}
+
+/// Whether, within `limit`, `quiet` holds and no task of the runtime but the caller runs or
+/// waits to run ([`idle_workers`]), alike in two looks a yield apart, so the caller's own worker
+/// ran what it had queued in between.
+async fn idle_within(limit: Duration, mut quiet: impl FnMut() -> bool) -> bool {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let deadline = SystemClock.now().saturating_add(limit);
     let mut last = None;
     let mut looks: u32 = 0;
     loop {
         tokio::task::yield_now().await;
-        let due = watched.wakes_by(watched.now());
-        let busy = busy_threads();
-        let look = (!due && busy.is_empty())
-            .then(|| idle_workers(&metrics))
-            .flatten();
+        // `quiet` may be the dearer look: it is taken only while the runtime is idle.
+        let look = idle_workers(&metrics).filter(|_| quiet());
         if look.is_some() && look == last {
-            return Ok(());
+            return true;
         }
         last = look;
         if SystemClock.now() >= deadline {
-            let queued = metrics.global_queue_depth();
-            let counts: Vec<u64> = (0..metrics.num_workers())
-                .map(|worker| metrics.worker_park_unpark_count(worker))
-                .collect();
-            return Err(ReplayError::Stuck(format!(
-                "the app to be back at a wait: a sleep due not taken {due}, threads busy \
-                 {busy:?}, tasks in the global queue {queued}, workers' park and unpark counts \
-                 {counts:?} (odd: parked)"
-            )));
+            return false;
         }
         looks = looks.wrapping_add(1);
         if looks.is_multiple_of(64) {
@@ -2663,22 +2723,75 @@ fn busy(thread: &Path) -> Option<String> {
         Ok(stat) => stat,
         Err(error) => return Some(format!("{}: {error}", thread.display())),
     };
-    // The state follows the name, which is in parentheses and may itself hold any character.
-    let named = stat
-        .split_once('(')
-        .and_then(|(_, after)| after.rsplit_once(')'))
-        .map(|(name, rest)| (name, rest.trim_start().chars().next()));
-    match named {
+    match name_and_state(&stat) {
         Some((_, Some(state))) if !matches!(state, 'R' | 'D') => None,
         Some((name, Some(state))) => Some(format!("{name} {state}")),
         _ => Some(format!("{}: {stat}", thread.display())),
     }
 }
 
+/// A thread's name and state from its `stat` file.
+#[cfg(target_os = "linux")]
+fn name_and_state(stat: &str) -> Option<(&str, Option<char>)> {
+    // The state follows the name, which is in parentheses and may itself hold any character.
+    stat.split_once('(')
+        .and_then(|(_, after)| after.rsplit_once(')'))
+        .map(|(name, rest)| (name, rest.trim_start().chars().next()))
+}
+
 /// Elsewhere threads outside the runtime are not seen: only the runtime's own tasks are waited
 /// for ([`idle_workers`]), and a task waiting on such a thread counts as at a wait.
 #[cfg(not(target_os = "linux"))]
 fn busy_threads() -> Vec<String> {
+    Vec::new()
+}
+
+/// The name `polyzing-store-sqlite` gives the writer thread of each store.
+#[cfg(target_os = "linux")]
+const WRITER_THREAD: &str = "polyzing-writer";
+
+/// The store writer threads of this process, each by its directory under `/proc`. An error when
+/// none is found, so a renamed writer thread fails the wait instead of going unseen; a thread
+/// that cannot be read, as one that just ended, is skipped.
+#[cfg(target_os = "linux")]
+fn writer_threads() -> Result<Vec<PathBuf>, String> {
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map_err(|error| format!("threads unreadable: {error}"))?;
+    let writers: Vec<PathBuf> = threads
+        .flatten()
+        .map(|thread| thread.path())
+        .filter(|thread| {
+            std::fs::read_to_string(thread.join("stat"))
+                .is_ok_and(|stat| matches!(name_and_state(&stat), Some((WRITER_THREAD, _))))
+        })
+        .collect();
+    if writers.is_empty() {
+        return Err(format!("no thread named {WRITER_THREAD}"));
+    }
+    Ok(writers)
+}
+
+/// Elsewhere threads outside the runtime are not seen: a task waiting on the writer counts as at
+/// a wait.
+#[cfg(not(target_os = "linux"))]
+fn writer_threads() -> Result<Vec<PathBuf>, String> {
+    Ok(Vec::new())
+}
+
+/// Those of `threads` (directories under `/proc`) that run, wait to run or wait on the disk, by
+/// name and state; one that has ended since is skipped.
+#[cfg(target_os = "linux")]
+fn busy_threads_of(threads: &[PathBuf]) -> Vec<String> {
+    threads
+        .iter()
+        .filter(|thread| thread.exists())
+        .filter_map(|thread| busy(thread))
+        .collect()
+}
+
+/// Elsewhere no thread is seen.
+#[cfg(not(target_os = "linux"))]
+fn busy_threads_of(_threads: &[PathBuf]) -> Vec<String> {
     Vec::new()
 }
 
