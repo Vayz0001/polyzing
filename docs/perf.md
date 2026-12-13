@@ -128,6 +128,20 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    destination per batch (799 of 6,400 and 748 of 102,400 rows), so in this run the backlog was
    close to the row count and the two cannot be told apart. The numbers depend on the run length
    and on the rows per destination.
+
+   U59 (owner question 1, option (c)) took the finished rows out of the claim. Migration 0018 adds
+   `deliveries_unsent`, a partial index `(tenant_id, destination_id, priority, seq, id)` on the
+   pending, retrying and leased rows only. `CLAIMABLE` repeats its WHERE term so SQLite uses it,
+   and the earlier-digest check no longer walks every digest row of the destination through the
+   `UNIQUE (transition_id, destination_id)` index. The claim's plan now searches
+   `deliveries_unsent` with `tenant_id` and `destination_id` bound and takes its rows in the
+   index's order, so the temporary B-tree and the walk over sent rows are gone; `next_due` reaches
+   the same rows through `deliveries_claim` with `status` bound. Counted in SQLite VM steps, which
+   do not depend on the host's load, one claim of 8 rows took 2,195 steps with no history and
+   1,227,207 after 100,000 finished rows before the change, and 2,541 and 2,542 after it
+   (`outbox::tests::a_claim_costs_the_same_after_100k_sent_rows`, which fails on the old schema
+   and query). The claim still grows with a destination's unfinished rows: the actors' backlog
+   above is made of them.
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
@@ -197,6 +211,20 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    sent about one row per destination per batch. Only (c) caps the claim cost: the claim walks
    every row of a destination, sent ones too until retention, so actors kept caught up by (d)
    would still pay for a destination's whole history.
+   **Decision: (c), done in U59** (note 3): a claim's cost no longer depends on the rows a
+   destination has sent. `u39_bench_commit_actors` on disk, before and after U59, two pairs run
+   back to back on 2026-12-13 at loads of 10 to 24, far too noisy to judge the 10 ms budget (the
+   market flow batch alone took p99 60-304 ms against 13 ms in the quiet run above):
+
+   | Run | Market flow with actors p50 / p99 | Half fire with actors p50 / p99 / max | Half fire slowest per 50, first to last window |
+   |---|---|---|---|
+   | Before, pair 1 (load 21-24) | 58 / 157 ms | 610 ms / 3.86 s / 4.86 s | 417 ms rising to 4,856 ms |
+   | After, pair 1 (load 13-24) | 80 / 247 ms | 732 ms / 2.26 s / 2.95 s | 769 ms, 2,954 ms at most, 1,651 ms last |
+   | Before, pair 2 (load 13-16) | 68 / 563 ms | 504 ms / 2.44 s / 3.12 s | 528 ms rising to 3,115 ms |
+   | After, pair 2 (load 11-16) | 54 / 133 ms | 401 ms / 1.89 s / 4.19 s | 2,458 and 4,188 ms in the first two, then 870-1,888 ms |
+
+   Before U59 the half-fire tail rose window by window with the destination's rows in both pairs;
+   after it, it did not. The 10 ms budget itself needs a quiet host to judge again.
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),

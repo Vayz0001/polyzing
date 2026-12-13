@@ -552,7 +552,14 @@ fn members(
 /// window holds it. A row depends on every other row that carries an earlier transition of an
 /// alert it carries, and a digest row also on every earlier (lower `seq`) digest row; so neither a
 /// correction nor a later digest overtakes what it follows, whatever its priority.
+///
+/// The rows of the destination and its earlier digest rows are found through migration 0018's
+/// `deliveries_unsent`, or `deliveries_claim` with `status` bound, so a claim never walks the
+/// destination's finished rows: `d.status IN (...)` repeats the index's WHERE term for SQLite to
+/// see it applies, and the unary `+` keeps SQLite from walking every digest row of the destination
+/// through the `UNIQUE (transition_id, destination_id)` index instead.
 const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destination
+    AND d.status IN ('pending', 'retrying', 'leased')
     AND ((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= :now)
          OR (d.status = 'leased' AND d.lease_until <= :now))
     AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = :tenant AND t.status = 'active')
@@ -566,7 +573,7 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                       AND m.transition_n < d.transition_n AND m.status = 'digested'
                       AND g.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries q
-                    WHERE d.transition_id IS NULL AND q.transition_id IS NULL
+                    WHERE d.transition_id IS NULL AND +q.transition_id IS NULL
                       AND q.tenant_id = d.tenant_id AND q.destination_id = d.destination_id
                       AND q.seq < d.seq AND q.id <> d.id
                       AND q.status IN ('pending', 'retrying', 'leased'))
@@ -585,6 +592,26 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                       AND m.status = 'digested'
                       AND g.status IN ('pending', 'retrying', 'leased'))";
 
+/// Leases up to `:max` [`CLAIMABLE`] rows to `:token` until `:until`, in claim order, returning
+/// their ids.
+fn claim_sql() -> String {
+    format!(
+        "UPDATE deliveries SET status = 'leased', claim_token = :token, lease_until = :until,
+             next_attempt_at = NULL, claim_sent_at = NULL, claim_sent_epoch = NULL
+         WHERE id IN (SELECT d.id FROM deliveries d WHERE {CLAIMABLE}
+                      ORDER BY d.priority, d.seq, d.id LIMIT :max)
+         RETURNING id"
+    )
+}
+
+/// The earliest time a [`CLAIMABLE`] row becomes due, with `:now` bound to the end of time.
+fn next_due_sql() -> String {
+    format!(
+        "SELECT min(CASE WHEN d.status = 'leased' THEN d.lease_until ELSE d.next_attempt_at END)
+         FROM deliveries d WHERE {CLAIMABLE}"
+    )
+}
+
 fn claim(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -595,13 +622,7 @@ fn claim(
     max: NonZeroU32,
 ) -> rusqlite::Result<Vec<ClaimedDelivery>> {
     let ids: Vec<[u8; 16]> = tx
-        .prepare_cached(&format!(
-            "UPDATE deliveries SET status = 'leased', claim_token = :token, lease_until = :until,
-                 next_attempt_at = NULL, claim_sent_at = NULL, claim_sent_epoch = NULL
-             WHERE id IN (SELECT d.id FROM deliveries d WHERE {CLAIMABLE}
-                          ORDER BY d.priority, d.seq, d.id LIMIT :max)
-             RETURNING id"
-        ))?
+        .prepare_cached(&claim_sql())?
         .query_map(
             named_params! {
                 ":tenant": tenant_key(tenant),
@@ -1686,12 +1707,7 @@ impl DeliveryQueue for SqliteStore {
             .with(move |tx| {
                 // The claim predicate at the end of time: every row that is claimable at some
                 // point without another commit, and the earliest point it is.
-                tx.prepare_cached(&format!(
-                    "SELECT min(CASE WHEN d.status = 'leased' THEN d.lease_until
-                                     ELSE d.next_attempt_at END)
-                     FROM deliveries d WHERE {CLAIMABLE}"
-                ))?
-                .query_row(
+                tx.prepare_cached(&next_due_sql())?.query_row(
                     named_params! {
                         ":tenant": tenant_key(tenant),
                         ":destination": destination.as_uuid().as_bytes(),
@@ -1802,5 +1818,277 @@ impl DeliveryQueue for SqliteStore {
                 seal_due_notices(tx, tenant, now, limit).map_err(store_error)
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, StatementStatus};
+
+    use super::*;
+    use crate::migrate::{MIGRATIONS, Migration, migrate};
+
+    const T0: UtcMillis = UtcMillis::from_millis(1_764_000_000_000);
+    const TENANT: u128 = 1;
+    const DESTINATION: u128 = 2;
+    const HISTORY_DIGEST: u128 = 3;
+    const MAX: u32 = 32;
+
+    /// Rows that are done with: a destination's sent history and the other rows no claim takes.
+    const FINISHED: [&str; 3] = ["sent", "expired", "filtered"];
+
+    const fn key(n: u128) -> [u8; 16] {
+        n.to_be_bytes()
+    }
+
+    /// A delivery row with only what the schema requires. Synthetic: its alert, transition and
+    /// digest ids point at no rows, so the history can be built without the engine.
+    struct Synthetic {
+        id: u128,
+        destination: u128,
+        seq: i64,
+        status: &'static str,
+        /// `(alert, n)` for a transition row; `None` for a digest row.
+        transition: Option<(u128, i64)>,
+        digest: Option<u128>,
+    }
+
+    impl Synthetic {
+        fn insert(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+            let due = matches!(self.status, "pending" | "retrying").then_some(0_i64);
+            let leased = self.status == "leased";
+            tx.prepare_cached(
+                "INSERT INTO deliveries (tenant_id, id, destination_id, destination_kind,
+                     destination_generation, transition_id, alert_id, transition_n, digest_id,
+                     seq, priority, status, render_spec, created_at, next_attempt_at,
+                     lease_until, claim_token)
+                 VALUES (?1, ?2, ?3, 'webhook', 0, ?4, ?5, ?6, ?7, ?8, 1, ?9, '{}', 0, ?10,
+                     ?11, ?12)",
+            )?
+            .execute(params![
+                key(TENANT),
+                key(self.id),
+                key(self.destination),
+                self.transition.map(|_| key(self.id)),
+                self.transition.map(|(alert, _)| key(alert)),
+                self.transition.map(|(_, n)| n),
+                self.digest.map(key),
+                self.seq,
+                self.status,
+                due,
+                leased.then_some(0_i64),
+                leased.then_some(key(u128::MAX)),
+            ])?;
+            Ok(())
+        }
+    }
+
+    /// A migrated in-memory database with an active tenant, `history` finished rows at
+    /// `DESTINATION`, and then its unfinished rows: four
+    /// claimable transition rows, a claimable digest row, a retrying row, an expired lease, and a
+    /// correction that waits for an earlier pending transition of its alert.
+    fn outbox_with_history(history: u32) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS, T0).unwrap();
+        fill(&mut conn, history);
+        conn
+    }
+
+    /// Adds the rows [`outbox_with_history`] describes to a migrated database.
+    fn fill(conn: &mut Connection, history: u32) {
+        // The synthetic rows reference no alerts, transitions or digests.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tenants (id, slug, status, created_at) VALUES (?1, 'a', 'active', 0)",
+            [key(TENANT)],
+        )
+        .unwrap();
+        let mut next = 1_000_u128;
+        let mut seq = 0_i64;
+        let mut add = |destination, status, transition: bool, digest: Option<u128>| {
+            next += 1;
+            seq += 1;
+            Synthetic {
+                id: next,
+                destination,
+                seq,
+                status,
+                transition: transition.then_some((next, 1)),
+                digest,
+            }
+            .insert(&tx)
+            .unwrap();
+        };
+        for row in 0..history {
+            let status = FINISHED[usize::try_from(row).unwrap() % FINISHED.len()];
+            // Every fourth finished row is a sent digest row.
+            let digest = row % 4 == 0;
+            add(
+                DESTINATION,
+                if digest { "sent" } else { status },
+                !digest,
+                digest.then_some(HISTORY_DIGEST),
+            );
+        }
+        for status in [
+            "pending", "pending", "pending", "pending", "retrying", "leased",
+        ] {
+            add(DESTINATION, status, true, None);
+        }
+        add(DESTINATION, "pending", false, Some(HISTORY_DIGEST + 1));
+        drop(add);
+        // A pending first transition and its pending correction: only the first is claimable.
+        for (id, n) in [(1, 1), (2, 2)] {
+            seq += 1;
+            Synthetic {
+                id,
+                destination: DESTINATION,
+                seq,
+                status: "pending",
+                transition: Some((500, n)),
+                digest: None,
+            }
+            .insert(&tx)
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// The rows one claim at `DESTINATION` leases, and the SQLite VM steps it took.
+    fn claim_cost(conn: &mut Connection) -> (usize, i32) {
+        let tx = conn.transaction().unwrap();
+        let mut claim = tx.prepare(&claim_sql()).unwrap();
+        let leased = claim
+            .query_map(
+                named_params! {
+                    ":tenant": key(TENANT),
+                    ":destination": key(DESTINATION),
+                    ":now": 1_i64,
+                    ":token": key(7),
+                    ":until": 60_000_i64,
+                    ":max": MAX,
+                },
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap()
+            .count();
+        let steps = claim.get_status(StatementStatus::VmStep);
+        drop(claim);
+        tx.rollback().unwrap();
+        (leased, steps)
+    }
+
+    /// The details of `sql`'s query plan, one line per step.
+    fn plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut rows = explain.raw_query();
+        let mut details = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            details.push(row.get::<_, String>(3).unwrap());
+        }
+        details
+    }
+
+    /// Whether a plan line searches `alias`'s outbox rows among the unfinished ones only: through
+    /// `deliveries_unsent`, which holds nothing else, or `deliveries_claim` with `status` bound.
+    fn searches_unfinished(line: &str, alias: &str) -> bool {
+        line.starts_with(&format!("SEARCH {alias} USING INDEX deliveries_unsent ("))
+            || line.starts_with(&format!(
+                "SEARCH {alias} USING INDEX deliveries_claim (tenant_id=? AND destination_id=? AND status=?"
+            ))
+    }
+
+    /// Asserts the plan finds the destination's rows (`d`) and its earlier digest rows (`q`)
+    /// among the unfinished rows only, and scans no table.
+    fn assert_walks_unsent_rows_only(details: &[String]) {
+        let shown = details.join("\n");
+        for alias in ["d", "q"] {
+            let searches: Vec<&String> = details
+                .iter()
+                .filter(|line| line.starts_with(&format!("SEARCH {alias} ")))
+                .collect();
+            assert!(
+                !searches.is_empty()
+                    && searches.iter().all(|line| searches_unfinished(line, alias)),
+                "{alias} is not searched among the unfinished rows only:\n{shown}"
+            );
+        }
+        assert!(
+            !details.iter().any(|line| line.starts_with("SCAN ")),
+            "the plan scans a table:\n{shown}"
+        );
+    }
+
+    #[test]
+    fn the_claim_walks_only_unfinished_rows() {
+        let conn = outbox_with_history(0);
+        let details = plan(&conn, &claim_sql());
+        assert_walks_unsent_rows_only(&details);
+        assert!(
+            details
+                .iter()
+                .any(|line| line.starts_with("SEARCH d USING INDEX deliveries_unsent (")),
+            "the claim does not take its rows in deliveries_unsent's order:\n{}",
+            details.join("\n")
+        );
+        assert!(
+            !details.iter().any(|line| line.contains("TEMP B-TREE")),
+            "the claim sorts its candidates:\n{}",
+            details.join("\n")
+        );
+    }
+
+    #[test]
+    fn next_due_walks_only_unfinished_rows() {
+        let conn = outbox_with_history(0);
+        assert_walks_unsent_rows_only(&plan(&conn, &next_due_sql()));
+    }
+
+    #[test]
+    fn a_claim_costs_the_same_after_100k_sent_rows() {
+        let (fresh_leased, fresh_steps) = claim_cost(&mut outbox_with_history(0));
+        let (leased, steps) = claim_cost(&mut outbox_with_history(100_000));
+        // Four transition rows, the digest row, the retrying row, the expired lease and the first
+        // of the two pending transitions of one alert.
+        assert_eq!(fresh_leased, 8);
+        assert_eq!(leased, fresh_leased);
+        assert!(
+            steps <= fresh_steps + fresh_steps / 2,
+            "{steps} VM steps after 100,000 finished rows, {fresh_steps} with none"
+        );
+    }
+
+    #[test]
+    fn migration_0018_indexes_the_unfinished_rows_of_a_database_at_the_previous_version() {
+        let previous: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version < 18)
+            .collect();
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &previous, T0).unwrap();
+        fill(&mut conn, 40);
+
+        let through_18: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version <= 18)
+            .collect();
+        assert_eq!(migrate(&mut conn, &through_18, T0).unwrap(), [18]);
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM deliveries INDEXED BY deliveries_unsent
+                 WHERE tenant_id = ?1 AND destination_id = ?2
+                   AND status IN ('pending', 'retrying', 'leased')",
+                params![key(TENANT), key(DESTINATION)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            indexed, 9,
+            "the rows written before the migration are indexed"
+        );
+        assert_eq!(claim_cost(&mut conn).0, 8);
     }
 }

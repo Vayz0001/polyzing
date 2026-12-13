@@ -69,6 +69,7 @@ pub const MIGRATIONS: &[Migration] = &migrations![
     15 "0015_seq_floor",
     16 "0016_public_events_by_content",
     17 "0017_discord_button_allows",
+    18 "0018_deliveries_unsent",
 ];
 
 /// Why the database cannot be migrated. Every variant stops startup.
