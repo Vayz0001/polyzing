@@ -1832,3 +1832,140 @@ async fn wallets_read_one_after_another_cover_from_the_latest_floor_through_the_
         "the second wallet's floor, 2 h before its read"
     );
 }
+
+/// A rejected row of a per-wallet walk, and the wallet it may belong to.
+mod wallet_blind {
+    use std::collections::BTreeMap;
+
+    use polyzing_sources::data_api::feeds::{group_scoped, walk_wallets_scoped};
+
+    use super::*;
+
+    /// Each wallet's own read (`user=`) as one page, the same for either feed; any other read is
+    /// empty.
+    struct ByUser(BTreeMap<Wallet, Rows<TradeRow>>);
+
+    impl TradePages for ByUser {
+        fn trades<'a>(
+            &'a self,
+            query: &'a TradesQuery,
+            _cursor: Option<&'a DataCursor>,
+        ) -> BoxFuture<'a, Result<Page<TradeRow>, ApiError>> {
+            Box::pin(async move {
+                let rows = query
+                    .user
+                    .and_then(|user| self.0.get(&user))
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Page { rows, next: None })
+            })
+        }
+    }
+
+    /// The followed wallets' full-feed-only groups, by wallet.
+    fn full_only(groups: &[RowGroup]) -> Vec<(Wallet, Seen)> {
+        groups
+            .iter()
+            .filter(|group| group.taker.is_empty())
+            .map(|group| (group.key.wallet, group.seen))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_row_rejected_in_a_wallets_own_read_hides_only_that_wallets_rows() {
+        let clock = ManualClock::new(START);
+        let now = secs(START);
+        let (a, b, sibling) = (wallet(0x01), wallet(0x02), wallet(0x03));
+        // B's read: a row that does not parse, then a row of B's sibling, which bounds its span.
+        let mut b_read = Rows::new();
+        b_read.rejected.push(RejectedRow {
+            index: 0,
+            error: RowError::Shape("not a row".to_owned()),
+        });
+        b_read.parsed.push(row(sibling, tx(1), at_secs(now - 20)));
+        let pages = ByUser([(a, Rows::new()), (b, b_read)].into());
+        let wallets: BTreeSet<Wallet> = [a, b].into();
+        let floor = Some(at_secs(now - 30));
+        let span = Blind {
+            from: at_secs(now - 20),
+            through: START,
+        };
+        let scoped = bounded(walk_wallets_scoped(
+            &pages,
+            &clock,
+            &wallets,
+            TradeFeed::Taker,
+            limit(50),
+            floor,
+        ))
+        .await;
+        assert_eq!(scoped.walk.rejected, 1);
+        assert!(scoped.walk.blind.is_empty(), "{:?}", scoped.walk.blind);
+        assert_eq!(scoped.wallet_blind, BTreeMap::from([(b, vec![span])]));
+        // Both wallets' maker rows, inside B's span.
+        let made = || {
+            let rows = [a, b].map(|wallet| row(wallet, tx(2), at_secs(now - 10)));
+            walked(TradeFeed::Full, rows.to_vec(), Some((now - 30, now)))
+        };
+        let read = Read {
+            full: made(),
+            taker: scoped.walk,
+        };
+        assert_eq!(
+            full_only(&group_scoped(&read, &wallets, &scoped.wallet_blind)),
+            [(a, Seen::FullOnly), (b, Seen::FullUnchecked)]
+        );
+        // walk_wallets keeps every wallet's span on the walk, where it may hide any wallet's row.
+        let merged = bounded(walk_wallets(
+            &pages,
+            &clock,
+            &wallets,
+            TradeFeed::Taker,
+            limit(50),
+            floor,
+        ))
+        .await;
+        assert_eq!(merged.blind, [span]);
+        let read = Read {
+            full: made(),
+            taker: merged,
+        };
+        assert_eq!(
+            full_only(&group(&read, &wallets)),
+            [(a, Seen::FullUnchecked), (b, Seen::FullUnchecked)]
+        );
+    }
+
+    #[test]
+    fn the_walks_own_blind_spans_still_hide_every_wallets_rows() {
+        let now = secs(START);
+        let (a, b) = (wallet(0x01), wallet(0x02));
+        let at = at_secs(now - 10);
+        let mut taker = walked(TradeFeed::Taker, Vec::new(), Some((now - 30, now)));
+        taker.blind = vec![Blind {
+            from: at_secs(now - 20),
+            through: START,
+        }];
+        // A span of B's own read that does not reach the rows changes nothing.
+        let wallet_blind = BTreeMap::from([(
+            b,
+            vec![Blind {
+                from: at_secs(now - 29),
+                through: at_secs(now - 25),
+            }],
+        )]);
+        let read = Read {
+            full: walked(
+                TradeFeed::Full,
+                vec![row(a, tx(2), at), row(b, tx(2), at)],
+                Some((now - 30, now)),
+            ),
+            taker,
+        };
+        let wallets: BTreeSet<Wallet> = [a, b].into();
+        assert_eq!(
+            full_only(&group_scoped(&read, &wallets, &wallet_blind)),
+            [(a, Seen::FullUnchecked), (b, Seen::FullUnchecked)]
+        );
+    }
+}
