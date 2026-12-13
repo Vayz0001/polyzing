@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>PolyZing</title>
+  <rect width="32" height="32" rx="7" fill="#171715"/>
+  <g fill="none" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#ecebe5" d="M9 10h14M9 22h14"/>
+    <path stroke="#f0ab3c" d="M23 10 9 22"/>
+  </g>
+</svg>

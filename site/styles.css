@@ -1,0 +1,618 @@
+/* PolyZing landing page.
+   One token set serves both themes and follows the OS. Nothing moves unless the visitor allows
+   motion: every transform, entrance and scroll-linked effect sits inside
+   prefers-reduced-motion: no-preference, and only transform and opacity are animated. */
+
+:root {
+  color-scheme: light dark;
+
+  --paper: light-dark(#f5f3ee, #0e0e0c);
+  --surface: light-dark(#fcfbf8, #171715);
+  --ink: light-dark(#1b1a17, #ecebe5);
+  --muted: light-dark(#5c5952, #a6a39a);
+  --line: light-dark(rgb(27 26 23 / .14), rgb(236 235 229 / .15));
+  --line-strong: light-dark(rgb(27 26 23 / .32), rgb(236 235 229 / .34));
+  /* Amber means "signal": the primary action, a match, the warn severity. --amber is a fill and
+     never carries text on the page colour; --amber-ink is the shade that passes AA as text. */
+  --amber: light-dark(#eda32e, #f0ab3c);
+  --amber-ink: light-dark(#7d4a00, #f2b65a);
+  --on-amber: #1d1500;
+  --wash: light-dark(rgb(237 163 46 / .3), rgb(240 171 60 / .24));
+
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  --ease-out: cubic-bezier(.22, 1, .36, 1); /* entrances */
+  --ease-ui: cubic-bezier(.32, .72, 0, 1);  /* state changes */
+  --ease-in: cubic-bezier(.4, 0, 1, 1);     /* exits */
+  --d-press: 100ms;
+  --d-hover: 160ms;
+  --d-ui: 280ms;
+  --d-reveal: 600ms;
+  --d-hero: 900ms;
+  --stagger: 60ms;
+  --rise: 12px;
+
+  --gutter: clamp(20px, 4vw, 40px);
+  --band: clamp(64px, 9vw, 112px);
+}
+
+*, ::before, ::after { box-sizing: border-box; }
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scroll-padding-top: 80px;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1.0625rem/1.6 var(--sans);
+}
+
+h1, h2, h3, p, ul, ol, dl, dd, figure, pre { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+
+h1, h2 { font-weight: 600; text-wrap: balance; }
+h1 { font-size: clamp(2.5rem, 1.1rem + 4.9vw, 4.375rem); line-height: 1.03; letter-spacing: -.035em; }
+h2 { font-size: clamp(1.5rem, 1.2rem + 1.2vw, 2rem); line-height: 1.15; letter-spacing: -.02em; }
+h3 { font-size: 1.0625rem; font-weight: 600; line-height: 1.4; }
+b { font-weight: 600; }
+
+code, pre, .mono {
+  font-family: var(--mono);
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+p code, li > code { font-size: .82em; }
+dd, time { font-variant-numeric: tabular-nums; }
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .2em;
+  text-decoration-color: var(--line-strong);
+  transition: color var(--d-hover) var(--ease-ui), text-decoration-color var(--d-hover) var(--ease-ui);
+}
+
+:focus-visible {
+  outline: 2px solid var(--amber-ink);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+.wrap {
+  width: min(100% - 2 * var(--gutter), 1120px);
+  margin-inline: auto;
+}
+
+.vh {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skip {
+  position: absolute;
+  top: 8px;
+  left: var(--gutter);
+  z-index: 10;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--paper);
+  transform: translateY(-200%);
+}
+.skip:focus { transform: none; }
+
+/* Header. The hairline is permanent unless a scroll timeline can fade it in (see Motion). */
+
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--paper);
+}
+.site-header::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  background: var(--line);
+}
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 64px;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+  letter-spacing: -.01em;
+  text-decoration: none;
+}
+.mark {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mark .zing { stroke: var(--amber); }
+.site-header nav { display: flex; gap: 24px; }
+.site-header nav a {
+  padding-block: 12px;
+  font-size: .9375rem;
+  text-decoration: none;
+}
+
+/* Buttons */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  font-size: 1rem;
+  font-weight: 550;
+  text-decoration: none;
+  transition: background-color var(--d-hover) var(--ease-ui), border-color var(--d-hover) var(--ease-ui);
+}
+.btn-primary {
+  border-color: transparent;
+  background: var(--amber);
+  color: var(--on-amber);
+}
+
+.copy, .demo-toggle, .tabs button {
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  transition: color var(--d-hover) var(--ease-ui), background-color var(--d-hover) var(--ease-ui);
+}
+.copy, .demo-toggle {
+  display: none;
+  min-width: 5.75em;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.js .copy { display: inline-block; }
+
+/* Hero */
+
+.hero-grid {
+  display: grid;
+  gap: 40px 64px;
+  padding-block: clamp(40px, 6vw, 72px) clamp(40px, 5vw, 48px);
+}
+.hero-grid > * { min-width: 0; }
+.lede {
+  max-width: 62ch;
+  margin-top: 24px;
+  color: var(--muted);
+  font-size: 1.1875rem;
+  line-height: 1.5;
+}
+.cta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 32px;
+}
+.promise {
+  margin-top: 16px;
+  color: var(--muted);
+  font-size: .9375rem;
+}
+
+/* Code blocks */
+
+.code {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .8125rem;
+}
+pre { overflow-x: auto; line-height: 1.7; }
+.code pre { padding: 16px; }
+
+/* The demo: a public trade, the rule it matches, the alert delivered. In HTML it rests in its
+   final state (data-step="3"); the script replays steps 0 to 3 when motion is allowed. */
+
+.demo-band .wrap { padding-bottom: var(--band); }
+.lanes {
+  display: grid;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.lane {
+  position: relative;
+  min-width: 0;
+  padding: 24px;
+  font-size: .875rem;
+  line-height: 1.5;
+}
+.lane + .lane { border-top: 1px solid var(--line); }
+/* The signal line: lit once the lane's step has happened. It is inset by the lane's padding,
+   clear of the panel's rounded corners. */
+.lane::before {
+  content: "";
+  position: absolute;
+  inset: 0 24px auto;
+  height: 2px;
+  background: var(--amber);
+  transform-origin: left;
+}
+.lane h3 { margin-bottom: 16px; font-size: .875rem; }
+
+.facts > div {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 12px;
+  padding-block: 8px;
+  border-top: 1px solid var(--line);
+}
+.facts > div:first-child { border-top: 0; padding-top: 0; }
+.facts dt, .pv-where, .verdict, .embed-foot, .inbox-meta { color: var(--muted); }
+
+/* The match highlight, shared by the trade's notional and the rule's condition. */
+.hit { position: relative; z-index: 0; }
+.hit::before {
+  content: "";
+  position: absolute;
+  inset: -2px -6px;
+  z-index: -1;
+  border-radius: 4px;
+  background: var(--wash);
+  transform-origin: left;
+}
+.verdict {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+/* The destination tabs sit on their own row, so the lane's layout never depends on whether
+   they fit beside its title. They need the script, so they stay hidden without it. */
+.tabs {
+  display: none;
+  gap: 2px;
+  width: fit-content;
+  margin-bottom: 16px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.js .tabs { display: flex; }
+.tabs button {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: .8125rem;
+}
+.tabs [aria-selected="true"] {
+  background: var(--line);
+  color: var(--ink);
+}
+
+/* The three previews share one grid cell, so switching never changes the panel's height. */
+.previews { display: grid; }
+.pv {
+  grid-area: 1 / 1;
+  min-width: 0;
+  opacity: 0;
+  visibility: hidden;
+}
+.pv.on { opacity: 1; visibility: visible; }
+.pv-where { margin-bottom: 12px; }
+.embed {
+  display: grid;
+  gap: 8px;
+  padding-left: 16px;
+  border-left: 3px solid var(--amber);
+}
+.embed-title { font-weight: 600; }
+.embed-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.embed-fields dt { font-weight: 600; }
+.embed-fields dd { overflow-wrap: anywhere; }
+.embed-foot, .inbox-meta { font-size: .8125rem; }
+.inbox-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 8px;
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.sev {
+  padding-inline: 8px;
+  border-radius: 4px;
+  background: var(--wash);
+  font: 600 .75rem/1.7 var(--mono);
+}
+.inbox-meta { grid-column: 2; overflow-wrap: anywhere; }
+
+.demo figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  min-height: 32px;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+/* Sections: a heading rail on the left, content on the right, a hairline between sections. */
+
+.band > .wrap {
+  padding-block: var(--band);
+  border-top: 1px solid var(--line);
+}
+.split { display: grid; gap: 24px 48px; }
+.split > * { min-width: 0; }
+.flow > * + * { margin-top: 32px; }
+.intro, .note, .faq p { max-width: 62ch; }
+.intro { font-size: 1.1875rem; line-height: 1.5; }
+.note, .rows p, .quad p, .notes dd, .steps p, .faq p { color: var(--muted); }
+.note { font-size: .9375rem; }
+
+.rows li, .quad li, .steps li, .faq details { border-top: 1px solid var(--line); }
+.rows li:last-child, .faq details:last-child { border-bottom: 1px solid var(--line); }
+
+.rows li {
+  display: grid;
+  gap: 4px 24px;
+  padding-block: 16px;
+}
+.kinds { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+
+.duo { display: grid; gap: 32px; }
+.duo > * { min-width: 0; }
+.notes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  align-content: start;
+  gap: 24px 32px;
+}
+.notes dt { font-weight: 600; }
+.notes dd { font-size: .9375rem; }
+
+.quad {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  column-gap: 48px;
+}
+.quad li { padding-block: 24px; }
+.quad p { margin-top: 4px; }
+
+.points { display: grid; gap: 8px; max-width: 62ch; }
+.points li { position: relative; padding-left: 24px; }
+.points li::before {
+  content: "";
+  position: absolute;
+  top: .75em;
+  left: 2px;
+  width: 8px;
+  height: 1px;
+  background: var(--line-strong);
+}
+
+.steps { counter-reset: step; }
+.steps li {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr);
+  row-gap: 8px;
+  padding-block: 24px;
+  counter-increment: step;
+}
+.steps li::before {
+  content: counter(step);
+  grid-row: 1 / span 2;
+  color: var(--muted);
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.steps li > * { grid-column: 2; min-width: 0; }
+.steps p { max-width: 58ch; }
+.steps .code { margin-top: 8px; }
+
+.links { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+
+.faq summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  padding-block: 16px;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after {
+  content: "";
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: .4em;
+  background:
+    linear-gradient(currentColor 0 0) center / 100% 1.5px no-repeat,
+    linear-gradient(currentColor 0 0) center / 1.5px 100% no-repeat;
+}
+.faq [open] summary::after { transform: rotate(45deg); }
+.faq p { padding-bottom: 24px; }
+
+.site-footer .wrap {
+  display: grid;
+  gap: 16px;
+  padding-block: 48px 64px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .9375rem;
+}
+.site-footer p { max-width: 65ch; }
+
+@media (min-width: 640px) {
+  .rows li { grid-template-columns: minmax(0, 11rem) minmax(0, 1fr); align-items: baseline; }
+  .kinds { grid-column: 2; }
+}
+
+@media (min-width: 880px) {
+  .hero-grid { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: end; }
+  .split { grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); }
+}
+
+/* Three lanes need room for the rule's longest line; below this they stack. */
+@media (min-width: 1000px) {
+  .lanes { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr) minmax(0, 5fr); }
+  .lane + .lane { border-top: 0; border-left: 1px solid var(--line); }
+  .rows li { grid-template-columns: minmax(0, 11rem) minmax(0, 1fr) auto; }
+  .kinds { grid-column: auto; flex-direction: column; align-items: end; }
+}
+
+@media (min-width: 1200px) {
+  .duo { grid-template-columns: minmax(0, 1fr) minmax(0, 16.5rem); }
+}
+
+@media (hover: hover) {
+  a:hover { color: var(--amber-ink); text-decoration-color: currentColor; }
+  .btn:hover { border-color: var(--ink); color: var(--ink); }
+  .btn-primary:hover {
+    border-color: transparent;
+    background: color-mix(in oklab, var(--amber), var(--ink) 12%);
+    color: var(--on-amber);
+  }
+  .copy:hover, .demo-toggle:hover { background: var(--line); }
+  .tabs button:hover { color: var(--ink); }
+}
+
+/* Motion. Outside this block nothing moves and the demo rests in its final state. */
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(var(--rise)); }
+}
+@keyframes hairline {
+  from { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* One load sequence, hero only. The headline stays put. */
+  .lede, .cta, .hero-side, .demo {
+    animation: rise var(--d-hero) var(--ease-out) backwards;
+    animation-delay: calc(120ms + var(--i) * var(--stagger));
+  }
+  .lede { --i: 0; }
+  .cta { --i: 1; }
+  .hero-side { --i: 2; }
+  .demo { --i: 3; }
+
+  .btn, .copy, .demo-toggle {
+    transition:
+      background-color var(--d-hover) var(--ease-ui),
+      border-color var(--d-hover) var(--ease-ui),
+      transform var(--d-press) var(--ease-ui);
+  }
+  .btn:active, .copy:active, .demo-toggle:active { transform: scale(.98); }
+  .faq summary::after { transition: transform var(--d-hover) var(--ease-ui); }
+
+  .js .demo-toggle { display: inline-block; }
+
+  /* Section reveals: the script adds .wait only to sections still below the fold and removes
+     it once, when the section scrolls in. Hiding is instant; only the arrival is animated. */
+  .js [data-reveal] > * {
+    transition: opacity var(--d-reveal) var(--ease-out), transform var(--d-reveal) var(--ease-out);
+  }
+  .js [data-reveal] > :nth-child(2) { transition-delay: var(--stagger); }
+  .js [data-reveal].wait > * {
+    opacity: 0;
+    transform: translateY(var(--rise));
+    transition: none;
+  }
+
+  /* Demo steps. Each part is written as its lit state plus a pending state: entering is an
+     ease-out arrival, leaving is a short fade, after which the transform snaps back unseen. */
+  .trade, .previews {
+    transition: opacity var(--d-reveal) var(--ease-out), transform var(--d-reveal) var(--ease-out);
+  }
+  .lane::before { transition: transform var(--d-reveal) var(--ease-out); }
+  .hit::before { transition: transform var(--d-ui) var(--ease-ui); }
+  .verdict { transition: opacity var(--d-ui) var(--ease-ui); }
+
+  .demo[data-step="0"] .trade,
+  .demo:not([data-step="3"]) .previews {
+    opacity: 0;
+    transform: translateY(var(--rise));
+    transition: opacity var(--d-hover) var(--ease-in), transform 0s linear var(--d-hover);
+  }
+  .demo[data-step="0"] .lane::before,
+  .demo[data-step="1"] .lane:nth-child(n + 2)::before,
+  .demo[data-step="2"] .lane:nth-child(3)::before,
+  .demo:is([data-step="0"], [data-step="1"]) .hit::before {
+    opacity: 0;
+    transform: scaleX(0);
+    transition: opacity var(--d-hover) var(--ease-in), transform 0s linear var(--d-hover);
+  }
+  .demo:is([data-step="0"], [data-step="1"]) .verdict {
+    opacity: 0;
+    transition: opacity var(--d-hover) var(--ease-in);
+  }
+
+  /* Tab switch: a view transition where the browser has one (the script adds .vt for its
+     duration), otherwise this opacity crossfade. */
+  .pv { transition: opacity var(--d-ui) var(--ease-ui), visibility 0s linear var(--d-ui); }
+  .pv.on { transition: opacity var(--d-ui) var(--ease-ui); }
+  .vt .pv { transition: none; }
+  :root { view-transition-name: none; }
+  .previews { view-transition-name: delivered; }
+  ::view-transition-group(delivered),
+  ::view-transition-old(delivered),
+  ::view-transition-new(delivered) {
+    animation-duration: var(--d-ui);
+    animation-timing-function: var(--ease-ui);
+  }
+
+  @supports (animation-timeline: scroll()) {
+    /* 1ms keeps the animation alive where a scroll timeline's duration is not yet "auto";
+       the timeline comes after the shorthand, which would reset it. */
+    .site-header::after {
+      animation: hairline 1ms linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 24px;
+    }
+  }
+}
