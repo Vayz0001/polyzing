@@ -2306,3 +2306,271 @@ async fn a_first_created_at_read_walks_past_a_page_of_rejected_markets() {
         [(GammaOrder::CreatedAt, condition(22))]
     );
 }
+
+/// U67: the live-like Gamma fake of the bandwidth test at live rates, its rows newest first. New markets come one
+/// every 4 s and 40 more in a burst at 8 s past each hour, as hourly series list; one in 10 of
+/// the steady ones is shown late, 8 s after its `createdAt`, behind newer markets, as live
+/// Gamma shows about one in ten by up to 6 s. Closures come one every 3 s and 60 more at every
+/// quarter hour, as short crypto markets close, and are never late (none was in the live
+/// recording). [`LIVE_HISTORY`] of each come before [`START`].
+const LIVE_HISTORY: i64 = 300;
+const LIVE_CREATED: u8 = 0x21;
+const LIVE_CLOSED: u8 = 0x22;
+const LIVE_HOUR: Duration = Duration::from_secs(3_600);
+
+/// One market of the live-like fake: its time in its ordering, when Gamma starts listing it,
+/// and its condition.
+#[derive(Clone, Copy, Debug)]
+struct LiveRow {
+    at: UtcMillis,
+    shown: UtcMillis,
+    condition: ConditionId,
+}
+
+/// The rows of `kind` over [`LIVE_HOUR`]: one every `every_ms`, and `burst` more `spaced_ms`
+/// apart from `burst_at_ms` into every `burst_every_ms`; every `late_every`th steady one (if
+/// any) is shown 8 s late. No two share a time.
+#[cfg(test)]
+fn live_rows(
+    kind: u8,
+    every_ms: i64,
+    late_every: Option<i64>,
+    (burst, burst_every_ms, burst_at_ms, spaced_ms): (i64, i64, i64, i64),
+) -> Vec<LiveRow> {
+    let span = i64::try_from(LIVE_HOUR.as_millis()).unwrap();
+    let millis = |offset: i64| UtcMillis::from_millis(START.as_millis() + offset);
+    let mut n = 0_u32;
+    let mut next = || {
+        n += 1;
+        busy_condition(kind, n)
+    };
+    let mut rows = Vec::new();
+    for k in -LIVE_HISTORY..=span / every_ms {
+        let at = millis(k * every_ms + every_ms / 8);
+        let late = late_every.is_some_and(|late| k > 0 && k % late == 0);
+        let shown = if late {
+            at.saturating_add(Duration::from_secs(8))
+        } else {
+            at
+        };
+        rows.push(LiveRow {
+            at,
+            shown,
+            condition: next(),
+        });
+    }
+    for period in 0..span / burst_every_ms {
+        for i in 0..burst {
+            let at = millis(period * burst_every_ms + burst_at_ms + i * spaced_ms);
+            rows.push(LiveRow {
+                at,
+                shown: at,
+                condition: next(),
+            });
+        }
+    }
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.at));
+    rows
+}
+
+/// The live-like fake's page of `rows` at `now`: `limit` listed rows from `offset`, and the
+/// next page's offset.
+#[cfg(test)]
+fn live_page(
+    rows: &[LiveRow],
+    now: UtcMillis,
+    limit: usize,
+    offset: usize,
+) -> (Vec<LiveRow>, Option<String>) {
+    let from = rows.partition_point(|row| row.at > now);
+    let mut listed = rows[from..]
+        .iter()
+        .filter(|row| row.shown <= now)
+        .skip(offset);
+    let page: Vec<LiveRow> = listed.by_ref().take(limit).copied().collect();
+    let next = listed
+        .next()
+        .map(|_| offset.saturating_add(page.len()).to_string());
+    (page, next)
+}
+
+/// A live-like row as Gamma lists it, open or closed.
+#[cfg(test)]
+fn live_market(row: &LiveRow, closed: bool) -> Value {
+    let tokens = busy_tokens(row.condition).map(|token| token.to_string());
+    let created = if closed {
+        UtcMillis::from_millis(START.as_millis() - 100_000_000)
+    } else {
+        row.at
+    };
+    let mut market = json!({
+        "id": row.condition.to_string(),
+        "question": "Live market?",
+        "conditionId": row.condition.to_string(),
+        "version": "v1",
+        "closed": closed,
+        "createdAt": iso(created),
+        "updatedAt": iso(row.at),
+        "outcomes": "[\"Yes\",\"No\"]",
+        "clobTokenIds": serde_json::to_string(&tokens).unwrap(),
+        "tags": [{"id": "2", "slug": "politics", "label": "Politics"}],
+    });
+    if closed {
+        market["closedTime"] = json!(iso(row.at));
+    }
+    market
+}
+
+/// What the live-like fake served: requests, markets and body bytes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Served {
+    requests: usize,
+    markets: usize,
+    bytes: usize,
+}
+
+/// Records each market an incremental read hands on, with the clock's time.
+#[derive(Debug)]
+struct Timed {
+    clock: ManualClock,
+    handed: Mutex<Vec<(GammaOrder, ConditionId, UtcMillis)>>,
+}
+
+impl CatalogueListener for Timed {
+    fn facts<'a>(
+        &'a self,
+        order: GammaOrder,
+        markets: &'a [CatalogueMarket],
+    ) -> BoxFuture<'a, Vec<FactsItem>> {
+        let now = self.clock.now();
+        self.handed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(
+                markets
+                    .iter()
+                    .map(|market| (order, market.condition_id, now)),
+            );
+        Box::pin(async { Vec::new() })
+    }
+}
+
+/// The most markets an hour of incremental reads may read from the live-like fake. Measured
+/// (U67): 7,433 markets in 778 pages. The reads before U67, which read the whole 30 s overlap,
+/// at least 20 markets, every 10 s per ordering, read 15,580 markets in 779 pages.
+const LIVE_HOUR_MAX_MARKETS: usize = 9_000;
+
+/// The most body bytes the same hour may download from the fake, whose markets are about 590
+/// bytes (live ones about 8.5 KB). Measured (U67): 4.37 MB; before U67, 9.12 MB.
+const LIVE_HOUR_MAX_BYTES: usize = 5_300_000;
+
+/// The most pages the same hour may read: no more than the reads before U67 did (779).
+const LIVE_HOUR_MAX_PAGES: usize = 800;
+
+#[tokio::test]
+async fn an_hour_at_live_rates_reads_a_bounded_number_of_markets_and_finds_each_new_one_once() {
+    let world = World::new().await;
+    synced_at(&world, START).await;
+    let created = Arc::new(live_rows(
+        LIVE_CREATED,
+        4_000,
+        Some(10),
+        (40, 3_600_000, 8_050, 100),
+    ));
+    let closed = Arc::new(live_rows(LIVE_CLOSED, 3_000, None, (60, 900_000, 125, 50)));
+    let served = Arc::new(Mutex::new(Served::default()));
+    {
+        let (created, closed, served) = (
+            Arc::clone(&created),
+            Arc::clone(&closed),
+            Arc::clone(&served),
+        );
+        let clock = world.clock.clone();
+        world.gamma.on("/markets/keyset", move |request| {
+            let limit: usize = param(request, "limit").unwrap().parse().unwrap();
+            let offset: usize = param(request, "after_cursor").map_or(0, |at| at.parse().unwrap());
+            let (rows, is_closed) = match param(request, "order") {
+                Some("createdAt") => (created.as_slice(), false),
+                Some("closedTime") => (closed.as_slice(), true),
+                _ => (&[][..], false),
+            };
+            let (page, next) = live_page(rows, clock.now(), limit, offset);
+            let markets: Vec<Value> = page.iter().map(|row| live_market(row, is_closed)).collect();
+            let body =
+                serde_json::to_vec(&json!({"markets": markets, "next_cursor": next})).unwrap();
+            let mut served = served.lock().unwrap();
+            served.requests += 1;
+            served.markets += page.len();
+            served.bytes += body.len();
+            drop(served);
+            ok(&body)
+        });
+    }
+    let timed = Arc::new(Timed {
+        clock: world.clock.clone(),
+        handed: Mutex::new(Vec::new()),
+    });
+    let lane = Lane::new(Arc::clone(&world.store));
+    let catalogue = world.catalogue(world.resolver(), lane);
+    catalogue.set_listener(Arc::clone(&timed) as Arc<dyn CatalogueListener>);
+    let mut rounds = catalogue.rounds();
+    let (stop, signal) = stop_signal();
+    let running = tokio::spawn({
+        let catalogue = catalogue.clone();
+        async move { catalogue.run(signal).await }
+    });
+    within_a_while(rounds.wait_for(|rounds| rounds.last_complete == Some(START)))
+        .await
+        .unwrap();
+    for _ in 0..LIVE_HOUR.as_secs() / CATALOGUE_EVERY.as_secs() {
+        world.round(&mut rounds).await;
+        let so_far = *served.lock().unwrap();
+        assert!(
+            so_far.markets <= LIVE_HOUR_MAX_MARKETS
+                && so_far.bytes <= LIVE_HOUR_MAX_BYTES
+                && so_far.requests <= LIVE_HOUR_MAX_PAGES,
+            "{so_far:?} by {} s",
+            (world.clock.now().as_millis() - START.as_millis()) / 1_000
+        );
+    }
+    let end = world.clock.now();
+    stop.stop();
+    within_a_while(running).await.unwrap();
+
+    // Each market listed or closed since 30 s before the start is handed once: those in time
+    // within one round of Gamma listing them, the late ones by the next overlap read.
+    let handed = timed.handed.lock().unwrap().clone();
+    let from = START.saturating_sub(Duration::from_secs(30));
+    for (order, rows) in [
+        (GammaOrder::CreatedAt, &created),
+        (GammaOrder::ClosedTime, &closed),
+    ] {
+        let mut got: Vec<(ConditionId, UtcMillis)> = handed
+            .iter()
+            .filter(|(of, _, _)| *of == order)
+            .map(|(_, condition, at)| (*condition, *at))
+            .collect();
+        got.sort_unstable();
+        let mut want: Vec<&LiveRow> = rows
+            .iter()
+            .filter(|row| row.at >= from && row.shown <= end)
+            .collect();
+        want.sort_unstable_by_key(|row| row.condition);
+        assert_eq!(
+            got.iter()
+                .map(|(condition, _)| *condition)
+                .collect::<Vec<_>>(),
+            want.iter().map(|row| row.condition).collect::<Vec<_>>(),
+            "{order:?}: each once"
+        );
+        for ((_, at), row) in got.iter().zip(&want) {
+            let waited = at.as_millis() - row.shown.max(START).as_millis();
+            let late = row.shown > row.at;
+            let most = if late { 70_000 } else { 10_000 };
+            assert!(
+                waited <= most,
+                "{order:?} {row:?} handed {waited} ms after it was listed"
+            );
+        }
+    }
+}

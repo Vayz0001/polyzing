@@ -11,37 +11,44 @@
 //! none and starts over.
 //!
 //! **Incremental reads** (deviation from A §3.5, M2.1): `updatedAt` is not polled, since Gamma
-//! bumps it on most active markets all the time and each walk back to its watermark read
-//! thousands of markets. Every 10 s `createdAt` (new markets) and `closedTime` (closures) are
-//! read newest first, [`GammaLimit::INCREMENTAL`] markets a page, Gamma's own server time and
-//! never local time. A read walks on while a full page holds no market more than [`OVERLAP`]
-//! below the watermark, so it always reads back at least that far. The markets read are stored and
-//! handed to the token resolver, the listener's facts for them go on the facts lane, and the new
-//! watermark follows them, so it never commits before them (A §6.7). A market counts as taken
-//! only once that succeeded, so a round that fails reads it again. The new watermark is the
-//! newest market the read listed, taken now or seen before, so a retry after a failed page
-//! still advances it. An ordering with no watermark yet reads a baseline, so a first start is
-//! not a burst of listings: back to [`OVERLAP`] below its newest market and, for `closedTime`
-//! when a sync completed, below the sync's sample too, so markets that closed while the sync
-//! walked are stored closed. Either way the next read finds the markets of its window already
-//! seen. A baseline longer than [`CATCH_UP_PAGES`] goes on in the next rounds, instead of
-//! their reads from the top, and its watermark is withheld until it is done, so a restart
-//! starts it over rather than leave markets stored open behind it.
+//! bumps it on most active markets all the time and each walk back to its watermark read thousands
+//! of markets. Every 10 s `createdAt` (new markets) and `closedTime` (closures) are read newest
+//! first, on Gamma's own server time and never local time. Most of these reads read only what is
+//! new (U67, deviation from A §3.5): [`GammaLimit::NEW`] markets a page, walking on while a full
+//! page holds no market at or below the watermark. Every [`OVERLAP_EVERY`], and first in each run,
+//! an ordering's read is an overlap read instead, for late markets (below). Re-reading the 30 s
+//! overlap every 10 s was about 90% of what these reads downloaded live, and bursts (dozens of
+//! markets listed or closed in one second) were read again every round until 30 s had passed. The
+//! markets read are stored and handed to the token resolver, the listener's facts for them go on
+//! the facts lane, and the new watermark follows them, so it never commits before them (A §6.7). A
+//! market counts as taken only once that succeeded, so a round that fails reads it again. The new
+//! watermark is the newest market the read listed, taken now or seen before, so a retry after a
+//! failed page still advances it. An ordering with no watermark yet reads a baseline, so a first
+//! start is not a burst of listings: back to [`OVERLAP`] below its newest market and, for
+//! `closedTime` when a sync completed, below the sync's sample too, so markets that closed while
+//! the sync walked are stored closed. Either way the next read finds the markets of its window
+//! already seen. A baseline longer than [`CATCH_UP_PAGES`] goes on in the next rounds, instead of
+//! their reads from the top, and its watermark is withheld until it is done, so a restart starts it
+//! over rather than leave markets stored open behind it.
 //!
-//! **Late markets.** Gamma can show a market late with a time already behind the watermark.
-//! Every read reaches back at least [`OVERLAP`] below the watermark, however many markets are
-//! new: after the page that crosses the watermark it reads on until a page holds a market older
-//! than that, or the listing ends. At live rates (about 2 listings and 4 closures per 10 s)
-//! the crossing page usually reaches that far for both. A market it has not seen within that window is taken, so a late one is found
-//! whatever the burst before it. Each run remembers, per ordering, the markets it took within
-//! [`OVERLAP`] of its newest (at most [`SEEN_CAP`]): one of them read again is neither stored
-//! again nor handed to the listener. After a restart the memory is empty, so markets at or
-//! below the watermark are handed again, with what the store held of each before the read and
-//! the watermark the read started from, and the listener tells a market it already reported
-//! from a new one at any downtime. A market Gamma shows more than [`OVERLAP`] behind its time
-//! is missed. Accepted residual (no live case found): an open market shown that late, with a
-//! CLOB frame, was listed by the `updatedAt` walk this replaced, which confirmed the frame, and
-//! is not listed here.
+//! **Late markets.** Gamma can show a market late with a time already behind the watermark: live,
+//! about one new market in ten, by up to 6 s; no closure. An overlap read reaches back [`OVERLAP`]
+//! below the watermark the previous overlap read started from (a run's first, below the watermark),
+//! however many markets are new: after the page that crosses the watermark it reads on until a page
+//! holds a market older than that, or the listing ends. Its page size is the markets it has seen in
+//! that window plus [`GammaLimit::NEW`], at least 20, so it is usually one page. A market it has
+//! not seen within that window is taken, so a late one is found whatever the burst before it: one
+//! shown no more than [`OVERLAP`] behind the watermark of its moment is in the window of the next
+//! overlap read, at most [`OVERLAP_EVERY`] later, where the reads that came before U67 found it
+//! within 10 s. A read of what is new takes such a market too when its pages hold it. Each run
+//! remembers, per ordering, the markets it took down to [`OVERLAP`] below the watermark its latest
+//! overlap read started from (at most [`SEEN_CAP`]): one of them read again is neither stored again
+//! nor handed to the listener. After a restart the memory is empty, so markets at or below the
+//! watermark are handed again, with what the store held of each before the read and the watermark
+//! the read started from, and the listener tells a market it already reported from a new one at any
+//! downtime. A market Gamma shows more than [`OVERLAP`] behind its time is missed. Accepted
+//! residual (no live case found): an open market shown that late, with a CLOB frame, was listed by
+//! the `updatedAt` walk this replaced, which confirmed the frame, and is not listed here.
 //!
 //! **Gamma by id** (A §3.2). The markets the app uses are kept fresh without a catalogue-wide
 //! poll: those resolution rules watch ([`Catalogue::watch_markets`]), those the token resolver
@@ -108,6 +115,11 @@ pub const POLL_EVERY: Duration = Duration::from_secs(10);
 /// How far below its watermark a read still takes a market it has not seen: Gamma can show a
 /// market late with an older time.
 pub const OVERLAP: Duration = Duration::from_secs(30);
+
+/// How often an ordering's incremental read is an overlap read, which reaches back
+/// [`OVERLAP`] below the watermark of the previous one; the reads between read only down to
+/// the watermark (U67).
+pub const OVERLAP_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a market read by id or by an incremental read counts as fresh.
 pub const FRESH_FOR: Duration = Duration::from_secs(3_600);
@@ -191,8 +203,9 @@ pub enum CatalogueRead {
     /// listener decides nothing from it.
     ById,
     /// An incremental read of `order` from `mark`, its watermark before the read. A market
-    /// at or before `mark`, down to [`OVERLAP`] below it, may be one an earlier read, before a
-    /// restart, already found, or one Gamma showed late.
+    /// at or before `mark`, down to [`OVERLAP`] below it or below the watermark of the
+    /// ordering's previous overlap read, may be one an earlier read, before a restart, already
+    /// found, or one Gamma showed late.
     Since {
         /// The ordering.
         order: GammaOrder,
@@ -287,11 +300,20 @@ struct Polls {
     /// The watermarks, read from the store and then advanced by the reads; a baseline going on
     /// holds its ordering's ahead of the store's.
     marks: Option<BTreeMap<GammaOrder, UtcMillis>>,
-    /// Per ordering, the markets this run took within [`OVERLAP`] of its newest, by their
-    /// time in that ordering.
+    /// Per ordering, the markets this run took down to [`OVERLAP`] below its newest or below
+    /// the watermark its latest overlap read started from, by their time in that ordering.
     seen: BTreeMap<GammaOrder, BTreeSet<(UtcMillis, ConditionId)>>,
     /// Per ordering, a baseline that goes on in the next rounds.
     catching_up: BTreeMap<GammaOrder, CatchUp>,
+    /// Per ordering, this run's latest overlap read.
+    overlapped: BTreeMap<GammaOrder, Overlapped>,
+}
+
+/// An overlap read: the watermark it started from, and when.
+#[derive(Clone, Copy, Debug)]
+struct Overlapped {
+    mark: UtcMillis,
+    at: UtcMillis,
 }
 
 /// The markets the app uses, to be read by id when not fresh (A §3.2). Shared with the token
@@ -807,6 +829,7 @@ impl Inner {
             marks,
             seen,
             catching_up,
+            overlapped,
         } = polls;
         let marks = marks.get_or_insert_with(BTreeMap::new);
         let mark = marks.get(&order).copied();
@@ -822,8 +845,21 @@ impl Inner {
             match mark {
                 Some(mark) => {
                     let read = CatalogueRead::Since { order, mark };
-                    self.walk(order, read, Reach::Below(mark), None, seen)
-                        .await?
+                    let now = self.clock.now();
+                    let last = overlapped.get(&order).copied();
+                    // A run's first read of an ordering is an overlap read from its watermark.
+                    let from = last.map_or(mark, |last| last.mark);
+                    let due = last.is_none_or(|last| now >= last.at.saturating_add(OVERLAP_EVERY));
+                    let reach = if due {
+                        Reach::Overlap { mark, from }
+                    } else {
+                        Reach::New { mark, from }
+                    };
+                    let walked = self.walk(order, read, reach, None, seen).await?;
+                    if due {
+                        overlapped.insert(order, Overlapped { mark, at: now });
+                    }
+                    walked
                 }
                 None => {
                     let sample = match order {
@@ -836,9 +872,14 @@ impl Inner {
                 }
             }
         };
-        // Only once the read is done: its later pages still reach down to its own floor.
+        // Only once the read is done: its later pages still reach down to its own floor. The
+        // next overlap read takes what it has not seen down to OVERLAP below the watermark the
+        // latest one started from, so what was seen down there is kept.
         if let Some(newest) = walked.newest {
-            forget_seen(seen, newest.saturating_sub(OVERLAP));
+            let kept = overlapped
+                .get(&order)
+                .map_or(newest, |last| last.mark.min(newest));
+            forget_seen(seen, kept.saturating_sub(OVERLAP));
         }
         let mut caught_up = false;
         if let Some(left) = walked.left {
@@ -879,9 +920,9 @@ impl Inner {
     }
 
     /// Reads `order` newest first from `cursor`, and takes each market it has not seen, unless
-    /// it is more than [`OVERLAP`] below the watermark of a [`Reach::Below`] read (see the
-    /// module docs on late markets). It walks on while a full page holds no market older than
-    /// where `reach` stops, and a baseline while it has read no time yet; a baseline at most
+    /// it is more than [`OVERLAP`] below where an incremental read starts from (see the module
+    /// docs on late markets). It walks on while a full page holds no market older than where
+    /// `reach` stops, and a baseline while it has read no time yet; a baseline at most
     /// [`CATCH_UP_PAGES`] pages. Returns the newest time read, whether taken now or seen
     /// before, so a retry after a failed page still advances the watermark, and where a
     /// baseline cut short goes on.
@@ -894,21 +935,24 @@ impl Inner {
         seen: &mut BTreeSet<(UtcMillis, ConditionId)>,
     ) -> Result<Walked, RoundError> {
         let floor = match reach {
-            Reach::Below(mark) => Some(mark.saturating_sub(OVERLAP)),
+            Reach::Overlap { from, .. } | Reach::New { from, .. } => {
+                Some(from.saturating_sub(OVERLAP))
+            }
             Reach::Baseline(_) | Reach::Fixed(_) => None,
         };
         let mut newest = match reach {
-            Reach::Below(mark) => Some(mark),
+            Reach::Overlap { mark, .. } | Reach::New { mark, .. } => Some(mark),
             Reach::Baseline(_) | Reach::Fixed(_) => None,
+        };
+        let limit = match reach {
+            Reach::New { .. } => GammaLimit::NEW,
+            Reach::Overlap { from, .. } => overlap_limit(seen, from.saturating_sub(OVERLAP)),
+            Reach::Baseline(_) | Reach::Fixed(_) => GammaLimit::INCREMENTAL,
         };
         let mut pages = 0_usize;
         loop {
             let page = self
-                .page(
-                    GammaListing::Newest(order),
-                    GammaLimit::INCREMENTAL,
-                    cursor.as_ref(),
-                )
+                .page(GammaListing::Newest(order), limit, cursor.as_ref())
                 .await?;
             pages = pages.saturating_add(1);
             let first = page
@@ -916,7 +960,9 @@ impl Inner {
                 .iter()
                 .find_map(|market| time_in(order, market));
             let stop = match reach {
-                Reach::Below(_) => floor,
+                Reach::Overlap { .. } => floor,
+                // A market at or below the watermark: what is new has all been read.
+                Reach::New { mark, .. } => Some(mark.saturating_add(Duration::from_millis(1))),
                 Reach::Fixed(stop) => Some(stop),
                 Reach::Baseline(sample) => [sample, newest.or(first)]
                     .into_iter()
@@ -973,8 +1019,12 @@ impl Inner {
 /// Where a read stops: it walks on while a full page holds no market older than this.
 #[derive(Clone, Copy, Debug)]
 enum Reach {
-    /// [`OVERLAP`] below the watermark.
-    Below(UtcMillis),
+    /// An overlap read: [`OVERLAP`] below `from`, the watermark the previous overlap read
+    /// started from (or `mark`, the watermark, for a run's first).
+    Overlap { mark: UtcMillis, from: UtcMillis },
+    /// A read of what is new: down to `mark`, the watermark, taking the markets it reads that
+    /// it has not seen down to [`OVERLAP`] below `from`, as an overlap read would.
+    New { mark: UtcMillis, from: UtcMillis },
     /// A baseline: [`OVERLAP`] below its newest market, and below the sync's sample, if any.
     Baseline(Option<UtcMillis>),
     /// A baseline going on, which stops where it was set to when it started.
@@ -1000,6 +1050,22 @@ struct Page {
     /// Whether Gamma listed as many markets as asked for, parsed or not: more may follow.
     full: bool,
     next: Option<GammaCursor>,
+}
+
+/// The page size of an overlap read down to `floor`: the markets it has seen there, plus
+/// [`GammaLimit::NEW`] for those it has not (late ones, new ones and the first below `floor`),
+/// so it is usually one page; at least [`GammaLimit::INCREMENTAL`], so a run's first, which
+/// has seen nothing and may read back across a downtime, walks in pages of 20 as before U67;
+/// at most [`GammaLimit::MAX`].
+fn overlap_limit(seen: &BTreeSet<(UtcMillis, ConditionId)>, floor: UtcMillis) -> GammaLimit {
+    let window = seen.iter().rev().take_while(|(at, _)| *at >= floor).count();
+    let wanted = window
+        .saturating_add(usize::from(GammaLimit::NEW.get()))
+        .max(usize::from(GammaLimit::INCREMENTAL.get()));
+    u8::try_from(wanted)
+        .ok()
+        .and_then(GammaLimit::new)
+        .unwrap_or(GammaLimit::MAX)
 }
 
 /// Keeps the markets of `seen` at or after `floor`, and at most [`SEEN_CAP`] of them, the
