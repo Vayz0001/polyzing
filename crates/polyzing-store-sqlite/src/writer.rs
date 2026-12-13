@@ -160,8 +160,8 @@ pub struct WriterOptions {
     /// raised to 1 ms when shorter.
     pub busy_timeout: Duration,
     /// How long the WAL checkpoint on a clean stop waits for a reader or another lock holder
-    /// before it copies what it can and reports busy; raised to 1 ms when shorter. A cut cannot
-    /// end this wait.
+    /// before it copies what it can and reports busy; raised to 1 ms when shorter and capped at
+    /// SQLite's largest, `i32::MAX` ms. A cut cannot end this wait.
     pub stop_checkpoint_busy_timeout: Duration,
 }
 
@@ -764,7 +764,8 @@ fn checkpoint_on_stop(
     cut: &CheckpointCut,
     busy_timeout: Duration,
 ) -> StopCheckpoint {
-    let outcome = match conn.busy_timeout(busy_timeout) {
+    // Saturating: rusqlite's own busy_timeout panics past i32::MAX ms.
+    let outcome = match pragmas::set_busy_timeout(conn, busy_timeout) {
         Ok(()) => stop_checkpoint(conn, cut),
         Err(error) => StopCheckpoint::Failed(error),
     };

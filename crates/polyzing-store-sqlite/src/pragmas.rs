@@ -79,7 +79,7 @@ pub fn non_strict_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 /// Sets `busy_timeout` in whole milliseconds, saturating at SQLite's largest (`i32::MAX` ms).
-fn set_busy_timeout(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+pub(crate) fn set_busy_timeout(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
     conn.pragma_update(None, "busy_timeout", millis)
 }

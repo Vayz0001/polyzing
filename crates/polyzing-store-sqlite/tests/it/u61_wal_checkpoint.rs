@@ -15,7 +15,7 @@ use polyzing_testkit::clock::ManualClock;
 use rusqlite::Connection;
 use tokio::sync::oneshot;
 
-use crate::u06a_writer::{JobResult, database};
+use crate::u06a_writer::{JobResult, database, queue};
 
 /// Rows per filling job and their size: about 4 MiB a job, well past one WAL page.
 const ROWS_PER_JOB: u32 = 1_000;
@@ -151,7 +151,22 @@ async fn a_checkpoint_cut_before_the_stop_leaves_the_wal_and_every_row_for_the_n
     let stopped = tokio::time::timeout(STOP_GUARD, writer.shutdown()).await;
     assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
     assert_eq!(wal_bytes(&path), before);
+
+    // What a next start finds after the stop: the database file and its outstanding WAL, copied
+    // while the idle reader still keeps the WAL from being checkpointed on close.
+    let (_copy_dir, copy) = database().unwrap();
+    fs::copy(&path, &copy).unwrap();
+    fs::copy(wal(&path), wal(&copy)).unwrap();
+    // The database file alone, to show the rows are only in the WAL.
+    let (_bare_dir, bare) = database().unwrap();
+    fs::copy(&path, &bare).unwrap();
     drop(idle);
+
+    assert!(
+        !rows(&bare).is_ok_and(|rows| rows == EVERY_ROW),
+        "the rows were already in the database file"
+    );
+    assert_eq!(rows(&copy).unwrap(), EVERY_ROW);
     assert_eq!(rows(&path).unwrap(), EVERY_ROW);
 }
 
@@ -255,11 +270,39 @@ async fn the_high_water_mark_closes_before_the_checkpoint_on_stop_ends() {
         .unwrap();
     assert_eq!(seen, EVERY_ROW);
 
+    // A job holds the writer, so the numbered job and the shutdown are both queued behind it:
+    // the numbered job is the last commit, whose seq must reach the receiver before the mark
+    // closes.
+    let (release, held) = mpsc::channel::<()>();
+    let (started_tx, started) = oneshot::channel();
+    let holding = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .run(WriteLane::Control, move |_, _| -> JobResult<()> {
+                    let _told = started_tx.send(());
+                    let _released = held.recv();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(STOP_GUARD, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let numbered = queue(handle.run(WriteLane::Facts, |_, seqs| -> JobResult<Seq> {
+        Ok(seqs.next_seq()?)
+    }));
     let stopping = tokio::spawn(writer.shutdown());
+    release.send(()).unwrap();
     // The web waits for this close before its own close grace starts, so it must not wait for
     // the checkpoint too.
+    let mut last = *commits.borrow();
     tokio::time::timeout(STOP_GUARD, async {
-        while commits.changed().await.is_ok() {}
+        while commits.changed().await.is_ok() {
+            last = *commits.borrow_and_update();
+        }
     })
     .await
     .unwrap();
@@ -267,6 +310,16 @@ async fn the_high_water_mark_closes_before_the_checkpoint_on_stop_ends() {
         !stopping.is_finished(),
         "the checkpoint still waits for the reader"
     );
+    let numbered = tokio::time::timeout(STOP_GUARD, numbered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last, numbered);
+    tokio::time::timeout(STOP_GUARD, holding)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     reader.execute_batch("COMMIT").unwrap();
     let stopped = tokio::time::timeout(STOP_GUARD, stopping).await.unwrap();
@@ -352,4 +405,26 @@ async fn a_drain_that_crosses_the_cutoff_never_starts_the_checkpoint() {
     );
     assert_eq!(rows(&path).unwrap(), EVERY_ROW + 1);
     drop(store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_stop_checkpoint_busy_timeout_does_not_fail_the_stop() {
+    for cut in [true, false] {
+        let (_dir, path) = database().unwrap();
+        // Past SQLite's largest busy_timeout (i32::MAX ms): saturated, never a panic.
+        let options = WriterOptions {
+            stop_checkpoint_busy_timeout: Duration::MAX,
+            ..WriterOptions::default()
+        };
+        let writer = Writer::spawn_with(&path, Seq::ZERO, options).unwrap();
+        let handle = writer.handle();
+        create_log(&handle).await.unwrap();
+        fill(&handle).await.unwrap();
+        if cut {
+            writer.checkpoint_cut().cut();
+        }
+        let stopped = tokio::time::timeout(STOP_GUARD, writer.shutdown()).await;
+        assert!(matches!(stopped, Ok(Ok(()))), "cut {cut}: {stopped:?}");
+        assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+    }
 }
