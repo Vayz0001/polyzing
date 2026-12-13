@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+  <title>PolyZing: Polymarket alerts from your own server</title>
+  <rect width="1200" height="630" fill="#f5f3ee"/>
+  <g fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#1b1a17" d="M82 84h32M82 112h32"/>
+    <path stroke="#eda32e" d="M114 84 82 112"/>
+  </g>
+  <text x="132" y="110" font-size="34" font-weight="650" fill="#1b1a17">PolyZing</text>
+  <text font-size="84" font-weight="600" letter-spacing="-3" fill="#1b1a17">
+    <tspan x="80" y="278">Polymarket alerts</tspan>
+    <tspan x="80" y="368">from your own server.</tspan>
+  </text>
+  <text x="80" y="440" font-size="30" fill="#5c5952">Self-hosted. Public data only. No keys, no orders.</text>
+  <g font-size="24" fill="#1b1a17">
+    <path stroke="#1b1a17" stroke-opacity=".14" d="M80 548h1040"/>
+    <path stroke="#eda32e" stroke-width="3" d="M80 500h1040"/>
+    <text x="80" y="538">A public trade arrives</text>
+    <text x="440" y="538">Your rule matches</text>
+    <text x="800" y="538">The alert is delivered</text>
+  </g>
+</svg>
