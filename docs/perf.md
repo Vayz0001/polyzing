@@ -130,18 +130,26 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    and on the rows per destination.
 
    U59 (owner question 1, option (c)) took the finished rows out of the claim. Migration 0018 adds
-   `deliveries_unsent`, a partial index `(tenant_id, destination_id, priority, seq, id)` on the
-   pending, retrying and leased rows only. `CLAIMABLE` repeats its WHERE term so SQLite uses it,
-   and the earlier-digest check no longer walks every digest row of the destination through the
-   `UNIQUE (transition_id, destination_id)` index. The claim's plan now searches
-   `deliveries_unsent` with `tenant_id` and `destination_id` bound and takes its rows in the
-   index's order, so the temporary B-tree and the walk over sent rows are gone; `next_due` reaches
-   the same rows through `deliveries_claim` with `status` bound. Counted in SQLite VM steps, which
-   do not depend on the host's load, one claim of 8 rows took 2,195 steps with no history and
-   1,227,207 after 100,000 finished rows before the change, and 2,541 and 2,542 after it
-   (`outbox::tests::a_claim_costs_the_same_after_100k_sent_rows`, which fails on the old schema
-   and query). The claim still grows with a destination's unfinished rows: the actors' backlog
-   above is made of them.
+   three partial indexes on the pending, retrying and leased rows only: `deliveries_unsent`
+   `(tenant_id, destination_id, priority, seq, id)` in claim order, `deliveries_unsent_alert`
+   `(alert_id, destination_id, transition_n)` for the wait on an alert's earlier transitions, and
+   `deliveries_unsent_digests` `(tenant_id, destination_id, digest_id)` on digest rows for the
+   waits on earlier digests. `CLAIMABLE` repeats their WHERE terms so SQLite can use them, and
+   pins each dependency check to its index with `INDEXED BY`. A digest wait now starts from the
+   destination's unfinished digest rows and reaches their members through `deliveries_digest`,
+   instead of walking an alert's whole history through `deliveries_alert`, or every digest row
+   of the destination through the `UNIQUE (transition_id, destination_id)` index. The claim takes
+   its rows in `deliveries_unsent`'s order, so the temporary B-tree is gone too; `next_due`
+   reaches the same rows through `deliveries_claim` with `status` bound. Counted in SQLite VM
+   steps, which do not depend on the host's load: one claim of 8 rows took 2,195 steps with no
+   history and 1,227,207 after 100,000 finished rows of the destination before U59, and takes
+   2,847 and 2,847 now (`outbox::tests::a_claim_costs_the_same_after_100k_sent_rows`). A claim of
+   a queued transition and a queued digest whose alerts each have 2,000 finished transitions,
+   half of them in a sent window, took 727 steps without that history and 32,077,771 with it
+   before U59's dependency indexes, and takes 833 and 833 now
+   (`outbox::tests::a_claim_costs_the_same_after_2k_sent_transitions_of_its_alerts`). Both tests
+   fail on the old schema and query. A claim still grows with a destination's unfinished rows
+   and the members of its unfinished digests: the actors' backlog above is made of them.
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
