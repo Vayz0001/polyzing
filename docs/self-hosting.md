@@ -159,6 +159,16 @@ starting the service. Use the service UID, mode 0700 for `keys/` and 0600 for bo
 mix a snapshot with an old SQLite `-wal` or `-shm` file. Keep the original volume until recovery
 is verified. Test restores with outbound delivery blocked: restored pending rows can send again.
 
+## Memory
+
+The image and `docs/polyzing.service` set `MALLOC_ARENA_MAX=2`. It is a glibc setting, not a
+PolyZing one: it limits glibc's malloc to two arenas, so freed memory is reused instead of being
+kept in one arena per thread. Under the benchmark load (600 live books, 10,000 rules, 1,000
+wallets) the process took 629-804 MB with glibc's defaults and 132-135 MB with it
+(`docs/perf.md`, note 6). It only works with glibc: the image is distroless/cc, which is glibc,
+but a binary built for musl ignores it. If you run the binary some other way, set it in that
+environment too.
+
 ## Without Docker: systemd
 
 `docs/polyzing.service` is the unit: it runs as the `polyzing` user with

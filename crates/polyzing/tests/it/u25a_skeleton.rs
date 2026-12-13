@@ -527,6 +527,79 @@ async fn the_setup_token_survives_restarts_until_setup_and_never_after() {
     app.stop().await.unwrap().unwrap();
 }
 
+/// Threads that start children one after another, each at most [`Spawners::MAX_CHILDREN`]
+/// times. Dropping it stops and joins them, so a failing test never leaves them running.
+struct Spawners {
+    spawning: Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Spawners {
+    const MAX_CHILDREN: u32 = 20_000;
+
+    fn start(count: usize) -> Self {
+        // The guard exists before the first thread, so a spawn that panics midway still stops
+        // and joins the threads already started.
+        let mut spawners = Self {
+            spawning: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            threads: Vec::with_capacity(count),
+        };
+        for _ in 0..count {
+            let spawning = Arc::clone(&spawners.spawning);
+            spawners.threads.push(std::thread::spawn(move || {
+                for _ in 0..Self::MAX_CHILDREN {
+                    if !spawning.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let status = std::process::Command::new("true").status();
+                    assert!(status.is_ok_and(|status| status.success()));
+                }
+            }));
+        }
+        spawners
+    }
+}
+
+impl Drop for Spawners {
+    fn drop(&mut self) {
+        self.spawning
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let panicked = self
+            .threads
+            .drain(..)
+            .map(std::thread::JoinHandle::join)
+            .filter(Result::is_err)
+            .count();
+        // A second panic while the test already unwinds would abort the binary.
+        if !std::thread::panicking() {
+            assert_eq!(panicked, 0, "a spawner thread panicked");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "stress reproducer for the inherited-descriptor lock bug; run with --ignored"]
+async fn a_restart_is_not_refused_while_the_process_starts_children() {
+    // A child holds a duplicate of every descriptor from fork until exec closes the lock file's
+    // (it is close-on-exec); other tests in this binary start children all the time.
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let spawners = Spawners::start(4);
+    let mut refused = None;
+    for _ in 0..20 {
+        match InProcess::start(in_process_env(&data).unwrap(), Arc::clone(&clock)).await {
+            Ok(app) => app.stop().await.unwrap().unwrap(),
+            Err(error) => {
+                refused = Some(error);
+                break;
+            }
+        }
+    }
+    drop(spawners);
+    assert!(refused.is_none(), "{refused:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exposed_or_unusable_setup_token_file_is_replaced() {
     let dir = TempDir::new().unwrap();

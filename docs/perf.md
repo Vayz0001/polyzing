@@ -201,7 +201,10 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
-   (c) raise the budget.
+   (c) raise the budget. **Decided: (a), applied.** `MALLOC_ARENA_MAX=2` is set in
+   `docs/polyzing.service`, the Dockerfile's runtime stage and `docker-compose.example.yml`,
+   and explained in `docs/self-hosting.md` ("Memory"). The RSS row above still records the
+   default allocator's MISS.
 3. **RPC volume.** The modelled JSON traffic is 2,195 MB/day against about 1 GB; the live S1 logs
    alone are about 1.1 GB at 11 logs/s. Options: (a) raise the budget to about 2.2 GB/day,
    (b) open a unit so sweeps skip blocks whose logs arrived live, which saves about 930 MB,
