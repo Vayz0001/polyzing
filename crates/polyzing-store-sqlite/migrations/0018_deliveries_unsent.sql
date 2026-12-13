@@ -14,3 +14,10 @@ CREATE INDEX deliveries_unsent_alert ON deliveries (alert_id, destination_id, tr
 -- A destination's unfinished digest rows: the windows whose members a later row waits for.
 CREATE INDEX deliveries_unsent_digests ON deliveries (tenant_id, destination_id, digest_id)
     WHERE transition_id IS NULL AND status IN ('pending', 'retrying', 'leased');
+
+-- A window's rows, and within it an alert's members by transition: whether an unfinished window
+-- holds an earlier transition of an alert is one lookup, not a walk of the window. Replaces
+-- 0002's deliveries_digest (digest_id), which this one's first column still serves.
+DROP INDEX deliveries_digest;
+CREATE INDEX deliveries_digest ON deliveries (digest_id, alert_id, destination_id, transition_n)
+    WHERE digest_id IS NOT NULL;

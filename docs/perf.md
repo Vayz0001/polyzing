@@ -134,22 +134,35 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    `(tenant_id, destination_id, priority, seq, id)` in claim order, `deliveries_unsent_alert`
    `(alert_id, destination_id, transition_n)` for the wait on an alert's earlier transitions, and
    `deliveries_unsent_digests` `(tenant_id, destination_id, digest_id)` on digest rows for the
-   waits on earlier digests. `CLAIMABLE` repeats their WHERE terms so SQLite can use them, and
-   pins each dependency check to its index with `INDEXED BY`. A digest wait now starts from the
-   destination's unfinished digest rows and reaches their members through `deliveries_digest`,
-   instead of walking an alert's whole history through `deliveries_alert`, or every digest row
-   of the destination through the `UNIQUE (transition_id, destination_id)` index. The claim takes
-   its rows in `deliveries_unsent`'s order, so the temporary B-tree is gone too; `next_due`
-   reaches the same rows through `deliveries_claim` with `status` bound. Counted in SQLite VM
-   steps, which do not depend on the host's load: one claim of 8 rows took 2,195 steps with no
-   history and 1,227,207 after 100,000 finished rows of the destination before U59, and takes
-   2,847 and 2,847 now (`outbox::tests::a_claim_costs_the_same_after_100k_sent_rows`). A claim of
-   a queued transition and a queued digest whose alerts each have 2,000 finished transitions,
-   half of them in a sent window, took 727 steps without that history and 32,077,771 with it
-   before U59's dependency indexes, and takes 833 and 833 now
-   (`outbox::tests::a_claim_costs_the_same_after_2k_sent_transitions_of_its_alerts`). Both tests
-   fail on the old schema and query. A claim still grows with a destination's unfinished rows
-   and the members of its unfinished digests: the actors' backlog above is made of them.
+   waits on earlier digests. It also widens `deliveries_digest` to `(digest_id, alert_id,
+   destination_id, transition_n)`, so asking a window whether it holds an earlier transition of
+   an alert is one lookup instead of a walk of its members. `CLAIMABLE` repeats the partial
+   indexes' WHERE terms so SQLite can use them, and pins each dependency check to its index with
+   `INDEXED BY`. A digest wait goes through the destination's unfinished digest rows and asks
+   each window by key, instead of walking an alert's whole history through `deliveries_alert`,
+   every digest row of the destination through the `UNIQUE (transition_id, destination_id)`
+   index, or every member of every window. The claim takes its rows in `deliveries_unsent`'s
+   order, so the temporary B-tree is gone too; `next_due` reaches the same rows through
+   `deliveries_claim` with `status` bound. A pending transition row enters two of the new
+   indexes (`deliveries_unsent` and `deliveries_unsent_alert`), a digest row two
+   (`deliveries_unsent` and `deliveries_unsent_digests`), and a digested member none; it only
+   has a wider key in `deliveries_digest`.
+
+   Counted in SQLite VM steps, which do not depend on the host's load (`outbox::tests`; each test
+   fails on the revision its Before column names, the first row's on the code before U59):
+
+   | Claim | Before U59 | After |
+   |---|---|---|
+   | 8 rows, no history / 100,000 finished rows of the destination | 2,195 / 1,227,207 | 2,837 / 2,837 |
+   | A queued transition and a queued digest, no history / 2,000 finished transitions of each alert, half in a sent window | 727 / 32,077,771 (after U59's first revision) | 808 / 808 |
+   | A queued transition and the digest row of the first of two unfinished windows of disjoint alerts, 1,000 / 2,000 members each | 15,068,845 / 60,136,845 (after U59's second revision) | 39,841 / 78,841 |
+   | A queued transition beside two such windows leased, 0 / 2,000 members each | 420 / 24,420 (after U59's second revision) | 421 / 421 |
+   | `next_due` beside two such windows, 1,000 / 2,000 members each | 15,080,367 / 60,160,367 (after U59's second revision) | 39,354 / 78,354 |
+
+   A claim now grows linearly with the destination's unfinished rows and, for a digest row only,
+   with its own window's members times the destination's unfinished digest rows; never with
+   finished rows and never with the square of a window. The actors' backlog above is made of
+   unfinished rows.
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
@@ -220,19 +233,15 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    every row of a destination, sent ones too until retention, so actors kept caught up by (d)
    would still pay for a destination's whole history.
    **Decision: (c), done in U59** (note 3): a claim's cost no longer depends on the rows a
-   destination has sent. `u39_bench_commit_actors` on disk, before and after U59, two pairs run
-   back to back on 2026-12-13 at loads of 10 to 24, far too noisy to judge the 10 ms budget (the
-   market flow batch alone took p99 60-304 ms against 13 ms in the quiet run above):
-
-   | Run | Market flow with actors p50 / p99 | Half fire with actors p50 / p99 / max | Half fire slowest per 50, first to last window |
-   |---|---|---|---|
-   | Before, pair 1 (load 21-24) | 58 / 157 ms | 610 ms / 3.86 s / 4.86 s | 417 ms rising to 4,856 ms |
-   | After, pair 1 (load 13-24) | 80 / 247 ms | 732 ms / 2.26 s / 2.95 s | 769 ms, 2,954 ms at most, 1,651 ms last |
-   | Before, pair 2 (load 13-16) | 68 / 563 ms | 504 ms / 2.44 s / 3.12 s | 528 ms rising to 3,115 ms |
-   | After, pair 2 (load 11-16) | 54 / 133 ms | 401 ms / 1.89 s / 4.19 s | 2,458 and 4,188 ms in the first two, then 870-1,888 ms |
-
-   Before U59 the half-fire tail rose window by window with the destination's rows in both pairs;
-   after it, it did not. The 10 ms budget itself needs a quiet host to judge again.
+   destination or an alert has finished. `u39_bench_commit_actors` on disk with U59's final
+   revision, once on 2026-12-13 at load 8.58 before and 11.47 after, so noisy (the market flow
+   batch alone took p99 31 ms against 13 ms in the quiet run above): market flow alone p50 21,
+   p99 31 ms, with actors p50 25, p95 36, p99 46, max 113 ms; half fire alone p50 187, p99 657 ms,
+   with actors p50 174, p95 445, p99 611, max 931 ms, 474 of 102,400 rows sent. With the actors,
+   the half-fire slowest batch per 50 stayed between 459 and 931 ms from the first window (17,763
+   rows not yet sent) to the last (106,994), where before U59 it rose with the destination's
+   rows, from 99 ms to 641 ms in the quiet run above. Batches still miss the 10 ms budget, alone
+   too; that needs a quiet host to judge again.
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),

@@ -553,15 +553,16 @@ fn members(
 /// alert it carries, and a digest row also on every earlier (lower `seq`) digest row; so neither a
 /// correction nor a later digest overtakes what it follows, whatever its priority.
 ///
-/// Every row a claim looks at is unfinished or a member of the claimed or an unfinished digest,
-/// so its cost never grows with the destination's or an alert's finished rows. Migration 0018's
-/// partial indexes hold only unfinished rows; each `status IN (...)` repeats an index's WHERE term
-/// word for word, which SQLite needs to use a partial index. `INDEXED BY` pins every dependency
-/// check to its index, so a plan that would walk finished rows fails to prepare instead: SQLite
-/// would otherwise take `deliveries_alert`, which holds an alert's finished transitions too, or the
-/// `UNIQUE (transition_id, destination_id)` index, which holds every digest row of the destination.
-/// A digest dependency starts from the destination's unfinished digest rows (`g`; a window's
-/// members share its destination) and reaches their members through `deliveries_digest`.
+/// A claim looks only at unfinished rows and at members of the claimed digest, so its cost never
+/// grows with the destination's or an alert's finished rows, and grows with a digest's members
+/// only for that digest's own row. Migration 0018's partial indexes hold only unfinished rows;
+/// each `status IN (...)` repeats an index's WHERE term word for word, which SQLite needs to use a
+/// partial index. `INDEXED BY` pins every dependency check to its index, so a plan that would walk
+/// finished rows fails to prepare instead: SQLite would otherwise take `deliveries_alert`, which
+/// holds an alert's finished transitions too, or the `UNIQUE (transition_id, destination_id)`
+/// index, which holds every digest row of the destination. A digest dependency goes through the
+/// destination's unfinished digest rows (`g`; a window's members share its destination) and asks
+/// each window for an earlier transition of the alert in one `deliveries_digest` lookup.
 const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destination
     AND d.status IN ('pending', 'retrying', 'leased')
     AND ((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= :now)
@@ -572,12 +573,13 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                       AND p.transition_n < d.transition_n
                       AND p.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries g INDEXED BY deliveries_unsent_digests
-                        JOIN deliveries m INDEXED BY deliveries_digest ON m.digest_id = g.digest_id
+                        JOIN deliveries m INDEXED BY deliveries_digest
+                        ON m.digest_id = g.digest_id AND m.alert_id = d.alert_id
+                           AND m.destination_id = d.destination_id
+                           AND m.transition_n < d.transition_n AND m.status = 'digested'
                     WHERE g.tenant_id = d.tenant_id AND g.destination_id = d.destination_id
                       AND g.transition_id IS NULL
-                      AND g.status IN ('pending', 'retrying', 'leased')
-                      AND m.alert_id = d.alert_id AND m.destination_id = d.destination_id
-                      AND m.transition_n < d.transition_n AND m.status = 'digested')
+                      AND g.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries q INDEXED BY deliveries_unsent_digests
                     WHERE d.transition_id IS NULL AND q.transition_id IS NULL
                       AND q.tenant_id = d.tenant_id AND q.destination_id = d.destination_id
@@ -595,11 +597,11 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                         ON g.tenant_id = d.tenant_id AND g.destination_id = d.destination_id
                            AND g.transition_id IS NULL
                            AND g.status IN ('pending', 'retrying', 'leased')
+                           AND g.digest_id <> m.digest_id
                         JOIN deliveries o INDEXED BY deliveries_digest
                         ON o.digest_id = g.digest_id AND o.alert_id = m.alert_id
                            AND o.destination_id = m.destination_id
                            AND o.transition_n < m.transition_n AND o.status = 'digested'
-                           AND o.digest_id <> m.digest_id
                     WHERE d.transition_id IS NULL AND m.digest_id = d.digest_id
                       AND m.status = 'digested')";
 
@@ -2021,6 +2023,76 @@ mod tests {
         conn
     }
 
+    /// A migrated in-memory database with an active tenant and, at `DESTINATION`, two closed
+    /// windows of `members` digested rows each, every member the first transition of an alert of
+    /// its own, whose digest rows are unfinished, and a queued transition of another alert. The
+    /// first window's digest row is due when `digest_due`; otherwise it is leased, like the second
+    /// one's, until long after the claim. The second waits for the first, being later.
+    fn outbox_with_windows(members: u32, digest_due: bool) -> Connection {
+        const WINDOWS: [u128; 2] = [400, 401];
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS, T0).unwrap();
+        // The synthetic rows reference no alerts, transitions or digests.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tenants (id, slug, status, created_at) VALUES (?1, 'a', 'active', 0)",
+            [key(TENANT)],
+        )
+        .unwrap();
+        let mut next = 10_000_u128;
+        let mut add = |status, transition: Option<(u128, i64)>, digest: Option<u128>| {
+            next += 1;
+            Synthetic {
+                id: next,
+                destination: DESTINATION,
+                seq: i64::try_from(next).unwrap(),
+                status,
+                transition,
+                digest,
+            }
+            .insert(&tx)
+            .unwrap();
+        };
+        for (window, alerts) in WINDOWS.into_iter().zip([1_000_000_u128, 2_000_000]) {
+            for alert in alerts..alerts + u128::from(members) {
+                add("digested", Some((alert, 1)), Some(window));
+            }
+        }
+        add("pending", Some((3_000_000, 1)), None);
+        add(
+            if digest_due { "pending" } else { "leased" },
+            None,
+            Some(WINDOWS[0]),
+        );
+        add("leased", None, Some(WINDOWS[1]));
+        drop(add);
+        tx.execute(
+            "UPDATE deliveries SET lease_until = 3600000 WHERE status = 'leased'",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn
+    }
+
+    /// The SQLite VM steps of `next_due` at `DESTINATION`, which must find a due time.
+    fn next_due_cost(conn: &Connection) -> i32 {
+        let mut next_due = conn.prepare(&next_due_sql()).unwrap();
+        let due = next_due
+            .query_row(
+                named_params! {
+                    ":tenant": key(TENANT),
+                    ":destination": key(DESTINATION),
+                    ":now": i64::MAX,
+                },
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap();
+        assert!(due.is_some());
+        next_due.get_status(StatementStatus::VmStep)
+    }
+
     /// The rows one claim at `DESTINATION` leases, and the SQLite VM steps it took.
     fn claim_cost(conn: &mut Connection) -> (usize, i32) {
         let tx = conn.transaction().unwrap();
@@ -2058,54 +2130,69 @@ mod tests {
         details
     }
 
-    /// Whether a plan line searches `alias`'s outbox rows among the unfinished ones only: through
-    /// a `deliveries_unsent` index, which holds nothing else, or `deliveries_claim` with `status`
-    /// bound.
-    fn searches_unfinished(line: &str, alias: &str) -> bool {
-        line.starts_with(&format!("SEARCH {alias} USING INDEX deliveries_unsent ("))
-            || line.starts_with(&format!("SEARCH {alias} USING INDEX deliveries_unsent_digests ("))
-            || line.starts_with(&format!(
-                "SEARCH {alias} USING INDEX deliveries_claim (tenant_id=? AND destination_id=? AND status=?"
-            ))
-    }
+    /// What a plan must search each outbox alias by: the destination's rows (`d`) among its
+    /// unfinished rows, an alert's unfinished transitions (`p`), the destination's unfinished
+    /// digest rows (`g`, `q`), and digest members (`m`, `o`) either by window, alert and
+    /// transition, or as the claimed digest's own members by window.
+    const SEARCHES: [(&str, &[&str]); 6] = [
+        (
+            "d",
+            &[
+                "deliveries_unsent (tenant_id=? AND destination_id=?)",
+                "deliveries_claim (tenant_id=? AND destination_id=? AND status=?)",
+            ],
+        ),
+        (
+            "p",
+            &["deliveries_unsent_alert (alert_id=? AND destination_id=? AND transition_n<?)"],
+        ),
+        (
+            "g",
+            &["deliveries_unsent_digests (tenant_id=? AND destination_id=?)"],
+        ),
+        (
+            "q",
+            &["deliveries_unsent_digests (tenant_id=? AND destination_id=?)"],
+        ),
+        ("m", &[MEMBER_LOOKUP, "deliveries_digest (digest_id=?)"]),
+        ("o", &[MEMBER_LOOKUP]),
+    ];
 
-    /// Asserts the plan finds the destination's rows (`d`) and its earlier digest rows (`q`)
-    /// among the unfinished rows only, and scans no table.
+    /// One window's members of one alert before a transition: a lookup, not a walk.
+    const MEMBER_LOOKUP: &str =
+        "deliveries_digest (digest_id=? AND alert_id=? AND destination_id=? AND transition_n<?)";
+
+    /// Asserts the plan searches every outbox alias of [`CLAIMABLE`], each only by one of its
+    /// [`SEARCHES`], looks members up by alert at least once, and scans no table.
     fn assert_walks_unsent_rows_only(details: &[String]) {
         let shown = details.join("\n");
-        for alias in ["d", "q"] {
-            let searches: Vec<&String> = details
+        for (alias, allowed) in SEARCHES {
+            let prefix = format!("SEARCH {alias} USING INDEX ");
+            let searches: Vec<&str> = details
                 .iter()
-                .filter(|line| line.starts_with(&format!("SEARCH {alias} ")))
+                .filter_map(|line| line.strip_prefix(&prefix))
                 .collect();
             assert!(
-                !searches.is_empty()
-                    && searches.iter().all(|line| searches_unfinished(line, alias)),
-                "{alias} is not searched among the unfinished rows only:\n{shown}"
+                !searches.is_empty(),
+                "{alias} is not searched by index:\n{shown}"
             );
+            for search in &searches {
+                assert!(
+                    allowed.contains(search),
+                    "{alias} is searched by {search}:\n{shown}"
+                );
+            }
         }
+        assert!(
+            details
+                .iter()
+                .any(|line| line == &format!("SEARCH m USING INDEX {MEMBER_LOOKUP}")),
+            "no member is looked up by alert:\n{shown}"
+        );
         assert!(
             !details.iter().any(|line| line.starts_with("SCAN ")),
             "the plan scans a table:\n{shown}"
         );
-        // Every other outbox row it looks at is an unfinished one, or a member of the claimed
-        // digest or of an unfinished one.
-        for line in details {
-            let walks = ["p", "m", "g", "o"]
-                .iter()
-                .any(|alias| line.starts_with(&format!("SEARCH {alias} ")));
-            assert!(
-                !walks
-                    || [
-                        "USING INDEX deliveries_unsent_alert (",
-                        "USING INDEX deliveries_unsent_digests (",
-                        "USING INDEX deliveries_digest (",
-                    ]
-                    .iter()
-                    .any(|index| line.contains(index)),
-                "a dependency check walks finished rows: {line}\n{shown}"
-            );
-        }
     }
 
     #[test]
@@ -2159,6 +2246,42 @@ mod tests {
             (0..=fresh_steps + fresh_steps / 2).contains(&steps),
             "{steps} VM steps after 2,000 finished transitions of each alert, {fresh_steps} with none"
         );
+    }
+
+    /// Asserts `larger`, the steps at twice the window size of `smaller`, grew at most linearly
+    /// (a walk that grows with the square of the window would about quadruple).
+    fn assert_linear(smaller: i32, larger: i32, what: &str) {
+        assert!(
+            (0..=smaller * 2).contains(&larger),
+            "{what}: {larger} VM steps with windows of 2,000 members, {smaller} with 1,000"
+        );
+    }
+
+    #[test]
+    fn a_claim_of_a_digest_grows_at_most_linearly_with_the_windows() {
+        let (smaller_leased, smaller) = claim_cost(&mut outbox_with_windows(1_000, true));
+        let (larger_leased, larger) = claim_cost(&mut outbox_with_windows(2_000, true));
+        // The first window's digest row and the transition.
+        assert_eq!((smaller_leased, larger_leased), (2, 2));
+        assert_linear(smaller, larger, "a claim");
+    }
+
+    #[test]
+    fn a_claim_of_a_transition_costs_the_same_beside_large_windows() {
+        let (fresh_leased, fresh) = claim_cost(&mut outbox_with_windows(0, false));
+        let (leased, steps) = claim_cost(&mut outbox_with_windows(2_000, false));
+        assert_eq!((fresh_leased, leased), (1, 1));
+        assert!(
+            (0..=fresh + fresh / 2).contains(&steps),
+            "{steps} VM steps beside windows of 2,000 members, {fresh} beside empty ones"
+        );
+    }
+
+    #[test]
+    fn next_due_grows_at_most_linearly_with_the_windows() {
+        let smaller = next_due_cost(&outbox_with_windows(1_000, false));
+        let larger = next_due_cost(&outbox_with_windows(2_000, false));
+        assert_linear(smaller, larger, "next_due");
     }
 
     #[test]
