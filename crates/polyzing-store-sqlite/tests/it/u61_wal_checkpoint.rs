@@ -104,6 +104,7 @@ async fn a_checkpoint_a_reader_blocks_does_not_fail_the_stop_or_lose_a_row() {
     let (_dir, path) = database().unwrap();
     let options = WriterOptions {
         busy_timeout: Duration::from_millis(1),
+        stop_checkpoint_busy_timeout: Duration::from_millis(1),
         ..WriterOptions::default()
     };
     let writer = Writer::spawn_with(&path, Seq::ZERO, options).unwrap();
@@ -188,10 +189,14 @@ async fn close_by_cuts_the_checkpoint_near_the_deadline_but_commits_every_queued
     let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
     let closing = store.clone();
     let closed = tokio::spawn(async move { closing.close_by(deadline).await });
-    manual.wait_for_sleepers(1).await;
+    tokio::time::timeout(STOP_GUARD, manual.wait_for_sleepers(1))
+        .await
+        .unwrap();
     manual.advance(cut_in);
     // The cut re-arms its wait once it has cut.
-    manual.wait_for_sleepers(1).await;
+    tokio::time::timeout(STOP_GUARD, manual.wait_for_sleepers(1))
+        .await
+        .unwrap();
     release.send(()).unwrap();
 
     tokio::time::timeout(STOP_GUARD, last)
@@ -227,5 +232,124 @@ async fn close_by_a_distant_deadline_truncates_the_wal() {
         .unwrap();
     assert_eq!(wal_bytes(&path), 0);
     assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+    drop(store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_high_water_mark_closes_before_the_checkpoint_on_stop_ends() {
+    let (_dir, path) = database().unwrap();
+    // Long enough that only the reader's commit below can end the checkpoint's wait.
+    let options = WriterOptions {
+        stop_checkpoint_busy_timeout: Duration::from_secs(3_600),
+        ..WriterOptions::default()
+    };
+    let writer = Writer::spawn_with(&path, Seq::ZERO, options).unwrap();
+    let handle = writer.handle();
+    create_log(&handle).await.unwrap();
+    fill(&handle).await.unwrap();
+    let mut commits = handle.high_water();
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let seen: i64 = reader
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(seen, EVERY_ROW);
+
+    let stopping = tokio::spawn(writer.shutdown());
+    // The web waits for this close before its own close grace starts, so it must not wait for
+    // the checkpoint too.
+    tokio::time::timeout(STOP_GUARD, async {
+        while commits.changed().await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    assert!(
+        !stopping.is_finished(),
+        "the checkpoint still waits for the reader"
+    );
+
+    reader.execute_batch("COMMIT").unwrap();
+    let stopped = tokio::time::timeout(STOP_GUARD, stopping).await.unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert_eq!(wal_bytes(&path), 0);
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_by_a_deadline_already_past_never_starts_the_checkpoint() {
+    for _ in 0..20 {
+        let (_dir, path) = database().unwrap();
+        let clock = Arc::new(ManualClock::new(UtcMillis::UNIX_EPOCH));
+        let store = SqliteStore::open(&path, clock).await.unwrap();
+        create_log(store.writer()).await.unwrap();
+        fill(store.writer()).await.unwrap();
+        let before = wal_bytes(&path);
+
+        tokio::time::timeout(STOP_GUARD, store.close_by(UtcMillis::UNIX_EPOCH))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wal_bytes(&path), before);
+        assert_eq!(rows(&path).unwrap(), EVERY_ROW);
+        drop(store);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_that_crosses_the_cutoff_never_starts_the_checkpoint() {
+    let (_dir, path) = database().unwrap();
+    let manual = ManualClock::new(UtcMillis::UNIX_EPOCH);
+    let store = SqliteStore::open(&path, Arc::new(manual.clone()))
+        .await
+        .unwrap();
+    create_log(store.writer()).await.unwrap();
+    fill(store.writer()).await.unwrap();
+
+    let (release, held) = mpsc::channel::<()>();
+    let (started_tx, started) = oneshot::channel();
+    let writer = store.writer().clone();
+    let last = tokio::spawn(async move {
+        writer
+            .run(WriteLane::Control, move |tx, _| -> JobResult<()> {
+                let _told = started_tx.send(());
+                let _released = held.recv();
+                tx.execute("INSERT INTO log (body) VALUES (x'00')", [])?;
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(STOP_GUARD, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = wal_bytes(&path);
+
+    let cut_in = Duration::from_secs(1);
+    let deadline = UtcMillis::UNIX_EPOCH.saturating_add(CHECKPOINT_CUT_MARGIN + cut_in);
+    let closing = store.clone();
+    let closed = tokio::spawn(async move { closing.close_by(deadline).await });
+    tokio::time::timeout(STOP_GUARD, manual.wait_for_sleepers(1))
+        .await
+        .unwrap();
+    // The cutoff passes while the job still holds the writer; the job is released at once,
+    // without waiting for close_by to see the time, so only the writer can stop the checkpoint.
+    manual.advance(cut_in);
+    release.send(()).unwrap();
+
+    tokio::time::timeout(STOP_GUARD, last)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(STOP_GUARD, closed)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        wal_bytes(&path) >= before,
+        "the checkpoint ran after the cutoff"
+    );
+    assert_eq!(rows(&path).unwrap(), EVERY_ROW + 1);
     drop(store);
 }

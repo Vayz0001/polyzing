@@ -216,8 +216,9 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    left after 22,000 alerts. **Decided: yes (U61).** On a clean stop (SIGTERM, SIGINT, or the
    stop before an exit 75 restart while the writer still runs) the writer runs one
    `wal_checkpoint(TRUNCATE)` after its last commit and logs the outcome once. It waits at most
-   500 ms for readers and is cut short 1 s before the 10 s shutdown limit; a checkpoint that a
-   reader blocks, that is cut short, or that fails leaves the WAL in place, and the next start
-   recovers from it.
+   500 ms for a reader or another lock holder, does not start once it is 1 s before the 10 s
+   shutdown limit and is interrupted from then on if it runs. The writer publishes its last commit
+   before the checkpoint, so the web's close grace runs alongside it. A checkpoint that is busy,
+   cut short or fails leaves the WAL in place, and the next start recovers from it.
 6. **Bursts under load.** At load 7-8 a third of a 2,000 burst was answered 503. Is a burst
    that the app spreads with 503 and `Retry-After` within the budget?

@@ -160,9 +160,12 @@ impl SqliteStore {
     pub async fn close_by(&self, deadline: UtcMillis) -> StoreResult<()> {
         let writer = self.take_writer()?;
         let cut = writer.checkpoint_cut();
+        let mut cut_at = deadline.saturating_sub(CHECKPOINT_CUT_MARGIN);
+        // Before the shutdown can wake the writer: it checks the cutoff as it starts the
+        // checkpoint, whenever this loop gets to run.
+        cut.cut_from(Arc::clone(&self.clock), cut_at);
         let stopping = writer.shutdown();
         tokio::pin!(stopping);
-        let mut cut_at = deadline.saturating_sub(CHECKPOINT_CUT_MARGIN);
         let stopped = loop {
             tokio::select! {
                 stopped = &mut stopping => break stopped,
