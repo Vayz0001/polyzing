@@ -1109,15 +1109,30 @@ impl Running {
         });
         self.tick().await?;
         let mut items = self.lane.items.subscribe();
-        let raised = |event: &SystemEvent| {
-            let (kind, _, _, parts) = summary(event);
-            kind == SystemKind::FeedDegraded && parts == [sentinel.as_str()]
+        let raised = |item: &FactsItem| match item {
+            FactsItem::Fact(envelope) => match &envelope.kind {
+                EventKind::System(event) => {
+                    let (kind, _, _, parts) = summary(event);
+                    kind == SystemKind::FeedDegraded && parts == [sentinel.as_str()]
+                }
+                _ => false,
+            },
+            _ => false,
         };
+        // Each look reads only the items sent since the last: delivering a full queue sends about a
+        // thousand, waking this loop hundreds of times, and rereading every item at each wake took
+        // most of the patience on a loaded host.
+        let mut looked = 0;
         timeout(PATIENCE, async {
             loop {
-                let events = self.events();
-                if events.iter().any(raised) {
-                    return Ok::<_, Box<dyn Error + Send + Sync>>(events);
+                let found = {
+                    let sent = items.borrow_and_update();
+                    let found = sent.get(looked..).is_some_and(|new| new.iter().any(raised));
+                    looked = sent.len();
+                    found
+                };
+                if found {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(self.events());
                 }
                 items.changed().await?;
             }
