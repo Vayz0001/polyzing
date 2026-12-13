@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PolyZing: self-hosted Polymarket alerts</title>
 <meta name="description" content="PolyZing is a self-hosted notification hub for Polymarket. It reads public data only, never holds keys and never places orders. Alerts go to a web inbox, Discord, signed webhooks and a live stream.">
@@ -36,8 +37,8 @@
 
 <section aria-labelledby="hero-title">
   <div class="wrap hero-grid">
+    <h1 id="hero-title">Polymarket alerts from your own server.</h1>
     <div>
-      <h1 id="hero-title">Polymarket alerts from your own server.</h1>
       <p class="lede">PolyZing is a self-hosted notification hub: it watches public Polymarket activity, checks it against rules you write, and sends alerts to a web inbox, Discord, signed webhooks or a live stream.</p>
       <p class="cta">
         <a class="btn btn-primary" href="https://github.com/Vayz0001/polyzing/blob/main/docs/self-hosting.md">Self-host it</a>
@@ -107,7 +108,7 @@ docker compose up -d</code></pre>
                 <p>Taker buy: 125,000 Yes at 0.50 for $62,500.00</p>
                 <dl class="embed-fields">
                   <div><dt>Question</dt><dd>Will it rain in Lisbon on 1 December?</dd></div>
-                  <div><dt>Wallet</dt><dd class="mono">0x1111111111111111111111111111111111111111</dd></div>
+                  <div><dt>Wallet</dt><dd class="mono" title="0x1111111111111111111111111111111111111111">0x1111…1111</dd></div>
                 </dl>
                 <p class="embed-foot">warn · alert.fired · <time datetime="2025-11-30T12:00:01Z">2025-11-30 12:00 UTC</time></p>
               </div>
@@ -164,7 +165,8 @@ webhook-signature: v1,…
         <li><h3>Order books</h3><p>The best bid or ask moves by an amount you set, or depth near the best price grows or shrinks.</p><span class="kinds"><code>book.price_move</code> <code>book.depth_change</code></span></li>
         <li><h3>Resolutions</h3><p>A market's resolution is proposed, disputed or resolved.</p><span class="kinds"><code>market.resolution</code></span></li>
       </ul>
-      <p class="note">PolyZing is pre-release. Connector alerts and delivery are usable now; the built-in Polymarket sources above are still in progress. The <a href="https://github.com/Vayz0001/polyzing#readme">README</a> has the current status.</p>
+      <!-- Status copy, 1 of 2. It follows the README's wording: change it together with README.md. -->
+      <p class="note status">PolyZing is pre-release. Connector alerts and delivery are usable now; the built-in Polymarket sources above are still in progress. The <a href="https://github.com/Vayz0001/polyzing#readme">README</a> has the current status.</p>
     </div>
   </div>
 </section>
@@ -345,7 +347,8 @@ docker compose exec -T polyzing polyzing admin setup-url</code></pre>
       </details>
       <details>
         <summary>Is it ready to use?</summary>
-        <p>It is pre-release: no version has been tagged yet. Connector alerts and delivery are usable now. The built-in Polymarket sources are still in progress.</p>
+        <!-- Status copy, 2 of 2. It follows the README's wording: change it together with README.md. -->
+        <p class="status">It is pre-release: no version has been tagged yet. Connector alerts and delivery are usable now. The built-in Polymarket sources are still in progress.</p>
       </details>
       <details>
         <summary>What do I need to run it?</summary>

@@ -82,6 +82,12 @@ a {
   outline-offset: 3px;
   border-radius: 4px;
 }
+/* An amber ring would vanish beside the amber button, so its ring has two tones: ink outside,
+   against the page, and a dark line inside, against the fill. */
+.btn-primary:focus-visible {
+  outline-color: var(--ink);
+  box-shadow: inset 0 0 0 2px var(--on-amber);
+}
 
 .wrap {
   width: min(100% - 2 * var(--gutter), 1120px);
@@ -195,15 +201,18 @@ a {
 
 /* Hero */
 
+/* The headline runs the full width. Under it the pitch and the install card stack, or sit side
+   by side from 880px. */
 .hero-grid {
   display: grid;
-  gap: 40px 64px;
+  column-gap: 64px;
   padding-block: clamp(40px, 6vw, 72px) clamp(40px, 5vw, 48px);
 }
 .hero-grid > * { min-width: 0; }
+.hero-grid h1 { margin-bottom: clamp(24px, 3.5vw, 40px); }
+.hero-side { margin-top: 40px; }
 .lede {
   max-width: 62ch;
-  margin-top: 24px;
   color: var(--muted);
   font-size: 1.1875rem;
   line-height: 1.5;
@@ -339,10 +348,11 @@ pre { overflow-x: auto; line-height: 1.7; }
   border-left: 3px solid var(--amber);
 }
 .embed-title { font-weight: 600; }
+/* Question and Wallet share a row only where each gets a readable column; otherwise they stack. */
 .embed-fields {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr));
+  gap: 8px 16px;
 }
 .embed-fields dt { font-weight: 600; }
 .embed-fields dd { overflow-wrap: anywhere; }
@@ -493,7 +503,10 @@ pre { overflow-x: auto; line-height: 1.7; }
 }
 
 @media (min-width: 880px) {
-  .hero-grid { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: end; }
+  .hero-grid { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: start; }
+  .hero-grid h1 { grid-column: 1 / -1; }
+  /* Puts the card's top edge level with the capitals of the lede's first line. */
+  .hero-side { margin-top: 8px; }
   .split { grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); }
 }
 
