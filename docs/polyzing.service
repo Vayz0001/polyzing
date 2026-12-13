@@ -48,6 +48,9 @@ User=polyzing
 Group=polyzing
 Environment=POLYZING_DATA_DIR=/var/lib/polyzing
 Environment=POLYZING_BIND=127.0.0.1:18080
+# Caps glibc's malloc arenas: under load RSS falls from about 700 MB to about 135 MB
+# (docs/perf.md, note 6). No effect on a musl build.
+Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=-/etc/polyzing/polyzing.env
 ExecStart=/usr/local/bin/polyzing serve
 Restart=on-failure
