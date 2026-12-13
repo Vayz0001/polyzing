@@ -8,8 +8,9 @@ CREATE INDEX deliveries_unsent ON deliveries (tenant_id, destination_id, priorit
     WHERE status IN ('pending', 'retrying', 'leased');
 
 -- An alert's unfinished transition rows at a destination: what a later transition waits for.
+-- Digest rows have no alert and stay out.
 CREATE INDEX deliveries_unsent_alert ON deliveries (alert_id, destination_id, transition_n)
-    WHERE status IN ('pending', 'retrying', 'leased');
+    WHERE alert_id IS NOT NULL AND status IN ('pending', 'retrying', 'leased');
 
 -- A destination's unfinished digest rows: the windows whose members a later row waits for.
 CREATE INDEX deliveries_unsent_digests ON deliveries (tenant_id, destination_id, digest_id)

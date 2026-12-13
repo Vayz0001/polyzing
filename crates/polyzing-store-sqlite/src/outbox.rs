@@ -553,7 +553,9 @@ fn members(
 /// alert it carries, and a digest row also on every earlier (lower `seq`) digest row; so neither a
 /// correction nor a later digest overtakes what it follows, whatever its priority.
 ///
-/// A claim looks only at unfinished rows and at members of the claimed digest, so its cost never
+/// A first transition (`transition_n = 1`) waits for nothing, so each dependency check of one
+/// returns before it searches: a constant term like `d.transition_n > 1` is tested once, ahead
+/// of the subquery's loops. A claim looks only at unfinished rows and at members of the claimed digest, so its cost never
 /// grows with the destination's or an alert's finished rows, and grows with a digest's members
 /// only for that digest's own row. Migration 0018's partial indexes hold only unfinished rows;
 /// each `status IN (...)` repeats an index's WHERE term word for word, which SQLite needs to use a
@@ -569,7 +571,7 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
          OR (d.status = 'leased' AND d.lease_until <= :now))
     AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = :tenant AND t.status = 'active')
     AND NOT EXISTS (SELECT 1 FROM deliveries p INDEXED BY deliveries_unsent_alert
-                    WHERE p.alert_id = d.alert_id AND p.destination_id = d.destination_id
+                    WHERE d.transition_n > 1 AND p.alert_id = d.alert_id AND p.destination_id = d.destination_id
                       AND p.transition_n < d.transition_n
                       AND p.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries g INDEXED BY deliveries_unsent_digests
@@ -577,7 +579,8 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                         ON m.digest_id = g.digest_id AND m.alert_id = d.alert_id
                            AND m.destination_id = d.destination_id
                            AND m.transition_n < d.transition_n AND m.status = 'digested'
-                    WHERE g.tenant_id = d.tenant_id AND g.destination_id = d.destination_id
+                    WHERE d.transition_n > 1
+                      AND g.tenant_id = d.tenant_id AND g.destination_id = d.destination_id
                       AND g.transition_id IS NULL
                       AND g.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries q INDEXED BY deliveries_unsent_digests
@@ -590,7 +593,7 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                         ON p.alert_id = m.alert_id AND p.destination_id = m.destination_id
                            AND p.transition_n < m.transition_n
                     WHERE d.transition_id IS NULL AND m.digest_id = d.digest_id
-                      AND m.status = 'digested'
+                      AND m.status = 'digested' AND m.transition_n > 1
                       AND p.status IN ('pending', 'retrying', 'leased'))
     AND NOT EXISTS (SELECT 1 FROM deliveries m INDEXED BY deliveries_digest
                         JOIN deliveries g INDEXED BY deliveries_unsent_digests
@@ -603,7 +606,7 @@ const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destinati
                            AND o.destination_id = m.destination_id
                            AND o.transition_n < m.transition_n AND o.status = 'digested'
                     WHERE d.transition_id IS NULL AND m.digest_id = d.digest_id
-                      AND m.status = 'digested')";
+                      AND m.status = 'digested' AND m.transition_n > 1)";
 
 /// Leases up to `:max` [`CLAIMABLE`] rows to `:token` until `:until`, in claim order, returning
 /// their ids.
@@ -2076,6 +2079,56 @@ mod tests {
         conn
     }
 
+    /// A migrated in-memory database with an active tenant and, at `DESTINATION`, `windows`
+    /// closed windows of two members each, whose digest rows are leased until long after the
+    /// claim, and `transitions` retrying rows due only then, beside one due pending row. Every row
+    /// is the first transition of an alert of its own, so none waits for another; only the pending
+    /// row is claimable now.
+    fn outbox_with_backlog(transitions: u32, windows: u32) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS, T0).unwrap();
+        // The synthetic rows reference no alerts, transitions or digests.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tenants (id, slug, status, created_at) VALUES (?1, 'a', 'active', 0)",
+            [key(TENANT)],
+        )
+        .unwrap();
+        let mut next = 10_000_u128;
+        let mut add = |status, transition: bool, digest: Option<u128>| {
+            next += 1;
+            Synthetic {
+                id: next,
+                destination: DESTINATION,
+                seq: i64::try_from(next).unwrap(),
+                status,
+                transition: transition.then_some((next, 1)),
+                digest,
+            }
+            .insert(&tx)
+            .unwrap();
+        };
+        for window in 0..u128::from(windows) {
+            let window = 1_000 + window;
+            add("digested", true, Some(window));
+            add("digested", true, Some(window));
+            add("leased", false, Some(window));
+        }
+        for _ in 0..transitions {
+            add("retrying", true, None);
+        }
+        add("pending", true, None);
+        drop(add);
+        tx.execute_batch(
+            "UPDATE deliveries SET lease_until = 3600000 WHERE status = 'leased';
+             UPDATE deliveries SET next_attempt_at = 3600000 WHERE status = 'retrying';",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn
+    }
+
     /// The SQLite VM steps of `next_due` at `DESTINATION`, which must find a due time.
     fn next_due_cost(conn: &Connection) -> i32 {
         let mut next_due = conn.prepare(&next_due_sql()).unwrap();
@@ -2282,6 +2335,39 @@ mod tests {
         let smaller = next_due_cost(&outbox_with_windows(1_000, false));
         let larger = next_due_cost(&outbox_with_windows(2_000, false));
         assert_linear(smaller, larger, "next_due");
+    }
+
+    /// The costs at `(transitions, windows)` of 100 or 5,000 transitions and 2 or 200 windows.
+    fn backlog_costs(cost: impl Fn(u32, u32) -> i32) -> [[i32; 2]; 2] {
+        [100, 5_000].map(|transitions| [2, 200].map(|windows| cost(transitions, windows)))
+    }
+
+    /// Asserts the cost of many transitions beside many windows is about the sum of what each
+    /// adds alone, not their product.
+    fn assert_additive([[few, windows], [transitions, both]]: [[i32; 2]; 2], what: &str) {
+        assert!(
+            (0..=(windows + transitions) + (windows + transitions) / 10).contains(&both),
+            "{what}: {both} VM steps for 5,000 transitions beside 200 windows, {transitions} beside \
+             2 windows, {windows} for 100 transitions beside 200 windows, {few} for 100 beside 2"
+        );
+    }
+
+    #[test]
+    fn next_due_costs_the_sum_of_transitions_and_windows() {
+        let costs = backlog_costs(|transitions, windows| {
+            next_due_cost(&outbox_with_backlog(transitions, windows))
+        });
+        assert_additive(costs, "next_due");
+    }
+
+    #[test]
+    fn a_claim_costs_the_sum_of_transitions_and_windows() {
+        let costs = backlog_costs(|transitions, windows| {
+            let (leased, steps) = claim_cost(&mut outbox_with_backlog(transitions, windows));
+            assert_eq!(leased, 1);
+            steps
+        });
+        assert_additive(costs, "a claim");
     }
 
     #[test]

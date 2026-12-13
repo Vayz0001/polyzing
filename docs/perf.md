@@ -143,10 +143,13 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    every digest row of the destination through the `UNIQUE (transition_id, destination_id)`
    index, or every member of every window. The claim takes its rows in `deliveries_unsent`'s
    order, so the temporary B-tree is gone too; `next_due` reaches the same rows through
-   `deliveries_claim` with `status` bound. A pending transition row enters two of the new
-   indexes (`deliveries_unsent` and `deliveries_unsent_alert`), a digest row two
-   (`deliveries_unsent` and `deliveries_unsent_digests`), and a digested member none; it only
-   has a wider key in `deliveries_digest`.
+   `deliveries_claim` with `status` bound. A first transition (`transition_n = 1`) waits for
+   nothing, so its dependency checks return before they search, as do those for a digest's
+   members that are first transitions. `deliveries_unsent_alert` leaves out digest rows, which
+   have no alert, so while unfinished a transition row is in two of the new indexes
+   (`deliveries_unsent` and `deliveries_unsent_alert`), a digest row in two (`deliveries_unsent`
+   and `deliveries_unsent_digests`), and a digested member in none; it only has a wider key in
+   `deliveries_digest`.
 
    Counted in SQLite VM steps, which do not depend on the host's load (`outbox::tests`; each test
    fails on the revision its Before column names, the first row's on the code before U59):
@@ -158,11 +161,14 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    | A queued transition and the digest row of the first of two unfinished windows of disjoint alerts, 1,000 / 2,000 members each | 15,068,845 / 60,136,845 (after U59's second revision) | 39,841 / 78,841 |
    | A queued transition beside two such windows leased, 0 / 2,000 members each | 420 / 24,420 (after U59's second revision) | 421 / 421 |
    | `next_due` beside two such windows, 1,000 / 2,000 members each | 15,080,367 / 60,160,367 (after U59's second revision) | 39,354 / 78,354 |
+   | `next_due` with 100 / 5,000 retrying first transitions beside 2 / 200 unfinished windows: (100, 2), (100, 200), (5,000, 2), (5,000, 200) | 9,033, 590,757, 430,433, 14,594,957 (after U59's third revision) | 5,204, 19,658, 245,304, 259,758 |
 
    A claim now grows linearly with the destination's unfinished rows and, for a digest row only,
    with its own window's members times the destination's unfinished digest rows; never with
-   finished rows and never with the square of a window. The actors' backlog above is made of
-   unfinished rows.
+   finished rows and never with the square of a window. One product is left: each correction
+   (`transition_n > 1`) asks every unfinished digest row of the destination for an earlier
+   transition of its alert, so `next_due` costs corrections times unfinished digest rows (one
+   index lookup each). The actors' backlog above is made of unfinished rows.
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
