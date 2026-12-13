@@ -83,7 +83,11 @@
 //!   2 s)`, held below every row still owed an answer, and goes out as a `FactsItem::Cursor`
 //!   after the facts it covers. The 60 s publication lag lets a row the API publishes late be
 //!   read by the next walk, which reads that overlap again; a row judged once is not judged
-//!   again. A feed never reconciled starts 60 s before the reconciler first started.
+//!   again. A feed never reconciled starts 60 s before the reconciler first started. That floor
+//!   is stored before the feed's first walk: a run whose every read fails stores no other mark,
+//!   and a restart starting again at its own start would skip the rows published meanwhile. It
+//!   claims nothing past where the walks start; this run still reconciles the feed for the first
+//!   time (see below), and a restart resumes from the floor as from any stored mark.
 //! - **Bounded walks.** A hold keeps `reconciled_through` back so a restart reads the row again,
 //!   but a walk reads back only to what this run already read and judged: a held row it does not
 //!   read is judged again from the rows it was held with. So a row waiting on its receipt, for up
@@ -573,7 +577,8 @@ struct State<S> {
     /// or held here with its rows. Walks read back only to it, whatever holds keep
     /// `reconciled_through` below it, so a row that waits does not make them grow.
     read_through: Option<UtcMillis>,
-    /// Which feeds this run reconciles for the first time, once `marks` were read.
+    /// Which feeds this run reconciles for the first time, once `marks` were read: decided by
+    /// the store alone, so the floor this run stores before its first walk leaves it set.
     first: Feeds,
     /// Which feeds have a `reconciled_through` in the store: read there, or sent by this run.
     /// Unlike `first`, it turns true once this run sends a feed its first mark.
@@ -673,6 +678,7 @@ where
             self.count(Count::FailedRead);
             return Ok(());
         };
+        self.store_floors(marks).await?;
         let now = self.deps.clock.now();
         self.scan(cursor, &followed, now).await;
         // A feed reconciled through the eligible time has nothing to compare until the cursor
@@ -981,8 +987,9 @@ where
     /// With no wallet followed no row is wanted: both marks move as a walk that read nothing would
     /// move them, to the read less [`PUBLICATION_LAG`] and no later than the cursor allows, so a
     /// wallet followed later is not read back over the time nobody followed it. A mark in the store,
-    /// read there or sent by this run, goes out like any other, so a restart keeps it; one never
-    /// stored stays unstored, since a restart starts it again at its own start. Nothing is read. With no chain cursor they wait.
+    /// read there or sent by this run, goes out like any other, so a restart keeps it; one not
+    /// stored yet, while no turn with a followed wallet has stored its floor, stays unstored,
+    /// since a restart starts it again at its own start. Nothing is read. With no chain cursor they wait.
     async fn pass_unfollowed(&mut self) -> Result<(), EngineStopped> {
         let Some(cursor) = self.cursor().await else {
             return Ok(());
@@ -1061,6 +1068,27 @@ where
         };
         self.marks = Some(marks);
         Some(marks)
+    }
+
+    /// Stores the mark in `marks` of each feed with none in the store, before a walk reads from
+    /// it: a run whose every read fails would otherwise leave none, and a restart would start
+    /// again at its own start, past the rows published meanwhile. The mark is where the walks
+    /// start, so it claims nothing past what they read from. Turns without a followed wallet store
+    /// nothing (see [`State::pass_unfollowed`]).
+    async fn store_floors(&mut self, marks: Marks) -> Result<(), EngineStopped> {
+        for feed in [TradeFeed::Taker, TradeFeed::Full] {
+            if !self.stored.of(feed) {
+                self.deps
+                    .facts
+                    .send(FactsItem::Cursor(SourceCursor::ReconciledThrough {
+                        feed,
+                        through: marks.of(feed),
+                    }))
+                    .await?;
+                self.stored.set(feed);
+            }
+        }
+        Ok(())
     }
 
     /// Notes the chain legs below the cursor not noted yet, from the cursor at the first read
