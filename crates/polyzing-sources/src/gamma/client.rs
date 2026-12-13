@@ -29,13 +29,9 @@ impl GammaLimit {
     /// 100 markets, the most Gamma allows.
     pub const MAX: Self = Self(100);
 
-    /// 20 markets: the catalogue's baselines and the sync's sample.
+    /// 20 markets: the catalogue's incremental reads, sized to what is new between two of
+    /// them.
     pub const INCREMENTAL: Self = Self(20);
-
-    /// 5 markets: the catalogue's reads of what is new since its watermark, a little more than
-    /// the 2 to 4 that come between two of them at live rates, and what an overlap read asks
-    /// for beyond the markets it has seen.
-    pub const NEW: Self = Self(5);
 
     /// One market: the newest of an ordering, and nothing else.
     pub const ONE: Self = Self(1);
