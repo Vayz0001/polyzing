@@ -1,22 +1,11 @@
 name: Docker
 
 # Builds the image and smoke-tests it with the command blocks in docs/self-hosting.md. Pull
-# requests only, and only when something the image is built from changes.
+# requests only, and only when something the image is built from changes. `smoke` is a required
+# check, so the workflow runs on every pull request and the job is skipped (which counts as passed)
+# when nothing below changed; a path filter on the trigger would leave the check pending forever.
 on:
   pull_request:
-    paths:
-      - Dockerfile
-      - .dockerignore
-      - docker-compose.example.yml
-      - docs/self-hosting.md
-      - docs/openapi.yaml
-      - docs/openapi/**
-      - .github/workflows/docker.yml
-      - .cargo/config.toml
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - crates/**
   workflow_dispatch:
 
 permissions:
@@ -25,7 +14,40 @@ permissions:
 # The container logs hold the setup token path and may hold more; no step prints them. A failing
 # step says what failed and nothing else.
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.diff.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Did anything the image is built from change?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ]; then
+            echo image=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          paths='^(Dockerfile|\.dockerignore|docker-compose\.example\.yml|docs/self-hosting\.md|docs/openapi\.yaml|\.github/workflows/docker\.yml|\.cargo/config\.toml|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)$|^(docs/openapi|crates)/'
+          if git diff --name-only "$BASE...$HEAD" | grep -Eq "$paths"; then
+            echo image=true >> "$GITHUB_OUTPUT"
+          else
+            echo image=false >> "$GITHUB_OUTPUT"
+            echo "nothing the image is built from changed" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   smoke:
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
