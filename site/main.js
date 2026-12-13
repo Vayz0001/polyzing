@@ -8,9 +8,9 @@
   const canObserve = 'IntersectionObserver' in window;
   root.classList.add('js');
 
-  // True once enough of an observed element is on screen. One too tall for the window ever to
-  // show that share of it (a small window, a deep zoom) counts as soon as any of it shows, so
-  // nothing can stay hidden for good.
+  // True once enough of a section is on screen to reveal it. One too tall for the window ever
+  // to show that share of it (a small window, a deep zoom) counts as soon as any of it shows,
+  // so nothing can stay hidden for good.
   const onScreen = (entry, share) =>
     entry.isIntersecting &&
     (entry.intersectionRatio >= share || entry.boundingClientRect.height * share > innerHeight / 2);
@@ -134,10 +134,13 @@
       }
     };
 
-    // From the empty step 0 back to the delivered alert before it.
-    const back = () => {
-      cycle -= 1;
-      if (cycle >= 0) apply(tabs[cycle]);
+    // Shows a delivered alert without ending the run: this run's own, or from the empty step 0
+    // the one before it.
+    const settle = () => {
+      if (step === 0) {
+        cycle -= 1;
+        if (cycle >= 0) apply(tabs[cycle]);
+      }
       setStep(LAST);
     };
 
@@ -147,7 +150,7 @@
       timer = 0;
       if (mode === 'playing') {
         const go = allowed();
-        if (!go && step === 0) back();
+        if (!go && step === 0) settle();
         // The first run needs no rest before it.
         if (go && cycle < 0) forward();
         if (go) {
@@ -201,6 +204,8 @@
       });
       lanes.addEventListener('focusin', () => {
         focused = true;
+        // The focus must not rest beside a preview that is still invisible.
+        if (step < LAST) settle();
         sync();
       });
       lanes.addEventListener('focusout', (event) => {
@@ -208,12 +213,16 @@
         sync();
       });
       document.addEventListener('visibilitychange', sync);
+      // On screen means SHARE of the panel, or half the window where the panel is too tall to
+      // show that much (a phone, a deep zoom). The steps let the browser report either.
       new IntersectionObserver(
         (entries) => {
-          inView = onScreen(entries[entries.length - 1], SHARE);
+          const entry = entries[entries.length - 1];
+          const need = Math.min(entry.boundingClientRect.height * SHARE, innerHeight / 2);
+          inView = entry.isIntersecting && entry.intersectionRect.height >= need;
           sync();
         },
-        { threshold: [0, SHARE] },
+        { threshold: [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, SHARE] },
       ).observe(demo);
     }
     sync();
