@@ -31,8 +31,9 @@ pub enum PragmaError {
 /// lose acknowledged commits on power loss), foreign keys, `journal_size_limit` and
 /// `wal_autocheckpoint=0`.
 ///
-/// The writer never checkpoints, so no commit pays for one: checkpoints belong to the maintenance
-/// connection (U06b, A §10.1), and without it the WAL grows until the last connection closes.
+/// The writer never checkpoints while it runs, so no commit pays for one: checkpoints belong to the
+/// maintenance connection (U06b, A §10.1), and the writer runs only one, on a clean stop, after its
+/// last commit (`crate::writer`).
 ///
 /// # Errors
 ///
@@ -78,7 +79,7 @@ pub fn non_strict_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 /// Sets `busy_timeout` in whole milliseconds, saturating at SQLite's largest (`i32::MAX` ms).
-fn set_busy_timeout(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+pub(crate) fn set_busy_timeout(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
     conn.pragma_update(None, "busy_timeout", millis)
 }
