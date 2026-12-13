@@ -15,6 +15,9 @@ services:
       # accepts), for example https://alerts.example.com
       # POLYZING_PUBLIC_URL: "https://alerts.example.com"
       POLYZING_LOG: "info"
+      # The image already sets this; it caps glibc's malloc arenas to keep RSS low
+      # (docs/self-hosting.md, "Memory").
+      MALLOC_ARENA_MAX: "2"
     # Unattended setup and the Discord bot token (milestone 2), from files and never from the
     # environment. A `file:` secret is a bind mount that keeps the host file's owner and mode, and
     # the container runs as UID 65532: chown the file to 65532, or make it 0444 in a directory
