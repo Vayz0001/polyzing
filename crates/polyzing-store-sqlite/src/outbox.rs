@@ -557,8 +557,14 @@ fn members(
 /// transitions its rows' alerts have unfinished or digested, so its cost never grows with the
 /// destination's finished rows or with how many windows are unfinished. Migration 0018's partial
 /// indexes hold only those rows; each `status IN (...)` repeats an index's WHERE term word for
-/// word, which SQLite needs to use a partial index. `INDEXED BY` pins every dependency check to its
-/// index, so a plan that would walk finished rows fails to prepare instead.
+/// word, which SQLite needs to use a partial index. `INDEXED BY` names each dependency check's
+/// index, so a plan through another index fails to prepare; it fixes neither the search range nor
+/// the join order, which this module's plan and VM-step tests guard.
+///
+/// The bounds rely on the digest closer (`polyzing-delivery` `digest.rs`) keeping only the latest
+/// transition of each alert in a closed window and marking the members it supersedes `Filtered`,
+/// so a closed window holds at most one `digested` member per alert. Without that, one alert with
+/// N members in a closed window would make the member checks below walk N earlier members each.
 ///
 /// - A transition waits for an earlier transition of its alert that is unfinished
 ///   (`deliveries_unsent_alert`), or digested into a window whose digest row is unfinished
@@ -569,7 +575,8 @@ fn members(
 ///   constant term like `d.transition_n > 1` is tested once, ahead of the subquery's loops.
 /// - A digest row waits for an earlier unfinished digest row (`q`, one search by `seq`), and for
 ///   each member that is a later transition, as a transition does, except that its own window
-///   does not hold it back.
+///   does not hold it back. Each member walks only its own alert's earlier transitions, which
+///   stay few because the closer leaves one member per alert in a closed window (above).
 const CLAIMABLE: &str = "d.tenant_id = :tenant AND d.destination_id = :destination
     AND d.status IN ('pending', 'retrying', 'leased')
     AND ((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= :now)

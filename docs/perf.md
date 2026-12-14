@@ -145,9 +145,16 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    - `deliveries_digest` becomes `(digest_id, alert_id)`: a window's members as before, and its
      digest row, the one without an alert, by key.
 
+   The alert and digest indexes lead with the global alert or digest id, not `tenant_id`, as
+   0002's `deliveries_alert` and `deliveries_digest` already did for lookups by id (A §10.2,
+   §11). No read crosses tenants: the ids are unique across tenants, and each dependency check is
+   correlated to a row `d` already filtered by tenant and destination, reaching only rows of
+   `d`'s own alert or window.
+
    `CLAIMABLE` repeats each partial index's WHERE term word for word so SQLite can use it, and
-   pins every dependency check to its index with `INDEXED BY`, so a plan that would walk
-   finished rows fails to prepare. A transition with `transition_n > 1` first looks for an
+   names each dependency check's index with `INDEXED BY`, so a plan through another index fails
+   to prepare. `INDEXED BY` fixes only the index, not the search range or the join order; the
+   plan test (each alias with its search key) and the VM-step tests are what guard those. A transition with `transition_n > 1` first looks for an
    earlier unfinished transition of its alert, and only if there is none walks its alert's
    earlier digested transitions, looking up each one's window by key; a first transition returns
    before either search. A digest row makes one `seq` search for an earlier unfinished digest
@@ -163,7 +170,16 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    of unfinished windows except through their own digest rows, or with the square of a window.
    Per-alert digested history is walked: a member of a sent window stays `digested`, so an alert
    that is digested often costs the first correction in its queue one lookup per earlier
-   digested transition. While unfinished, a transition row is in `deliveries_unsent` and
+   digested transition. The reviewers measured where that term reaches `next_due`'s 2 s read
+   limit: at about 430,000-450,000 digested members of sent windows (75 alerts with 2,016
+   windows each took 0.72 s), which is 20-30 days of corrections at the flood rate; the code
+   before U59 was 15-40 times slower on the same shapes.
+
+   These bounds rely on an invariant of the digest closer (`polyzing-delivery` `digest.rs`): a
+   closed window keeps only the latest transition of each alert, and the members it supersedes
+   are marked `Filtered`, so a closed window holds at most one `digested` member per alert.
+   Without it, one alert with N members in a closed window would have each member walk the
+   others, N² lookups for one digest row. While unfinished, a transition row is in `deliveries_unsent` and
    `deliveries_unsent_alert`, a digest row in `deliveries_unsent` and `deliveries_unsent_digests`;
    a digested member is in `deliveries_digested_alert`, and in `deliveries_digest` as before.
 
@@ -270,7 +286,11 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    the half-fire slowest batch per 50 stayed between 459 and 931 ms from the first window (17,763
    rows not yet sent) to the last (106,994), where before U59 it rose with the destination's
    rows, from 99 ms to 641 ms in the quiet run above. This run does not show the 10 ms budget
-   met: batches missed it alone too, and only a quiet host can judge it.
+   met: batches missed it alone too, and only a quiet host can judge it. The reviewers' A/B of
+   the store bench `u39_bench_commit` at the final revision (de552c5) against the code before
+   U59, at load 2-3: `alert_heavy` with deliveries p99 273 ms before, 84 ms after;
+   `mostly_seen` with deliveries p99 48 ms before, 19 ms after; no regression with no deliveries
+   running. Those batches also miss the 10 ms budget.
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
