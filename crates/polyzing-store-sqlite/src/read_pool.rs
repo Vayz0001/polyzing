@@ -7,7 +7,7 @@
 
 use std::ffi::c_int;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
@@ -26,6 +26,36 @@ pub const READ_TIME_LIMIT: Duration = Duration::from_secs(2);
 
 /// SQLite virtual-machine steps between two checks of a pool read's deadline.
 const STEPS_PER_CHECK: c_int = 1_000;
+
+/// Pool reads in this process asked for and not yet ended, over every [`ReadPool`].
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Pool reads of every [`ReadPool`] in this process that were asked for and have not ended:
+/// waiting for a connection or running.
+///
+/// For test harnesses that move a manual clock while the app reads: waiting for none before each
+/// move keeps a read from running out its limit on time the harness moved rather than time the
+/// read took. Production never reads it.
+#[must_use]
+pub fn reads_in_flight() -> usize {
+    IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// Counts one read in [`reads_in_flight`] for as long as it lives.
+struct InFlight;
+
+impl InFlight {
+    fn start() -> Self {
+        IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The web and API's read connections. Cheap to clone.
 ///
@@ -81,14 +111,17 @@ impl ReadPool {
         F: FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let in_flight = InFlight::start();
         let permit = Arc::clone(&self.pool.free)
             .acquire_owned()
             .await
             .map_err(|_| StoreError::Closed)?;
         let pool = Arc::clone(&self.pool);
         tokio::task::spawn_blocking(move || {
-            // Released only after the connection is unlocked again.
+            // Released only after the connection is unlocked again, and the read counted until
+            // then even when the caller stopped waiting for it.
             let _permit = permit;
+            let _in_flight = in_flight;
             pool.read(read)
         })
         .await
