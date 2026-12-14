@@ -173,7 +173,8 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    digested transition. The reviewers measured where that term reaches `next_due`'s 2 s read
    limit: at about 430,000-450,000 digested members of sent windows (75 alerts with 2,016
    windows each took 0.72 s), which is 20-30 days of corrections at the flood rate; the code
-   before U59 was 15-40 times slower on the same shapes.
+   before U59 was 15-40 times slower on the same shapes. U59b (below) bounds this term while
+   the destination has no other unfinished digest row, and leaves it linear while it has one.
 
    These bounds rely on an invariant of the digest closer (`polyzing-delivery` `digest.rs`): a
    closed window keeps only the latest transition of each alert, and the members it supersedes
@@ -208,6 +209,39 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    row has the later `seq`; and a digest row waits for an earlier unfinished digest row but not
    for one of the same `seq`. Each fails when its check is removed (or, for the second, made
    `<=`). The actors' backlog above is made of unfinished rows.
+
+   U59b bounds the digested-history walk without a schema change. A digested member of a sent
+   window can hold nothing back: the walk only looks for a window whose digest row is
+   unfinished, and that row is at the window's destination. So both history checks (a
+   transition's, and a digest row's for its members) first search `deliveries_unsent_digests`
+   for an unfinished digest row of the tenant and destination other than the candidate (alias
+   `u`), and walk only if there is one. SQLite turns that `EXISTS` into the check's outermost
+   loop, leaves it after one pass, and the plan test pins it there, so the walk runs once and
+   not once per unfinished digest row. Measured on one alert whose earlier transitions are each
+   the only member of a window of their own, sent, with one claimable row behind them:
+
+   | Case | Before (U59, 4dbf445) | After |
+   |---|---|---|
+   | Claim of a correction behind 1 / 1,000 / 2,000 digested transitions, no other unfinished digest row; `next_due` | 422 / 15,407 / 30,407; 167 / 15,152 / 30,152 | 395 / 395 / 395; 140 / 140 / 140 |
+   | The same for a digest row whose member follows them | 465 / 18,447 / 36,447; 210 / 18,192 / 36,192 | 424 / 424 / 424; 169 / 169 / 169 |
+   | Correction behind 1,000 / 2,000 beside one leased digest row; `next_due` | 15,418 / 30,418; 15,252 / 30,252 | 15,430 / 30,430; 15,262 / 30,262 |
+   | Digest row, the same | 18,457 / 36,457; 18,238 / 36,238 | 18,475 / 36,475; 18,256 / 36,256 |
+   | Correction behind none / 1,000 beside 50 leased digest rows (claim) | 873 / 15,908 | 873 / 15,920 |
+   | The U59 alert-history claim, 1,000 / 2,000 digested transitions per alert (a correction beside a queued digest row, and that digest row) | 33,801 / 66,801 | 15,791 / 30,791 |
+   | `next_due`, 30 alerts with 480 digested transitions: chains of 240; history with chains of 1 | 426,170; 218,240 | 210,100; 2,170 |
+   | `next_due`, 2,000 / 20,000 corrections beside 288 leased windows | 151,385 / 1,393,385 | 175,403 / 1,633,403 |
+   | Claim of 8 rows, no history / 100,000 finished rows | 2,688 / 2,688 | 2,693 / 2,693 |
+
+   The case with another unfinished digest row is still linear in the alert's digested history
+   (about 15 steps per earlier transition for a correction, 18 for a digest row's member), so the
+   430,000-450,000 figure above still applies while any other window of the destination waits
+   to be sent, for example while its digest row retries. Bounding that case needs a schema
+   change (owner question, option 3) and stays out of U59b. The probe costs a correction about
+   12 steps when it finds a row, which is the rise in the corrections row.
+   `the_digested_history_is_not_walked_while_no_other_digest_row_is_unfinished` fails on U59
+   (30,407 steps behind 2,000 against 422 behind one); a correction whose window's digest row is
+   the only unfinished one still waits for it
+   (`a_correction_waits_for_its_alerts_window_when_that_digest_row_is_the_only_unfinished_one`).
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
