@@ -260,10 +260,43 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    whatever the range returned, which adds 929 MB.
 8. **WAL after a clean stop.** After the ingest benchmark the app stopped and left a WAL of about
    650 MB beside a 68 MB database (the store runs with `wal_autocheckpoint=0`). This is not a
-   budget.
+   budget. Since U61 a clean stop runs `wal_checkpoint(TRUNCATE)` on the writer after its last
+   commit, so the WAL is left empty; see owner question 5.
 9. **Helper copies.** The percentile helper is repeated in four bench files and U06b's
    `create_log`/`fill` in `u39_bench_backup`, because U39 owns only its own files. A shared
    testkit helper would need the owner's approval.
+10. **Gamma bandwidth (U67).** The live recording L24 run-05 (35 min, 3 followed wallets, one
+   book token, lifecycle on) has 1,931 Gamma GETs and 1.0 GB of bodies, the decoded JSON the
+   recorder keeps. About 860 MB of it (86%, 1,064 pages of 100, 106,000 open markets) is the
+   first sync of an empty store, which runs once per install, not on a timer, so the 35 minutes
+   do not scale to a day. From minute 8 on (27 min) the steady state is about 6.5 GB a day of
+   decoded bodies:
+
+   | Request group | Requests | Body MB | GB/day |
+   |---|---|---|---|
+   | `closedTime` first page (20) | 162 | 27.3 | 1.46 |
+   | `closedTime` next pages | 137 | 26.3 | 1.40 |
+   | `createdAt` first page (20) | 162 | 25.2 | 1.34 |
+   | `createdAt` next pages | 147 | 22.3 | 1.19 |
+   | by condition (up to 44 ids) | 166 | 20.0 | 1.07 |
+
+   Of the 12,160 markets the ordered reads listed, 1,163 were new: each 10 s read re-reads the
+   30 s overlap, at least a page of 20, and after a burst (40 markets created within 4 s at the
+   hour, dozens closed at once) the overlap holds the burst until 30 s have passed. A market is
+   8-10 KB: `events` 36%, `tags` 15%, `description` 12%. The client asks for gzip, and these
+   bodies gzip 13-15 times (reads by condition 8 times), so on the wire the steady state is
+   about 0.5 GB a day. Whether Gamma serves gzip was not confirmed from the recording, which
+   keeps no response headers (the research notes say it does); no ETag or Last-Modified is
+   known either, and the cache buster rules out the CDN's 300 s cache. Reads by condition
+   repeated no market within the hour, as designed.
+   Remaining candidates: reads by condition (1.07 GB a day decoded, bound by their documented
+   hourly freshness), and dropping fields such as `events`, for which no Gamma parameter is
+   known. Considered and not taken: reads of only what is new between overlap reads every
+   60 s, which replayed on the recording cut the ordered reads from 5.39 to 2.55 GB a day
+   decoded, about 0.2 GB a day on the wire (0.5 to 0.3). It finds a market Gamma shows late
+   (about one new market in ten, by up to 6 s) within 60 s instead of 10 s, a freshness loss
+   for listing alerts, for a saving that does not matter on a self-hosted box, and it departs
+   from A §3.5.
 
 ## Owner questions
 
@@ -294,7 +327,10 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
-   (c) raise the budget.
+   (c) raise the budget. **Decided: (a), applied.** `MALLOC_ARENA_MAX=2` is set in
+   `docs/polyzing.service`, the Dockerfile's runtime stage and `docker-compose.example.yml`,
+   and explained in `docs/self-hosting.md` ("Memory"). The RSS row above still records the
+   default allocator's MISS.
 3. **RPC volume.** The modelled JSON traffic is 2,195 MB/day against about 1 GB; the live S1 logs
    alone are about 1.1 GB at 11 logs/s. Options: (a) raise the budget to about 2.2 GB/day,
    (b) open a unit so sweeps skip blocks whose logs arrived live, which saves about 930 MB,
@@ -306,6 +342,12 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    still open when the backup returns counts only up to that moment, so a long stall that begins
    during a short backup can pass. Confirm the bound or give one.
 5. **WAL size after a clean stop.** Should a clean stop run a checkpoint? About 650 MB of WAL was
-   left after 22,000 alerts.
+   left after 22,000 alerts. **Decided: yes (U61).** On a clean stop (SIGTERM, SIGINT, or the
+   stop before an exit 75 restart while the writer still runs) the writer runs one
+   `wal_checkpoint(TRUNCATE)` after its last commit and logs the outcome once. It waits at most
+   500 ms for a reader or another lock holder, does not start once it is 1 s before the 10 s
+   shutdown limit and is interrupted from then on if it runs. The writer publishes its last commit
+   before the checkpoint, so the web's close grace runs alongside it. A checkpoint that is busy,
+   cut short or fails leaves the WAL in place, and the next start recovers from it.
 6. **Bursts under load.** At load 7-8 a third of a 2,000 burst was answered 503. Is a burst
    that the app spreads with 503 and `Retry-After` within the budget?

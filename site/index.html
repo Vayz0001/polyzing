@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PolyZing: self-hosted Polymarket alerts</title>
+<meta name="description" content="PolyZing is a self-hosted notification hub for Polymarket. It reads public data only, never holds keys and never places orders. Alerts go to a web inbox, Discord, signed webhooks and a live stream.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f3ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e0e0c" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:title" content="PolyZing: self-hosted Polymarket alerts">
+<meta property="og:description" content="A notification hub you run yourself. Public data only, no keys, no orders.">
+<meta property="og:image" content="assets/social-card.svg">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<script src="main.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap bar">
+    <a class="brand" href="./">
+      <svg class="mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 6h14M5 18h14"/><path class="zing" d="M19 6 5 18"/></svg>
+      PolyZing
+    </a>
+    <nav aria-label="Primary">
+      <a href="https://github.com/Vayz0001/polyzing/tree/main/docs">Docs</a>
+      <a href="https://github.com/Vayz0001/polyzing">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<section aria-labelledby="hero-title">
+  <div class="wrap hero-grid">
+    <h1 id="hero-title">Polymarket alerts from your own server.</h1>
+    <div>
+      <p class="lede">PolyZing is a self-hosted notification hub: it watches public Polymarket activity, checks it against rules you write, and sends alerts to a web inbox, Discord, signed webhooks or a live stream.</p>
+      <p class="cta">
+        <a class="btn btn-primary" href="https://github.com/Vayz0001/polyzing/blob/main/docs/self-hosting.md">Self-host it</a>
+        <a class="btn" href="https://github.com/Vayz0001/polyzing">View on GitHub</a>
+      </p>
+    </div>
+    <div class="hero-side">
+      <div class="code">
+        <div class="code-bar">
+          <span>Start with Docker Compose</span>
+          <button type="button" class="copy" data-copy="cmd-quick">Copy</button>
+          <span class="vh" role="status"></span>
+        </div>
+        <pre><code id="cmd-quick">git clone https://github.com/Vayz0001/polyzing.git
+cd polyzing
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d</code></pre>
+      </div>
+      <p class="promise">Reads public data only. Never holds keys. Never places orders.</p>
+    </div>
+  </div>
+</section>
+
+<section class="demo-band" aria-labelledby="demo-title">
+  <div class="wrap">
+    <h2 class="vh" id="demo-title">From a public trade to an alert</h2>
+    <figure class="demo" id="demo" data-step="3">
+      <div class="lanes">
+        <div class="lane">
+          <h3>A public trade arrives</h3>
+          <dl class="facts trade">
+            <div><dt>Market</dt><dd>Will it rain in Lisbon on 1 December?</dd></div>
+            <div><dt>Trade</dt><dd>Taker buy, 125,000 Yes at 0.50</dd></div>
+            <div><dt>Notional</dt><dd><span class="hit">$62,500.00</span></dd></div>
+            <div><dt>Wallet</dt><dd class="mono">0x1111…1111</dd></div>
+            <div><dt>Source</dt><dd>Polygon chain log, block <span class="mono">79000123</span></dd></div>
+          </dl>
+        </div>
+        <div class="lane">
+          <h3>Your rule matches</h3>
+          <pre><code>{
+  "name": "Taker trades over $50k",
+  "trigger": {
+    "kind": "trade",
+    "role": "taker"
+  },
+  "where": {
+    "field": "trade.notional_usd",
+    <span class="hit">"op": "gt", "value": "50000"</span>
+  },
+  "severity": "warn"
+}</code></pre>
+          <p class="verdict">62,500 is greater than 50,000, so the rule fires.</p>
+        </div>
+        <div class="lane">
+          <h3>The alert is delivered</h3>
+          <div class="tabs" role="tablist" aria-label="Destination">
+            <button type="button" role="tab" id="tab-discord" aria-controls="pv-discord" aria-selected="true">Discord</button>
+            <button type="button" role="tab" id="tab-webhook" aria-controls="pv-webhook" aria-selected="false" tabindex="-1">Webhook</button>
+            <button type="button" role="tab" id="tab-inbox" aria-controls="pv-inbox" aria-selected="false" tabindex="-1">Inbox</button>
+          </div>
+          <div class="previews">
+            <div class="pv on" id="pv-discord" role="tabpanel" aria-labelledby="tab-discord" tabindex="0">
+              <p class="pv-where">Posted to a Discord channel</p>
+              <div class="embed">
+                <p class="embed-title">Taker trades over $50k</p>
+                <p>Taker buy: 125,000 Yes at 0.50 for $62,500.00</p>
+                <dl class="embed-fields">
+                  <div><dt>Question</dt><dd>Will it rain in Lisbon on 1 December?</dd></div>
+                  <div><dt>Wallet</dt><dd class="mono" title="0x1111111111111111111111111111111111111111">0x1111…1111</dd></div>
+                </dl>
+                <p class="embed-foot">warn · alert.fired · <time datetime="2025-11-30T12:00:01Z">2025-11-30 12:00 UTC</time></p>
+              </div>
+            </div>
+            <div class="pv" id="pv-webhook" role="tabpanel" aria-labelledby="tab-webhook" tabindex="0">
+              <p class="pv-where">Signed POST to your endpoint</p>
+              <pre><code>webhook-id: dlv_…
+webhook-timestamp: 1764504001
+webhook-signature: v1,…
+
+{
+  "type": "alert.fired",
+  "severity": "warn",
+  "facts": {
+    "notional_usd": "62500.000000",
+    "price": "0.500000",
+    …
+  }
+}</code></pre>
+            </div>
+            <div class="pv" id="pv-inbox" role="tabpanel" aria-labelledby="tab-inbox" tabindex="0">
+              <p class="pv-where">Recorded in the web inbox</p>
+              <div class="inbox-row">
+                <span class="sev">warn</span>
+                <p>Taker buy: 125,000 Yes at 0.50 for $62,500.00</p>
+                <p class="inbox-meta">Taker trades over $50k · alert.fired · <time class="mono" datetime="2025-11-30T12:00:01.000Z">2025-11-30T12:00:01.000Z</time></p>
+              </div>
+              <dl class="facts">
+                <div><dt>Discord</dt><dd>sent, 1 attempt</dd></div>
+                <div><dt>Webhook</dt><dd>sent, 1 attempt</dd></div>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <span>Example data, replayed to show how an alert happens. It is not a live feed.</span>
+        <button type="button" class="demo-toggle">Pause</button>
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" id="watches" aria-labelledby="watches-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="watches-title">What it watches</h2>
+    <div class="flow">
+      <p class="intro">Rules listen to public Polymarket activity. Each source runs only while a rule needs it, with a few exceptions: when the Gamma catalogue is enabled, a market search or pasting market URLs into a list runs it for 10 minutes, and a connector event that names a market can trigger a lookup. Each row names the trigger a rule uses.</p>
+      <ul class="rows" role="list">
+        <li><h3>Chain trades</h3><p>Trades read from Polygon chain logs, on both exchange generations.</p><span class="kinds"><code>trade</code></span></li>
+        <li><h3>Followed wallets</h3><p>Fills by the wallets you follow, whether they made or took the order.</p><span class="kinds"><code>trade</code></span></li>
+        <li><h3>Positions</h3><p>A followed wallet opens, adds to, reduces or closes a position.</p><span class="kinds"><code>position.changed</code></span></li>
+        <li><h3>Markets</h3><p>New markets, filtered by tag or by words in the question.</p><span class="kinds"><code>market.created</code></span></li>
+        <li><h3>Order books</h3><p>The best bid or ask moves by an amount you set, or depth near the best price grows or shrinks.</p><span class="kinds"><code>book.price_move</code> <code>book.depth_change</code></span></li>
+        <li><h3>Resolutions</h3><p>A market's resolution is proposed, disputed or resolved.</p><span class="kinds"><code>market.resolution</code></span></li>
+      </ul>
+      <!-- Status copy, 1 of 2. It follows the README's wording: change it together with README.md. -->
+      <p class="note status">PolyZing is pre-release. Connector alerts and delivery are usable now, and the built-in Polymarket sources above are built and usable within their documented limits. The <a href="https://github.com/Vayz0001/polyzing#readme">README</a> has the current status.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="rules" aria-labelledby="rules-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="rules-title">Rules</h2>
+    <div class="flow">
+      <p class="intro">Write a rule as JSON or build it in the rule editor. This is the rule from the example above, in full: taker trades over $50,000, at most one alert per wallet every five minutes, routed to two destinations.</p>
+      <div class="duo">
+        <div class="code">
+          <div class="code-bar">
+            <span>polyzing.rule/v1</span>
+            <button type="button" class="copy" data-copy="rule-example">Copy</button>
+            <span class="vh" role="status"></span>
+          </div>
+          <pre><code id="rule-example">{
+  "schema": "polyzing.rule/v1",
+  "name": "Taker trades over $50k",
+  "trigger": { "kind": "trade", "role": "taker" },
+  "where": {
+    "field": "trade.notional_usd",
+    "op": "gt",
+    "value": "50000"
+  },
+  "severity": "warn",
+  "frequency": {
+    "mode": "cooldown",
+    "window": "5m",
+    "group_by": ["wallet"]
+  },
+  "routes": [
+    { "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0001" },
+    { "destination": "dst_0190f0e4b9a87c3d8e2f1a2b3c4d0003" }
+  ]
+}</code></pre>
+        </div>
+        <dl class="notes">
+          <div><dt>Match</dt><dd>Pick wallets, markets, tokens or tags, then add typed conditions. Amounts are decimal strings, and a missing field is unknown, not zero.</dd></div>
+          <div><dt>Frequency</dt><dd>Fire every time, once, or after a cooldown. Group the cooldown so one wallet does not silence another.</dd></div>
+          <div><dt>Severity and routes</dt><dd>Set a fixed level or tiers. Each route has its own minimum severity, and a Discord route can be immediate or a digest.</dd></div>
+          <div><dt>Pause and mute</dt><dd>Pause stops new alerts. Mutes and quiet hours change delivery, not whether an alert is recorded.</dd></div>
+        </dl>
+      </div>
+      <p class="note">The two destination IDs are examples: replace them with the IDs of your own destinations. Before a rule goes live you can validate it, dry-run it over stored events, or run it in shadow to see what it would have matched without sending anything. <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/rules.md">Read the rules guide</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="destinations" aria-labelledby="destinations-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="destinations-title">Where alerts go</h2>
+    <div class="flow">
+      <ul class="quad" role="list">
+        <li><h3>Web inbox</h3><p>Every alert is recorded here, even one with no routes. Its page shows which rule version fired and what happened on each route.</p></li>
+        <li><h3>Discord</h3><p>Paste a channel webhook URL. No bot, gateway connection or inbound port is required. Mentions go only to roles and users you allow, and a route can be silent or a digest.</p></li>
+        <li><h3>Signed webhooks</h3><p>An HTTPS POST signed with HMAC-SHA256. Retries keep the same <code>webhook-id</code>, so a receiver can drop repeats. Private and reserved addresses are blocked by default.</p></li>
+        <li><h3>Live stream</h3><p>Follow committed alerts and events over server-sent events and resume from the last ID you processed, or pull them over HTTP with a cursor.</p></li>
+      </ul>
+      <p class="note">Alerts are stored before they are sent. Delivery is at-least-once, so a retry can deliver the same alert twice.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="connector" aria-labelledby="connector-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="connector-title">Connector API</h2>
+    <div class="flow">
+      <p class="intro">Your own apps can use the same pipeline. Send an event with an API key, let rules decide which events become alerts, and read the alerts back over HTTP or the stream.</p>
+      <p class="note">You need Bash and a key with the <code>events:write</code> scope: on <b>Connector</b>, create a source and copy its key when it is shown. Set <code>BASE</code> to your instance's origin. The command then waits for you to paste the key.</p>
+      <div class="code">
+        <div class="code-bar">
+          <span>Send an event</span>
+          <button type="button" class="copy" data-copy="cmd-event">Copy</button>
+          <span class="vh" role="status"></span>
+        </div>
+        <pre><code id="cmd-event">BASE=http://127.0.0.1:18080
+read -rs POLYZING_KEY
+printf 'Authorization: Bearer %s\n' "$POLYZING_KEY" | curl -fsS --max-time 15 -H @- \
+  -H 'Content-Type: application/json' \
+  --data '{"kind":"app.deploy","title":"Deployed","dedup_key":"deploy-42"}' \
+  "$BASE/v1/events"
+unset POLYZING_KEY</code></pre>
+      </div>
+      <ul class="points" role="list">
+        <li>Only <code>kind</code> and <code>title</code> are required.</li>
+        <li>Retry a timed-out request with the same <code>dedup_key</code> and body: while the event is retained it returns 200 and does not fire again.</li>
+        <li>A batch carries up to 100 events.</li>
+        <li>Read with a separate key: pull <code>/v1/alerts</code> with a cursor, or follow <code>/v1/stream</code>.</li>
+      </ul>
+      <p class="note"><a href="https://github.com/Vayz0001/polyzing/blob/main/docs/connector-api.md">Read the connector API guide</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="self-host" aria-labelledby="self-host-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="self-host-title">Self-host in three steps</h2>
+    <div class="flow">
+      <p class="intro">One container and one SQLite database on a named volume. You need Docker with the Compose plugin.</p>
+      <ol class="steps" role="list">
+        <li>
+          <h3>Start the container</h3>
+          <p>The first start builds the image from source.</p>
+          <div class="code">
+            <div class="code-bar">
+              <span>In a terminal</span>
+              <button type="button" class="copy" data-copy="cmd-start">Copy</button>
+              <span class="vh" role="status"></span>
+            </div>
+            <pre><code id="cmd-start">git clone https://github.com/Vayz0001/polyzing.git
+cd polyzing
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d</code></pre>
+          </div>
+        </li>
+        <li>
+          <h3>Create the Owner</h3>
+          <p>Wait for the health check, then print a one-time setup link. It appears on your terminal only, never in the container logs. Open it in a browser on the same host and choose the Owner password.</p>
+          <div class="code">
+            <div class="code-bar">
+              <span>In the same directory</span>
+              <button type="button" class="copy" data-copy="cmd-setup">Copy</button>
+              <span class="vh" role="status"></span>
+            </div>
+            <pre><code id="cmd-setup">until docker compose exec -T polyzing polyzing healthcheck; do sleep 2; done
+docker compose exec -T polyzing polyzing admin setup-url</code></pre>
+          </div>
+        </li>
+        <li>
+          <h3>Send a first alert</h3>
+          <p>Sign in and open <b>Connector</b>. Create a source with its default rule, choose <b>Send test event</b> and open the alert. No Discord account or external feed is needed.</p>
+        </li>
+      </ol>
+      <p class="note">No Docker? PolyZing is a single binary. Build it with <code>cargo build --release --locked -p polyzing --bin polyzing</code> and run it under systemd with the <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/polyzing.service">unit file in the repository</a>. Either way it listens on <code>127.0.0.1:18080</code>, so nothing is reachable from the network until you add a TLS reverse proxy.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="safety" aria-labelledby="safety-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="safety-title">Safety</h2>
+    <div class="flow">
+      <ul class="quad" role="list">
+        <li><h3>Public data only</h3><p>PolyZing reads only public market data: Polygon chain logs and Polymarket's public APIs.</p></li>
+        <li><h3>No keys</h3><p>It never asks for, holds or needs a wallet key.</p></li>
+        <li><h3>No orders</h3><p>It never places orders. It only sends notifications.</p></li>
+        <li><h3>Self-hosted</h3><p>Rules, alerts and history are stored in a database on your own host. Alerts leave it for the destinations you set up, and for any client that pulls or streams them with a read key you created.</p></li>
+      </ul>
+      <p class="note">Also by default: the Compose file publishes the port on loopback only, destination credentials are encrypted in the database, and API keys are scoped and can be revoked. Read the <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/security.md">security</a> and <a href="https://github.com/Vayz0001/polyzing/blob/main/docs/privacy.md">privacy</a> notes.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="open-source" aria-labelledby="oss-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="oss-title">Open source</h2>
+    <div class="flow">
+      <p class="intro">MIT licensed and written in Rust. One process, one SQLite database, and one <code>./check</code> script that CI runs unchanged: formatter, lints, tests without network access, a dependency audit and a secret scan.</p>
+      <p class="links">
+        <a href="https://github.com/Vayz0001/polyzing">Source on GitHub</a>
+        <a href="https://github.com/Vayz0001/polyzing/blob/main/CONTRIBUTING.md">Contributing</a>
+        <a href="https://github.com/Vayz0001/polyzing/blob/main/SECURITY.md">Report a vulnerability</a>
+      </p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="faq" aria-labelledby="faq-title">
+  <div class="wrap split" data-reveal>
+    <h2 id="faq-title">Questions</h2>
+    <div class="faq">
+      <details>
+        <summary>Is PolyZing affiliated with Polymarket?</summary>
+        <p>No. PolyZing is an independent open-source project, not affiliated with or endorsed by Polymarket.</p>
+      </details>
+      <details>
+        <summary>Can it trade for me?</summary>
+        <p>No. PolyZing does not take wallet keys or place orders. It reads public data and sends notifications.</p>
+      </details>
+      <details>
+        <summary>Is it ready to use?</summary>
+        <!-- Status copy, 2 of 2. It follows the README's wording: change it together with README.md. -->
+        <p class="status">It is pre-release: no version has been tagged yet, and v0.1.0 is planned. Connector alerts and delivery are usable now. The built-in Polymarket sources are built and usable within their documented limits.</p>
+      </details>
+      <details>
+        <summary>What do I need to run it?</summary>
+        <p>A Linux host with Docker and the Compose plugin, or the binary under systemd. State is one SQLite database and a master key file. Back up both, and keep them apart.</p>
+      </details>
+      <details>
+        <summary>Do I need a Discord bot?</summary>
+        <p>No. A channel webhook URL is enough: no bot, gateway connection or inbound port is required.</p>
+      </details>
+      <details>
+        <summary>Can the same alert arrive twice?</summary>
+        <p>Rarely, yes. Alerts are stored before they are sent and delivery is at-least-once, so a retry after a lost response can repeat a message. Webhooks carry a stable <code>webhook-id</code> so a receiver can ignore repeats.</p>
+      </details>
+      <details>
+        <summary>Where does my data go?</summary>
+        <p>Events, alerts, rules and delivery records are stored in the instance's local database. Matching alerts are sent to the destinations you set up. Anyone with a read key you created can also pull or stream the alerts and events that key allows. To read public data the instance connects to Polygon RPC endpoints and Polymarket's public APIs, and you can change which ones in the configuration.</p>
+      </details>
+      <details>
+        <summary>Is this financial advice?</summary>
+        <p>No. Alerts are for informational use only, not financial or trading advice.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>PolyZing is an independent open-source project, not affiliated with or endorsed by Polymarket. Alerts are for informational use only, not financial or trading advice.</p>
+    <p>Released under the <a href="https://github.com/Vayz0001/polyzing/blob/main/LICENSE">MIT License</a>. Copyright 2026 Vayz. This page sets no cookies and loads nothing from third parties.</p>
+    <p class="links">
+      <a href="https://github.com/Vayz0001/polyzing">GitHub</a>
+      <a href="https://github.com/Vayz0001/polyzing/tree/main/docs">Docs</a>
+      <a href="https://github.com/Vayz0001/polyzing/blob/main/SECURITY.md">Security</a>
+    </p>
+  </div>
+</footer>
+</body>
+</html>

@@ -134,8 +134,8 @@ cannot expose metrics to the internet. Two consequences:
 with the same path. It exists for tests against a fake Discord. Do not set it to reach Discord
 through an HTTP proxy.
 
-Use [Discord webhooks](discord.md) for channel notifications. A bot token is not needed;
-the Discord bot is not available in this version.
+Use [Discord webhooks](discord.md) for channel notifications; they need no bot token. The Discord
+bot needs one, set with `POLYZING_DISCORD_TOKEN_FILE` ([Configuration](configuration.md)).
 
 ## Backups and the master key
 
@@ -158,6 +158,16 @@ volume. Place the snapshot at `polyzing.db` and its matching key at `keys/master
 starting the service. Use the service UID, mode 0700 for `keys/` and 0600 for both files. Do not
 mix a snapshot with an old SQLite `-wal` or `-shm` file. Keep the original volume until recovery
 is verified. Test restores with outbound delivery blocked: restored pending rows can send again.
+
+## Memory
+
+The image and `docs/polyzing.service` set `MALLOC_ARENA_MAX=2`. It is a glibc setting, not a
+PolyZing one: it limits glibc's malloc to two arenas, so freed memory is reused instead of being
+kept in one arena per thread. Under the benchmark load (600 live books, 10,000 rules, 1,000
+wallets) the process took 629-804 MB with glibc's defaults and 132-135 MB with it
+(`docs/perf.md`, note 6). It only works with glibc: the image is distroless/cc, which is glibc,
+but a binary built for musl ignores it. If you run the binary some other way, set it in that
+environment too.
 
 ## Without Docker: systemd
 
