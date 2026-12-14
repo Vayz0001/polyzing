@@ -2939,6 +2939,8 @@ enum Op {
     NextDue,
     Destination,
     Claim,
+    /// `active_destinations`, of no one destination.
+    ActiveDestinations,
 }
 
 /// How a [`Faulty`] store call fails.
@@ -2977,11 +2979,14 @@ impl Failing {
     }
 }
 
+/// A store call a [`Faulty`] store counts and may fail: the operation, and its destination.
+type Key = (Op, Option<DestinationId>);
+
 /// The calls of each destination at each point a [`Faulty`] store fails, and how.
-type Rules = HashMap<(Op, DestinationId), (Fault, Failing)>;
+type Rules = HashMap<Key, (Fault, Failing)>;
 
 /// The calls a [`Faulty`] store holds for the test to release.
-type Holds = HashMap<(Op, DestinationId), Arc<Hold>>;
+type Holds = HashMap<Key, Arc<Hold>>;
 
 /// The actors' store, whose `next_due` and `destination` reads of a destination fail as told,
 /// counting the faults.
@@ -2991,7 +2996,7 @@ struct Faulty {
     clock: ManualClock,
     rules: Arc<Mutex<Rules>>,
     holds: Arc<Mutex<Holds>>,
-    calls: Arc<Mutex<HashMap<(Op, DestinationId), u32>>>,
+    calls: Arc<Mutex<HashMap<Key, u32>>>,
     faults: Arc<watch::Sender<u32>>,
 }
 
@@ -3009,7 +3014,7 @@ impl Faulty {
     }
 
     fn fail(&self, point: Op, destination: DestinationId, fault: Fault, failing: Failing) {
-        lock(&self.rules).insert((point, destination), (fault, failing));
+        lock(&self.rules).insert((point, Some(destination)), (fault, failing));
     }
 
     /// Holds the next call to `point` for `destination` until the test releases it, then
@@ -3019,7 +3024,7 @@ impl Faulty {
             arrived: watch::Sender::new(false),
             release: Gate::new(),
         });
-        lock(&self.holds).insert((point, destination), Arc::clone(&hold));
+        lock(&self.holds).insert((point, Some(destination)), Arc::clone(&hold));
         let first = self.calls(point, destination) + 1;
         self.fail(point, destination, Fault::Held, Failing::From(first));
         hold
@@ -3036,8 +3041,17 @@ impl Faulty {
         waited.expect("timed out waiting for calls");
     }
 
+    /// Fails `active_destinations` as told.
+    fn fail_refresh(&self, fault: Fault, failing: Failing) {
+        lock(&self.rules).insert((Op::ActiveDestinations, None), (fault, failing));
+    }
+
+    fn heal_refresh(&self) {
+        lock(&self.rules).remove(&(Op::ActiveDestinations, None));
+    }
+
     fn heal(&self, point: Op, destination: DestinationId) {
-        lock(&self.rules).remove(&(point, destination));
+        lock(&self.rules).remove(&(point, Some(destination)));
     }
 
     fn faults(&self) -> u32 {
@@ -3046,7 +3060,7 @@ impl Faulty {
 
     fn calls(&self, point: Op, destination: DestinationId) -> u32 {
         lock(&self.calls)
-            .get(&(point, destination))
+            .get(&(point, Some(destination)))
             .copied()
             .unwrap_or(0)
     }
@@ -3059,7 +3073,7 @@ impl Faulty {
     }
 
     /// Counts a call to `point` for `destination`, and fails it when a rule says so.
-    async fn check(&self, point: Op, destination: DestinationId) -> StoreResult<()> {
+    async fn check(&self, point: Op, destination: Option<DestinationId>) -> StoreResult<()> {
         let call = {
             let mut calls = lock(&self.calls);
             let call = calls.entry((point, destination)).or_default();
@@ -3102,7 +3116,7 @@ impl DeliveryQueue for Faulty {
         lease: Duration,
         max: NonZeroU32,
     ) -> StoreResult<Vec<ClaimedDelivery>> {
-        self.check(Op::Claim, destination).await?;
+        self.check(Op::Claim, Some(destination)).await?;
         self.inner
             .claim(tenant, destination, token, now, lease, max)
             .await
@@ -3198,7 +3212,7 @@ impl DeliveryQueue for Faulty {
         tenant: TenantId,
         destination: DestinationId,
     ) -> StoreResult<Option<UtcMillis>> {
-        self.check(Op::NextDue, destination).await?;
+        self.check(Op::NextDue, Some(destination)).await?;
         self.inner.next_due(tenant, destination).await
     }
 
@@ -3316,7 +3330,7 @@ impl DestinationStore for Faulty {
         tenant: TenantId,
         id: DestinationId,
     ) -> StoreResult<Option<StoredDestination>> {
-        self.check(Op::Destination, id).await?;
+        self.check(Op::Destination, Some(id)).await?;
         self.inner.destination(tenant, id).await
     }
 
@@ -3325,6 +3339,7 @@ impl DestinationStore for Faulty {
     }
 
     async fn active_destinations(&self) -> StoreResult<Vec<ActiveDestination>> {
+        self.check(Op::ActiveDestinations, None).await?;
         self.inner.active_destinations().await
     }
 }
@@ -3881,4 +3896,41 @@ async fn a_timed_out_claim_backs_off() {
     h.settled(&next, is_sent).await;
     h.stop().await.unwrap();
     assert_eq!(store.faults(), 2);
+}
+
+/// A refresh of the active destinations that keeps timing out is held: the supervisor reads them
+/// again only once each backoff has passed, a commit does not cut it short, and once they answer
+/// the new destination gets its actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_refresh_backs_off() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let store = Faulty::new(&h);
+    store.fail_refresh(Fault::TimedOut, Failing::All);
+    let clock = Watched::new(&h);
+    start_watched(&mut h, store.clone(), &clock);
+
+    store.wait_for_faults(2).await;
+    let mut wait = clock.backoff_since(0).await;
+    assert_backoff(wait, 2);
+    let mark = clock.mark();
+    let (row, item) = h.alert(hook);
+    h.commit(item).await;
+    assert_eq!(clock.backoff_since(mark).await, wait);
+    assert_eq!(store.faults(), 2);
+
+    for timeouts in 3..=6 {
+        let mark = clock.mark();
+        h.clock.advance(wait);
+        store.wait_for_faults(timeouts).await;
+        wait = clock.backoff_since(mark).await;
+        assert_backoff(wait, timeouts);
+        assert_eq!(store.faults(), timeouts);
+    }
+    assert_eq!(h.record(&row).await.status, DeliveryStatus::Pending);
+    store.heal_refresh();
+    h.clock.advance(wait);
+    h.settled(&row, is_sent).await;
+    h.stop().await.unwrap();
+    assert_eq!(store.faults(), 6);
 }

@@ -272,13 +272,26 @@ fn after_store_failure(
         StoreError::Closed => Ok(AfterFailure::Closed),
         StoreError::Fatal(error) => Err(DeliveryFatal(StoreError::Fatal(error))),
         StoreError::TimedOut => Ok(AfterFailure::Hold(timeouts.timed_out(failed.took))),
-        error => Ok(AfterFailure::Retry(retry_after(&error, backoff))),
+        error => Ok(AfterFailure::Retry(retry_after(
+            &error,
+            timeouts.destination,
+            backoff,
+        ))),
     }
 }
 
-/// The wait after a store call failed with `error`, neither a timeout nor fatal.
-fn retry_after(error: &StoreError, backoff: &mut StoreBackoff) -> Duration {
-    tracing::warn!(%error, "a delivery store call failed");
+/// The wait after a store call about `destination`, if about one, failed with `error`, neither
+/// a timeout nor fatal.
+fn retry_after(
+    error: &StoreError,
+    destination: Option<DestinationId>,
+    backoff: &mut StoreBackoff,
+) -> Duration {
+    tracing::warn!(
+        %error,
+        destination = destination.map(tracing::field::display),
+        "a delivery store call failed"
+    );
     backoff.failed()
 }
 
@@ -331,13 +344,14 @@ impl Timeouts {
         let drawn = self.backoff.next_delay();
         let exempt =
             self.exempt_run < MAX_EXEMPT_IN_A_ROW && (self.streak == 1 || took >= STORE_RETRY_CAP);
-        if exempt {
+        let wait = if exempt {
             self.exempt_run += 1;
-            return Duration::ZERO;
-        }
-        self.exempt_run = 0;
-        let wait = drawn.max(TIMEOUT_MIN_WAIT);
-        if !self.logged {
+            Duration::ZERO
+        } else {
+            self.exempt_run = 0;
+            drawn.max(TIMEOUT_MIN_WAIT)
+        };
+        if self.streak >= 2 && !self.logged {
             self.logged = true;
             tracing::warn!(
                 destination = self.destination.map(tracing::field::display),
@@ -379,9 +393,9 @@ struct SweepHold {
 /// What a sweep came to, besides the actors it started.
 #[derive(Debug, Default)]
 struct Swept {
-    /// The first failure of a destination's read that was not a timeout: the sweep runs again
-    /// after a backoff, or sooner on a wake.
-    failed: Option<StoreError>,
+    /// The first failure of a destination's read that was not a timeout, and the destination:
+    /// the sweep runs again after a backoff, or sooner on a wake.
+    failed: Option<(DestinationId, StoreError)>,
     /// When the first destination passed over after timeouts is due again: the sweep runs again
     /// then.
     held_until: Option<UtcMillis>,
@@ -470,8 +484,8 @@ where
                     Ok(swept) => {
                         sweep_timeouts.answered();
                         sweep = swept.failed.is_some();
-                        if let Some(error) = swept.failed {
-                            wait = wait.min(retry_after(&error, &mut backoff));
+                        if let Some((destination, error)) = swept.failed {
+                            wait = wait.min(retry_after(&error, Some(destination), &mut backoff));
                         }
                         sweep_due = swept.held_until;
                     }
@@ -597,7 +611,7 @@ where
                         return Err(failed);
                     }
                     Err(failed) => {
-                        swept.failed.get_or_insert(failed.error);
+                        swept.failed.get_or_insert((destination.id, failed.error));
                     }
                 }
             }
@@ -904,6 +918,8 @@ where
                 self.store.destination(self.tenant, self.destination),
             )
             .await?;
+            // Every read of this round answered, whatever a later round's reads come to.
+            self.queue_timeouts.answered();
             // Read after the store answered, which may have been late.
             let now = self.shared.clock.now();
             for row in rows {
@@ -1384,6 +1400,12 @@ mod tests {
     #[test]
     fn a_streak_of_long_timeouts_still_waits_and_is_logged_once() {
         let mut timeouts = Timeouts::new(None, "queue");
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
+        assert!(!timeouts.logged);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
+        // Logged from the second timeout in a row, though it was tried again at once.
+        assert!(timeouts.logged);
+        timeouts.answered();
         let waits: Vec<Duration> = (0..21)
             .map(|_| timeouts.timed_out(STORE_RETRY_CAP * 2))
             .collect();
