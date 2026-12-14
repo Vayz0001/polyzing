@@ -247,7 +247,8 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    example while its digest row retries. Bounding that case would need a schema change, which
    needs the owner's approval and stays out of U59b: a column on each digested member saying
    whether its window's digest row is still unfinished, set when the closer writes the digest
-   row and cleared when that row finishes (sent, failed or expired), with a partial index on
+   row, cleared when that row finishes (sent, failed, expired or skipped) and set again when
+   `requeue_skipped` makes it unfinished, with a partial index on
    `(alert_id, destination_id, transition_n)` over the members whose window is unfinished. The
    walk would then read only those members, so a member of a sent window would cost nothing.
    `the_digested_history_is_not_walked_while_no_other_digest_row_is_unfinished` fails on U59
