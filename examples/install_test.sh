@@ -67,6 +67,23 @@ noline=$work/noline
 release "$noline"
 sed -i '/x86_64/d' "$noline/releases/download/$version/SHA256SUMS"
 
+# The asset's record with a tab and another name after it: awk's default split still sees the
+# asset name as the second field.
+tabbed=$work/tabbed
+release "$tabbed"
+sed -i 's/x86_64\.tar\.gz$/x86_64.tar.gz\tother/' "$tabbed/releases/download/$version/SHA256SUMS"
+
+# A binary-mode record ("<sha256> *name"), which release.yml never writes.
+starred=$work/starred
+release "$starred"
+sed -i 's/  polyzing-linux-x86_64/ *polyzing-linux-x86_64/' "$starred/releases/download/$version/SHA256SUMS"
+
+# The good record twice.
+doubled=$work/doubled
+release "$doubled"
+doubled_line=$(grep x86_64 "$doubled/releases/download/$version/SHA256SUMS")
+printf '%s\n' "$doubled_line" >>"$doubled/releases/download/$version/SHA256SUMS"
+
 # Malformed archives, each with a matching SHA256SUMS.
 mkdir -p -- "$work/shapes/dir/polyzing" "$work/shapes/link" "$work/shapes/extra"
 cp -- "$work/build/polyzing" "$work/shapes/dir/polyzing/polyzing"
@@ -84,7 +101,7 @@ release "$work/m-up" -C "$work/build" --transform 's,^polyzing$,../polyzing,' po
 fakebin=$work/bin
 mkdir -p -- "$fakebin"
 for tool in awk cat chmod cp dirname env gzip id install mkdir mktemp mv realpath rm sed sh \
-  sha256sum stat tar wc; do
+  sha256sum stat tar timeout wc; do
   path=$(command -v "$tool") || {
     echo "missing tool for the test: $tool"
     exit 1
@@ -178,6 +195,25 @@ exit "$FAKE_GH_EXIT"
 EOF
 chmod 0755 "$ghbin/gh"
 
+# A gh that never answers.
+ghhang=$work/ghhang
+mkdir -p -- "$ghhang"
+cat >"$ghhang/gh" <<EOF
+#!/bin/sh
+exec $(printf '%q' "$(command -v sleep)") 60
+EOF
+chmod 0755 "$ghhang/gh"
+
+# A gh that, while the installer waits on it, points the symlink $FAKE_RETARGET_LINK at
+# $FAKE_RETARGET_TO, as someone racing the install might.
+ghretarget=$work/ghretarget
+mkdir -p -- "$ghretarget"
+cat >"$ghretarget/gh" <<EOF
+#!/bin/sh
+exec $(printf '%q' "$(command -v ln)") -sfn -- "\$FAKE_RETARGET_TO" "\$FAKE_RETARGET_LINK"
+EOF
+chmod 0755 "$ghretarget/gh"
+
 # run SITE ARCH EXTRA_PATH ARGS...: runs the installer in an empty environment with
 # --test-base-url file://SITE (none when SITE is empty). Output in $work/out, exit in $status.
 run() {
@@ -191,6 +227,7 @@ run() {
     FAKE_LOG="$work/log" FAKE_GH_EXIT="${FAKE_GH_EXIT:-0}" FAKE_GLIBC="${FAKE_GLIBC-2.39}" \
     FAKE_PASSWD="${FAKE_PASSWD:-}" FAKE_GROUP="${FAKE_GROUP:-}" FAKE_SITE="${FAKE_SITE:-}" \
     FAKE_PASSWD_EXIT="${FAKE_PASSWD_EXIT:-}" FAKE_GROUP_EXIT="${FAKE_GROUP_EXIT:-}" \
+    FAKE_RETARGET_LINK="${FAKE_RETARGET_LINK:-}" FAKE_RETARGET_TO="${FAKE_RETARGET_TO:-}" \
     POLYZING_INSTALL_BASE_URL="${POLYZING_INSTALL_BASE_URL:-}" \
     "$bash_bin" "$installer" "$@" "${base[@]}" </dev/null >"$work/out" 2>&1
   status=$?
@@ -253,6 +290,18 @@ run "$noline" x86_64 "" --version "$version" --prefix "$prefix" --yes
 [ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS has no line for polyzing-linux-x86_64.tar.gz"
 verdict "a SHA256SUMS without the asset's line fails and installs nothing"
 
+for case_site in tabbed starred; do
+  prefix=$work/p-$case_site
+  run "$work/$case_site" x86_64 "" --version "$version" --prefix "$prefix" --yes
+  [ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS line for polyzing-linux-x86_64.tar.gz is malformed"
+  verdict "a SHA256SUMS record that is not exactly '<sha256>  asset' ($case_site) is refused"
+done
+
+prefix=$work/p-doubled
+run "$doubled" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS has more than one line for polyzing-linux-x86_64.tar.gz"
+verdict "a duplicated SHA256SUMS record is refused"
+
 for shape in extra dir link dup dot up; do
   prefix=$work/p-m-$shape
   run "$work/m-$shape" x86_64 "" --version "$version" --prefix "$prefix" --yes
@@ -303,6 +352,35 @@ FAKE_GH_EXIT=0 run "$good" x86_64 "$ghbin:" --version "$version" --prefix "$pref
   logged "--source-ref refs/tags/$version" && logged "--deny-self-hosted-runners" &&
   logged "--signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml"
 verdict "a passing attestation check installs"
+
+prefix=$work/p-gh-hang
+started=$SECONDS
+run "$good" x86_64 "$ghhang:" --version "$version" --prefix "$prefix" --yes --test-gh-timeout 1
+[ "$status" -ne 0 ] && absent "$prefix" && has "attestation check timed out after 1 s" &&
+  [ $((SECONDS - started)) -lt 30 ]
+verdict "a gh that hangs times out and fails closed"
+
+run "" x86_64 "" --version "$version" --prefix "$work/p-ghto" --yes --test-gh-timeout 1
+[ "$status" -ne 0 ] && has "--test-gh-timeout needs --test-base-url" && ! logged "blocked"
+verdict "--test-gh-timeout is refused outside test mode"
+
+for bad_timeout in 0 abc 121; do
+  run "$good" x86_64 "" --version "$version" --prefix "$work/p-ghto" --yes --test-gh-timeout "$bad_timeout"
+  [ "$status" -ne 0 ] && has "--test-gh-timeout takes whole seconds from 1 to 120" && absent "$work/p-ghto"
+  verdict "--test-gh-timeout $bad_timeout is refused"
+done
+
+# The prefix is a symlink that gh, run between download and install, points elsewhere: the install
+# still goes where the prefix resolved when it was checked.
+work_real=$(realpath -- "$work")
+mkdir -p -- "$work/p-real" "$work/p-other"
+ln -s -- "$work/p-real" "$work/p-alias"
+FAKE_RETARGET_LINK=$work/p-alias FAKE_RETARGET_TO=$work/p-other \
+  run "$good" x86_64 "$ghretarget:" --version "$version" --prefix "$work/p-alias" --yes
+[ "$status" -eq 0 ] && [ -x "$work/p-real/bin/polyzing" ] && absent "$work/p-other/bin" &&
+  [ "$(readlink -- "$work/p-alias")" = "$work/p-other" ] &&
+  has "installed PolyZing $version at $work_real/p-real/bin/polyzing"
+verdict "test mode installs at the destination it validated, though the prefix link moves"
 
 if command -v setsid >/dev/null 2>&1; then
   prefix=$work/p-noyes

@@ -23,6 +23,8 @@ readonly MIN_GLIBC=2.39
 readonly UNIT_PATH=/etc/systemd/system/polyzing.service
 readonly SERVICE_USER=polyzing
 readonly DATA_DIR=/var/lib/polyzing
+# How long gh attestation verify may take before the install fails closed.
+readonly GH_TIMEOUT=120
 # Debian, Ubuntu and Fedora give system accounts uids below 1000 (SYS_UID_MAX 999).
 readonly SYSTEM_UID_LIMIT=1000
 
@@ -48,6 +50,9 @@ Options:
                     For install.sh's own tests only: read the release from a file:/// fixture
                     instead of GitHub. Needs an explicit --prefix under \$TMPDIR (or /tmp) and
                     cannot be combined with --systemd.
+  --test-gh-timeout SECONDS
+                    For install.sh's own tests only, with --test-base-url: how long gh
+                    attestation verify may take (default 120).
 
 Options take their value as the next argument (--version v0.1.0, not --version=v0.1.0).
 The script never calls sudo. Where root is needed (the default prefix, --systemd), run the whole
@@ -254,23 +259,24 @@ stage_binary() {
 
 main() {
   local version="" prefix=/usr/local prefix_given=no systemd=no assume_yes=no
-  local test_mode=no test_base=""
+  local test_mode=no test_base="" gh_timeout=$GH_TIMEOUT gh_timeout_given=no
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -h | --help)
         usage
         exit 0
         ;;
-      --version | --prefix | --test-base-url)
+      --version | --prefix | --test-base-url | --test-gh-timeout)
         [ "$#" -ge 2 ] || die "$1 needs a value"
         case "$1" in
           --version) version=$2 ;;
           --prefix) prefix=$2 prefix_given=yes ;;
           --test-base-url) test_base=$2 test_mode=yes ;;
+          --test-gh-timeout) gh_timeout=$2 gh_timeout_given=yes ;;
         esac
         shift 2
         ;;
-      --version=* | --prefix=* | --test-base-url=*)
+      --version=* | --prefix=* | --test-base-url=* | --test-gh-timeout=*)
         warn "${1%%=*} takes its value as the next argument: ${1%%=*} VALUE"
         exit 2
         ;;
@@ -319,6 +325,13 @@ main() {
   # Releases come from GitHub over https. GitHub answers release downloads with a redirect to its
   # asset host, so redirects are followed, but only to https; the checksum and the attestation,
   # not the host, are what the tarball is trusted on.
+  if [ "$gh_timeout_given" = yes ]; then
+    [ "$test_mode" = yes ] || die "--test-gh-timeout needs --test-base-url"
+    if ! [[ "$gh_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$gh_timeout" -gt "$GH_TIMEOUT" ]; then
+      die "--test-gh-timeout takes whole seconds from 1 to $GH_TIMEOUT"
+    fi
+  fi
+
   local protocols='=https' location=--location
   local github=https://github.com/$REPO raw_base=https://raw.githubusercontent.com/$REPO
   if [ "$test_mode" = yes ]; then
@@ -359,6 +372,11 @@ main() {
 
   local asset="polyzing-linux-$arch.tar.gz"
   local bin_dir="$prefix/bin"
+  # In test mode, every later step uses the path that was checked, resolved, so a symlink moved
+  # during the download or the confirmation cannot redirect the install.
+  if [ "$test_mode" = yes ]; then
+    bin_dir=$bin_real
+  fi
   local dest="$bin_dir/polyzing"
 
   # Preflight: everything that can refuse without a download refuses here.
@@ -406,13 +424,16 @@ main() {
   fetch "$release_url/$asset" "$tmp/$asset"
   fetch "$release_url/SHA256SUMS" "$tmp/SHA256SUMS"
 
-  # Only the line for this asset is checked, so a missing line is a failure rather than a skip.
+  # Only the record for this asset is checked, so a missing record is a failure rather than a skip.
+  # Every record that awk's field split ties to the asset counts, and the one allowed must be
+  # exactly "<sha256>  <asset>": no binary-mode "*", no tab or text after the name.
   local sums_line
   sums_line=$(awk -v name="$asset" '$2 == name || $2 == "*" name' "$tmp/SHA256SUMS")
   [ -n "$sums_line" ] || die "SHA256SUMS has no line for $asset"
   [ "$(printf '%s\n' "$sums_line" | wc -l)" -eq 1 ] || die "SHA256SUMS has more than one line for $asset"
-  [[ "$sums_line" =~ ^[0-9a-f]{64}\ [\ *]polyzing-linux-(x86_64|aarch64)\.tar\.gz$ ]] ||
-    die "SHA256SUMS line for $asset is malformed"
+  if ! [[ "${sums_line:0:64}" =~ ^[0-9a-f]{64}$ ]] || [ "${sums_line:64}" != "  $asset" ]; then
+    die "SHA256SUMS line for $asset is malformed: expected \"<sha256>  $asset\""
+  fi
   if ! (cd -- "$tmp" && printf '%s\n' "$sums_line" | sha256sum --check --strict --quiet -); then
     die "checksum mismatch for $asset: nothing was installed"
   fi
@@ -424,7 +445,17 @@ main() {
     --source-ref "refs/tags/$version" --deny-self-hosted-runners)
   if command -v gh >/dev/null 2>&1; then
     say "verifying the build-provenance attestation with gh"
-    if ! gh attestation verify "$tmp/$asset" "${gh_flags[@]}" >&2; then
+    local bound=() gh_status=0
+    if command -v timeout >/dev/null 2>&1; then
+      bound=(timeout --kill-after=10 "$gh_timeout")
+    else
+      warn "warning: timeout is not installed, so gh attestation verify runs without a time limit"
+    fi
+    ${bound[@]+"${bound[@]}"} gh attestation verify "$tmp/$asset" "${gh_flags[@]}" >&2 || gh_status=$?
+    if [ "${#bound[@]}" -gt 0 ] && { [ "$gh_status" -eq 124 ] || [ "$gh_status" -eq 137 ]; }; then
+      die "attestation check timed out after $gh_timeout s: nothing was installed"
+    fi
+    if [ "$gh_status" -ne 0 ]; then
       die "attestation check failed for $asset: nothing was installed (if gh is not logged in, run gh auth login and try again)"
     fi
     say "attestation ok"
