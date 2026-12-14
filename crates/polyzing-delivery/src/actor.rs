@@ -47,6 +47,7 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::destination::{DestinationKind, DestinationStatus};
 use polyzing_core::ids::{ConfigRevision, DeliveryId, DestinationId, Seq, TenantId};
 use polyzing_core::seams::{EngineControl, StopSignal, StopTrigger, stop_signal};
+use polyzing_net::backoff::{Backoff, BackoffPolicy};
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store::outbox::{
     AttemptCommit, ClaimToken, ClaimedDelivery, DeliveryError, DeliveryQueue, FailDisposition,
@@ -77,6 +78,23 @@ const RECHECK: Duration = Duration::from_secs(300);
 
 /// The longest wait between tries of a failing store call.
 const STORE_RETRY_CAP: Duration = Duration::from_secs(30);
+
+/// How reads that keep running out of time are spaced: up to 1 s doubling to 30 s, at random
+/// below that ceiling so actors starved together spread out (A §3.11).
+const TIMEOUT_BACKOFF: BackoffPolicy = BackoffPolicy {
+    base: Duration::from_secs(1),
+    cap: STORE_RETRY_CAP,
+    down_after: u32::MAX,
+    down_every: STORE_RETRY_CAP,
+};
+
+/// The most timeouts in a row tried again at once. Two, since two clock jumps in a row (tests
+/// with `ManualClock` make them) time out two reads in a row that would both have answered.
+const MAX_EXEMPT_IN_A_ROW: u32 = 2;
+
+/// The least wait after a read timed out again: a read that cannot finish in time must leave its
+/// connection to others for a while, whatever the jitter drew.
+const TIMEOUT_MIN_WAIT: Duration = Duration::from_secs(1);
 
 tokio::task_local! {
     static LOOKING_UP: Cell<bool>;
@@ -158,6 +176,8 @@ where
         listed: HashMap::new(),
         cooling: HashMap::new(),
         unsupported: HashSet::new(),
+        sweep_holds: HashMap::new(),
+        tenant_holds: HashMap::new(),
     };
     let outcome = actors.supervise().await;
     actors.halt.stop();
@@ -201,20 +221,231 @@ impl Stops {
     }
 }
 
-/// The wait before a failed store call is tried again, `None` once the store has closed, or the
-/// fatal failure that ends delivery.
-fn after_store_failure(
+/// A failed store call, and how long it took on the clock.
+#[derive(Debug)]
+struct Failed {
     error: StoreError,
+    took: Duration,
+}
+
+impl From<StoreError> for Failed {
+    /// A failed call not timed: a write, which never times out.
+    fn from(error: StoreError) -> Self {
+        Self {
+            error,
+            took: Duration::ZERO,
+        }
+    }
+}
+
+/// Runs the store call `call`, timing a failure on `clock`.
+async fn timed<T>(
+    clock: &dyn Clock,
+    call: impl Future<Output = StoreResult<T>>,
+) -> Result<T, Failed> {
+    let started = clock.now();
+    call.await.map_err(|error| Failed {
+        error,
+        took: clock.now().saturating_duration_since(started),
+    })
+}
+
+/// What a failed store call leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterFailure {
+    /// Try again after this wait, or sooner on a commit or queue change.
+    Retry(Duration),
+    /// Try again only after this wait, whatever wakes before: a read that keeps running out of
+    /// time.
+    Hold(Duration),
+    /// The store has closed.
+    Closed,
+}
+
+/// What `failed` leads to, or the fatal failure that ends delivery. A timeout counts in
+/// `timeouts`; any other failure backs off on `backoff`.
+fn after_store_failure(
+    failed: Failed,
     backoff: &mut StoreBackoff,
-) -> Result<Option<Duration>, DeliveryFatal> {
-    match error {
-        StoreError::Closed => Ok(None),
+    timeouts: &mut Timeouts,
+) -> Result<AfterFailure, DeliveryFatal> {
+    match failed.error {
+        StoreError::Closed => Ok(AfterFailure::Closed),
         StoreError::Fatal(error) => Err(DeliveryFatal(StoreError::Fatal(error))),
-        // The read already took its whole time limit, or the clock jumped past it.
-        StoreError::TimedOut => Ok(Some(Duration::ZERO)),
-        error => {
-            tracing::warn!(%error, "a delivery store call failed");
-            Ok(Some(backoff.failed()))
+        StoreError::TimedOut => Ok(AfterFailure::Hold(timeouts.timed_out(failed.took))),
+        error => Ok(AfterFailure::Retry(retry_after(
+            &error,
+            timeouts.destination,
+            backoff,
+        ))),
+    }
+}
+
+/// The wait after a store call about `destination`, if about one, failed with `error`, neither
+/// a timeout nor fatal.
+fn retry_after(
+    error: &StoreError,
+    destination: Option<DestinationId>,
+    backoff: &mut StoreBackoff,
+) -> Duration {
+    tracing::warn!(
+        %error,
+        destination = destination.map(tracing::field::display),
+        "a delivery store call failed"
+    );
+    backoff.failed()
+}
+
+/// The earlier of `at` and `other`.
+fn earliest(at: Option<UtcMillis>, other: UtcMillis) -> Option<UtcMillis> {
+    Some(at.map_or(other, |at| at.min(other)))
+}
+
+/// When a hold until `held` ends, `None` once it has.
+fn still_held(held: Option<UtcMillis>, now: UtcMillis) -> Option<UtcMillis> {
+    held.filter(|until| *until > now)
+}
+
+/// Reads of one kind that ran out of time in a row (the read pool's 2 s limit), and the waits
+/// they earn, so a read that cannot finish in time does not hold a connection for ever.
+#[derive(Debug)]
+struct Timeouts {
+    /// The actor's destination, or the inactive one the sweep reads; `None` for the supervisor.
+    destination: Option<DestinationId>,
+    /// The tenant whose destinations the sweep reads.
+    tenant: Option<TenantId>,
+    /// Which reads these are, for the log.
+    reads: &'static str,
+    backoff: Backoff,
+    /// Timeouts since the last read that answered.
+    streak: u32,
+    /// The last timeouts in a row that were tried again at once.
+    exempt_run: u32,
+    /// Whether this streak has been logged.
+    logged: bool,
+}
+
+impl Timeouts {
+    fn new(destination: Option<DestinationId>, reads: &'static str) -> Self {
+        Self {
+            destination,
+            tenant: None,
+            reads,
+            backoff: Backoff::full_jitter(TIMEOUT_BACKOFF),
+            streak: 0,
+            exempt_run: 0,
+            logged: false,
+        }
+    }
+
+    /// The timeouts of the sweep's reads of the destinations of `tenant`.
+    fn of_tenant(tenant: TenantId) -> Self {
+        Self {
+            tenant: Some(tenant),
+            ..Self::new(None, "tenant destinations")
+        }
+    }
+
+    /// The wait before trying again after a read that ran out of time after `took` on the
+    /// clock. Every timeout counts toward the backoff, but some are tried again at once: the
+    /// first of a streak, since the clock may just have jumped past the read's limit, and one
+    /// that took the longest wait already. Never more than [`MAX_EXEMPT_IN_A_ROW`] in a row, so
+    /// a streak of such reads still waits, and is logged.
+    fn timed_out(&mut self, took: Duration) -> Duration {
+        self.streak = self.streak.saturating_add(1);
+        let drawn = self.backoff.next_delay();
+        let exempt =
+            self.exempt_run < MAX_EXEMPT_IN_A_ROW && (self.streak == 1 || took >= STORE_RETRY_CAP);
+        let wait = if exempt {
+            self.exempt_run += 1;
+            Duration::ZERO
+        } else {
+            self.exempt_run = 0;
+            drawn.max(TIMEOUT_MIN_WAIT)
+        };
+        if self.streak >= 2 && !self.logged {
+            self.logged = true;
+            tracing::warn!(
+                destination = self.destination.map(tracing::field::display),
+                tenant = self.tenant.map(tracing::field::display),
+                reads = self.reads,
+                timeouts = self.streak,
+                "{} delivery store reads timed out in a row; trying again in {wait:?}, then \
+                 backing off up to {STORE_RETRY_CAP:?}",
+                self.streak
+            );
+        }
+        wait
+    }
+
+    /// Starts over after a read answered, and logs the end of a logged streak.
+    fn answered(&mut self) {
+        if self.logged {
+            tracing::info!(
+                destination = self.destination.map(tracing::field::display),
+                tenant = self.tenant.map(tracing::field::display),
+                reads = self.reads,
+                timeouts = self.streak,
+                "delivery store reads answer again after {} timed out in a row",
+                self.streak
+            );
+        }
+        self.streak = 0;
+        self.exempt_run = 0;
+        self.logged = false;
+        self.backoff.reset();
+    }
+}
+
+/// An inactive destination whose queue read, or a tenant whose destinations read, timed out in a
+/// sweep, passed over until `until`.
+#[derive(Debug)]
+struct SweepHold {
+    timeouts: Timeouts,
+    until: UtcMillis,
+}
+
+/// What a sweep came to, besides the actors it started.
+#[derive(Debug, Default)]
+struct Swept {
+    /// The first failure of a tenant's or a destination's read that was not a timeout, and the
+    /// destination when a destination's: the sweep runs again after a backoff, or sooner on a wake.
+    failed: Option<(Option<DestinationId>, StoreError)>,
+    /// When the first destination or tenant passed over after timeouts is due again: the sweep
+    /// runs again then.
+    held_until: Option<UtcMillis>,
+}
+
+impl Swept {
+    /// Passes over what the failed sweep read of `key` was about, unless it failed fatally: after
+    /// a timeout `holds` holds it until its backoff has passed, starting with `timeouts`; any
+    /// other failure is reported.
+    fn pass_over<K: Eq + std::hash::Hash>(
+        &mut self,
+        failed: Failed,
+        holds: &mut HashMap<K, SweepHold>,
+        key: K,
+        timeouts: impl FnOnce() -> Timeouts,
+        destination: Option<DestinationId>,
+        clock: &dyn Clock,
+    ) -> Result<(), Failed> {
+        match failed.error {
+            StoreError::Fatal(_) | StoreError::Closed => Err(failed),
+            StoreError::TimedOut => {
+                let held = holds.entry(key).or_insert_with(|| SweepHold {
+                    timeouts: timeouts(),
+                    until: clock.now(),
+                });
+                held.until = clock
+                    .now()
+                    .saturating_add(held.timeouts.timed_out(failed.took));
+                self.held_until = earliest(self.held_until, held.until);
+                Ok(())
+            }
+            error => {
+                self.failed.get_or_insert((destination, error));
+                Ok(())
+            }
         }
     }
 }
@@ -237,6 +468,10 @@ struct Supervisor<S> {
     cooling: HashMap<DestinationId, UtcMillis>,
     /// Kinds already logged as having no sender here.
     unsupported: HashSet<DestinationKind>,
+    /// Inactive destinations whose queue reads timed out in the sweep.
+    sweep_holds: HashMap<DestinationId, SweepHold>,
+    /// Tenants whose destinations reads timed out in the sweep.
+    tenant_holds: HashMap<TenantId, SweepHold>,
 }
 
 impl<S> Supervisor<S>
@@ -245,8 +480,18 @@ where
 {
     /// Refreshes the actors on every commit, queue change and actor end until `stop`, and looks
     /// for inactive destinations with rows queued at the start, on queue changes and periodically.
+    ///
+    /// A refresh or a sweep whose list reads keep timing out is held, each on its own: a held one
+    /// waits out its backoff whatever wakes the supervisor, while the other goes on. The sweep
+    /// holds an inactive destination whose queue read keeps timing out on its own too. A stop
+    /// ends a sweep at once.
     async fn supervise(&mut self) -> Result<(), DeliveryFatal> {
         let mut backoff = StoreBackoff::default();
+        let mut refresh_timeouts = Timeouts::new(None, "active destinations");
+        let mut sweep_timeouts = Timeouts::new(None, "tenants and destinations");
+        let (mut refresh_held, mut sweep_held) = (None, None);
+        // When a destination the sweep held after timeouts is due to be read again.
+        let mut sweep_due: Option<UtcMillis> = None;
         let (mut commits_open, mut queue_open) = (true, true);
         let mut sweep = true;
         loop {
@@ -254,24 +499,61 @@ where
                 return Ok(());
             }
             let mut wait = RECHECK;
-            match self.store.active_destinations().await {
-                Ok(active) => {
-                    backoff.succeeded();
-                    self.refresh(&active);
+            refresh_held = still_held(refresh_held, self.shared.clock.now());
+            if refresh_held.is_none() {
+                let clock = Arc::clone(&self.shared.clock);
+                match timed(&*clock, self.store.active_destinations()).await {
+                    Ok(active) => {
+                        backoff.succeeded();
+                        refresh_timeouts.answered();
+                        self.refresh(&active);
+                    }
+                    Err(failed) => {
+                        match after_store_failure(failed, &mut backoff, &mut refresh_timeouts)? {
+                            AfterFailure::Retry(retry) => wait = retry,
+                            AfterFailure::Hold(hold) => {
+                                refresh_held = Some(clock.now().saturating_add(hold));
+                            }
+                            AfterFailure::Closed => return Ok(()),
+                        }
+                    }
                 }
-                Err(error) => match after_store_failure(error, &mut backoff)? {
-                    Some(retry) => wait = retry,
-                    None => return Ok(()),
-                },
             }
-            if sweep {
-                match self.sweep().await {
-                    Ok(()) => sweep = false,
-                    Err(error) => match after_store_failure(error, &mut backoff)? {
-                        Some(retry) => wait = wait.min(retry),
-                        None => return Ok(()),
-                    },
+            let now = self.shared.clock.now();
+            if sweep_due.is_some_and(|due| due <= now) {
+                (sweep, sweep_due) = (true, None);
+            }
+            sweep_held = still_held(sweep_held, now);
+            if sweep && sweep_held.is_none() {
+                let stopped = self.stops.stopped();
+                let swept = tokio::select! {
+                    biased;
+                    () = stopped => return Ok(()),
+                    swept = self.sweep() => swept,
+                };
+                match swept {
+                    Ok(swept) => {
+                        sweep_timeouts.answered();
+                        sweep = swept.failed.is_some();
+                        if let Some((destination, error)) = swept.failed {
+                            wait = wait.min(retry_after(&error, destination, &mut backoff));
+                        }
+                        sweep_due = swept.held_until;
+                    }
+                    Err(failed) => {
+                        match after_store_failure(failed, &mut backoff, &mut sweep_timeouts)? {
+                            AfterFailure::Retry(retry) => wait = wait.min(retry),
+                            AfterFailure::Hold(hold) => {
+                                sweep_held = Some(self.shared.clock.now().saturating_add(hold));
+                            }
+                            AfterFailure::Closed => return Ok(()),
+                        }
+                    }
                 }
+            }
+            let now = self.shared.clock.now();
+            for held in [refresh_held, sweep_held, sweep_due].into_iter().flatten() {
+                wait = wait.min(held.saturating_duration_since(now));
             }
             tokio::select! {
                 biased;
@@ -309,32 +591,109 @@ where
     /// Starts an actor for each inactive destination of an active tenant that still has rows
     /// queued, such as one disabled while delivery was down, so they are finished as
     /// `skipped(destination_off)` instead of waiting for ever.
-    async fn sweep(&mut self) -> StoreResult<()> {
-        for tenant in self.store.tenants().await? {
+    ///
+    /// A destination whose queue read fails is passed over, so it holds up none of the others:
+    /// after a timeout it is held, and read again only once its backoff has passed; any other
+    /// failure is reported in [`Swept::failed`]. A tenant whose destinations read fails is passed
+    /// over in the same way. A failed tenants read fails the sweep, and a stop ends it before its
+    /// next read.
+    async fn sweep(&mut self) -> Result<Swept, Failed> {
+        let clock = Arc::clone(&self.shared.clock);
+        let mut swept = Swept::default();
+        let mut seen = HashSet::new();
+        if self.stops.is_stopped() {
+            return Ok(swept);
+        }
+        // Whether every active tenant's destinations were read: only then is a destination not
+        // seen no longer inactive and waiting.
+        let mut whole = true;
+        let mut tenants = HashSet::new();
+        for tenant in timed(&*clock, self.store.tenants()).await? {
             if tenant.status != TenantStatus::Active {
                 continue;
             }
-            for destination in self.store.destinations(tenant.id).await? {
+            tenants.insert(tenant.id);
+            if self.stops.is_stopped() {
+                return Ok(swept);
+            }
+            let now = clock.now();
+            let held = self.tenant_holds.get(&tenant.id);
+            if let Some(until) = held.map(|held| held.until).filter(|until| *until > now) {
+                swept.held_until = earliest(swept.held_until, until);
+                whole = false;
+                continue;
+            }
+            let destinations = match timed(&*clock, self.store.destinations(tenant.id)).await {
+                Ok(destinations) => {
+                    if let Some(mut held) = self.tenant_holds.remove(&tenant.id) {
+                        held.timeouts.answered();
+                    }
+                    destinations
+                }
+                Err(failed) => {
+                    whole = false;
+                    let timeouts = || Timeouts::of_tenant(tenant.id);
+                    swept.pass_over(
+                        failed,
+                        &mut self.tenant_holds,
+                        tenant.id,
+                        timeouts,
+                        None,
+                        &*clock,
+                    )?;
+                    continue;
+                }
+            };
+            for destination in destinations {
                 let inactive = destination.status != DestinationStatus::Active;
                 if !inactive || self.listed.contains_key(&destination.id) {
                     continue;
                 }
-                if self
-                    .store
-                    .next_due(tenant.id, destination.id)
-                    .await?
-                    .is_some()
-                {
-                    let queued = ActiveDestination {
-                        tenant: tenant.id,
-                        id: destination.id,
-                        kind: destination.kind,
-                    };
-                    self.start(&queued, false);
+                seen.insert(destination.id);
+                let now = clock.now();
+                let held = self.sweep_holds.get(&destination.id);
+                if let Some(until) = held.map(|held| held.until).filter(|until| *until > now) {
+                    swept.held_until = earliest(swept.held_until, until);
+                    continue;
+                }
+                if self.stops.is_stopped() {
+                    return Ok(swept);
+                }
+                match timed(&*clock, self.store.next_due(tenant.id, destination.id)).await {
+                    Ok(due) => {
+                        if let Some(mut held) = self.sweep_holds.remove(&destination.id) {
+                            held.timeouts.answered();
+                        }
+                        if due.is_some() {
+                            let queued = ActiveDestination {
+                                tenant: tenant.id,
+                                id: destination.id,
+                                kind: destination.kind,
+                            };
+                            self.start(&queued, false);
+                        }
+                    }
+                    Err(failed) => {
+                        let id = destination.id;
+                        let timeouts = || Timeouts::new(Some(id), "inactive destination queue");
+                        swept.pass_over(
+                            failed,
+                            &mut self.sweep_holds,
+                            id,
+                            timeouts,
+                            Some(id),
+                            &*clock,
+                        )?;
+                    }
                 }
             }
         }
-        Ok(())
+        // Forget destinations no longer inactive and waiting, and tenants no longer active.
+        if whole {
+            self.sweep_holds.retain(|id, _| seen.contains(id));
+        }
+        self.tenant_holds.retain(|id, _| tenants.contains(id));
+        Ok(swept)
     }
 
     /// Starts the actor of `destination`, `listed` when it is active.
@@ -365,6 +724,9 @@ where
             in_flight: JoinSet::new(),
             limited: HashMap::new(),
             backoff: StoreBackoff::default(),
+            queue_timeouts: Timeouts::new(Some(destination.id), "queue"),
+            request_timeouts: Timeouts::new(Some(destination.id), "destination"),
+            held_until: None,
         };
         let task = self.tasks.spawn(actor.run());
         self.by_task.insert(task.id(), destination.id);
@@ -418,6 +780,9 @@ enum Outcome {
     /// Nothing to act on: no request went out, or another holder took the row before its outcome
     /// was recorded.
     Uncounted,
+    /// The destination read before the request ran out of time after `took` on the clock; the
+    /// row is still leased by `token`, for the actor to give back once it holds back from claiming.
+    TimedOut { took: Duration, token: ClaimToken },
     /// A store call failed; the row stays leased until its lease expires and is claimed again.
     Store(StoreError),
 }
@@ -495,12 +860,21 @@ struct Actor<S> {
     /// Kept in memory: after a restart a row's earlier 429s count as tries (store follow-up).
     limited: HashMap<DeliveryId, u32>,
     backoff: StoreBackoff,
+    /// Timeouts of the reads that fill the in-flight slots.
+    queue_timeouts: Timeouts,
+    /// Timeouts of the destination read right before a request.
+    request_timeouts: Timeouts,
+    /// Until when the actor claims nothing after reads kept timing out, whatever wakes it.
+    held_until: Option<UtcMillis>,
 }
 
 impl<S> Actor<S>
 where
     S: DeliveryQueue + DestinationStore + Clone + Send + Sync + 'static,
 {
+    /// Claims and sends until it is stopped, or its destination is no longer active and nothing
+    /// is queued or in flight. While held after reads kept timing out it claims nothing, whatever
+    /// wakes it; requests in flight still settle. Once stopping it only waits for those.
     async fn run(mut self) -> Result<(), DeliveryFatal> {
         let mut stopping = false;
         let (mut commits_open, mut queue_open, mut listed_open) = (true, true, true);
@@ -508,16 +882,25 @@ where
             stopping |= self.stops.is_stopped();
             let mut retry_at = None;
             let mut queue = None;
-            if !stopping {
+            self.held_until = still_held(self.held_until, self.shared.clock.now());
+            if !stopping && self.held_until.is_none() {
                 match self.fill().await {
                     Ok(Queue::Stopped) => stopping = true,
                     Ok(filled) => {
                         self.backoff.succeeded();
+                        self.queue_timeouts.answered();
                         queue = Some(filled);
                     }
-                    Err(error) => match after_store_failure(error, &mut self.backoff)? {
-                        Some(wait) => retry_at = Some(self.shared.clock.now().saturating_add(wait)),
-                        None => stopping = true,
+                    Err(failed) => match after_store_failure(
+                        failed,
+                        &mut self.backoff,
+                        &mut self.queue_timeouts,
+                    )? {
+                        AfterFailure::Retry(wait) => {
+                            retry_at = Some(self.shared.clock.now().saturating_add(wait));
+                        }
+                        AfterFailure::Hold(hold) => self.hold(hold),
+                        AfterFailure::Closed => stopping = true,
                     },
                 }
             }
@@ -530,7 +913,14 @@ where
                     return Ok(());
                 }
             }
-            let deadline = self.deadline(queue, retry_at);
+            // A stopping actor only waits for its requests in flight: a retry or hold deadline
+            // that passed would wake it at once, over and over.
+            let deadline = if stopping {
+                self.deadline(None, None)
+            } else {
+                let again = [retry_at, self.held_until].into_iter().flatten().min();
+                self.deadline(queue, again)
+            };
             tokio::select! {
                 biased;
                 () = self.stops.stopped(), if !stopping => stopping = true,
@@ -557,6 +947,12 @@ where
         due.map_or(recheck, |due| due.min(recheck))
     }
 
+    /// Claims nothing for `hold`, or longer when already held longer.
+    fn hold(&mut self, hold: Duration) {
+        let until = self.shared.clock.now().saturating_add(hold);
+        self.held_until = Some(self.held_until.map_or(until, |held| held.max(until)));
+    }
+
     /// The in-flight slots free now.
     fn room(&self) -> Option<NonZeroU32> {
         let busy = u32::try_from(self.in_flight.len()).unwrap_or(u32::MAX);
@@ -565,7 +961,8 @@ where
 
     /// Claims due rows while there is room and no stop was requested: skips and expires what may
     /// not be sent, and starts a request for the rest.
-    async fn fill(&mut self) -> StoreResult<Queue> {
+    async fn fill(&mut self) -> Result<Queue, Failed> {
+        let clock = Arc::clone(&self.shared.clock);
         loop {
             if self.stops.is_stopped() {
                 return Ok(Queue::Stopped);
@@ -574,7 +971,7 @@ where
                 return Ok(Queue::Full);
             };
             let now = self.shared.clock.now();
-            match self.store.next_due(self.tenant, self.destination).await? {
+            match timed(&*clock, self.store.next_due(self.tenant, self.destination)).await? {
                 None => return Ok(Queue::Empty),
                 Some(due) if due > now => return Ok(Queue::DueAt(due)),
                 Some(_) => {}
@@ -591,10 +988,28 @@ where
                 // Due a moment ago but not claimable now, such as a tenant suspended in between.
                 return Ok(Queue::DueAt(now.saturating_add(Duration::from_secs(1))));
             }
-            let destination = self
-                .store
-                .destination(self.tenant, self.destination)
-                .await?;
+            let destination = match timed(
+                &*clock,
+                self.store.destination(self.tenant, self.destination),
+            )
+            .await
+            {
+                Ok(destination) => destination,
+                Err(failed) => {
+                    if matches!(failed.error, StoreError::TimedOut) {
+                        // Claimable at once once the hold has passed, not only once the leases
+                        // expire, which would end the streak with a lease-only answer.
+                        for row in &rows {
+                            self.give_back(row.id, &token)
+                                .await
+                                .map_err(|fatal| Failed::from(fatal.0))?;
+                        }
+                    }
+                    return Err(failed);
+                }
+            };
+            // Every read of this round answered, whatever a later round's reads come to.
+            self.queue_timeouts.answered();
             // Read after the store answered, which may have been late.
             let now = self.shared.clock.now();
             for row in rows {
@@ -660,10 +1075,22 @@ where
         if let Some(limited) = attempt.rate_limited.filter(|limited| *limited > 0) {
             self.limited.insert(attempt.delivery, limited);
         }
+        // Every outcome but a store failure got past the destination read, which answered.
         match attempt.outcome {
-            Outcome::Recorded | Outcome::Uncounted => {}
-            Outcome::Disabled { revision } => self.disabled(revision).await,
-            Outcome::Expired => metrics::counter!("deliveries_expired_total").increment(1),
+            Outcome::TimedOut { took, token } => {
+                let hold = self.request_timeouts.timed_out(took);
+                self.hold(hold);
+                self.give_back(attempt.delivery, &token).await?;
+            }
+            Outcome::Recorded | Outcome::Uncounted => self.request_timeouts.answered(),
+            Outcome::Disabled { revision } => {
+                self.request_timeouts.answered();
+                self.disabled(revision).await;
+            }
+            Outcome::Expired => {
+                self.request_timeouts.answered();
+                metrics::counter!("deliveries_expired_total").increment(1);
+            }
             Outcome::Store(StoreError::Fatal(error)) => {
                 return Err(DeliveryFatal(StoreError::Fatal(error)));
             }
@@ -676,6 +1103,27 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Gives back the row `delivery` leased by `token`, claimable at once.
+    async fn give_back(
+        &self,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+    ) -> Result<(), DeliveryFatal> {
+        let now = self.shared.clock.now();
+        match self.store.renew(self.tenant, delivery, token, now).await {
+            Ok(_) => Ok(()),
+            Err(StoreError::Fatal(error)) => Err(DeliveryFatal(StoreError::Fatal(error))),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    destination = %self.destination,
+                    "giving a delivery back failed; it is claimed again once its lease expires"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Follows up the store's disable of the destination, which saved config `revision` and
@@ -750,9 +1198,10 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
     async fn send(&self) -> Requested {
         let (tenant, id, token) = (self.row.tenant, self.row.id, &self.token);
         let again = Some(self.rate_limited);
-        let destination = match self.store.destination(tenant, self.row.destination).await {
+        let read = self.store.destination(tenant, self.row.destination);
+        let destination = match timed(&*self.clock, read).await {
             Ok(destination) => destination,
-            Err(error) => return Requested::finished(self.give_back(error).await, again),
+            Err(failed) => return Requested::finished(self.give_back(failed).await, again),
         };
         let destination = match (skip_reason(&self.row, destination.as_ref()), destination) {
             (None, Some(destination)) => destination,
@@ -846,16 +1295,20 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
         }
     }
 
-    /// Gives the row back, claimable at once, after `error` kept its request from starting.
-    async fn give_back(&self, error: StoreError) -> Outcome {
-        if matches!(error, StoreError::Fatal(_) | StoreError::Closed) {
-            return Outcome::Store(error);
-        }
-        match (self.release().await, error) {
-            (Outcome::Store(releasing), _) => Outcome::Store(releasing),
-            // The read already took its whole time limit, or the clock jumped past it.
-            (_, StoreError::TimedOut) => Outcome::Uncounted,
-            (_, error) => Outcome::Store(error),
+    /// Gives the row back, claimable at once, after `failed` kept its request from starting;
+    /// after a timeout the actor gives it back instead, once it holds back from claiming it again
+    /// (`Actor::settle`).
+    async fn give_back(&self, failed: Failed) -> Outcome {
+        match failed.error {
+            StoreError::Fatal(_) | StoreError::Closed => Outcome::Store(failed.error),
+            StoreError::TimedOut => Outcome::TimedOut {
+                took: failed.took,
+                token: self.token.clone(),
+            },
+            error => match self.release().await {
+                Outcome::Store(releasing) => Outcome::Store(releasing),
+                _ => Outcome::Store(error),
+            },
         }
     }
 
@@ -951,8 +1404,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
 }
 
 /// Waits between tries of a failing store call: 1 s doubling up to 30 s. A read stopped by its
-/// time limit is not counted: it already waited that long, or the clock jumped, and it is tried
-/// again at once.
+/// time limit is not counted here but in [`Timeouts`].
 #[derive(Clone, Copy, Debug, Default)]
 struct StoreBackoff {
     failures: u32,
@@ -988,5 +1440,243 @@ mod tests {
         };
         assert_eq!(long.failed(), STORE_RETRY_CAP);
         assert_eq!(long.failed(), STORE_RETRY_CAP);
+    }
+
+    /// The read pool's time limit: how long a read that ran out of time took.
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    /// Asserts `wait` is the backoff after `timeouts` in a row: at least the minimum, at most
+    /// the ceiling that doubles from 1 s per timeout up to the cap.
+    fn assert_backoff(wait: Duration, timeouts: u32) {
+        let ceiling = Duration::from_secs(1)
+            .saturating_mul(2_u32.saturating_pow(timeouts - 1))
+            .min(STORE_RETRY_CAP);
+        assert!(
+            (TIMEOUT_MIN_WAIT..=ceiling).contains(&wait),
+            "timeout {timeouts}: waited {wait:?}, not within {TIMEOUT_MIN_WAIT:?}..={ceiling:?}"
+        );
+    }
+
+    #[test]
+    fn timed_out_reads_are_tried_again_at_once_then_back_off_with_jitter() {
+        for _ in 0..100 {
+            let mut timeouts = Timeouts::new(None, "queue");
+            assert_eq!(timeouts.timed_out(LIMIT), Duration::ZERO);
+            for timeout in 2..12 {
+                assert_backoff(timeouts.timed_out(LIMIT), timeout);
+            }
+            timeouts.answered();
+            assert_eq!(timeouts.timed_out(LIMIT), Duration::ZERO);
+            assert_backoff(timeouts.timed_out(LIMIT), 2);
+        }
+    }
+
+    #[test]
+    fn long_timeouts_are_tried_again_at_once_but_never_more_than_twice_in_a_row() {
+        let mut timeouts = Timeouts::new(None, "queue");
+        assert_eq!(timeouts.timed_out(LIMIT), Duration::ZERO);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
+        assert_backoff(timeouts.timed_out(STORE_RETRY_CAP), 3);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
+        assert_backoff(timeouts.timed_out(STORE_RETRY_CAP), 6);
+        assert_eq!((timeouts.streak, timeouts.backoff.failures()), (6, 6));
+        // Just under the longest wait is a slow read, not a jump.
+        let slow = STORE_RETRY_CAP - Duration::from_millis(1);
+        assert_backoff(timeouts.timed_out(slow), 7);
+        assert_backoff(timeouts.timed_out(slow), 8);
+    }
+
+    #[test]
+    fn a_streak_of_long_timeouts_still_waits_and_is_logged_once() {
+        let mut timeouts = Timeouts::new(None, "queue");
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
+        assert!(!timeouts.logged);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
+        // Logged from the second timeout in a row, though it was tried again at once.
+        assert!(timeouts.logged);
+        timeouts.answered();
+        let waits: Vec<Duration> = (0..21)
+            .map(|_| timeouts.timed_out(STORE_RETRY_CAP * 2))
+            .collect();
+        for (n, wait) in (1_u32..).zip(&waits) {
+            if n % 3 == 0 {
+                assert_backoff(*wait, n);
+            } else {
+                assert_eq!(*wait, Duration::ZERO, "timeout {n}");
+            }
+        }
+        assert!(timeouts.logged);
+        assert_eq!(timeouts.streak, 21);
+        timeouts.answered();
+        assert!(!timeouts.logged);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
+    }
+
+    /// An event a test logged: its level and its fields, the message under `message`.
+    type Logged = (tracing::Level, HashMap<&'static str, String>);
+
+    /// Records the events logged on a thread while it is that thread's default subscriber.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<Logged>>>);
+
+    impl Recorder {
+        fn take(&self) -> Vec<Logged> {
+            let mut logged = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *logged)
+        }
+    }
+
+    /// Collects an event's fields as text.
+    struct Fields<'a>(&'a mut HashMap<&'static str, String>);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for Recorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = HashMap::new();
+            event.record(&mut Fields(&mut fields));
+            let mut logged = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            logged.push((*event.metadata().level(), fields));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn a_timeout_streak_is_logged_once_with_its_destination_and_length() {
+        let recorder = Recorder::default();
+        let destination = DestinationId::new(UtcMillis::from_millis(1_764_000_000_000));
+        // With one subscriber alive, a callsite another test's thread meets first asks that
+        // thread's subscriber, none, and is cached as wanted by nothing; with two it asks both.
+        let _second = tracing::Dispatch::new(Recorder::default());
+        tracing::subscriber::with_default(recorder.clone(), || {
+            let mut timeouts = Timeouts::new(Some(destination), "queue");
+            for _ in 0..6 {
+                timeouts.timed_out(LIMIT);
+            }
+            timeouts.answered();
+            // A streak only of long timeouts, each tried again at once.
+            for _ in 0..2 {
+                timeouts.timed_out(STORE_RETRY_CAP * 2);
+            }
+            let mut supervisor = Timeouts::new(None, "active destinations");
+            for _ in 0..2 {
+                supervisor.timed_out(LIMIT);
+            }
+        });
+        let logged: Vec<(tracing::Level, Option<String>, String, String)> = recorder
+            .take()
+            .into_iter()
+            .map(|(level, mut fields)| {
+                let field =
+                    |fields: &mut HashMap<_, String>, name| fields.remove(name).unwrap_or_default();
+                let destination = fields.remove("destination");
+                (
+                    level,
+                    destination,
+                    field(&mut fields, "reads"),
+                    field(&mut fields, "timeouts"),
+                )
+            })
+            .collect();
+        let at = Some(destination.to_string());
+        let (queue, refresh) = ("queue".to_owned(), "active destinations".to_owned());
+        assert_eq!(
+            logged,
+            [
+                (
+                    tracing::Level::WARN,
+                    at.clone(),
+                    queue.clone(),
+                    "2".to_owned()
+                ),
+                (
+                    tracing::Level::INFO,
+                    at.clone(),
+                    queue.clone(),
+                    "6".to_owned()
+                ),
+                (tracing::Level::WARN, at, queue, "2".to_owned()),
+                (tracing::Level::WARN, None, refresh, "2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tenant_timeout_streak_is_logged_with_the_tenant() {
+        let recorder = Recorder::default();
+        let tenant = TenantId::new(UtcMillis::from_millis(1_764_000_000_000));
+        let _second = tracing::Dispatch::new(Recorder::default());
+        tracing::subscriber::with_default(recorder.clone(), || {
+            let mut timeouts = Timeouts::of_tenant(tenant);
+            for _ in 0..3 {
+                timeouts.timed_out(LIMIT);
+            }
+        });
+        let logged = recorder.take();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let (level, fields) = &logged[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert_eq!(fields.get("tenant"), Some(&tenant.to_string()));
+        assert_eq!(fields.get("destination"), None);
+        assert_eq!(
+            fields.get("reads").map(String::as_str),
+            Some("tenant destinations")
+        );
+    }
+
+    #[test]
+    fn waits_after_timeouts_grow_to_the_cap() {
+        let mut longest = Duration::ZERO;
+        for _ in 0..50 {
+            let mut timeouts = Timeouts::new(None, "queue");
+            for _ in 0..12 {
+                longest = longest.max(timeouts.timed_out(LIMIT));
+            }
+        }
+        assert!(longest <= STORE_RETRY_CAP, "{longest:?}");
+        // 350 draws at the cap's ceiling: all at most 20 s has a chance of (2/3)^350.
+        assert!(longest > Duration::from_secs(20), "{longest:?}");
+    }
+
+    #[test]
+    fn waits_after_timeouts_are_spread_out() {
+        let mut waits = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let mut timeouts = Timeouts::new(None, "queue");
+            for _ in 0..6 {
+                waits.insert(timeouts.timed_out(LIMIT));
+            }
+        }
+        assert!(waits.len() > 10, "{waits:?}");
     }
 }
