@@ -185,25 +185,41 @@ bash install.sh --version v0.1.0             # as root for the default /usr/loca
 It downloads `polyzing-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, checks the
 tarball against its line in `SHA256SUMS`, checks the build-provenance attestation when the
 GitHub CLI (`gh`) is installed (and stops if that fails), and installs only the `polyzing` binary,
-mode 0755, at `<prefix>/bin/polyzing`. `--prefix DIR` installs elsewhere, such as
-`--prefix "$HOME/.local"` without root. `--systemd` (as root, default prefix) also installs
-`docs/polyzing.service` from the same tag, creates the `polyzing` user and `/var/lib/polyzing`, and
-runs `systemctl daemon-reload`; it does not enable or start the service, and prints the commands
-that do. The script never calls `sudo`. Release binaries are built on Ubuntu 24.04 and need glibc
-2.39 or newer. `bash install.sh -h` lists the options.
+mode 0755, at `<prefix>/bin/polyzing`. It never runs what it downloads. `--prefix DIR` installs
+elsewhere, such as `--prefix "$HOME/.local"` without root. The script never calls `sudo`, and
+`bash install.sh -h` lists the options.
 
-To verify a release by hand instead, in a directory holding the tarball and `SHA256SUMS`:
+Release binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer. The installer compares
+that with `getconf GNU_LIBC_VERSION` (or `ldd --version`) and warns when the host is older.
+
+`--systemd` (as root, default prefix) also installs `docs/polyzing.service`, creates the
+`polyzing` system user and `/var/lib/polyzing` (mode 0700), and runs `systemctl daemon-reload`.
+It does not enable or start the service; it prints the commands that do. An existing `polyzing`
+account must be a system account with a nologin shell and its own group, and an existing
+`/var/lib/polyzing` must be owned by it with mode 0700; otherwise the installer stops and says how
+to fix it. The unit file is a separate trust boundary: it is fetched from the release's tag on
+raw.githubusercontent.com and is not covered by `SHA256SUMS` or the attestation. Read it before
+enabling the service. A future release should ship it inside the attested tarball.
+
+To verify and install a release by hand instead, in a directory holding the tarball and
+`SHA256SUMS` (set `VERSION` and `ARCH`, x86_64 or aarch64). Each step runs only if the one before
+it passed:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify polyzing-linux-x86_64.tar.gz --repo Vayz0001/polyzing \
-  --signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml
-tar -xzf polyzing-linux-x86_64.tar.gz polyzing
-install -m 0755 polyzing /usr/local/bin/polyzing
+VERSION=v0.1.0 ARCH=x86_64
+ASSET=polyzing-linux-$ARCH.tar.gz
+grep -x "[0-9a-f]\{64\}  $ASSET" SHA256SUMS | sha256sum --check --strict - &&
+  gh attestation verify "$ASSET" --repo Vayz0001/polyzing \
+    --signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml \
+    --source-ref "refs/tags/$VERSION" --deny-self-hosted-runners &&
+  [ "$(tar -tzf "$ASSET")" = polyzing ] &&
+  tar -xzf "$ASSET" --no-recursion polyzing &&
+  install -m 0755 polyzing /usr/local/bin/polyzing
 ```
 
-The attestation covers each tarball listed in `SHA256SUMS`, so `gh attestation verify` takes the
-tarball itself.
+`grep -x` picks the asset's exact line, so a `SHA256SUMS` without it fails instead of checking
+nothing. The attestation covers each tarball listed in `SHA256SUMS`, so `gh attestation verify`
+takes the tarball itself.
 
 ## Without Docker: systemd
 

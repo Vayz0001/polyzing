@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Tests for install.sh against a fake release in a temporary directory. No network: the installer
-# reads the release through POLYZING_INSTALL_BASE_URL=file://..., and runs with a PATH of only the
-# tools it needs, plus fakes for uname, gh and systemctl.
+# Tests for install.sh against fake releases in a temporary directory. No network: the installer
+# reads fixtures through --test-base-url file://..., runs with a PATH of only the tools it needs,
+# and its curl is a wrapper that refuses anything but file:// URLs.
 #
-# Run: bash examples/install_test.sh
+# Run: bash examples/install_test.sh (./check runs it).
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
@@ -11,8 +11,13 @@ installer=$root/install.sh
 bash_bin=$(command -v bash)
 version=v9.9.9
 
-work=$(mktemp -d)
+tmp_root=${TMPDIR:-/tmp}
+tmp_root=${tmp_root%/}
+work=$(mktemp -d -p "$tmp_root")
 trap 'rm -rf -- "$work"' EXIT
+
+# Every fixture binary leaves this file behind if anything ever executes it.
+marker=$work/executed
 
 failures=0
 pass() { printf 'ok   %s\n' "$1"; }
@@ -21,45 +26,82 @@ fail() {
   sed 's/^/     | /' "$work/out"
   failures=$((failures + 1))
 }
+# verdict NAME: pass or fail NAME on the exit status of the condition just before it.
+verdict() {
+  if [ "$?" -eq 0 ]; then pass "$1"; else fail "$1"; fi
+}
 
-# A release laid out as the installer expects under its base URL.
-make_release() {
+mkdir -p -- "$work/build"
+printf '#!/bin/sh\ntouch %q\necho "fake polyzing $*"\n' "$marker" >"$work/build/polyzing"
+chmod 0755 "$work/build/polyzing"
+
+# release SITE [TAR_ARGS...]: a release laid out as the installer expects under its base URL. The
+# tarballs are built with the given tar arguments (default: just the polyzing binary), and
+# SHA256SUMS matches them, so only the archive's shape is under test.
+release() {
   local site=$1 arch
+  shift
   local dir=$site/releases/download/$version
-  mkdir -p -- "$dir" "$site/raw/$version/docs" "$work/build"
-  printf '#!/bin/sh\necho "fake polyzing $*"\n' >"$work/build/polyzing"
-  chmod 0755 "$work/build/polyzing"
+  mkdir -p -- "$dir" "$site/raw/$version/docs"
   for arch in x86_64 aarch64; do
-    tar -czf "$dir/polyzing-linux-$arch.tar.gz" -C "$work/build" polyzing
+    if [ "$#" -eq 0 ]; then
+      tar -czf "$dir/polyzing-linux-$arch.tar.gz" -C "$work/build" polyzing
+    else
+      tar -czf "$dir/polyzing-linux-$arch.tar.gz" "$@"
+    fi
   done
   (cd -- "$dir" && sha256sum polyzing-linux-aarch64.tar.gz polyzing-linux-x86_64.tar.gz >SHA256SUMS)
   cp -- "$root/docs/polyzing.service" "$site/raw/$version/docs/polyzing.service"
 }
 
 good=$work/good
-make_release "$good"
+release "$good"
 
-# The x86_64 tarball no longer matches its SHA256SUMS line.
 bad=$work/bad
-make_release "$bad"
+release "$bad"
 printf 'tampered' >>"$bad/releases/download/$version/polyzing-linux-x86_64.tar.gz"
 
-# SHA256SUMS lists only the aarch64 tarball.
 noline=$work/noline
-make_release "$noline"
+release "$noline"
 sed -i '/x86_64/d' "$noline/releases/download/$version/SHA256SUMS"
 
-# Only the tools the installer needs, so a real gh or systemctl on this host is never used.
+# Malformed archives, each with a matching SHA256SUMS.
+mkdir -p -- "$work/shapes/dir/polyzing" "$work/shapes/link" "$work/shapes/extra"
+cp -- "$work/build/polyzing" "$work/shapes/dir/polyzing/polyzing"
+ln -s /bin/sh "$work/shapes/link/polyzing"
+cp -- "$work/build/polyzing" "$work/shapes/extra/polyzing"
+printf 'x' >"$work/shapes/extra/README"
+release "$work/m-extra" -C "$work/shapes/extra" polyzing README
+release "$work/m-dir" -C "$work/shapes/dir" polyzing
+release "$work/m-link" -C "$work/shapes/link" polyzing
+release "$work/m-dup" -C "$work/build" polyzing polyzing
+release "$work/m-dot" -C "$work/build" ./polyzing
+release "$work/m-up" -C "$work/build" --transform 's,^polyzing$,../polyzing,' polyzing
+
+# Only the tools the installer needs, so a real gh, getent or systemctl on this host is never used.
 fakebin=$work/bin
 mkdir -p -- "$fakebin"
-for tool in awk cat chmod curl dirname env getent gzip id install mkdir mktemp mv rm sed sh \
-  sha256sum tar wc; do
+for tool in awk cat chmod cp dirname env gzip id install mkdir mktemp mv rm sed sh sha256sum stat \
+  tar wc; do
   path=$(command -v "$tool") || {
     echo "missing tool for the test: $tool"
     exit 1
   }
   ln -s -- "$path" "$fakebin/$tool"
 done
+real_curl=$(command -v curl)
+cat >"$fakebin/curl" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    http://* | https://*)
+      echo "blocked \$arg" >>"\$FAKE_LOG"
+      exit 7
+      ;;
+  esac
+done
+exec $(printf '%q' "$real_curl") "\$@"
+EOF
 cat >"$fakebin/uname" <<'EOF'
 #!/bin/sh
 case "$1" in
@@ -68,11 +110,29 @@ case "$1" in
   *) exit 1 ;;
 esac
 EOF
+cat >"$fakebin/getconf" <<'EOF'
+#!/bin/sh
+[ "$1" = GNU_LIBC_VERSION ] && [ -n "$FAKE_GLIBC" ] || exit 1
+echo "glibc $FAKE_GLIBC"
+EOF
+# getent reads $FAKE_PASSWD and $FAKE_GROUP, one entry each, or finds nothing.
+cat >"$fakebin/getent" <<'EOF'
+#!/bin/sh
+case "$1" in
+  passwd) entry=$FAKE_PASSWD ;;
+  group) entry=$FAKE_GROUP ;;
+  *) exit 1 ;;
+esac
+case "$entry" in
+  "$2":*) printf '%s\n' "$entry" ;;
+  *) exit 2 ;;
+esac
+EOF
 cat >"$fakebin/systemctl" <<'EOF'
 #!/bin/sh
 echo "systemctl $*" >>"$FAKE_LOG"
 EOF
-chmod 0755 "$fakebin/uname" "$fakebin/systemctl"
+chmod 0755 "$fakebin/curl" "$fakebin/uname" "$fakebin/getconf" "$fakebin/getent" "$fakebin/systemctl"
 
 # A gh that records its arguments and exits with $FAKE_GH_EXIT, on its own PATH entry.
 ghbin=$work/ghbin
@@ -84,187 +144,273 @@ exit "$FAKE_GH_EXIT"
 EOF
 chmod 0755 "$ghbin/gh"
 
-# run SITE ARCH EXTRA_PATH ARGS...: runs the installer in an empty environment, output in
-# $work/out, and sets $status.
+# run SITE ARCH EXTRA_PATH ARGS...: runs the installer in an empty environment with
+# --test-base-url file://SITE (none when SITE is empty). Output in $work/out, exit in $status.
 run() {
   local site=$1 arch=$2 extra_path=$3
   shift 3
+  local base=()
+  if [ -n "$site" ]; then base=(--test-base-url "file://$site"); fi
   : >"$work/log"
-  set +e
-  env -i PATH="$extra_path$fakebin" HOME="$work/home" FAKE_ARCH="$arch" FAKE_LOG="$work/log" \
-    FAKE_GH_EXIT="${FAKE_GH_EXIT:-0}" POLYZING_INSTALL_BASE_URL="file://$site" \
-    "$bash_bin" "$installer" "$@" </dev/null >"$work/out" 2>&1
+  rm -f -- "$marker"
+  env -i PATH="$extra_path$fakebin" HOME="$work/home" TMPDIR="$tmp_root" FAKE_ARCH="$arch" \
+    FAKE_LOG="$work/log" FAKE_GH_EXIT="${FAKE_GH_EXIT:-0}" FAKE_GLIBC="${FAKE_GLIBC-2.39}" \
+    FAKE_PASSWD="${FAKE_PASSWD:-}" FAKE_GROUP="${FAKE_GROUP:-}" \
+    POLYZING_INSTALL_BASE_URL="${POLYZING_INSTALL_BASE_URL:-}" \
+    "$bash_bin" "$installer" "$@" "${base[@]}" </dev/null >"$work/out" 2>&1
   status=$?
-  set -e
 }
 
 has() { grep -qF -- "$1" "$work/out"; }
+logged() { grep -qF -- "$1" "$work/log"; }
+absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+never_ran() { absent "$marker"; }
+no_stage() { [ -z "$(find "$1" -name '.polyzing.*' -print -quit)" ]; }
+
+# Each case below checks exit statuses itself and reports through verdict, so errexit is off.
+set +e
+
+# --- installs
 
 prefix=$work/p-good
 run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] &&
-  [ "$(stat -c %a "$prefix/bin/polyzing")" = 755 ] &&
-  cmp -s "$prefix/bin/polyzing" "$work/build/polyzing" &&
-  [ ! -e "$prefix/bin/polyzing.new" ] &&
-  has "installed PolyZing $version at $prefix/bin/polyzing" &&
-  has "attestation check skipped"; then
-  pass "good checksum installs into the prefix (mode 0755), attestation skipped without gh"
-else
-  fail "good checksum installs into the prefix (mode 0755), attestation skipped without gh"
-fi
+[ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && [ "$(stat -c %a "$prefix/bin/polyzing")" = 755 ] &&
+  cmp -s "$prefix/bin/polyzing" "$work/build/polyzing" && no_stage "$prefix/bin" && never_ran &&
+  has "installed PolyZing $version at $prefix/bin/polyzing" && has "attestation check skipped" &&
+  has "--source-ref refs/tags/$version --deny-self-hosted-runners"
+verdict "good checksum installs into the prefix (mode 0755), never executes the binary"
 
 prefix=$work/p-arm
 run "$good" aarch64 "" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && has "polyzing-linux-aarch64.tar.gz"; then
-  pass "aarch64 installs the aarch64 tarball"
-else
-  fail "aarch64 installs the aarch64 tarball"
-fi
+[ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && has "polyzing-linux-aarch64.tar.gz" && never_ran
+verdict "aarch64 installs the aarch64 tarball"
 
 prefix=$work/p-again
 mkdir -p -- "$prefix/bin"
 chmod 0700 "$prefix/bin"
 printf 'old' >"$prefix/bin/polyzing"
 run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -eq 0 ] && cmp -s "$prefix/bin/polyzing" "$work/build/polyzing" &&
-  [ "$(stat -c %a "$prefix/bin")" = 700 ]; then
-  pass "reinstall replaces the binary and leaves an existing bin directory's mode alone"
-else
-  fail "reinstall replaces the binary and leaves an existing bin directory's mode alone"
-fi
+[ "$status" -eq 0 ] && cmp -s "$prefix/bin/polyzing" "$work/build/polyzing" &&
+  [ "$(stat -c %a "$prefix/bin")" = 700 ] && no_stage "$prefix/bin"
+verdict "reinstall replaces the binary and leaves an existing bin directory's mode alone"
+
+# --- glibc, checked without running the binary
+
+prefix=$work/p-oldglibc
+FAKE_GLIBC=2.31 run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -eq 0 ] && has "glibc 2.31 is older than the 2.39" && never_ran
+verdict "an older glibc warns and never executes the binary"
+
+prefix=$work/p-noglibc
+FAKE_GLIBC="" run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -eq 0 ] && has "could not read the glibc version" && never_ran
+verdict "an unknown glibc warns and never executes the binary"
+
+# --- refusals that install nothing
 
 prefix=$work/p-bad
 run "$bad" x86_64 "" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -ne 0 ] && [ ! -e "$prefix" ] && has "checksum mismatch"; then
-  pass "bad checksum fails and installs nothing"
-else
-  fail "bad checksum fails and installs nothing"
-fi
+[ "$status" -ne 0 ] && absent "$prefix" && has "checksum mismatch" && never_ran
+verdict "bad checksum fails and installs nothing"
 
 prefix=$work/p-noline
 run "$noline" x86_64 "" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -ne 0 ] && [ ! -e "$prefix" ] && has "SHA256SUMS has no line for polyzing-linux-x86_64.tar.gz"; then
-  pass "a SHA256SUMS without the asset's line fails and installs nothing"
-else
-  fail "a SHA256SUMS without the asset's line fails and installs nothing"
-fi
+[ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS has no line for polyzing-linux-x86_64.tar.gz"
+verdict "a SHA256SUMS without the asset's line fails and installs nothing"
+
+for shape in extra dir link dup dot up; do
+  prefix=$work/p-m-$shape
+  run "$work/m-$shape" x86_64 "" --version "$version" --prefix "$prefix" --yes
+  [ "$status" -ne 0 ] && absent "$prefix" && has "must hold exactly one regular file named polyzing" &&
+    never_ran && absent "$work/polyzing"
+  verdict "malformed archive ($shape) is refused and installs nothing"
+done
 
 prefix=$work/p-arch
 run "$good" mips64 "" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -ne 0 ] && [ ! -e "$prefix" ] && has "unsupported architecture: mips64"; then
-  pass "unknown architecture fails"
-else
-  fail "unknown architecture fails"
-fi
+[ "$status" -ne 0 ] && absent "$prefix" && has "unsupported architecture: mips64"
+verdict "unknown architecture fails"
 
 prefix=$work/p-nover
 run "$good" x86_64 "" --prefix "$prefix" --yes
-if [ "$status" -eq 2 ] && [ ! -e "$prefix" ] && has "--version is required" &&
-  has "Download the installer, read it, then run it"; then
-  pass "missing --version fails and, piped, explains how to download and read the script"
-else
-  fail "missing --version fails and, piped, explains how to download and read the script"
-fi
+[ "$status" -eq 2 ] && absent "$prefix" && has "--version is required" &&
+  has "Download the installer, read it, then run it"
+verdict "missing --version fails and, piped, explains how to download and read the script"
 
 for tag in latest 1.2.3 v1.2 "v1.2.3/../x"; do
   run "$good" x86_64 "" --version "$tag" --prefix "$work/p-tag" --yes
-  if [ "$status" -ne 0 ] && [ ! -e "$work/p-tag" ] && has "not a release tag"; then
-    pass "version '$tag' is refused"
-  else
-    fail "version '$tag' is refused"
-  fi
+  [ "$status" -ne 0 ] && absent "$work/p-tag" && has "not a release tag"
+  verdict "version '$tag' is refused"
 done
 
 prefix=$work/p-dry
 run "$good" x86_64 "" --version "$version" --prefix "$prefix" --dry-run
-if [ "$status" -eq 0 ] && [ ! -e "$prefix" ] && has "would run: install -m 0755" &&
-  has "dry run complete: nothing was changed"; then
-  pass "dry run prints the actions and changes nothing"
-else
-  fail "dry run prints the actions and changes nothing"
-fi
+[ "$status" -eq 0 ] && absent "$prefix" && has "would run: mv -T -f --" &&
+  has "dry run complete: nothing was changed" && never_ran
+verdict "dry run prints the actions, changes nothing and never executes the binary"
 
 prefix=$work/p-gh-fail
 FAKE_GH_EXIT=1 run "$good" x86_64 "$ghbin:" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -ne 0 ] && [ ! -e "$prefix" ] && has "attestation check failed" &&
-  grep -qF "gh attestation verify" "$work/log"; then
-  pass "attestation failure fails closed and installs nothing"
-else
-  fail "attestation failure fails closed and installs nothing"
-fi
+[ "$status" -ne 0 ] && absent "$prefix" && has "attestation check failed" && logged "gh attestation verify"
+verdict "attestation failure fails closed and installs nothing"
 
 prefix=$work/p-gh-ok
 FAKE_GH_EXIT=0 run "$good" x86_64 "$ghbin:" --version "$version" --prefix "$prefix" --yes
-if [ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && has "attestation ok" &&
-  grep -qF -- "polyzing-linux-x86_64.tar.gz --repo Vayz0001/polyzing" "$work/log" &&
-  grep -qF -- "--source-ref refs/tags/$version" "$work/log"; then
-  pass "a passing attestation check installs"
-else
-  fail "a passing attestation check installs"
-fi
+[ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && has "attestation ok" &&
+  logged "polyzing-linux-x86_64.tar.gz --repo Vayz0001/polyzing" &&
+  logged "--source-ref refs/tags/$version" && logged "--deny-self-hosted-runners"
+verdict "a passing attestation check installs"
 
 if command -v setsid >/dev/null 2>&1; then
   prefix=$work/p-noyes
-  : >"$work/log"
-  set +e
-  setsid -w env -i PATH="$fakebin" HOME="$work/home" FAKE_ARCH=x86_64 FAKE_LOG="$work/log" \
-    POLYZING_INSTALL_BASE_URL="file://$good" \
-    "$bash_bin" "$installer" --version "$version" --prefix "$prefix" </dev/null >"$work/out" 2>&1
+  rm -f -- "$marker"
+  setsid -w env -i PATH="$fakebin" HOME="$work/home" TMPDIR="$tmp_root" FAKE_ARCH=x86_64 \
+    FAKE_LOG="$work/log" FAKE_GLIBC=2.39 "$bash_bin" "$installer" --version "$version" \
+    --prefix "$prefix" --test-base-url "file://$good" </dev/null >"$work/out" 2>&1
   status=$?
-  set -e
-  if [ "$status" -ne 0 ] && [ ! -e "$prefix" ] && has "no terminal to confirm on"; then
-    pass "without --yes and without a terminal it refuses and installs nothing"
-  else
-    fail "without --yes and without a terminal it refuses and installs nothing"
-  fi
+  [ "$status" -ne 0 ] && absent "$prefix" && has "no terminal to confirm on" && never_ran
+  verdict "without --yes and without a terminal it refuses, installs nothing, never executes"
 else
   echo "skip without --yes and without a terminal (no setsid)"
 fi
 
-set +e
-env -i PATH="$fakebin" FAKE_ARCH=x86_64 POLYZING_INSTALL_BASE_URL=https://example.com \
-  "$bash_bin" "$installer" --version "$version" --prefix "$work/p-url2" --yes </dev/null >"$work/out" 2>&1
+# --- destination
+
+prefix=$work/p-destdir
+mkdir -p -- "$prefix/bin/polyzing"
+run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && [ -d "$prefix/bin/polyzing" ] && has "is not a regular file" && no_stage "$prefix/bin"
+verdict "a directory at the destination is refused"
+
+prefix=$work/p-destlink
+mkdir -p -- "$prefix/bin" "$work/linked"
+ln -s -- "$work/linked" "$prefix/bin/polyzing"
+run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && [ -L "$prefix/bin/polyzing" ] && has "is a symlink" &&
+  [ -z "$(ls -A "$work/linked")" ] && no_stage "$prefix/bin"
+verdict "a symlink at the destination is refused"
+
+# --- test mode is explicit and narrow
+
+prefix=$work/p-env
+POLYZING_INSTALL_BASE_URL="file://$good" run "" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && absent "$prefix" &&
+  logged "blocked https://github.com/Vayz0001/polyzing/releases/download/$version/polyzing-linux-x86_64.tar.gz"
+verdict "an inherited POLYZING_INSTALL_BASE_URL does not change where the release comes from"
+
+prefix=$work/p-http
+env -i PATH="$fakebin" TMPDIR="$tmp_root" FAKE_ARCH=x86_64 FAKE_LOG="$work/log" "$bash_bin" "$installer" \
+  --version "$version" --prefix "$prefix" --yes --test-base-url http://127.0.0.1:18000 </dev/null >"$work/out" 2>&1
 status=$?
-set -e
-if [ "$status" -ne 0 ] && [ ! -e "$work/p-url2" ] && has "POLYZING_INSTALL_BASE_URL is for tests"; then
-  pass "the test override refuses anything but file:/// and 127.0.0.1"
-else
-  fail "the test override refuses anything but file:/// and 127.0.0.1"
-fi
+[ "$status" -ne 0 ] && absent "$prefix" && has "--test-base-url takes a file:/// URL only"
+verdict "--test-base-url refuses anything but file:///"
+
+run "$good" x86_64 "" --version "$version" --yes
+[ "$status" -ne 0 ] && has "--test-base-url needs an explicit --prefix"
+verdict "--test-base-url needs an explicit --prefix"
+
+run "$good" x86_64 "" --version "$version" --prefix /opt/polyzing-test --yes
+[ "$status" -ne 0 ] && has "--test-base-url needs a --prefix under $tmp_root"
+verdict "--test-base-url refuses a prefix outside the temporary directory"
+
+run "$good" x86_64 "" --version "$version" --prefix "$work/p-sdtest" --systemd --dry-run
+[ "$status" -ne 0 ] && has "--test-base-url cannot be combined with --systemd" && absent "$work/p-sdtest"
+verdict "--test-base-url refuses --systemd"
+
+# --- --systemd preflight (no test mode, so every case must stop before any download)
 
 if [ "$(id -u)" -ne 0 ]; then
-  run "$good" x86_64 "" --version "$version" --systemd --yes
-  if [ "$status" -ne 0 ] && has "needs root" && [ ! -s "$work/log" ]; then
-    pass "--systemd without root fails and explains"
-  else
-    fail "--systemd without root fails and explains"
-  fi
+  run "" x86_64 "" --version "$version" --systemd --yes
+  [ "$status" -ne 0 ] && has "needs root" && [ ! -s "$work/log" ]
+  verdict "--systemd without root fails and explains, before any download"
 else
   echo "skip --systemd without root (running as root)"
 fi
 
-run "$good" x86_64 "" --version "$version" --systemd --dry-run
-if [ "$status" -eq 0 ] && has "would run: systemctl daemon-reload" &&
-  has "would run: install -m 0644 --" && has "/etc/systemd/system/polyzing.service" &&
-  ! has "systemctl enable" && [ ! -s "$work/log" ]; then
-  pass "--systemd --dry-run prints the unit steps, runs no systemctl and never enables"
+FAKE_PASSWD="polyzing:x:0:0::/var/lib/polyzing:/usr/sbin/nologin" FAKE_GROUP="polyzing:x:0:" \
+  run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "is not a system account" && ! logged "blocked"
+verdict "--systemd refuses an existing polyzing account with uid 0"
+
+FAKE_PASSWD="polyzing:x:1500:1500::/home/polyzing:/usr/sbin/nologin" FAKE_GROUP="polyzing:x:1500:" \
+  run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "is not a system account" && ! logged "blocked"
+verdict "--systemd refuses an existing polyzing account outside the system range"
+
+FAKE_PASSWD="polyzing:x:998:998::/var/lib/polyzing:/bin/bash" FAKE_GROUP="polyzing:x:998:" \
+  run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "has a login shell" && ! logged "blocked"
+verdict "--systemd refuses an existing polyzing account with a login shell"
+
+FAKE_PASSWD="polyzing:x:998:100::/var/lib/polyzing:/usr/sbin/nologin" FAKE_GROUP="polyzing:x:998:" \
+  run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "primary group is not polyzing" && ! logged "blocked"
+verdict "--systemd refuses an existing polyzing account in another primary group"
+
+FAKE_GROUP="polyzing:x:998:" run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "group polyzing exists without a polyzing user" && ! logged "blocked"
+verdict "--systemd refuses a leftover polyzing group"
+
+if absent /var/lib/polyzing; then
+  FAKE_PASSWD="polyzing:x:998:998::/var/lib/polyzing:/usr/sbin/nologin" FAKE_GROUP="polyzing:x:998:" \
+    run "" x86_64 "" --version "$version" --systemd --dry-run
+  [ "$status" -ne 0 ] && has "polyzing is a system account" && logged "blocked https://github.com/"
+  verdict "--systemd accepts a valid polyzing system account (then reaches the download)"
+
+  run "" x86_64 "" --version "$version" --systemd --dry-run
+  [ "$status" -ne 0 ] && has "would create the system user polyzing" && logged "blocked https://github.com/"
+  verdict "--systemd plans to create a missing polyzing account (then reaches the download)"
 else
-  fail "--systemd --dry-run prints the unit steps, runs no systemctl and never enables"
+  echo "skip --systemd account acceptance (/var/lib/polyzing exists on this host)"
 fi
 
-run "$good" x86_64 "" --version "$version" --prefix "$work/p-sd" --systemd --dry-run
-if [ "$status" -ne 0 ] && has "use the default --prefix with --systemd"; then
-  pass "--systemd refuses a prefix the unit does not run"
-else
-  fail "--systemd refuses a prefix the unit does not run"
-fi
+# --- the data directory check, called directly
+
+# data_dir DIR USER GROUP: runs install.sh's check_data_dir, sourced, without running the installer.
+cat >"$work/data_dir.sh" <<'EOF'
+# shellcheck source=/dev/null
+source "$1"
+check_data_dir "$2" "$3" "$4"
+EOF
+data_dir() {
+  env -i PATH="$fakebin" "$bash_bin" "$work/data_dir.sh" "$installer" "$1" "$2" "$3" \
+    </dev/null >"$work/out" 2>&1
+  status=$?
+}
+me=$(id -un)
+my_group=$(id -gn)
+
+mkdir -m 0700 -- "$work/data-ok"
+data_dir "$work/data-ok" "$me" "$my_group"
+[ "$status" -eq 0 ] && has "exists"
+verdict "a data directory owned by the service user, mode 0700, is accepted"
+
+data_dir "$work/data-missing" "$me" "$my_group"
+[ "$status" -eq 0 ] && has "missing"
+verdict "a missing data directory is accepted, to be created"
+
+mkdir -m 0755 -- "$work/data-open"
+data_dir "$work/data-open" "$me" "$my_group"
+[ "$status" -ne 0 ] && has "mode 755, not 0700"
+verdict "a data directory with mode 0755 is refused"
+
+data_dir "$work/data-ok" nobody "$my_group"
+[ "$status" -ne 0 ] && has "is owned by $me:$my_group, not nobody:$my_group"
+verdict "a data directory owned by someone else is refused"
+
+ln -s -- "$work/data-ok" "$work/data-link"
+data_dir "$work/data-link" "$me" "$my_group"
+[ "$status" -ne 0 ] && has "is a symlink"
+verdict "a symlinked data directory is refused"
+
+printf 'x' >"$work/data-file"
+data_dir "$work/data-file" "$me" "$my_group"
+[ "$status" -ne 0 ] && has "is not a directory"
+verdict "a file at the data directory path is refused"
 
 run "$good" x86_64 "" -h
-if [ "$status" -eq 0 ] && has "Usage: install.sh --version vX.Y.Z"; then
-  pass "-h prints the help"
-else
-  fail "-h prints the help"
-fi
+[ "$status" -eq 0 ] && has "Usage: install.sh --version vX.Y.Z"
+verdict "-h prints the help"
 
 if [ "$failures" -ne 0 ]; then
   printf '%s install.sh test(s) failed\n' "$failures"

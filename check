@@ -108,6 +108,9 @@ python3 -I examples/check_docs.py
 step "shell scripts (shellcheck)"
 git ls-files -z '*.sh' check | xargs -0 -r shellcheck
 
+# Offline: the installer reads fake releases from file:// fixtures.
+step "install.sh tests"; bash examples/install_test.sh
+
 # Only this branch's history: all worktrees share one repository, so scanning every ref would
 # fail this branch for a commit on someone else's unmerged branch.
 step "secrets (gitleaks)"; gitleaks git --redact --log-opts=HEAD .
