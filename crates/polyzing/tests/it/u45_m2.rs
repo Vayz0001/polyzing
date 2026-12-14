@@ -37,6 +37,7 @@ use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::rules::firing::Suppression;
 use polyzing_core::seams::{CursorKey, GammaOrder, SourceCursor, SourcePart};
 use polyzing_e2e::app::{Auth, Client, HarnessError, InProcess, Method, Session};
+use polyzing_e2e::replay::in_process_idle;
 use polyzing_e2e::scenario::{discord_url, wait_for};
 use polyzing_store::chain::ChainStore as _;
 use polyzing_store::markets::SourceCursors as _;
@@ -1676,7 +1677,13 @@ impl Chain {
     }
 
     /// Mines a block with `logs`, sends its head and logs to the subscriptions that carry
-    /// them, and moves the clock on a second.
+    /// them, moves the clock on a second, and returns once the app looks idle ([`in_process_idle`],
+    /// a heuristic, not a completion barrier).
+    ///
+    /// A fixed pause is not enough on a loaded machine: the chain would run ahead of the app, so a
+    /// late fill could join its block after the sweep that covers it, ten blocks on, had run, and
+    /// a request after a clock jump past the web server's 30 s idle limit could go out on a
+    /// connection the app is closing.
     async fn step(&self, rpc: &FakeRpc, logs: Vec<Log>) -> u64 {
         let n = self.mine(logs.clone());
         let header = self.ledger.lock().unwrap().header(n);
@@ -1689,6 +1696,7 @@ impl Chain {
         }
         self.manual.advance(Duration::from_secs(1));
         real_pause(Duration::from_millis(100)).await;
+        in_process_idle(PATIENCE).await.unwrap();
         n
     }
 
@@ -2205,6 +2213,30 @@ async fn a_seeded_wallet_is_audited_an_hour_later() {
         })
         .await;
     assert!(reads(&fakes) > seeded);
+    app.stop().await;
+}
+
+/// After a clock jump past the web server's 30 s idle limit, a request sent at once can go out on
+/// a pooled connection the app is closing. [`in_process_idle`], which [`Chain::step`] ends with,
+/// paces the request until the runtime that closes the connection and sees it close looks idle.
+/// It is a heuristic, not a completion barrier: it cannot see a close the kernel has not yet
+/// handed to the runtime, so this pins the pacing the chain tests rely on, not a guarantee.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_after_a_jump_past_the_idle_limit_and_a_settle_gets_its_answer() {
+    let dir = TempDir::new().unwrap();
+    let (manual, clock) = manual();
+    let fakes = Fakes::spawn(Arc::clone(&clock)).await;
+    let app = start(&fakes, &dir.path().join("data"), clock).await;
+    for jump in 1..=20 {
+        app.readiness().await;
+        manual.advance(Duration::from_secs(3_600));
+        in_process_idle(PATIENCE).await.unwrap();
+        let reply = app
+            .client
+            .send(Method::GET, "/readyz", Auth::Anonymous, None)
+            .await;
+        assert!(reply.is_ok(), "jump {jump}: {reply:?}");
+    }
     app.stop().await;
 }
 

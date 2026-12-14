@@ -76,6 +76,11 @@ const SECOND: Duration = Duration::from_secs(1);
 /// How many changes of the chain task's stats a wait sees at most before it gives up: a task
 /// that keeps changing them without ever getting where the wait expects is stuck too.
 const PROGRESS_LIMIT: u32 = 100_000;
+/// How often a wait on the chain task's stats looks whether the engine took items meanwhile.
+/// The task publishes its stats only between steps, and one check can feed the engine hundreds
+/// of facts held back by failed reads, each committed to SQLite: on a loaded host that took over
+/// 20 seconds with the stats unchanged.
+const ENGINE_LOOK: Duration = Duration::from_secs(1);
 /// How many [`RECHECK`]s in which the chain task's stats changed a wait for a head read sees at
 /// most before it gives up: about five minutes of a task that keeps changing them, never reading
 /// the head. Each recheck counts one change at most, so [`PROGRESS_LIMIT`] would allow hours.
@@ -714,6 +719,9 @@ pub(crate) struct Book {
     pub(crate) ledger_trace: Vec<LogKey>,
     /// Every log the ledger took and every removal it was told of, in order.
     pub(crate) ledger_moves: Vec<Moved>,
+    /// Items the engine finished taking (facts, finality steps and cursors), across runs: what
+    /// tells a chain task busy feeding the engine from a stuck one while its stats stand still.
+    pub(crate) items: u64,
     /// The fill counts of the trade legs the engine recorded as new or revised, in order.
     pub(crate) leg_fills: BTreeMap<FactKey, Vec<u16>>,
     /// Per followed wallet and token, the transfers the ledger took, released or late, in the
@@ -781,6 +789,7 @@ impl Engine {
             }
             FactsItem::Cursor(cursor) => self.commit(vec![BatchItem::SourceCursor(*cursor)]).await,
         }
+        lock(&self.book).items += 1;
         Ok(())
     }
 
@@ -1625,25 +1634,41 @@ impl Rig {
 
     /// Waits until the chain task's stats show `done`. Virtual time stands still meanwhile, so
     /// only the task's own work is awaited, however slowly a loaded machine runs it: patience runs
-    /// out after [`PATIENCE`] in which its stats did not change at all, or after
-    /// [`PROGRESS_LIMIT`] changes, never on how long the work takes.
+    /// out after [`PATIENCE`] in which neither its stats changed nor the engine took an item, or
+    /// after [`PROGRESS_LIMIT`] looks, never on how long the work takes.
     async fn until_stats(&self, done: impl Fn(&ChainStats) -> bool) -> Waited {
         let mut stats = self.run.as_ref().unwrap().task.stats.clone();
         let mut last = stats.borrow().clone();
+        let mut items = self.book().items;
+        let mut still = Duration::ZERO;
         for _ in 0..PROGRESS_LIMIT {
             if done(&last) {
                 return Waited::Done;
             }
             let changed = tokio::time::timeout(
-                PATIENCE,
+                ENGINE_LOOK,
                 stats.wait_for(|stats| done(stats) || *stats != last),
             )
             .await;
             match changed {
-                Ok(Ok(now)) => last = now.clone(),
+                Ok(Ok(now)) => {
+                    last = now.clone();
+                    still = Duration::ZERO;
+                }
                 // A closed watch: the chain task ended.
                 Ok(Err(_)) => return Waited::Ended,
-                Err(_) => return Waited::Stalled,
+                Err(_) => {
+                    let taken = self.book().items;
+                    if taken == items {
+                        still += ENGINE_LOOK;
+                        if still >= PATIENCE {
+                            return Waited::Stalled;
+                        }
+                    } else {
+                        items = taken;
+                        still = Duration::ZERO;
+                    }
+                }
             }
         }
         Waited::Stalled
