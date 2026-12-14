@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for install.sh against fake releases in a temporary directory. No network: the installer
 # reads fixtures through --test-base-url file://..., runs with a PATH of only the tools it needs,
-# and its curl is a wrapper that refuses anything but file:// URLs.
+# and its curl is a stand-in that serves https://github.com and raw.githubusercontent.com URLs from
+# a fixture directory when a case names one ($FAKE_SITE) and refuses every other http(s) URL.
 #
 # Run: bash examples/install_test.sh (./check runs it).
 set -euo pipefail
@@ -32,7 +33,8 @@ verdict() {
 }
 
 mkdir -p -- "$work/build"
-printf '#!/bin/sh\ntouch %q\necho "fake polyzing $*"\n' "$marker" >"$work/build/polyzing"
+# Plain redirection, not touch, so the marker appears whatever PATH the fixture runs with.
+printf '#!/bin/sh\n: >%q\necho "fake polyzing $*"\n' "$marker" >"$work/build/polyzing"
 chmod 0755 "$work/build/polyzing"
 
 # release SITE [TAR_ARGS...]: a release laid out as the installer expects under its base URL. The
@@ -81,8 +83,8 @@ release "$work/m-up" -C "$work/build" --transform 's,^polyzing$,../polyzing,' po
 # Only the tools the installer needs, so a real gh, getent or systemctl on this host is never used.
 fakebin=$work/bin
 mkdir -p -- "$fakebin"
-for tool in awk cat chmod cp dirname env gzip id install mkdir mktemp mv rm sed sh sha256sum stat \
-  tar wc; do
+for tool in awk cat chmod cp dirname env gzip id install mkdir mktemp mv realpath rm sed sh \
+  sha256sum stat tar wc; do
   path=$(command -v "$tool") || {
     echo "missing tool for the test: $tool"
     exit 1
@@ -92,15 +94,26 @@ done
 real_curl=$(command -v curl)
 cat >"$fakebin/curl" <<EOF
 #!/bin/sh
+out="" url="" prev=""
 for arg in "\$@"; do
-  case "\$arg" in
-    http://* | https://*)
-      echo "blocked \$arg" >>"\$FAKE_LOG"
-      exit 7
-      ;;
-  esac
+  if [ "\$prev" = -o ]; then out=\$arg; fi
+  url=\$arg
+  prev=\$arg
 done
-exec $(printf '%q' "$real_curl") "\$@"
+case "\$url" in
+  file://*) exec $(printf '%q' "$real_curl") "\$@" ;;
+  https://github.com/Vayz0001/polyzing/releases/download/*)
+    path=\$FAKE_SITE/releases/download/\${url#https://github.com/Vayz0001/polyzing/releases/download/} ;;
+  https://raw.githubusercontent.com/Vayz0001/polyzing/*)
+    path=\$FAKE_SITE/raw/\${url#https://raw.githubusercontent.com/Vayz0001/polyzing/} ;;
+  *) path="" ;;
+esac
+if [ -z "\$FAKE_SITE" ] || [ -z "\$path" ]; then
+  echo "blocked \$url" >>"\$FAKE_LOG"
+  exit 7
+fi
+echo "curl \$*" >>"\$FAKE_LOG"
+cat -- "\$path" >"\$out" || exit 22
 EOF
 cat >"$fakebin/uname" <<'EOF'
 #!/bin/sh
@@ -115,14 +128,16 @@ cat >"$fakebin/getconf" <<'EOF'
 [ "$1" = GNU_LIBC_VERSION ] && [ -n "$FAKE_GLIBC" ] || exit 1
 echo "glibc $FAKE_GLIBC"
 EOF
-# getent reads $FAKE_PASSWD and $FAKE_GROUP, one entry each, or finds nothing.
+# getent reads $FAKE_PASSWD and $FAKE_GROUP, one entry each, or finds nothing (exit 2). A lookup
+# fails with $FAKE_PASSWD_EXIT or $FAKE_GROUP_EXIT when set.
 cat >"$fakebin/getent" <<'EOF'
 #!/bin/sh
 case "$1" in
-  passwd) entry=$FAKE_PASSWD ;;
-  group) entry=$FAKE_GROUP ;;
+  passwd) entry=$FAKE_PASSWD fail=$FAKE_PASSWD_EXIT ;;
+  group) entry=$FAKE_GROUP fail=$FAKE_GROUP_EXIT ;;
   *) exit 1 ;;
 esac
+[ -z "$fail" ] || exit "$fail"
 case "$entry" in
   "$2":*) printf '%s\n' "$entry" ;;
   *) exit 2 ;;
@@ -133,6 +148,25 @@ cat >"$fakebin/systemctl" <<'EOF'
 echo "systemctl $*" >>"$FAKE_LOG"
 EOF
 chmod 0755 "$fakebin/curl" "$fakebin/uname" "$fakebin/getconf" "$fakebin/getent" "$fakebin/systemctl"
+
+# Positive control: running a fixture binary, directly or from a release tarball, with the
+# restricted PATH, leaves the marker. Without this, "never executed" would prove nothing.
+rm -f -- "$marker"
+env -i PATH="$fakebin" "$work/build/polyzing" >/dev/null
+[ -e "$marker" ] || {
+  echo "positive control failed: running the fixture binary left no marker"
+  exit 1
+}
+rm -f -- "$marker"
+mkdir -p -- "$work/control"
+tar -xzf "$good/releases/download/$version/polyzing-linux-x86_64.tar.gz" -C "$work/control"
+env -i PATH="$fakebin" "$work/control/polyzing" >/dev/null
+[ -e "$marker" ] || {
+  echo "positive control failed: running the released fixture binary left no marker"
+  exit 1
+}
+rm -f -- "$marker"
+echo "ok   positive control: running a fixture binary is detected"
 
 # A gh that records its arguments and exits with $FAKE_GH_EXIT, on its own PATH entry.
 ghbin=$work/ghbin
@@ -155,7 +189,8 @@ run() {
   rm -f -- "$marker"
   env -i PATH="$extra_path$fakebin" HOME="$work/home" TMPDIR="$tmp_root" FAKE_ARCH="$arch" \
     FAKE_LOG="$work/log" FAKE_GH_EXIT="${FAKE_GH_EXIT:-0}" FAKE_GLIBC="${FAKE_GLIBC-2.39}" \
-    FAKE_PASSWD="${FAKE_PASSWD:-}" FAKE_GROUP="${FAKE_GROUP:-}" \
+    FAKE_PASSWD="${FAKE_PASSWD:-}" FAKE_GROUP="${FAKE_GROUP:-}" FAKE_SITE="${FAKE_SITE:-}" \
+    FAKE_PASSWD_EXIT="${FAKE_PASSWD_EXIT:-}" FAKE_GROUP_EXIT="${FAKE_GROUP_EXIT:-}" \
     POLYZING_INSTALL_BASE_URL="${POLYZING_INSTALL_BASE_URL:-}" \
     "$bash_bin" "$installer" "$@" "${base[@]}" </dev/null >"$work/out" 2>&1
   status=$?
@@ -243,6 +278,13 @@ for tag in latest 1.2.3 v1.2 "v1.2.3/../x"; do
   verdict "version '$tag' is refused"
 done
 
+for option in --version=v9.9.9 --prefix="$work/p-eq" --test-base-url="file://$good"; do
+  run "" x86_64 "" "$option" --yes
+  [ "$status" -eq 2 ] && has "takes its value as the next argument" && ! logged "blocked" &&
+    absent "$work/p-eq"
+  verdict "${option%%=*}=VALUE is refused with a clear message"
+done
+
 prefix=$work/p-dry
 run "$good" x86_64 "" --version "$version" --prefix "$prefix" --dry-run
 [ "$status" -eq 0 ] && absent "$prefix" && has "would run: mv -T -f --" &&
@@ -258,7 +300,8 @@ prefix=$work/p-gh-ok
 FAKE_GH_EXIT=0 run "$good" x86_64 "$ghbin:" --version "$version" --prefix "$prefix" --yes
 [ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && has "attestation ok" &&
   logged "polyzing-linux-x86_64.tar.gz --repo Vayz0001/polyzing" &&
-  logged "--source-ref refs/tags/$version" && logged "--deny-self-hosted-runners"
+  logged "--source-ref refs/tags/$version" && logged "--deny-self-hosted-runners" &&
+  logged "--signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml"
 verdict "a passing attestation check installs"
 
 if command -v setsid >/dev/null 2>&1; then
@@ -317,6 +360,23 @@ run "$good" x86_64 "" --version "$version" --prefix "$work/p-sdtest" --systemd -
 [ "$status" -ne 0 ] && has "--test-base-url cannot be combined with --systemd" && absent "$work/p-sdtest"
 verdict "--test-base-url refuses --systemd"
 
+run "" x86_64 "" --version "$version" --prefix "$work/p-emptyurl" --yes --test-base-url ""
+[ "$status" -ne 0 ] && has "--test-base-url takes a file:/// URL only" && ! logged "blocked" &&
+  absent "$work/p-emptyurl"
+verdict "an empty --test-base-url is refused, not taken as production"
+
+ln -s /nonexistent-polyzing-install-test "$work/p-linkout"
+run "$good" x86_64 "" --version "$version" --prefix "$work/p-linkout/sub" --yes
+[ "$status" -ne 0 ] && has "resolves to /nonexistent-polyzing-install-test/sub/bin, outside"
+verdict "--test-base-url refuses a prefix under the temporary directory that links elsewhere"
+
+prefix=$work/p-binlink
+mkdir -p -- "$prefix"
+ln -s /nonexistent-polyzing-install-test "$prefix/bin"
+run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && has "resolves to /nonexistent-polyzing-install-test, outside"
+verdict "--test-base-url refuses a bin directory that links outside the temporary directory"
+
 # --- --systemd preflight (no test mode, so every case must stop before any download)
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -360,9 +420,39 @@ if absent /var/lib/polyzing; then
   run "" x86_64 "" --version "$version" --systemd --dry-run
   [ "$status" -ne 0 ] && has "would create the system user polyzing" && logged "blocked https://github.com/"
   verdict "--systemd plans to create a missing polyzing account (then reaches the download)"
+
+  # The production URLs, served from the fixture release by the curl stand-in.
+  FAKE_SITE=$good run "" x86_64 "" --version "$version" --systemd --dry-run
+  [ "$status" -eq 0 ] && has "would run: useradd --system --user-group" &&
+    has "would run: install -d -m 0700 -o polyzing -g polyzing -- /var/lib/polyzing" &&
+    has "would run: install -m 0644 --" && has "/etc/systemd/system/polyzing.service" &&
+    has "would run: systemctl daemon-reload" && has "would run: mv -T -f --" &&
+    has "dry run complete: nothing was changed" && ! has "systemctl enable" &&
+    ! logged "systemctl" && never_ran &&
+    logged "curl -q --proto =https --proto-redir =https --location" &&
+    logged "https://raw.githubusercontent.com/Vayz0001/polyzing/$version/docs/polyzing.service"
+  verdict "--systemd --dry-run plans every step from the release, runs none and never enables"
+
+  FAKE_SITE=$good run "" x86_64 "" --version "$version" --prefix "$work/p-sd" --systemd --dry-run
+  [ "$status" -ne 0 ] && has "runs /usr/local/bin/polyzing, but this install puts the binary at $work/p-sd/bin/polyzing" &&
+    absent "$work/p-sd"
+  verdict "--systemd refuses a prefix the unit does not run"
 else
   echo "skip --systemd account acceptance (/var/lib/polyzing exists on this host)"
 fi
+
+FAKE_PASSWD_EXIT=1 run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "cannot look up user polyzing" && ! logged "blocked"
+verdict "--systemd aborts when the user lookup fails (not 'not found')"
+
+FAKE_GROUP_EXIT=3 run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "cannot look up group polyzing" && ! logged "blocked"
+verdict "--systemd aborts when the group lookup fails, user absent"
+
+FAKE_PASSWD="polyzing:x:998:998::/var/lib/polyzing:/usr/sbin/nologin" FAKE_GROUP_EXIT=1 \
+  run "" x86_64 "" --version "$version" --systemd --dry-run
+[ "$status" -ne 0 ] && has "cannot look up group polyzing" && ! logged "blocked"
+verdict "--systemd aborts when the group lookup fails, user present"
 
 # --- the data directory check, called directly
 
@@ -408,8 +498,42 @@ data_dir "$work/data-file" "$me" "$my_group"
 [ "$status" -ne 0 ] && has "is not a directory"
 verdict "a file at the data directory path is refused"
 
+# --- staging, interrupted at the rename
+
+# stage.sh INSTALLER DRY_RUN BINARY BIN_DIR DEST: runs install.sh's stage_binary, sourced, with the
+# installer's traps, and interrupts it (SIGINT) just before the rename.
+cat >"$work/stage.sh" <<'EOF'
+# shellcheck source=/dev/null
+source "$1"
+dry_run=$2
+trap cleanup EXIT
+trap 'exit 130' INT
+change() {
+  if [ "$1" = mv ]; then kill -INT "$$"; fi
+  if [ "$dry_run" = yes ]; then printf 'would run: %s\n' "$*"; else "$@"; fi
+}
+stage_binary "$3" "$4" "$5"
+EOF
+stage_run() {
+  env -i PATH="$fakebin" "$bash_bin" "$work/stage.sh" "$installer" "$@" </dev/null >"$work/out" 2>&1
+  status=$?
+}
+
+mkdir -p -- "$work/stage-dry"
+printf 'not ours' >"$work/stage-dry/.polyzing.XXXXXXXX"
+stage_run yes "$work/build/polyzing" "$work/stage-dry" "$work/stage-dry/polyzing"
+[ "$status" -eq 130 ] && [ -e "$work/stage-dry/.polyzing.XXXXXXXX" ] && absent "$work/stage-dry/polyzing"
+verdict "a dry run interrupted at the rename deletes no file it did not create"
+
+mkdir -p -- "$work/stage-real"
+printf 'not ours' >"$work/stage-real/.polyzing.XXXXXXXX"
+stage_run no "$work/build/polyzing" "$work/stage-real" "$work/stage-real/polyzing"
+[ "$status" -eq 130 ] && [ -e "$work/stage-real/.polyzing.XXXXXXXX" ] && absent "$work/stage-real/polyzing" &&
+  [ "$(find "$work/stage-real" -name '.polyzing.*' | wc -l)" -eq 1 ]
+verdict "an install interrupted at the rename removes its own staging file only"
+
 run "$good" x86_64 "" -h
-[ "$status" -eq 0 ] && has "Usage: install.sh --version vX.Y.Z"
+[ "$status" -eq 0 ] && has "Usage: install.sh --version vX.Y.Z" && has "not --version=v0.1.0"
 verdict "-h prints the help"
 
 if [ "$failures" -ne 0 ]; then

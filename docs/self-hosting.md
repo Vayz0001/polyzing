@@ -208,7 +208,10 @@ it passed:
 ```sh
 VERSION=v0.1.0 ARCH=x86_64
 ASSET=polyzing-linux-$ARCH.tar.gz
-grep -x "[0-9a-f]\{64\}  $ASSET" SHA256SUMS | sha256sum --check --strict - &&
+LINE=$(awk -v a="$ASSET" '$2 == a' SHA256SUMS)
+[ "$(awk -v a="$ASSET" '$2 == a' SHA256SUMS | wc -l)" -eq 1 ] &&
+  printf '%s\n' "$LINE" | grep -Eqx '[0-9a-f]{64}  [^ ]+' &&
+  printf '%s\n' "$LINE" | sha256sum --check --strict - &&
   gh attestation verify "$ASSET" --repo Vayz0001/polyzing \
     --signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml \
     --source-ref "refs/tags/$VERSION" --deny-self-hosted-runners &&
@@ -217,9 +220,9 @@ grep -x "[0-9a-f]\{64\}  $ASSET" SHA256SUMS | sha256sum --check --strict - &&
   install -m 0755 polyzing /usr/local/bin/polyzing
 ```
 
-`grep -x` picks the asset's exact line, so a `SHA256SUMS` without it fails instead of checking
-nothing. The attestation covers each tarball listed in `SHA256SUMS`, so `gh attestation verify`
-takes the tarball itself.
+`awk` compares the file name literally, the count makes a missing or duplicated line fail, and
+the `grep` accepts only a 64-hex SHA-256 before it. The attestation covers each tarball listed in
+`SHA256SUMS`, so `gh attestation verify` takes the tarball itself.
 
 ## Without Docker: systemd
 

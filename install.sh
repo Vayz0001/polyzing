@@ -49,6 +49,7 @@ Options:
                     instead of GitHub. Needs an explicit --prefix under \$TMPDIR (or /tmp) and
                     cannot be combined with --systemd.
 
+Options take their value as the next argument (--version v0.1.0, not --version=v0.1.0).
 The script never calls sudo. Where root is needed (the default prefix, --systemd), run the whole
 script as root.
 EOF
@@ -131,19 +132,32 @@ check_glibc() {
   fi
 }
 
+# Sets looked_up to NAME's entry in the getent database DB and returns 0, or returns 1 when there is
+# none (getent exit 2). Any other getent failure stops the install: a failed lookup is not an absent
+# account. KIND names the entry in the message.
+look_up() {
+  local db=$1 name=$2 kind=$3 rc=0
+  looked_up=$(getent "$db" "$name") || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) return 1 ;;
+    *) die "cannot look up $kind $name (getent $db exited $rc)" ;;
+  esac
+}
+
 # Sets account_exists to yes or no, or refuses an existing account or group that is not a polyzing
 # system account: adopting one silently could hand the service to someone else's user.
 check_service_account() {
-  local user=$1 entry group_entry uid gid shell group_gid
+  local user=$1 uid gid shell group_gid
   account_exists=no
-  if ! entry=$(getent passwd "$user"); then
-    if getent group "$user" >/dev/null; then
+  if ! look_up passwd "$user" user; then
+    if look_up group "$user" group; then
       die "group $user exists without a $user user: remove it (groupdel $user) or create the user yourself as a system account, then run this again"
     fi
     return 0
   fi
-  IFS=: read -r _ _ uid gid _ _ shell <<<"$entry"
-  [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || die "cannot read the $user account: $entry"
+  IFS=: read -r _ _ uid gid _ _ shell <<<"$looked_up"
+  [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || die "cannot read the $user account: $looked_up"
   if [ "$uid" -eq 0 ] || [ "$uid" -ge "$SYSTEM_UID_LIMIT" ]; then
     die "user $user (uid $uid) is not a system account: remove it or pick it apart by hand (userdel $user), then run this again"
   fi
@@ -151,8 +165,8 @@ check_service_account() {
     nologin | false) ;;
     *) die "user $user has a login shell ($shell): set one with usermod --shell /usr/sbin/nologin $user, then run this again" ;;
   esac
-  group_entry=$(getent group "$user") || die "user $user has no group named $user: fix the account, then run this again"
-  IFS=: read -r _ _ group_gid _ <<<"$group_entry"
+  look_up group "$user" group || die "user $user has no group named $user: fix the account, then run this again"
+  IFS=: read -r _ _ group_gid _ <<<"$looked_up"
   if [ "$group_gid" != "$gid" ]; then
     die "user $user's primary group is not $user (gid $gid, group $user is gid $group_gid): fix it with usermod --gid $user $user, then run this again"
   fi
@@ -217,8 +231,30 @@ extract_binary() {
   fi
 }
 
+# Copies BINARY to DEST through a private staging file in BIN_DIR, then a rename on the same
+# filesystem, so a running polyzing is never half-written and no one else can predict or pre-create
+# the staging name. stage holds only a file this function created, so cleanup never deletes
+# anything else; a dry run prints the steps with the template as a display-only name.
+stage_binary() {
+  local binary=$1 bin_dir=$2 dest=$3
+  local template="$bin_dir/.polyzing.XXXXXXXX" target
+  if [ "$dry_run" = yes ]; then
+    change mktemp -- "$template"
+    target=$template
+  else
+    check_destination "$bin_dir" "$dest"
+    stage=$(mktemp -- "$template")
+    target=$stage
+  fi
+  change cp -- "$binary" "$target"
+  change chmod 0755 -- "$target"
+  change mv -T -f -- "$target" "$dest"
+  stage=""
+}
+
 main() {
-  local version="" prefix=/usr/local prefix_given=no systemd=no assume_yes=no test_base=""
+  local version="" prefix=/usr/local prefix_given=no systemd=no assume_yes=no
+  local test_mode=no test_base=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -h | --help)
@@ -230,9 +266,13 @@ main() {
         case "$1" in
           --version) version=$2 ;;
           --prefix) prefix=$2 prefix_given=yes ;;
-          --test-base-url) test_base=$2 ;;
+          --test-base-url) test_base=$2 test_mode=yes ;;
         esac
         shift 2
+        ;;
+      --version=* | --prefix=* | --test-base-url=*)
+        warn "${1%%=*} takes its value as the next argument: ${1%%=*} VALUE"
+        exit 2
         ;;
       --systemd)
         systemd=yes
@@ -281,8 +321,8 @@ main() {
   # not the host, are what the tarball is trusted on.
   local protocols='=https' location=--location
   local github=https://github.com/$REPO raw_base=https://raw.githubusercontent.com/$REPO
-  if [ -n "$test_base" ]; then
-    local tmp_root=${TMPDIR:-/tmp}
+  if [ "$test_mode" = yes ]; then
+    local tmp_root=${TMPDIR:-/tmp} tmp_real bin_real
     tmp_root=${tmp_root%/}
     [[ "$test_base" =~ ^file:///[^?#]*$ ]] || die "--test-base-url takes a file:/// URL only"
     [ "$systemd" = no ] || die "--test-base-url cannot be combined with --systemd"
@@ -290,6 +330,14 @@ main() {
     case "$prefix" in
       "$tmp_root"/?*) ;;
       *) die "--test-base-url needs a --prefix under $tmp_root" ;;
+    esac
+    # Symlinks anywhere on the way could lead out of the temporary directory, so the comparison is
+    # between resolved paths.
+    tmp_real=$(realpath -m -- "$tmp_root")
+    bin_real=$(realpath -m -- "$prefix/bin")
+    case "$bin_real" in
+      "$tmp_real"/?*) ;;
+      *) die "--test-base-url needs a --prefix under $tmp_root: $prefix/bin resolves to $bin_real, outside $tmp_real" ;;
     esac
     warn "TEST MODE: reading the release from $test_base instead of GitHub"
     protocols='=file'
@@ -440,20 +488,7 @@ main() {
   if [ ! -d "$bin_dir" ]; then
     change install -d -m 0755 -- "$bin_dir"
   fi
-  # A private staging file beside the target, then a rename on the same filesystem, so a running
-  # polyzing is never half-written and no one else can predict or pre-create the staging name.
-  local template="$bin_dir/.polyzing.XXXXXXXX"
-  if [ "$dry_run" = yes ]; then
-    change mktemp -- "$template"
-    stage=$template
-  else
-    check_destination "$bin_dir" "$dest"
-    stage=$(mktemp -- "$template")
-  fi
-  change cp -- "$binary" "$stage"
-  change chmod 0755 -- "$stage"
-  change mv -T -f -- "$stage" "$dest"
-  stage=""
+  stage_binary "$binary" "$bin_dir" "$dest"
 
   if [ "$systemd" = yes ]; then
     if [ "$account_exists" = no ]; then
