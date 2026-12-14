@@ -63,6 +63,10 @@ use tower::ServiceExt as _;
 use crate::support::{self, TestStore};
 
 const PASSWORD: &str = "correct horse battery staple";
+/// The harness's pool read limit. It runs on `SystemClock` in a debug build, where a dry run
+/// scanning 10,001 rows on a loaded machine can take longer than production's 2 s limit; these
+/// tests check what reads answer, not when the limit stops them.
+const READ_LIMIT: Duration = Duration::from_secs(60);
 const SITE: &str = "http://localhost:18080";
 const HOST_NAME: &str = "localhost:18080";
 const SCHEMA: &str = "polyzing.rule/v1";
@@ -388,7 +392,9 @@ enum Front {
 async fn harness_on(replay: Replay, limits: Limits, front: Front) -> TestResult<Harness> {
     let dir = TempDir::new()?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let faults = Arc::new(TestStore::open(dir.path(), Arc::clone(&clock)).await?);
+    let faults = Arc::new(
+        TestStore::open_with_read_limit(dir.path(), Arc::clone(&clock), READ_LIMIT).await?,
+    );
     let store = faults.sqlite.clone();
     let now = clock.now();
     let tenant = store.ensure_default_tenant(now).await?;

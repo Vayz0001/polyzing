@@ -2571,7 +2571,9 @@ impl App {
         reply.text()
     }
 
-    /// Moves `manual` on a second at a time until `done` holds for the app.
+    /// Moves `manual` on a second at a time until `done` holds for the app, letting the app settle
+    /// after each move ([`in_process_idle`]): a move while a pool read runs counts toward that
+    /// read's time limit, and two moves during one read would run it out.
     async fn as_time_passes(
         &self,
         manual: &ManualClock,
@@ -2581,6 +2583,7 @@ impl App {
         wait_for(PATIENCE, what, async || {
             manual.advance(Duration::from_secs(1));
             real_pause(Duration::from_millis(100)).await;
+            in_process_idle(PATIENCE).await?;
             Ok(if done(self).await {
                 Ok(())
             } else {

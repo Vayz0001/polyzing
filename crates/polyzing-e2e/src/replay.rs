@@ -94,7 +94,7 @@ use polyzing_net::tap::{
 use polyzing_store::alerts::{AlertFilter, AlertStore as _, TransitionRow};
 use polyzing_store::rules::{RuleStore as _, StoredRule};
 use polyzing_store::tenancy::TenantStore as _;
-use polyzing_store_sqlite::read_pool::ReadPool;
+use polyzing_store_sqlite::read_pool::{ReadPool, reads_in_flight};
 use polyzing_store_sqlite::store::SqliteStore;
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::fake_clob::FakeClob;
@@ -109,7 +109,7 @@ use tokio::runtime::{RuntimeFlavor, RuntimeMetrics};
 
 use crate::app::{Client, HarnessError, InProcess, Method, Session};
 use crate::quiet::expect;
-use crate::scenario::{PASSWORD, discord_url};
+use crate::scenario::{PASSWORD, discord_url, wait_for};
 
 /// The source parts the U2F-b recording ran with (`POLYZING_SOURCES`, see the fixtures'
 /// `SOURCES.md`); a replay runs with the same.
@@ -2604,15 +2604,16 @@ fn runtime_state() -> String {
 }
 
 /// Waits until an app run in this process looks idle while other tests share the process: no task
-/// of the current runtime but the caller runs or waits to run ([`idle_workers`]) and no store
-/// writer thread runs or waits on the disk ([`writer_threads`]), alike in two looks a yield apart.
-/// Other tests' writers are waited for too, as their threads share the name; their jobs are short.
+/// of the current runtime but the caller runs or waits to run ([`idle_workers`]), no store
+/// writer thread runs or waits on the disk ([`writer_threads`]) and no store pool read is in
+/// flight ([`reads_in_flight`]), alike in two looks a yield apart. Other tests' writers and pool
+/// reads are waited for too, as they cannot be told apart; their jobs are short.
 ///
 /// A heuristic, not a completion barrier: it paces a test to a loaded app, and what the app was
-/// doing may still be unfinished when it returns. It cannot see a blocking read (its thread
-/// cannot be told from other runtimes' workers, so a task waiting on one counts as at a wait), a
-/// socket event the kernel has not yet handed to the runtime, or a writer asleep in the middle of
-/// a transaction, as SQLite's busy retry puts it.
+/// doing may still be unfinished when it returns. It cannot see another blocking read, such as
+/// the engine reader's (its thread cannot be told from other runtimes' workers, so a task waiting
+/// on one counts as at a wait), a socket event the kernel has not yet handed to the runtime, or a
+/// writer asleep in the middle of a transaction, as SQLite's busy retry puts it.
 ///
 /// # Errors
 ///
@@ -2620,15 +2621,16 @@ fn runtime_state() -> String {
 /// is found.
 pub async fn in_process_idle(limit: Duration) -> Result<(), HarnessError> {
     let writers = writer_threads().map_err(HarnessError::Unexpected)?;
-    // While a writer is busy, the looks between two pauses of `idle_within` read no thread
-    // again: tests sharing the process would otherwise lose a core to reading `/proc`.
+    // While a writer is busy or a read in flight, the looks between two pauses of `idle_within`
+    // read no thread again: tests sharing the process would otherwise lose a core to reading
+    // `/proc`.
     let mut busy_until = SystemClock.now();
     let quiet = || {
         let now = SystemClock.now();
         if now < busy_until {
             return false;
         }
-        let quiet = busy_threads_of(&writers).is_empty();
+        let quiet = reads_in_flight() == 0 && busy_threads_of(&writers).is_empty();
         if !quiet {
             busy_until = now.saturating_add(SETTLE_SAMPLE);
         }
@@ -2638,10 +2640,31 @@ pub async fn in_process_idle(limit: Duration) -> Result<(), HarnessError> {
         return Ok(());
     }
     Err(HarnessError::Unexpected(format!(
-        "the app to look idle within {limit:?}: busy writers {:?}, {}",
+        "the app to look idle within {limit:?}: busy writers {:?}, pool reads in flight {}, {}",
         busy_threads_of(&writers),
+        reads_in_flight(),
         runtime_state()
     )))
+}
+
+/// Waits until no store pool read is in flight in this process ([`reads_in_flight`]), for a test
+/// that moves a manual clock less than the store's read time limit at a time: a read that started
+/// before one move then ends before the next, so it never runs out its limit on time the test
+/// moved. Unlike [`in_process_idle`] it needs no store open, so it also paces an app between runs.
+///
+/// # Errors
+///
+/// [`HarnessError::Unexpected`] when a read is still in flight after `limit`.
+pub async fn reads_ended(limit: Duration) -> Result<(), HarnessError> {
+    wait_for(limit, "the store's pool reads to end", async || {
+        let reads = reads_in_flight();
+        Ok(if reads == 0 {
+            Ok(())
+        } else {
+            Err(format!("{reads} in flight"))
+        })
+    })
+    .await
 }
 
 /// Whether, within `limit`, `quiet` holds and no task of the runtime but the caller runs or
