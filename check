@@ -42,6 +42,7 @@ cargo test --locked --workspace --all-targets --no-run
 # skips doctests, so they run separately.
 run_tests='cargo test --frozen --workspace --all-targets && cargo test --frozen --workspace --doc'
 if unshare -rn true 2>/dev/null; then
+  network_isolated=yes
   step "tests (network isolated)"
   POLYZING_TEST_ISOLATED=1 unshare -rn sh -c "ip link set lo up && $run_tests"
 else
@@ -50,6 +51,7 @@ else
     echo "CI must run the tests isolated"
     exit 1
   fi
+  network_isolated=no
   step "tests (not isolated)"
   sh -c "$run_tests"
 fi
@@ -107,6 +109,20 @@ python3 -I examples/check_docs.py
 
 step "shell scripts (shellcheck)"
 git ls-files -z '*.sh' check | xargs -0 -r shellcheck
+
+# The installer reads fake releases from fixtures; it runs without network like the tests above.
+# -c keeps your own uid inside the namespace, so the non-root cases run; -r is the fallback.
+if [ "$network_isolated" = yes ]; then
+  step "install.sh tests (network isolated)"
+  if unshare -cn true 2>/dev/null; then
+    unshare -cn bash examples/install_test.sh
+  else
+    unshare -rn bash examples/install_test.sh
+  fi
+else
+  step "install.sh tests (not isolated)"
+  bash examples/install_test.sh
+fi
 
 # Only this branch's history: all worktrees share one repository, so scanning every ref would
 # fail this branch for a commit on someone else's unmerged branch.

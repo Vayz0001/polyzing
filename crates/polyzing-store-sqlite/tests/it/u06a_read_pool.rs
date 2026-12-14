@@ -9,8 +9,11 @@ use polyzing_core::clock::{Clock, UtcMillis};
 use polyzing_core::ids::Seq;
 use polyzing_store::error::{StoreError, StoreResult};
 use polyzing_store_sqlite::pragmas::PragmaError;
-use polyzing_store_sqlite::read_pool::{EngineReader, READ_CONNECTIONS, ReadPool};
-use polyzing_store_sqlite::writer::{WriteLane, Writer};
+use polyzing_store_sqlite::read_pool::{
+    EngineReader, READ_CONNECTIONS, READ_TIME_LIMIT, ReadPool, reads_in_flight,
+};
+use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::{WriteLane, Writer, WriterOptions};
 use polyzing_testkit::clock::ManualClock;
 use polyzing_testkit::tempdir::TempDir;
 use rusqlite::{Connection, ErrorCode, Transaction};
@@ -252,4 +255,103 @@ async fn read_round_trips_leave_manual_time_alone() {
     writer.shutdown().await.unwrap();
     assert_eq!(clock.now(), START);
     assert_eq!(clock.pending_sleepers(), 0);
+}
+
+/// A read of `SELECT 1` during which `clock` moves on `by`: too short for the progress handler
+/// ever to run, so only the check after the read sees the time.
+fn read_moving(
+    clock: &ManualClock,
+    by: Duration,
+) -> impl FnOnce(&Transaction<'_>) -> rusqlite::Result<i64> + Send + 'static {
+    let clock = clock.clone();
+    move |tx| {
+        clock.advance(by);
+        tx.query_row("SELECT 1", [], |row| row.get(0))
+    }
+}
+
+#[tokio::test]
+async fn a_store_opened_with_a_read_limit_times_its_reads_by_that_limit() {
+    let dir = TempDir::new().unwrap();
+    let clock = ManualClock::new(START);
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let patient = Duration::from_secs(60);
+    let store = SqliteStore::open_with_read_limit(
+        &dir.path().join("patient.db"),
+        Arc::clone(&shared),
+        WriterOptions::default(),
+        patient,
+    )
+    .await
+    .unwrap();
+    let read = store
+        .reads()
+        .with(read_moving(&clock, READ_TIME_LIMIT))
+        .await;
+    assert_eq!(read.unwrap(), 1, "past the default limit, inside its own");
+    let late = store.reads().with(read_moving(&clock, patient)).await;
+    assert!(matches!(late, Err(StoreError::TimedOut)), "{late:?}");
+    store.close().await.unwrap();
+
+    let store = SqliteStore::open(&dir.path().join("default.db"), shared)
+        .await
+        .unwrap();
+    let late = store
+        .reads()
+        .with(read_moving(&clock, READ_TIME_LIMIT))
+        .await;
+    assert!(matches!(late, Err(StoreError::TimedOut)), "{late:?}");
+    let on_time = store
+        .reads()
+        .with(read_moving(
+            &clock,
+            READ_TIME_LIMIT - Duration::from_millis(1),
+        ))
+        .await;
+    assert_eq!(on_time.unwrap(), 1, "open keeps the production limit");
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reads_in_flight_counts_running_reads_and_reads_waiting_for_a_connection() {
+    let (_dir, path, writer) = database_with_table().await.unwrap();
+    let clock = ManualClock::new(START);
+    let pool = pool(&path, &clock, LIMIT).unwrap();
+
+    let (entered, mut inside) = tokio::sync::mpsc::unbounded_channel();
+    let mut releases = Vec::new();
+    let mut busy = Vec::new();
+    for _ in 0..READ_CONNECTIONS {
+        let (release, released) = mpsc::channel::<()>();
+        releases.push(release);
+        let entered = entered.clone();
+        let pool = pool.clone();
+        busy.push(tokio::spawn(async move {
+            pool.with(move |_| {
+                entered.send(reads_in_flight()).unwrap();
+                // Returns once the test drops `release`.
+                let _ = released.recv();
+                Ok(())
+            })
+            .await
+        }));
+    }
+    for _ in 0..READ_CONNECTIONS {
+        // The read itself is in flight while it runs.
+        assert!(inside.recv().await.unwrap() >= 1);
+    }
+    let waiting = queue(pool.with(count));
+    // Other tests in this binary read too: they can only add to the count.
+    let in_flight = reads_in_flight();
+    assert!(
+        in_flight > READ_CONNECTIONS,
+        "{in_flight}: every running read and the one waiting for a connection"
+    );
+
+    drop(releases);
+    for read in busy {
+        read.await.unwrap().unwrap();
+    }
+    assert_eq!(waiting.await.unwrap(), 0);
+    writer.shutdown().await.unwrap();
 }

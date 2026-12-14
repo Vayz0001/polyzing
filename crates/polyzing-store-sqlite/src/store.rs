@@ -92,8 +92,23 @@ impl SqliteStore {
         clock: Arc<dyn Clock>,
         writer: WriterOptions,
     ) -> StoreResult<Self> {
+        Self::open_with_read_limit(path, clock, writer, READ_TIME_LIMIT).await
+    }
+
+    /// [`SqliteStore::open_with`] with each pool read limited to `read_limit` on `clock` instead
+    /// of [`READ_TIME_LIMIT`]: for test harnesses whose clock runs faster than their reads.
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteStore::open`].
+    pub async fn open_with_read_limit(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        writer: WriterOptions,
+        read_limit: Duration,
+    ) -> StoreResult<Self> {
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || Self::open_blocking(path, clock, writer))
+        tokio::task::spawn_blocking(move || Self::open_blocking(path, clock, writer, read_limit))
             .await
             .map_err(|error| StoreError::Backend(error.into()))?
     }
@@ -102,10 +117,11 @@ impl SqliteStore {
         path: PathBuf,
         clock: Arc<dyn Clock>,
         options: WriterOptions,
+        read_limit: Duration,
     ) -> StoreResult<Self> {
         let start = prepare(&path, clock.as_ref())?;
         let writer = Writer::spawn_with(&path, start, options)?;
-        let reads = ReadPool::open(&path, Arc::clone(&clock), READ_TIME_LIMIT)?;
+        let reads = ReadPool::open(&path, Arc::clone(&clock), read_limit)?;
         let engine = EngineReader::open(&path)?;
         let maintenance = Maintenance::spawn(&path, Arc::new(DfFreeSpace::default()))?;
         Ok(Self {
