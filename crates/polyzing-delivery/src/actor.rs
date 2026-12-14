@@ -177,6 +177,7 @@ where
         cooling: HashMap::new(),
         unsupported: HashSet::new(),
         sweep_holds: HashMap::new(),
+        tenant_holds: HashMap::new(),
     };
     let outcome = actors.supervise().await;
     actors.halt.stop();
@@ -383,7 +384,8 @@ impl Timeouts {
     }
 }
 
-/// An inactive destination whose queue read timed out in a sweep, passed over until `until`.
+/// An inactive destination whose queue read, or a tenant whose destinations read, timed out in a
+/// sweep, passed over until `until`.
 #[derive(Debug)]
 struct SweepHold {
     timeouts: Timeouts,
@@ -393,12 +395,46 @@ struct SweepHold {
 /// What a sweep came to, besides the actors it started.
 #[derive(Debug, Default)]
 struct Swept {
-    /// The first failure of a destination's read that was not a timeout, and the destination:
-    /// the sweep runs again after a backoff, or sooner on a wake.
-    failed: Option<(DestinationId, StoreError)>,
-    /// When the first destination passed over after timeouts is due again: the sweep runs again
-    /// then.
+    /// The first failure of a tenant's or a destination's read that was not a timeout, and the
+    /// destination when a destination's: the sweep runs again after a backoff, or sooner on a wake.
+    failed: Option<(Option<DestinationId>, StoreError)>,
+    /// When the first destination or tenant passed over after timeouts is due again: the sweep
+    /// runs again then.
     held_until: Option<UtcMillis>,
+}
+
+impl Swept {
+    /// Passes over what the failed sweep read of `key` was about, unless it failed fatally: after
+    /// a timeout `holds` holds it until its backoff has passed, starting with `timeouts`; any
+    /// other failure is reported.
+    fn pass_over<K: Eq + std::hash::Hash>(
+        &mut self,
+        failed: Failed,
+        holds: &mut HashMap<K, SweepHold>,
+        key: K,
+        timeouts: impl FnOnce() -> Timeouts,
+        destination: Option<DestinationId>,
+        clock: &dyn Clock,
+    ) -> Result<(), Failed> {
+        match failed.error {
+            StoreError::Fatal(_) | StoreError::Closed => Err(failed),
+            StoreError::TimedOut => {
+                let held = holds.entry(key).or_insert_with(|| SweepHold {
+                    timeouts: timeouts(),
+                    until: clock.now(),
+                });
+                held.until = clock
+                    .now()
+                    .saturating_add(held.timeouts.timed_out(failed.took));
+                self.held_until = earliest(self.held_until, held.until);
+                Ok(())
+            }
+            error => {
+                self.failed.get_or_insert((destination, error));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The actors, by destination.
@@ -421,6 +457,8 @@ struct Supervisor<S> {
     unsupported: HashSet<DestinationKind>,
     /// Inactive destinations whose queue reads timed out in the sweep.
     sweep_holds: HashMap<DestinationId, SweepHold>,
+    /// Tenants whose destinations reads timed out in the sweep.
+    tenant_holds: HashMap<TenantId, SweepHold>,
 }
 
 impl<S> Supervisor<S>
@@ -485,7 +523,7 @@ where
                         sweep_timeouts.answered();
                         sweep = swept.failed.is_some();
                         if let Some((destination, error)) = swept.failed {
-                            wait = wait.min(retry_after(&error, Some(destination), &mut backoff));
+                            wait = wait.min(retry_after(&error, destination, &mut backoff));
                         }
                         sweep_due = swept.held_until;
                     }
@@ -543,8 +581,9 @@ where
     ///
     /// A destination whose queue read fails is passed over, so it holds up none of the others:
     /// after a timeout it is held, and read again only once its backoff has passed; any other
-    /// failure is reported in [`Swept::failed`]. A failed list read fails the sweep, and a stop
-    /// ends it before its next read.
+    /// failure is reported in [`Swept::failed`]. A tenant whose destinations read fails is passed
+    /// over in the same way. A failed tenants read fails the sweep, and a stop ends it before its
+    /// next read.
     async fn sweep(&mut self) -> Result<Swept, Failed> {
         let clock = Arc::clone(&self.shared.clock);
         let mut swept = Swept::default();
@@ -552,14 +591,47 @@ where
         if self.stops.is_stopped() {
             return Ok(swept);
         }
+        // Whether every active tenant's destinations were read: only then is a destination not
+        // seen no longer inactive and waiting.
+        let mut whole = true;
+        let mut tenants = HashSet::new();
         for tenant in timed(&*clock, self.store.tenants()).await? {
             if tenant.status != TenantStatus::Active {
                 continue;
             }
+            tenants.insert(tenant.id);
             if self.stops.is_stopped() {
                 return Ok(swept);
             }
-            for destination in timed(&*clock, self.store.destinations(tenant.id)).await? {
+            let now = clock.now();
+            let held = self.tenant_holds.get(&tenant.id);
+            if let Some(until) = held.map(|held| held.until).filter(|until| *until > now) {
+                swept.held_until = earliest(swept.held_until, until);
+                whole = false;
+                continue;
+            }
+            let destinations = match timed(&*clock, self.store.destinations(tenant.id)).await {
+                Ok(destinations) => {
+                    if let Some(mut held) = self.tenant_holds.remove(&tenant.id) {
+                        held.timeouts.answered();
+                    }
+                    destinations
+                }
+                Err(failed) => {
+                    whole = false;
+                    let timeouts = || Timeouts::new(None, "tenant destinations");
+                    swept.pass_over(
+                        failed,
+                        &mut self.tenant_holds,
+                        tenant.id,
+                        timeouts,
+                        None,
+                        &*clock,
+                    )?;
+                    continue;
+                }
+            };
+            for destination in destinations {
                 let inactive = destination.status != DestinationStatus::Active;
                 if !inactive || self.listed.contains_key(&destination.id) {
                     continue;
@@ -588,36 +660,26 @@ where
                             self.start(&queued, false);
                         }
                     }
-                    Err(Failed {
-                        error: StoreError::TimedOut,
-                        took,
-                    }) => {
-                        let held =
-                            self.sweep_holds
-                                .entry(destination.id)
-                                .or_insert_with(|| SweepHold {
-                                    timeouts: Timeouts::new(
-                                        Some(destination.id),
-                                        "inactive destination queue",
-                                    ),
-                                    until: now,
-                                });
-                        held.until = clock.now().saturating_add(held.timeouts.timed_out(took));
-                        swept.held_until = earliest(swept.held_until, held.until);
-                    }
-                    Err(failed)
-                        if matches!(failed.error, StoreError::Fatal(_) | StoreError::Closed) =>
-                    {
-                        return Err(failed);
-                    }
                     Err(failed) => {
-                        swept.failed.get_or_insert((destination.id, failed.error));
+                        let id = destination.id;
+                        let timeouts = || Timeouts::new(Some(id), "inactive destination queue");
+                        swept.pass_over(
+                            failed,
+                            &mut self.sweep_holds,
+                            id,
+                            timeouts,
+                            Some(id),
+                            &*clock,
+                        )?;
                     }
                 }
             }
         }
-        // Forget destinations no longer inactive and waiting.
-        self.sweep_holds.retain(|id, _| seen.contains(id));
+        // Forget destinations no longer inactive and waiting, and tenants no longer active.
+        if whole {
+            self.sweep_holds.retain(|id, _| seen.contains(id));
+        }
+        self.tenant_holds.retain(|id, _| tenants.contains(id));
         Ok(swept)
     }
 
@@ -913,11 +975,26 @@ where
                 // Due a moment ago but not claimable now, such as a tenant suspended in between.
                 return Ok(Queue::DueAt(now.saturating_add(Duration::from_secs(1))));
             }
-            let destination = timed(
+            let destination = match timed(
                 &*clock,
                 self.store.destination(self.tenant, self.destination),
             )
-            .await?;
+            .await
+            {
+                Ok(destination) => destination,
+                Err(failed) => {
+                    if matches!(failed.error, StoreError::TimedOut) {
+                        // Claimable at once once the hold has passed, not only once the leases
+                        // expire, which would end the streak with a lease-only answer.
+                        for row in &rows {
+                            self.give_back(row.id, &token)
+                                .await
+                                .map_err(|fatal| Failed::from(fatal.0))?;
+                        }
+                    }
+                    return Err(failed);
+                }
+            };
             // Every read of this round answered, whatever a later round's reads come to.
             self.queue_timeouts.answered();
             // Read after the store answered, which may have been late.
@@ -1421,6 +1498,124 @@ mod tests {
         timeouts.answered();
         assert!(!timeouts.logged);
         assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
+    }
+
+    /// An event a test logged: its level and its fields, the message under `message`.
+    type Logged = (tracing::Level, HashMap<&'static str, String>);
+
+    /// Records the events logged on a thread while it is that thread's default subscriber.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<Logged>>>);
+
+    impl Recorder {
+        fn take(&self) -> Vec<Logged> {
+            let mut logged = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *logged)
+        }
+    }
+
+    /// Collects an event's fields as text.
+    struct Fields<'a>(&'a mut HashMap<&'static str, String>);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for Recorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = HashMap::new();
+            event.record(&mut Fields(&mut fields));
+            let mut logged = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            logged.push((*event.metadata().level(), fields));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn a_timeout_streak_is_logged_once_with_its_destination_and_length() {
+        let recorder = Recorder::default();
+        let destination = DestinationId::new(UtcMillis::from_millis(1_764_000_000_000));
+        // With one subscriber alive, a callsite another test's thread meets first asks that
+        // thread's subscriber, none, and is cached as wanted by nothing; with two it asks both.
+        let _second = tracing::Dispatch::new(Recorder::default());
+        tracing::subscriber::with_default(recorder.clone(), || {
+            let mut timeouts = Timeouts::new(Some(destination), "queue");
+            for _ in 0..6 {
+                timeouts.timed_out(LIMIT);
+            }
+            timeouts.answered();
+            // A streak only of long timeouts, each tried again at once.
+            for _ in 0..2 {
+                timeouts.timed_out(STORE_RETRY_CAP * 2);
+            }
+            let mut supervisor = Timeouts::new(None, "active destinations");
+            for _ in 0..2 {
+                supervisor.timed_out(LIMIT);
+            }
+        });
+        let logged: Vec<(tracing::Level, Option<String>, String, String)> = recorder
+            .take()
+            .into_iter()
+            .map(|(level, mut fields)| {
+                let field =
+                    |fields: &mut HashMap<_, String>, name| fields.remove(name).unwrap_or_default();
+                let destination = fields.remove("destination");
+                (
+                    level,
+                    destination,
+                    field(&mut fields, "reads"),
+                    field(&mut fields, "timeouts"),
+                )
+            })
+            .collect();
+        let at = Some(destination.to_string());
+        let (queue, refresh) = ("queue".to_owned(), "active destinations".to_owned());
+        assert_eq!(
+            logged,
+            [
+                (
+                    tracing::Level::WARN,
+                    at.clone(),
+                    queue.clone(),
+                    "2".to_owned()
+                ),
+                (
+                    tracing::Level::INFO,
+                    at.clone(),
+                    queue.clone(),
+                    "6".to_owned()
+                ),
+                (tracing::Level::WARN, at, queue, "2".to_owned()),
+                (tracing::Level::WARN, None, refresh, "2".to_owned()),
+            ]
+        );
     }
 
     #[test]

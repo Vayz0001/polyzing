@@ -2941,6 +2941,17 @@ enum Op {
     Claim,
     /// `active_destinations`, of no one destination.
     ActiveDestinations,
+    /// A tenant's `destinations`.
+    Destinations,
+}
+
+/// What a store call a [`Faulty`] store counts is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Of {
+    Destination(DestinationId),
+    Tenant(TenantId),
+    /// The whole store, such as every active destination.
+    Store,
 }
 
 /// How a [`Faulty`] store call fails.
@@ -2979,8 +2990,8 @@ impl Failing {
     }
 }
 
-/// A store call a [`Faulty`] store counts and may fail: the operation, and its destination.
-type Key = (Op, Option<DestinationId>);
+/// A store call a [`Faulty`] store counts and may fail: the operation, and what it is about.
+type Key = (Op, Of);
 
 /// The calls of each destination at each point a [`Faulty`] store fails, and how.
 type Rules = HashMap<Key, (Fault, Failing)>;
@@ -3014,7 +3025,7 @@ impl Faulty {
     }
 
     fn fail(&self, point: Op, destination: DestinationId, fault: Fault, failing: Failing) {
-        lock(&self.rules).insert((point, Some(destination)), (fault, failing));
+        lock(&self.rules).insert((point, Of::Destination(destination)), (fault, failing));
     }
 
     /// Holds the next call to `point` for `destination` until the test releases it, then
@@ -3024,7 +3035,7 @@ impl Faulty {
             arrived: watch::Sender::new(false),
             release: Gate::new(),
         });
-        lock(&self.holds).insert((point, Some(destination)), Arc::clone(&hold));
+        lock(&self.holds).insert((point, Of::Destination(destination)), Arc::clone(&hold));
         let first = self.calls(point, destination) + 1;
         self.fail(point, destination, Fault::Held, Failing::From(first));
         hold
@@ -3043,15 +3054,20 @@ impl Faulty {
 
     /// Fails `active_destinations` as told.
     fn fail_refresh(&self, fault: Fault, failing: Failing) {
-        lock(&self.rules).insert((Op::ActiveDestinations, None), (fault, failing));
+        lock(&self.rules).insert((Op::ActiveDestinations, Of::Store), (fault, failing));
+    }
+
+    /// Fails reads of the destinations of `tenant` as told.
+    fn fail_tenant(&self, tenant: TenantId, fault: Fault, failing: Failing) {
+        lock(&self.rules).insert((Op::Destinations, Of::Tenant(tenant)), (fault, failing));
     }
 
     fn heal_refresh(&self) {
-        lock(&self.rules).remove(&(Op::ActiveDestinations, None));
+        lock(&self.rules).remove(&(Op::ActiveDestinations, Of::Store));
     }
 
     fn heal(&self, point: Op, destination: DestinationId) {
-        lock(&self.rules).remove(&(point, Some(destination)));
+        lock(&self.rules).remove(&(point, Of::Destination(destination)));
     }
 
     fn faults(&self) -> u32 {
@@ -3060,7 +3076,7 @@ impl Faulty {
 
     fn calls(&self, point: Op, destination: DestinationId) -> u32 {
         lock(&self.calls)
-            .get(&(point, Some(destination)))
+            .get(&(point, Of::Destination(destination)))
             .copied()
             .unwrap_or(0)
     }
@@ -3073,20 +3089,20 @@ impl Faulty {
     }
 
     /// Counts a call to `point` for `destination`, and fails it when a rule says so.
-    async fn check(&self, point: Op, destination: Option<DestinationId>) -> StoreResult<()> {
+    async fn check(&self, point: Op, of: Of) -> StoreResult<()> {
         let call = {
             let mut calls = lock(&self.calls);
-            let call = calls.entry((point, destination)).or_default();
+            let call = calls.entry((point, of)).or_default();
             *call += 1;
             *call
         };
-        let rule = lock(&self.rules).get(&(point, destination)).copied();
+        let rule = lock(&self.rules).get(&(point, of)).copied();
         let Some((fault, _)) = rule.filter(|(_, failing)| failing.fails(call)) else {
             return Ok(());
         };
         let error = match fault {
             Fault::Held => {
-                let hold = lock(&self.holds).remove(&(point, destination));
+                let hold = lock(&self.holds).remove(&(point, of));
                 if let Some(hold) = hold {
                     hold.arrived.send_replace(true);
                     hold.release.notified().await;
@@ -3116,7 +3132,7 @@ impl DeliveryQueue for Faulty {
         lease: Duration,
         max: NonZeroU32,
     ) -> StoreResult<Vec<ClaimedDelivery>> {
-        self.check(Op::Claim, Some(destination)).await?;
+        self.check(Op::Claim, Of::Destination(destination)).await?;
         self.inner
             .claim(tenant, destination, token, now, lease, max)
             .await
@@ -3212,7 +3228,8 @@ impl DeliveryQueue for Faulty {
         tenant: TenantId,
         destination: DestinationId,
     ) -> StoreResult<Option<UtcMillis>> {
-        self.check(Op::NextDue, Some(destination)).await?;
+        self.check(Op::NextDue, Of::Destination(destination))
+            .await?;
         self.inner.next_due(tenant, destination).await
     }
 
@@ -3330,16 +3347,17 @@ impl DestinationStore for Faulty {
         tenant: TenantId,
         id: DestinationId,
     ) -> StoreResult<Option<StoredDestination>> {
-        self.check(Op::Destination, Some(id)).await?;
+        self.check(Op::Destination, Of::Destination(id)).await?;
         self.inner.destination(tenant, id).await
     }
 
     async fn destinations(&self, tenant: TenantId) -> StoreResult<Vec<StoredDestination>> {
+        self.check(Op::Destinations, Of::Tenant(tenant)).await?;
         self.inner.destinations(tenant).await
     }
 
     async fn active_destinations(&self) -> StoreResult<Vec<ActiveDestination>> {
-        self.check(Op::ActiveDestinations, None).await?;
+        self.check(Op::ActiveDestinations, Of::Store).await?;
         self.inner.active_destinations().await
     }
 }
@@ -3933,4 +3951,82 @@ async fn a_timed_out_refresh_backs_off() {
     h.settled(&row, is_sent).await;
     h.stop().await.unwrap();
     assert_eq!(store.faults(), 6);
+}
+
+/// A destination read right after a claim that keeps timing out gives the claimed row back and
+/// holds the actor back, a longer wait after each timeout, instead of leaving the row leased
+/// until its lease expires. Once the read answers the row is sent, with no attempt counted
+/// before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_destination_read_after_a_claim_gives_the_row_back() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (row, item) = h.alert(hook);
+    h.commit(item).await;
+    let store = Faulty::new(&h);
+    store.fail(Op::Destination, hook.id, Fault::TimedOut, Failing::All);
+    let clock = Watched::new(&h);
+    start_watched(&mut h, store.clone(), &clock);
+
+    store.wait_for_faults(2).await;
+    let mut wait = clock.backoff_since(0).await;
+    assert_backoff(wait, 2);
+    assert_eq!(store.calls(Op::Claim, hook.id), 2);
+    for timeouts in 3..=5 {
+        let mark = clock.mark();
+        h.clock.advance(wait);
+        store.wait_for_faults(timeouts).await;
+        wait = clock.backoff_since(mark).await;
+        assert_backoff(wait, timeouts);
+        assert_eq!(store.calls(Op::Claim, hook.id), timeouts);
+    }
+    assert!(h.sender.log().is_empty());
+    assert_eq!(h.record(&row).await.attempts, 0);
+
+    store.heal(Op::Destination, hook.id);
+    h.clock.advance(wait);
+    h.settled(&row, is_sent).await;
+    let sent = h.sender.log();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].attempts_before, 0);
+    h.stop().await.unwrap();
+    assert_eq!(store.faults(), 5);
+}
+
+/// A tenant whose destinations read fails holds up no other tenant in the sweep: the rows of an
+/// inactive destination of a tenant listed after it are still finished unsent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_destinations_read_fails_does_not_hold_up_the_others() {
+    for fault in [Fault::TimedOut, Fault::Backend] {
+        let mut h = Harness::open().await;
+        let slug = TenantSlug::new("first").unwrap();
+        let first = h.store.create_tenant(&slug, at(-1)).await.unwrap();
+        let tenants: Vec<TenantId> = h
+            .store
+            .tenants()
+            .await
+            .unwrap()
+            .iter()
+            .map(|tenant| tenant.id)
+            .collect();
+        assert_eq!(tenants, [first, h.tenant]);
+        let off = h.destination(DestinationKind::Webhook, "off").await;
+        let (row, item) = h.alert(off);
+        h.commit(item).await;
+        turn_off(&h, off).await;
+        let store = Faulty::new(&h);
+        store.fail_tenant(first, fault, Failing::All);
+        h.start_with(store.clone());
+
+        let record = h
+            .settled(&row, |record| !record.status.is_unfinished())
+            .await;
+        assert_eq!(
+            record.status,
+            DeliveryStatus::Skipped(SkipReason::DestinationOff),
+            "{fault:?}"
+        );
+        assert!(store.faults() >= 1, "{fault:?}");
+        h.stop().await.unwrap();
+    }
 }
