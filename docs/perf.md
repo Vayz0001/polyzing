@@ -128,6 +128,86 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    destination per batch (799 of 6,400 and 748 of 102,400 rows), so in this run the backlog was
    close to the row count and the two cannot be told apart. The numbers depend on the run length
    and on the rows per destination.
+
+   U59 (owner question 1, option (c)) took the finished rows out of the claim. Migration 0018 adds
+   four partial indexes and widens one:
+
+   - `deliveries_unsent` `(tenant_id, destination_id, priority, seq, id)` on pending, retrying
+     and leased rows: a destination's unfinished rows in claim order, so the claim walks them in
+     order and needs no temporary B-tree.
+   - `deliveries_unsent_alert` `(alert_id, destination_id, transition_n)` on unfinished
+     transition rows: what a later transition of the alert waits for first.
+   - `deliveries_digested_alert` `(alert_id, destination_id, transition_n)` on digested members:
+     a later transition waits for one while its window's digest row is unfinished.
+   - `deliveries_unsent_digests` `(tenant_id, destination_id, seq)` on unfinished digest rows:
+     whether a digest row has an unfinished one before it is one search by `seq` (digest ids,
+     derived through SHA-256, carry no order).
+   - `deliveries_digest` becomes `(digest_id, alert_id)`: a window's members as before, and its
+     digest row, the one without an alert, by key.
+
+   The alert and digest indexes lead with the global alert or digest id, not `tenant_id`, as
+   0002's `deliveries_alert` and `deliveries_digest` already did for lookups by id (A §10.2,
+   §11). No read crosses tenants: the ids are unique across tenants, and each dependency check is
+   correlated to a row `d` already filtered by tenant and destination, reaching only rows of
+   `d`'s own alert or window.
+
+   `CLAIMABLE` repeats each partial index's WHERE term word for word so SQLite can use it, and
+   names each dependency check's index with `INDEXED BY`, so a plan through another index fails
+   to prepare. `INDEXED BY` fixes only the index, not the search range or the join order; the
+   plan test (each alias with its search key) and the VM-step tests are what guard those. A transition with `transition_n > 1` first looks for an
+   earlier unfinished transition of its alert, and only if there is none walks its alert's
+   earlier digested transitions, looking up each one's window by key; a first transition returns
+   before either search. A digest row makes one `seq` search for an earlier unfinished digest
+   row, then makes the same two checks for each member that is a later transition of its alert,
+   skipping its own window. `next_due` uses the same predicate and reaches the destination's rows
+   through `deliveries_claim` with `status` bound.
+
+   Bounds: a claim or `next_due` costs the destination's unfinished rows it walks; plus, for a
+   correction with no unfinished transition before it, its alert's earlier digested transitions
+   (one lookup each, at most `transition_n - 1`); a correction queued behind an unfinished one
+   stops at one index search. A digest row adds its window's members, each costing what a
+   transition costs. Nothing grows with sent or other finished non-digested rows, with the number
+   of unfinished windows except through their own digest rows, or with the square of a window.
+   Per-alert digested history is walked: a member of a sent window stays `digested`, so an alert
+   that is digested often costs the first correction in its queue one lookup per earlier
+   digested transition. The reviewers measured where that term reaches `next_due`'s 2 s read
+   limit: at about 430,000-450,000 digested members of sent windows (75 alerts with 2,016
+   windows each took 0.72 s), which is 20-30 days of corrections at the flood rate; the code
+   before U59 was 15-40 times slower on the same shapes.
+
+   These bounds rely on an invariant of the digest closer (`polyzing-delivery` `digest.rs`): a
+   closed window keeps only the latest transition of each alert, and the members it supersedes
+   are marked `Filtered`, so a closed window holds at most one `digested` member per alert.
+   Without it, one alert with N members in a closed window would have each member walk the
+   others, N² lookups for one digest row. While unfinished, a transition row is in `deliveries_unsent` and
+   `deliveries_unsent_alert`, a digest row in `deliveries_unsent` and `deliveries_unsent_digests`;
+   a digested member is in `deliveries_digested_alert`, and in `deliveries_digest` as before.
+
+   Counted in SQLite VM steps, which do not depend on the host's load (`outbox::tests`). The
+   Before column gives the revision each test fails on:
+
+   | Case | Before | After |
+   |---|---|---|
+   | Claim of 8 rows, no history / 100,000 finished rows of the destination | 2,195 / 1,227,207 (before U59) | 2,688 / 2,688 |
+   | Claim of a queued transition and a queued digest whose alerts have 2,000 sent transitions each, against none | (passes before) | 779 against 741 |
+   | The same with 1,000 / 2,000 digested transitions of each alert in a sent window | (passes before) | 33,801 / 66,801, linear |
+   | `next_due`, 30 alerts each with 480 digested transitions and a chain of 240 queued corrections; chains alone; history with chains of 1 | 83,167,701; 223,360; 347,031 (fifth revision, 2897b01) | 426,170; 209,440; 218,240 |
+   | Claim of a transition and a digest row beside two unfinished windows of disjoint alerts, 1,000 / 2,000 members each | 15,068,845 / 60,136,845 (second revision, cc39064) | 14,739 / 28,739 |
+   | Claim of a transition beside two such windows leased, 0 / 2,000 members each | 420 / 24,420 (cc39064) | 393 / 393 |
+   | `next_due` beside two such windows, 1,000 / 2,000 members each | 15,080,367 / 60,160,367 (cc39064) | 14,249 / 28,249 |
+   | `next_due`, 100 / 5,000 retrying first transitions beside 2 / 200 windows: (100, 2), (100, 200), (5,000, 2), (5,000, 200) | 14,594,957 at (5,000, 200) (third revision, 1d73ecf, one due transition) | 7,528, 16,636, 247,628, 256,736 |
+   | The claim, same grid with 50 due first transitions | 102,953 beside 200 windows against 12,269 beside 2 (1d73ecf) | 11,342, 13,322, 60,342, 62,322 |
+   | 20 / 400 unfinished digest rows whose ids fall as `seq` rises: `next_due`; claim with every digest row due | 5,088 / 510,108 (fourth revision, 255afa5) | 3,455 / 20,935; 11,181 / 27,141 |
+   | `next_due`, 2,000 / 20,000 corrections beside 288 windows, and 20,000 beside 2 | 82,148,814 at (20,000, 288) against 1,800,260 at (20,000, 2) (255afa5) | 151,385 / 1,393,385, and 1,380,229 |
+
+   `first_transitions_skip_every_dependency_search` fails when any one `transition_n > 1` guard
+   is removed: 5,050 first transitions cost 247,628 steps with the guards and 282,986 or more
+   without one, and two digest rows of 1,000 first-transition members 14,249 and 21,249. Two
+   behaviour tests check what is claimed, not its cost: a digest row whose member's alert has an
+   earlier transition in another unfinished window is not claimed, even when that window's digest
+   row has the later `seq`; and a digest row waits for an earlier unfinished digest row but not
+   for one of the same `seq`. Each fails when its check is removed (or, for the second, made
+   `<=`). The actors' backlog above is made of unfinished rows.
 4. **Block time to COMMIT.** The fakes are on loopback, so the network part, log arrival after
    block time (p50 0.83 s, p95 1.28 s in the architecture's measurements), is not measured, and
    no end-to-end percentile is given: percentiles measured separately do not add up to a
@@ -230,6 +310,20 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    sent about one row per destination per batch. Only (c) caps the claim cost: the claim walks
    every row of a destination, sent ones too until retention, so actors kept caught up by (d)
    would still pay for a destination's whole history.
+   **Decision: (c), done in U59** (note 3): a claim's cost no longer depends on the rows a
+   destination or an alert has finished. `u39_bench_commit_actors` on disk measured U59's third
+   revision (commit 1d73ecf), not the final one, once on 2026-12-13 at load 8.58 before and 11.47 after, so noisy (the market flow
+   batch alone took p99 31 ms against 13 ms in the quiet run above): market flow alone p50 21,
+   p99 31 ms, with actors p50 25, p95 36, p99 46, max 113 ms; half fire alone p50 187, p99 657 ms,
+   with actors p50 174, p95 445, p99 611, max 931 ms, 474 of 102,400 rows sent. With the actors,
+   the half-fire slowest batch per 50 stayed between 459 and 931 ms from the first window (17,763
+   rows not yet sent) to the last (106,994), where before U59 it rose with the destination's
+   rows, from 99 ms to 641 ms in the quiet run above. This run does not show the 10 ms budget
+   met: batches missed it alone too, and only a quiet host can judge it. The reviewers' A/B of
+   the store bench `u39_bench_commit` at the final revision (de552c5) against the code before
+   U59, at load 2-3: `alert_heavy` with deliveries p99 273 ms before, 84 ms after;
+   `mostly_seen` with deliveries p99 48 ms before, 19 ms after; no regression with no deliveries
+   running. Those batches also miss the 10 ms budget.
 2. **RSS.** The app alone takes 629-804 MB with glibc's default arenas against 300 MB, and 132-135 MB
    with `MALLOC_ARENA_MAX=2`. Options: (a) set `MALLOC_ARENA_MAX=2` in `docs/polyzing.service`,
    the Dockerfile and the self-hosting guide, (b) switch the allocator (a new dependency),
