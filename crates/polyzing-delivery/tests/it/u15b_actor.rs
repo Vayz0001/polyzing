@@ -3010,6 +3010,8 @@ struct Faulty {
     rules: Arc<Mutex<Rules>>,
     holds: Arc<Mutex<Holds>>,
     calls: Arc<Mutex<HashMap<Key, u32>>>,
+    /// The task that made the last call of each kind.
+    callers: Arc<Mutex<HashMap<Key, tokio::task::Id>>>,
     faults: Arc<watch::Sender<u32>>,
 }
 
@@ -3022,6 +3024,7 @@ impl Faulty {
             rules: Arc::default(),
             holds: Arc::default(),
             calls: Arc::default(),
+            callers: Arc::default(),
             faults: Arc::new(watch::Sender::new(0)),
         }
     }
@@ -3091,6 +3094,14 @@ impl Faulty {
             .unwrap_or(0)
     }
 
+    /// The task that last called `point` for `destination`, such as its actor.
+    fn caller(&self, point: Op, destination: DestinationId) -> tokio::task::Id {
+        lock(&self.callers)
+            .get(&(point, Of::Destination(destination)))
+            .copied()
+            .expect("no call was made")
+    }
+
     /// Waits until at least `count` calls have failed.
     async fn wait_for_faults(&self, count: u32) {
         let mut faults = self.faults.subscribe();
@@ -3116,6 +3127,9 @@ impl Faulty {
 
     /// Counts a call to `point` for `destination`, and fails it when a rule says so.
     async fn check(&self, point: Op, of: Of) -> StoreResult<()> {
+        if let Some(task) = tokio::task::try_id() {
+            lock(&self.callers).insert((point, of), task);
+        }
         let call = {
             let mut calls = lock(&self.calls);
             let call = calls.entry((point, of)).or_default();
@@ -3415,12 +3429,19 @@ impl TenantStore for Faulty {
 /// The longest wait after reads that keep timing out, with room for the clock's rounding.
 const LONGEST_BACKOFF: Duration = Duration::from_secs(31);
 
-/// The test clock as the actors see it, logging the deadline of every wait they ask for, so a
-/// test knows when an actor has parked, and until when, without sleeping in real time.
+/// A wait asked of a [`Watched`] clock: until when, and by which task.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    deadline: UtcMillis,
+    task: Option<tokio::task::Id>,
+}
+
+/// The test clock as the actors see it, logging every wait they ask for, so a test knows when an
+/// actor has parked, and until when, without sleeping in real time.
 #[derive(Clone, Debug)]
 struct Watched {
     inner: ManualClock,
-    waits: Arc<watch::Sender<Vec<UtcMillis>>>,
+    waits: Arc<watch::Sender<Vec<Wait>>>,
 }
 
 #[cfg(test)]
@@ -3445,13 +3466,24 @@ impl Watched {
     /// Waits until a wait asked for since `mark` ends after now, `fits` how long it is, and
     /// returns that.
     async fn wait_since(&self, mark: usize, fits: impl Fn(Duration) -> bool) -> Duration {
+        self.wait_by(mark, None, fits).await
+    }
+
+    /// Like [`Watched::wait_since`], but only for a wait asked by `task` when given.
+    async fn wait_by(
+        &self,
+        mark: usize,
+        task: Option<tokio::task::Id>,
+        fits: impl Fn(Duration) -> bool,
+    ) -> Duration {
         let now = self.inner.now();
-        let found = |waits: &[UtcMillis]| {
+        let found = |waits: &[Wait]| {
             waits
                 .iter()
                 .skip(mark)
-                .filter(|deadline| **deadline > now)
-                .map(|deadline| deadline.saturating_duration_since(now))
+                .filter(|wait| task.is_none_or(|task| wait.task == Some(task)))
+                .filter(|wait| wait.deadline > now)
+                .map(|wait| wait.deadline.saturating_duration_since(now))
                 .find(|wait| fits(*wait))
         };
         let mut waits = self.waits.subscribe();
@@ -3474,7 +3506,11 @@ impl Clock for Watched {
     }
 
     fn sleep_until(&self, deadline: UtcMillis) -> polyzing_core::clock::Sleep {
-        self.waits.send_modify(|waits| waits.push(deadline));
+        let wait = Wait {
+            deadline,
+            task: tokio::task::try_id(),
+        };
+        self.waits.send_modify(|waits| waits.push(wait));
         self.inner.sleep_until(deadline)
     }
 
@@ -4079,16 +4115,19 @@ async fn a_stopping_actor_does_not_wake_for_its_hold() {
     h.sender.wait_for(1).await;
     store.wait_for_faults(2).await;
     clock.backoff_since(0).await;
+    // Only the actor's own waits count: the supervisor may park late for its periodic look.
+    let actor = store.caller(Op::NextDue, hook.id);
     let mark = clock.mark();
     let (trigger, task) = h.running.take().unwrap();
     trigger.stop();
     clock
-        .wait_since(mark, |wait| wait > Duration::from_secs(60))
+        .wait_by(mark, Some(actor), |wait| wait > Duration::from_secs(60))
         .await;
     let now = h.clock.now();
     let waits: Vec<Duration> = clock.waits.borrow()[mark..]
         .iter()
-        .map(|deadline| deadline.saturating_duration_since(now))
+        .filter(|wait| wait.task == Some(actor))
+        .map(|wait| wait.deadline.saturating_duration_since(now))
         .collect();
     assert!(
         waits.iter().all(|wait| *wait > LONGEST_BACKOFF),
