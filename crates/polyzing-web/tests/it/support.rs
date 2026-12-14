@@ -52,7 +52,9 @@ use polyzing_store::rules::{
 };
 use polyzing_store::tenancy::{Tenant, TenantSlug, TenantStatus, TenantStore};
 use polyzing_store::usage::{UsageIncrement, UsageRow, UsageStore};
+use polyzing_store_sqlite::read_pool::READ_TIME_LIMIT;
 use polyzing_store_sqlite::store::SqliteStore;
+use polyzing_store_sqlite::writer::WriterOptions;
 use polyzing_web::api::reader::{StreamCursor, StreamPage, StreamQuery};
 use polyzing_web::ctx::{
     AppCtx, CommittedRead, StorageStatus, StorageView, WebSettings, WriterState,
@@ -368,8 +370,24 @@ pub struct TestStore {
 impl TestStore {
     /// A fresh database in `dir` on `clock`, with both switches off.
     pub async fn open(dir: &Path, clock: Arc<dyn Clock>) -> StoreResult<Self> {
+        Self::open_with_read_limit(dir, clock, READ_TIME_LIMIT).await
+    }
+
+    /// [`TestStore::open`] with each pool read limited to `read_limit` on `clock`.
+    pub async fn open_with_read_limit(
+        dir: &Path,
+        clock: Arc<dyn Clock>,
+        read_limit: Duration,
+    ) -> StoreResult<Self> {
+        let path = dir.join("polyzing.db");
         Ok(Self {
-            sqlite: SqliteStore::open(&dir.join("polyzing.db"), clock).await?,
+            sqlite: SqliteStore::open_with_read_limit(
+                &path,
+                clock,
+                WriterOptions::default(),
+                read_limit,
+            )
+            .await?,
             suspended: AtomicBool::new(false),
             refuse_deletes: AtomicBool::new(false),
             delete_before_save_as: AtomicBool::new(false),

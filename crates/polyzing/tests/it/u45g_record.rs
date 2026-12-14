@@ -37,6 +37,7 @@ use polyzing_app::config::{Config, Env};
 use polyzing_app::run::{Deps, run_with};
 use polyzing_core::clock::{Clock, SystemClock, UtcMillis};
 use polyzing_core::seams::{StopTrigger, stop_signal};
+use polyzing_e2e::replay::reads_ended;
 use polyzing_e2e::scenario::wait_for;
 use polyzing_net::http::{ClientKind, HttpClient, Request};
 use polyzing_net::tap::{
@@ -312,10 +313,12 @@ fn book_args(out: &Path) -> RecordArgs {
 }
 
 /// Moves `manual` on a second at a time, with a real pause each, so batches commit; each step
-/// waits first until the app took every frame it received.
+/// waits first until the app took every frame it received and no store read runs, which a move
+/// would count toward its time limit ([`reads_ended`]).
 async fn pass(manual: &ManualClock, seconds: u32) {
     for _ in 0..seconds {
         caught_up().await;
+        reads_ended(PATIENCE).await.unwrap();
         manual.advance(Duration::from_secs(1));
         real_pause(Duration::from_millis(100)).await;
     }
@@ -968,9 +971,11 @@ fn keyset(request: &Asked, shown: usize) -> Reply {
 }
 
 /// Waits, moving `manual` on a second at each look, until every ordering has read Gamma once:
-/// those first reads are baselines, which list nothing.
+/// those first reads are baselines, which list nothing. Each move waits first until no store read
+/// runs ([`reads_ended`]).
 async fn until_every_ordering_read(fakes: &Fakes, manual: &ManualClock, running: &Running) {
     wait_for(PATIENCE, "every ordering's first read", async || {
+        reads_ended(PATIENCE).await?;
         manual.advance(Duration::from_secs(1));
         real_pause(Duration::from_millis(100)).await;
         assert!(!running.task.is_finished(), "the recording ended first");
