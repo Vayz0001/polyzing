@@ -2851,6 +2851,58 @@ mod tests {
         }
     }
 
+    /// `conn` with one more window at `DESTINATION`, of one first transition of an alert of its
+    /// own, whose digest row is leased until long after the claim: an unfinished digest row that
+    /// holds nothing back but lets the digested-history checks walk.
+    fn with_unrelated_leased_digest(mut conn: Connection) -> Connection {
+        const WINDOW: u128 = 900_000_000;
+        let tx = conn.transaction().unwrap();
+        for (id, transition) in [(WINDOW + 1, Some((WINDOW, 1))), (WINDOW + 2, None)] {
+            Synthetic {
+                id,
+                destination: DESTINATION,
+                seq: i64::try_from(id).unwrap(),
+                status: if transition.is_some() {
+                    "digested"
+                } else {
+                    "leased"
+                },
+                transition,
+                digest: Some(WINDOW),
+            }
+            .insert(&tx)
+            .unwrap();
+        }
+        tx.execute(
+            "UPDATE deliveries SET lease_until = 3600000 WHERE id = ?1",
+            [key(WINDOW + 2)],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn
+    }
+
+    #[test]
+    fn chained_corrections_do_not_walk_their_alerts_digested_history_beside_an_unfinished_digest() {
+        // As above, with the history walks running: only each chain's first transition walks.
+        let chains = |digested, chained| {
+            with_unrelated_leased_digest(outbox_with_chains(30, digested, chained))
+        };
+        let next_due = |digested, chained| next_due_cost(&chains(digested, chained));
+        let claim = |digested, chained| claim_cost(&mut chains(digested, chained)).1;
+        for (what, cost) in [
+            ("next_due", &next_due as &dyn Fn(i64, i64) -> i32),
+            ("a claim", &claim),
+        ] {
+            let (chains, history, both) = (cost(0, 240), cost(480, 1), cost(480, 240));
+            assert!(
+                (0..=(chains + history) + (chains + history) / 10).contains(&both),
+                "{what}: {both} VM steps for chains of 240 behind 480 digested transitions \
+                 beside a leased digest row, {chains} with no history, {history} for chains of 1"
+            );
+        }
+    }
+
     #[test]
     fn a_digest_row_waits_for_an_earlier_unfinished_digest_row_only() {
         assert_eq!(claimed_digests(&[10, 20]), 1, "the later digest row waits");

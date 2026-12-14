@@ -232,12 +232,24 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    | `next_due`, 2,000 / 20,000 corrections beside 288 leased windows | 151,385 / 1,393,385 | 175,403 / 1,633,403 |
    | Claim of 8 rows, no history / 100,000 finished rows | 2,688 / 2,688 | 2,693 / 2,693 |
 
-   The case with another unfinished digest row is still linear in the alert's digested history
-   (about 15 steps per earlier transition for a correction, 18 for a digest row's member), so the
-   430,000-450,000 figure above still applies while any other window of the destination waits
-   to be sent, for example while its digest row retries. Bounding that case needs a schema
-   change (owner question, option 3) and stays out of U59b. The probe costs a correction about
-   12 steps when it finds a row, which is the rise in the corrections row.
+   Measured here in VM steps: the case with another unfinished digest row is still linear in the
+   alert's digested history, about 15 steps per earlier transition for a correction and 18 for a
+   digest row's member, the same as before U59b. The probe costs a correction about 12 steps
+   when it finds a row, which is the rise in the corrections row.
+   `chained_corrections_do_not_walk_their_alerts_digested_history_beside_an_unfinished_digest`
+   keeps the chain shape with one unrelated leased digest row, so the walks run; it fails
+   (52,280,068 steps against 438,977 + 218,698) when the digested-history check is moved ahead
+   of the unfinished-transition check.
+
+   Not re-measured: the reviewers' wall-clock estimate above (the 2 s read limit at about
+   430,000-450,000 digested members of sent windows) was taken on U59 and still describes the
+   walked case, so it applies while any other window of the destination waits to be sent, for
+   example while its digest row retries. Bounding that case would need a schema change, which
+   needs the owner's approval and stays out of U59b: a column on each digested member saying
+   whether its window's digest row is still unfinished, set when the closer writes the digest
+   row and cleared when that row finishes (sent, failed or expired), with a partial index on
+   `(alert_id, destination_id, transition_n)` over the members whose window is unfinished. The
+   walk would then read only those members, so a member of a sent window would cost nothing.
    `the_digested_history_is_not_walked_while_no_other_digest_row_is_unfinished` fails on U59
    (30,407 steps behind 2,000 against 422 behind one); a correction whose window's digest row is
    the only unfinished one still waits for it
