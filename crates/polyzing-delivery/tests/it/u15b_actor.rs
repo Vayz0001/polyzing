@@ -2943,6 +2943,8 @@ enum Op {
     ActiveDestinations,
     /// A tenant's `destinations`.
     Destinations,
+    /// `tenants`.
+    Tenants,
 }
 
 /// What a store call a [`Faulty`] store counts is about.
@@ -3052,9 +3054,9 @@ impl Faulty {
         waited.expect("timed out waiting for calls");
     }
 
-    /// Fails `active_destinations` as told.
-    fn fail_refresh(&self, fault: Fault, failing: Failing) {
-        lock(&self.rules).insert((Op::ActiveDestinations, Of::Store), (fault, failing));
+    /// Fails the whole-store read `point`, such as `active_destinations`, as told.
+    fn fail_store(&self, point: Op, fault: Fault, failing: Failing) {
+        lock(&self.rules).insert((point, Of::Store), (fault, failing));
     }
 
     /// Fails reads of the destinations of `tenant` as told.
@@ -3062,8 +3064,16 @@ impl Faulty {
         lock(&self.rules).insert((Op::Destinations, Of::Tenant(tenant)), (fault, failing));
     }
 
-    fn heal_refresh(&self) {
-        lock(&self.rules).remove(&(Op::ActiveDestinations, Of::Store));
+    fn heal_store(&self, point: Op) {
+        lock(&self.rules).remove(&(point, Of::Store));
+    }
+
+    /// The reads of the destinations of `tenant` so far.
+    fn tenant_calls(&self, tenant: TenantId) -> u32 {
+        lock(&self.calls)
+            .get(&(Op::Destinations, Of::Tenant(tenant)))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn heal(&self, point: Op, destination: DestinationId) {
@@ -3086,6 +3096,22 @@ impl Faulty {
         let mut faults = self.faults.subscribe();
         let waited = tokio::time::timeout(PATIENCE, faults.wait_for(|made| *made >= count)).await;
         waited.expect("timed out waiting for faults").unwrap();
+    }
+
+    /// Runs the read `call` until it answers other than with a timeout. A timeout this store did
+    /// not inject comes from the test moving the clock past the read pool's limit while the read
+    /// was under way, and would put whatever made the read into a backoff the test did not ask
+    /// for.
+    async fn read<T, F>(call: impl Fn() -> F) -> StoreResult<T>
+    where
+        F: std::future::Future<Output = StoreResult<T>>,
+    {
+        loop {
+            match call().await {
+                Err(polyzing_store::error::StoreError::TimedOut) => {}
+                answered => return answered,
+            }
+        }
     }
 
     /// Counts a call to `point` for `destination`, and fails it when a rule says so.
@@ -3230,7 +3256,7 @@ impl DeliveryQueue for Faulty {
     ) -> StoreResult<Option<UtcMillis>> {
         self.check(Op::NextDue, Of::Destination(destination))
             .await?;
-        self.inner.next_due(tenant, destination).await
+        Self::read(|| self.inner.next_due(tenant, destination)).await
     }
 
     async fn release_all_leases(&self, now: UtcMillis) -> StoreResult<u64> {
@@ -3348,17 +3374,17 @@ impl DestinationStore for Faulty {
         id: DestinationId,
     ) -> StoreResult<Option<StoredDestination>> {
         self.check(Op::Destination, Of::Destination(id)).await?;
-        self.inner.destination(tenant, id).await
+        Self::read(|| self.inner.destination(tenant, id)).await
     }
 
     async fn destinations(&self, tenant: TenantId) -> StoreResult<Vec<StoredDestination>> {
         self.check(Op::Destinations, Of::Tenant(tenant)).await?;
-        self.inner.destinations(tenant).await
+        Self::read(|| self.inner.destinations(tenant)).await
     }
 
     async fn active_destinations(&self) -> StoreResult<Vec<ActiveDestination>> {
         self.check(Op::ActiveDestinations, Of::Store).await?;
-        self.inner.active_destinations().await
+        Self::read(|| self.inner.active_destinations()).await
     }
 }
 
@@ -3377,7 +3403,8 @@ impl TenantStore for Faulty {
     }
 
     async fn tenants(&self) -> StoreResult<Vec<Tenant>> {
-        self.inner.tenants().await
+        self.check(Op::Tenants, Of::Store).await?;
+        Self::read(|| self.inner.tenants()).await
     }
 
     async fn config_revision(&self, tenant: TenantId) -> StoreResult<ConfigRevision> {
@@ -3924,7 +3951,7 @@ async fn a_timed_out_refresh_backs_off() {
     let mut h = Harness::open().await;
     let hook = h.destination(DestinationKind::Webhook, "hook").await;
     let store = Faulty::new(&h);
-    store.fail_refresh(Fault::TimedOut, Failing::All);
+    store.fail_store(Op::ActiveDestinations, Fault::TimedOut, Failing::All);
     let clock = Watched::new(&h);
     start_watched(&mut h, store.clone(), &clock);
 
@@ -3946,7 +3973,7 @@ async fn a_timed_out_refresh_backs_off() {
         assert_eq!(store.faults(), timeouts);
     }
     assert_eq!(h.record(&row).await.status, DeliveryStatus::Pending);
-    store.heal_refresh();
+    store.heal_store(Op::ActiveDestinations);
     h.clock.advance(wait);
     h.settled(&row, is_sent).await;
     h.stop().await.unwrap();
@@ -4029,4 +4056,133 @@ async fn a_tenant_whose_destinations_read_fails_does_not_hold_up_the_others() {
         assert!(store.faults() >= 1, "{fault:?}");
         h.stop().await.unwrap();
     }
+}
+
+/// A stopping actor waits only for its requests in flight: it does not ask to wake when a hold
+/// it is under ends, since it claims nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_actor_does_not_wake_for_its_hold() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (row, item) = h.alert(hook);
+    let gate = Arc::new(Gate::new());
+    h.sender.script(
+        row.delivery,
+        [Answer::Held(Arc::clone(&gate), SendOutcome::Sent(None))],
+    );
+    h.commit(item).await;
+    let store = Faulty::new(&h);
+    store.fail(Op::NextDue, hook.id, Fault::TimedOut, Failing::From(2));
+    let clock = Watched::new(&h);
+    start_watched(&mut h, store.clone(), &clock);
+
+    h.sender.wait_for(1).await;
+    store.wait_for_faults(2).await;
+    clock.backoff_since(0).await;
+    let mark = clock.mark();
+    let (trigger, task) = h.running.take().unwrap();
+    trigger.stop();
+    clock
+        .wait_since(mark, |wait| wait > Duration::from_secs(60))
+        .await;
+    let now = h.clock.now();
+    let waits: Vec<Duration> = clock.waits.borrow()[mark..]
+        .iter()
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .collect();
+    assert!(
+        waits.iter().all(|wait| *wait > LONGEST_BACKOFF),
+        "the stopping actor asked to wake after {waits:?}"
+    );
+
+    gate.notify_one();
+    let ended = tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
+    assert!(ended.is_ok());
+    assert_eq!(h.record(&row).await.status, DeliveryStatus::Sent);
+    assert_eq!(store.faults(), 2);
+}
+
+/// A tenants read that keeps timing out holds the sweep: a commit does not cut the hold short,
+/// though the new active destination it brings still gets its actor, and once the hold has
+/// passed the sweep reads the tenants again; once they answer, the rows of an inactive
+/// destination are finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_tenants_read_holds_the_sweep() {
+    let mut h = Harness::open().await;
+    let off = h.destination(DestinationKind::Webhook, "off").await;
+    let (stranded, item) = h.alert(off);
+    h.commit(item).await;
+    turn_off(&h, off).await;
+    let store = Faulty::new(&h);
+    store.fail_store(Op::Tenants, Fault::TimedOut, Failing::All);
+    let clock = Watched::new(&h);
+    start_watched(&mut h, store.clone(), &clock);
+
+    store.wait_for_faults(2).await;
+    let wait = clock.backoff_since(0).await;
+    assert_backoff(wait, 2);
+    let mark = clock.mark();
+    let on = h.destination(DestinationKind::Webhook, "on").await;
+    let (next, item) = h.alert(on);
+    h.commit(item).await;
+    h.settled(&next, is_sent).await;
+    assert_eq!(clock.backoff_since(mark).await, wait);
+    assert_eq!(store.faults(), 2);
+    assert_eq!(h.record(&stranded).await.status, DeliveryStatus::Pending);
+
+    let mark = clock.mark();
+    h.clock.advance(wait);
+    store.wait_for_faults(3).await;
+    let wait = clock.backoff_since(mark).await;
+    assert_backoff(wait, 3);
+    store.heal_store(Op::Tenants);
+    h.clock.advance(wait);
+    let record = h
+        .settled(&stranded, |record| !record.status.is_unfinished())
+        .await;
+    assert_eq!(
+        record.status,
+        DeliveryStatus::Skipped(SkipReason::DestinationOff)
+    );
+    h.stop().await.unwrap();
+    assert_eq!(store.faults(), 3);
+}
+
+/// A tenant whose destinations read keeps timing out is held on its own in the sweep: with the
+/// clock frozen, commits make the sweep read the destination of another tenant that fails
+/// otherwise again and again, but the timing-out tenant's destinations no more than twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_holds_a_timing_out_tenant_apart_from_the_others() {
+    let mut h = Harness::open().await;
+    let slug = TenantSlug::new("first").unwrap();
+    let first = h.store.create_tenant(&slug, at(-1)).await.unwrap();
+    let busy = h.destination(DestinationKind::Webhook, "busy").await;
+    let failing = h.destination(DestinationKind::Webhook, "failing").await;
+    let (_, item) = h.alert(failing);
+    h.commit(item).await;
+    turn_off(&h, failing).await;
+    let store = Faulty::new(&h);
+    store.fail_tenant(first, Fault::TimedOut, Failing::All);
+    store.fail(Op::NextDue, failing.id, Fault::Backend, Failing::All);
+    h.start_with(store.clone());
+
+    let waited = tokio::time::timeout(PATIENCE, async {
+        while store.tenant_calls(first) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    waited.expect("timed out waiting for the tenant's reads");
+    store.wait_for_calls(Op::NextDue, failing.id, 1).await;
+    for _ in 0..5 {
+        let read = store.calls(Op::NextDue, failing.id);
+        let (row, item) = h.alert(busy);
+        h.commit(item).await;
+        h.settled(&row, is_sent).await;
+        store
+            .wait_for_calls(Op::NextDue, failing.id, read + 1)
+            .await;
+    }
+    assert_eq!(store.tenant_calls(first), 2);
+    h.stop().await.unwrap();
 }

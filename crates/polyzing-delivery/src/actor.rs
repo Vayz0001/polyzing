@@ -310,8 +310,10 @@ fn still_held(held: Option<UtcMillis>, now: UtcMillis) -> Option<UtcMillis> {
 /// they earn, so a read that cannot finish in time does not hold a connection for ever.
 #[derive(Debug)]
 struct Timeouts {
-    /// The actor's destination; `None` for the supervisor.
+    /// The actor's destination, or the inactive one the sweep reads; `None` for the supervisor.
     destination: Option<DestinationId>,
+    /// The tenant whose destinations the sweep reads.
+    tenant: Option<TenantId>,
     /// Which reads these are, for the log.
     reads: &'static str,
     backoff: Backoff,
@@ -327,11 +329,20 @@ impl Timeouts {
     fn new(destination: Option<DestinationId>, reads: &'static str) -> Self {
         Self {
             destination,
+            tenant: None,
             reads,
             backoff: Backoff::full_jitter(TIMEOUT_BACKOFF),
             streak: 0,
             exempt_run: 0,
             logged: false,
+        }
+    }
+
+    /// The timeouts of the sweep's reads of the destinations of `tenant`.
+    fn of_tenant(tenant: TenantId) -> Self {
+        Self {
+            tenant: Some(tenant),
+            ..Self::new(None, "tenant destinations")
         }
     }
 
@@ -356,6 +367,7 @@ impl Timeouts {
             self.logged = true;
             tracing::warn!(
                 destination = self.destination.map(tracing::field::display),
+                tenant = self.tenant.map(tracing::field::display),
                 reads = self.reads,
                 timeouts = self.streak,
                 "{} delivery store reads timed out in a row; trying again in {wait:?}, then \
@@ -371,6 +383,7 @@ impl Timeouts {
         if self.logged {
             tracing::info!(
                 destination = self.destination.map(tracing::field::display),
+                tenant = self.tenant.map(tracing::field::display),
                 reads = self.reads,
                 timeouts = self.streak,
                 "delivery store reads answer again after {} timed out in a row",
@@ -619,7 +632,7 @@ where
                 }
                 Err(failed) => {
                     whole = false;
-                    let timeouts = || Timeouts::new(None, "tenant destinations");
+                    let timeouts = || Timeouts::of_tenant(tenant.id);
                     swept.pass_over(
                         failed,
                         &mut self.tenant_holds,
@@ -1616,6 +1629,43 @@ mod tests {
                 (tracing::Level::WARN, None, refresh, "2".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_tenant_timeout_streak_is_logged_with_the_tenant() {
+        let recorder = Recorder::default();
+        let tenant = TenantId::new(UtcMillis::from_millis(1_764_000_000_000));
+        let _second = tracing::Dispatch::new(Recorder::default());
+        tracing::subscriber::with_default(recorder.clone(), || {
+            let mut timeouts = Timeouts::of_tenant(tenant);
+            for _ in 0..3 {
+                timeouts.timed_out(LIMIT);
+            }
+        });
+        let logged = recorder.take();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let (level, fields) = &logged[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert_eq!(fields.get("tenant"), Some(&tenant.to_string()));
+        assert_eq!(fields.get("destination"), None);
+        assert_eq!(
+            fields.get("reads").map(String::as_str),
+            Some("tenant destinations")
+        );
+    }
+
+    #[test]
+    fn waits_after_timeouts_grow_to_the_cap() {
+        let mut longest = Duration::ZERO;
+        for _ in 0..50 {
+            let mut timeouts = Timeouts::new(None, "queue");
+            for _ in 0..12 {
+                longest = longest.max(timeouts.timed_out(LIMIT));
+            }
+        }
+        assert!(longest <= STORE_RETRY_CAP, "{longest:?}");
+        // 350 draws at the cap's ceiling: all at most 20 s has a chance of (2/3)^350.
+        assert!(longest > Duration::from_secs(20), "{longest:?}");
     }
 
     #[test]
