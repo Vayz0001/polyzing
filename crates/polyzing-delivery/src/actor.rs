@@ -88,6 +88,10 @@ const TIMEOUT_BACKOFF: BackoffPolicy = BackoffPolicy {
     down_every: STORE_RETRY_CAP,
 };
 
+/// The most timeouts in a row tried again at once. Two, since two clock jumps in a row (tests
+/// with `ManualClock` make them) time out two reads in a row that would both have answered.
+const MAX_EXEMPT_IN_A_ROW: u32 = 2;
+
 /// The least wait after a read timed out again: a read that cannot finish in time must leave its
 /// connection to others for a while, whatever the jitter drew.
 const TIMEOUT_MIN_WAIT: Duration = Duration::from_secs(1);
@@ -172,6 +176,7 @@ where
         listed: HashMap::new(),
         cooling: HashMap::new(),
         unsupported: HashSet::new(),
+        sweep_holds: HashMap::new(),
     };
     let outcome = actors.supervise().await;
     actors.halt.stop();
@@ -267,30 +272,19 @@ fn after_store_failure(
         StoreError::Closed => Ok(AfterFailure::Closed),
         StoreError::Fatal(error) => Err(DeliveryFatal(StoreError::Fatal(error))),
         StoreError::TimedOut => Ok(AfterFailure::Hold(timeouts.timed_out(failed.took))),
-        error => {
-            tracing::warn!(%error, "a delivery store call failed");
-            Ok(AfterFailure::Retry(backoff.failed()))
-        }
+        error => Ok(AfterFailure::Retry(retry_after(&error, backoff))),
     }
 }
 
-/// The failure a sweep reports after `failure`, given the one it kept so far: the first that is
-/// not a timeout, else the timeout that took longest. A fatal or closed store ends the sweep at
-/// once, as the error.
-fn kept_failure(kept: Option<Failed>, failure: Failed) -> Result<Failed, Failed> {
-    if matches!(failure.error, StoreError::Fatal(_) | StoreError::Closed) {
-        return Err(failure);
-    }
-    let Some(kept) = kept else {
-        return Ok(failure);
-    };
-    let timed_out = |failed: &Failed| matches!(failed.error, StoreError::TimedOut);
-    Ok(match (timed_out(&kept), timed_out(&failure)) {
-        (false, _) => kept,
-        (true, false) => failure,
-        (true, true) if failure.took > kept.took => failure,
-        (true, true) => kept,
-    })
+/// The wait after a store call failed with `error`, neither a timeout nor fatal.
+fn retry_after(error: &StoreError, backoff: &mut StoreBackoff) -> Duration {
+    tracing::warn!(%error, "a delivery store call failed");
+    backoff.failed()
+}
+
+/// The earlier of `at` and `other`.
+fn earliest(at: Option<UtcMillis>, other: UtcMillis) -> Option<UtcMillis> {
+    Some(at.map_or(other, |at| at.min(other)))
 }
 
 /// When a hold until `held` ends, `None` once it has.
@@ -309,6 +303,8 @@ struct Timeouts {
     backoff: Backoff,
     /// Timeouts since the last read that answered.
     streak: u32,
+    /// The last timeouts in a row that were tried again at once.
+    exempt_run: u32,
     /// Whether this streak has been logged.
     logged: bool,
 }
@@ -320,20 +316,26 @@ impl Timeouts {
             reads,
             backoff: Backoff::full_jitter(TIMEOUT_BACKOFF),
             streak: 0,
+            exempt_run: 0,
             logged: false,
         }
     }
 
     /// The wait before trying again after a read that ran out of time after `took` on the
-    /// clock. Every timeout counts toward the backoff, but two are tried again at once: the first
-    /// of a streak, since the clock may just have jumped past the read's limit, and one that
-    /// took the longest wait already, which spaces those at least that far apart.
+    /// clock. Every timeout counts toward the backoff, but some are tried again at once: the
+    /// first of a streak, since the clock may just have jumped past the read's limit, and one
+    /// that took the longest wait already. Never more than [`MAX_EXEMPT_IN_A_ROW`] in a row, so
+    /// a streak of such reads still waits, and is logged.
     fn timed_out(&mut self, took: Duration) -> Duration {
         self.streak = self.streak.saturating_add(1);
         let drawn = self.backoff.next_delay();
-        if self.streak == 1 || took >= STORE_RETRY_CAP {
+        let exempt =
+            self.exempt_run < MAX_EXEMPT_IN_A_ROW && (self.streak == 1 || took >= STORE_RETRY_CAP);
+        if exempt {
+            self.exempt_run += 1;
             return Duration::ZERO;
         }
+        self.exempt_run = 0;
         let wait = drawn.max(TIMEOUT_MIN_WAIT);
         if !self.logged {
             self.logged = true;
@@ -361,9 +363,28 @@ impl Timeouts {
             );
         }
         self.streak = 0;
+        self.exempt_run = 0;
         self.logged = false;
         self.backoff.reset();
     }
+}
+
+/// An inactive destination whose queue read timed out in a sweep, passed over until `until`.
+#[derive(Debug)]
+struct SweepHold {
+    timeouts: Timeouts,
+    until: UtcMillis,
+}
+
+/// What a sweep came to, besides the actors it started.
+#[derive(Debug, Default)]
+struct Swept {
+    /// The first failure of a destination's read that was not a timeout: the sweep runs again
+    /// after a backoff, or sooner on a wake.
+    failed: Option<StoreError>,
+    /// When the first destination passed over after timeouts is due again: the sweep runs again
+    /// then.
+    held_until: Option<UtcMillis>,
 }
 
 /// The actors, by destination.
@@ -384,6 +405,8 @@ struct Supervisor<S> {
     cooling: HashMap<DestinationId, UtcMillis>,
     /// Kinds already logged as having no sender here.
     unsupported: HashSet<DestinationKind>,
+    /// Inactive destinations whose queue reads timed out in the sweep.
+    sweep_holds: HashMap<DestinationId, SweepHold>,
 }
 
 impl<S> Supervisor<S>
@@ -393,13 +416,17 @@ where
     /// Refreshes the actors on every commit, queue change and actor end until `stop`, and looks
     /// for inactive destinations with rows queued at the start, on queue changes and periodically.
     ///
-    /// A refresh or a sweep whose reads keep timing out is held, each on its own: a held one
-    /// waits out its backoff whatever wakes the supervisor, while the other goes on.
+    /// A refresh or a sweep whose list reads keep timing out is held, each on its own: a held one
+    /// waits out its backoff whatever wakes the supervisor, while the other goes on. The sweep
+    /// holds an inactive destination whose queue read keeps timing out on its own too. A stop
+    /// ends a sweep at once.
     async fn supervise(&mut self) -> Result<(), DeliveryFatal> {
         let mut backoff = StoreBackoff::default();
         let mut refresh_timeouts = Timeouts::new(None, "active destinations");
-        let mut sweep_timeouts = Timeouts::new(None, "inactive destinations");
+        let mut sweep_timeouts = Timeouts::new(None, "tenants and destinations");
         let (mut refresh_held, mut sweep_held) = (None, None);
+        // When a destination the sweep held after timeouts is due to be read again.
+        let mut sweep_due: Option<UtcMillis> = None;
         let (mut commits_open, mut queue_open) = (true, true);
         let mut sweep = true;
         loop {
@@ -427,12 +454,26 @@ where
                     }
                 }
             }
-            sweep_held = still_held(sweep_held, self.shared.clock.now());
+            let now = self.shared.clock.now();
+            if sweep_due.is_some_and(|due| due <= now) {
+                (sweep, sweep_due) = (true, None);
+            }
+            sweep_held = still_held(sweep_held, now);
             if sweep && sweep_held.is_none() {
-                match self.sweep().await {
-                    Ok(()) => {
-                        sweep = false;
+                let stopped = self.stops.stopped();
+                let swept = tokio::select! {
+                    biased;
+                    () = stopped => return Ok(()),
+                    swept = self.sweep() => swept,
+                };
+                match swept {
+                    Ok(swept) => {
                         sweep_timeouts.answered();
+                        sweep = swept.failed.is_some();
+                        if let Some(error) = swept.failed {
+                            wait = wait.min(retry_after(&error, &mut backoff));
+                        }
+                        sweep_due = swept.held_until;
                     }
                     Err(failed) => {
                         match after_store_failure(failed, &mut backoff, &mut sweep_timeouts)? {
@@ -446,7 +487,7 @@ where
                 }
             }
             let now = self.shared.clock.now();
-            for held in [refresh_held, sweep_held].into_iter().flatten() {
+            for held in [refresh_held, sweep_held, sweep_due].into_iter().flatten() {
                 wait = wait.min(held.saturating_duration_since(now));
             }
             tokio::select! {
@@ -486,43 +527,84 @@ where
     /// queued, such as one disabled while delivery was down, so they are finished as
     /// `skipped(destination_off)` instead of waiting for ever.
     ///
-    /// A tenant or destination whose read fails is passed over, so it holds up none of the
-    /// others; the sweep then fails with what [`kept_failure`] keeps, once it has looked at the
-    /// rest.
-    async fn sweep(&mut self) -> Result<(), Failed> {
+    /// A destination whose queue read fails is passed over, so it holds up none of the others:
+    /// after a timeout it is held, and read again only once its backoff has passed; any other
+    /// failure is reported in [`Swept::failed`]. A failed list read fails the sweep, and a stop
+    /// ends it before its next read.
+    async fn sweep(&mut self) -> Result<Swept, Failed> {
         let clock = Arc::clone(&self.shared.clock);
-        let mut failed = None;
+        let mut swept = Swept::default();
+        let mut seen = HashSet::new();
+        if self.stops.is_stopped() {
+            return Ok(swept);
+        }
         for tenant in timed(&*clock, self.store.tenants()).await? {
             if tenant.status != TenantStatus::Active {
                 continue;
             }
-            let destinations = match timed(&*clock, self.store.destinations(tenant.id)).await {
-                Ok(destinations) => destinations,
-                Err(failure) => {
-                    failed = Some(kept_failure(failed.take(), failure)?);
-                    continue;
-                }
-            };
-            for destination in destinations {
+            if self.stops.is_stopped() {
+                return Ok(swept);
+            }
+            for destination in timed(&*clock, self.store.destinations(tenant.id)).await? {
                 let inactive = destination.status != DestinationStatus::Active;
                 if !inactive || self.listed.contains_key(&destination.id) {
                     continue;
                 }
+                seen.insert(destination.id);
+                let now = clock.now();
+                let held = self.sweep_holds.get(&destination.id);
+                if let Some(until) = held.map(|held| held.until).filter(|until| *until > now) {
+                    swept.held_until = earliest(swept.held_until, until);
+                    continue;
+                }
+                if self.stops.is_stopped() {
+                    return Ok(swept);
+                }
                 match timed(&*clock, self.store.next_due(tenant.id, destination.id)).await {
-                    Ok(Some(_)) => {
-                        let queued = ActiveDestination {
-                            tenant: tenant.id,
-                            id: destination.id,
-                            kind: destination.kind,
-                        };
-                        self.start(&queued, false);
+                    Ok(due) => {
+                        if let Some(mut held) = self.sweep_holds.remove(&destination.id) {
+                            held.timeouts.answered();
+                        }
+                        if due.is_some() {
+                            let queued = ActiveDestination {
+                                tenant: tenant.id,
+                                id: destination.id,
+                                kind: destination.kind,
+                            };
+                            self.start(&queued, false);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(failure) => failed = Some(kept_failure(failed.take(), failure)?),
+                    Err(Failed {
+                        error: StoreError::TimedOut,
+                        took,
+                    }) => {
+                        let held =
+                            self.sweep_holds
+                                .entry(destination.id)
+                                .or_insert_with(|| SweepHold {
+                                    timeouts: Timeouts::new(
+                                        Some(destination.id),
+                                        "inactive destination queue",
+                                    ),
+                                    until: now,
+                                });
+                        held.until = clock.now().saturating_add(held.timeouts.timed_out(took));
+                        swept.held_until = earliest(swept.held_until, held.until);
+                    }
+                    Err(failed)
+                        if matches!(failed.error, StoreError::Fatal(_) | StoreError::Closed) =>
+                    {
+                        return Err(failed);
+                    }
+                    Err(failed) => {
+                        swept.failed.get_or_insert(failed.error);
+                    }
                 }
             }
         }
-        failed.map_or(Ok(()), Err)
+        // Forget destinations no longer inactive and waiting.
+        self.sweep_holds.retain(|id, _| seen.contains(id));
+        Ok(swept)
     }
 
     /// Starts the actor of `destination`, `listed` when it is active.
@@ -1284,18 +1366,39 @@ mod tests {
     }
 
     #[test]
-    fn long_timeouts_are_tried_again_at_once_but_count_toward_the_backoff() {
+    fn long_timeouts_are_tried_again_at_once_but_never_more_than_twice_in_a_row() {
         let mut timeouts = Timeouts::new(None, "queue");
         assert_eq!(timeouts.timed_out(LIMIT), Duration::ZERO);
-        for _ in 0..3 {
-            assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
-        }
-        assert_eq!((timeouts.streak, timeouts.backoff.failures()), (4, 4));
-        assert_backoff(timeouts.timed_out(LIMIT), 5);
-        assert_eq!(timeouts.streak, 5);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
+        assert_backoff(timeouts.timed_out(STORE_RETRY_CAP), 3);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP), Duration::ZERO);
+        assert_backoff(timeouts.timed_out(STORE_RETRY_CAP), 6);
+        assert_eq!((timeouts.streak, timeouts.backoff.failures()), (6, 6));
         // Just under the longest wait is a slow read, not a jump.
         let slow = STORE_RETRY_CAP - Duration::from_millis(1);
-        assert_backoff(timeouts.timed_out(slow), 6);
+        assert_backoff(timeouts.timed_out(slow), 7);
+        assert_backoff(timeouts.timed_out(slow), 8);
+    }
+
+    #[test]
+    fn a_streak_of_long_timeouts_still_waits_and_is_logged_once() {
+        let mut timeouts = Timeouts::new(None, "queue");
+        let waits: Vec<Duration> = (0..21)
+            .map(|_| timeouts.timed_out(STORE_RETRY_CAP * 2))
+            .collect();
+        for (n, wait) in (1_u32..).zip(&waits) {
+            if n % 3 == 0 {
+                assert_backoff(*wait, n);
+            } else {
+                assert_eq!(*wait, Duration::ZERO, "timeout {n}");
+            }
+        }
+        assert!(timeouts.logged);
+        assert_eq!(timeouts.streak, 21);
+        timeouts.answered();
+        assert!(!timeouts.logged);
+        assert_eq!(timeouts.timed_out(STORE_RETRY_CAP * 2), Duration::ZERO);
     }
 
     #[test]
@@ -1308,32 +1411,5 @@ mod tests {
             }
         }
         assert!(waits.len() > 10, "{waits:?}");
-    }
-
-    fn failure(error: StoreError, seconds: u64) -> Failed {
-        Failed {
-            error,
-            took: Duration::from_secs(seconds),
-        }
-    }
-
-    #[test]
-    fn a_sweep_reports_a_failure_other_than_a_timeout_first_else_its_longest_timeout() {
-        let backend = || StoreError::Backend("disk busy".into());
-        let kept = kept_failure(None, failure(StoreError::TimedOut, 2)).unwrap();
-        let kept = kept_failure(Some(kept), failure(StoreError::TimedOut, 40)).unwrap();
-        let kept = kept_failure(Some(kept), failure(StoreError::TimedOut, 3)).unwrap();
-        assert_eq!(kept.took, Duration::from_secs(40));
-        let kept = kept_failure(Some(kept), failure(backend(), 1)).unwrap();
-        let kept = kept_failure(Some(kept), failure(StoreError::TimedOut, 50)).unwrap();
-        assert!(matches!(kept.error, StoreError::Backend(_)), "{kept:?}");
-        let closed = kept_failure(Some(kept), failure(StoreError::Closed, 0));
-        assert!(matches!(
-            closed,
-            Err(Failed {
-                error: StoreError::Closed,
-                ..
-            })
-        ));
     }
 }
