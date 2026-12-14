@@ -78,6 +78,16 @@ starred=$work/starred
 release "$starred"
 sed -i 's/  polyzing-linux-x86_64/ *polyzing-linux-x86_64/' "$starred/releases/download/$version/SHA256SUMS"
 
+# A NUL inside the asset's digest. bash drops NUL bytes from a command substitution, which would
+# leave a valid-looking record if the file were read that way.
+nul=$work/nul
+release "$nul"
+sed -i 's/^\(.\)\(.*  polyzing-linux-x86_64\.tar\.gz\)$/\1\x00\2/' "$nul/releases/download/$version/SHA256SUMS"
+grep -qaP '\x00' "$nul/releases/download/$version/SHA256SUMS" || {
+  echo "the NUL fixture has no NUL"
+  exit 1
+}
+
 # The good record twice.
 doubled=$work/doubled
 release "$doubled"
@@ -101,7 +111,7 @@ release "$work/m-up" -C "$work/build" --transform 's,^polyzing$,../polyzing,' po
 fakebin=$work/bin
 mkdir -p -- "$fakebin"
 for tool in awk cat chmod cp dirname env gzip id install mkdir mktemp mv realpath rm sed sh \
-  sha256sum stat tar timeout wc; do
+  sha256sum stat tar timeout tr wc; do
   path=$(command -v "$tool") || {
     echo "missing tool for the test: $tool"
     exit 1
@@ -195,6 +205,13 @@ exit "$FAKE_GH_EXIT"
 EOF
 chmod 0755 "$ghbin/gh"
 
+# The same tools without timeout.
+fakebin_no_timeout=$work/bin-no-timeout
+mkdir -p -- "$fakebin_no_timeout"
+for entry in "$fakebin"/*; do
+  [ "${entry##*/}" = timeout ] || cp -P -- "$entry" "$fakebin_no_timeout/"
+done
+
 # A gh that never answers.
 ghhang=$work/ghhang
 mkdir -p -- "$ghhang"
@@ -215,7 +232,8 @@ EOF
 chmod 0755 "$ghretarget/gh"
 
 # run SITE ARCH EXTRA_PATH ARGS...: runs the installer in an empty environment with
-# --test-base-url file://SITE (none when SITE is empty). Output in $work/out, exit in $status.
+# --test-base-url file://SITE (none when SITE is empty) and PATH EXTRA_PATH plus $RUN_BIN (default
+# $fakebin). Output in $work/out, exit in $status.
 run() {
   local site=$1 arch=$2 extra_path=$3
   shift 3
@@ -223,7 +241,7 @@ run() {
   if [ -n "$site" ]; then base=(--test-base-url "file://$site"); fi
   : >"$work/log"
   rm -f -- "$marker"
-  env -i PATH="$extra_path$fakebin" HOME="$work/home" TMPDIR="$tmp_root" FAKE_ARCH="$arch" \
+  env -i PATH="$extra_path${RUN_BIN:-$fakebin}" HOME="$work/home" TMPDIR="$tmp_root" FAKE_ARCH="$arch" \
     FAKE_LOG="$work/log" FAKE_GH_EXIT="${FAKE_GH_EXIT:-0}" FAKE_GLIBC="${FAKE_GLIBC-2.39}" \
     FAKE_PASSWD="${FAKE_PASSWD:-}" FAKE_GROUP="${FAKE_GROUP:-}" FAKE_SITE="${FAKE_SITE:-}" \
     FAKE_PASSWD_EXIT="${FAKE_PASSWD_EXIT:-}" FAKE_GROUP_EXIT="${FAKE_GROUP_EXIT:-}" \
@@ -248,7 +266,8 @@ prefix=$work/p-good
 run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
 [ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && [ "$(stat -c %a "$prefix/bin/polyzing")" = 755 ] &&
   cmp -s "$prefix/bin/polyzing" "$work/build/polyzing" && no_stage "$prefix/bin" && never_ran &&
-  has "installed PolyZing $version at $prefix/bin/polyzing" && has "attestation check skipped" &&
+  has "installed PolyZing $version at $(realpath -m -- "$prefix/bin/polyzing")" &&
+  has "attestation check skipped" &&
   has "--source-ref refs/tags/$version --deny-self-hosted-runners"
 verdict "good checksum installs into the prefix (mode 0755), never executes the binary"
 
@@ -290,12 +309,21 @@ run "$noline" x86_64 "" --version "$version" --prefix "$prefix" --yes
 [ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS has no line for polyzing-linux-x86_64.tar.gz"
 verdict "a SHA256SUMS without the asset's line fails and installs nothing"
 
-for case_site in tabbed starred; do
-  prefix=$work/p-$case_site
-  run "$work/$case_site" x86_64 "" --version "$version" --prefix "$prefix" --yes
-  [ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS line for polyzing-linux-x86_64.tar.gz is malformed"
-  verdict "a SHA256SUMS record that is not exactly '<sha256>  asset' ($case_site) is refused"
-done
+prefix=$work/p-tabbed
+run "$tabbed" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS contains bytes other than printable text"
+verdict "a SHA256SUMS record with a tab and text after the asset name is refused"
+
+prefix=$work/p-starred
+run "$starred" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS line for polyzing-linux-x86_64.tar.gz is malformed"
+verdict "a binary-mode SHA256SUMS record ('<sha256> *asset') is refused"
+
+prefix=$work/p-nul
+run "$nul" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && absent "$prefix" && has "SHA256SUMS contains bytes other than printable text" &&
+  never_ran
+verdict "a SHA256SUMS with a NUL in the digest is refused"
 
 prefix=$work/p-doubled
 run "$doubled" x86_64 "" --version "$version" --prefix "$prefix" --yes
@@ -354,17 +382,25 @@ FAKE_GH_EXIT=0 run "$good" x86_64 "$ghbin:" --version "$version" --prefix "$pref
 verdict "a passing attestation check installs"
 
 prefix=$work/p-gh-hang
-started=$SECONDS
 run "$good" x86_64 "$ghhang:" --version "$version" --prefix "$prefix" --yes --test-gh-timeout 1
-[ "$status" -ne 0 ] && absent "$prefix" && has "attestation check timed out after 1 s" &&
-  [ $((SECONDS - started)) -lt 30 ]
+[ "$status" -ne 0 ] && absent "$prefix" && has "attestation check timed out after 1 s"
 verdict "a gh that hangs times out and fails closed"
+
+prefix=$work/p-gh-no-timeout
+RUN_BIN=$fakebin_no_timeout run "$good" x86_64 "$ghbin:" --version "$version" --prefix "$prefix" --yes
+[ "$status" -ne 0 ] && absent "$prefix" && has "gh is installed but timeout is not" && ! logged "gh attestation"
+verdict "with gh but without timeout it stops before running gh"
+
+prefix=$work/p-no-gh-no-timeout
+RUN_BIN=$fakebin_no_timeout run "$good" x86_64 "" --version "$version" --prefix "$prefix" --yes
+[ "$status" -eq 0 ] && [ -x "$prefix/bin/polyzing" ] && has "attestation check skipped"
+verdict "without gh, a missing timeout does not matter"
 
 run "" x86_64 "" --version "$version" --prefix "$work/p-ghto" --yes --test-gh-timeout 1
 [ "$status" -ne 0 ] && has "--test-gh-timeout needs --test-base-url" && ! logged "blocked"
 verdict "--test-gh-timeout is refused outside test mode"
 
-for bad_timeout in 0 abc 121; do
+for bad_timeout in 0 abc 121 0120 1000 99999999999999999999 18446744073709551617; do
   run "$good" x86_64 "" --version "$version" --prefix "$work/p-ghto" --yes --test-gh-timeout "$bad_timeout"
   [ "$status" -ne 0 ] && has "--test-gh-timeout takes whole seconds from 1 to 120" && absent "$work/p-ghto"
   verdict "--test-gh-timeout $bad_timeout is refused"

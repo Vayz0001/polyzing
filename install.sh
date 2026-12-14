@@ -327,7 +327,8 @@ main() {
   # not the host, are what the tarball is trusted on.
   if [ "$gh_timeout_given" = yes ]; then
     [ "$test_mode" = yes ] || die "--test-gh-timeout needs --test-base-url"
-    if ! [[ "$gh_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$gh_timeout" -gt "$GH_TIMEOUT" ]; then
+    # At most three digits before the numeric compare, so a huge number cannot overflow past it.
+    if ! [[ "$gh_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$gh_timeout" -gt "$GH_TIMEOUT" ]; then
       die "--test-gh-timeout takes whole seconds from 1 to $GH_TIMEOUT"
     fi
   fi
@@ -425,15 +426,29 @@ main() {
   fetch "$release_url/SHA256SUMS" "$tmp/SHA256SUMS"
 
   # Only the record for this asset is checked, so a missing record is a failure rather than a skip.
-  # Every record that awk's field split ties to the asset counts, and the one allowed must be
-  # exactly "<sha256>  <asset>": no binary-mode "*", no tab or text after the name.
-  local sums_line
-  sums_line=$(awk -v name="$asset" '$2 == name || $2 == "*" name' "$tmp/SHA256SUMS")
-  [ -n "$sums_line" ] || die "SHA256SUMS has no line for $asset"
-  [ "$(printf '%s\n' "$sums_line" | wc -l)" -eq 1 ] || die "SHA256SUMS has more than one line for $asset"
-  if ! [[ "${sums_line:0:64}" =~ ^[0-9a-f]{64}$ ]] || [ "${sums_line:64}" != "  $asset" ]; then
-    die "SHA256SUMS line for $asset is malformed: expected \"<sha256>  $asset\""
-  fi
+  # A file with anything but printable text and newlines is refused whole: bash drops NUL bytes
+  # from a command substitution, which could turn a bad record into a valid-looking one. awk then
+  # does every check on the raw file: one record ties to the asset (by awk's field split, binary
+  # mode "*" included), and it is exactly "<sha256>  <asset>". Only that record is handed over.
+  local unprintable sums_line sums_status=0
+  unprintable=$(LC_ALL=C tr -d '[:print:]\n' <"$tmp/SHA256SUMS" | wc -c)
+  [ "$unprintable" -eq 0 ] || die "SHA256SUMS contains bytes other than printable text: nothing was installed"
+  sums_line=$(LC_ALL=C awk -v name="$asset" '
+    $2 == name || $2 == "*" name { count++; record = $0 }
+    END {
+      if (count == 0) exit 3
+      if (count > 1) exit 4
+      if (length(record) != 66 + length(name) || substr(record, 1, 64) !~ /^[0-9a-f]+$/ ||
+        substr(record, 65) != "  " name) exit 5
+      print record
+    }' "$tmp/SHA256SUMS") || sums_status=$?
+  case "$sums_status" in
+    0) ;;
+    3) die "SHA256SUMS has no line for $asset" ;;
+    4) die "SHA256SUMS has more than one line for $asset" ;;
+    5) die "SHA256SUMS line for $asset is malformed: expected \"<sha256>  $asset\"" ;;
+    *) die "cannot read SHA256SUMS (awk exited $sums_status)" ;;
+  esac
   if ! (cd -- "$tmp" && printf '%s\n' "$sums_line" | sha256sum --check --strict --quiet -); then
     die "checksum mismatch for $asset: nothing was installed"
   fi
@@ -445,14 +460,12 @@ main() {
     --source-ref "refs/tags/$version" --deny-self-hosted-runners)
   if command -v gh >/dev/null 2>&1; then
     say "verifying the build-provenance attestation with gh"
-    local bound=() gh_status=0
-    if command -v timeout >/dev/null 2>&1; then
-      bound=(timeout --kill-after=10 "$gh_timeout")
-    else
-      warn "warning: timeout is not installed, so gh attestation verify runs without a time limit"
-    fi
-    ${bound[@]+"${bound[@]}"} gh attestation verify "$tmp/$asset" "${gh_flags[@]}" >&2 || gh_status=$?
-    if [ "${#bound[@]}" -gt 0 ] && { [ "$gh_status" -eq 124 ] || [ "$gh_status" -eq 137 ]; }; then
+    # gh waits on the network; without timeout nothing would bound it, so the install stops.
+    command -v timeout >/dev/null 2>&1 ||
+      die "gh is installed but timeout is not, so the attestation check cannot be time-limited: install timeout (coreutils) and run this again"
+    local bound=(timeout --kill-after=10 "$gh_timeout") gh_status=0
+    "${bound[@]}" gh attestation verify "$tmp/$asset" "${gh_flags[@]}" >&2 || gh_status=$?
+    if [ "$gh_status" -eq 124 ] || [ "$gh_status" -eq 137 ]; then
       die "attestation check timed out after $gh_timeout s: nothing was installed"
     fi
     if [ "$gh_status" -ne 0 ]; then

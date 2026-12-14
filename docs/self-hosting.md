@@ -208,11 +208,10 @@ it passed:
 ```sh
 VERSION=v0.1.0 ARCH=x86_64
 ASSET=polyzing-linux-$ARCH.tar.gz
-LINE=$(awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS)
-[ "$(printf '%s\n' "$LINE" | wc -l)" -eq 1 ] &&
-  printf '%s\n' "$LINE" | awk -v a="$ASSET" 'length($0) == 66 + length(a) &&
-    substr($0, 1, 64) ~ /^[0-9a-f]+$/ && substr($0, 65, 2) == "  " && substr($0, 67) == a { ok = 1 }
-    END { exit !ok }' &&
+[ "$(LC_ALL=C tr -d '[:print:]\n' <SHA256SUMS | wc -c)" -eq 0 ] &&
+  LINE=$(LC_ALL=C awk -v a="$ASSET" '$2 == a || $2 == "*" a { n++; r = $0 }
+    END { if (n != 1 || length(r) != 66 + length(a) || substr(r, 1, 64) !~ /^[0-9a-f]+$/ ||
+      substr(r, 65) != "  " a) exit 1; print r }' SHA256SUMS) &&
   printf '%s\n' "$LINE" | sha256sum --check --strict - &&
   gh attestation verify "$ASSET" --repo Vayz0001/polyzing \
     --signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml \
@@ -222,9 +221,11 @@ LINE=$(awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS)
   install -m 0755 polyzing /usr/local/bin/polyzing
 ```
 
-The first `awk` collects every record naming the asset, and the count makes a duplicate fail. The
-second accepts only a record that is exactly a 64-hex SHA-256, two spaces and the asset name: no
-binary-mode `*`, nothing after the name, and an empty selection fails too. The attestation covers each tarball listed in
+The `tr` step refuses a `SHA256SUMS` holding anything but printable text and newlines (a NUL,
+say, which the shell would silently drop). `awk` then checks the raw file: exactly one record
+names the asset, and it is exactly a 64-hex SHA-256, two spaces and the asset name, with no
+binary-mode `*` and nothing after the name. Only that record reaches `sha256sum`.
+The attestation covers each tarball listed in
 `SHA256SUMS`, so `gh attestation verify` takes the tarball itself.
 
 ## Without Docker: systemd
