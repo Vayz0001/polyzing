@@ -169,6 +169,65 @@ wallets) the process took 629-804 MB with glibc's defaults and 132-135 MB with i
 but a binary built for musl ignores it. If you run the binary some other way, set it in that
 environment too.
 
+## Install from a release
+
+`install.sh` at the root of this repository installs a named release's binary on Linux x86_64 or
+aarch64. It works once v0.1.0 is published. Download it, read it, then run it with the release you
+chose; there is no "latest", and a piped `curl | bash` without `--version` is refused:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/Vayz0001/polyzing/main/install.sh
+less install.sh
+bash install.sh --version v0.1.0 --dry-run   # downloads and verifies, then prints what it would do
+bash install.sh --version v0.1.0             # as root for the default /usr/local
+```
+
+It downloads `polyzing-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, checks the
+tarball against its line in `SHA256SUMS`, checks the build-provenance attestation when the
+GitHub CLI (`gh`) is installed (and stops if that fails), and installs only the `polyzing` binary,
+mode 0755, at `<prefix>/bin/polyzing`. It never runs what it downloads. `--prefix DIR` installs
+elsewhere, such as `--prefix "$HOME/.local"` without root. The script never calls `sudo`, and
+`bash install.sh -h` lists the options.
+
+Release binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer. The installer compares
+that with `getconf GNU_LIBC_VERSION` (or `ldd --version`) and warns when the host is older.
+
+`--systemd` (as root, default prefix) also installs `docs/polyzing.service`, creates the
+`polyzing` system user and `/var/lib/polyzing` (mode 0700), and runs `systemctl daemon-reload`.
+It does not enable or start the service; it prints the commands that do. An existing `polyzing`
+account must be a system account with a nologin shell and its own group, and an existing
+`/var/lib/polyzing` must be owned by it with mode 0700; otherwise the installer stops and says how
+to fix it. The unit file is a separate trust boundary: it is fetched from the release's tag on
+raw.githubusercontent.com and is not covered by `SHA256SUMS` or the attestation. Read it before
+enabling the service. A future release should ship it inside the attested tarball.
+
+To verify and install a release by hand instead, in a directory holding the tarball and
+`SHA256SUMS` (set `VERSION` and `ARCH`, x86_64 or aarch64). Each step runs only if the one before
+it passed:
+
+```sh
+VERSION=v0.1.0 ARCH=x86_64
+ASSET=polyzing-linux-$ARCH.tar.gz
+[ "$(LC_ALL=C tr -d '[:print:]\n' <SHA256SUMS | wc -c)" -eq 0 ] &&
+  LINE=$(LC_ALL=C awk -v a="$ASSET" '$2 == a || $2 == "*" a { n++; r = $0 }
+    END { if (n != 1 || length(r) != 66 + length(a) || substr(r, 1, 64) !~ /^[0-9a-f]+$/ ||
+      substr(r, 65) != "  " a) exit 1; print r }' SHA256SUMS) &&
+  printf '%s\n' "$LINE" | sha256sum --check --strict - &&
+  gh attestation verify "$ASSET" --repo Vayz0001/polyzing \
+    --signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml \
+    --source-ref "refs/tags/$VERSION" --deny-self-hosted-runners &&
+  [ "$(tar -tzf "$ASSET")" = polyzing ] &&
+  tar -xzf "$ASSET" --no-recursion polyzing &&
+  install -m 0755 polyzing /usr/local/bin/polyzing
+```
+
+The `tr` step refuses a `SHA256SUMS` holding anything but printable text and newlines (a NUL,
+say, which the shell would silently drop). `awk` then checks the raw file: exactly one record
+names the asset, and it is exactly a 64-hex SHA-256, two spaces and the asset name, with no
+binary-mode `*` and nothing after the name. Only that record reaches `sha256sum`.
+The attestation covers each tarball listed in
+`SHA256SUMS`, so `gh attestation verify` takes the tarball itself.
+
 ## Without Docker: systemd
 
 `docs/polyzing.service` is the unit: it runs as the `polyzing` user with
